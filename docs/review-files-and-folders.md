@@ -615,7 +615,7 @@ adds the Repository mode, the folder and glob details and **Limit to paths…**.
 
 ## Build plan
 
-Each step is one or more commits that build, pass `cargo fmt`, `cargo clippy --workspace
+Each step is one or more commits that build, pass `clippier fmt`, `cargo clippy --workspace
 --all-targets -- -D warnings` and their tests on their own.
 
 1. **Source model, resolution, marks and path services** (`code-review` models and service).

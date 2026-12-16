@@ -10,10 +10,10 @@ Keep changes domain-owned: reusable data contracts belong in their domain's mode
 
 ## Validation
 
-For Rust changes, format first, then run the applicable checks:
+Run `clippier fmt` from the repository root to format changed files. For Rust changes, follow it with the applicable Cargo checks:
 
 ```sh
-cargo fmt
+clippier fmt
 cargo check --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```

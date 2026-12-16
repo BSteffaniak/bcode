@@ -35,7 +35,7 @@ Every `lib.rs` and binary entrypoint should include:
 
 Run these commands before finishing any code change:
 
-1. `cargo fmt`
+1. `clippier fmt`
 2. `cargo clippy --all-targets -- -D warnings`
 3. `cargo test`
 4. `cargo machete --with-metadata` if available

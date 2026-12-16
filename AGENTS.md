@@ -181,7 +181,7 @@ If code changes are made, run relevant checks before finishing and report exactl
 
 Minimum expected validation once Rust crates exist:
 
-- `cargo fmt`
+- `clippier fmt`
 - `cargo check --workspace`
 - `cargo run -p xtask -- architecture` for dependency, feature, or architecture validation changes; see `docs/architecture-validation.md` for scope and known blockers
 - `cargo clippy --workspace --all-targets -- -D warnings`
@@ -189,7 +189,7 @@ Minimum expected validation once Rust crates exist:
 - relevant `cargo test` commands for changed packages
 - relevant plugin rebuild/check commands when plugin crates exist
 
-Prefer `cargo fmt` over `cargo fmt --check` during normal implementation work. Agents should apply formatting directly and leave changed Rust files formatted. Use `cargo fmt --check` only for read-only/plan-only sessions, CI-style verification, or when explicitly asked not to modify files.
+Run plain `clippier fmt` from the repository root. It scopes formatting to changed files, including staged and untracked files. Check the selected files for unrelated work first. Use `clippier fmt --check` for non-mutating verification when allowed.
 
 Treat clippy warnings as blocking. Fix root causes rather than adding broad suppressions.
 

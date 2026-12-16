@@ -59,11 +59,11 @@ Prometheus text metrics from telemetry events.
 
 ## Development
 
-A normal Rust toolchain is enough for development. Nix is supported, but not
-required.
+Use a normal Rust toolchain for builds and tests, and Clippier for formatting
+changed files from the repository root. Nix is optional.
 
 ```sh
-cargo fmt
+clippier fmt
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
@@ -303,10 +303,10 @@ Runtime state, such as the telemetry database, should stay outside routing
 policy. The NixOS module creates a systemd state directory and expects paths like
 `/var/lib/brouter/brouter.db` for persisted telemetry.
 
-For development with Nix, prefix the normal Cargo commands with `nix develop -c`:
+For development with Nix, prefix the development commands with `nix develop -c`:
 
 ```sh
-nix develop -c cargo fmt
+nix develop -c clippier fmt
 nix develop -c cargo clippy --all-targets -- -D warnings
 nix develop -c cargo test
 nix develop -c cargo run -p brouter_cli -- check-config --strict --config brouter.toml
