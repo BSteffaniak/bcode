@@ -18,6 +18,12 @@ description  = "Serve a page on its own localhost origin for the browser view"
 interface_id = "bcode.page/v1"
 name         = "Page Browser View"
 
+[[services]]
+class        = "control"
+description  = "Tells agents how to write inline page fences and when a page explains better than Markdown"
+interface_id = "bcode.prompt-contribution/v1"
+name         = "Page Presentation Guidance"
+
 [[tool_presentations]]
 request_draft_retention      = "prefix"
 request_draft_schema         = "bcode.page.request-draft"

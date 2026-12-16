@@ -56,6 +56,23 @@ A fenced block whose info string starts with `page` renders as a page:
     reopening. Fence requests are worded for the page (`This page wants to load 1 external
     resource from cdn.jsdelivr.net`), not as a tool request.
 
+### When agents use pages
+
+The page plugin adds a short section to every turn's system prompt telling the model how to write
+`page` fences and when a page explains better than Markdown: diagrams, flows, state machines,
+comparisons, data and charts, timelines, and walkthroughs of complex changes. Short answers,
+simple edits and anything meant to be copied as text stay Markdown. The plugin's `guidance`
+setting chooses how strongly:
+
+```toml
+[plugins.config."bcode.page"]
+guidance = "proactive"   # default: use a page whenever a visual view beats prose
+# guidance = "on_request" # describe pages, use them only when the user asks for a visual
+# guidance = "off"        # add no guidance
+```
+
+No guidance is added when `[page] inline = false` or the `bcode.page` plugin is disabled.
+
 ### Page tools (`bcode.page` plugin)
 
 | Tool | Does |
