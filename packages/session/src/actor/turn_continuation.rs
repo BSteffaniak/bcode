@@ -157,7 +157,6 @@ impl SessionActor {
             TurnContinuationTransition,
         };
         guard.validate()?;
-        crate::durable_interaction::ensure_publication_enabled()?;
         interaction
             .validate()
             .map_err(|error| SessionError::EventSerialization(error.into()))?;
@@ -319,7 +318,6 @@ impl SessionActor {
         mutations: &broadcast::Sender<crate::SessionMutationCommitted>,
     ) -> Result<TurnContinuationReceipt, SessionError> {
         guard.validate()?;
-        crate::durable_interaction::ensure_publication_enabled()?;
         operation
             .validate()
             .map_err(|error| SessionError::EventSerialization(error.into()))?;

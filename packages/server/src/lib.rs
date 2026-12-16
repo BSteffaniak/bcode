@@ -4971,9 +4971,6 @@ async fn preserve_committed_durable_wait(
     session_id: SessionId,
     invocation_id: &str,
 ) -> Result<bool, ServerError> {
-    if !durable_interaction::PUBLICATION_ENABLED {
-        return Ok(false);
-    }
     let unavailable = |error| {
         ServerError::OperationUnauthorized(format!(
             "durable interaction recovery unavailable: {error:?}"
@@ -31873,14 +31870,7 @@ impl InvocationExchangeBroker for ServerExchangeBroker<'_> {
                     message: "exchange ID must not be empty".to_owned(),
                 };
             }
-            // Disabled durable hosting retains legacy consumer negotiation: an unsupported
-            // exchange has no consumer or recoverable wait to publish. Enabled hosting always
-            // commits canonical source evidence before considering producer admission.
-            if !durable_interaction::PUBLICATION_ENABLED
-                && !interaction_operations::has_exchange_consumer(self.state, &request).await
-            {
-                return ToolExchangeResolution::NoCompatibleConsumer;
-            }
+            // Canonical source evidence commits before producer admission is considered.
             let exchange_sequence = match append_tool_exchange_requested_event(
                 self.state,
                 self.session_id,
@@ -31909,28 +31899,26 @@ impl InvocationExchangeBroker for ServerExchangeBroker<'_> {
                 code: "server_exchange_failed".to_string(),
                 message,
             });
-            if durable_interaction::PUBLICATION_ENABLED {
-                match durable_interaction::committed_completion_for_invocation(
-                    self.state,
-                    self.session_id,
-                    &request.invocation_id,
-                )
-                .await
+            match durable_interaction::committed_completion_for_invocation(
+                self.state,
+                self.session_id,
+                &request.invocation_id,
+            )
+            .await
+            {
+                Ok(Some(completion))
+                    if completion.exchange_resolution.exchange_id == request.exchange_id
+                        && completion.exchange_resolution.resolution == resolution =>
                 {
-                    Ok(Some(completion))
-                        if completion.exchange_resolution.exchange_id == request.exchange_id
-                            && completion.exchange_resolution.resolution == resolution =>
-                    {
-                        return resolution;
-                    }
-                    Ok(Some(_)) | Err(_) => {
-                        return ToolExchangeResolution::Failed {
-                            code: "durable_completion_unavailable".to_owned(),
-                            message: "canonical completion could not be verified".to_owned(),
-                        };
-                    }
-                    Ok(None) => {}
+                    return resolution;
                 }
+                Ok(Some(_)) | Err(_) => {
+                    return ToolExchangeResolution::Failed {
+                        code: "durable_completion_unavailable".to_owned(),
+                        message: "canonical completion could not be verified".to_owned(),
+                    };
+                }
+                Ok(None) => {}
             }
             append_tool_exchange_resolved_event(
                 self.state,

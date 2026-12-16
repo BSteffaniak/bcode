@@ -3257,7 +3257,6 @@ impl SessionDb {
         guard: &dyn crate::DurableInteractionCommitGuard,
     ) -> Result<(), crate::SessionError> {
         guard.validate()?;
-        crate::durable_interaction::ensure_publication_enabled()?;
         if events.len() != 4 {
             return Err(SessionDbError::InvalidData("invalid combined completion".into()).into());
         }
@@ -3305,7 +3304,6 @@ impl SessionDb {
         guard: &dyn crate::DurableInteractionCommitGuard,
     ) -> Result<(), crate::SessionError> {
         guard.validate()?;
-        crate::durable_interaction::ensure_publication_enabled()?;
         let Some((first, _)) = events.first() else {
             return Err(SessionDbError::InvalidData("empty continuation batch".into()).into());
         };
@@ -3403,7 +3401,6 @@ impl SessionDb {
         guard: &dyn crate::DurableInteractionCommitGuard,
     ) -> Result<(), crate::SessionError> {
         guard.validate()?;
-        crate::durable_interaction::ensure_publication_enabled()?;
         validate_durable_interaction_batch(events)?;
         if let Some((
             SessionEvent {
@@ -3607,7 +3604,6 @@ impl SessionDb {
         &self,
         key: &bcode_session_models::DurableInteractionKey,
     ) -> SessionDbResult<Option<bcode_session_models::DurableInteractionRecord>> {
-        crate::durable_interaction::ensure_publication_enabled()?;
         self.validate_write_readiness().await?;
         let tx = self.db.begin_transaction().await?;
         let generation = last_sequence(&*tx).await?.unwrap_or(0);
@@ -3624,7 +3620,6 @@ impl SessionDb {
         &self,
         invocation_id: &str,
     ) -> SessionDbResult<Option<bcode_session_models::DurableInteractionRecord>> {
-        crate::durable_interaction::ensure_publication_enabled()?;
         if invocation_id.trim().is_empty()
             || invocation_id.len() > bcode_session_models::MAX_DURABLE_INTERACTION_ID_BYTES
         {
@@ -3676,7 +3671,6 @@ impl SessionDb {
         &self,
         query: &bcode_session_models::DurableInteractionQuery,
     ) -> SessionDbResult<bcode_session_models::DurableInteractionPage> {
-        crate::durable_interaction::ensure_publication_enabled()?;
         self.validate_write_readiness().await?;
         let tx = self.db.begin_transaction().await?;
         let generation = last_sequence(&*tx).await?.unwrap_or(0);
@@ -6373,24 +6367,6 @@ impl bcode_session_migration_target::MigrationTarget for SessionMigrationTarget<
         ] {
             self.db.delete(table).execute(self.db).await?;
         }
-        if self
-            .db
-            .table_exists("interaction_exchange_locators")
-            .await?
-        {
-            self.db
-                .delete("interaction_exchange_locators")
-                .execute(self.db)
-                .await?;
-            self.db
-                .insert("projection_checkpoints")
-                .value("projection_name", "interaction_exchange_locators")
-                .value("last_event_seq", -1_i64)
-                .value("projection_version", 1_i64)
-                .value("updated_at_ms", 0_i64)
-                .execute(self.db)
-                .await?;
-        }
         // The replay below projects every event into the extension projections too.
         crate::storage_upgrade::reset_extension_projections_within(
             self.db,
@@ -7183,9 +7159,6 @@ async fn project_turn_evidence(db: &dyn Database, event: &SessionEvent) -> Sessi
 }
 
 async fn project_turn_receipt(db: &dyn Database, event: &SessionEvent) -> SessionDbResult<()> {
-    crate::durable_interaction::project_exchange_locator(db, event).await?;
-    crate::turn_continuation::project(db, event).await?;
-    crate::durable_interaction::project(db, event).await?;
     crate::submission::project(db, event).await?;
     project_turn_evidence(db, event).await?;
     let admission = match &event.kind {

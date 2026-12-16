@@ -62,6 +62,7 @@ pub(crate) mod db_artifact;
 pub(crate) mod db_connection;
 pub(crate) mod db_context;
 pub(crate) mod db_contract;
+pub(crate) mod db_durable_interaction_storage;
 pub(crate) mod db_event_store;
 mod db_path;
 pub(crate) mod db_projection;

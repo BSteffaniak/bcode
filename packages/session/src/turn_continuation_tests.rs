@@ -1,5 +1,5 @@
-//! Transactional storage foundation tests. Publication remains disabled; fixture appends
-//! exercise the same validators/projectors in explicit isolated storage transactions.
+//! Transactional storage tests. Fixture appends exercise the same validators and projectors
+//! in explicit isolated storage transactions.
 use super::*;
 use bcode_session_models::{
     CURRENT_SESSION_EVENT_SCHEMA_VERSION, ClientId, DURABLE_INTERACTION_VERSION,
@@ -160,14 +160,22 @@ async fn database(path: &std::path::Path) -> Box<dyn Database> {
         .run(&*db)
         .await
         .unwrap();
-    let mut source = crate::current_schema::CurrentMigrationSource::default();
-    crate::current_schema::add_durable_interaction_migrations(&mut source);
-    MigrationRunner::new(Box::new(source))
-        .with_table_name("continuation_fixture_current")
-        .run(&*db)
-        .await
-        .unwrap();
+    crate::db_durable_interaction_storage::install_for_test(&*db).await;
     db
+}
+
+/// Project one event and advance the checkpoint, as a canonical append does.
+async fn project(db: &dyn Database, event: &SessionEvent) -> SessionDbResult<()> {
+    super::project(db, event).await?;
+    checkpoint_at(db, event.sequence).await;
+    Ok(())
+}
+
+/// Advance the exchange locator and durable interaction checkpoints, as an append does.
+async fn interaction_checkpoints_at(db: &dyn Database, sequence: u64) {
+    for projection in ["interaction_exchange_locators", "durable_interactions"] {
+        crate::db_durable_interaction_storage::checkpoint_for_test(db, projection, sequence).await;
+    }
 }
 
 async fn interaction_ready(db: &dyn Database, record: &TurnContinuationRecord) {
@@ -206,14 +214,7 @@ async fn interaction_ready(db: &dyn Database, record: &TurnContinuationRecord) {
         .await
         .unwrap();
     checkpoint_at(&*tx, 7).await;
-    // Publication is deliberately disabled; this fixture explicitly advances the
-    // interaction checkpoint that enabled canonical append would advance.
-    tx.update("projection_checkpoints")
-        .value("last_event_seq", 7_i64)
-        .where_eq("projection_name", "durable_interactions")
-        .execute(&*tx)
-        .await
-        .unwrap();
+    interaction_checkpoints_at(&*tx, 7).await;
     let mut checkpoint = match &combined(record, 9)[0].0.kind {
         SessionEventKind::DurableInteractionCommitted { operation } => operation.clone(),
         _ => unreachable!(),
@@ -247,6 +248,7 @@ async fn interaction_ready(db: &dyn Database, record: &TurnContinuationRecord) {
         .await
         .unwrap();
     checkpoint_at(&*tx, 8).await;
+    interaction_checkpoints_at(&*tx, 8).await;
     tx.commit().await.unwrap();
 }
 

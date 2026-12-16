@@ -158,13 +158,15 @@ restart recovery is already available.
 
 Checkpoint and terminal-result storage must use the existing canonical session authority
 and bounded transactional APIs. No renderer cache, parallel persistence store or
-connection-local controller registry becomes a second authority. Schema changes must
-follow session writer-epoch and migration admission rules.
+connection-local controller registry becomes a second authority. The tables are session
+schema steps and their rows extension projections
+(`packages/session/src/db_durable_interaction_storage.rs`), so an existing session gains them
+and catches up from its canonical events when it is next opened for writing.
 
-### Original accepted-turn continuation (staged, disabled)
+### Original accepted-turn continuation
 
 Producer `Complete` publishes the original tool result; it does not by itself resume the
-model. This proposed integration remains disabled behind `PUBLICATION_ENABLED = false`.
+model. The session stores continuation records; the model-loop resume below is not wired.
 The following schema/API names are an integration proposal, not implemented interfaces.
 Storage/model ownership must be agreed before adding the server continuation module.
 No historical reconstruction or runtime migration is part of this path.
@@ -272,7 +274,7 @@ The coordinator must confirm the complete semantic state at the post-batch bound
 uncaptured control state blocks resume rather than silently resetting it. No standalone
 DTO module or gate enablement establishes end-to-end delivery.
 
-Before enabling publication, source-level behavioral/crash tests must exercise the real
+Before wiring resume, source-level behavioral/crash tests must exercise the real
 host/storage/dispatch path: restart before/after every start/result/claim/handoff boundary;
 selected pure completion plus committed, pending and unknown-execution siblings; duplicate
 completion/CAS races; changed config and stale authority; and resumed provider
@@ -280,7 +282,7 @@ counters/output positions. Assert original tool invocation counts do not increas
 canonical result is reused once, incomplete batches remain nonterminal, no duplicate
 turn-start/request events appear, and stale owners cannot dispatch or terminalize. Include
 actual browser/native restart acceptance; DTO-only tests
-are insufficient. Publication stays disabled until coordinated builds and these tests pass.
+are insufficient. Resume stays unwired until these tests pass.
 
 ### Delivery plan and acceptance
 

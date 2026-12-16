@@ -2428,11 +2428,11 @@ async fn resolve_permission_batch_owned(
 ///
 /// Invocation identity is checked before registration. Explicit producer checkpoints
 /// commit before readiness; durable waits are not terminalized for consumer absence.
-/// With publication disabled, consumer admission retains the legacy behavior.
 ///
 /// # Errors
 ///
 /// Returns a normalized failure when the exchange identity is already pending.
+#[cfg(test)]
 pub async fn execute_tool_exchange(
     state: &Arc<ServerState>,
     session_id: SessionId,
@@ -2465,16 +2465,6 @@ pub async fn execute_tool_exchange_committed(
     cancel_state: &TurnCancelState,
     exchange_sequence: u64,
 ) -> Result<ToolExchangeResolution, String> {
-    if !crate::durable_interaction::PUBLICATION_ENABLED {
-        return Box::pin(execute_tool_exchange(
-            state,
-            session_id,
-            tool_call_id,
-            request,
-            cancel_state,
-        ))
-        .await;
-    }
     let facts = state
         .sessions
         .durable_interaction_source(session_id, tool_call_id.into(), request.exchange_id.clone())
@@ -2543,11 +2533,6 @@ async fn execute_tool_exchange_inner(
             code: "invocation_id_mismatch".to_owned(),
             message: "exchange does not belong to the active tool invocation".to_owned(),
         });
-    }
-    if !crate::durable_interaction::PUBLICATION_ENABLED
-        && !has_exchange_consumer(state, request).await
-    {
-        return Ok(ToolExchangeResolution::NoCompatibleConsumer);
     }
     match sequences {
         Some(sequences) => {
@@ -3549,7 +3534,7 @@ mod controller_consumer_tests {
     }
 
     #[tokio::test]
-    async fn disabled_publication_keeps_legacy_no_consumer_outcome() {
+    async fn exchange_without_durable_producer_or_consumer_has_no_compatible_consumer() {
         let state = Arc::new(crate::tests::test_server_state(
             bcode_session::SessionManager::default(),
         ));

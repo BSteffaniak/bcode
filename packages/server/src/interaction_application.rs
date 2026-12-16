@@ -179,10 +179,10 @@ impl<'a> InteractionApplicationHandle<'a> {
     /// Open a session-owned controller through canonical source admission and CAS.
     ///
     /// The coordinator supplies the canonical storage adapter; the ephemeral registry
-    /// is intentionally not consulted. Publication remains disabled pending upgrade.
+    /// is intentionally not consulted.
     ///
     /// # Errors
-    /// Rejects disabled compatibility, unauthorized consumers and unproved authority.
+    /// Rejects unauthorized consumers and unproved authority.
     pub(crate) async fn open_durable_controller(
         &self,
         store: &impl crate::durable_interaction::DurableInteractionStore,
@@ -281,9 +281,6 @@ impl<'a> InteractionApplicationHandle<'a> {
         self.require_session(session_id).await?;
         if !interaction_operations::client_supports_controller(self.state, self.client_id).await {
             return Err(InteractionControllerError::Unauthorized);
-        }
-        if !crate::durable_interaction::PUBLICATION_ENABLED {
-            return Err(InteractionControllerError::Unavailable);
         }
         Ok(session_id)
     }

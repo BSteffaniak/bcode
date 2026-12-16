@@ -50,7 +50,7 @@ impl AdditiveSchemaOperation {
         }
     }
 
-    async fn execute(self, db: &dyn Database) -> SessionDbResult<()> {
+    pub(crate) async fn execute(self, db: &dyn Database) -> SessionDbResult<()> {
         match self {
             Self::CreateTable(statement) => statement.execute(db).await?,
             Self::AddColumn { table, column } => {
@@ -71,6 +71,7 @@ impl AdditiveSchemaOperation {
 }
 
 /// An additive schema change owned by a storage feature.
+#[derive(Clone, Copy)]
 pub struct SchemaStep {
     /// Stable identifier, recorded when applied; never reused.
     pub id: &'static str,
@@ -81,7 +82,18 @@ pub struct SchemaStep {
 }
 
 /// Every schema step this build maintains, in application order.
-pub const SCHEMA_STEPS: &[SchemaStep] = &[crate::db_user_input_history::SCHEMA_STEP];
+pub const SCHEMA_STEPS: &[SchemaStep] = &[
+    crate::db_user_input_history::SCHEMA_STEP,
+    crate::db_durable_interaction_storage::SCHEMA_STEPS[0],
+    crate::db_durable_interaction_storage::SCHEMA_STEPS[1],
+    crate::db_durable_interaction_storage::SCHEMA_STEPS[2],
+    crate::db_durable_interaction_storage::SCHEMA_STEPS[3],
+    crate::db_durable_interaction_storage::SCHEMA_STEPS[4],
+    crate::db_durable_interaction_storage::SCHEMA_STEPS[5],
+    crate::db_durable_interaction_storage::SCHEMA_STEPS[6],
+    crate::db_durable_interaction_storage::SCHEMA_STEPS[7],
+    crate::db_durable_interaction_storage::SCHEMA_STEPS[8],
+];
 
 /// A projection added after writer epoch 31, maintained by the builds that know it.
 ///
@@ -112,8 +124,12 @@ pub trait ExtensionProjection: Send + Sync {
 }
 
 /// Every extension projection this build maintains.
-pub static EXTENSION_PROJECTIONS: &[&dyn ExtensionProjection] =
-    &[&crate::db_user_input_history::UserInputHistory];
+pub static EXTENSION_PROJECTIONS: &[&dyn ExtensionProjection] = &[
+    &crate::db_user_input_history::UserInputHistory,
+    &crate::db_durable_interaction_storage::InteractionExchangeLocators,
+    &crate::db_durable_interaction_storage::TurnContinuations,
+    &crate::db_durable_interaction_storage::DurableInteractions,
+];
 
 /// Apply the schema steps the session lacks, in one transaction.
 ///

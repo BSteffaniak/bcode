@@ -54,11 +54,14 @@ async fn exact_facts_reject_wrong_sequences_missing_source_and_mismatched_identi
     }
     db.append_event(&other).await.unwrap();
     assert!(db.durable_interaction_facts(1, 4).await.is_err());
-    // Publication is off: ordinary event append does not advance this staged projection.
-    assert!(
+    // Ordinary appends keep the durable interaction projection current.
+    assert_eq!(
         db.durable_interaction_operation(&initial.key, "initial")
             .await
-            .is_err()
+            .unwrap()
+            .unwrap()
+            .operation,
+        initial
     );
     db.close().await.unwrap();
     let db = crate::db::SessionDb::open_turso_in_root(session, temp.path())

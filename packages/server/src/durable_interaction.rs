@@ -28,8 +28,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// Enable only alongside the coordinator's writer/schema compatibility upgrade.
-pub const PUBLICATION_ENABLED: bool = false;
 const ENVELOPE: &str = "bcode.host.durable-controller";
 const OPEN_OPERATION: &str = "host:open";
 const CANCEL_OPERATION: &str = "host:cancel-recovered:v1";
@@ -201,9 +199,6 @@ pub async fn cancel_recovered(
     session_id: SessionId,
     expected_turn_id: &str,
 ) -> Result<Option<CommittedCompletion>, InteractionControllerError> {
-    if !PUBLICATION_ENABLED {
-        return Ok(None);
-    }
     let owner = {
         let owners = state.recovered_interaction_owners.lock().await;
         let (session, owner) = {
@@ -300,7 +295,6 @@ pub async fn claim_recovered_wait(
     state: &std::sync::Arc<crate::ServerState>,
     proof: &CommittedWait,
 ) -> Result<SessionDurableInteractionStore, InteractionControllerError> {
-    require_publication()?;
     let admission = crate::turn_admission_lock(state, proof.session_id)
         .await
         .try_lock_owned()
@@ -933,7 +927,6 @@ pub async fn committed_completion_for_invocation(
     session_id: SessionId,
     invocation_id: &str,
 ) -> Result<Option<CommittedCompletion>, InteractionControllerError> {
-    require_publication()?;
     let Some(record) = state
         .sessions
         .durable_interaction_for_invocation(session_id, invocation_id.into())
@@ -1007,13 +1000,6 @@ pub async fn committed_completion_for_invocation(
     }))
 }
 
-const fn require_publication() -> Result<(), InteractionControllerError> {
-    if !PUBLICATION_ENABLED {
-        return Err(InteractionControllerError::Unavailable);
-    }
-    Ok(())
-}
-
 /// Prove one waiting checkpoint by exact invocation lookup before abandoned-work
 /// terminalization or last-consumer detach. `None` means no durable opt-in: preserve
 /// the caller's existing legacy/unknown-tool policy. Errors mean preserve-and-report,
@@ -1023,7 +1009,6 @@ pub async fn committed_wait_for_invocation(
     session_id: SessionId,
     invocation_id: &str,
 ) -> Result<Option<CommittedWait>, InteractionControllerError> {
-    require_publication()?;
     let record = state
         .sessions
         .durable_interaction_for_invocation(session_id, invocation_id.into())
@@ -1043,17 +1028,13 @@ pub async fn committed_wait_for_invocation(
     Ok(Some(proof))
 }
 
-/// Last-consumer detach policy for a live original exchange. Disabled publication
-/// preserves legacy behavior; enabled storage/producer ambiguity must be surfaced by
-/// the lifecycle owner without resolving or discarding the canonical wait.
+/// Last-consumer detach policy for a live original exchange. Storage/producer ambiguity
+/// must be surfaced by the lifecycle owner without resolving or discarding the canonical wait.
 pub async fn retain_wait_on_detach(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
     request: &bcode_session_models::ToolExchangeRequest,
 ) -> Result<bool, InteractionControllerError> {
-    if !PUBLICATION_ENABLED {
-        return Ok(false);
-    }
     let Some(proof) =
         committed_wait_for_invocation(state, session_id, &request.invocation_id).await?
     else {
@@ -1084,9 +1065,6 @@ pub async fn committed_views_page(
         .session_summary(session_id)
         .await
         .map_err(|_| InteractionControllerError::Unavailable)?;
-    if !PUBLICATION_ENABLED {
-        return Err(InteractionControllerError::Unsupported);
-    }
     let storage_query = bcode_session_models::DurableInteractionQuery {
         limit: usize::try_from(query.limit)
             .map_err(|_| InteractionControllerError::LimitExceeded)?,
@@ -1332,7 +1310,6 @@ pub async fn restore_wait(
     state: &std::sync::Arc<crate::ServerState>,
     proof: &CommittedWait,
 ) -> Result<RestoredWait, InteractionControllerError> {
-    require_publication()?;
     let (export, request) = validate_wait_source(state, proof).await?;
     let cancellation = ServiceCancellation::default();
     let restored = restore_durable_controller(
@@ -1366,7 +1343,6 @@ pub async fn checkpoint_before_ready(
     invocation_sequence: u64,
     exchange_sequence: u64,
 ) -> Result<DurableInteractionView, InteractionControllerError> {
-    require_publication()?;
     let facts = state
         .sessions
         .durable_interaction_facts(session_id, invocation_sequence, exchange_sequence)
@@ -1388,7 +1364,7 @@ pub async fn checkpoint_before_ready(
 }
 
 /// Prepare canonical durable registration without publishing a pending request.
-/// Disabled publication and an explicit Unsupported producer retain legacy behavior.
+/// An explicit Unsupported producer keeps the ephemeral exchange behavior.
 /// A missing locator for an opted-in producer is an error, never an ephemeral downgrade.
 pub async fn prepare_wait_before_ready(
     state: &std::sync::Arc<crate::ServerState>,
@@ -1396,9 +1372,6 @@ pub async fn prepare_wait_before_ready(
     request: &bcode_session_models::ToolExchangeRequest,
     sequences: Option<(u64, u64)>,
 ) -> Result<bool, InteractionControllerError> {
-    if !PUBLICATION_ENABLED {
-        return Ok(false);
-    }
     let Some((invocation_sequence, exchange_sequence)) = sequences else {
         let turn = state
             .session_current_turn(session_id)

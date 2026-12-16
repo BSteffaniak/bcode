@@ -845,7 +845,6 @@ pub async fn validate_append(db: &dyn Database, event: &SessionEvent) -> Session
     let SessionEventKind::TurnContinuationCommitted { operation } = &event.kind else {
         return Ok(());
     };
-    crate::durable_interaction::ensure_publication_enabled()?;
     validate_operation(db, event.session_id, operation, event.sequence).await
 }
 pub async fn validate_operation(
@@ -1185,27 +1184,6 @@ pub async fn project(db: &dyn Database, event: &SessionEvent) -> SessionDbResult
             .execute(db)
             .await?;
     }
-    if crate::durable_interaction::PUBLICATION_ENABLED
-        || matches!(
-            event.kind,
-            SessionEventKind::TurnContinuationCommitted { .. }
-        )
-    {
-        db.upsert("projection_checkpoints")
-            .unique(&["projection_name"])
-            .value("projection_name", "turn_continuations")
-            .value("projection_version", 1_i64)
-            .value(
-                "last_event_seq",
-                crate::db_event_store::seq_to_value(event.sequence),
-            )
-            .value(
-                "updated_at_ms",
-                crate::db_event_store::seq_to_value(event.timestamp_ms),
-            )
-            .execute(db)
-            .await?;
-    }
     Ok(())
 }
 
@@ -1220,7 +1198,6 @@ impl SessionManager {
         guard: std::sync::Arc<dyn crate::DurableInteractionCommitGuard>,
     ) -> Result<InteractionContinuationReceipt, SessionError> {
         guard.validate()?;
-        crate::durable_interaction::ensure_publication_enabled()?;
         self.session_handle(continuation_settlement.key.session_id)
             .await?
             .complete_interaction_with_continuation(
@@ -1289,7 +1266,6 @@ impl SessionManager {
         guard: std::sync::Arc<dyn crate::DurableInteractionCommitGuard>,
     ) -> Result<TurnContinuationReceipt, SessionError> {
         guard.validate()?;
-        crate::durable_interaction::ensure_publication_enabled()?;
         operation.validate().map_err(|_| invalid())?;
         self.session_handle(operation.key.session_id)
             .await?

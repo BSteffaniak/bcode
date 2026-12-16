@@ -105,7 +105,8 @@ async fn exchange_locator_fresh_append_restart_and_duplicate_rejection() {
             resolution: bcode_session_models::ToolExchangeResolution::Cancelled,
         },
     };
-    db.append_event(&resolution).await.unwrap();
+    // A durable wait resolves only through its atomic completion, never a bare resolution.
+    assert!(db.append_event(&resolution).await.is_err());
     assert_eq!(
         db.durable_interaction_exchange_facts(1, "exchange")
             .await
@@ -113,8 +114,8 @@ async fn exchange_locator_fresh_append_restart_and_duplicate_rejection() {
             .exchange,
         source.exchange
     );
-    duplicate.sequence = 5;
     assert!(db.append_event(&duplicate).await.is_err());
+    assert_eq!(db.last_event_sequence().await.unwrap(), Some(3));
     db.close().await.unwrap();
 }
 

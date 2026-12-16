@@ -291,20 +291,6 @@ pub async fn retained_operation(
     }))
 }
 
-/// Integration must enable this only with the event-schema/writer-epoch upgrade,
-/// registered schema migrations, projection maintenance and compatibility coverage.
-pub const PUBLICATION_ENABLED: bool = false;
-
-pub fn ensure_publication_enabled() -> SessionDbResult<()> {
-    if !PUBLICATION_ENABLED {
-        return Err(SessionDbError::InvalidData(
-            "durable interaction publication requires the coordinated writer-contract upgrade"
-                .into(),
-        ));
-    }
-    Ok(())
-}
-
 fn invalid() -> SessionDbError {
     SessionDbError::InvalidData(
         "invalid, stale, conflicting or exhausted durable interaction".into(),
@@ -512,8 +498,7 @@ fn transition_receipt(
 
 /// Validate canonical identity and exclude generic/single-event completion publication.
 pub async fn validate_append(db: &dyn Database, event: &SessionEvent) -> SessionDbResult<()> {
-    if PUBLICATION_ENABLED
-        && matches!(&event.kind, SessionEventKind::ToolInvocationLifecycle { event: lifecycle } if lifecycle.stage == bcode_session_models::ToolInvocationLifecycleStage::Started)
+    if matches!(&event.kind, SessionEventKind::ToolInvocationLifecycle { event: lifecycle } if lifecycle.stage == bcode_session_models::ToolInvocationLifecycleStage::Started)
     {
         let SessionEventKind::ToolInvocationLifecycle { event: lifecycle } = &event.kind else {
             unreachable!()
@@ -532,45 +517,39 @@ pub async fn validate_append(db: &dyn Database, event: &SessionEvent) -> Session
     }
     validate_resolution_append(db, event).await?;
     if let SessionEventKind::ToolInvocationResultRecorded { record } = &event.kind {
-        if PUBLICATION_ENABLED {
-            let rows = db
-                .select("durable_interactions")
-                .columns(&["record"])
-                .where_eq("invocation_id", record.invocation_id.clone())
-                .limit(2)
-                .execute(db)
-                .await?;
-            if rows.len() > 1 {
+        let rows = db
+            .select("durable_interactions")
+            .columns(&["record"])
+            .where_eq("invocation_id", record.invocation_id.clone())
+            .limit(2)
+            .execute(db)
+            .await?;
+        if rows.len() > 1 {
+            return Err(invalid());
+        }
+        if let Some(row) = rows.first() {
+            let interaction: DurableInteractionRecord = bounded_json(row, "record", 512 * 1024)?;
+            if interaction.tool_result_event_sequence != Some(event.sequence) {
                 return Err(invalid());
             }
-            if let Some(row) = rows.first() {
-                let interaction: DurableInteractionRecord =
-                    bounded_json(row, "record", 512 * 1024)?;
-                if interaction.tool_result_event_sequence != Some(event.sequence) {
-                    return Err(invalid());
-                }
-                let operation_row = db
-                    .select("durable_interaction_operations")
-                    .columns(&["operation"])
-                    .where_eq(
-                        "operation_key",
-                        serde_json::to_string(&(
-                            &interaction.key,
-                            &interaction.receipt.operation_id,
-                        ))?,
-                    )
-                    .execute_first(db)
-                    .await?
-                    .ok_or_else(invalid)?;
-                let operation: DurableInteractionOperation = bounded_json(
-                    &operation_row,
-                    "operation",
-                    bcode_session_models::MAX_DURABLE_INTERACTION_OPERATION_BYTES,
-                )?;
-                if !matches!(operation.transition, DurableInteractionTransition::Complete { result, .. } if *result == *record)
-                {
-                    return Err(invalid());
-                }
+            let operation_row = db
+                .select("durable_interaction_operations")
+                .columns(&["operation"])
+                .where_eq(
+                    "operation_key",
+                    serde_json::to_string(&(&interaction.key, &interaction.receipt.operation_id))?,
+                )
+                .execute_first(db)
+                .await?
+                .ok_or_else(invalid)?;
+            let operation: DurableInteractionOperation = bounded_json(
+                &operation_row,
+                "operation",
+                bcode_session_models::MAX_DURABLE_INTERACTION_OPERATION_BYTES,
+            )?;
+            if !matches!(operation.transition, DurableInteractionTransition::Complete { result, .. } if *result == *record)
+            {
+                return Err(invalid());
             }
         }
         return Ok(());
@@ -578,7 +557,6 @@ pub async fn validate_append(db: &dyn Database, event: &SessionEvent) -> Session
     let SessionEventKind::DurableInteractionCommitted { operation } = &event.kind else {
         return Ok(());
     };
-    ensure_publication_enabled()?;
     validate_transition(db, event.session_id, operation, event.sequence).await
 }
 
@@ -586,9 +564,7 @@ async fn validate_resolution_append(
     db: &dyn Database,
     event: &SessionEvent,
 ) -> SessionDbResult<()> {
-    if let SessionEventKind::ToolExchangeResolved { event: resolution } = &event.kind
-        && PUBLICATION_ENABLED
-    {
+    if let SessionEventKind::ToolExchangeResolved { event: resolution } = &event.kind {
         let rows = db
             .select("durable_interactions")
             .columns(&["record"])
@@ -844,16 +820,7 @@ pub async fn project_exchange_locator(
     db: &dyn Database,
     event: &SessionEvent,
 ) -> SessionDbResult<()> {
-    let Some(checkpoint) = exchange_checkpoint(db).await? else {
-        if PUBLICATION_ENABLED || db.table_exists("interaction_exchange_locators").await? {
-            return Err(invalid());
-        }
-        return Ok(());
-    };
     let sequence = i64::try_from(event.sequence).map_err(|_| invalid())?;
-    if sequence.checked_sub(1) != Some(checkpoint) {
-        return Err(invalid());
-    }
     match &event.kind {
         SessionEventKind::ToolExchangeRequested { request } => {
             let key = exchange_key(&request.invocation_id, &request.exchange_id)?;
@@ -896,15 +863,6 @@ pub async fn project_exchange_locator(
         }
         _ => {}
     }
-    db.update("projection_checkpoints")
-        .value("last_event_seq", sequence)
-        .value(
-            "updated_at_ms",
-            crate::db_event_store::seq_to_value(event.timestamp_ms),
-        )
-        .where_eq("projection_name", "interaction_exchange_locators")
-        .execute(db)
-        .await?;
     Ok(())
 }
 
@@ -1019,27 +977,6 @@ pub async fn project(db: &dyn Database, event: &SessionEvent) -> SessionDbResult
             .value("operation_key", operation_key(operation)?)
             .value("operation", serde_json::to_string(operation)?)
             .value("receipt", serde_json::to_string(&record.receipt)?)
-            .execute(db)
-            .await?;
-    }
-    if PUBLICATION_ENABLED
-        || matches!(
-            event.kind,
-            SessionEventKind::DurableInteractionCommitted { .. }
-        )
-    {
-        db.upsert("projection_checkpoints")
-            .unique(&["projection_name"])
-            .value("projection_name", "durable_interactions")
-            .value(
-                "last_event_seq",
-                crate::db_event_store::seq_to_value(event.sequence),
-            )
-            .value("projection_version", 1_i64)
-            .value(
-                "updated_at_ms",
-                crate::db_event_store::seq_to_value(event.timestamp_ms),
-            )
             .execute(db)
             .await?;
     }
@@ -1182,10 +1119,10 @@ impl SessionManager {
     }
 
     /// Commit an opt-in checkpoint/transition under existing session execution ownership.
-    /// Exact retries return the original receipt; publication is disabled until coordinated upgrade.
+    /// Exact retries return the original receipt.
     ///
     /// # Errors
-    /// Rejects disabled compatibility, missing durable storage/ownership, stale CAS, conflicting retries,
+    /// Rejects missing durable storage/ownership, stale CAS, conflicting retries,
     /// terminal edits, exhausted retention, invalid producer identity or storage failures.
     pub async fn commit_durable_interaction(
         &self,
@@ -1194,7 +1131,6 @@ impl SessionManager {
         guard: std::sync::Arc<dyn DurableInteractionCommitGuard>,
     ) -> Result<DurableInteractionReceipt, SessionError> {
         guard.validate()?;
-        ensure_publication_enabled()?;
         operation
             .validate()
             .map_err(|field| SessionError::EventSerialization(field.into()))?;
@@ -1212,13 +1148,12 @@ impl SessionManager {
     /// Read one bounded durable checkpoint, without replay, migration or attachment authority.
     ///
     /// # Errors
-    /// Returns compatibility, stale projection, malformed record or storage errors.
+    /// Returns stale projection, malformed record or storage errors.
     pub async fn durable_interaction(
         &self,
         session_id: SessionId,
         key: DurableInteractionKey,
     ) -> Result<Option<DurableInteractionRecord>, SessionError> {
-        ensure_publication_enabled()?;
         self.session_handle(session_id)
             .await?
             .durable_interaction(key)
@@ -1233,7 +1168,6 @@ impl SessionManager {
         session_id: SessionId,
         invocation_id: String,
     ) -> Result<Option<DurableInteractionRecord>, SessionError> {
-        ensure_publication_enabled()?;
         self.session_handle(session_id)
             .await?
             .durable_interaction_for_invocation(invocation_id)
@@ -1249,7 +1183,6 @@ impl SessionManager {
         session_id: SessionId,
         query: DurableInteractionQuery,
     ) -> Result<DurableInteractionPage, SessionError> {
-        ensure_publication_enabled()?;
         self.session_handle(session_id)
             .await?
             .durable_interaction_page(query)

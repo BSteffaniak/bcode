@@ -4027,7 +4027,6 @@ impl SessionActor {
         guard: Arc<dyn crate::DurableInteractionCommitGuard>,
     ) -> Result<bcode_session_models::DurableInteractionReceipt, SessionError> {
         guard.validate()?;
-        crate::durable_interaction::ensure_publication_enabled()?;
         operation
             .validate()
             .map_err(|field| SessionError::EventSerialization(field.into()))?;

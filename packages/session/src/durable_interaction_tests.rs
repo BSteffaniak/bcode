@@ -1,4 +1,4 @@
-//! Storage foundation tests; production publication remains compatibility-gated.
+//! Durable interaction storage tests.
 #[path = "durable_interaction_batch_tests.rs"]
 mod batch_tests;
 #[path = "durable_interaction_codec_tests.rs"]
@@ -11,10 +11,7 @@ mod locator_tests;
 mod read_tests;
 use super::*;
 use bcode_session_models::{DurableInteractionPayload, ToolInvocationResultRecord};
-use switchy::{
-    database::schema::{Column, DataType, create_table},
-    schema::runner::MigrationRunner,
-};
+use switchy::database::schema::{Column, DataType, create_table};
 
 fn operation() -> DurableInteractionOperation {
     DurableInteractionOperation {
@@ -135,14 +132,20 @@ async fn database(path: &std::path::Path) -> Box<dyn Database> {
         .execute(&*db)
         .await
         .unwrap();
-    let mut source = crate::current_schema::CurrentMigrationSource::default();
-    crate::current_schema::add_durable_interaction_migrations(&mut source);
-    MigrationRunner::new(Box::new(source))
-        .with_table_name("durable_test_migrations")
-        .run(&*db)
-        .await
-        .unwrap();
+    crate::db_durable_interaction_storage::install_for_test(&*db).await;
     db
+}
+
+/// Project one event and advance the checkpoint, as a canonical append does.
+async fn project(db: &dyn Database, event: &SessionEvent) -> SessionDbResult<()> {
+    super::project(db, event).await?;
+    crate::db_durable_interaction_storage::checkpoint_for_test(
+        db,
+        "durable_interactions",
+        event.sequence,
+    )
+    .await;
+    Ok(())
 }
 
 #[test]
@@ -273,11 +276,6 @@ async fn generic_append_rejects_durable_events_in_memory_and_sql_without_mutatio
     db.close().await.unwrap();
 }
 
-#[test]
-fn publication_fails_closed_until_coordinated_upgrade() {
-    assert!(ensure_publication_enabled().is_err());
-}
-
 #[tokio::test]
 async fn lost_ack_reopens_original_receipt_and_conflicting_reuse_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
@@ -350,13 +348,6 @@ async fn prepare_terminal_fixture(
     session: SessionId,
 ) -> (crate::db::SessionDb, DurableInteractionOperation) {
     let db = crate::db::SessionDb::open_turso_in_root(session, root)
-        .await
-        .unwrap();
-    let mut source = crate::current_schema::CurrentMigrationSource::default();
-    crate::current_schema::add_durable_interaction_migrations(&mut source);
-    MigrationRunner::new(Box::new(source))
-        .with_table_name("durable_fixture_migrations")
-        .run(db.database())
         .await
         .unwrap();
     let mut created = event(session, 0, operation());
@@ -503,14 +494,6 @@ async fn terminal_batch_rollback_and_reopen_preserve_one_canonical_outcome() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    // The production feature gate remains off; finish the staged fixture checkpoint explicitly.
-    db.database()
-        .update("projection_checkpoints")
-        .value("last_event_seq", 6_i64)
-        .where_eq("projection_name", "durable_interactions")
-        .execute(db.database())
-        .await
-        .unwrap();
     db.close().await.unwrap();
     let db = crate::db::SessionDb::open_turso_in_root(session, temp.path())
         .await

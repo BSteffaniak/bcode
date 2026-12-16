@@ -5747,7 +5747,7 @@ pub enum SessionEventKind {
     DurableInteractionCommitted {
         operation: DurableInteractionOperation,
     },
-    /// Original accepted-turn continuation transition; staged and publication-disabled.
+    /// Original accepted-turn continuation transition.
     TurnContinuationCommitted {
         operation: Box<TurnContinuationOperation>,
     },
