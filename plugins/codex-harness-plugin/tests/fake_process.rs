@@ -1600,6 +1600,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
             request_id: "req-open".into(),
             instance: instance.clone(),
             kind: HarnessRequestKind::Open(HarnessOpenRequest {
+                context: None,
                 open_id: "open-1".into(),
                 session_id: "bcode-session".into(),
                 generation: 7,

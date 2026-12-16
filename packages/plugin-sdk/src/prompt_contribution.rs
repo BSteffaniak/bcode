@@ -6,6 +6,11 @@
 //! example when its configuration turns the behavior off or the tool its guidance names is not
 //! among [`PromptContributionRequest::offered_tools`].
 //!
+//! The request says who reads the replies ([`PromptAudience`]): a delegated child's replies go
+//! to its parent agent, so presentation guidance meant for people should be left out. It also
+//! names the managed harness running the session, if any: harness sessions receive the sections
+//! as supplementary instructions next to the harness's own system prompt.
+//!
 //! Sections are instructions to the model, so they should be short and should name only tools
 //! the request says are offered. The host adds them to the stable part of the system prompt
 //! in plugin-id order; a contributor should answer the same request the same way so provider
@@ -52,6 +57,40 @@ pub struct PromptContributionRequest {
     /// declines when it is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<String>,
+    /// Who reads the model's replies in this session. Fixed for a session's lifetime, so a
+    /// contributor that depends on it stays cache-stable.
+    #[serde(default, skip_serializing_if = "PromptAudience::is_user")]
+    pub audience: PromptAudience,
+    /// The managed harness instance running the session (for example `claude-code`), or
+    /// `None` for Bcode's own model loop. Harness sessions receive contributed sections as
+    /// supplementary instructions next to the harness's own system prompt, and
+    /// [`Self::offered_tools`] are then the Bcode tools bridged into the harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_instance: Option<String>,
+}
+
+/// Who reads the model's replies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptAudience {
+    /// A person reads the replies in a Bcode frontend.
+    #[default]
+    User,
+    /// The session is a delegated child: its replies return to the parent agent's model, so
+    /// presentation meant for people (rich formatting, pages) is wasted.
+    ParentAgent,
+    /// An audience this contributor's SDK version does not know. Contributors should treat
+    /// it conservatively, like [`Self::ParentAgent`] for presentation guidance.
+    #[serde(other)]
+    Unrecognized,
+}
+
+impl PromptAudience {
+    /// Whether replies are read by a person.
+    #[must_use]
+    pub const fn is_user(&self) -> bool {
+        matches!(self, Self::User)
+    }
 }
 
 impl PromptContributionRequest {
@@ -106,7 +145,7 @@ impl PromptSection {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_HEADING_BYTES, MAX_SECTION_BYTES, PromptContributionRequest,
+        MAX_HEADING_BYTES, MAX_SECTION_BYTES, PromptAudience, PromptContributionRequest,
         PromptContributionResponse, PromptSection,
     };
 
@@ -131,5 +170,31 @@ mod tests {
         let response: PromptContributionResponse =
             serde_json::from_value(serde_json::json!({"sections": [], "future": true})).unwrap();
         assert_eq!(response.sections, Vec::new());
+    }
+
+    #[test]
+    fn audience_and_harness_default_and_unknown_audiences_are_recognized() {
+        let old: PromptContributionRequest =
+            serde_json::from_value(serde_json::json!({"session_id": "s"})).unwrap();
+        assert_eq!(old.audience, PromptAudience::User);
+        assert_eq!(old.harness_instance, None);
+        let child: PromptContributionRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "s", "audience": "parent_agent", "harness_instance": "claude-code"
+        }))
+        .unwrap();
+        assert_eq!(child.audience, PromptAudience::ParentAgent);
+        assert_eq!(child.harness_instance.as_deref(), Some("claude-code"));
+        let future: PromptContributionRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "s", "audience": "something_new"
+        }))
+        .unwrap();
+        assert_eq!(future.audience, PromptAudience::Unrecognized);
+        // The default audience is left out on the wire, so older hosts' payloads are unchanged.
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("audience")
+                .is_none()
+        );
     }
 }

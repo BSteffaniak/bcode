@@ -430,6 +430,7 @@ mod tests {
         );
 
         let mut open = HarnessOpenRequest {
+            context: None,
             open_id: "open-1".into(),
             session_id: "session-1".into(),
             generation: 1,

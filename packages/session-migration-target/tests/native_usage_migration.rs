@@ -120,6 +120,7 @@ async fn managed_session_with_native_usage(root: &Path) -> SessionId {
         request_id: "open-request".into(),
         instance: instance(),
         kind: HarnessRequestKind::Open(HarnessOpenRequest {
+            context: None,
             open_id: "open".into(),
             session_id: session.id.to_string(),
             generation: 1,

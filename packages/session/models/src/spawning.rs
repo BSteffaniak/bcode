@@ -349,6 +349,7 @@ mod tests {
                 instance,
                 kind: bcode_harness_models::HarnessModelsRequestKind::OpenSelected {
                     open: Box::new(bcode_harness_models::HarnessOpenRequest {
+                        context: None,
                         open_id: "child-open".into(),
                         session_id: child.to_string(),
                         generation: 1,

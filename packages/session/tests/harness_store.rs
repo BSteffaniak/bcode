@@ -946,6 +946,7 @@ fn open(owner: &ExternalHarnessOwner) -> HarnessRequest {
         request_id: "open-request".into(),
         instance: instance(),
         kind: HarnessRequestKind::Open(HarnessOpenRequest {
+            context: None,
             open_id: "open".into(),
             session_id: owner.session_id.to_string(),
             generation: 1,

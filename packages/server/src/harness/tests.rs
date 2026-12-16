@@ -553,6 +553,7 @@ async fn prepared_target_cannot_be_resumed_with_an_invented_binding() {
     let native = LostAck::default();
     let runtime = ManagedHarnessRuntime::new(store, native.clone());
     let open = HarnessOpenRequest {
+        context: None,
         open_id: "resume".into(),
         session_id: owner.session_id.to_string(),
         generation: owner.generation,
@@ -870,6 +871,7 @@ async fn selected_open_exact_completed_retry_returns_evidence_without_transport(
         instance: selected.instance,
         kind: HarnessModelsRequestKind::OpenSelected {
             open: Box::new(HarnessOpenRequest {
+                context: None,
                 open_id: "selected-open".into(),
                 session_id: owner.session_id.to_string(),
                 generation: owner.generation,
@@ -913,6 +915,7 @@ async fn selected_open_failed_delivery_is_not_replayed_or_replaced() {
         instance: selected.instance,
         kind: HarnessModelsRequestKind::OpenSelected {
             open: Box::new(HarnessOpenRequest {
+                context: None,
                 open_id: "selected-open".into(),
                 session_id: owner.session_id.to_string(),
                 generation: owner.generation,

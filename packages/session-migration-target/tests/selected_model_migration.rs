@@ -393,6 +393,7 @@ fn selected_request(session: SessionId, root: &Path) -> HarnessModelsRequest {
         },
         kind: HarnessModelsRequestKind::OpenSelected {
             open: Box::new(HarnessOpenRequest {
+                context: None,
                 open_id: "exact-selected-open".into(),
                 session_id: session.to_string(),
                 generation: 1,

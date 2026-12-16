@@ -132,6 +132,40 @@ pub struct HarnessOpenRequest {
     /// remain gated by the host-admitted `bcode.harness.tool-queue/v1` endpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bridged_tools: Vec<crate::ManagedToolAdvertisement>,
+    /// Host-composed Bcode instructions for the native process this Open starts or resumes.
+    ///
+    /// Request-only: the host attaches it to the delivered request each time a process is
+    /// opened, including resumes, and never retains it with the session or its canonical
+    /// request. A plugin delivers it through its harness's own instruction mechanism (an
+    /// appended system prompt, developer instructions, or a prefix on the first message) and
+    /// ignores it when its harness has none. Absent when the host contributes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<HarnessContext>,
+}
+
+/// Supplementary Bcode instructions for a harness process, next to the harness's own system
+/// prompt. See [`HarnessOpenRequest::context`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessContext {
+    /// Instruction text, at most [`crate::MAX_HARNESS_TEXT_BYTES`] and never blank.
+    pub text: String,
+}
+
+impl HarnessContext {
+    /// Validate bounded, non-blank instruction text.
+    ///
+    /// # Errors
+    /// * Returns [`HarnessContractError::BoundsExceeded`] when the text is too long.
+    /// * Returns [`HarnessContractError::InvalidShape`] when the text is blank.
+    pub fn validate(&self) -> Result<(), HarnessContractError> {
+        if self.text.len() > crate::MAX_HARNESS_TEXT_BYTES {
+            return Err(HarnessContractError::BoundsExceeded);
+        }
+        if self.text.trim().is_empty() {
+            return Err(HarnessContractError::InvalidShape);
+        }
+        Ok(())
+    }
 }
 
 impl HarnessOpenRequest {
@@ -145,7 +179,8 @@ impl HarnessOpenRequest {
     /// * Returns [`HarnessContractError::BoundsExceeded`] when text, advertisement count,
     ///   or total wire size exceeds contract bounds.
     /// * Returns [`HarnessContractError::InvalidShape`] for zero generation, blank working
-    ///   directory, invalid advertisements, or duplicate canonical/wire tool names.
+    ///   directory, invalid advertisements, duplicate canonical/wire tool names, or blank
+    ///   context text.
     /// * Returns [`HarnessContractError::WrongOwner`] or
     ///   [`HarnessContractError::StaleGeneration`] when `resume` or `parent_assistance`
     ///   conflicts with this open request.
@@ -174,6 +209,9 @@ impl HarnessOpenRequest {
             {
                 return Err(HarnessContractError::InvalidShape);
             }
+        }
+        if let Some(context) = &self.context {
+            context.validate()?;
         }
         wire(self, MAX_HARNESS_WIRE_BYTES)
     }

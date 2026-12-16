@@ -705,6 +705,7 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
         &instance,
         "open-1",
         HarnessRequestKind::Open(HarnessOpenRequest {
+            context: None,
             open_id: "open-1".into(),
             session_id: "bcode-sess-bridge".into(),
             generation: 1,
@@ -1014,6 +1015,7 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
         &instance,
         "open-2",
         HarnessRequestKind::Open(HarnessOpenRequest {
+            context: None,
             open_id: "open-2".into(),
             session_id: "bcode-sess-bridge".into(),
             generation: 2,
@@ -1046,6 +1048,7 @@ fn empty_bridged_tools_passes_empty_mcp_servers_and_keeps_queue_service_bindable
         &instance,
         "open-empty",
         HarnessRequestKind::Open(HarnessOpenRequest {
+            context: None,
             open_id: "open-empty".into(),
             session_id: "bcode-sess-empty".into(),
             generation: 1,

@@ -116,6 +116,7 @@ impl OpenOptions {
                 request_id: open_id.clone(),
                 instance,
                 kind: HarnessRequestKind::Open(HarnessOpenRequest {
+                    context: None,
                     open_id,
                     session_id: session_id.to_string(),
                     generation: 1,

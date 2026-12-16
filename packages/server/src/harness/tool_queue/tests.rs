@@ -224,6 +224,7 @@ fn fresh_open_call(session: SessionId, directory: &std::path::Path) -> ManagedSe
                 },
             },
             kind: HarnessRequestKind::Open(HarnessOpenRequest {
+                context: None,
                 open_id: "fresh-open".into(),
                 session_id: session.to_string(),
                 generation: 1,
@@ -965,6 +966,7 @@ async fn bypass_queue_fixture() -> (
             request_id: "open-1".into(),
             instance: instance.clone(),
             kind: HarnessRequestKind::Open(HarnessOpenRequest {
+                context: None,
                 open_id: "open-1".into(),
                 session_id: session.to_string(),
                 generation: 1,

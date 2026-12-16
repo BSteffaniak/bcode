@@ -23,6 +23,7 @@ fn request() -> HarnessRequest {
             },
         },
         kind: HarnessRequestKind::Open(HarnessOpenRequest {
+            context: None,
             open_id: "open".into(),
             session_id,
             generation: 1,

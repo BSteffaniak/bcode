@@ -73,54 +73,41 @@ impl ManagedHarnessTransport for HarnessPluginTransport {
             })
             .ok()
             .flatten();
-        let Some((caller, call)) = admitted else {
+        if admitted.is_none() {
             return Err(ManagedHarnessError::StaleOwner);
-        };
-        if open.bridged_tools.is_empty() {
-            let ads = super::tool_invocation::build_bridged_tool_advertisements(
-                &self.state,
-                &caller,
-                &call,
-            )
-            .await;
-            if !ads.is_empty() {
-                let mut open = open.as_ref().clone();
-                open.bridged_tools = ads;
-                let wire_request = bcode_harness_models::HarnessModelsRequest {
-                    schema_version: request.schema_version,
-                    request_id: request.request_id.clone(),
-                    instance: request.instance.clone(),
-                    kind: bcode_harness_models::HarnessModelsRequestKind::OpenSelected {
-                        open: Box::new(open),
-                        selection: selection.clone(),
-                    },
-                };
-                if wire_request.validate().is_ok() {
-                    return self.call_models(&wire_request).await;
-                }
+        }
+        for open in self
+            .delivered_opens(open, &request.instance, admitted.as_ref())
+            .await
+        {
+            let wire_request = bcode_harness_models::HarnessModelsRequest {
+                schema_version: request.schema_version,
+                request_id: request.request_id.clone(),
+                instance: request.instance.clone(),
+                kind: bcode_harness_models::HarnessModelsRequestKind::OpenSelected {
+                    open: Box::new(open),
+                    selection: selection.clone(),
+                },
+            };
+            if wire_request.validate().is_ok() {
+                return self.call_models(&wire_request).await;
             }
         }
-        self.call_models(request).await
+        Err(ManagedHarnessError::Invalid)
     }
 
     async fn invoke(
         &self,
         request: &HarnessRequest,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
-        if let bcode_harness_models::HarnessRequestKind::Open(open) = &request.kind
-            && open.bridged_tools.is_empty()
-            && let Ok((caller, call)) =
-                CREDENTIAL_CALLER.try_with(|(caller, _, call)| (caller.clone(), Arc::clone(call)))
-        {
-            let ads = super::tool_invocation::build_bridged_tool_advertisements(
-                &self.state,
-                &caller,
-                &call,
-            )
-            .await;
-            if !ads.is_empty() {
-                let mut open = open.clone();
-                open.bridged_tools = ads;
+        if let bcode_harness_models::HarnessRequestKind::Open(open) = &request.kind {
+            let admitted = CREDENTIAL_CALLER
+                .try_with(|(caller, _, call)| (caller.clone(), Arc::clone(call)))
+                .ok();
+            for open in self
+                .delivered_opens(open, &request.instance, admitted.as_ref())
+                .await
+            {
                 let wire_request = HarnessRequest {
                     schema_version: request.schema_version,
                     request_id: request.request_id.clone(),
@@ -137,6 +124,7 @@ impl ManagedHarnessTransport for HarnessPluginTransport {
                         .await;
                 }
             }
+            return Err(ManagedHarnessError::Invalid);
         }
         self.call(
             &request.instance.plugin_id,
@@ -144,6 +132,54 @@ impl ManagedHarnessTransport for HarnessPluginTransport {
             request,
         )
         .await
+    }
+}
+
+impl HarnessPluginTransport {
+    /// The Open as it may be delivered to the plugin, most complete first: with the bridged
+    /// tool advertisements (when an admitted caller exists and none were given) and the
+    /// host-composed context, then without the context, then as admitted. The context is
+    /// always the host's own; whatever the admitted request carried is replaced. The first
+    /// candidate within the contract's bounds is delivered.
+    async fn delivered_opens(
+        &self,
+        admitted_open: &bcode_harness_models::HarnessOpenRequest,
+        instance: &bcode_harness_models::HarnessInstance,
+        admitted: Option<&(
+            crate::harness_dispatch::ManagedCaller,
+            Arc<bcode_ipc::harness::ManagedSessionCall>,
+        )>,
+    ) -> Vec<bcode_harness_models::HarnessOpenRequest> {
+        let mut plain = admitted_open.clone();
+        plain.context = None;
+        let mut bridged = plain.clone();
+        if bridged.bridged_tools.is_empty()
+            && let Some((caller, call)) = admitted
+        {
+            bridged.bridged_tools = super::tool_invocation::build_bridged_tool_advertisements(
+                &self.state,
+                caller,
+                call,
+            )
+            .await;
+        }
+        let opened_by_parent_tool = matches!(
+            admitted,
+            Some((crate::harness_dispatch::ManagedCaller::Invocation { .. }, _))
+        );
+        let mut candidates = Vec::with_capacity(3);
+        if let Some(context) =
+            super::context::compose(&self.state, &bridged, instance, opened_by_parent_tool).await
+        {
+            let mut full = bridged.clone();
+            full.context = Some(context);
+            candidates.push(full);
+        }
+        if bridged != plain {
+            candidates.push(bridged);
+        }
+        candidates.push(plain);
+        candidates
     }
 }
 

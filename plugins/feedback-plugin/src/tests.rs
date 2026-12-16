@@ -786,6 +786,7 @@ fn guidance_follows_the_offered_tools_and_the_agent_reports_switch() {
         agent_id: Some("build".into()),
         offered_tools: vec!["feedback.report".into()],
         working_directory: None,
+        ..Default::default()
     };
     let mut ask = |config: Value| -> PromptContributionResponse {
         let response = plugin.invoke_service(context_with_config(

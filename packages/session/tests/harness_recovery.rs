@@ -128,6 +128,7 @@ async fn confirmed(root: &std::path::Path, sessions: &SessionManager) -> Externa
     let open = request(
         "open",
         HarnessRequestKind::Open(HarnessOpenRequest {
+            context: None,
             open_id: "open".into(),
             session_id: owner.session_id.to_string(),
             generation: 1,
@@ -334,6 +335,7 @@ fn recovery_with(
         resume_request: ExternalHarnessRequest::from_request(&request(
             recover_id,
             HarnessRequestKind::Open(HarnessOpenRequest {
+                context: None,
                 open_id: recover_id.into(),
                 session_id: next.session_id.to_string(),
                 generation: next.generation,

@@ -11,6 +11,7 @@ mod assistance;
 mod auth_inspection;
 mod canonical;
 pub(crate) mod configuration_views;
+mod context;
 pub(crate) mod execution_catalog;
 mod history;
 mod live;

@@ -273,6 +273,7 @@ mod tests {
         let mut request = discovery_request();
         request.kind = HarnessModelsRequestKind::OpenSelected {
             open: Box::new(HarnessOpenRequest {
+                context: None,
                 open_id: "open-1".into(),
                 session_id: "session-1".into(),
                 generation: 7,

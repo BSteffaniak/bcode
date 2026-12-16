@@ -2116,6 +2116,7 @@ fn recovery_intent(
     let mut binding = release.binding.clone();
     binding.generation = generation;
     let open = bcode_harness_models::HarnessOpenRequest {
+        context: None,
         open_id: query.recovery_id.clone(),
         session_id: query.session_id.to_string(),
         generation,
@@ -2319,6 +2320,7 @@ mod recovery_route_tests {
         request.request_id = "close".into();
         request.kind = NativeRecoveryKind::PrepareResume {
             request: bcode_harness_models::HarnessOpenRequest {
+                context: None,
                 open_id: "close".into(),
                 session_id: SessionId::new().to_string(),
                 generation: 1,
@@ -2398,6 +2400,7 @@ mod recovery_route_tests {
             unreachable!()
         };
         let open = bcode_harness_models::HarnessOpenRequest {
+            context: None,
             open_id: "resume".into(),
             session_id: binding.session_id.clone(),
             generation: binding.generation,

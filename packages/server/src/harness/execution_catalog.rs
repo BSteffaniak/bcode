@@ -563,6 +563,7 @@ mod tests {
             },
             instance,
             open: bcode_harness_models::HarnessOpenRequest {
+                context: None,
                 open_id: "selected-open".into(),
                 session_id: session_id.to_string(),
                 generation: 1,

@@ -778,6 +778,7 @@ fn delegate(
                 request_id: ids.open_id.clone(),
                 instance: instance.clone(),
                 kind: HarnessRequestKind::Open(HarnessOpenRequest {
+                    context: None,
                     open_id: ids.open_id.clone(),
                     session_id: child.clone(),
                     generation: 1,

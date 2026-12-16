@@ -132,6 +132,7 @@ mod tests {
             agent_id: Some("build".to_owned()),
             offered_tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
             working_directory: None,
+            ..Default::default()
         }
     }
 

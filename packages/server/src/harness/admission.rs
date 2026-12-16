@@ -1315,6 +1315,7 @@ mod tests {
         let session_id = SessionId::new();
         let mut call = call();
         call.harness.kind = HarnessRequestKind::Open(HarnessOpenRequest {
+            context: None,
             open_id: "open".into(),
             session_id: session_id.to_string(),
             generation: 1,
@@ -1427,6 +1428,7 @@ mod tests {
         request.session_id = Some(id);
         assert_eq!(target(&request), Ok(id));
         request.harness.kind = HarnessRequestKind::Open(HarnessOpenRequest {
+            context: None,
             open_id: "open".into(),
             session_id: SessionId::new().to_string(),
             generation: 1,

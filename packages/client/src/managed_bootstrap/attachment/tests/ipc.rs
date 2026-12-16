@@ -41,6 +41,7 @@ env = "BCODE_MANAGED_CATALOG_OPEN_UNSET_CREDENTIAL_714B"
             request_id: "retained-open".into(),
             instance: snapshot(owner).instance,
             kind: HarnessRequestKind::Open(bcode_harness_models::HarnessOpenRequest {
+                context: None,
                 open_id: "retained-open".into(),
                 session_id: owner.to_string(),
                 generation: 1,

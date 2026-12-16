@@ -482,6 +482,7 @@ fn prepared_service_outcome_adds_no_transcript_noise_or_identity() {
         request_id: "open".into(),
         instance,
         kind: ExternalHarnessRequestKind::Open(bcode_harness_models::HarnessOpenRequest {
+            context: None,
             open_id: "open".into(),
             session_id: binding.session_id.clone(),
             generation: binding.generation,

@@ -170,6 +170,7 @@ pub(super) fn opening_request(
         request_id: "fixture-open".into(),
         instance: instance.clone(),
         kind: HarnessRequestKind::Open(HarnessOpenRequest {
+            context: None,
             open_id: "fixture-open".into(),
             session_id: session.to_string(),
             generation: 1,

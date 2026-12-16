@@ -1391,3 +1391,34 @@ async fn context_reports_whether_and_how_much_this_session_can_delegate() {
     assert_eq!(context.remaining_depth, None);
     drop(fixture);
 }
+
+#[tokio::test]
+async fn only_delegated_children_answer_their_parent_agent() {
+    use bcode_plugin_sdk::prompt_contribution::PromptAudience;
+    let fixture = Fixture::new().await;
+    let delegated = SessionId::new();
+    let _: NativeAdmissionResponse = fixture
+        .ok(
+            fixture.parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(delegate_request(delegated)).unwrap(),
+        )
+        .await;
+    // An ordinary child is opened and read by people directly.
+    let ordinary = crate::session_operations::create_child(
+        &fixture.state,
+        SessionChildCreateRequest {
+            child_id: SessionId::new(),
+            parent_id: fixture.parent.id,
+            name: None,
+            working_directory: std::env::current_dir().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let audience = |id| crate::prompt_contributions::audience(&fixture.state, id);
+    assert_eq!(audience(delegated).await, PromptAudience::ParentAgent);
+    assert_eq!(audience(ordinary.id).await, PromptAudience::User);
+    assert_eq!(audience(fixture.parent.id).await, PromptAudience::User);
+    drop(fixture);
+}

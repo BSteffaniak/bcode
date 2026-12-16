@@ -425,7 +425,8 @@ impl ManagedExecutionCatalogRequest {
 impl ManagedSelectedStartRequest {
     /// Validate exact selected fresh-open correlation without granting execution authority.
     /// # Errors
-    /// Rejects resume, malformed selection, foreign route/account and invalid open identity.
+    /// Rejects resume, a caller-supplied context, malformed selection, foreign route/account
+    /// and invalid open identity.
     pub fn validate(&self) -> Result<(), &'static str> {
         use bcode_model::execution::ExecutionRoute;
         if self.open.open_id.is_empty() || self.open.open_id.len() > 256 {
@@ -434,6 +435,7 @@ impl ManagedSelectedStartRequest {
         if !execution_id(&self.selection.model_id)
             || self.open.resume.is_some()
             || self.open.parent_assistance.is_some()
+            || self.open.context.is_some()
             || self.open.generation != 1
             || self
                 .selection
@@ -534,6 +536,7 @@ mod execution_contract_tests {
             },
             instance,
             open: bcode_harness_models::HarnessOpenRequest {
+                context: None,
                 open_id: "open".into(),
                 session_id: bcode_session_models::SessionId::new().to_string(),
                 generation: 1,
@@ -679,7 +682,8 @@ impl ManagedSessionRequest {
 
     /// Decode shared native semantics without deriving any caller or owner authority.
     /// # Errors
-    /// Rejects incompatible versions, excessive input, malformed data and operation mismatch.
+    /// Rejects incompatible versions, excessive input, malformed data, operation mismatch and
+    /// an Open carrying a caller-supplied context.
     pub fn decode_call(&self) -> Result<ManagedSessionCall, &'static str> {
         self.validate_envelope()?;
         let call: ManagedSessionCall = serde_json::from_str(&self.request_json)
@@ -687,6 +691,11 @@ impl ManagedSessionRequest {
         call.harness
             .validate()
             .map_err(|_| "invalid harness contract")?;
+        // The host composes an Open's context for each delivery and never retains it; a caller
+        // cannot supply one.
+        if matches!(&call.harness.kind, HarnessRequestKind::Open(open) if open.context.is_some()) {
+            return Err("managed open context is host-composed");
+        }
         let matches = matches!(
             (&self.operation, &call.harness.kind),
             (ManagedSessionOperation::Start, HarnessRequestKind::Open(_))
@@ -1155,5 +1164,55 @@ mod tests {
         let request = ManagedSessionRequest { schema_version: 1, operation: ManagedSessionOperation::History,
             request_json: serde_json::json!({"session_id": "062eb7ca-1970-4e5c-9f2e-43121a388b11", "after": null, "limit": 129}).to_string() };
         assert!(request.decode_history().is_err());
+    }
+    #[test]
+    fn callers_cannot_supply_an_open_context() {
+        use super::*;
+        use bcode_harness_models::*;
+        let open = |context: Option<HarnessContext>| ManagedSessionRequest {
+            schema_version: MANAGED_SESSION_VERSION,
+            operation: ManagedSessionOperation::Start,
+            request_json: serde_json::to_string(&ManagedSessionCall {
+                session_id: None,
+                parent_session_id: None,
+                assistance_destination_session_id: None,
+                harness: HarnessRequest {
+                    schema_version: HARNESS_SCHEMA_VERSION,
+                    request_id: "open".into(),
+                    instance: HarnessInstance {
+                        instance_id: "instance".into(),
+                        plugin_id: "native".into(),
+                        executable: "/explicit/native".into(),
+                        config_namespace: "/isolated/config".into(),
+                        auth: HarnessAuthBinding {
+                            provider_id: "auth".into(),
+                            profile: "native".into(),
+                            credential_namespace: "/isolated/config".into(),
+                            custody: HarnessAuthCustody::NativeManaged,
+                        },
+                    },
+                    kind: HarnessRequestKind::Open(HarnessOpenRequest {
+                        open_id: "open".into(),
+                        session_id: "062eb7ca-1970-4e5c-9f2e-43121a388b11".into(),
+                        generation: 1,
+                        working_directory: "/workspace".into(),
+                        resume: None,
+                        parent_assistance: None,
+                        bridged_tools: Vec::new(),
+                        context,
+                    }),
+                },
+            })
+            .unwrap(),
+        };
+        assert!(open(None).decode_call().is_ok());
+        assert_eq!(
+            open(Some(HarnessContext {
+                text: "injected".into()
+            }))
+            .decode_call()
+            .err(),
+            Some("managed open context is host-composed")
+        );
     }
 }

@@ -39,7 +39,9 @@ mod invocation_selection;
 pub mod model_choices;
 pub use execution::{ExecutionConfig, ExecutionPreference};
 pub use harness::{
-    EffectiveHarnessToolExposure, HarnessConfig, HarnessToolExposureOverride, HarnessToolsConfig,
+    DEFAULT_HARNESS_CONTEXT_MAX_CHARS, EffectiveHarnessContext, EffectiveHarnessToolExposure,
+    HarnessConfig, HarnessContextConfig, HarnessContextMode, HarnessContextOverride,
+    HarnessContextSections, HarnessToolExposureOverride, HarnessToolsConfig,
     ManagedToolExposureMode,
 };
 pub mod bypass_confirmation;

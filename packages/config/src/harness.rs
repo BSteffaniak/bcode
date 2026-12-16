@@ -1,4 +1,5 @@
-//! Managed-harness configuration, including which Bcode tools are bridged into external harnesses.
+//! Managed-harness configuration: which Bcode tools are bridged into external harnesses and
+//! which Bcode instructions accompany their own system prompts.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,6 +126,248 @@ impl HarnessToolsConfig {
 pub struct HarnessConfig {
     /// Configuration for bridging Bcode tools into managed harnesses.
     pub tools: HarnessToolsConfig,
+    /// Bcode instructions delivered to managed harnesses next to their own system prompts.
+    pub context: HarnessContextConfig,
+}
+
+/// Whether Bcode instructions accompany a managed harness's own system prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessContextMode {
+    /// Deliver the enabled sections through the harness's instruction mechanism.
+    #[default]
+    Append,
+    /// Deliver no Bcode instructions.
+    Off,
+}
+
+/// Which Bcode sections a managed harness receives (`[harness.context.sections]`).
+///
+/// Harnesses bring their own base prompt, environment and git facts, tool rules and repository
+/// instruction files, so only Bcode-specific sections are offered here; they default on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HarnessContextSections {
+    /// Sections enabled plugins contribute (`bcode.prompt-contribution/v1`), such as page or
+    /// feedback guidance.
+    pub plugin_contributions: bool,
+    /// Bcode's guidance on the user's authority over contextual workflow guidance.
+    pub user_authority: bool,
+}
+
+impl Default for HarnessContextSections {
+    fn default() -> Self {
+        Self {
+            plugin_contributions: true,
+            user_authority: true,
+        }
+    }
+}
+
+/// Per-instance override of the harness context (`[harness.context.instances.<instance-id>]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HarnessContextOverride {
+    /// Mode replacing the global `[harness.context] mode` for this instance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<HarnessContextMode>,
+    /// Text replacing the global `[harness.context] text` for this instance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Whether this instance receives plugin-contributed sections.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_contributions: Option<bool>,
+    /// Whether this instance receives the user-authority section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_authority: Option<bool>,
+}
+
+/// Bcode instructions for managed harnesses (`[harness.context]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HarnessContextConfig {
+    /// Whether instructions are delivered (`append`, the default) or not (`off`).
+    pub mode: HarnessContextMode,
+    /// The sections delivered.
+    pub sections: HarnessContextSections,
+    /// Extra instructions appended after the sections.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// Most characters delivered; sections that would exceed it are left out whole.
+    pub max_chars: usize,
+    /// Per-instance overrides keyed by managed harness `instance_id`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub instances: BTreeMap<String, HarnessContextOverride>,
+}
+
+/// Default for [`HarnessContextConfig::max_chars`].
+pub const DEFAULT_HARNESS_CONTEXT_MAX_CHARS: usize = 16_000;
+
+impl Default for HarnessContextConfig {
+    fn default() -> Self {
+        Self {
+            mode: HarnessContextMode::default(),
+            sections: HarnessContextSections::default(),
+            text: String::new(),
+            max_chars: DEFAULT_HARNESS_CONTEXT_MAX_CHARS,
+            instances: BTreeMap::new(),
+        }
+    }
+}
+
+/// Resolved harness context settings for one managed harness instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveHarnessContext {
+    /// Effective mode.
+    pub mode: HarnessContextMode,
+    /// Effective sections.
+    pub sections: HarnessContextSections,
+    /// Effective extra text.
+    pub text: String,
+    /// Most characters delivered.
+    pub max_chars: usize,
+}
+
+impl HarnessContextConfig {
+    /// Resolve the settings for `instance_id`: each field an instance override sets replaces
+    /// the global value; unset fields keep it.
+    #[must_use]
+    pub fn effective_for_instance(&self, instance_id: &str) -> EffectiveHarnessContext {
+        let mut effective = EffectiveHarnessContext {
+            mode: self.mode,
+            sections: self.sections,
+            text: self.text.clone(),
+            max_chars: self.max_chars,
+        };
+        if let Some(instance) = self.instances.get(instance_id) {
+            if let Some(mode) = instance.mode {
+                effective.mode = mode;
+            }
+            if let Some(text) = &instance.text {
+                effective.text.clone_from(text);
+            }
+            if let Some(enabled) = instance.plugin_contributions {
+                effective.sections.plugin_contributions = enabled;
+            }
+            if let Some(enabled) = instance.user_authority {
+                effective.sections.user_authority = enabled;
+            }
+        }
+        effective
+    }
+}
+
+impl crate::ConfigDocSchema for HarnessContextSections {
+    fn section_name() -> &'static str {
+        "harness.context.sections"
+    }
+
+    fn section_description() -> &'static str {
+        "Bcode sections delivered to managed harnesses."
+    }
+
+    fn field_docs() -> Vec<crate::FieldDoc> {
+        vec![
+            crate::config_field(
+                "plugin_contributions",
+                "bool",
+                "Sections enabled plugins contribute, such as page or feedback guidance.",
+            ),
+            crate::config_field(
+                "user_authority",
+                "bool",
+                "Guidance on the user's authority over contextual workflow guidance.",
+            ),
+        ]
+    }
+
+    fn default_values() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("plugin_contributions".into(), "true".into()),
+            ("user_authority".into(), "true".into()),
+        ])
+    }
+}
+
+impl crate::ConfigDocSchema for HarnessContextOverride {
+    fn section_name() -> &'static str {
+        "harness.context.instances"
+    }
+
+    fn section_description() -> &'static str {
+        "Per-instance harness context overrides."
+    }
+
+    fn field_docs() -> Vec<crate::FieldDoc> {
+        vec![
+            crate::config_field("mode", "string", "Optional mode override: append or off."),
+            crate::config_field("text", "string", "Optional replacement for the extra text."),
+            crate::config_field(
+                "plugin_contributions",
+                "bool",
+                "Optional override for plugin-contributed sections.",
+            ),
+            crate::config_field(
+                "user_authority",
+                "bool",
+                "Optional override for the user-authority section.",
+            ),
+        ]
+    }
+
+    fn default_values() -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+}
+
+impl crate::ConfigDocSchema for HarnessContextConfig {
+    fn section_name() -> &'static str {
+        "harness.context"
+    }
+
+    fn section_description() -> &'static str {
+        "Bcode instructions delivered to managed harnesses next to their own system prompts."
+    }
+
+    fn field_docs() -> Vec<crate::FieldDoc> {
+        vec![
+            crate::config_field(
+                "mode",
+                "string",
+                "append (default) delivers the enabled sections; off delivers nothing.",
+            ),
+            crate::schema_section_doc::<HarnessContextSections>(
+                "sections",
+                "Bcode sections delivered to managed harnesses.",
+            ),
+            crate::config_field(
+                "text",
+                "string",
+                "Extra instructions appended after the sections.",
+            ),
+            crate::config_field(
+                "max_chars",
+                "integer",
+                "Most characters delivered; sections that would exceed it are left out whole.",
+            ),
+            crate::dynamic_map_section_doc::<HarnessContextOverride>(
+                "instances",
+                "Per-instance overrides keyed by managed harness instance_id.",
+                "<instance-id>",
+            ),
+        ]
+    }
+
+    fn default_values() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("mode".into(), "append".into()),
+            ("text".into(), String::new()),
+            (
+                "max_chars".into(),
+                DEFAULT_HARNESS_CONTEXT_MAX_CHARS.to_string(),
+            ),
+        ])
+    }
 }
 
 impl crate::ConfigDocSchema for HarnessToolExposureOverride {
@@ -214,10 +457,16 @@ impl crate::ConfigDocSchema for HarnessConfig {
     }
 
     fn field_docs() -> Vec<crate::FieldDoc> {
-        vec![crate::schema_section_doc::<HarnessToolsConfig>(
-            "tools",
-            "Managed-tool bridge exposure policy for external harnesses.",
-        )]
+        vec![
+            crate::schema_section_doc::<HarnessToolsConfig>(
+                "tools",
+                "Managed-tool bridge exposure policy for external harnesses.",
+            ),
+            crate::schema_section_doc::<HarnessContextConfig>(
+                "context",
+                "Bcode instructions delivered to managed harnesses next to their own system prompts.",
+            ),
+        ]
     }
 
     fn default_values() -> BTreeMap<String, String> {
@@ -243,6 +492,44 @@ mod tests {
         assert!(config.harness.tools.include.is_empty());
         assert!(config.harness.tools.exclude.is_empty());
         assert!(config.harness.tools.instances.is_empty());
+    }
+
+    #[test]
+    fn harness_context_defaults_and_instance_overrides() {
+        let config: crate::BcodeConfig = toml::from_str("").expect("empty config parses");
+        let effective = config.harness.context.effective_for_instance("claude-code");
+        assert_eq!(effective.mode, HarnessContextMode::Append);
+        assert!(effective.sections.plugin_contributions);
+        assert!(effective.sections.user_authority);
+        assert_eq!(effective.max_chars, DEFAULT_HARNESS_CONTEXT_MAX_CHARS);
+
+        let config: crate::BcodeConfig = toml::from_str(
+            r#"
+            [harness.context]
+            text = "global"
+            [harness.context.sections]
+            user_authority = false
+            [harness.context.instances.codex]
+            mode = "off"
+            [harness.context.instances.claude-code]
+            text = "claude only"
+            user_authority = true
+            "#,
+        )
+        .expect("harness context parses");
+        let codex = config.harness.context.effective_for_instance("codex");
+        assert_eq!(codex.mode, HarnessContextMode::Off);
+        assert_eq!(codex.text, "global");
+        assert!(!codex.sections.user_authority);
+        let claude = config.harness.context.effective_for_instance("claude-code");
+        assert_eq!(claude.mode, HarnessContextMode::Append);
+        assert_eq!(claude.text, "claude only");
+        assert!(claude.sections.user_authority);
+        assert!(claude.sections.plugin_contributions);
+        assert!(
+            toml::from_str::<crate::BcodeConfig>("[harness.context]\nmode = \"sometimes\"")
+                .is_err()
+        );
     }
 
     #[test]

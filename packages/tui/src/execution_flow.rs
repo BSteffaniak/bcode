@@ -60,6 +60,7 @@ pub fn managed_start_call(
             request_id: open_id.clone(),
             instance,
             kind: bcode_harness_models::HarnessRequestKind::Open(HarnessOpenRequest {
+                context: None,
                 open_id,
                 session_id: session_id.to_string(),
                 generation: 1,

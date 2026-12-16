@@ -309,6 +309,7 @@ fn instance_and_native_binding_cannot_be_substituted() {
 
 fn assistance_open() -> HarnessOpenRequest {
     HarnessOpenRequest {
+        context: None,
         open_id: "open".into(),
         session_id: "child".into(),
         generation: 7,
@@ -494,4 +495,35 @@ fn page_transferring_nothing_may_omit_retention_after_an_acknowledged_predecesso
         page(Vec::new(), Some(retained("other", &[]))).validate_for(&request),
         Err(HarnessContractError::WrongOwner)
     );
+}
+
+#[test]
+fn open_context_is_optional_bounded_and_absent_from_the_wire_when_unset() {
+    let mut open = assistance_open();
+    open.parent_assistance = None;
+    assert!(open.validate().is_ok());
+    assert!(
+        serde_json::to_value(&open)
+            .unwrap()
+            .get("context")
+            .is_none()
+    );
+
+    open.context = Some(HarnessContext {
+        text: "Use pages for diagrams.".into(),
+    });
+    assert!(open.validate().is_ok());
+    let wire = serde_json::to_value(&open).unwrap();
+    assert_eq!(wire["context"]["text"], "Use pages for diagrams.");
+    assert_eq!(
+        serde_json::from_value::<HarnessOpenRequest>(wire).unwrap(),
+        open
+    );
+
+    open.context = Some(HarnessContext { text: "  ".into() });
+    assert_eq!(open.validate(), Err(HarnessContractError::InvalidShape));
+    open.context = Some(HarnessContext {
+        text: "x".repeat(MAX_HARNESS_TEXT_BYTES + 1),
+    });
+    assert_eq!(open.validate(), Err(HarnessContractError::BoundsExceeded));
 }

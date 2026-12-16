@@ -24674,7 +24674,7 @@ async fn prepare_static_model_turn_context_inner(
                 .and_then(|context| context.enabled_tools.clone())
                 .unwrap_or(available_tool_names),
         );
-        prompt_contributions::collect(state, session_id, &agent_id, offered).await
+        prompt_contributions::collect(state, session_id, &agent_id, offered, None).await
     } else {
         None
     };

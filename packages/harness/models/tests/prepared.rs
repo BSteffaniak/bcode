@@ -42,6 +42,7 @@ fn request(kind: HarnessRequestKind) -> HarnessRequest {
 }
 fn open() -> HarnessOpenRequest {
     HarnessOpenRequest {
+        context: None,
         open_id: "open".into(),
         session_id: "child".into(),
         generation: 7,

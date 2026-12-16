@@ -1741,6 +1741,7 @@ fn native_conversation_stream_projects_native_items_without_lifecycle_noise() {
     };
     let open = Fixture::request(
         ExternalHarnessRequestKind::Open(bcode_harness_models::HarnessOpenRequest {
+            context: None,
             open_id: "open-1".into(),
             session_id: session.clone(),
             generation: GENERATION,
@@ -1952,6 +1953,7 @@ fn native_conversation_stream_projects_native_items_without_lifecycle_noise() {
     let session_id = fixture.session_id;
     let resume = Fixture::request(
         ExternalHarnessRequestKind::Open(bcode_harness_models::HarnessOpenRequest {
+            context: None,
             open_id: "recover-1".into(),
             session_id: session,
             generation: RECOVERED,
@@ -2237,6 +2239,7 @@ fn selected_open(fixture: &mut Fixture, effective_model_id: Option<&str>) -> [Se
             instance: instance(),
             kind: bcode_harness_models::HarnessModelsRequestKind::OpenSelected {
                 open: Box::new(bcode_harness_models::HarnessOpenRequest {
+                    context: None,
                     open_id: "open-1".into(),
                     session_id: fixture.session_id.to_string(),
                     generation: GENERATION,

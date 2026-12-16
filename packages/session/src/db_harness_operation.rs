@@ -5674,6 +5674,7 @@ mod migration_key_tests {
                     instance,
                     kind: bcode_harness_models::HarnessRequestKind::Open(
                         bcode_harness_models::HarnessOpenRequest {
+                            context: None,
                             open_id: "recover".into(),
                             session_id: next.session_id.to_string(),
                             generation: 2,
@@ -5764,6 +5765,7 @@ mod migration_key_tests {
             instance: recovery_test_instance(),
             kind: bcode_harness_models::HarnessModelsRequestKind::OpenSelected {
                 open: Box::new(bcode_harness_models::HarnessOpenRequest {
+                    context: None,
                     open_id: "selected-open".into(),
                     session_id: owner.session_id.to_string(),
                     generation: owner.generation,
@@ -5881,6 +5883,7 @@ mod migration_key_tests {
             instance: request.instance.clone(),
             kind: bcode_harness_models::HarnessRequestKind::Open(
                 bcode_harness_models::HarnessOpenRequest {
+                    context: None,
                     open_id: "legacy-open".into(),
                     ..retained.open().unwrap().clone()
                 },

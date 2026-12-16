@@ -290,6 +290,7 @@ impl Session {
                 instance: instance(),
                 kind: bcode_harness_models::HarnessModelsRequestKind::OpenSelected {
                     open: Box::new(bcode_harness_models::HarnessOpenRequest {
+                        context: None,
                         open_id: "open-1".into(),
                         session_id: self.id.to_string(),
                         generation: GENERATION,

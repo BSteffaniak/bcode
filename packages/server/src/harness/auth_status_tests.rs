@@ -120,6 +120,7 @@ async fn retained_status_fixture(
         request_id: "fixture-open".into(),
         instance: instance.clone(),
         kind: HarnessRequestKind::Open(HarnessOpenRequest {
+            context: None,
             open_id: "fixture-open".into(),
             session_id: session.id.to_string(),
             generation: 1,

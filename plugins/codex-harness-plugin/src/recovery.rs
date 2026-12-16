@@ -200,6 +200,7 @@ mod tests {
 
     fn open(generation: u64, thread: &str, version: &str) -> HarnessOpenRequest {
         HarnessOpenRequest {
+            context: None,
             open_id: "resume-open".into(),
             session_id: "session".into(),
             generation,

@@ -2656,7 +2656,7 @@ library = "libtest_wait_second.dylib"
         }
         let state = Arc::new(real_composer_state(&temp.path().join("sessions"), true));
         for _ in 0..2 {
-            let response = search_real_composer(&state, &root).await.unwrap();
+            let response = Box::pin(search_real_composer(&state, &root)).await.unwrap();
             let snapshot: ComposerSnapshot = serde_json::from_slice(&response.payload).unwrap();
             assert_eq!(snapshot.state, ComposerSnapshotState::Truncated);
             assert!(
@@ -2714,7 +2714,7 @@ library = "libtest_wait_second.dylib"
         stage_fixture_paths(&root, &[".gitignore", "文件 space.rs"]);
         let root = root.canonicalize().unwrap();
         let state = Arc::new(real_composer_state(&temp.path().join("sessions"), true));
-        let response = search_real_composer(&state, &root).await.unwrap();
+        let response = Box::pin(search_real_composer(&state, &root)).await.unwrap();
         assert!(response.error.is_none(), "{:?}", response.error);
         let snapshot: ComposerSnapshot = serde_json::from_slice(&response.payload).unwrap();
         if snapshot.state != ComposerSnapshotState::Ready {
@@ -2754,7 +2754,7 @@ library = "libtest_wait_second.dylib"
             &temp.path().join("disabled-sessions"),
             false,
         ));
-        let result = search_real_composer(&disabled, &root).await;
+        let result = Box::pin(search_real_composer(&disabled, &root)).await;
         drop(disabled);
         assert!(result.is_err());
     }

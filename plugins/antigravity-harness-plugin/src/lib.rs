@@ -1274,6 +1274,7 @@ mod tests {
 
     fn open_request(generation: u64) -> HarnessOpenRequest {
         HarnessOpenRequest {
+            context: None,
             open_id: format!("open-{generation}"),
             session_id: "session".into(),
             generation,
