@@ -13,6 +13,7 @@ mod account_lifecycle;
 pub(crate) mod account_routing;
 pub(crate) mod artifact_operations;
 mod auxiliary_generation;
+mod background_jobs;
 mod bcode_cli;
 mod child_outcome_notifications;
 mod external_auth;
@@ -373,6 +374,8 @@ pub struct ServerState {
     managed_sessions: std::sync::OnceLock<Arc<dyn harness_dispatch::ManagedSessionBackend>>,
     managed_auth: tokio::sync::OnceCell<harness_auth::HarnessAuthService>,
     harness_configuration_views: harness::configuration_views::ConfigurationViews,
+    /// Plugin-owned background jobs this daemon follows for exit notifications.
+    background_jobs: background_jobs::BackgroundJobs,
     // Ephemeral native-login handoff claims, boot-scoped like the auth registry. They are
     // never durable execution/session state and are never cleared by frontend disconnect.
     managed_auth_handoffs: Mutex<BTreeMap<u64, String>>,
@@ -1696,6 +1699,7 @@ impl ServerState {
             managed_auth: tokio::sync::OnceCell::new(),
             harness_configuration_views: harness::configuration_views::ConfigurationViews::default(
             ),
+            background_jobs: background_jobs::BackgroundJobs::default(),
             managed_auth_handoffs: Mutex::new(BTreeMap::new()),
             sessions,
             storage_worker: storage_maintenance_worker::StorageMaintenanceWorker::default(),
@@ -2488,6 +2492,13 @@ impl ServerState {
         if active_runtime_work > 0 {
             return Some(format!(
                 "daemon has {active_runtime_work} active runtime work item(s); refusing idle-only stop"
+            ));
+        }
+        // A followed background job reports its exit to its session; stopping would kill it.
+        let background_jobs = self.background_jobs.active_count();
+        if background_jobs > 0 {
+            return Some(format!(
+                "daemon has {background_jobs} running background job(s); refusing idle-only stop"
             ));
         }
         // Idle managed sessions remain recoverable after a clean stop; live native turns and
@@ -31715,6 +31726,20 @@ async fn resolve_server_plugin_bridge_request(
             ServiceBridgeResponse::Service(
                 native_delegation::invocation(state, caller, request).await,
             )
+        }
+        ServiceBridgeRequest::InvokeService(request)
+            if request.interface_id == bcode_plugin_sdk::background_job::HOST_INTERFACE_ID =>
+        {
+            let resolution = if request.invocation_id != call.id
+                || request.route_id.is_some()
+                || request.operation != bcode_plugin_sdk::background_job::OP_REGISTER
+                || cancel_state.is_cancelled()
+            {
+                ToolInvocationServiceResolution::Cancelled
+            } else {
+                background_jobs::register(state, session_id, plugin_id, &request)
+            };
+            ServiceBridgeResponse::Service(resolution)
         }
         ServiceBridgeRequest::InvokeService(request)
             if request.interface_id == bcode_tool::PROCESS_ADMISSION_INTERFACE_ID

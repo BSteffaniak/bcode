@@ -2230,6 +2230,8 @@ pub async fn delete(
         .session_catalog
         .remove_native_session(session_id)
         .await;
+    // Ending a session terminates the background jobs it started, before their logs go.
+    super::background_jobs::end_session(state, session_id).await;
     if let Err(error) = super::session_artifact_dir(state, session_id).and_then(|root| {
         super::remove_session_artifact_dir(&root).map_err(|error| error.to_string())
     }) {
