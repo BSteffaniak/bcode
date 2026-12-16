@@ -2475,6 +2475,20 @@ pub mod session_feed;
 pub use account_lifecycle::AccountLifecycleClient;
 pub use presence::DaemonPresence;
 
+/// A process-wide step run after every verified daemon connection, before it is
+/// used ([`set_verified_connection_hook`]).
+static VERIFIED_CONNECTION_HOOK: std::sync::OnceLock<fn() -> Result<(), String>> =
+    std::sync::OnceLock::new();
+
+/// Run `hook` after each verified daemon connection, before the connection is used.
+///
+/// A hook error fails the connection with its message. The Bcode CLI pins its exact
+/// executable image here, so a process pins it only once it actually reaches a daemon
+/// (or starts one), never before validating its own arguments. The first hook set wins.
+pub fn set_verified_connection_hook(hook: fn() -> Result<(), String>) {
+    let _ = VERIFIED_CONNECTION_HOOK.set(hook);
+}
+
 /// Client configured for a local Bcode server endpoint.
 #[derive(Debug, Clone)]
 pub struct BcodeClient {
@@ -6996,6 +7010,11 @@ impl BcodeClient {
         let started = std::time::Instant::now();
         let result =
             tokio::time::timeout(self.connect_timeout, self.connect_once(client_name)).await;
+        if matches!(&result, Ok(Ok(_)))
+            && let Some(hook) = VERIFIED_CONNECTION_HOOK.get()
+        {
+            hook().map_err(|message| ClientError::IncompatibleDaemon { message })?;
+        }
         if matches!(&result, Ok(Ok(_))) {
             phase.finish();
         } else {

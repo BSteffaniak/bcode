@@ -435,8 +435,14 @@ pub async fn run_with_selected_cli(
         )?;
     }
     let _state_location = state_location_from_matches(&matches)?;
-    // Clients need their exact image for reconnect even when no daemon is started.
-    bcode_daemon_lifecycle::pinned_bcode_executable()?;
+    // Clients need their exact image for reconnect, pinned once they reach a daemon
+    // (daemon starts pin it themselves). Pinning here would make argument and request
+    // validation depend on the state directory's health.
+    bcode_client::set_verified_connection_hook(|| {
+        bcode_daemon_lifecycle::pinned_bcode_executable()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    });
     initialize_startup_reports(&matches, process_started)?;
     record_early_startup([
         process_started,
