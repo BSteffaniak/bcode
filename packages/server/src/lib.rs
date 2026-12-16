@@ -54259,6 +54259,10 @@ interface_id = "tool/v1"
 name = "Shell Workflow Step"
 interface_id = "bcode.workflow-step/v1"
 
+[[services]]
+name = "Shell Background Jobs"
+interface_id = "bcode.background-job/v1"
+
 [[event_subscriptions]]
 topic = "example.subscribed"
 delivery = "barrier"
@@ -54426,7 +54430,14 @@ library = "libbcode_shell_plugin.dylib"
             bcode_tool::contract::client::ListToolsEndpoint,
         >(&direct.clone().into())
         .expect("typed tool inventory");
-        assert_eq!(tools.tools.len(), 1);
+        assert_eq!(
+            tools
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["shell.run", "shell.job"]
+        );
         let explicit = Box::pin(plugin_operations::invoke_service(
             state,
             "bcode.shell",
