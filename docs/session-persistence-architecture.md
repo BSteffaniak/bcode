@@ -16,8 +16,22 @@ configuration. A missing fingerprint on an exact account requires reselection. N
 backfill is needed. The digest covers only values that differ from the build's defaults, so a
 rebuilt daemon verifies an unchanged configuration even when the build added, removed or
 re-defaulted fields the configuration never set; a digest recorded by the earlier full-field
-form still verifies a configuration this build serializes identically. A changed configuration,
-account, provider or model still requires reselection. A recovery recipe retains an exact account by its secret-free reference
+form still verifies a configuration this build serializes identically. A changed account,
+provider or model still requires reselection.
+
+A changed configuration alone is refreshed at submission admission. When an interactive
+submission's caller has an explicit effective configuration, the latest selection is an explicit
+user choice whose fingerprint no longer verifies, and the selection the submission would run is
+still the recorded provider, model, account and external connection, admission records a new
+checked `model_changed` for that same selection with the current fingerprint before accepting the
+submission. The refresh goes through the manual set-model path, so it applies the same account,
+connection and skill-policy checks and the same revision CAS; any failure leaves the binding
+untouched and the turn reports the reselect error as before. Because the refresh precedes the
+acceptance, the turn's check that the binding precedes its trigger still holds. A successful
+refresh appends a presentation-only `plugin_status_note` (source `bcode.model-selection`, note
+`execution-binding-refreshed`) saying the binding was refreshed because the configuration
+changed. Recovery-only paths, host-produced follow-ups, a selection naming the automatic provider
+or default model, and a caller without an explicit configuration never refresh. A recovery recipe retains an exact account by its secret-free reference
 (see "Queued input after daemon loss"); replay resolves that same account again and never
 substitutes another account, profile or pool.
 

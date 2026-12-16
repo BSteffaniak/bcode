@@ -12338,6 +12338,63 @@ async fn pending_submissions_page(
     })
 }
 
+/// The selection an interactive submission is admitted with.
+///
+/// An unchanged selection whose execution binding no longer verifies against the submitting
+/// client's configuration is refreshed first, so the refreshed binding precedes acceptance and
+/// therefore the event that triggers the submission's turn.
+async fn admission_model_selection(
+    state: &ServerState,
+    session_id: SessionId,
+    runtime_context: Option<ClientRuntimeContext>,
+    execution: &TurnExecutionOptions,
+) -> SessionModelSelection {
+    provider_accounts::refresh_stale_execution_binding(
+        state,
+        session_id,
+        runtime_context.as_ref(),
+        execution,
+    )
+    .await;
+    let mut selection =
+        session_model_selection_with_runtime_context(state, session_id, runtime_context).await;
+    apply_turn_model_selection(&mut selection, execution);
+    selection
+}
+
+/// The recovery descriptor an interactive submission is accepted with.
+///
+/// The submitting client's effective configuration is validated even when no descriptor is
+/// captured.
+///
+/// # Errors
+/// Returns an error when the runtime context's effective configuration is invalid or missing
+/// although it carries configuration provenance.
+async fn admission_execution_descriptor(
+    state: &ServerState,
+    session_id: SessionId,
+    selection: &SessionModelSelection,
+    runtime_context: Option<&ClientRuntimeContext>,
+    admission: &bcode_session_models::TurnAdmissionMetadata,
+) -> Result<Option<bcode_session_models::SubmissionExecutionDescriptor>, bcode_session::SessionError>
+{
+    let config = submission_admission_config(state, runtime_context)?;
+    // Request-only context lives in daemon memory, so a recovery descriptor could not
+    // reproduce the turn.
+    if admission.context.request_only_handle.is_some() {
+        return Ok(None);
+    }
+    Ok(capture_submission_execution_descriptor(
+        state,
+        session_id,
+        selection,
+        &config,
+        &admission.execution,
+        runtime_context.and_then(|context| context.config_launch.as_deref()),
+    )
+    .await)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_prompt_submission(
     state: &Arc<ServerState>,
@@ -12448,26 +12505,21 @@ async fn enqueue_prompt_submission_inner(
         )
         .await?;
     let runtime_context = state.client_runtime_context(client_id).await;
-    let mut requested_selection =
-        session_model_selection_with_runtime_context(state, session_id, runtime_context.clone())
-            .await;
-    apply_turn_model_selection(&mut requested_selection, &admission.execution);
-    let config = submission_admission_config(state, runtime_context.as_ref())?;
-    let execution_descriptor = if admission.context.request_only_handle.is_some() {
-        None
-    } else {
-        capture_submission_execution_descriptor(
-            state,
-            session_id,
-            &requested_selection,
-            &config,
-            &admission.execution,
-            runtime_context
-                .as_ref()
-                .and_then(|context| context.config_launch.as_deref()),
-        )
-        .await
-    };
+    let requested_selection = Box::pin(admission_model_selection(
+        state,
+        session_id,
+        runtime_context.clone(),
+        &admission.execution,
+    ))
+    .await;
+    let execution_descriptor = Box::pin(admission_execution_descriptor(
+        state,
+        session_id,
+        &requested_selection,
+        runtime_context.as_ref(),
+        &admission,
+    ))
+    .await?;
     let handle = live_submission_runtime(state, session_id).await;
     let admission_lock = turn_admission_lock(state, session_id).await;
     let admission_guard = admission_lock.lock().await;
@@ -12665,32 +12717,26 @@ async fn admit_turn_inner(
     if let Some(agent) = &admission.execution.agent_profile {
         ensure_agent_profile_available(state, agent).await?;
     }
-    let mut selection = observe_turn_admission_phase(
+    let selection = observe_turn_admission_phase(
         state,
         &diagnostic_labels,
         "model.admission.model_context",
-        session_model_selection_with_runtime_context(state, session_id, runtime_context.clone()),
-    )
-    .await;
-    apply_turn_model_selection(&mut selection, &admission.execution);
-    let config = submission_admission_config(state, runtime_context.as_ref())?;
-    // Request-only context lives in daemon memory, so a recovery descriptor could not
-    // reproduce the turn.
-    let descriptor = if admission.context.request_only_handle.is_some() {
-        None
-    } else {
-        capture_submission_execution_descriptor(
+        admission_model_selection(
             state,
             session_id,
-            &selection,
-            &config,
+            runtime_context.clone(),
             &admission.execution,
-            runtime_context
-                .as_ref()
-                .and_then(|context| context.config_launch.as_deref()),
-        )
-        .await
-    };
+        ),
+    )
+    .await;
+    let descriptor = Box::pin(admission_execution_descriptor(
+        state,
+        session_id,
+        &selection,
+        runtime_context.as_ref(),
+        &admission,
+    ))
+    .await?;
     let (admission, events) = observe_turn_admission_result(
         state,
         &diagnostic_labels,

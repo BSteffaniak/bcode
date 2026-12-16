@@ -124,6 +124,115 @@ pub async fn authorized_turn_config(
     Ok(Some(config))
 }
 
+/// Source of the binding-refresh note in session history.
+const BINDING_REFRESH_NOTICE_SOURCE_ID: &str = "bcode.model-selection";
+/// Identifier of the binding-refresh note in session history.
+const BINDING_REFRESH_NOTICE_ID: &str = "execution-binding-refreshed";
+
+/// Re-record `session`'s execution binding for a submitting client whose configuration changed
+/// while the selection itself did not.
+///
+/// Admission calls this before the submission is accepted, so the refreshed binding precedes the
+/// event that triggers the turn. It acts only when all of these hold:
+///
+/// * the caller has an explicit effective configuration;
+/// * the latest model selection is an explicit user choice carrying an execution fingerprint
+///   that no longer verifies against that configuration;
+/// * it names an explicit provider and model, and the selection this submission would run (the
+///   session's current selection with the admission's model overrides) is that same provider,
+///   model, account and external connection;
+/// * the selected provider is loaded.
+///
+/// The refresh is an ordinary checked model change for the same selection with the current
+/// fingerprint: it applies every check a manual reselect applies (account and connection
+/// validity under the caller's configuration, skill model policy) and the revision CAS. Any
+/// failure leaves the binding untouched, so the turn reports the existing "reselect the model"
+/// error. A successful refresh records a presentation note so it is never silent.
+///
+/// Returns the new binding's revision when a refresh was recorded.
+pub async fn refresh_stale_execution_binding(
+    state: &ServerState,
+    session: SessionId,
+    runtime: Option<&crate::ClientRuntimeContext>,
+    execution: &bcode_session_models::TurnExecutionOptions,
+) -> Option<u64> {
+    let config = explicit_config(runtime).ok()?;
+    let revision = state.sessions.session_model_revision(session).await.ok()?;
+    if revision == 0 {
+        return None;
+    }
+    let event = state
+        .sessions
+        .session_events_range(session, revision, revision, 1)
+        .await
+        .ok()?
+        .pop()
+        .filter(|event| event.sequence == revision)?;
+    let bcode_session_models::SessionEventKind::ModelChanged {
+        provider,
+        model,
+        account_reference,
+        external_auth_binding,
+        selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
+        execution_fingerprint: Some(expected),
+    } = event.kind
+    else {
+        return None;
+    };
+    if bcode_config::recovery::execution_fingerprint_matches(&config, &expected).ok()? {
+        return None;
+    }
+    let bound_provider = crate::provider_to_selection(&provider)?;
+    let bound_model = crate::model_to_selection(&model)?;
+    if !crate::has_model_provider(state, Some(&bound_provider)) {
+        return None;
+    }
+    let mut current = crate::session_model_selection(state, session).await;
+    crate::apply_turn_model_selection(&mut current, execution);
+    if current.provider_plugin_id.as_deref() != Some(bound_provider.as_str())
+        || current.model_id.as_deref() != Some(bound_model.as_str())
+        || current.provider_context.account_reference != account_reference
+        || current.provider_context.external_auth_binding != external_auth_binding
+    {
+        return None;
+    }
+    let refreshed = match crate::session_operations::set_model_checked(
+        state,
+        session,
+        &config,
+        crate::session_operations::ModelChange {
+            provider_plugin_id: Some(provider),
+            model_id: model,
+            external_auth_binding,
+            account_reference,
+            expected_revision: revision,
+        },
+    )
+    .await
+    {
+        Ok(refreshed) => refreshed,
+        Err(error) => {
+            tracing::debug!(%error, "stale execution binding was not refreshed");
+            return None;
+        }
+    };
+    if let Err(error) = crate::session_operations::append_presentation_note(
+        state,
+        session,
+        BINDING_REFRESH_NOTICE_SOURCE_ID.to_owned(),
+        BINDING_REFRESH_NOTICE_ID.to_owned(),
+        format!(
+            "Model binding refreshed for {bound_provider} / {bound_model}: the configuration changed since the model was selected."
+        ),
+        bcode_command::CommandTextFormat::PlainText,
+    )
+    .await
+    {
+        tracing::warn!(%error, "execution binding refresh notice was not recorded");
+    }
+    Some(refreshed)
+}
+
 /// The caller that authorized a session's account-bound selection at one model revision.
 #[derive(Debug, Clone)]
 pub struct AuthorizedAccountCaller {

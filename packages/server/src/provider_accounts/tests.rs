@@ -1208,6 +1208,243 @@ async fn account_bindings_recorded_by_a_previous_build_survive_a_daemon_restart(
     drop(restarted);
 }
 
+/// A session bound to the `go` account under `recorded`, and the binding's revision.
+async fn bound_session(
+    root: &std::path::Path,
+    recorded: &bcode_config::BcodeConfig,
+) -> (std::sync::Arc<ServerState>, SessionId, u64) {
+    let sessions = bcode_session::SessionManager::default();
+    let session = sessions
+        .create_session(None, root.to_path_buf())
+        .await
+        .unwrap();
+    let state = std::sync::Arc::new(fixture_state(sessions, recorded.clone()));
+    set(
+        &state,
+        session.id,
+        recorded,
+        Some(PROVIDER.into()),
+        "glm-5".into(),
+        "go".into(),
+    )
+    .await
+    .unwrap();
+    let revision = state
+        .sessions
+        .session_model_revision(session.id)
+        .await
+        .unwrap();
+    (state, session.id, revision)
+}
+
+/// Admit one interactive submission from a client with `runtime`, returning its trigger event.
+async fn admit_from(
+    state: &std::sync::Arc<ServerState>,
+    session_id: SessionId,
+    runtime: Option<crate::ClientRuntimeContext>,
+    execution: bcode_session_models::TurnExecutionOptions,
+) -> bcode_session_models::SessionEvent {
+    let client = ClientId::new();
+    state.set_client_runtime_context(client, runtime).await;
+    let (_, trigger) = crate::admit_turn(
+        state,
+        session_id,
+        client,
+        "continue".into(),
+        bcode_session_models::TurnAdmissionMetadata {
+            execution,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    trigger.expect("accepted submission")
+}
+
+/// Whether the turn `trigger` starts passes the session's execution binding check.
+async fn turn_authorized(
+    state: &ServerState,
+    session_id: SessionId,
+    runtime: Option<&crate::ClientRuntimeContext>,
+    trigger: &bcode_session_models::SessionEvent,
+) -> Result<Option<bcode_config::BcodeConfig>, String> {
+    let mut selection =
+        crate::submission_bound_model_selection(state, session_id, trigger, runtime.cloned())
+            .await
+            .unwrap();
+    authorized_turn_config(state, session_id, runtime, &mut selection, trigger.sequence).await
+}
+
+async fn binding_refresh_notices(state: &ServerState, session_id: SessionId) -> Vec<String> {
+    state
+        .sessions
+        .session_events_range(session_id, 0, u64::MAX, 4096)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            bcode_session_models::SessionEventKind::PluginStatusNote {
+                plugin_id,
+                note_id,
+                text,
+                ..
+            } if plugin_id == BINDING_REFRESH_NOTICE_SOURCE_ID
+                && note_id == BINDING_REFRESH_NOTICE_ID =>
+            {
+                Some(text)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A configuration edit that leaves the selected provider, model and account intact refreshes
+/// the binding at admission, before acceptance, so the submitted turn runs and says why.
+#[tokio::test]
+async fn an_unchanged_selection_is_rebound_when_only_the_configuration_changed() {
+    let root = tempfile::tempdir().unwrap();
+    let recorded = config(root.path());
+    let (state, session_id, bound) = bound_session(root.path(), &recorded).await;
+    let mut edited = recorded.clone();
+    edited.auth.profiles.remove("work");
+    let current = bcode_config::recovery::execution_fingerprint(&edited).unwrap();
+    assert_ne!(
+        current,
+        bcode_config::recovery::execution_fingerprint(&recorded).unwrap()
+    );
+    let runtime = caller(&edited);
+    // Without the refresh, the edited configuration's turn would need a manual reselect.
+    let mut before = crate::session_model_selection(&state, session_id).await;
+    assert!(
+        authorized_turn_config(&state, session_id, Some(&runtime), &mut before, u64::MAX)
+            .await
+            .unwrap_err()
+            .contains("reselect the model")
+    );
+
+    let trigger = admit_from(
+        &state,
+        session_id,
+        Some(runtime.clone()),
+        bcode_session_models::TurnExecutionOptions::default(),
+    )
+    .await;
+
+    let refreshed = state
+        .sessions
+        .session_model_revision(session_id)
+        .await
+        .unwrap();
+    assert!(bound < refreshed && refreshed < trigger.sequence);
+    let event = state
+        .sessions
+        .session_events_range(session_id, refreshed, refreshed, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        event.kind,
+        bcode_session_models::SessionEventKind::ModelChanged {
+            provider: PROVIDER.into(),
+            model: "glm-5".into(),
+            selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
+            external_auth_binding: None,
+            account_reference: Some("go".into()),
+            execution_fingerprint: Some(current.clone()),
+        }
+    );
+    let authorized = turn_authorized(&state, session_id, Some(&runtime), &trigger)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        bcode_config::recovery::execution_fingerprint(&authorized).unwrap(),
+        current
+    );
+    let notices = binding_refresh_notices(&state, session_id).await;
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("glm-5"));
+    assert!(notices[0].contains("configuration changed"));
+
+    // A follow-up from the same configuration finds the binding current: nothing more is recorded.
+    admit_from(
+        &state,
+        session_id,
+        Some(runtime),
+        bcode_session_models::TurnExecutionOptions::default(),
+    )
+    .await;
+    assert_eq!(
+        state
+            .sessions
+            .session_model_revision(session_id)
+            .await
+            .unwrap(),
+        refreshed
+    );
+    assert_eq!(binding_refresh_notices(&state, session_id).await.len(), 1);
+}
+
+/// A changed model, a removed account and a caller without a verifiable configuration keep the
+/// existing reselect error: the binding and the session's history are left untouched.
+#[tokio::test]
+async fn changed_or_unverifiable_selections_are_not_rebound() {
+    let root = tempfile::tempdir().unwrap();
+    let recorded = config(root.path());
+    let (state, session_id, revision) = bound_session(root.path(), &recorded).await;
+    let mut edited = recorded.clone();
+    edited.auth.profiles.remove("work");
+    let mut without_account = recorded.clone();
+    without_account.auth.profiles.remove("go");
+    let other_model = bcode_session_models::TurnExecutionOptions {
+        model_id: Some("grok-4.7".into()),
+        ..Default::default()
+    };
+    let unchanged = bcode_session_models::TurnExecutionOptions::default;
+    let cases = [
+        (Some(caller(&edited)), other_model),
+        (Some(caller(&without_account)), unchanged()),
+        (Some(crate::ClientRuntimeContext::default()), unchanged()),
+        (None, unchanged()),
+    ];
+    for (runtime, execution) in cases {
+        let trigger = admit_from(&state, session_id, runtime.clone(), execution).await;
+        assert_eq!(
+            state
+                .sessions
+                .session_model_revision(session_id)
+                .await
+                .unwrap(),
+            revision
+        );
+        assert!(
+            turn_authorized(&state, session_id, runtime.as_ref(), &trigger)
+                .await
+                .is_err()
+        );
+    }
+    // The removed account reports the same reselect error a stale binding always has.
+    let runtime = caller(&without_account);
+    let trigger = admit_from(
+        &state,
+        session_id,
+        Some(runtime.clone()),
+        bcode_session_models::TurnExecutionOptions::default(),
+    )
+    .await;
+    assert!(
+        turn_authorized(&state, session_id, Some(&runtime), &trigger)
+            .await
+            .unwrap_err()
+            .contains("reselect the model")
+    );
+    assert_eq!(
+        binding_refresh_notices(&state, session_id).await,
+        Vec::<String>::new()
+    );
+}
+
 /// Descriptors written before accounts could be recorded still parse, without an account.
 #[test]
 fn descriptors_without_an_account_still_parse() {
