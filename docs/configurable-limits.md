@@ -32,6 +32,18 @@ This inventory classifies Bcode operational limits so hardcoded defaults do not 
 | `model.tool_output.context_chars` | Model context | 16,000 chars | Configurable bounded default | Bounds each tool result in model context, keeping its beginning and end. The omission notice names a retained complete copy when the tool saved one (shell `full_output_path`), the exact `filesystem.read` line range or `artifact.read` byte range to re-read, or otherwise asks for a narrower call. The shell plugin fits its own result to this budget, keeping head and tail of command output. Fixed rather than model-derived so historical projections stay stable across model switches. Also bounds optional-context selection. |
 | `model.tool_output.fallback_argument_chars` | Model context | 6,000 chars | Configurable bounded default | Bounds plain-text fallback for malformed or duplicate historical tool calls. |
 
+## Provider streaming limits
+
+`[model.streaming]` bounds each provider round on the host, for every provider:
+
+| Limit | Owner | Default | Classification | Behavior |
+| --- | --- | ---: | --- | --- |
+| `no_progress_warning_secs` | Model turn runtime | 30 s | Configurable bounded default | Shows a live warning, naming any tool call being assembled, after this long without provider progress (text, reasoning, or tool-call events; usage and metadata do not count). |
+| `no_progress_timeout_secs` | Model turn runtime | 300 s | Configurable bounded default | Cancels the provider request and retries it under the `[model.retry]` no-progress policy. |
+| `tool_argument_repetition_window_bytes` | Model turn runtime | 8 KiB | Configurable bounded default (0 disables) | Cancels the provider request when the trailing window of one streamed tool call's arguments is a single fragment repeated at least 8 times back to back. Every delta counts as progress, so without this check a model stuck in a repetition loop holds the turn until its output-token ceiling. The partial tool call is discarded without running and the round is retried once with a corrective instruction; a second repetition before a successful round ends the turn with a visible error. |
+
+A provider stream that closes without a terminal event is reported by the provider plugin as a retryable network error and retried under the host's transient policy.
+
 ## Native delegation limits
 
 `[plugins.config."bcode.harness".native]` (see [native delegation](native-delegation.md)):
