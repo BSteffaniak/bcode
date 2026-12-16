@@ -44,6 +44,9 @@ pub struct ShellRunArguments {
     pub rows: Option<u16>,
     #[serde(default)]
     pub format_commands: Option<bool>,
+    /// Run as a background job instead of in the foreground terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
 }
 
 impl ShellRunArguments {

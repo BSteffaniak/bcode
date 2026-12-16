@@ -15,6 +15,14 @@ description  = "Workflow step running a shell command in the run's directory"
 interface_id = "bcode.workflow-step/v1"
 name         = "Shell Workflow Step"
 
+# Background commands (`shell.run` with `background: true`): the host follows registered jobs
+# and asks for their exit notification, or terminates them when their session is deleted.
+[[services]]
+class        = "control"
+description  = "Report and terminate background shell commands the host follows for their sessions"
+interface_id = "bcode.background-job/v1"
+name         = "Shell Background Jobs"
+
 [[tool_presentations]]
 request_draft_schema         = "bcode.tool.request.shell.run"
 request_draft_schema_version = 1
@@ -55,6 +63,10 @@ surfaces           = ["tui"]
 [[presentation.tools]]
 target_fields = ["command"]
 tool_name     = "shell.run"
+
+[[presentation.tools]]
+target_fields = ["job_id"]
+tool_name     = "shell.job"
 
 [concurrency]
 type = "concurrent"

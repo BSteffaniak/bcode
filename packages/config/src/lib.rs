@@ -3690,6 +3690,10 @@ pub struct ShellToolConfig {
     /// credentials the host process holds that commands should not see.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_env: Vec<String>,
+    /// Limits of background commands (`shell.run` with `background: true`).
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub background: ShellToolBackgroundConfig,
 }
 
 impl Default for ShellToolConfig {
@@ -3700,8 +3704,47 @@ impl Default for ShellToolConfig {
             max_output_bytes: default_shell_max_output_bytes(),
             inline_output_bytes: default_shell_inline_output_bytes(),
             remove_env: Vec::new(),
+            background: ShellToolBackgroundConfig::default(),
         }
     }
+}
+
+/// Limits of background shell commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "background")]
+pub struct ShellToolBackgroundConfig {
+    /// Most background commands one session runs at once.
+    #[serde(default = "default_shell_background_max_jobs_per_session")]
+    pub max_jobs_per_session: usize,
+    /// Most background commands the daemon runs at once, across sessions.
+    #[serde(default = "default_shell_background_max_jobs")]
+    pub max_jobs: usize,
+    /// Bytes of output kept in a background command's log; later output is discarded and a
+    /// truncation note is written.
+    #[serde(default = "default_shell_background_max_log_bytes")]
+    pub max_log_bytes: u64,
+}
+
+impl Default for ShellToolBackgroundConfig {
+    fn default() -> Self {
+        Self {
+            max_jobs_per_session: default_shell_background_max_jobs_per_session(),
+            max_jobs: default_shell_background_max_jobs(),
+            max_log_bytes: default_shell_background_max_log_bytes(),
+        }
+    }
+}
+
+const fn default_shell_background_max_jobs_per_session() -> usize {
+    8
+}
+
+const fn default_shell_background_max_jobs() -> usize {
+    32
+}
+
+const fn default_shell_background_max_log_bytes() -> u64 {
+    64 * 1024 * 1024
 }
 
 const fn default_shell_max_output_bytes() -> usize {

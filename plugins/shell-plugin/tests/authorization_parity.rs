@@ -63,3 +63,63 @@ fn concurrent_entrypoint_produces_stable_authorization_facts() {
         assert_ne!(analysis.is_some(), analysis_error.is_some());
     }
 }
+
+fn prepare(tool_name: &str, arguments: serde_json::Value) -> ToolPreparationResponse {
+    let mut context = context("unused");
+    context.request =
+        bcode_plugin_sdk::tool_service::prepare_tool_request(ToolPreparationRequest {
+            invocation: ToolInvocationDescriptor {
+                invocation_id: "parity".to_owned(),
+                tool_name: tool_name.to_owned(),
+                arguments,
+            },
+            host_context: Vec::new(),
+        })
+        .unwrap();
+    bcode_plugin_sdk::decode_endpoint_response::<bcode_tool::contract::client::PrepareToolEndpoint>(
+        &ShellPlugin.invoke_service_concurrent(context),
+    )
+    .expect("shell preparation should decode")
+}
+
+#[test]
+fn background_commands_are_authorized_exactly_like_foreground_commands() {
+    for source in ["cargo test", "printf ok; rm generated", "if true; then"] {
+        let foreground = prepare("shell.run", serde_json::json!({"command": source}));
+        let background = prepare(
+            "shell.run",
+            serde_json::json!({"command": source, "background": true}),
+        );
+        assert_eq!(
+            foreground.authorization, background.authorization,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn shell_job_reads_need_no_permission_and_terminate_does() {
+    for (action, mutates) in [
+        ("status", false),
+        ("output", false),
+        ("wait", false),
+        ("terminate", true),
+    ] {
+        let prepared = prepare(
+            "shell.job",
+            serde_json::json!({"job_id": "job-1", "action": action}),
+        );
+        let metadata = tool_policy_authorization_metadata(&prepared.authorization, "shell.job")
+            .expect("authorization metadata should decode");
+        assert_eq!(metadata.requires_permission, mutates, "{action}");
+        assert_eq!(
+            metadata.operation,
+            if mutates {
+                ToolPolicyOperation::Mutating
+            } else {
+                ToolPolicyOperation::ReadOnly
+            },
+            "{action}"
+        );
+    }
+}

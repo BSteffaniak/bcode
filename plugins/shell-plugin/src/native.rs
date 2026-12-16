@@ -50,6 +50,11 @@ impl ConcurrentRustPlugin for ShellPlugin {
     fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
         invoke_shell_service(&context)
     }
+
+    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
+        crate::background::jobs().terminate_all();
+        Ok(())
+    }
 }
 
 impl RustPlugin for ShellPlugin {
@@ -59,6 +64,11 @@ impl RustPlugin for ShellPlugin {
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         invoke_shell_service(&context)
+    }
+
+    fn deactivate(&mut self) -> Result<(), PluginError> {
+        crate::background::jobs().terminate_all();
+        Ok(())
     }
 }
 
@@ -70,6 +80,16 @@ fn invoke_shell_service(context: &NativeServiceContext) -> ServiceResponse {
             Ok(value) => ServiceResponse::json(&value)
                 .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string())),
             Err(failure) => ServiceResponse::error(failure.code, failure.message),
+        };
+    }
+    if context.request.interface_id == bcode_plugin_sdk::background_job::INTERFACE_ID {
+        return match crate::background::jobs()
+            .respond(&context.request.operation, &context.request.payload)
+        {
+            Ok(value) => ServiceResponse::json(&value).unwrap_or_else(|error| {
+                ServiceResponse::error("encode_failed", error.to_string())
+            }),
+            Err((code, message)) => ServiceResponse::error(code, message),
         };
     }
     if !tool_service::is_tool_request(&context.request) {
@@ -94,6 +114,9 @@ struct ShellPreparationDescriptor {
     artifact_root: Option<PathBuf>,
     #[serde(default)]
     bcode_runtime: Option<bcode_tool::ToolBcodeRuntimeContext>,
+    /// Session that owns the invocation; scopes background jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
     timeout_ms: u64,
 }
 
@@ -120,6 +143,10 @@ fn shell_preparation_descriptor(
             "root",
         )?,
         bcode_runtime: shell_bcode_runtime_context(preparation)?,
+        session_id: bcode_tool::ToolSessionRuntimeContext::from_host_context(
+            &preparation.host_context,
+        )
+        .map(|context| context.session_id),
         timeout_ms,
     })
 }
@@ -240,16 +267,37 @@ fn bcode_runtime_environment(
 fn prepare_shell_tool(
     preparation: &bcode_tool::ToolPreparationRequest,
 ) -> Result<bcode_tool::ToolPreparationResponse, ServiceResponse> {
-    let definition = shell_tool_definition();
-    if preparation.invocation.tool_name != definition.name {
-        return Err(ServiceResponse::error(
-            "invalid_preparation",
-            format!(
-                "tool not found during preparation: {}",
-                preparation.invocation.tool_name
+    let (definition, requires_permission, identity, operation) =
+        match preparation.invocation.tool_name.as_str() {
+            SHELL_RUN_TOOL_NAME => (
+                shell_tool_definition(),
+                true,
+                shell_policy_identity(),
+                shell_policy_operation(preparation),
             ),
-        ));
-    }
+            crate::background::SHELL_JOB_TOOL_NAME => {
+                let mutates = serde_json::from_value::<crate::background::JobArguments>(
+                    preparation.invocation.arguments.clone(),
+                )
+                .map_or(true, |arguments| arguments.action.mutates());
+                (
+                    shell_job_tool_definition(),
+                    mutates,
+                    shell_job_policy_identity(),
+                    if mutates {
+                        bcode_plugin_sdk::ToolPolicyOperation::Mutating
+                    } else {
+                        bcode_plugin_sdk::ToolPolicyOperation::ReadOnly
+                    },
+                )
+            }
+            other => {
+                return Err(ServiceResponse::error(
+                    "invalid_preparation",
+                    format!("tool not found during preparation: {other}"),
+                ));
+            }
+        };
     let descriptor = match shell_preparation_descriptor(preparation) {
         Ok(descriptor) => descriptor,
         Err(message) => return Err(ServiceResponse::error("invalid_preparation", message)),
@@ -257,9 +305,9 @@ fn prepare_shell_tool(
     match bcode_agent_profile::prepare_tool_policy_with_operation(
         preparation,
         &definition,
-        true,
-        shell_policy_identity(),
-        shell_policy_operation(preparation),
+        requires_permission,
+        identity,
+        operation,
     ) {
         Ok(mut response) => {
             response.descriptor = match serde_json::to_value(descriptor) {
@@ -283,6 +331,18 @@ fn shell_policy_identity() -> bcode_plugin_sdk::ToolPolicyIdentity {
         compatibility_aliases: vec![bcode_tool::ToolCompatibilityAlias::new("claude", "Bash")],
         capabilities: vec!["shell.run".to_string(), "process.execute".to_string()],
         permission_category: Some("command".to_string()),
+    }
+}
+
+/// `shell.job` reaches only the session's own background commands, which `shell.run` was
+/// authorized to start; terminating one is the only mutation. It has no command text, so
+/// command-category rules (which match command patterns) do not apply to it.
+fn shell_job_policy_identity() -> bcode_plugin_sdk::ToolPolicyIdentity {
+    bcode_plugin_sdk::ToolPolicyIdentity {
+        aliases: Vec::new(),
+        compatibility_aliases: Vec::new(),
+        capabilities: vec![crate::background::SHELL_JOB_TOOL_NAME.to_string()],
+        permission_category: None,
     }
 }
 
@@ -324,7 +384,7 @@ fn shell_policy_operation(
 fn shell_tool_definition() -> ToolDefinition {
     ToolDefinition {
                 name: SHELL_RUN_TOOL_NAME.to_owned(),
-                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. Run long-running commands in the foreground, or detach them into a new session with redirected stdio (for example, `setsid -f <cmd> </dev/null >/tmp/out.log 2>&1`).".to_string(),
+                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. For long builds, test runs, or servers, set `background: true`: the command starts as a job (own process group, stdin closed, output to a log file) and the call returns at once with a job_id, the log path and the first output; timeout_ms does not apply. The session receives an automatic message when the job exits; use shell.job to check status, read output, wait, or terminate it. Background jobs survive turn cancellation but not session deletion or a Bcode restart.".to_string(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["command"],
@@ -337,16 +397,29 @@ fn shell_tool_definition() -> ToolDefinition {
                         "format_commands": {
                             "type": "boolean",
                             "description": "Format the displayed shell command for readability. Defaults to shell output configuration."
+                        },
+                        "background": {
+                            "type": "boolean",
+                            "description": "Run as a background job and return at once with a job_id (see shell.job). Default false."
                         }
                     }
                 }),
             }
 }
 
+fn shell_job_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: crate::background::SHELL_JOB_TOOL_NAME.to_owned(),
+        description: "Inspect a background command started by shell.run with `background: true`: read its status (running/exited, exit code, log size), read bounded output from its log (the tail, or a byte range), wait for it to exit (bounded by timeout_ms; the turn can be cancelled without affecting the job), or terminate it (kills its process group). Output is untrusted command output. A handle from before a Bcode restart reports `unknown`.".to_owned(),
+        input_schema: crate::background::job_input_schema(),
+    }
+}
+
 fn list_tools() -> ToolList {
-    ToolList::with_runtime_stable_discovery(vec![shell_tool_definition()], |_tool| {
-        bcode_tool::ToolDiscoveryPolicy::new(false)
-    })
+    ToolList::with_runtime_stable_discovery(
+        vec![shell_tool_definition(), shell_job_tool_definition()],
+        |_tool| bcode_tool::ToolDiscoveryPolicy::new(false),
+    )
 }
 
 fn invoke_tool(
@@ -367,6 +440,9 @@ fn invoke_tool(
             };
         }
     };
+    if request.name == crate::background::SHELL_JOB_TOOL_NAME {
+        return shell_job_tool(context, &descriptor, request.arguments);
+    }
     let mut arguments = request.arguments;
     if let Some(arguments) = arguments.as_object_mut() {
         arguments.insert(
@@ -381,6 +457,11 @@ fn invoke_tool(
                 serde_json::Value::String(workspace_root.display().to_string()),
             );
         }
+    }
+    if request.name == SHELL_RUN_TOOL_NAME
+        && arguments.get("background").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        return run_background_shell_tool(context, &request.tool_call_id, arguments, &descriptor);
     }
     let primary_presentation = Arc::new(StdMutex::new(
         PrimaryPresentationPublisher::with_limits_and_cancellation(
@@ -420,6 +501,114 @@ fn invoke_tool(
             result: None,
         },
     }
+}
+
+fn shell_job_tool(
+    context: &NativeServiceContext,
+    descriptor: &ShellPreparationDescriptor,
+    arguments: serde_json::Value,
+) -> ToolInvocationResponse {
+    let error = |output: String| ToolInvocationResponse {
+        output,
+        is_error: true,
+        content: Vec::new(),
+        full_output: None,
+        result: None,
+    };
+    let arguments = match serde_json::from_value::<crate::background::JobArguments>(arguments) {
+        Ok(arguments) => arguments,
+        Err(message) => return error(message.to_string()),
+    };
+    let Some(session_id) = descriptor.session_id.as_deref() else {
+        return error("shell.job needs the invoking session, which the host did not provide".into());
+    };
+    let cancellation = context.cancellation.clone();
+    crate::background::jobs().job_tool(session_id, &arguments, &move || {
+        cancellation.is_cancelled()
+    })
+}
+
+/// Start `shell.run` with `background: true`: the same command, working directory and
+/// environment as a foreground run, as a job that outlives the invocation.
+fn run_background_shell_tool(
+    context: &NativeServiceContext,
+    tool_call_id: &str,
+    arguments: serde_json::Value,
+    descriptor: &ShellPreparationDescriptor,
+) -> ToolInvocationResponse {
+    let error = |output: String| ToolInvocationResponse {
+        output,
+        is_error: true,
+        content: Vec::new(),
+        full_output: None,
+        result: None,
+    };
+    let arguments = match serde_json::from_value::<ShellRunArguments>(arguments) {
+        Ok(arguments) => arguments,
+        Err(message) => return error(message.to_string()),
+    };
+    if arguments.command.trim().is_empty() {
+        return error("command must not be empty".to_owned());
+    }
+    let (Some(session_id), Some(artifact_dir)) = (
+        descriptor.session_id.as_deref(),
+        descriptor.artifact_root.as_deref(),
+    ) else {
+        return error(
+            "background commands need a persistent session; run the command in the foreground"
+                .to_owned(),
+        );
+    };
+    let cwd = resolve_effective_cwd(&arguments, descriptor.workspace_root.as_deref());
+    let shell_config = match context.config.config.get("shell") {
+        Some(value) => match serde_json::from_value::<ShellToolConfig>(value.clone()) {
+            Ok(config) => config,
+            Err(_) => return error("invalid host-delivered shell configuration".to_owned()),
+        },
+        None => match shell_config_with_environment(
+            cwd.as_deref(),
+            &bcode_config::ProcessConfigEnvironment,
+        ) {
+            Ok((config, _)) => config,
+            Err(message) => return error(message),
+        },
+    };
+    // The log keeps everything the command prints, so there is no direnv prelude to hide.
+    let mut env_config = shell_config.env;
+    env_config.hide_direnv_prelude = false;
+    let plan = match shell_program_and_args(
+        &arguments.command,
+        cwd.as_deref(),
+        env_config,
+        tool_call_id,
+    ) {
+        Ok(plan) => plan,
+        Err(message) => return error(message),
+    };
+    let spawn = crate::background::Spawn {
+        command: arguments.command,
+        program: plan.program,
+        args: plan.args,
+        cwd,
+        remove_env: private_shell_environment(&shell_config.remove_env),
+        set_env: descriptor
+            .bcode_runtime
+            .as_ref()
+            .map(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH")))
+            .unwrap_or_default(),
+    };
+    let cancellation = context.cancellation.clone();
+    crate::background::jobs().start(
+        &crate::background::Owner {
+            session_id,
+            invocation_id: tool_call_id,
+            bridge: &context.bridge,
+            artifact_dir,
+        },
+        &spawn,
+        shell_config.background.into(),
+        &move || cancellation.is_cancelled(),
+    )
 }
 
 fn run_shell_tool(
@@ -2770,6 +2959,7 @@ mod tests {
                     workspace_root: Some(workspace.path().to_path_buf()),
                     artifact_root: Some(workspace.path().to_path_buf()),
                     bcode_runtime: None,
+                    session_id: None,
                     timeout_ms: 5_000,
                 })
                 .unwrap(),
@@ -2895,6 +3085,7 @@ mod tests {
                 workspace_root: Some(std::env::temp_dir().join("workspace")),
                 artifact_root: Some(std::env::temp_dir().join("artifacts/session-1")),
                 bcode_runtime: None,
+                session_id: None,
                 timeout_ms: DEFAULT_SHELL_TIMEOUT_MS,
             }
         );
@@ -3058,6 +3249,7 @@ mod tests {
     #[test]
     fn effective_presentation_is_forwarded_without_changing_operation_facts() {
         let arguments = ShellRunArguments {
+            background: None,
             command: "python -c 'print(1)'".to_owned(),
             cwd: Some(PathBuf::from("/tmp/workspace")),
             timeout_ms: Some(1200),
@@ -3097,6 +3289,7 @@ mod tests {
     #[test]
     fn shell_request_payload_serializes_for_primary_presentation() {
         let arguments = ShellRunArguments {
+            background: None,
             command: "echo test".to_owned(),
             cwd: None,
             timeout_ms: None,
@@ -3610,8 +3803,10 @@ mod tests {
             shell_run.description
         );
         assert!(
-            shell_run.description.contains("nohup") && shell_run.description.contains("setsid -f"),
-            "shell.run description must document why nohup is insufficient and how to detach: {}",
+            shell_run.description.contains("nohup")
+                && shell_run.description.contains("background: true")
+                && shell_run.description.contains("shell.job"),
+            "shell.run description must document why nohup is insufficient and how to run in the background: {}",
             shell_run.description
         );
     }
@@ -3645,6 +3840,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-bcode-runtime",
             &ShellRunArguments {
+                background: None,
                 command: "bcode --version; printf '%s|%s|%s|%s\\n' \"$BCODE_EXECUTABLE\" \"$BCODE_STATE_DIR\" \"$BCODE_CONFIG\" \"$BCODE_SESSION_ID\"".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -3750,6 +3946,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test",
             &ShellRunArguments {
+                background: None,
                 command: "sh -c 'trap \"\" HUP TERM; sleep 5' | cat".to_string(),
                 cwd: None,
                 timeout_ms: Some(100),
@@ -3790,6 +3987,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-cancellation-process-group",
             &ShellRunArguments {
+                background: None,
                 command: "sh -c 'trap \"\" HUP TERM; sleep 5' | cat".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -3831,6 +4029,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-windows-cancellation",
             &ShellRunArguments {
+                background: None,
                 command: "ping -n 6 127.0.0.1 >NUL".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -3876,6 +4075,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test",
             &ShellRunArguments {
+                background: None,
                 command: "false | sed -n '1,1p'".to_string(),
                 cwd: None,
                 timeout_ms: Some(1_000),
@@ -3959,6 +4159,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-typed-input",
             &ShellRunArguments {
+                background: None,
                 command: if cfg!(windows) {
                     "powershell -NoLogo -NoProfile -Command $line = Read-Host; Write-Output got:$line"
                         .to_owned()
@@ -4001,6 +4202,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-long-output",
             &ShellRunArguments {
+                background: None,
                 command: "i=0; while [ $i -lt 3000 ]; do echo \"row $i\"; i=$((i+1)); done"
                     .to_owned(),
                 cwd: None,
@@ -4059,6 +4261,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-active-resize",
             &ShellRunArguments {
+                background: None,
                 command: "sleep 0.15; printf 'resized\\n'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4118,6 +4321,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-bounded-large-terminal",
             &ShellRunArguments {
+                background: None,
                 command: "head -c 131072 /dev/zero | tr '\\0' x".to_owned(),
                 cwd: None,
                 timeout_ms: Some(60_000),
@@ -4184,6 +4388,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-recording",
             &ShellRunArguments {
+                background: None,
                 command: "printf 'recorded output\\n'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4349,6 +4554,7 @@ mod tests {
                 bcode_plugin_sdk::TransientProgressLimits::default(),
                 name,
                 &ShellRunArguments {
+                    background: None,
                     command: command.to_owned(),
                     cwd: None,
                     timeout_ms: Some(timeout_ms),
@@ -4413,6 +4619,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-terminal-semantic",
             &ShellRunArguments {
+                background: None,
                 command: "printf 'semantic terminal\\n'".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4462,6 +4669,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-windows-terminal-semantic",
             &ShellRunArguments {
+                background: None,
                 command: "echo semantic windows terminal".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4506,6 +4714,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-terminal-ansi",
             &ShellRunArguments {
+                background: None,
                 command: "printf '\\033[31mred\\033[0m\\n'".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4722,6 +4931,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-explicit-budget",
             &ShellRunArguments {
+                background: None,
                 command: "seq 1 3000".to_string(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -5011,6 +5221,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "inherited-stdin",
             &ShellRunArguments {
+                background: None,
                 // Like the validation launcher: new session, redirected output, inherited stdin.
                 // The descendant exits on its own so this test never leaks a long-lived process.
                 command: "python3 -c 'import subprocess; subprocess.Popen([\"sleep\", \"2\"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(\"launched\")'".to_owned(),
@@ -5061,6 +5272,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "cancel-inherited-stdin",
             &ShellRunArguments {
+                background: None,
                 command: "python3 -c 'import subprocess; subprocess.Popen([\"sleep\", \"2\"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -5095,6 +5307,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "inherited-stdin-eof",
             &ShellRunArguments {
+                background: None,
                 command: "python3 -c 'import subprocess; subprocess.Popen([\"sleep\", \"2\"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(\"launched\")'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -5134,6 +5347,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "missing-cwd",
             &ShellRunArguments {
+                background: None,
                 command: format!("touch {}", marker.display()),
                 cwd: Some(missing),
                 timeout_ms: Some(10_000),
@@ -5173,6 +5387,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "output-flood",
             &ShellRunArguments {
+                background: None,
                 command: "cat /dev/zero".to_owned(),
                 cwd: None,
                 timeout_ms: Some(100),
@@ -5337,6 +5552,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "binary-terminal",
             &ShellRunArguments {
+                background: None,
                 command: "head -c 1048576 /dev/zero".to_owned(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -5932,6 +6148,7 @@ mod tests {
             "call",
             TerminalShellResponseInput {
                 arguments: &ShellRunArguments {
+                    background: None,
                     command: "echo hello".to_string(),
                     cwd: None,
                     timeout_ms: None,
@@ -6017,6 +6234,7 @@ mod tests {
             "call",
             TerminalShellResponseInput {
                 arguments: &ShellRunArguments {
+                    background: None,
                     command: "echo hello".to_string(),
                     cwd: None,
                     timeout_ms: None,
@@ -6209,6 +6427,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-blocked-envrc",
             &ShellRunArguments {
+                background: None,
                 command: concat!(
                     "test -n \"$BCODE_BLOCKED_ENVRC_PROBE\" && v=loaded || v=unset; ",
                     "printf '%s|%s' \"$PWD\" \"$v\""

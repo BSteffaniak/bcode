@@ -10,6 +10,8 @@ name         = "Default Agents"
 [agent_defaults]
 build_tools = [
     "shell.run",
+    # Background commands shell.run started: status, output, wait, terminate.
+    "shell.job",
     "filesystem.read",
     "filesystem.exists",
     "filesystem.list",

@@ -82,13 +82,31 @@ and the bounded first output. A `shell.job` tool reads status and bounded
 output, waits with a timeout, or terminates the job. When the job exits, the
 session receives a notification with the exit status and the log path.
 
-* Jobs run in their own process group with stdio redirected to a log file.
-  Cancelling the turn does not kill background jobs; ending the session or an
-  explicit terminate does.
+* Jobs run in their own process group with stdin closed and stdout and stderr
+  written to a capped log file under the session's artifact directory.
+  Cancelling the turn does not kill background jobs; deleting the session, an
+  explicit terminate, or the daemon stopping does.
 * Jobs are bounded per session and per daemon.
 * Jobs do not survive a daemon restart. After a restart a handle reports
   `unknown`, and no exit notification is sent.
-* Permission and process admission apply exactly as for a foreground command.
+* Permission and process admission apply exactly as for a foreground command:
+  preparation, the authorization facts and the command's working directory and
+  environment are the same; `background` changes only how the process runs.
+
+The host side is generic (`bcode.background-job-host/v1` and
+`bcode.background-job/v1` in `bcode_plugin_sdk::background_job`). During the
+invocation that starts a job, the plugin registers it through the nested host
+service; the host binds it to the invoking plugin and to the session that owns
+the invocation, so a plugin never names the session it notifies. The host polls
+the plugin for the job's state and delivers the plugin-worded exit notification
+to that session, keyed `job:<job>:exit` under the plugin's producer identity.
+The plugin sends no notification for an exit the session already saw in a tool
+result (the job exited while `shell.run` waited for first output, or a
+`shell.job` call reported it). Deleting the session asks the plugin to terminate
+its followed jobs, and followed jobs keep the daemon from stopping for
+idleness. The continuation gate reviews turns started by these notifications
+by default (`notification_producers` includes `bcode.shell`). See
+[background commands](background-commands.md).
 
 ## 3. Work queue and dispatch
 

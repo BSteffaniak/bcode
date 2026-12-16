@@ -21,6 +21,8 @@
 //! host presentation callbacks, keeping output capture independent of presentation throughput.
 
 #[cfg(feature = "native")]
+pub mod background;
+#[cfg(feature = "native")]
 mod contracts;
 #[cfg(feature = "presentation")]
 pub mod presentation;
