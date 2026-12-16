@@ -224,6 +224,7 @@ async fn discover(
             settings: SettingsInheritance::Native,
             setting_sources: Vec::new(),
             resume_session_id: None,
+            append_system_prompt: None,
             settlement_support: SettlementSupport::Unknown,
             auth_support: NativeAuthSupport::Unknown,
             limits: Limits {

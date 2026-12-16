@@ -49,6 +49,9 @@ impl Default for Limits {
         }
     }
 }
+/// Most bytes of [`LaunchOptions::append_system_prompt`].
+pub const MAX_APPEND_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
+
 /// Explicit executable/configuration provenance for one native process.
 #[derive(Clone)]
 pub struct LaunchOptions {
@@ -65,6 +68,9 @@ pub struct LaunchOptions {
     pub setting_sources: Vec<String>,
     /// A specific native identity, never `--continue` or most-recent selection.
     pub resume_session_id: Option<String>,
+    /// Instructions appended to Claude Code's own system prompt (`--append-system-prompt`)
+    /// for this process. Per process: a resumed session must be given it again.
+    pub append_system_prompt: Option<String>,
     pub settlement_support: SettlementSupport,
     /// Explicit exact-version native auth handoff attestation, unknown by default.
     pub auth_support: NativeAuthSupport,
@@ -80,6 +86,15 @@ impl LaunchOptions {
         {
             return Err(Error::InvalidConfiguration(
                 "absolute paths and exact version required",
+            ));
+        }
+        if self.append_system_prompt.as_ref().is_some_and(|prompt| {
+            prompt.trim().is_empty()
+                || prompt.len() > MAX_APPEND_SYSTEM_PROMPT_BYTES
+                || prompt.contains('\0')
+        }) {
+            return Err(Error::InvalidConfiguration(
+                "appended system prompt must be non-empty, bounded text",
             ));
         }
         if self
@@ -219,6 +234,9 @@ impl LaunchOptions {
         if let Some(id) = &self.resume_session_id {
             command.arg(format!("--resume={id}"));
         }
+        if let Some(prompt) = &self.append_system_prompt {
+            command.arg("--append-system-prompt").arg(prompt);
+        }
         if self.settings == SettingsInheritance::ExplicitSources {
             command.arg(format!(
                 "--setting-sources={}",
@@ -313,9 +331,43 @@ mod tests {
             settings: SettingsInheritance::Native,
             setting_sources: Vec::new(),
             resume_session_id: None,
+            append_system_prompt: None,
             settlement_support: SettlementSupport::Unknown,
             auth_support: NativeAuthSupport::Unknown,
             limits: Limits::default(),
+        }
+    }
+
+    fn arguments(options: &LaunchOptions) -> Vec<String> {
+        options
+            .stream_command()
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn appended_system_prompt_is_passed_only_when_given_including_on_resume() {
+        let mut options = options();
+        assert!(!arguments(&options).contains(&"--append-system-prompt".to_owned()));
+        options.append_system_prompt = Some("Use pages for diagrams.".into());
+        options.resume_session_id = Some("0f6a3a52-5b8c-4b67-9c1e-3d2f9a1b7c11".into());
+        assert!(options.validate().is_ok());
+        let args = arguments(&options);
+        let flag = args
+            .iter()
+            .position(|arg| arg == "--append-system-prompt")
+            .unwrap();
+        assert_eq!(args[flag + 1], "Use pages for diagrams.");
+        assert!(args.iter().any(|arg| arg.starts_with("--resume=")));
+        for invalid in [
+            "  ".to_owned(),
+            "nul\0byte".to_owned(),
+            "x".repeat(MAX_APPEND_SYSTEM_PROMPT_BYTES + 1),
+        ] {
+            options.append_system_prompt = Some(invalid);
+            assert!(options.validate().is_err());
         }
     }
 

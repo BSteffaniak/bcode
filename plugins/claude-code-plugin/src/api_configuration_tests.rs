@@ -146,6 +146,7 @@ fn selected_api_secret_enters_only_api_environment() {
         settings: SettingsInheritance::ExplicitSources,
         setting_sources: Vec::new(),
         resume_session_id: None,
+        append_system_prompt: None,
         settlement_support: SettlementSupport::Unknown,
         auth_support: NativeAuthSupport::Unknown,
         limits: Limits::default(),
@@ -257,5 +258,55 @@ fn api_configuration_rejects_selection_mismatch_and_missing_host_grant() {
         config
             .options(&instance, "/isolated/work".into(), None)
             .is_err()
+    );
+}
+
+#[test]
+fn open_options_carry_bcode_context_for_new_and_resumed_processes() {
+    let config = configured();
+    let instance = instance();
+    let selection = config.credential_selection(&instance).unwrap().unwrap();
+    let grant = Grant {
+        selection,
+        live: AtomicBool::new(true),
+    };
+    let context = context(&grant);
+    let mut open = bcode_harness_models::HarnessOpenRequest {
+        open_id: "open".into(),
+        session_id: "062eb7ca-1970-4e5c-9f2e-43121a388b11".into(),
+        generation: 1,
+        working_directory: "/isolated/work".into(),
+        resume: None,
+        parent_assistance: None,
+        bridged_tools: Vec::new(),
+        context: None,
+    };
+    let plain = config.open_options(&instance, &open, &context).unwrap();
+    assert_eq!(plain.append_system_prompt, None);
+    open.context = Some(bcode_harness_models::HarnessContext {
+        text: "Use pages for diagrams.".into(),
+    });
+    let fresh = config.open_options(&instance, &open, &context).unwrap();
+    assert_eq!(
+        fresh.append_system_prompt.as_deref(),
+        Some("Use pages for diagrams.")
+    );
+    open.generation = 2;
+    open.resume = Some(bcode_harness_models::HarnessSessionBinding {
+        schema_version: 1,
+        session_id: open.session_id.clone(),
+        instance_id: instance.instance_id.clone(),
+        native_session_id: "0f6a3a52-5b8c-4b67-9c1e-3d2f9a1b7c11".into(),
+        native_version: "fixture".into(),
+        generation: 2,
+    });
+    let resumed = config.open_options(&instance, &open, &context).unwrap();
+    assert_eq!(
+        resumed.resume_session_id.as_deref(),
+        Some("0f6a3a52-5b8c-4b67-9c1e-3d2f9a1b7c11")
+    );
+    assert_eq!(
+        resumed.append_system_prompt.as_deref(),
+        Some("Use pages for diagrams.")
     );
 }

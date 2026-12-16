@@ -1463,14 +1463,7 @@ impl PluginState {
             return Err(HarnessFailure::Unavailable);
         }
         validate_open_selection(instance, open, selected)?;
-        let options = selected.options_with_context(
-            instance,
-            PathBuf::from(&open.working_directory),
-            open.resume
-                .as_ref()
-                .map(|binding| binding.native_session_id.clone()),
-            context,
-        )?;
+        let options = selected.open_options(instance, open, context)?;
         if model.is_none()
             && open.resume.is_none()
             && let Some(prepared) = self.prepare_auth_only(instance, open, &options).await?

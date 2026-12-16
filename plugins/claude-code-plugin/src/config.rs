@@ -116,6 +116,30 @@ impl InstanceConfig {
         Ok(options)
     }
 
+    /// Launch options for the native process `open` starts or resumes: its working
+    /// directory, its exact resume identity, and Bcode's instructions appended to the system
+    /// prompt. The instructions are given on every spawn, since the native flag is per
+    /// process and is not retained with a resumed session.
+    /// # Errors
+    /// Same as [`Self::options_with_context`].
+    pub fn open_options(
+        &self,
+        instance: &HarnessInstance,
+        open: &bcode_harness_models::HarnessOpenRequest,
+        context: &bcode_plugin_sdk::NativeServiceContext,
+    ) -> Result<LaunchOptions, HarnessFailure> {
+        let mut options = self.options_with_context(
+            instance,
+            PathBuf::from(&open.working_directory),
+            open.resume
+                .as_ref()
+                .map(|binding| binding.native_session_id.clone()),
+            context,
+        )?;
+        options.append_system_prompt = open.context.as_ref().map(|context| context.text.clone());
+        Ok(options)
+    }
+
     fn inject_api_credential(
         options: &mut LaunchOptions,
         context: &bcode_plugin_sdk::NativeServiceContext,
@@ -222,6 +246,7 @@ impl InstanceConfig {
             },
             setting_sources: self.setting_sources.clone().unwrap_or_default(),
             resume_session_id: resume,
+            append_system_prompt: None,
             settlement_support: if self.verified_session_state {
                 SettlementSupport::VerifiedSessionState
             } else {
