@@ -21,5 +21,6 @@ filter = '''
     | (package(bcode_tui) & test(plugin_tui::tests::))
     | (package(bcode_plugin) & test(dynamic))
     | (package(bcode_plugin_config) & test(discovered_native_artifact))
+    | (package(bcode) & binary(cli_process))
 '''
 setup = "package-plugin-fixtures"

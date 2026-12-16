@@ -67,6 +67,10 @@ variable:
 - `BCODE_FILESYSTEM_BACKEND_ARTIFACT`: `plugins/filesystem-plugin` backend
 - `BCODE_SHELL_BACKEND_ARTIFACT`: `plugins/shell-plugin` backend
 
+- `BCODE_DEFAULT_AGENTS_BACKEND_ARTIFACT`, `BCODE_FAKE_PROVIDER_BACKEND_ARTIFACT`,
+  `BCODE_WORKTREE_BACKEND_ARTIFACT`, `BCODE_METRICS_BACKEND_ARTIFACT`: those plugins'
+  backends, for the CLI process tests
+
 Each backend is also installed, as BMUX publishes plugins, in a discovery root of
 its own, published as the matching `BCODE_*_BACKEND_PLUGIN_ROOT`. Tests discover
 that root (or link its plugin directory into theirs) rather than copying the

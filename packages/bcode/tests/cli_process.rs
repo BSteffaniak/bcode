@@ -763,23 +763,8 @@ fn start_graph_test_daemon_with_setup(
     root: &tempfile::TempDir,
     setup: impl FnOnce(&std::path::Path),
 ) -> ForegroundDaemon {
-    let library = std::fs::canonicalize(
-        std::env::var_os("BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY")
-            .expect("set BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY"),
-    )
-    .unwrap();
-    let plugins = root.path().join(".bcode/plugins/default-agents");
-    std::fs::create_dir_all(&plugins).unwrap();
-    std::fs::write(
-        plugins.join("bcode-plugin.toml"),
-        include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
-    )
-    .unwrap();
-    std::fs::copy(
-        library,
-        plugins.join("libbcode_default_agents_plugin.dylib"),
-    )
-    .unwrap();
+    let plugins = root.path().join(".bcode/plugins");
+    link_fixture_plugin(&plugins, "DEFAULT_AGENTS", "bcode.default-agents");
     std::fs::write(
         root.path().join("bcode.toml"),
         "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.default-agents\"]\n",
@@ -804,9 +789,11 @@ fn start_graph_test_daemon_with_setup(
             "daemon exited: {}",
             std::fs::read_to_string(root.path().join("daemon.log")).unwrap()
         );
+        // Probe without autostart: `server status` would start a second daemon
+        // (loading every plugin) on each poll while this one is still starting.
         let status = run_cli_at_root(
             root.path(),
-            &["server", "status"],
+            &["server", "startup-probe"],
             Stdio::piped(),
             Stdio::null(),
         );
@@ -827,7 +814,6 @@ fn start_graph_test_daemon_with_setup(
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to the built default-agents plugin"]
 fn auth_pool_daemon_status_returns_json_from_real_host() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -837,7 +823,6 @@ fn auth_pool_daemon_status_returns_json_from_real_host() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to the built default-agents plugin"]
 fn auth_pool_preference_failure_is_secret_safe_through_real_host() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -865,7 +850,6 @@ fn auth_pool_preference_failure_is_secret_safe_through_real_host() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to the built default-agents plugin"]
 fn auth_pool_preference_set_and_clear_preserves_configuration() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -922,7 +906,6 @@ fn auth_pool_daemon_status_reports_connection_failure_without_json() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to the built default-agents plugin"]
 fn plugin_contributions_returns_daemon_schema_without_invocation() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -952,7 +935,6 @@ fn plugin_contributions_returns_daemon_schema_without_invocation() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to the built default-agents plugin"]
 fn composer_draft_cli_reads_sets_and_clears_live_daemon() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -1013,7 +995,6 @@ fn composer_draft_cli_reads_sets_and_clears_live_daemon() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to the built default-agents plugin"]
 fn waited_prompt_reports_unavailable_provider_through_live_daemon() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -1129,7 +1110,6 @@ fn waited_prompt_reports_unavailable_provider_through_live_daemon() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to the built default-agents plugin"]
 fn targeted_cancellation_cli_reports_live_daemon_acknowledgement() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -1167,7 +1147,6 @@ fn targeted_cancellation_cli_reports_live_daemon_acknowledgement() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to the built default-agents plugin"]
 fn derivation_cli_executes_and_observes_live_daemon() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -1229,7 +1208,6 @@ fn derivation_cli_executes_and_observes_live_daemon() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to the built default-agents plugin"]
 fn presentation_note_cli_appends_without_submitting_turn() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -2209,7 +2187,6 @@ fn session_spawn_request_rejects_oversize_and_malformed_before_dispatch() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to a built default-agents plugin"]
 fn session_spawn_prints_live_preparation_failure_receipt() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -2313,7 +2290,6 @@ fn session_spawn_prints_live_preparation_failure_receipt() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to a built default-agents plugin"]
 fn interaction_controller_missing_exchange_reports_typed_failure() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -2376,23 +2352,14 @@ fn controller_drive_process_enforces_bounds_and_typed_envelope() {
 }
 
 #[test]
-#[ignore = "requires built default-agents and fake-provider plugin libraries"]
 fn session_spawn_live_child_retry_and_changed_request_conflict() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon_with_setup(&root, |_| {
-        let library = std::fs::canonicalize(
-            std::env::var_os("BCODE_FAKE_PROVIDER_PLUGIN_TEST_LIBRARY")
-                .expect("built fake-provider plugin library"),
-        )
-        .unwrap();
-        let plugins = root.path().join(".bcode/plugins/fake-provider");
-        std::fs::create_dir_all(&plugins).unwrap();
-        std::fs::write(
-            plugins.join("bcode-plugin.toml"),
-            include_str!("../../../plugins/fake-provider-plugin/bcode-plugin.toml"),
-        )
-        .unwrap();
-        std::fs::copy(library, plugins.join("libbcode_fake_provider_plugin.dylib")).unwrap();
+        link_fixture_plugin(
+            &root.path().join(".bcode/plugins"),
+            "FAKE_PROVIDER",
+            "bcode.fake-provider",
+        );
         std::fs::write(root.path().join("bcode.toml"), "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.default-agents\", \"bcode.fake-provider\"]\n[model]\nprovider_plugin_id = \"bcode.fake-provider\"\nmodel_id = \"fake-echo\"\n[model.prompt_cache]\nmode = \"off\"\n").unwrap();
     });
     let parent = graph_cli_json(
@@ -2503,7 +2470,6 @@ fn session_spawn_live_child_retry_and_changed_request_conflict() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to a built default-agents plugin"]
 fn session_summary_reads_canonical_metadata_without_attachment() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -2557,33 +2523,15 @@ fn controller_drive_process_rejects_unbounded_or_nonsemantic_batches() {
 }
 
 #[test]
-#[ignore = "requires built default-agents, fake-provider and question plugin libraries"]
 fn controller_drive_live_question_consumes_canonical_answer() {
     use std::io::BufRead as _;
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon_with_setup(&root, |_| {
-        for (id, variable, manifest, filename) in [
-            (
-                "fake-provider",
-                "BCODE_FAKE_PROVIDER_PLUGIN_TEST_LIBRARY",
-                include_str!("../../../plugins/fake-provider-plugin/bcode-plugin.toml"),
-                "libbcode_fake_provider_plugin.dylib",
-            ),
-            (
-                "question",
-                "BCODE_QUESTION_PLUGIN_TEST_LIBRARY",
-                include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
-                "libbcode_question_plugin.dylib",
-            ),
+        for (fixture, plugin_id) in [
+            ("FAKE_PROVIDER", "bcode.fake-provider"),
+            ("QUESTION", "bcode.question"),
         ] {
-            let library = std::fs::canonicalize(
-                std::env::var_os(variable).expect("built fixture plugin library"),
-            )
-            .unwrap();
-            let plugins = root.path().join(".bcode/plugins").join(id);
-            std::fs::create_dir_all(&plugins).unwrap();
-            std::fs::write(plugins.join("bcode-plugin.toml"), manifest).unwrap();
-            std::fs::copy(library, plugins.join(filename)).unwrap();
+            link_fixture_plugin(&root.path().join(".bcode/plugins"), fixture, plugin_id);
         }
         std::fs::write(root.path().join("bcode.toml"), "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.default-agents\", \"bcode.fake-provider\", \"bcode.question\"]\n[model]\nprovider_plugin_id = \"bcode.fake-provider\"\nmodel_id = \"fake-echo\"\n[model.prompt_cache]\nmode = \"off\"\n").unwrap();
     });
@@ -2706,7 +2654,6 @@ fn controller_drive_live_question_consumes_canonical_answer() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to a built default-agents plugin"]
 fn unapplied_permission_resolution_prints_false_and_exits_nonzero() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -3228,7 +3175,6 @@ fn plugin_check_rejects_future_abi_before_native_loading() {
 }
 
 #[test]
-#[ignore = "requires BCODE_WORKTREE_PLUGIN_TEST_LIBRARY and BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to built plugins"]
 fn plugin_command_consumes_live_worktree_append_effect() {
     let root = tempfile::tempdir().unwrap();
     let git = Command::new("git")
@@ -3237,37 +3183,10 @@ fn plugin_command_consumes_live_worktree_append_effect() {
         .status()
         .unwrap();
     assert!(git.success());
-    let library = std::fs::canonicalize(
-        std::env::var_os("BCODE_WORKTREE_PLUGIN_TEST_LIBRARY")
-            .expect("built worktree plugin library"),
-    )
-    .unwrap();
-    let plugins = root.path().join(".bcode/plugins/worktree");
-    std::fs::create_dir_all(&plugins).unwrap();
-    std::fs::write(
-        plugins.join("bcode-plugin.toml"),
-        include_str!("../../../plugins/worktree-plugin/bcode-plugin.toml"),
-    )
-    .unwrap();
-    std::fs::copy(library, plugins.join("libbcode_worktree_plugin.dylib")).unwrap();
-    let agents_library = std::fs::canonicalize(
-        std::env::var_os("BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY").expect(
-            "built default-agents plugin library required for contextual command admission",
-        ),
-    )
-    .unwrap();
-    let agents = root.path().join(".bcode/plugins/default-agents");
-    std::fs::create_dir_all(&agents).unwrap();
-    std::fs::write(
-        agents.join("bcode-plugin.toml"),
-        include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
-    )
-    .unwrap();
-    std::fs::copy(
-        agents_library,
-        agents.join("libbcode_default_agents_plugin.dylib"),
-    )
-    .unwrap();
+    let plugins = root.path().join(".bcode/plugins");
+    link_fixture_plugin(&plugins, "WORKTREE", "bcode.worktree");
+    // Contextual command admission needs the default agents.
+    link_fixture_plugin(&plugins, "DEFAULT_AGENTS", "bcode.default-agents");
     std::fs::write(
         root.path().join("bcode.toml"),
         "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.worktree\", \"bcode.default-agents\"]\n",
@@ -3285,9 +3204,10 @@ fn plugin_command_consumes_live_worktree_append_effect() {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         assert!(daemon.0.try_wait().unwrap().is_none(), "daemon exited");
+        // Probe without autostart (see `start_graph_test_daemon_with_setup`).
         if run_cli_at_root(
             root.path(),
-            &["server", "status"],
+            &["server", "startup-probe"],
             Stdio::piped(),
             Stdio::null(),
         )
@@ -3429,23 +3349,74 @@ fn plugin_command_consumes_live_worktree_append_effect() {
 }
 
 fn metrics_plugin_fixture(root: &std::path::Path) {
-    let library = std::env::var_os("BCODE_METRICS_PLUGIN_TEST_LIBRARY")
-        .expect("set BCODE_METRICS_PLUGIN_TEST_LIBRARY to the built metrics plugin");
-    let library = std::fs::canonicalize(library).expect("built metrics plugin library");
-    let plugin_root = root.join("test-plugins");
-    std::fs::create_dir(&plugin_root).unwrap();
     std::fs::write(
         root.join("bcode.toml"),
         "[plugins]\nenabled = [\"bcode.metrics\"]\n",
     )
     .unwrap();
-    let manifest = include_str!("../../../plugins/metrics-plugin/bcode-plugin.toml");
-    std::fs::write(plugin_root.join("bcode-plugin.toml"), manifest).unwrap();
-    std::fs::copy(library, plugin_root.join("libbcode_metrics_plugin.dylib")).unwrap();
+    link_fixture_plugin(&root.join("test-plugins"), "METRICS", "bcode.metrics");
+}
+
+/// Link the installed `bcode.*` plugin directory of the packaged backend fixture
+/// `fixture` (laid out as BMUX's packager installs plugins) into the discovery
+/// root `plugins`. Every test shares the one installed library instead of loading
+/// a fresh copy.
+fn link_fixture_plugin(plugins: &std::path::Path, fixture: &str, plugin_id: &str) {
+    let variable = format!("BCODE_{fixture}_BACKEND_PLUGIN_ROOT");
+    let root = fixture_plugin_root(&variable);
+    let installed = root.join(plugin_id);
+    assert!(
+        installed.is_absolute() && installed.is_dir(),
+        "{variable} must hold the installed {plugin_id}: {}",
+        installed.display()
+    );
+    std::fs::create_dir_all(plugins).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&installed, plugins.join(plugin_id)).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&installed, plugins.join(plugin_id)).unwrap();
+}
+
+/// The installed fixture root `variable` names. `cargo nextest run` packages the
+/// fixtures in a setup script and exports it; any other runner packages every
+/// fixture here, once per test process, with the same script.
+fn fixture_plugin_root(variable: &str) -> std::path::PathBuf {
+    static PACKAGED: std::sync::OnceLock<std::collections::BTreeMap<String, String>> =
+        std::sync::OnceLock::new();
+    if let Some(root) = std::env::var_os(variable) {
+        return std::path::PathBuf::from(root);
+    }
+    let packaged = PACKAGED.get_or_init(|| {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/package-plugin-fixtures.py");
+        let output = Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .arg("-B")
+            .arg(&script)
+            .arg("--print-env")
+            .output()
+            .expect("run the plugin fixture packager (Python 3.11+)");
+        assert!(
+            output.status.success(),
+            "packaging the plugin fixtures failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("fixture packager output is UTF-8")
+            .lines()
+            .filter_map(|line| {
+                let (name, path) = line.strip_prefix("export ")?.split_once('=')?;
+                Some((name.to_owned(), path.trim_matches('\'').to_owned()))
+            })
+            .collect()
+    });
+    std::path::PathBuf::from(
+        packaged
+            .get(variable)
+            .unwrap_or_else(|| panic!("the fixture packager exports no {variable}")),
+    )
 }
 
 #[test]
-#[ignore = "requires BCODE_METRICS_PLUGIN_TEST_LIBRARY pointing to a built metrics plugin"]
 fn plugin_service_errors_return_failure_with_response_envelope() {
     for invoke in [false, true] {
         for json in [false, true] {
@@ -3487,7 +3458,6 @@ fn plugin_service_errors_return_failure_with_response_envelope() {
 }
 
 #[test]
-#[ignore = "requires BCODE_METRICS_PLUGIN_TEST_LIBRARY pointing to a built metrics plugin"]
 fn plugin_service_success_preserves_payload_and_zero_exit() {
     for invoke in [false, true] {
         for json in [false, true] {

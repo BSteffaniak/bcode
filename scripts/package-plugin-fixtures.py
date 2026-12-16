@@ -33,6 +33,10 @@ FIXTURES = [
     ("question-backend", "plugins/question-plugin", "backend", [], "BCODE_QUESTION_BACKEND_ARTIFACT"),
     ("filesystem-backend", "plugins/filesystem-plugin", "backend", [], "BCODE_FILESYSTEM_BACKEND_ARTIFACT"),
     ("shell-backend", "plugins/shell-plugin", "backend", [], "BCODE_SHELL_BACKEND_ARTIFACT"),
+    ("default-agents-backend", "plugins/default-agents-plugin", "backend", [], "BCODE_DEFAULT_AGENTS_BACKEND_ARTIFACT"),
+    ("fake-provider-backend", "plugins/fake-provider-plugin", "backend", [], "BCODE_FAKE_PROVIDER_BACKEND_ARTIFACT"),
+    ("worktree-backend", "plugins/worktree-plugin", "backend", [], "BCODE_WORKTREE_BACKEND_ARTIFACT"),
+    ("metrics-backend", "plugins/metrics-plugin", "backend", [], "BCODE_METRICS_BACKEND_ARTIFACT"),
 ]
 
 
