@@ -1064,6 +1064,130 @@ async fn account_recipes_replay_the_same_account_and_are_unavailable_once_it_is_
     state.sessions.shutdown_catalog_updates().await;
 }
 
+/// The digest builds before default pruning was fixed recorded: every serialized field except
+/// presentation and transport sections. Kept here only as an external compatibility input.
+fn digest_written_by_previous_build(config: &bcode_config::BcodeConfig) -> String {
+    use sha2::Digest as _;
+    let mut value = serde_json::to_value(config).unwrap();
+    for section in [
+        "tui",
+        "client",
+        "daemon",
+        "onboarding",
+        "observability",
+        "metrics",
+    ] {
+        value.as_object_mut().unwrap().remove(section);
+    }
+    hex::encode(sha2::Sha256::digest(serde_json::to_vec(&value).unwrap()))
+}
+
+/// An account binding a previous daemon build recorded is verified again by a restarted daemon
+/// for the same caller configuration, and still refused once that configuration changes.
+#[tokio::test]
+async fn account_bindings_recorded_by_a_previous_build_survive_a_daemon_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let sessions_root = root.path().join("sessions");
+    let sessions = bcode_session::SessionManager::persistent(&sessions_root).unwrap();
+    let session = sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap();
+    let previous = fixture_state(sessions, config.clone());
+    let current = bcode_config::recovery::execution_fingerprint(&config).unwrap();
+    let recorded = digest_written_by_previous_build(&config);
+    assert_ne!(recorded, current);
+    previous
+        .sessions
+        .append_event(
+            session.id,
+            bcode_session_models::SessionEventKind::ModelChanged {
+                provider: PROVIDER.into(),
+                model: "glm-5".into(),
+                selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
+                external_auth_binding: None,
+                account_reference: Some("go".into()),
+                execution_fingerprint: Some(recorded),
+            },
+        )
+        .await
+        .unwrap();
+    previous.sessions.shutdown_catalog_updates().await;
+    drop(previous);
+
+    let sessions = bcode_session::SessionManager::persistent(&sessions_root).unwrap();
+    let restarted = fixture_state(sessions, config.clone());
+    let selection = crate::session_model_selection(&restarted, session.id).await;
+    assert_eq!(
+        selection.provider_context.account_reference.as_deref(),
+        Some("go")
+    );
+    // A genuinely changed caller configuration is refused...
+    let mut changed = config.clone();
+    changed.auth.profiles.remove("work");
+    let mut refused = selection.clone();
+    assert!(
+        authorized_turn_config(
+            &restarted,
+            session.id,
+            Some(&caller(&changed)),
+            &mut refused,
+            u64::MAX
+        )
+        .await
+        .unwrap_err()
+        .contains("reselect the model")
+    );
+    // ...and so is a different account or model than the binding names.
+    let mut other_account = selection.clone();
+    other_account.provider_context.account_reference = Some("work".into());
+    let mut other_model = selection.clone();
+    other_model.model_id = Some("gpt-5".into());
+    for mut mismatched in [other_account, other_model] {
+        assert!(
+            authorized_turn_config(
+                &restarted,
+                session.id,
+                Some(&caller(&config)),
+                &mut mismatched,
+                u64::MAX
+            )
+            .await
+            .is_err()
+        );
+    }
+    // The unchanged configuration verifies the binding, so its turn runs with the account.
+    let mut verified = selection;
+    let authorized = authorized_turn_config(
+        &restarted,
+        session.id,
+        Some(&caller(&config)),
+        &mut verified,
+        u64::MAX,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        bcode_config::recovery::execution_fingerprint(&authorized).unwrap(),
+        current
+    );
+    let context = validate(&restarted, &authorized, PROVIDER, "glm-5", "go")
+        .await
+        .unwrap();
+    assert_eq!(context.account_reference.as_deref(), Some("go"));
+    assert_eq!(
+        compaction_account_auth(&restarted, session.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("go")
+    );
+    restarted.sessions.shutdown_catalog_updates().await;
+    drop(restarted);
+}
+
 /// Descriptors written before accounts could be recorded still parse, without an account.
 #[test]
 fn descriptors_without_an_account_still_parse() {

@@ -13,7 +13,11 @@ Checked daemon changes include an optional `execution_fingerprint` in the same e
 an execution-config digest, not a credential or a source of authority. Like `external_auth_binding`,
 it is omitted when absent. A bounded lookup by revision verifies the submitting caller's effective
 configuration. A missing fingerprint on an exact account requires reselection. No projection
-backfill is needed. A recovery recipe retains an exact account by its secret-free reference
+backfill is needed. The digest covers only values that differ from the build's defaults, so a
+rebuilt daemon verifies an unchanged configuration even when the build added, removed or
+re-defaulted fields the configuration never set; a digest recorded by the earlier full-field
+form still verifies a configuration this build serializes identically. A changed configuration,
+account, provider or model still requires reselection. A recovery recipe retains an exact account by its secret-free reference
 (see "Queued input after daemon loss"); replay resolves that same account again and never
 substitutes another account, profile or pool.
 

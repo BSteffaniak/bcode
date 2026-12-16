@@ -82,7 +82,8 @@ pub async fn authorized_turn_config(
         return Err(UNAVAILABLE.into());
     }
     let config = explicit_config(runtime)?;
-    if bcode_config::recovery::execution_fingerprint(&config).map_err(|_| UNAVAILABLE)? != expected
+    if !bcode_config::recovery::execution_fingerprint_matches(&config, &expected)
+        .map_err(|_| UNAVAILABLE)?
     {
         return Err(UNAVAILABLE.into());
     }
