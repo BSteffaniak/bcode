@@ -487,7 +487,12 @@ impl NativeLedgerRequest {
         }
         self.changes
             .iter()
-            .try_for_each(NativeLedgerChange::validate)
+            .enumerate()
+            .try_for_each(|(index, change)| {
+                change
+                    .validate()
+                    .map_err(|error| format!("changes[{index}]: {error}"))
+            })
     }
 }
 

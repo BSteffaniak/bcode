@@ -232,7 +232,7 @@ impl SimpleInvocation {
                 Self::Dispatch(serde_json::from_value(arguments.clone()).map_err(invalid)?)
             }
             crate::ledger::LEDGER_TOOL => {
-                Self::Ledger(serde_json::from_value(arguments.clone()).map_err(invalid)?)
+                Self::Ledger(crate::ledger::LedgerInput::parse(arguments)?)
             }
             _ => return Err("unknown harness tool".into()),
         };

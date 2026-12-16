@@ -5,6 +5,7 @@
 //! requests and presents bounded results; the continuation gate (loop plugin) decides what the
 //! ledger means for continuing a turn.
 
+use bcode_session_models::delegation::MAX_DELEGATION_ID_BYTES;
 use bcode_session_models::outcome_ledger::{
     MAX_LEDGER_CHANGES, MAX_LEDGER_CHILDREN, MAX_LEDGER_EVIDENCE, MAX_LEDGER_EVIDENCE_BYTES,
     MAX_LEDGER_ITEM_TEXT_BYTES, MAX_LEDGER_ITEMS, MAX_LEDGER_REASON_BYTES, MAX_SUMMARY_ITEMS,
@@ -29,6 +30,40 @@ pub struct LedgerInput {
 }
 
 impl LedgerInput {
+    pub(crate) fn parse(arguments: &Value) -> Result<Self, String> {
+        let mut arguments = arguments.clone();
+        if let Some(changes) = arguments.get_mut("changes").and_then(Value::as_array_mut) {
+            // Strict providers can leave null placeholders inside an action union.
+            for change in changes.iter_mut().filter_map(Value::as_object_mut) {
+                let optional: &[&str] = match change.get("action").and_then(Value::as_str) {
+                    Some("update") => &["evidence"],
+                    Some("link") => &["tasks", "children"],
+                    _ => &[],
+                };
+                change.retain(|key, value| !value.is_null() || !optional.contains(&key.as_str()));
+            }
+        }
+        Self::deserialize(&arguments).map_err(|_| {
+            // Serde errors can echo arbitrary keys and values. Report only trusted rules.
+            if let Some(changes) = arguments.get("changes").and_then(Value::as_array) {
+                for (index, change) in changes.iter().enumerate() {
+                    if NativeLedgerChange::deserialize(change).is_err() {
+                        let rule = match change.get("action").and_then(Value::as_str) {
+                            Some("add" | "update") if change.get("state").is_some_and(|state| !state.is_null() && bcode_session_models::outcome_ledger::OutcomeState::deserialize(state).is_err()) => "state must be not_started, in_progress, delivered or blocked",
+                            Some("add") => "add requires string id and text; only state and reason are optional. Attach evidence with a separate update",
+                            Some("update") => "update requires string id; use only state, reason, text (strings) or evidence (array of strings)",
+                            Some("link") => "link requires string id and arrays of tasks (keys or IDs) or children (session UUIDs)",
+                            Some("remove") => "remove accepts only action and a string id",
+                            _ => "use an object with action add, update, link or remove",
+                        };
+                        return format!("invalid {LEDGER_TOOL} changes[{index}]: {rule}");
+                    }
+                }
+            }
+            format!("invalid {LEDGER_TOOL} arguments: pass only a changes array, or {{}} to read")
+        })
+    }
+
     fn request(&self) -> Result<NativeLedgerRequest, String> {
         let request = NativeLedgerRequest {
             changes: self.changes.clone(),
@@ -192,25 +227,42 @@ pub fn referenced_items(app: &dyn ManagedApplication, references: &[&str]) -> Va
 /// Model-facing tool description and schema.
 #[must_use]
 pub fn definition() -> bcode_tool::ToolDefinition {
+    let id = json!({"type":"string", "minLength":1, "maxLength":MAX_DELEGATION_ID_BYTES,
+        "description":"Stable item id, e.g. login-flow. No surrounding whitespace or control characters."});
+    let text = json!({"type":"string", "minLength":1, "maxLength":MAX_LEDGER_ITEM_TEXT_BYTES});
     let state =
         json!({"type":"string", "enum":["not_started","in_progress","delivered","blocked"]});
+    let reason = json!({"type":"string", "minLength":1, "maxLength":MAX_LEDGER_REASON_BYTES,
+        "description":"Required only with state blocked; omit otherwise."});
+    let evidence = json!({"type":"array", "maxItems":MAX_LEDGER_EVIDENCE,
+        "items":{"type":"string", "minLength":1, "maxLength":MAX_LEDGER_EVIDENCE_BYTES},
+        "description":"How delivery was verified (test run, commit, file)."});
+    let tasks = json!({"type":"array", "maxItems":MAX_LEDGER_CHILDREN,
+        "items":{"type":"string", "minLength":1, "maxLength":MAX_DELEGATION_ID_BYTES},
+        "description":"Queue task IDs or keys."});
+    let children = json!({"type":"array", "maxItems":MAX_LEDGER_CHILDREN,
+        "items":{"type":"string"}, "description":"Delegated child session UUIDs."});
     bcode_tool::ToolDefinition {
         name: LEDGER_TOOL.into(),
         description: format!(
-            "Record and track the outcomes the user asked for in this coordinating session's outcome ledger. For coordinators only: a delegated worker reports its outcome, evidence and anything unfinished through its final response (its handoff) instead of a ledger of its own. Call it with no changes to read the ledger. Changes (applied in order, all or none): add (id, text: one requested outcome in the user's terms; optional state), update (id; state, evidence to attach, or new text; blocked requires a reason), link (id; queue task IDs or keys and/or child session_ids working on it), remove (id; for items recorded by mistake). States: not_started, in_progress, delivered (attach evidence of how you verified it), blocked (with the concrete reason only the user or an external party can resolve). Queue tasks can also name items in harness.enqueue's ledger_refs. While actionable items remain and nothing is running or queued, Bcode continues your turn automatically, so keep states current. At most {MAX_LEDGER_ITEMS} items, {MAX_LEDGER_EVIDENCE} evidence entries per item (oldest dropped first)."
+            "Record and track the outcomes the user asked for in this coordinating session's outcome ledger. For coordinators only: a delegated worker reports its outcome, evidence and anything unfinished through its final response (its handoff) instead of a ledger of its own. Call it with no changes to read the ledger. Changes (applied in order, all or none): add (id, text: one requested outcome in the user's terms; optional state), update (id; state, evidence to attach, or new text; blocked requires a reason), link (id; queue task IDs or keys and/or child session_ids working on it), remove (id; for items recorded by mistake). States: not_started, in_progress, delivered (attach evidence via update, not add), blocked (with the concrete reason only the user or an external party can resolve). Queue tasks can also name items in harness.enqueue's ledger_refs. While actionable items remain and nothing is running or queued, Bcode continues your turn automatically, so keep states current. Use nonblank strings; length limits count UTF-8 bytes. At most {MAX_LEDGER_ITEMS} items, {MAX_LEDGER_EVIDENCE} evidence entries per item (oldest dropped first)."
         ),
         input_schema: json!({"type":"object", "additionalProperties":false, "properties": {
             "changes": {"type":"array", "maxItems": MAX_LEDGER_CHANGES, "items": {
-                "type":"object", "required":["action","id"], "properties": {
-                    "action": {"type":"string", "enum":["add","update","link","remove"]},
-                    "id": {"type":"string", "description":"Short stable item id, unique in this ledger (for example \"login-flow\")."},
-                    "text": {"type":"string", "maxLength": MAX_LEDGER_ITEM_TEXT_BYTES, "description":"add/update: the requested outcome."},
-                    "state": state,
-                    "reason": {"type":"string", "maxLength": MAX_LEDGER_REASON_BYTES, "description":"Required with state blocked: what blocks it."},
-                    "evidence": {"type":"array", "maxItems": MAX_LEDGER_EVIDENCE, "items": {"type":"string", "maxLength": MAX_LEDGER_EVIDENCE_BYTES}, "description":"update: how delivery was verified (test run, commit, file)."},
-                    "tasks": {"type":"array", "maxItems": MAX_LEDGER_CHILDREN, "items": {"type":"string"}, "description":"link: queue task IDs or keys."},
-                    "children": {"type":"array", "maxItems": MAX_LEDGER_CHILDREN, "items": {"type":"string"}, "description":"link: child session_ids delegated by this session."},
-                },
+                "anyOf": [
+                    {"type":"object", "additionalProperties":false, "required":["action","id","text"], "properties":{
+                        "action":{"type":"string","enum":["add"]}, "id":id, "text":text, "state":state, "reason":reason
+                    }},
+                    {"type":"object", "additionalProperties":false, "required":["action","id"], "properties":{
+                        "action":{"type":"string","enum":["update"]}, "id":id, "state":state, "reason":reason, "text":text, "evidence":evidence
+                    }},
+                    {"type":"object", "additionalProperties":false, "required":["action","id"], "properties":{
+                        "action":{"type":"string","enum":["link"]}, "id":id, "tasks":tasks, "children":children
+                    }},
+                    {"type":"object", "additionalProperties":false, "required":["action","id"], "properties":{
+                        "action":{"type":"string","enum":["remove"]}, "id":id
+                    }}
+                ]
             }},
         }}),
     }
@@ -221,6 +273,81 @@ mod tests {
     use super::*;
     use crate::delegation::CallFailure;
     use std::cell::RefCell;
+
+    #[test]
+    fn schema_limits_fields_by_action() {
+        let schema = definition().input_schema;
+        let variants = schema["properties"]["changes"]["items"]["anyOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(variants.len(), 4);
+        for variant in variants {
+            assert_eq!(variant["additionalProperties"], false);
+            let fields = &variant["properties"];
+            let action = &fields["action"]["enum"][0];
+            assert_eq!(fields.get("evidence").is_some(), action == "update");
+            assert_eq!(fields.get("tasks").is_some(), action == "link");
+            assert_eq!(
+                variant["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("text")),
+                action == "add"
+            );
+        }
+    }
+
+    #[test]
+    fn preparation_reports_the_bad_change_without_echoing_input() {
+        use crate::delegation::SimpleInvocation;
+        for (bad, hint) in [
+            (
+                json!({"action":"add","id":"x","text":"x","evidence":["private"]}),
+                "separate update",
+            ),
+            (
+                json!({"action":"update","id":"x","evidence":"private"}),
+                "array of strings",
+            ),
+            (
+                json!({"action":"link","id":"x","children":["private"]}),
+                "UUIDs",
+            ),
+            (
+                json!({"action":"remove","id":"x","private":true}),
+                "only action",
+            ),
+            (
+                json!({"action":"update","id":"x","state":"private"}),
+                "state must be",
+            ),
+            (
+                json!({"action":"update","id":"x","state":"blocked"}),
+                "requires a reason",
+            ),
+        ] {
+            let args = json!({"changes":[{"action":"add","id":"x","text":"x"}, bad]});
+            let error = SimpleInvocation::parse(LEDGER_TOOL, &args).unwrap_err();
+            assert!(
+                error.contains("changes[1]") && error.contains(hint),
+                "{error}"
+            );
+            assert!(!error.contains("private"));
+        }
+    }
+
+    #[test]
+    fn optional_arrays_can_be_omitted_or_null_in_action_variants() {
+        let input = LedgerInput::parse(&json!({"changes":[
+            {"action":"add","id":"x","text":"x"},
+            {"action":"update","id":"x","state":"in_progress","evidence":null},
+            {"action":"link","id":"x","tasks":["lane"],"children":null},
+            {"action":"remove","id":"x"}
+        ]}))
+        .unwrap();
+        input.validate().unwrap();
+        assert_eq!(input.changes.len(), 4);
+    }
 
     struct Recorder {
         calls: RefCell<Vec<(String, Value)>>,
