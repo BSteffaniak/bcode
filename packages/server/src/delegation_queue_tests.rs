@@ -609,6 +609,111 @@ async fn exhausted_delegation_limits_keep_tasks_queued_until_a_child_settles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // One scenario: an episode of low space and its recovery.
+async fn low_disk_space_keeps_worktree_tasks_queued_and_notifies_once_per_episode() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let fixture = Fixture::new().await;
+    let repository = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "initial"][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=bcode",
+                "-c",
+                "user.email=bcode@example.com",
+            ])
+            .args(args)
+            .current_dir(repository.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let repo_root = fixture
+        .state
+        .sessions
+        .create_session(
+            Some("repo root".into()),
+            repository.path().canonicalize().unwrap(),
+        )
+        .await
+        .unwrap()
+        .id;
+    let parent = fixture
+        .delegate(repo_root, "coordinator", "echo-all plan")
+        .await;
+    fixture.wait_all(repo_root, &[parent]).await;
+
+    fixture.state.disk_space.set_fixed(Some(GIB));
+    let mut wide = task("echo-all wide", "wide", 0, &[]);
+    wide.request.create_worktree = Some(bcode_session_models::delegation::NativeWorktreeCreation {
+        name: "wide".into(),
+    });
+    let queued = fixture.enqueue(parent, vec![wide]).await;
+    let wide = task_id(&queued, "wide");
+    let deferrals = || async {
+        dispatch_notifications(&fixture.state, parent)
+            .await
+            .into_iter()
+            .filter(|key| key.starts_with(&format!("queue:{wide}:0:deferred:")))
+            .count()
+    };
+    wait_for("the deferral is reported", || async {
+        deferrals().await == 1
+    })
+    .await;
+    wait_for("the pass ended", || async {
+        !delegation_queue::pass_running(&fixture.state, parent)
+    })
+    .await;
+    // The task stays queued, not blocked, and nothing was created.
+    let queue = fixture.queue(parent).await;
+    assert_eq!(state_of(&queue, "wide"), DelegationTaskState::Queued);
+    assert!(queue.tasks[0].reason.is_none(), "{queue:?}");
+    assert!(!repository.path().join(".bcode").join("worktrees").exists());
+    // Waiting for space does not keep the daemon alive, but the next startup retries it.
+    assert_eq!(fixture.state.delegation_queues.dispatchable_count(), 0);
+    assert_eq!(delegation_queue::marked(&fixture.state), vec![parent]);
+
+    // Retrying while space stays low reports nothing new.
+    fixture
+        .dispatch(parent, serde_json::json!({"limits": limits()}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for("the retry ended", || async {
+        !delegation_queue::pass_running(&fixture.state, parent)
+    })
+    .await;
+    assert_eq!(
+        state_of(&fixture.queue(parent).await, "wide"),
+        DelegationTaskState::Queued
+    );
+    assert_eq!(deferrals().await, 1);
+
+    // Once space is freed, any harness.dispatch call starts the task.
+    fixture.state.disk_space.set_fixed(Some(5 * GIB));
+    fixture
+        .dispatch(parent, serde_json::json!({"limits": limits()}))
+        .await;
+    wait_for("the task starts once space is free", || async {
+        state_of(&fixture.queue(parent).await, "wide") == DelegationTaskState::Started
+    })
+    .await;
+    assert!(repository.path().join(".bcode").join("worktrees").is_dir());
+    fixture.wait_all(parent, &[wide]).await;
+    wait_for("the start is reported", || async {
+        dispatch_notifications(&fixture.state, parent)
+            .await
+            .contains(&format!("queue:{wide}:0:started"))
+    })
+    .await;
+    assert_eq!(deferrals().await, 1);
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn paused_queues_do_not_keep_the_daemon_alive() {
     let fixture = Fixture::new().await;
     let parent = fixture.coordinator().await;

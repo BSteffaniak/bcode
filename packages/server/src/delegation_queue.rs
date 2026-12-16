@@ -28,6 +28,16 @@
 //! Each start, and each task that cannot start, is reported to the session through a session
 //! notification worded by the plugin that enqueued the task (`bcode.dispatch-notifier/v1`).
 //! Only one pass runs per session at a time; triggers during a pass rerun it.
+//!
+//! A task whose new worktree is refused because its filesystem is below the free-space floor
+//! stays queued: low space is transient, so blocking it (and, transitively, its dependents)
+//! would need the coordinator to restore each task by hand. The pass stops there, keeping
+//! priority order, and the session is told once per low-space episode (a `deferred` event). The
+//! episode ends when a later start attempt gets past the space check. The task is retried at the
+//! next trigger, including any `harness.dispatch` call, so a coordinator that freed space with
+//! nothing running can resume dispatch itself. While deferred, the session does not count as
+//! dispatchable work for idle shutdown (nothing happens until someone acts or a child settles),
+//! but its marker stays so the next daemon's startup retries it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -167,6 +177,9 @@ pub struct Queues {
     /// Enqueuing turns that could pass bypass to `inherit` children, by task (never persisted,
     /// so a restarted daemon starts such tasks enforcing).
     bypass: StdMutex<BTreeMap<SessionId, Arc<TurnCancelState>>>,
+    /// Sessions whose dispatch waits for free disk space, with the episode's start in Unix
+    /// milliseconds (part of the deferral notification's idempotency key).
+    low_disk: StdMutex<BTreeMap<SessionId, u64>>,
 }
 
 fn guard<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -212,6 +225,25 @@ impl Queues {
         guard(&self.dispatchable).remove(&session);
         guard(&self.without_queue).remove(&session);
         guard(&self.locks).remove(&session);
+        guard(&self.low_disk).remove(&session);
+    }
+
+    /// Start a low-space episode for `session`, returning its identity, or `None` when one is
+    /// already open (its notification was sent).
+    fn open_low_disk_episode(&self, session: SessionId) -> Option<u64> {
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            });
+        match guard(&self.low_disk).entry(session) {
+            std::collections::btree_map::Entry::Occupied(_) => None,
+            std::collections::btree_map::Entry::Vacant(entry) => Some(*entry.insert(started)),
+        }
+    }
+
+    fn close_low_disk_episode(&self, session: SessionId) {
+        guard(&self.low_disk).remove(&session);
     }
 }
 
@@ -633,9 +665,9 @@ pub async fn dispatch(
         persist(state, session, &mut queue, Vec::new()).await?;
     }
     drop(held);
-    if changed {
-        trigger(state, session);
-    }
+    // Every call retries dispatch, so a coordinator can resume a task deferred for low disk
+    // space once it freed some.
+    trigger(state, session);
     response(state, session, &queue, input.limits).await
 }
 
@@ -832,13 +864,39 @@ async fn pass(state: &Arc<ServerState>, session: SessionId) -> Result<(), Failur
             None
         };
         for task in &blocked {
-            report(state, session, &queue, task, DispatchEvent::Blocked).await;
+            report(state, session, &queue, task, DispatchEvent::Blocked, None).await;
         }
         match started {
-            Some((queue, task, event)) => report(state, session, &queue, &task, event).await,
+            Some(Attempt::Recorded(queue, task, event)) => {
+                report(state, session, &queue, &task, event, None).await;
+            }
+            Some(Attempt::Deferred(task, episode)) => {
+                if let Some(episode) = episode {
+                    report(
+                        state,
+                        session,
+                        &queue,
+                        &task,
+                        DispatchEvent::Deferred,
+                        Some(episode),
+                    )
+                    .await;
+                }
+                return Ok(());
+            }
             None => return Ok(()),
         }
     }
+}
+
+/// What a start attempt did, when it did anything to report.
+enum Attempt {
+    /// The task started or became blocked; the queue was updated.
+    Recorded(DelegationQueue, DelegationQueueTask, DispatchEvent),
+    /// The task stays queued because its worktree's filesystem is low on space; the pass
+    /// stops. Carries the task with the reason (not persisted) and the episode to report, when
+    /// this attempt opened one.
+    Deferred(DelegationQueueTask, Option<u64>),
 }
 
 /// Start `task` if a lane is free, then record and return the outcome to report. `None` means
@@ -849,7 +907,7 @@ async fn start_ready(
     queue: &DelegationQueue,
     task: DelegationQueueTask,
     held: tokio::sync::MutexGuard<'_, ()>,
-) -> Result<Option<(DelegationQueue, DelegationQueueTask, DispatchEvent)>, Failure> {
+) -> Result<Option<Attempt>, Failure> {
     let request = request_of(state, session, &task).await;
     let max = request
         .as_ref()
@@ -889,6 +947,18 @@ async fn start_ready(
         // Stays queued; the next child settlement retries.
         return Ok(None);
     }
+    if let Err(failure) = &outcome
+        && failure.code == native_delegation::DISK_SPACE_LOW
+    {
+        // Stays queued and stops the pass; see the module documentation.
+        drop(held);
+        state.delegation_queues.set_dispatchable(session, false);
+        let episode = state.delegation_queues.open_low_disk_episode(session);
+        let mut deferred = task;
+        deferred.reason = Some(reason(&failure.message));
+        return Ok(Some(Attempt::Deferred(deferred, episode)));
+    }
+    state.delegation_queues.close_low_disk_episode(session);
     let mut queue = load(state, session).await?.ok_or_else(damaged)?;
     let Some(recorded) = queue
         .tasks
@@ -917,7 +987,7 @@ async fn start_ready(
     let recorded = recorded.clone();
     persist(state, session, &mut queue, Vec::new()).await?;
     drop(held);
-    Ok(Some((queue, recorded, event)))
+    Ok(Some(Attempt::Recorded(queue, recorded, event)))
 }
 
 /// Whether an `inherit` task may receive the parent's bypass: the enqueuing turn could pass it,
@@ -943,8 +1013,9 @@ async fn report(
     queue: &DelegationQueue,
     task: &DelegationQueueTask,
     event: DispatchEvent,
+    episode: Option<u64>,
 ) {
-    if let Err(reason) = Box::pin(notify(state, session, queue, task, event)).await {
+    if let Err(reason) = Box::pin(notify(state, session, queue, task, event, episode)).await {
         tracing::warn!(%session, task = %task.task_id, ?event, reason, "dispatch notification not delivered");
     }
 }
@@ -955,9 +1026,13 @@ async fn notify(
     queue: &DelegationQueue,
     task: &DelegationQueueTask,
     event: DispatchEvent,
+    episode: Option<u64>,
 ) -> Result<(), String> {
     let producer = task.producer_plugin_id.clone();
-    let key = format!("queue:{}:{}:{}", task.task_id, task.attempt, event.as_str());
+    let mut key = format!("queue:{}:{}:{}", task.task_id, task.attempt, event.as_str());
+    if let Some(episode) = episode {
+        key = format!("{key}:{episode}");
+    }
     if session_notifications::already_delivered(state, session, &producer, &key).await? {
         return Ok(());
     }
@@ -1061,7 +1136,7 @@ pub async fn recheck(state: &Arc<ServerState>, session: SessionId) {
             DelegationTaskState::Blocked => DispatchEvent::Blocked,
             DelegationTaskState::Queued | DelegationTaskState::Cancelled => continue,
         };
-        report(state, session, &queue, task, event).await;
+        report(state, session, &queue, task, event, None).await;
     }
     trigger(state, session);
 }

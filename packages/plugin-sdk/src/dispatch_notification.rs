@@ -1,10 +1,12 @@
 //! Plugin-owned wording of delegation queue dispatch notifications.
 //!
-//! When the host dispatcher starts a queued delegation task, or finds that one cannot start
-//! (its dependency failed or was cancelled, or starting it failed), it asks the plugin that
+//! When the host dispatcher starts a queued delegation task, finds that one cannot start (its
+//! dependency failed or was cancelled, or starting it failed), or defers one for a transient
+//! reason (its worktree's filesystem is below the free-space floor), it asks the plugin that
 //! enqueued the task to word a notification for the session that owns the queue. The plugin
 //! decides whether to notify and words the message; the host bounds it, attributes it to that
-//! plugin, and delivers it to the queue's session only, at most once per task attempt and event.
+//! plugin, and delivers it to the queue's session only, at most once per task attempt and event
+//! (a deferral at most once per low-space episode).
 use bcode_session_models::SessionId;
 use bcode_session_models::delegation_queue::NativeQueueTaskView;
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,10 @@ pub enum DispatchEvent {
     Started,
     /// The task will not start until someone acts; the task's `reason` says why.
     Blocked,
+    /// The task stays queued but cannot start for now, for a reason that can clear without
+    /// changing the queue (the filesystem for its worktree is low on space); the task's
+    /// `reason` says why. Dispatch waits and retries at its next trigger.
+    Deferred,
 }
 
 impl DispatchEvent {
@@ -33,6 +39,7 @@ impl DispatchEvent {
         match self {
             Self::Started => "started",
             Self::Blocked => "blocked",
+            Self::Deferred => "deferred",
         }
     }
 }

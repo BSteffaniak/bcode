@@ -173,6 +173,18 @@ pub fn compose_dispatch(
             ),
             "Fix the cause, then reprioritize it with harness.dequeue (action reprioritize) to return it to the queue, or cancel it; delegate the work another way if it is still needed.".to_owned(),
         ],
+        DispatchEvent::Deferred => vec![
+            format!(
+                "Work queue update (automatic message from Bcode, not from the user): queued {label} cannot start yet and stays queued; dispatch waits."
+            ),
+            format!(
+                "Reason: {}",
+                task.reason
+                    .as_deref()
+                    .map_or_else(|| "not recorded".to_owned(), |reason| bounded_single_line(reason, FAILURE_BYTES * 2))
+            ),
+            "Dispatch retries when a child settles or the queue changes. Free space if you can do so safely (remove worktrees whose work is integrated, or unneeded build outputs), then call harness.dispatch (for example paused false) to retry now; harness.context reports free space. You are not notified again while space stays low.".to_owned(),
+        ],
     };
     let mut text = lines.join("\n");
     if text.len() > MAX_NOTIFICATION_TEXT_BYTES {
@@ -261,6 +273,7 @@ mod tests {
     #[test]
     fn dispatch_notifications_name_the_lane_and_what_to_do() {
         use bcode_plugin_sdk::dispatch_notification::DispatchEvent;
+        use bcode_session_models::delegation_queue::DelegationTaskState;
         let started = dispatch(DispatchEvent::Started, None);
         let text = compose_dispatch(&started).notification.unwrap().text;
         assert!(text.contains("automatic message from Bcode"));
@@ -274,6 +287,14 @@ mod tests {
         assert!(text.contains("is blocked and will not start"));
         assert!(text.contains("Reason: dependency lane-a failed"));
         assert!(text.contains("harness.dequeue"));
+        let mut deferred = dispatch(DispatchEvent::Deferred, Some("only 1.0 GiB free"));
+        deferred.task.state = DelegationTaskState::Queued;
+        let response = compose_dispatch(&deferred);
+        assert!(response.is_bounded());
+        let text = response.notification.unwrap().text;
+        assert!(text.contains("stays queued"));
+        assert!(text.contains("Reason: only 1.0 GiB free"));
+        assert!(text.contains("harness.dispatch"));
     }
 
     #[test]
