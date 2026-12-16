@@ -516,6 +516,8 @@ fn rendered_text(buffer: &Buffer) -> String {
 
 #[path = "child_monitor_tests.rs"]
 mod child_monitor_tests;
+#[path = "monitor_visual_tests.rs"]
+mod monitor_visual_tests;
 
 #[path = "monitor_stress_tests.rs"]
 mod monitor_stress_tests;
