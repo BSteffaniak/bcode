@@ -64,6 +64,7 @@ pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
     SUBMISSION_ACCOUNT_RECIPE,
     DELEGATION_NOTIFY_OPT_OUT,
     DELEGATION_QUEUE,
+    OUTCOME_LEDGER,
 ];
 
 /// Permission requests owned by something other than a tool call
@@ -109,6 +110,15 @@ pub const DELEGATION_QUEUE: StorageFeature = StorageFeature {
     class: StorageFeatureClass::Compat,
 };
 
+/// `outcome_ledger_changed` events: a coordinator's durable outcome ledger.
+///
+/// Builds that do not know them keep them as inert history; nothing they append or derive
+/// depends on the ledger, and their continuation gate simply reviews without it.
+pub const OUTCOME_LEDGER: StorageFeature = StorageFeature {
+    id: "outcome_ledger",
+    class: StorageFeatureClass::Compat,
+};
+
 /// Whether this build implements the feature with this identifier.
 #[must_use]
 pub fn is_known_storage_feature(id: &str) -> bool {
@@ -127,6 +137,7 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
         }
         crate::SessionEventKind::PageResourcesResolved { .. } => vec![PAGE_RESOURCES_RESOLVED],
         crate::SessionEventKind::DelegationQueueChanged { .. } => vec![DELEGATION_QUEUE],
+        crate::SessionEventKind::OutcomeLedgerChanged { .. } => vec![OUTCOME_LEDGER],
         crate::SessionEventKind::ChildSessionCreated {
             spawning: Some(spawning),
             ..
@@ -331,6 +342,16 @@ mod tests {
         assert_eq!(event_storage_features(&kind), vec![DELEGATION_QUEUE]);
         assert_eq!(DELEGATION_QUEUE.class, StorageFeatureClass::Compat);
         assert!(is_known_storage_feature(DELEGATION_QUEUE.id));
+    }
+
+    #[test]
+    fn outcome_ledger_changes_require_the_compatible_ledger_feature() {
+        let kind = crate::SessionEventKind::OutcomeLedgerChanged {
+            ledger: Box::new(crate::outcome_ledger::OutcomeLedger::new()),
+        };
+        assert_eq!(event_storage_features(&kind), vec![OUTCOME_LEDGER]);
+        assert_eq!(OUTCOME_LEDGER.class, StorageFeatureClass::Compat);
+        assert!(is_known_storage_feature(OUTCOME_LEDGER.id));
     }
 
     #[test]

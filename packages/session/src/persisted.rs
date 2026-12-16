@@ -807,6 +807,9 @@ enum PersistedSessionEventKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         requests: Vec<bcode_session_models::delegation_queue::DelegationQueuedRequest>,
     },
+    OutcomeLedgerChanged {
+        ledger: Box<bcode_session_models::outcome_ledger::OutcomeLedger>,
+    },
     ModelChanged {
         provider: String,
         model: String,
@@ -1370,6 +1373,9 @@ impl From<&SessionEventKind> for PersistedSessionEventKind {
                     requests: requests.clone(),
                 }
             }
+            SessionEventKind::OutcomeLedgerChanged { ledger } => Self::OutcomeLedgerChanged {
+                ledger: ledger.clone(),
+            },
             SessionEventKind::PermissionResolved {
                 permission_id,
                 approved,
@@ -1921,6 +1927,9 @@ impl PersistedSessionEventKind {
             Self::DelegationQueueChanged { queue, requests } => {
                 SessionEventKind::DelegationQueueChanged { queue, requests }
             }
+            Self::OutcomeLedgerChanged { ledger } => {
+                SessionEventKind::OutcomeLedgerChanged { ledger }
+            }
             Self::PermissionResolved {
                 permission_id,
                 approved,
@@ -2448,6 +2457,38 @@ mod tests {
         let encoded = encode_session_event(&event).unwrap();
         let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(value["storage_features"][0]["id"], "delegation_queue");
+        assert_eq!(value["storage_features"][0]["class"], "compat");
+        assert_eq!(decode_session_event(&encoded).unwrap(), event);
+    }
+
+    #[test]
+    fn outcome_ledger_changes_persist_with_the_compatible_ledger_feature() {
+        use bcode_session_models::outcome_ledger::{LedgerItem, OutcomeLedger, OutcomeState};
+        let session_id = SessionId::new();
+        let mut ledger = OutcomeLedger::new();
+        ledger.items.push(LedgerItem {
+            id: "login".into(),
+            text: "Users can log in".into(),
+            state: OutcomeState::Delivered,
+            reason: None,
+            evidence: vec!["login tests pass".into()],
+            children: vec![SessionId::new()],
+            order: 0,
+        });
+        ledger.next_order = 1;
+        let event = SessionEvent {
+            schema_version: CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            sequence: 5,
+            timestamp_ms: 1,
+            session_id,
+            provenance: None,
+            kind: SessionEventKind::OutcomeLedgerChanged {
+                ledger: Box::new(ledger),
+            },
+        };
+        let encoded = encode_session_event(&event).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(value["storage_features"][0]["id"], "outcome_ledger");
         assert_eq!(value["storage_features"][0]["class"], "compat");
         assert_eq!(decode_session_event(&encoded).unwrap(), event);
     }

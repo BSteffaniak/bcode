@@ -169,6 +169,7 @@ pub const fn classify_persisted_event(kind: &SessionEventKind) -> PersistedEvent
         | SessionEventKind::PermissionResolved { .. }
         | SessionEventKind::PageResourcesResolved { .. }
         | SessionEventKind::DelegationQueueChanged { .. }
+        | SessionEventKind::OutcomeLedgerChanged { .. }
         | SessionEventKind::RuntimeWorkStarted { .. }
         | SessionEventKind::RuntimeWorkFinished { .. }
         | SessionEventKind::RuntimeWorkProgress { .. }
@@ -564,6 +565,7 @@ fn project_non_transcript_event(
         | SessionEventKind::PermissionResolved { .. }
         | SessionEventKind::PageResourcesResolved { .. }
         | SessionEventKind::DelegationQueueChanged { .. }
+        | SessionEventKind::OutcomeLedgerChanged { .. }
         | SessionEventKind::RuntimeWorkStarted { .. }
         | SessionEventKind::RuntimeWorkFinished { .. }
         | SessionEventKind::RuntimeWorkProgress { .. }

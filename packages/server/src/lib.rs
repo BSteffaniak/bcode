@@ -35938,6 +35938,7 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
         SessionEventKind::AgentChanged { .. } => "agent_changed",
         SessionEventKind::ModelTurnStarted { .. } => "model_turn_started",
         SessionEventKind::ModelFeatureFidelityNegotiated { .. } => {
+        SessionEventKind::OutcomeLedgerChanged { .. } => "outcome_ledger_changed",
             "model_feature_fidelity_negotiated"
         }
         SessionEventKind::ModelTurnFinished { .. } => "model_turn_finished",

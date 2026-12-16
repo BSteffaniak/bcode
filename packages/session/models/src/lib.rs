@@ -184,6 +184,7 @@ pub use spawning::*;
 
 pub mod delegation;
 pub mod delegation_queue;
+pub mod outcome_ledger;
 
 pub mod observation;
 
@@ -1840,6 +1841,7 @@ pub const fn persisted_session_event_kind_name(kind: &SessionEventKind) -> &'sta
         SessionEventKind::PermissionResolved { .. } => "permission_resolved",
         SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
         SessionEventKind::DelegationQueueChanged { .. } => "delegation_queue_changed",
+        SessionEventKind::OutcomeLedgerChanged { .. } => "outcome_ledger_changed",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
@@ -5809,6 +5811,13 @@ pub enum SessionEventKind {
         /// `request_sequence` find theirs here.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         requests: Vec<delegation_queue::DelegationQueuedRequest>,
+    },
+    /// The session's outcome ledger changed (storage feature
+    /// [`storage_features::OUTCOME_LEDGER`]). Holds the whole bounded ledger; the latest such
+    /// event is the current ledger. Not model context and not shown in transcripts.
+    OutcomeLedgerChanged {
+        /// The ledger after the change.
+        ledger: Box<outcome_ledger::OutcomeLedger>,
     },
 }
 

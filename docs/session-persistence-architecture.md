@@ -636,6 +636,16 @@ drop the reference. The events use the `compat` storage feature `delegation_queu
 does not know it keeps them as inert history and simply does not dispatch queued work, and nothing
 it appends or derives depends on the queue.
 
+## Outcome ledger
+
+A session's outcome ledger ([native delegation](native-delegation.md#outcome-ledger)) is
+canonical session state stored as `outcome_ledger_changed` events. Each change appends one event
+holding the whole bounded ledger; the latest such event is the current ledger, located through the
+existing `idx_events_event_type` index, so reading it never replays history and needs no
+projection. The events use the `compat` storage feature `outcome_ledger`: a build that does not
+know it keeps them as inert history, and nothing it appends or derives depends on the ledger (its
+continuation gate simply reviews without it).
+
 ## Host approval decisions
 
 Event schema 61 adds `host_decisions` to managed observation-page records (native approvals the
@@ -944,6 +954,7 @@ older decoder cannot even preserve (for example a changed payload encoding).
 | `submission_account_recipe` | `write_incompat` | `submission_accepted` and `submission_recovery_authorized` events whose execution descriptor names an exact account (`account_reference`). |
 | `delegation_notify_opt_out` | `read_incompat` | `child_session_created` events whose delegation intent records `notify_parent: false`. |
 | `delegation_queue` | `compat` | `delegation_queue_changed` events: a coordinator's delegation work queue (see "Delegation work queue"). |
+| `outcome_ledger` | `compat` | `outcome_ledger_changed` events: a coordinator's outcome ledger (see "Outcome ledger"). |
 
 ### Schema steps
 

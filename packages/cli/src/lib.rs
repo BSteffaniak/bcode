@@ -18413,6 +18413,7 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
         SessionEventKind::PermissionResolved { .. } => "permission_resolved",
         SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
         SessionEventKind::DelegationQueueChanged { .. } => "delegation_queue_changed",
+        SessionEventKind::OutcomeLedgerChanged { .. } => "outcome_ledger_changed",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
@@ -20311,6 +20312,17 @@ fn print_non_trace_session_event(event: &SessionEvent) {
                 page.is_some(),
                 pending.len(),
                 not_fetched.len()
+            );
+        }
+        SessionEventKind::OutcomeLedgerChanged { ledger } => {
+            let counts = ledger.summary().counts;
+            println!(
+                "#{} outcome ledger: not_started={} in_progress={} delivered={} blocked={}",
+                event.sequence,
+                counts.not_started,
+                counts.in_progress,
+                counts.delivered,
+                counts.blocked
             );
         }
         SessionEventKind::DelegationQueueChanged { queue, requests } => {
