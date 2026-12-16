@@ -1,0 +1,157 @@
+/// Managed authentication types: custody, namespaces, readiness and the
+/// transient sensitive interaction surface. Contracts that coordinate native
+/// login (the harness family) import them from here. Sensitive payloads are
+/// transient transport only; they never enter session events, model context,
+/// telemetry or request tracing.
+plugin bcode.provider_auth_managed version 1;
+
+/// Managed authentication values shared by the contracts that carry them.
+interface managed-auth {
+    /// Supported execution boundary for a plugin-authenticated login method.
+    enum auth-preparation-mode {
+        /// Begin may mutate native state; positive native inactivity admission is required.
+        native_protocol,
+        /// Begin only prepares a client-terminal plan; it must not launch native login.
+        client_terminal,
+    }
+
+    /// Custody is explicit; native login never implies an empty host vault profile.
+    enum auth-custody-mode {
+        /// Supported native login owns credential storage and refresh.
+        native_managed,
+        /// Host-owned, plugin-scoped vault credentials; no general enumeration is granted.
+        vault_managed,
+        /// An explicit external credential source, not an ambient fallback.
+        external,
+    }
+
+    /// Verified actual credential namespace, independent of session/instance identity.
+    /// The owning plugin supplies native namespace semantics; the daemon verifies selection.
+    @strict
+    record auth-namespace {
+        /// Canonical enabled plugin owner.
+        plugin_id: string,
+        /// Canonical opaque identity of actual credential storage, not a display profile.
+        credential_namespace: string,
+    }
+
+    /// Sanitized reason; provider errors and callback material are never diagnostic text.
+    enum managed-auth-failure {
+        /// Credentials are absent.
+        missing,
+        /// Credentials expired.
+        expired,
+        /// Credentials were rejected.
+        rejected,
+        /// Remote verification could not reach the service.
+        network,
+        /// Service throttled verification/login.
+        rate_limited,
+        /// Managed policy disallows this operation or billing route.
+        policy,
+        /// Native login is not supported by this version/protocol.
+        unsupported,
+        /// An attempted mutation has no authoritative outcome; inspect, never replay.
+        uncertain,
+    }
+
+    /// Local readiness and remote verification are distinct facts.
+    @strict
+    @tag("state")
+    variant auth-readiness {
+        /// No trustworthy inspection has completed (including daemon restart).
+        unknown,
+        /// Usable local configuration observed; not proof of remote acceptance.
+        ready,
+        /// User interaction required.
+        login_required,
+        /// An explicit remote verification succeeded.
+        verified,
+        /// Normalized inspection or verification failure.
+        blocked { failure: managed-auth-failure },
+    }
+
+    /// Secret-free observation, not an enduring authorization to execute.
+    @strict
+    record managed-auth-status {
+        /// Actual namespace inspected.
+        namespace: auth-namespace,
+        /// Explicit custody route selected by admission.
+        custody: auth-custody-mode,
+        /// Observation; callers must not silently change custody when blocked.
+        readiness: auth-readiness,
+    }
+
+    /// Live-daemon flow identity. A handle is correlation, not caller authority.
+    @strict
+    record managed-auth-handle {
+        /// Unique daemon boot identity; restart always invalidates callback material.
+        daemon_epoch: string,
+        /// Monotonic identifier within this boot.
+        flow_id: u64,
+    }
+
+    /// Ephemeral coordination phase, independent of session execution settlement.
+    enum managed-flow-phase {
+        /// Waiting for interaction or an explicit poll.
+        pending,
+        /// A one-shot command awaits acknowledgment.
+        in_flight,
+        /// Cleanup requested; acknowledgment is not proof of no effects.
+        cancelling,
+        /// Outcome unknown; read-only inspection required, never automatic replay.
+        uncertain,
+        /// An authoritative terminal auth response was observed.
+        settled,
+    }
+
+    /// Secret-free live daemon observation, not a durable reconnect checkpoint.
+    @strict
+    record managed-flow-snapshot {
+        /// Boot-scoped flow identity.
+        handle: managed-auth-handle,
+        /// Current one-shot step revision; clients reject older live observations.
+        revision: u64,
+        /// Coordination state, not session execution state.
+        phase: managed-flow-phase,
+        /// Explicit native readiness observation.
+        readiness: auth-readiness,
+        /// Dedicated sensitive auth surface has an interaction; no material included.
+        needs_sensitive_interaction: bool,
+    }
+
+    /// Sensitive interaction dedicated to the authentication surface, never generic Prompt.
+    @strict
+    @tag("kind")
+    variant sensitive-auth-interaction {
+        /// Native-supported browser/device login.
+        browser {
+            /// Correlates a single interaction revision.
+            request_id: string,
+            /// Sensitive authorization URL, not a public diagnostic.
+            @secret url: string,
+            /// Optional sensitive device code.
+            @secret user_code: string?,
+        },
+        /// Hidden entry for a callback URL, one-time code, or secret.
+        input {
+            /// Correlates a single interaction revision.
+            request_id: string,
+        },
+        /// Version-gated native handoff; no fabricated RPC login protocol.
+        native_handoff {
+            /// Correlates a single interaction revision.
+            request_id: string,
+        },
+    }
+
+    /// Dedicated hidden input, only for ephemeral, trace-exempt transport.
+    /// Decoding does not check its bounds: receivers call `is_valid`.
+    @strict
+    record auth-sensitive-input {
+        /// Matches the currently pending sensitive request.
+        request_id: string,
+        /// Secret value, borrowed only for direct transport to the owning plugin.
+        @secret value: string,
+    }
+}

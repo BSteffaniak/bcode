@@ -38,8 +38,9 @@ impl AuthVaultLifecycle<'_> {
     /// Explicitly inspect this account only. Never verifies remotely or exposes vault errors.
     #[must_use]
     pub fn local_readiness(&self) -> AuthReadiness {
-        self.inspect_local()
-            .unwrap_or(AuthReadiness::Blocked(ManagedAuthFailure::Uncertain))
+        self.inspect_local().unwrap_or(AuthReadiness::Blocked {
+            failure: ManagedAuthFailure::Uncertain,
+        })
     }
 
     pub(super) fn inspect_local(&self) -> Result<AuthReadiness, AuthVaultLifecycleError> {

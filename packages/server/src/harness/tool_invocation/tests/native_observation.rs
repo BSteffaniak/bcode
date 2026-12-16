@@ -24,14 +24,16 @@ pub(super) async fn observe_native_read(
         state,
         &owner,
         &opening,
-        HarnessServiceResponseKind::Opened(HarnessSessionBinding {
-            schema_version: HARNESS_SCHEMA_VERSION,
-            session_id: session.to_string(),
-            instance_id: opening.instance.instance_id.clone(),
-            native_session_id: "fixture-native".into(),
-            native_version: "fixture".into(),
-            generation: owner.generation,
-        }),
+        HarnessServiceResponseKind::Opened {
+            response: HarnessSessionBinding {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                session_id: session.to_string(),
+                instance_id: opening.instance.instance_id.clone(),
+                native_session_id: "fixture-native".into(),
+                native_version: "fixture".into(),
+                generation: owner.generation,
+            },
+        },
     )
     .await;
     let selected = state.sessions.external_harness_state(&owner).await.unwrap();
@@ -55,14 +57,16 @@ pub(super) async fn observe_native_read(
         state,
         &owner,
         &submission,
-        HarnessServiceResponseKind::Receipt(HarnessReceipt {
-            submission_id: "fixture-submit".into(),
-            attempt_id: "fixture-attempt".into(),
-            session_id: session.to_string(),
-            generation: owner.generation,
-            state: HarnessDeliveryState::NativeAccepted,
-            native_request_id: None,
-        }),
+        HarnessServiceResponseKind::Receipt {
+            response: HarnessReceipt {
+                submission_id: "fixture-submit".into(),
+                attempt_id: "fixture-attempt".into(),
+                session_id: session.to_string(),
+                generation: owner.generation,
+                state: HarnessDeliveryState::NativeAccepted,
+                native_request_id: None,
+            },
+        },
     )
     .await;
     Box::pin(approve_and_observe(state, caller, call, &owner, target)).await;
@@ -169,16 +173,18 @@ pub(super) fn opening_request(
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: "fixture-open".into(),
         instance: instance.clone(),
-        kind: HarnessRequestKind::Open(HarnessOpenRequest {
-            context: None,
-            open_id: "fixture-open".into(),
-            session_id: session.to_string(),
-            generation: 1,
-            working_directory: directory.to_str().unwrap().into(),
-            resume: None,
-            parent_assistance: None,
-            bridged_tools: Vec::new(),
-        }),
+        kind: HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "fixture-open".into(),
+                session_id: session.to_string(),
+                generation: 1,
+                working_directory: directory.to_str().unwrap().into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+        },
     }
 }
 

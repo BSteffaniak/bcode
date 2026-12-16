@@ -675,11 +675,13 @@ impl ManagedSessionCommandHandle {
                         schema_version: HARNESS_SCHEMA_VERSION,
                         request_id: mutation_id.clone(),
                         instance: snapshot.instance,
-                        kind: HarnessRequestKind::Interrupt(HarnessControlRequest {
-                            target: snapshot.target,
-                            mutation_id,
-                            expected_submission_id,
-                        }),
+                        kind: HarnessRequestKind::Interrupt {
+                            request: HarnessControlRequest {
+                                target: snapshot.target,
+                                mutation_id,
+                                expected_submission_id,
+                            },
+                        },
                     },
                     parent_session_id: None,
                     assistance_destination_session_id: None,
@@ -717,11 +719,13 @@ impl ManagedSessionCommandHandle {
                         schema_version: HARNESS_SCHEMA_VERSION,
                         request_id: mutation_id.clone(),
                         instance: snapshot.instance,
-                        kind: HarnessRequestKind::Configure(HarnessConfigureRequest {
-                            target: snapshot.target,
-                            mutation_id,
-                            setting,
-                        }),
+                        kind: HarnessRequestKind::Configure {
+                            request: HarnessConfigureRequest {
+                                target: snapshot.target,
+                                mutation_id,
+                                setting,
+                            },
+                        },
                     },
                     parent_session_id: None,
                     assistance_destination_session_id: None,
@@ -754,10 +758,10 @@ impl ManagedSessionCommandHandle {
             })
             .await?;
         match response.kind {
-            HarnessServiceResponseKind::Opened(binding) => Ok(binding.generation),
-            HarnessServiceResponseKind::Failure(failure) => Err(ClientError::Protocol(format!(
-                "managed recovery failed: {failure:?}"
-            ))),
+            HarnessServiceResponseKind::Opened { response: binding } => Ok(binding.generation),
+            HarnessServiceResponseKind::Failure { response: failure } => Err(
+                ClientError::Protocol(format!("managed recovery failed: {failure:?}")),
+            ),
             _ => Err(invalid()),
         }
     }

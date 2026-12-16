@@ -43,7 +43,7 @@ fn poll(
     request: &HarnessObserveRequest,
     cycle: usize,
 ) -> HarnessObservationPage {
-    let HarnessServiceResponseKind::Observations(page) = stream
+    let HarnessServiceResponseKind::Observations { response: page } = stream
         .observation_page(prepared, request, &Settlement::Unsupported)
         .unwrap_or_else(|error| panic!("observation cycle {cycle}: {error:?}"))
     else {
@@ -140,7 +140,7 @@ fn a_malformed_result_is_reported_as_a_gap_and_observation_continues() {
     // again and the session keeps being observed.
     let mut reported = false;
     for cycle in 1..=12 {
-        let Ok(HarnessServiceResponseKind::Observations(page)) =
+        let Ok(HarnessServiceResponseKind::Observations { response: page }) =
             stream.observation_page(&prepared, &request, &Settlement::Unsupported)
         else {
             panic!("observation cycle {cycle} must keep producing pages");

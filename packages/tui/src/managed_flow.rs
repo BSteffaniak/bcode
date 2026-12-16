@@ -414,7 +414,9 @@ pub fn apply_response_result(
 
 fn response_kind_label(response: &HarnessServiceResponse) -> String {
     match &response.kind {
-        HarnessServiceResponseKind::Failure(failure) => format!("{failure:?}").to_lowercase(),
+        HarnessServiceResponseKind::Failure { response: failure } => {
+            format!("{failure:?}").to_lowercase()
+        }
         _ => "unexpected response".to_owned(),
     }
 }
@@ -504,14 +506,14 @@ pub fn apply_configure_result(
                 chat.app.apply_managed_setting(setting);
                 format!("Switched to {label}")
             }
-            HarnessServiceResponseKind::Failure(
-                bcode_harness_models::HarnessFailure::Unsupported,
-            ) => {
+            HarnessServiceResponseKind::Failure {
+                response: bcode_harness_models::HarnessFailure::Unsupported,
+            } => {
                 format!("This native harness cannot switch to {label} mid-session")
             }
-            HarnessServiceResponseKind::Failure(
-                bcode_harness_models::HarnessFailure::Uncertain,
-            ) => {
+            HarnessServiceResponseKind::Failure {
+                response: bcode_harness_models::HarnessFailure::Uncertain,
+            } => {
                 format!("Switching to {label} has an uncertain outcome; it was not retried")
             }
             _ => format!(

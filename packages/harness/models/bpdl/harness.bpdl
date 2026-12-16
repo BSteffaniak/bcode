@@ -1,0 +1,1038 @@
+/// Renderer-neutral managed harness contracts: a native agent CLI driven by
+/// Bcode through a plugin. Identity is not execution authority: host
+/// admission and durable ownership fencing precede every mutation. Unknown
+/// variants fail closed, and an uncertain receipt never authorizes replay.
+/// Bounds and cross-field invariants are checked after decode by the
+/// generated types' `validate` methods in `bcode_harness_models`.
+plugin bcode.harness version 1;
+
+import auth = bcode.provider_auth_managed;
+
+capability HARNESS = bcode.harness.provider;
+
+/// Native session lifecycle: inspection, open, submission, observation,
+/// interaction responses, control and native authentication. Every operation
+/// carries one `harness-request` whose kind names the operation; the plugin
+/// answers with one `harness-service-response` correlated to it.
+@capability(HARNESS)
+@interface-version(1)
+interface harness {
+    /// Reference to the plugin-owned provider-auth registration and profile.
+    @strict
+    record harness-auth-binding {
+        provider_id: string,
+        profile: string,
+        /// Actual shared native credential namespace; used to coordinate login waiters.
+        credential_namespace: string,
+        custody: auth.auth-custody-mode,
+    }
+
+    /// Explicit executable/config selection. Host resolves paths under its admission policy.
+    @strict
+    record harness-instance {
+        instance_id: string,
+        plugin_id: string,
+        executable: string,
+        config_namespace: string,
+        auth: harness-auth-binding,
+    }
+
+    /// Native-confirmed Bcode/native association, never an echo of requested selection.
+    /// Generation must match verified host ownership; transport readiness alone is insufficient.
+    @strict
+    record harness-session-binding {
+        schema_version: u16,
+        session_id: string,
+        instance_id: string,
+        native_session_id: string,
+        native_version: string,
+        generation: u64,
+    }
+
+    /// Prepared live transport correlation, never proof of native creation or resume.
+    @strict
+    record harness-prepared-session {
+        open_id: string,
+        session_id: string,
+        instance_id: string,
+        generation: u64,
+        native_version: string,
+        /// Requested selection only, not an identity observed from the native process.
+        requested_native_session_id: string?,
+    }
+
+    /// Explicit routing state. Neither case grants execution authority.
+    @strict
+    @tag("state")
+    variant harness-session-target {
+        prepared { session: harness-prepared-session },
+        confirmed { session: harness-session-binding },
+    }
+
+    /// Capability support is conditional, not a guessed boolean.
+    enum harness-support-level {
+        @default unsupported,
+        supported,
+        constrained,
+        unknown,
+    }
+
+    /// Semantic capability declaration with bounded, user-visible limitations.
+    @strict
+    record harness-capability {
+        @default support: harness-support-level,
+        @default constraints: list<string>,
+    }
+
+    /// Plugin-owned capabilities. Historical readability is independent of resume support.
+    @strict
+    record harness-capabilities {
+        resume: harness-capability,
+        steering: harness-capability,
+        approval: harness-capability,
+        questions: harness-capability,
+        assistance: harness-capability,
+        interrupt: harness-capability,
+        authoritative_settlement: harness-capability,
+        background_continuation: harness-capability,
+        authentication: harness-capability,
+        /// Mid-session native model switching through `configure`.
+        @default model_switch: harness-capability,
+        /// Mid-session native permission-mode changes through `configure`.
+        @default permission_mode: harness-capability,
+    }
+
+    /// Explicit placement: steering must name the native turn being changed.
+    @strict
+    @tag("kind")
+    variant harness-placement {
+        next_turn,
+        steer { expected_native_turn_id: string },
+    }
+
+    /// Retained mutation identity. Retrying observation is safe; resending is not implied.
+    @strict
+    record harness-submission {
+        submission_id: string,
+        attempt_id: string,
+        session_id: string,
+        generation: u64,
+        text: string,
+        placement: harness-placement,
+    }
+
+    /// Native acknowledgement is not proof of completion or absence of side effects.
+    enum harness-delivery-state {
+        accepted,
+        prepared,
+        delivery_attempted,
+        native_accepted,
+        executing,
+        settled,
+        uncertain,
+        rejected,
+    }
+
+    /// Delivery evidence, retained by canonical host storage rather than a plugin journal.
+    @strict
+    record harness-receipt {
+        submission_id: string,
+        attempt_id: string,
+        session_id: string,
+        generation: u64,
+        state: harness-delivery-state,
+        native_request_id: string?,
+    }
+
+    /// Native transport connectivity; unknown is not terminal.
+    enum harness-connectivity { connected, disconnected, unknown }
+    /// Native activity; unknown is not terminal.
+    enum harness-activity { idle, running, interrupted, settled, unknown }
+    /// What the native agent waits on; unknown is not terminal.
+    enum harness-attention { none, approval, question, assistance, authentication, unknown }
+    /// Whether the native session can continue; unknown is not terminal.
+    enum harness-continuation { available, unavailable, unknown }
+    /// Evidence completeness; unknown is not terminal.
+    enum harness-completeness { complete, partial, gap, unknown }
+
+    /// Connectivity, activity, attention and completeness must not be conflated.
+    @strict
+    record harness-execution-status {
+        connectivity: harness-connectivity,
+        activity: harness-activity,
+        attention: harness-attention,
+        continuation: harness-continuation,
+        completeness: harness-completeness,
+    }
+
+    /// Interaction category, not a Bcode tool-dispatch request.
+    enum harness-interaction-kind { approval, question, assistance }
+
+    /// Bounded choice with a stable machine identity.
+    @strict
+    record harness-choice {
+        choice_id: string,
+        label: string,
+        description: string?,
+    }
+
+    /// A native request for user input, answered by `respond`.
+    @strict
+    record harness-interaction {
+        request_id: string,
+        session_id: string,
+        generation: u64,
+        kind: harness-interaction-kind,
+        prompt: string,
+        scope: string,
+        @default choices: list<harness-choice>,
+        /// Native tool the approval concerns, when it concerns one.
+        tool_name: string?,
+        /// Display-only native input preview, bounded and untrusted.
+        input_preview: string?,
+    }
+
+    /// The answer to one interaction.
+    @strict
+    @tag("kind")
+    variant harness-response-value {
+        approval {
+            approved: bool,
+            /// Optional reason given to the native agent with the answer.
+            reason: string?,
+        },
+        answer { choice_id: string?, text: string },
+        assistance { text: string },
+        cancel,
+    }
+
+    /// A response correlated to one outstanding interaction.
+    @strict
+    record harness-response {
+        response_id: string,
+        request_id: string,
+        session_id: string,
+        generation: u64,
+        value: harness-response-value,
+    }
+
+    /// How a native turn ended.
+    enum harness-terminal-disposition { completed, interrupted, failed }
+
+    /// Exact submission attempt identity.
+    @strict
+    record harness-attempt-identity {
+        submission_id: string,
+        attempt_id: string,
+    }
+
+    /// State of native background work or a continuation.
+    enum harness-work-state { pending, running, completed, failed, interrupted, unknown }
+
+    /// Category of native background work.
+    enum harness-work-kind { command, subagent, tool, other }
+
+    /// Whether the native agent will report work completion.
+    enum harness-notification-state { pending, observed, not_expected, unknown }
+
+    /// Whether the plugin tracks every background item or continuation.
+    enum harness-tracking-coverage { complete, unknown }
+
+    /// What must finish before a submission counts as complete.
+    enum harness-completion-requirement {
+        foreground,
+        @default associated_work,
+        async_handoff,
+        workspace_release,
+    }
+
+    /// Foreground outcome, background work and continuations, kept distinct.
+    @strict
+    @tag("event")
+    variant harness-execution-event {
+        submission_terminal {
+            attempt: harness-attempt-identity,
+            native_turn_id: string?,
+            native_frame_id: string?,
+            disposition: harness-terminal-disposition,
+            output: string?,
+        },
+        background_work {
+            work_id: string,
+            native_task_id: string?,
+            origin: harness-attempt-identity?,
+            parent_work_id: string?,
+            work_kind: harness-work-kind,
+            label: string,
+            state: harness-work-state,
+            notification: harness-notification-state,
+        },
+        continuation {
+            continuation_id: string,
+            origin: harness-attempt-identity?,
+            source_work_id: string?,
+            native_turn_id: string?,
+            state: harness-work-state,
+            output: string?,
+        },
+        coverage {
+            attempt: harness-attempt-identity,
+            background: harness-tracking-coverage,
+            continuations: harness-tracking-coverage,
+        },
+    }
+
+    /// Semantic observation payload.
+    @strict
+    @tag("kind")
+    variant harness-observation-kind {
+        execution { event: harness-execution-event },
+        submission_accepted { submission_id: string, attempt_id: string, native_turn_id: string },
+        submission_consumed { submission_id: string, attempt_id: string, native_frame_id: string },
+        submission_result_observed {
+            submission_id: string,
+            attempt_id: string,
+            native_frame_id: string,
+            is_error: bool,
+            queued_user_sends: u32?,
+        },
+        binding_confirmed { open_id: string, binding: harness-session-binding },
+        text { text: string, segment_id: string? },
+        tool {
+            native_tool_id: string,
+            name: string,
+            status: string,
+            /// Compact native tool input JSON, bounded.
+            input_json: string?,
+        },
+        reasoning { segment_id: string?, text: string, opaque: bool },
+        tool_result { native_tool_id: string, output: string, is_error: bool, truncated: bool },
+        usage {
+            input_tokens: u64,
+            output_tokens: u64,
+            cache_read_input_tokens: u64,
+            cache_creation_input_tokens: u64,
+            total_cost_micros: u64?,
+            duration_ms: u64?,
+            model: string?,
+        },
+        subagent { native_agent_id: string, status: string },
+        interaction { interaction: harness-interaction },
+        interaction_withdrawn { request_id: string },
+        status { status: harness-execution-status },
+        result { text: string },
+        diagnostic { code: string, message: string },
+        native_turn_terminal { native_turn_id: string, disposition: harness-terminal-disposition },
+        settlement { native_turn_id: string },
+        vendor { namespace: string, detail: json },
+    }
+
+    /// One durable observation.
+    @strict
+    record harness-observation {
+        observation_id: string,
+        session_id: string,
+        generation: u64,
+        @default native_correlations: list<string>,
+        completeness: harness-completeness,
+        kind: harness-observation-kind,
+    }
+
+    /// Which assistant stream a transient live update extends.
+    enum harness-live-stream { text, reasoning }
+
+    /// One contiguous transient append to a native assistant segment.
+    @strict
+    record harness-live-update {
+        stream: harness-live-stream,
+        segment_id: string,
+        /// UTF-8 byte offset of `text` within the segment's accumulated live text.
+        offset: u64,
+        text: string,
+    }
+
+    /// Kind of native entity a hydration request names.
+    enum harness-native-reference-kind { turn, item, process, agent }
+
+    /// Exact native entity reference.
+    @strict
+    record harness-native-reference {
+        kind: harness-native-reference-kind,
+        native_id: string,
+        native_turn_id: string?,
+    }
+
+    /// Retry-stable page identity for canonical post-commit acknowledgment.
+    @strict
+    record harness-retention-page {
+        connection_id: string,
+        page_id: string,
+        observations_digest: string,
+    }
+
+    /// Host acknowledgment that a page was committed canonically.
+    @strict
+    record harness-canonical-ack {
+        page_id: string,
+        canonical_revision: u64,
+        observations_digest: string,
+    }
+
+    /// Bounded canonical read request; grants no native mutation authority.
+    @strict
+    record harness-hydration-request {
+        request_id: string,
+        reference: harness-native-reference,
+    }
+
+    /// Canonical answer to one hydration request.
+    @strict
+    @tag("resolution")
+    variant harness-hydration-resolution {
+        found { observations: list<harness-observation> },
+        absent,
+        unavailable,
+    }
+
+    /// Host reply to one hydration request.
+    @strict
+    record harness-hydration-reply {
+        request_id: string,
+        reference: harness-native-reference,
+        canonical_revision: u64,
+        resolution: harness-hydration-resolution,
+    }
+
+    /// Post-commit retention acknowledgment and read-only hydration for one observe call.
+    @strict
+    record harness-retention-context {
+        connection_id: string,
+        acknowledgment: harness-canonical-ack?,
+        @default hydration: list<harness-hydration-reply>,
+    }
+
+    /// Inventory scans are not atomic snapshots.
+    enum harness-inventory-consistency { non_atomic }
+
+    /// Positive-evidence native scan progress, never comprehensive settlement.
+    @strict
+    record harness-inventory-page {
+        scan_id: string,
+        page_index: u64,
+        next_cursor: string?,
+        consistency: harness-inventory-consistency,
+    }
+
+    /// Non-authoritative bridged Bcode tool advertisement for a session.
+    @strict
+    record managed-tool-advertisement {
+        canonical_name: string,
+        wire_name: string,
+        description: string,
+        input_schema: json,
+    }
+
+    /// Host-supplied correlation for explicitly admitted parent assistance, not authority.
+    @strict
+    record harness-assistance-grant {
+        /// Retained host admission correlation, not a bearer capability.
+        admission_id: string,
+        child_session_id: string,
+        child_generation: u64,
+        parent_session_id: string,
+        parent_generation: u64,
+        /// Explicit nonempty semantic scope.
+        scope: string,
+    }
+
+    /// Host-retained open identity. A lost native creation acknowledgement requires reconcile.
+    @strict
+    record harness-open-request {
+        open_id: string,
+        session_id: string,
+        generation: u64,
+        working_directory: string,
+        /// Resume only the exact host-verified binding; never search/adopt unrelated sessions.
+        resume: harness-session-binding?,
+        /// Optional host-admitted correlation only; clients cannot self-grant.
+        parent_assistance: harness-assistance-grant?,
+        /// Non-authoritative bridged Bcode tool advertisements for this session.
+        @default bridged_tools: list<managed-tool-advertisement>,
+        /// Host-composed Bcode instructions for the native process this open starts or
+        /// resumes. Request-only: the host attaches it to each delivered open, including
+        /// resumes, and never retains it with the session or its canonical request. A
+        /// plugin delivers it through its harness's own instruction mechanism and ignores
+        /// it when the harness has none. Absent when the host contributes nothing.
+        context: harness-context?,
+    }
+
+    /// Supplementary Bcode instructions for a harness process, next to the harness's own
+    /// system prompt. Text is bounded and never blank.
+    @strict
+    record harness-context {
+        text: string,
+    }
+
+    /// Bounded observation page request. A cursor is opaque, not evidence of retention.
+    @strict
+    record harness-observe-request {
+        /// Optional post-commit retention acknowledgement and read-only hydration.
+        retention: harness-retention-context?,
+        target: harness-session-target,
+        after: string?,
+        limit: u16,
+        /// Bounded long poll; readers must drain native pipes independently.
+        wait_millis: u32,
+    }
+
+    /// Retained control mutation identity. Interrupt acknowledgement is not settlement.
+    @strict
+    record harness-control-request {
+        target: harness-session-target,
+        mutation_id: string,
+        /// For an interrupt: the submission whose turn the caller saw running when it asked.
+        expected_submission_id: string?,
+    }
+
+    /// Native permission posture selectable mid-session.
+    enum harness-permission-mode { default, plan, accept_edits }
+
+    /// One explicit mid-session native setting.
+    @strict
+    @tag("kind")
+    variant harness-session-setting {
+        /// Switch the native model for subsequent turns. The identity is plugin-advertised.
+        model { model_id: string },
+        /// Switch the native permission mode for subsequent tool use.
+        permission_mode { mode: harness-permission-mode },
+    }
+
+    /// Retained configuration mutation identity. Acknowledgement is not proof of native effect.
+    @strict
+    record harness-configure-request {
+        target: harness-session-target,
+        mutation_id: string,
+        setting: harness-session-setting,
+    }
+
+    /// Read-only reconciliation of retained identities, never implicit mutation replay.
+    @strict
+    record harness-reconcile-request {
+        session_id: string,
+        generation: u64,
+        open_id: string?,
+        submission_id: string?,
+        attempt_id: string?,
+        binding: harness-session-binding?,
+    }
+
+    /// One transient auth-flow step; flow/input must not be persisted or replayed after restart.
+    @strict
+    record harness-auth-request {
+        flow_id: string,
+        method_id: string,
+        input: auth.auth-sensitive-input?,
+    }
+
+    /// Semantic payload of one operation; the case names the operation.
+    @strict
+    @tag("operation")
+    variant harness-request-kind {
+        inspect,
+        open { request: harness-open-request },
+        submit { target: harness-session-target, submission: harness-submission },
+        observe { request: harness-observe-request },
+        respond { target: harness-session-target, response: harness-response },
+        interrupt { request: harness-control-request },
+        /// Mid-session native setting change, answered by `acknowledged` or `failure`.
+        configure { request: harness-configure-request },
+        close { request: harness-control-request },
+        reconcile { request: harness-reconcile-request },
+        auth_status { verify: bool },
+        auth_begin { request: harness-auth-request },
+        auth_continue { request: harness-auth-request },
+        auth_cancel { request: harness-auth-request },
+    }
+
+    /// One harness invocation. Version and correlation are checked before any native mutation.
+    @strict
+    record harness-request {
+        schema_version: u16,
+        request_id: string,
+        instance: harness-instance,
+        kind: harness-request-kind,
+    }
+
+    /// The operation a response answers.
+    enum harness-operation {
+        inspect,
+        open,
+        submit,
+        observe,
+        respond,
+        interrupt,
+        configure,
+        close,
+        reconcile,
+        auth_status,
+        auth_begin,
+        auth_continue,
+        auth_cancel,
+    }
+
+    /// Native executable and config provenance returned by a non-mutating inspection.
+    @strict
+    record harness-inspection {
+        native_version: string,
+        executable_identity: string,
+        config_namespace: string,
+        capabilities: harness-capabilities,
+    }
+
+    /// Bounded page with explicit retention/completeness. Empty does not mean settled.
+    @strict
+    record harness-observation-page {
+        /// Retry-stable identity/digest for canonical post-commit acknowledgment.
+        retention: harness-retention-page?,
+        /// Bounded canonical read requests; these grant no native mutation authority.
+        @default hydration_requests: list<harness-hydration-request>,
+        /// Positive-evidence native scan progress, never comprehensive settlement.
+        inventory_page: harness-inventory-page?,
+        observations: list<harness-observation>,
+        /// Opaque cursor for the next page. A reader has caught up only when the returned
+        /// cursor equals the cursor it sent.
+        next_after: string?,
+        completeness: harness-completeness,
+        status: harness-execution-status,
+        /// Transient live text appends, never persisted nor covered by the digest.
+        @default live: list<harness-live-update>,
+    }
+
+    /// No-effect proof is explicit and separate from unknown delivery.
+    @strict
+    @tag("state")
+    variant harness-reconciliation {
+        /// Existing live transport found, without native-confirmed identity.
+        known_prepared {
+            prepared: harness-prepared-session,
+            receipt: harness-receipt?,
+            status: harness-execution-status,
+        },
+        known {
+            binding: harness-session-binding,
+            receipt: harness-receipt?,
+            status: harness-execution-status,
+        },
+        /// Native inspection could not establish outcome. Must not automatically resend.
+        uncertain,
+        /// Positive native evidence that this exact retained mutation was not applied.
+        not_applied,
+    }
+
+    /// Sanitized failure category. Raw native errors are not public diagnostics.
+    enum harness-failure {
+        unsupported,
+        invalid_request,
+        unavailable,
+        stale_generation,
+        conflict,
+        authentication,
+        policy,
+        uncertain,
+    }
+
+    /// Positive native login activity observation. An empty host registry is never `inactive`.
+    enum harness-native-login-state {
+        /// The plugin positively verified no unresolved native login in this exact namespace.
+        inactive,
+        /// The plugin observed a native login; do not start another one.
+        active,
+        /// Native login state cannot be verified, including after process loss.
+        unknown,
+    }
+
+    /// Optional native admission evidence beside a read-only auth status. Missing evidence
+    /// keeps the status readable but cannot authorize a new login.
+    @strict
+    record harness-auth-admission-evidence {
+        /// Inspection schema; only 1 is supported.
+        schema_version: u16,
+        /// Exact enabled native executable/config/credential selection inspected.
+        instance: harness-instance,
+        /// Native method selected by the plugin for this instance/custody, not host-guessed.
+        method_id: string,
+        /// Positive native login activity evidence, independent of credential readiness.
+        native_login: harness-native-login-state,
+    }
+
+    /// Transient login output reuses provider-auth sensitive effects and sanitized status.
+    @strict
+    record harness-auth-step {
+        flow_id: string,
+        status: auth.managed-auth-status,
+        interaction: auth.sensitive-auth-interaction?,
+        complete: bool,
+    }
+
+    /// Responses retain their semantic family; a receipt never stands in for settlement.
+    @strict
+    @tag("kind")
+    variant harness-service-response-kind {
+        inspection { response: harness-inspection },
+        /// Native identity has not yet been confirmed; never creation-success evidence.
+        prepared { response: harness-prepared-session },
+        /// Only native-confirmed identity may be reported here.
+        opened { response: harness-session-binding },
+        receipt { response: harness-receipt },
+        observations { response: harness-observation-page },
+        /// A control message was acknowledged; no assertion about native termination.
+        acknowledged { mutation_id: string },
+        reconciled { response: harness-reconciliation },
+        auth_status {
+            response: auth.managed-auth-status,
+            /// Plugin-derived native method and login activity, when the plugin inspects it.
+            admission: harness-auth-admission-evidence?,
+        },
+        auth_step { response: harness-auth-step },
+        failure { response: harness-failure },
+    }
+
+    /// Versioned reply. `request_id` and `operation` must match the pending invocation.
+    @strict
+    record harness-service-response {
+        schema_version: u16,
+        request_id: string,
+        operation: harness-operation,
+        kind: harness-service-response-kind,
+    }
+
+    /// Non-mutating inspection of the native executable and configuration.
+    command inspect(request: harness-request) -> harness-service-response;
+    /// Open or resume a native session.
+    command open(request: harness-request) -> harness-service-response;
+    /// Submit user input.
+    command submit(request: harness-request) -> harness-service-response;
+    /// Read one bounded observation page, long-polling up to the requested wait.
+    command observe(request: harness-request) -> harness-service-response;
+    /// Answer one outstanding interaction.
+    command respond(request: harness-request) -> harness-service-response;
+    /// Interrupt the running native turn.
+    command interrupt(request: harness-request) -> harness-service-response;
+    /// Change one native setting mid-session.
+    command configure(request: harness-request) -> harness-service-response;
+    /// Close the native session's transport.
+    command close(request: harness-request) -> harness-service-response;
+    /// Reconcile retained identities read-only.
+    command reconcile(request: harness-request) -> harness-service-response;
+    /// Inspect native authentication status.
+    command auth_status(request: harness-request) -> harness-service-response;
+    /// Begin a native login flow. Sensitive: never traced.
+    command auth_begin(request: harness-request) -> harness-service-response;
+    /// Continue a native login flow. Sensitive: never traced.
+    command auth_continue(request: harness-request) -> harness-service-response;
+    /// Cancel a native login flow. Sensitive: never traced.
+    command auth_cancel(request: harness-request) -> harness-service-response;
+}
+
+/// Optional recovery evidence. Discovery and validation confer no authority;
+/// an ordinary `close` acknowledgement is never release evidence.
+@capability(HARNESS)
+@interface-version(1)
+interface harness-recovery {
+    /// Recovery intent; neither case permits replay of uncertain native work.
+    @strict
+    @tag("operation")
+    variant harness-recovery-request-kind {
+        /// Query-only validation of explicit resume constraints, without native spawn.
+        prepare_resume { request: harness.harness-open-request },
+        /// Observe completed physical release of an already canonically closed transport.
+        release_transport { request: harness.harness-control-request },
+    }
+
+    /// Host-authorized, exactly correlated recovery operation.
+    @strict
+    record harness-recovery-request {
+        schema_version: u16,
+        request_id: string,
+        instance: harness.harness-instance,
+        kind: harness-recovery-request-kind,
+    }
+
+    /// Explicit evidence; no acknowledgement-to-release conversion is allowed.
+    @strict
+    @tag("kind")
+    variant harness-recovery-response-kind {
+        /// The adapter validated exact supported resume constraints without spawning.
+        resume_validated { request: harness.harness-open-request },
+        /// Physical supervisor completion for an exact retained close; not proof of no effects.
+        transport_released {
+            target: harness.harness-session-target,
+            mutation_id: string,
+            /// Stable bounded adapter-issued identity for this release observation.
+            reap_id: string,
+        },
+    }
+
+    /// Successful recovery evidence. Failures are the call's service error.
+    @strict
+    record harness-recovery-response {
+        schema_version: u16,
+        request_id: string,
+        kind: harness-recovery-response-kind,
+    }
+
+    /// Validate an exact resume without spawning.
+    command prepare_resume(request: harness-recovery-request) -> harness-recovery-response;
+    /// Report physical release of a closed transport.
+    command release_transport(request: harness-recovery-request) -> harness-recovery-response;
+}
+
+/// Optional native installation discovery. Candidates are observations, not
+/// configuration writes.
+@capability(HARNESS)
+@interface-version(1)
+interface harness-candidates {
+    /// Host-admitted discovery request; no client-controlled paths or arguments.
+    @strict
+    record harness-candidates-request {
+        schema_version: u16,
+        request_id: string,
+    }
+
+    /// Filesystem identity at inspection time, not a digest or execution grant.
+    @strict
+    record harness-candidate-executable-identity {
+        canonical_path: string,
+        /// The search-path location when it differs from `canonical_path`.
+        invocation_path: string?,
+        byte_len: u64,
+        modified_unix_nanos: u64?,
+        /// Platform file identity when available (for example device and inode).
+        file_key: string?,
+    }
+
+    /// Sanitized local status; never a remote entitlement or credential proof.
+    enum harness-candidate-readiness { existing_native_login, login_required, unsupported, unknown }
+
+    /// One discovered native installation.
+    @strict
+    record harness-installation-candidate {
+        plugin_id: string,
+        executable: harness-candidate-executable-identity,
+        native_version: string,
+        config_namespace: string,
+        custody: auth.auth-custody-mode,
+        readiness: harness-candidate-readiness,
+    }
+
+    /// Discovery outcome.
+    @strict
+    @tag("kind")
+    variant harness-candidates-response-kind {
+        candidates { candidates: list<harness-installation-candidate>, complete: bool },
+        failure { response: harness.harness-failure },
+    }
+
+    /// Discovery reply.
+    @strict
+    record harness-candidates-response {
+        schema_version: u16,
+        request_id: string,
+        plugin_id: string,
+        kind: harness-candidates-response-kind,
+    }
+
+    /// Prepare a selected candidate without configuring or enabling it.
+    @strict
+    record harness-prepare-candidate-request {
+        schema_version: u16,
+        request_id: string,
+        instance_id: string,
+        candidate: harness-installation-candidate,
+    }
+
+    /// A prepared instance and its adapter settings, not yet committed.
+    @strict
+    record harness-prepared-candidate {
+        candidate: harness-installation-candidate,
+        instance: harness.harness-instance,
+        adapter_settings: json,
+    }
+
+    /// Preparation outcome.
+    @strict
+    @tag("kind")
+    variant harness-prepare-candidate-response-kind {
+        prepared { @boxed response: harness-prepared-candidate },
+        failure { response: harness.harness-failure },
+    }
+
+    /// Preparation reply.
+    @strict
+    record harness-prepare-candidate-response {
+        schema_version: u16,
+        request_id: string,
+        plugin_id: string,
+        kind: harness-prepare-candidate-response-kind,
+    }
+
+    /// Non-mutating local inspection; never login, installation or configuration.
+    query discover_candidates(request: harness-candidates-request) -> harness-candidates-response;
+    /// Prepare one selected candidate.
+    query prepare_candidate(request: harness-prepare-candidate-request) -> harness-prepare-candidate-response;
+}
+
+/// Native model discovery and exact pre-prompt selected session preparation.
+@capability(HARNESS)
+@interface-version(1)
+interface harness-models {
+    /// One native-advertised model.
+    @strict
+    record harness-model {
+        model_id: string,
+        display_name: string,
+        description: string?,
+    }
+
+    /// The model a session opens with.
+    @strict
+    record harness-model-selection {
+        model_id: string,
+    }
+
+    /// Requested and natively reported model.
+    @strict
+    record harness-model-evidence {
+        requested_model_id: string,
+        effective_model_id: string?,
+    }
+
+    /// Operation intent; the case names the operation.
+    @strict
+    @tag("operation")
+    variant harness-models-request-kind {
+        discover_models,
+        open_selected {
+            @boxed open: harness.harness-open-request,
+            selection: harness-model-selection,
+        },
+    }
+
+    /// Instance-scoped request; identity is not admission authority.
+    @strict
+    record harness-models-request {
+        schema_version: u16,
+        request_id: string,
+        instance: harness.harness-instance,
+        kind: harness-models-request-kind,
+    }
+
+    /// Operation outcome.
+    @strict
+    @tag("kind")
+    variant harness-models-response-kind {
+        models { native_version: string, models: list<harness-model> },
+        selected { target: harness.harness-session-target, evidence: harness-model-evidence },
+        failure { response: harness.harness-failure },
+    }
+
+    /// Correlated reply.
+    @strict
+    record harness-models-response {
+        schema_version: u16,
+        request_id: string,
+        instance_id: string,
+        kind: harness-models-response-kind,
+    }
+
+    /// List native-advertised models.
+    command discover_models(request: harness-models-request) -> harness-models-response;
+    /// Open a session with an exact model before its first prompt.
+    command open_selected(request: harness-models-request) -> harness-models-response;
+}
+
+/// Host-issued ordinary-tool queue: the native side drains bridged Bcode tool
+/// requests and completes them. Daemon admission only, no credentials or
+/// synchronous nested tool calls.
+@capability(HARNESS)
+@interface-version(1)
+interface harness-tool-queue {
+    /// One bridged tool operation.
+    @strict
+    @tag("operation")
+    variant managed-tool-operation {
+        catalog { after: string?, limit: u16 },
+        prepare { invocation_id: string, tool_name: string, arguments: json },
+        invoke { invocation_id: string, preparation_sha256: string },
+        inspect { invocation_id: string },
+        cancel { invocation_id: string },
+    }
+
+    /// One bridged tool request.
+    @strict
+    record managed-tool-request {
+        version: u16,
+        request_id: string,
+        operation: managed-tool-operation,
+    }
+
+    /// Outcome of one bridged tool request.
+    @strict
+    @tag("status")
+    variant managed-tool-outcome {
+        catalog { tools: list<json>, next: string? },
+        prepared { invocation_id: string, preparation_sha256: string },
+        recorded { result: json },
+        uncertain,
+        missing,
+        cancel_requested,
+        denied,
+        rejected,
+    }
+
+    /// Reply to one bridged tool request.
+    @strict
+    record managed-tool-response {
+        version: u16,
+        request_id: string,
+        outcome: managed-tool-outcome,
+    }
+
+    /// The session bridge a queue belongs to.
+    @strict
+    record managed-tool-queue-scope {
+        session_id: string,
+        generation: u64,
+        bridge_id: string,
+    }
+
+    /// Queue operation; the case names the operation.
+    @strict
+    @tag("operation")
+    variant managed-tool-queue-request {
+        bind { scope: managed-tool-queue-scope },
+        drain { scope: managed-tool-queue-scope },
+        complete { scope: managed-tool-queue-scope, response: managed-tool-response },
+        revoke { scope: managed-tool-queue-scope },
+    }
+
+    /// Queue operation outcome.
+    @strict
+    @tag("status")
+    variant managed-tool-queue-response {
+        bound,
+        requests { requests: list<managed-tool-request> },
+        completed,
+        revoked,
+        rejected,
+    }
+
+    /// Bind the queue to a session bridge.
+    command bind(request: managed-tool-queue-request) -> managed-tool-queue-response;
+    /// Take pending tool requests.
+    command drain(request: managed-tool-queue-request) -> managed-tool-queue-response;
+    /// Complete one tool request.
+    command complete(request: managed-tool-queue-request) -> managed-tool-queue-response;
+    /// Revoke the binding.
+    command revoke(request: managed-tool-queue-request) -> managed-tool-queue-response;
+}

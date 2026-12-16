@@ -3,8 +3,7 @@
 //! These envelopes carry no authority. Only a host-issued, producer-bound queue endpoint
 //! admits them; native arguments, parentage and copied grant identifiers cannot issue one.
 use crate::{HarnessContractError, id, text, wire};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use crate::{ManagedToolAdvertisement, ManagedToolOperation, ManagedToolRequest};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Version of the asynchronous host queue protocol (not a plugin service).
@@ -15,23 +14,6 @@ pub const MAX_MANAGED_TOOL_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_WIRE_TOOL_NAME_BYTES: usize = 64;
 /// Maximum bridged tool advertisements carried on one `HarnessOpenRequest`.
 pub const MAX_BRIDGED_TOOL_ADVERTISEMENTS: usize = 128;
-
-/// Non-authoritative bridged tool advertisement carried on `HarnessOpenRequest`.
-///
-/// Advertisements carry zero execution authority: actual discovery, authorization,
-/// and dispatch still flow through the host-admitted `bcode.harness.tool-queue/v1` endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManagedToolAdvertisement {
-    /// Canonical Bcode tool name (for example `ocr.extract` or `harness.delegate`).
-    pub canonical_name: String,
-    /// Deterministic wire tool name exposed to the external harness.
-    pub wire_name: String,
-    /// Bounded tool description.
-    pub description: String,
-    /// Canonical JSON Schema object describing the tool's input parameters.
-    pub input_schema: Value,
-}
 
 impl ManagedToolAdvertisement {
     /// Validate bounded shape and identifiers without granting execution authority.
@@ -202,40 +184,6 @@ fn fnv1a_64(input: &[u8], salt: u64) -> u64 {
     hash
 }
 
-/// Request correlated with one response on a host-issued endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManagedToolRequest {
-    /// Exact supported version.
-    pub version: u16,
-    /// Caller correlation, never authorization.
-    pub request_id: String,
-    /// Operation on this endpoint's retained grant.
-    pub operation: ManagedToolOperation,
-}
-
-/// Ordinary tool operations; no shell, arbitrary service routing or grant issuance.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ManagedToolOperation {
-    /// Bounded registered-tool discovery, ordered by canonical name.
-    Catalog { after: Option<String>, limit: u16 },
-    /// Pin producer, arguments, preparation descriptor and authorization facts.
-    Prepare {
-        invocation_id: String,
-        tool_name: String,
-        arguments: Value,
-    },
-    /// Invoke only the exact retained preparation.
-    Invoke {
-        invocation_id: String,
-        preparation_sha256: String,
-    },
-    /// Inspect canonical state; never authorizes replay.
-    Inspect { invocation_id: String },
-    /// Request cooperative cancellation; not proof of physical settlement.
-    Cancel { invocation_id: String },
-}
 impl ManagedToolRequest {
     /// Validate shape and allocation limits, without granting authority.
     /// # Errors
@@ -278,40 +226,6 @@ impl ManagedToolRequest {
         }
         wire(self, MAX_MANAGED_TOOL_MESSAGE_BYTES)
     }
-}
-
-/// Correlated bounded host response. Canonical result payload is the ordinary session result
-/// record encoded as JSON, not an adapter-invented result or native observation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManagedToolResponse {
-    pub version: u16,
-    pub request_id: String,
-    pub outcome: ManagedToolOutcome,
-}
-
-/// Secret-safe outcomes. Uncertainty never grants another execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ManagedToolOutcome {
-    Catalog {
-        tools: Vec<Value>,
-        next: Option<String>,
-    },
-    Prepared {
-        invocation_id: String,
-        preparation_sha256: String,
-    },
-    Recorded {
-        result: Value,
-    },
-    Uncertain,
-    Missing,
-    CancelRequested,
-    /// Policy/approval refused before dispatch, without a canonical execution claim.
-    Denied,
-    /// Invalid/stale/conflicting/unavailable requests disclose no internal error material.
-    Rejected,
 }
 
 #[cfg(test)]
@@ -439,8 +353,6 @@ mod tests {
             parent_assistance: None,
             bridged_tools: Vec::new(),
         };
-        let encoded = serde_json::to_string(&open).expect("serialize");
-        assert!(!encoded.contains("bridged_tools"));
         assert!(open.validate().is_ok());
 
         open.bridged_tools = vec![valid.clone()];

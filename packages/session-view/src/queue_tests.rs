@@ -183,14 +183,16 @@ fn managed_composer_target(
                 custody: HarnessAuthCustody::NativeManaged,
             },
         },
-        target: HarnessSessionTarget::Prepared(HarnessPreparedSession {
-            open_id: "open".into(),
-            session_id: session_id.to_string(),
-            instance_id: "native".into(),
-            generation: 3,
-            native_version: "1".into(),
-            requested_native_session_id: None,
-        }),
+        target: HarnessSessionTarget::Prepared {
+            session: HarnessPreparedSession {
+                open_id: "open".into(),
+                session_id: session_id.to_string(),
+                instance_id: "native".into(),
+                generation: 3,
+                native_version: "1".into(),
+                requested_native_session_id: None,
+            },
+        },
     }
 }
 
@@ -231,14 +233,16 @@ fn managed_composer_delivery_response(
         schema_version: 1,
         request_id: call.harness.request_id.clone(),
         operation: bcode_harness_models::HarnessOperation::Submit,
-        kind: HarnessServiceResponseKind::Receipt(HarnessReceipt {
-            submission_id: submission.submission_id.clone(),
-            attempt_id: submission.attempt_id.clone(),
-            session_id: submission.session_id.clone(),
-            generation: if wrong_generation { 4 } else { 3 },
-            state: HarnessDeliveryState::Uncertain,
-            native_request_id: None,
-        }),
+        kind: HarnessServiceResponseKind::Receipt {
+            response: HarnessReceipt {
+                submission_id: submission.submission_id.clone(),
+                attempt_id: submission.attempt_id.clone(),
+                session_id: submission.session_id.clone(),
+                generation: if wrong_generation { 4 } else { 3 },
+                state: HarnessDeliveryState::Uncertain,
+                native_request_id: None,
+            },
+        },
     })
     .unwrap()
 }

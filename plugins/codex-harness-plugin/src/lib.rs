@@ -19,12 +19,12 @@ pub mod transport;
 
 use auth::CodexAuth;
 use bcode_harness_models::{
-    HARNESS_INTERFACE_ID, HARNESS_SCHEMA_VERSION, HarnessAuthStep, HarnessCapabilities,
-    HarnessCapability, HarnessConfigureRequest, HarnessControlRequest, HarnessFailure,
-    HarnessInspection, HarnessInstance, HarnessObservationPage, HarnessObserveRequest,
-    HarnessOpenRequest, HarnessReconciliation, HarnessRequest, HarnessRequestKind,
-    HarnessServiceResponse, HarnessServiceResponseKind, HarnessSessionBinding,
-    HarnessSessionTarget, HarnessSupportLevel, MAX_HARNESS_WIRE_BYTES,
+    HARNESS_SCHEMA_VERSION, HarnessAuthStep, HarnessCapabilities, HarnessCapability,
+    HarnessConfigureRequest, HarnessControlRequest, HarnessFailure, HarnessInspection,
+    HarnessInstance, HarnessObservationPage, HarnessObserveRequest, HarnessOpenRequest,
+    HarnessReconciliation, HarnessRequest, HarnessRequestKind, HarnessServiceResponse,
+    HarnessServiceResponseKind, HarnessSessionBinding, HarnessSessionTarget, HarnessSupportLevel,
+    MAX_HARNESS_WIRE_BYTES,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_provider_auth_models::managed::AuthCustodyMode;
@@ -192,15 +192,19 @@ fn register_auth_providers(registrar: &AuthRegistrar) -> Result<(), PluginError>
 /// Bounded wait requested by a valid harness `observe`; other requests never wait.
 fn observe_wait(context: &NativeServiceContext) -> Option<(HarnessRequest, Duration)> {
     if context.plugin_id != PLUGIN_ID
-        || context.request.interface_id != HARNESS_INTERFACE_ID
+        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID.as_str()
         || context.request.operation != "observe"
         || context.request.payload.len() > MAX_HARNESS_WIRE_BYTES
     {
         return None;
     }
-    let request: HarnessRequest = serde_json::from_slice(&context.request.payload).ok()?;
+    let request = bcode_harness_models::decode_harness_request(
+        &context.request.operation,
+        &context.request.payload,
+    )
+    .ok()?;
     request.validate().ok()?;
-    let HarnessRequestKind::Observe(observe) = &request.kind else {
+    let HarnessRequestKind::Observe { request: observe } = &request.kind else {
         return None;
     };
     let wait = Duration::from_millis(u64::from(observe.wait_millis));
@@ -226,7 +230,7 @@ impl CodexHarnessPlugin {
         wait: Duration,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) {
-        let HarnessRequestKind::Observe(observe) = &request.kind else {
+        let HarnessRequestKind::Observe { request: observe } = &request.kind else {
             return;
         };
         let deadline = Instant::now() + wait;
@@ -270,7 +274,7 @@ impl PluginState {
         instance: &HarnessInstance,
         observe: &HarnessObserveRequest,
     ) -> ObservationReadiness {
-        let HarnessSessionTarget::Confirmed(binding) = &observe.target else {
+        let HarnessSessionTarget::Confirmed { session: binding } = &observe.target else {
             return ObservationReadiness::Run;
         };
         let Some(owner) = self.owners.get(&binding.session_id) else {
@@ -309,26 +313,26 @@ impl PluginState {
 
     fn invoke_service(&mut self, context: &NativeServiceContext) -> ServiceResponse {
         if context.plugin_id == PLUGIN_ID {
-            match context.request.interface_id.as_str() {
-                bcode_harness_models::HARNESS_CANDIDATES_INTERFACE_ID => {
-                    return candidates::candidates_service(context);
-                }
-                bcode_harness_models::HARNESS_MODELS_INTERFACE_ID => {
-                    return self.models_service(context);
-                }
-                bcode_harness_models::HARNESS_RECOVERY_INTERFACE_ID => {
-                    return self.recovery_service(context);
-                }
-                bcode_harness_models::TERMINAL_AUTH_INTERFACE_ID => {
-                    return terminal_auth::prepare_login_service(context);
-                }
-                bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID => {
-                    return self.tool_queue_service(context);
-                }
-                _ => {}
+            let interface = context.request.interface_id.as_str();
+            if interface == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str() {
+                return candidates::candidates_service(context);
+            }
+            if interface == bcode_harness_models::models_contract::INTERFACE_ID.as_str() {
+                return self.models_service(context);
+            }
+            if interface == bcode_harness_models::recovery_contract::INTERFACE_ID.as_str() {
+                return self.recovery_service(context);
+            }
+            if interface == bcode_harness_models::TERMINAL_AUTH_INTERFACE_ID {
+                return terminal_auth::prepare_login_service(context);
+            }
+            if interface == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str() {
+                return self.tool_queue_service(context);
             }
         }
-        if context.plugin_id != PLUGIN_ID || context.request.interface_id != HARNESS_INTERFACE_ID {
+        if context.plugin_id != PLUGIN_ID
+            || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID.as_str()
+        {
             return ServiceResponse::error(
                 "unsupported_interface",
                 "Codex harness interface mismatch",
@@ -340,7 +344,10 @@ impl PluginState {
                 "Codex harness request exceeds bounds",
             );
         }
-        let Ok(request) = context.request.payload_json::<HarnessRequest>() else {
+        let Ok(request) = bcode_harness_models::decode_harness_request(
+            &context.request.operation,
+            &context.request.payload,
+        ) else {
             return ServiceResponse::error(
                 "invalid_request",
                 "Invalid typed Codex harness request",
@@ -356,9 +363,11 @@ impl PluginState {
                 "Codex harness admission mismatch or cancelled invocation",
             );
         }
-        let kind = self
-            .handle(&request, context)
-            .unwrap_or_else(|error| HarnessServiceResponseKind::Failure(failure(error)));
+        let kind = self.handle(&request, context).unwrap_or_else(|error| {
+            HarnessServiceResponseKind::Failure {
+                response: failure(error),
+            }
+        });
         let response = HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
@@ -371,7 +380,7 @@ impl PluginState {
                 "Codex harness response failed contract validation",
             );
         }
-        ServiceResponse::json(&response).unwrap_or_else(|_| {
+        bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
             ServiceResponse::error("encode_failed", "Codex harness response encoding failed")
         })
     }
@@ -395,19 +404,24 @@ impl PluginState {
                     self.record_inspect_version(instance, version.clone());
                     version
                 };
-                Ok(HarnessServiceResponseKind::Inspection(HarnessInspection {
-                    native_version,
-                    executable_identity: instance.executable.clone(),
-                    config_namespace: instance.config_namespace.clone(),
-                    capabilities: capabilities(),
-                }))
+                Ok(HarnessServiceResponseKind::Inspection {
+                    response: HarnessInspection {
+                        native_version,
+                        executable_identity: instance.executable.clone(),
+                        config_namespace: instance.config_namespace.clone(),
+                        capabilities: capabilities(),
+                    },
+                })
             }
-            HarnessRequestKind::Open(open) => self.handle_open(instance, open, context, None),
+            HarnessRequestKind::Open { request: open } => {
+                self.handle_open(instance, open, context, None)
+            }
             HarnessRequestKind::Submit { target, submission } => {
-                Ok(HarnessServiceResponseKind::Receipt(
-                    self.session(instance, confirmed(target)?)?
+                Ok(HarnessServiceResponseKind::Receipt {
+                    response: self
+                        .session(instance, confirmed(target)?)?
                         .submit(submission)?,
-                ))
+                })
             }
             HarnessRequestKind::Respond { target, response } => {
                 self.session(instance, confirmed(target)?)?
@@ -416,30 +430,36 @@ impl PluginState {
                     mutation_id: response.response_id.clone(),
                 })
             }
-            HarnessRequestKind::Interrupt(control) => self.handle_interrupt(instance, control),
-            HarnessRequestKind::Close(control) => self.handle_close(instance, control),
-            HarnessRequestKind::Configure(configure) => self.handle_configure(instance, configure),
-            HarnessRequestKind::Observe(observe) => self.handle_observe(instance, observe),
-            HarnessRequestKind::Reconcile(reconcile) => {
+            HarnessRequestKind::Interrupt { request: control } => {
+                self.handle_interrupt(instance, control)
+            }
+            HarnessRequestKind::Close { request: control } => self.handle_close(instance, control),
+            HarnessRequestKind::Configure { request: configure } => {
+                self.handle_configure(instance, configure)
+            }
+            HarnessRequestKind::Observe { request: observe } => {
+                self.handle_observe(instance, observe)
+            }
+            HarnessRequestKind::Reconcile { request: reconcile } => {
                 let Some(binding) = &reconcile.binding else {
-                    return Ok(HarnessServiceResponseKind::Reconciled(
-                        HarnessReconciliation::Uncertain,
-                    ));
+                    return Ok(HarnessServiceResponseKind::Reconciled {
+                        response: HarnessReconciliation::Uncertain,
+                    });
                 };
                 // Metadata-only read cannot establish whether an unacknowledged mutation was applied.
                 if reconcile.submission_id.is_some() || reconcile.open_id.is_some() {
-                    return Ok(HarnessServiceResponseKind::Reconciled(
-                        HarnessReconciliation::Uncertain,
-                    ));
+                    return Ok(HarnessServiceResponseKind::Reconciled {
+                        response: HarnessReconciliation::Uncertain,
+                    });
                 }
                 let status = self.session(instance, binding)?.reconcile()?;
-                Ok(HarnessServiceResponseKind::Reconciled(
-                    HarnessReconciliation::Known {
+                Ok(HarnessServiceResponseKind::Reconciled {
+                    response: HarnessReconciliation::Known {
                         binding: binding.clone(),
                         receipt: None,
                         status,
                     },
-                ))
+                })
             }
             kind => self.handle_auth(instance, kind, context, &configuration),
         }
@@ -458,8 +478,8 @@ impl PluginState {
                     return Err(CodexError::Unsupported);
                 }
                 if self.has_connected_session(instance) {
-                    return Ok(HarnessServiceResponseKind::AuthStatus(
-                        bcode_provider_auth_models::managed::ManagedAuthStatus {
+                    return Ok(HarnessServiceResponseKind::AuthStatus {
+                        response: bcode_provider_auth_models::managed::ManagedAuthStatus {
                             namespace: bcode_provider_auth_models::managed::AuthNamespace {
                                 plugin_id: PLUGIN_ID.to_owned(),
                                 credential_namespace: instance.auth.credential_namespace.clone(),
@@ -467,37 +487,44 @@ impl PluginState {
                             custody: instance.auth.custody,
                             readiness: bcode_provider_auth_models::managed::AuthReadiness::Ready,
                         },
-                    ));
+                        admission: None,
+                    });
                 }
-                Ok(HarnessServiceResponseKind::AuthStatus(
-                    self.auth_owner(instance, configuration)?.status()?,
-                ))
+                Ok(HarnessServiceResponseKind::AuthStatus {
+                    response: self.auth_owner(instance, configuration)?.status()?,
+                    admission: None,
+                })
             }
-            HarnessRequestKind::AuthBegin(auth)
-            | HarnessRequestKind::AuthContinue(auth)
-            | HarnessRequestKind::AuthCancel(auth)
+            HarnessRequestKind::AuthBegin { request: auth }
+            | HarnessRequestKind::AuthContinue { request: auth }
+            | HarnessRequestKind::AuthCancel { request: auth }
                 if auth.method_id == terminal_auth::NATIVE_LOGIN_METHOD =>
             {
                 self.terminal_login_step(instance, kind, auth, configuration)
             }
-            HarnessRequestKind::AuthBegin(auth) if auth.method_id == "api_key" => {
+            HarnessRequestKind::AuthBegin { request: auth } if auth.method_id == "api_key" => {
                 let key = context
                     .credentials()
                     .get(&instance.auth.provider_id, "api_key")
                     .ok_or(CodexError::Configuration)?;
                 let status = self.auth_owner(instance, configuration)?.vault_key(key)?;
-                Ok(HarnessServiceResponseKind::AuthStep(HarnessAuthStep {
-                    flow_id: auth.flow_id.clone(),
-                    status,
-                    interaction: None,
-                    complete: true,
-                }))
+                Ok(HarnessServiceResponseKind::AuthStep {
+                    response: HarnessAuthStep {
+                        flow_id: auth.flow_id.clone(),
+                        status,
+                        interaction: None,
+                        complete: true,
+                    },
+                })
             }
-            HarnessRequestKind::AuthBegin(auth) => Ok(HarnessServiceResponseKind::AuthStep(
-                self.auth_owner(instance, configuration)?
-                    .begin(&auth.flow_id, &auth.method_id)?,
-            )),
-            HarnessRequestKind::AuthContinue(auth) => {
+            HarnessRequestKind::AuthBegin { request: auth } => {
+                Ok(HarnessServiceResponseKind::AuthStep {
+                    response: self
+                        .auth_owner(instance, configuration)?
+                        .begin(&auth.flow_id, &auth.method_id)?,
+                })
+            }
+            HarnessRequestKind::AuthContinue { request: auth } => {
                 let owner = self
                     .auth
                     .get_mut(&instance.instance_id)
@@ -505,11 +532,11 @@ impl PluginState {
                 if owner.instance != *instance || auth.input.is_some() {
                     return Err(CodexError::Unsupported);
                 }
-                Ok(HarnessServiceResponseKind::AuthStep(
-                    owner.auth.poll(&auth.flow_id)?,
-                ))
+                Ok(HarnessServiceResponseKind::AuthStep {
+                    response: owner.auth.poll(&auth.flow_id)?,
+                })
             }
-            HarnessRequestKind::AuthCancel(auth) => {
+            HarnessRequestKind::AuthCancel { request: auth } => {
                 let owner = self
                     .auth
                     .get_mut(&instance.instance_id)
@@ -517,9 +544,9 @@ impl PluginState {
                 if owner.instance != *instance {
                     return Err(CodexError::Stale);
                 }
-                Ok(HarnessServiceResponseKind::AuthStep(
-                    owner.auth.cancel(&auth.flow_id)?,
-                ))
+                Ok(HarnessServiceResponseKind::AuthStep {
+                    response: owner.auth.cancel(&auth.flow_id)?,
+                })
             }
             _ => Err(CodexError::Unsupported),
         }
@@ -541,7 +568,7 @@ impl PluginState {
             return Err(CodexError::Unsupported);
         }
         match kind {
-            HarnessRequestKind::AuthBegin(_) => {
+            HarnessRequestKind::AuthBegin { .. } => {
                 if let Some(retained) = self.terminal_flows.get(&auth.flow_id) {
                     if retained != instance {
                         return Err(CodexError::Stale);
@@ -554,25 +581,27 @@ impl PluginState {
                         .insert(auth.flow_id.clone(), instance.clone());
                 }
             }
-            HarnessRequestKind::AuthCancel(_) => {
+            HarnessRequestKind::AuthCancel { .. } => {
                 if self.terminal_flows.get(&auth.flow_id) != Some(instance) {
                     return Err(CodexError::Stale);
                 }
                 self.terminal_flows.remove(&auth.flow_id);
                 // Cancels this local flow only, never shared native credentials.
-                return Ok(HarnessServiceResponseKind::AuthStep(HarnessAuthStep {
-                    flow_id: auth.flow_id.clone(),
-                    complete: true,
-                    interaction: None,
-                    status: ManagedAuthStatus {
-                        namespace: AuthNamespace {
-                            plugin_id: PLUGIN_ID.to_owned(),
-                            credential_namespace: instance.auth.credential_namespace.clone(),
+                return Ok(HarnessServiceResponseKind::AuthStep {
+                    response: HarnessAuthStep {
+                        flow_id: auth.flow_id.clone(),
+                        complete: true,
+                        interaction: None,
+                        status: ManagedAuthStatus {
+                            namespace: AuthNamespace {
+                                plugin_id: PLUGIN_ID.to_owned(),
+                                credential_namespace: instance.auth.credential_namespace.clone(),
+                            },
+                            custody: AuthCustodyMode::NativeManaged,
+                            readiness: AuthReadiness::Unknown,
                         },
-                        custody: AuthCustodyMode::NativeManaged,
-                        readiness: AuthReadiness::Unknown,
                     },
-                }));
+                });
             }
             _ => {
                 if self.terminal_flows.get(&auth.flow_id) != Some(instance) {
@@ -587,14 +616,16 @@ impl PluginState {
         if complete {
             self.terminal_flows.remove(&auth.flow_id);
         }
-        Ok(HarnessServiceResponseKind::AuthStep(HarnessAuthStep {
-            flow_id: auth.flow_id.clone(),
-            status,
-            complete,
-            interaction: (!complete).then(|| SensitiveAuthInteraction::NativeHandoff {
-                request_id: auth.flow_id.clone(),
-            }),
-        }))
+        Ok(HarnessServiceResponseKind::AuthStep {
+            response: HarnessAuthStep {
+                flow_id: auth.flow_id.clone(),
+                status,
+                complete,
+                interaction: (!complete).then(|| SensitiveAuthInteraction::NativeHandoff {
+                    request_id: auth.flow_id.clone(),
+                }),
+            },
+        })
     }
 
     pub(crate) fn handle_open(
@@ -614,7 +645,9 @@ impl PluginState {
             return owner
                 .session
                 .as_ref()
-                .map(|session| HarnessServiceResponseKind::Opened(session.binding().clone()))
+                .map(|session| HarnessServiceResponseKind::Opened {
+                    response: session.binding().clone(),
+                })
                 .ok_or(CodexError::Uncertain);
         }
         if self.owners.len() >= 32 {
@@ -669,7 +702,7 @@ impl PluginState {
             .ok_or(CodexError::Stale)?;
         owner.effective_model = session.model().map(str::to_owned);
         owner.session = Some(session);
-        Ok(HarnessServiceResponseKind::Opened(binding))
+        Ok(HarnessServiceResponseKind::Opened { response: binding })
     }
 
     fn tool_queue_service(&mut self, context: &NativeServiceContext) -> ServiceResponse {
@@ -680,11 +713,15 @@ impl PluginState {
         if context.request.payload.len() > MAX_MANAGED_TOOL_MESSAGE_BYTES
             || context.cancellation.is_cancelled()
         {
-            return ServiceResponse::json(&Response::Rejected)
+            return bcode_plugin_sdk::harness::harness_frame(&Response::Rejected)
                 .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"));
         }
         let result = (|| {
-            let request: Request = context.request.payload_json().ok()?;
+            let request = bcode_harness_models::decode_tool_queue_request(
+                &context.request.operation,
+                &context.request.payload,
+            )
+            .ok()?;
             if request.validate().is_err() || request.operation() != context.request.operation {
                 return None;
             }
@@ -710,7 +747,7 @@ impl PluginState {
             }
         })()
         .unwrap_or(Response::Rejected);
-        ServiceResponse::json(&result)
+        bcode_plugin_sdk::harness::harness_frame(&result)
             .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"))
     }
 
@@ -846,7 +883,9 @@ impl PluginState {
             && observe.after != owner.next
         {
             // Exact retry of the last retained page.
-            return Ok(HarnessServiceResponseKind::Observations(page.clone()));
+            return Ok(HarnessServiceResponseKind::Observations {
+                response: page.clone(),
+            });
         }
         if observe.after != owner.next {
             return Err(CodexError::Uncertain);
@@ -871,8 +910,8 @@ impl PluginState {
             || inventory_page.is_some()
             || completeness == bcode_harness_models::HarnessCompleteness::Gap;
         if !transfers {
-            return Ok(HarnessServiceResponseKind::Observations(
-                HarnessObservationPage {
+            return Ok(HarnessServiceResponseKind::Observations {
+                response: HarnessObservationPage {
                     live,
                     retention: None,
                     hydration_requests,
@@ -882,7 +921,7 @@ impl PluginState {
                     completeness,
                     status,
                 },
-            ));
+            });
         }
         let retention = Some(session.retention_page(&observations)?);
         owner.page_number = owner.page_number.checked_add(1).ok_or(CodexError::Bounds)?;
@@ -905,7 +944,7 @@ impl PluginState {
         retained.live = Vec::new();
         owner.previous = Some((observe.after.clone(), retained));
         owner.next = next_after;
-        Ok(HarnessServiceResponseKind::Observations(page))
+        Ok(HarnessServiceResponseKind::Observations { response: page })
     }
 
     fn has_connected_session(&self, instance: &HarnessInstance) -> bool {
@@ -1024,8 +1063,8 @@ const fn failure(error: CodexError) -> HarnessFailure {
 
 const fn confirmed(target: &HarnessSessionTarget) -> Result<&HarnessSessionBinding, CodexError> {
     match target {
-        HarnessSessionTarget::Confirmed(binding) => Ok(binding),
-        HarnessSessionTarget::Prepared(_) => Err(CodexError::Unsupported),
+        HarnessSessionTarget::Confirmed { session: binding } => Ok(binding),
+        HarnessSessionTarget::Prepared { .. } => Err(CodexError::Unsupported),
     }
 }
 
@@ -1094,14 +1133,16 @@ mod tests {
     use bcode_harness_models::HarnessPreparedSession;
     #[test]
     fn prepared_target_is_not_promoted_to_an_invented_codex_thread() {
-        let target = HarnessSessionTarget::Prepared(HarnessPreparedSession {
-            open_id: "open".into(),
-            session_id: "session".into(),
-            instance_id: "instance".into(),
-            generation: 1,
-            native_version: "0.0.0".into(),
-            requested_native_session_id: None,
-        });
+        let target = HarnessSessionTarget::Prepared {
+            session: HarnessPreparedSession {
+                open_id: "open".into(),
+                session_id: "session".into(),
+                instance_id: "instance".into(),
+                generation: 1,
+                native_version: "0.0.0".into(),
+                requested_native_session_id: None,
+            },
+        };
         assert_eq!(confirmed(&target), Err(CodexError::Unsupported));
     }
 
@@ -1186,7 +1227,7 @@ mod tests {
         }
 
         assert!(services.iter().any(|(id, class)| {
-            id == bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID
+            id == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
                 && class.as_deref() == Some("service")
         }));
         assert!(!has_bridge_prefix);
@@ -1205,8 +1246,8 @@ mod tests {
     #[test]
     fn tool_queue_service_rejects_unknown_session_oversized_and_cancelled_requests() {
         use bcode_harness_models::{
-            MANAGED_TOOL_QUEUE_INTERFACE_ID, MAX_MANAGED_TOOL_MESSAGE_BYTES,
-            ManagedToolQueueRequest, ManagedToolQueueResponse, ManagedToolQueueScope,
+            MAX_MANAGED_TOOL_MESSAGE_BYTES, ManagedToolQueueRequest, ManagedToolQueueResponse,
+            ManagedToolQueueScope,
         };
         let plugin = CodexHarnessPlugin::default();
         let scope = ManagedToolQueueScope {
@@ -1214,7 +1255,11 @@ mod tests {
             generation: 1,
             bridge_id: "bridge-1".into(),
         };
-        let payload = serde_json::to_vec(&ManagedToolQueueRequest::Bind { scope }).unwrap();
+        let payload =
+            bcode_harness_models::encode_tool_queue_request(&ManagedToolQueueRequest::Bind {
+                scope,
+            })
+            .unwrap();
         let make_ctx = |operation: &str, payload: Vec<u8>, cancelled: bool| {
             let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
             if cancelled {
@@ -1223,7 +1268,9 @@ mod tests {
             NativeServiceContext {
                 plugin_id: PLUGIN_ID.into(),
                 request: bcode_plugin_sdk::ServiceRequest {
-                    interface_id: MANAGED_TOOL_QUEUE_INTERFACE_ID.into(),
+                    interface_id: bcode_harness_models::tool_queue_contract::INTERFACE_ID
+                        .as_str()
+                        .into(),
                     operation: operation.into(),
                     payload,
                 },
@@ -1248,7 +1295,7 @@ mod tests {
             let response = plugin.invoke_service_concurrent(ctx);
             assert!(response.error.is_none());
             let decoded: ManagedToolQueueResponse =
-                serde_json::from_slice(&response.payload).unwrap();
+                bcode_harness_models::decode_response_frame(&response.payload).unwrap();
             assert_eq!(decoded, ManagedToolQueueResponse::Rejected);
         }
     }

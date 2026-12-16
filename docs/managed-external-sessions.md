@@ -51,7 +51,7 @@ The legacy strict settlement path retains its stronger correlation requirements.
 
 ### Separated lifecycle contract
 
-The `bcode.harness/v3` interface adds `Execution` observations without changing the
+The `harness/v1` interface adds `Execution` observations without changing the
 schema-one request envelope. Schema 55 / writer epoch 20 fences their durable
 representation; earlier history is converted by session-migration and does not
 acquire invented lifecycle evidence.
@@ -227,7 +227,7 @@ External harnesses can call Bcode's own ordinary tools (for example `ocr.extract
 plugin direct execution authority, credentials, or synchronous daemon callbacks.
 
 * **Shared host contract.** Harness plugins declare the optional service
-  `bcode.harness.tool-queue/v1` (`MANAGED_TOOL_QUEUE_INTERFACE_ID`). The daemon owns
+  `harness-tool-queue/v1` (`MANAGED_TOOL_QUEUE_INTERFACE_ID`). The daemon owns
   `ManagedToolBridge` and `ToolQueueHost`: on an admitted `Submit`, the host binds a
   session-and-generation-scoped queue (`Bind`), drains queued `Catalog` / `Prepare` / `Invoke` /
   `Inspect` requests outside the plugin's lock, evaluates Bcode agent policy and user approvals,
@@ -549,7 +549,7 @@ capability does not change the native callback ABI or the managed-session IPC sc
 
 ## Compatibility and verification
 
-The independently evolving service interface is `bcode.harness/v3`; older plugins
+The independently evolving service interface is `harness/v1`; older plugins
 are not admitted through the v3 registry. The envelope shape remains schema one.
 V2 introduced native-turn acceptance, consumed-prompt attribution, result
 attribution, terminal disposition and background-work settlement. V3 additionally

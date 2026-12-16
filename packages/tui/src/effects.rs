@@ -524,7 +524,8 @@ async fn native_agent_instructions(
             let services = host_client.plugin_services().await.unwrap_or_default();
             let supports_bridge = services.iter().any(|service| {
                 service.plugin_id == binding.instance.plugin_id
-                    && service.interface_id == bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID
+                    && service.interface_id
+                        == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
             });
             let exposure = config
                 .harness
@@ -597,7 +598,9 @@ async fn apply_native_agent_change(
         {
             Ok(response) => match response.kind {
                 HarnessServiceResponseKind::Acknowledged { .. } => applied = Some(setting),
-                HarnessServiceResponseKind::Failure(HarnessFailure::Unsupported) => {}
+                HarnessServiceResponseKind::Failure {
+                    response: HarnessFailure::Unsupported,
+                } => {}
                 other => {
                     return Err(ClientError::Protocol(format!(
                         "Switching to {label} was not confirmed ({other:?}); nothing was sent"
@@ -782,10 +785,12 @@ fn interrupt_acknowledged(
     use bcode_harness_models::{HarnessFailure, HarnessServiceResponseKind as Response};
     match kind {
         Response::Acknowledged { .. } => Ok(()),
-        Response::Failure(HarnessFailure::Uncertain) => Err(ClientError::Protocol(
+        Response::Failure {
+            response: HarnessFailure::Uncertain,
+        } => Err(ClientError::Protocol(
             "Interrupt delivery uncertain; check native activity before retrying".into(),
         )),
-        Response::Failure(reason) => Err(ClientError::Protocol(format!(
+        Response::Failure { response: reason } => Err(ClientError::Protocol(format!(
             "Native interrupt refused: {reason:?}"
         ))),
         _ => Err(ClientError::Protocol(
@@ -815,7 +820,7 @@ async fn managed_slash_command(
                     bcode_provider_auth_models::managed::AuthReadiness::Verified => "Selected managed instance authentication is verified",
                     bcode_provider_auth_models::managed::AuthReadiness::LoginRequired => "Selected managed instance requires native login; use the dedicated terminal handoff, not provider enrollment",
                     bcode_provider_auth_models::managed::AuthReadiness::Unknown => "Selected managed instance authentication readiness is unknown; no login or billing change was attempted",
-                    bcode_provider_auth_models::managed::AuthReadiness::Blocked(_) => "Selected managed instance authentication is blocked; no account or billing fallback was selected",
+                    bcode_provider_auth_models::managed::AuthReadiness::Blocked { .. } => "Selected managed instance authentication is blocked; no account or billing fallback was selected",
                 };
                 return Ok(SlashCommandOutcome::Handled(message.into()));
             }
@@ -967,7 +972,9 @@ mod managed_model_filter_tests {
             HarnessFailure::Uncertain,
             HarnessFailure::StaleGeneration,
         ] {
-            assert!(super::interrupt_acknowledged(&Response::Failure(reason)).is_err());
+            assert!(
+                super::interrupt_acknowledged(&Response::Failure { response: reason }).is_err()
+            );
         }
         assert!(
             super::interrupt_acknowledged(&Response::Acknowledged {

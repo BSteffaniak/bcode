@@ -73,11 +73,13 @@ fn reply(operation: HarnessOperation, kind: HarnessServiceResponseKind) -> Harne
 fn prepared_open_is_distinct_from_native_confirmation_and_cannot_resume() {
     let response = reply(
         HarnessOperation::Open,
-        HarnessServiceResponseKind::Prepared(prepared()),
+        HarnessServiceResponseKind::Prepared {
+            response: prepared(),
+        },
     );
     assert!(
         response
-            .validate_for(&request(HarnessRequestKind::Open(open())))
+            .validate_for(&request(HarnessRequestKind::Open { request: open() }))
             .is_ok()
     );
     let encoded = serde_json::to_value(&response).unwrap();
@@ -94,13 +96,15 @@ fn prepared_open_is_distinct_from_native_confirmation_and_cannot_resume() {
     let mut resume = open();
     resume.resume = Some(confirmed());
     assert_eq!(
-        response.validate_for(&request(HarnessRequestKind::Open(resume))),
+        response.validate_for(&request(HarnessRequestKind::Open { request: resume })),
         Err(HarnessContractError::InvalidShape)
     );
     let mut wrong_open = open();
     wrong_open.open_id = "different-open".into();
     assert_eq!(
-        response.validate_for(&request(HarnessRequestKind::Open(wrong_open))),
+        response.validate_for(&request(HarnessRequestKind::Open {
+            request: wrong_open
+        })),
         Err(HarnessContractError::WrongOwner)
     );
 }
@@ -114,7 +118,9 @@ fn first_submit_requires_no_fabricated_binding_and_rejects_preconfirmation_steer
         text: "actual user input".into(),
         placement: HarnessPlacement::NextTurn,
     };
-    let target = HarnessSessionTarget::Prepared(prepared());
+    let target = HarnessSessionTarget::Prepared {
+        session: prepared(),
+    };
     assert!(
         request(HarnessRequestKind::Submit {
             target: target.clone(),
@@ -158,38 +164,46 @@ fn prepared_observe_and_control_reject_foreign_instance_and_zero_generation() {
             ..prepared()
         },
     ] {
-        let target = HarnessSessionTarget::Prepared(invalid);
+        let target = HarnessSessionTarget::Prepared { session: invalid };
         assert!(
-            request(HarnessRequestKind::Observe(HarnessObserveRequest {
-                retention: None,
-                target: target.clone(),
-                after: None,
-                limit: 1,
-                wait_millis: 0
-            }))
+            request(HarnessRequestKind::Observe {
+                request: HarnessObserveRequest {
+                    retention: None,
+                    target: target.clone(),
+                    after: None,
+                    limit: 1,
+                    wait_millis: 0
+                }
+            })
             .validate()
             .is_err()
         );
         assert!(
-            request(HarnessRequestKind::Interrupt(HarnessControlRequest {
-                target: target.clone(),
-                mutation_id: "interrupt".into(),
-                expected_submission_id: None,
-            }))
+            request(HarnessRequestKind::Interrupt {
+                request: HarnessControlRequest {
+                    target: target.clone(),
+                    mutation_id: "interrupt".into(),
+                    expected_submission_id: None,
+                }
+            })
             .validate()
             .is_err()
         );
         assert!(
-            request(HarnessRequestKind::Close(HarnessControlRequest {
-                target,
-                mutation_id: "close".into(),
-                expected_submission_id: None,
-            }))
+            request(HarnessRequestKind::Close {
+                request: HarnessControlRequest {
+                    target,
+                    mutation_id: "close".into(),
+                    expected_submission_id: None,
+                }
+            })
             .validate()
             .is_err()
         );
     }
-    let target = HarnessSessionTarget::Prepared(prepared());
+    let target = HarnessSessionTarget::Prepared {
+        session: prepared(),
+    };
     assert_eq!(
         target.validate_owner("foreign-child", 7),
         Err(HarnessContractError::WrongOwner)
@@ -199,38 +213,46 @@ fn prepared_observe_and_control_reject_foreign_instance_and_zero_generation() {
         Err(HarnessContractError::StaleGeneration)
     );
     assert!(
-        request(HarnessRequestKind::Observe(HarnessObserveRequest {
-            retention: None,
-            target: target.clone(),
-            after: None,
-            limit: 1,
-            wait_millis: 0
-        }))
+        request(HarnessRequestKind::Observe {
+            request: HarnessObserveRequest {
+                retention: None,
+                target: target.clone(),
+                after: None,
+                limit: 1,
+                wait_millis: 0
+            }
+        })
         .validate()
         .is_ok()
     );
     assert!(
-        request(HarnessRequestKind::Interrupt(HarnessControlRequest {
-            target: target.clone(),
-            mutation_id: "interrupt".into(),
-            expected_submission_id: None,
-        }))
+        request(HarnessRequestKind::Interrupt {
+            request: HarnessControlRequest {
+                target: target.clone(),
+                mutation_id: "interrupt".into(),
+                expected_submission_id: None,
+            }
+        })
         .validate()
         .is_ok()
     );
     assert!(
-        request(HarnessRequestKind::Close(HarnessControlRequest {
-            target,
-            mutation_id: "close".into(),
-            expected_submission_id: None,
-        }))
+        request(HarnessRequestKind::Close {
+            request: HarnessControlRequest {
+                target,
+                mutation_id: "close".into(),
+                expected_submission_id: None,
+            }
+        })
         .validate()
         .is_ok()
     );
 }
 #[test]
 fn confirmation_is_fenced_to_exact_prepared_selection_and_native_evidence() {
-    let target = HarnessSessionTarget::Prepared(prepared());
+    let target = HarnessSessionTarget::Prepared {
+        session: prepared(),
+    };
     assert!(target.validate_confirmation("open", &confirmed()).is_ok());
     assert_eq!(
         target.validate_confirmation("wrong-open", &confirmed()),
@@ -269,13 +291,15 @@ fn confirmation_is_fenced_to_exact_prepared_selection_and_native_evidence() {
         ),
         Err(HarnessContractError::StaleGeneration)
     );
-    let observe = request(HarnessRequestKind::Observe(HarnessObserveRequest {
-        retention: None,
-        target,
-        after: None,
-        limit: 1,
-        wait_millis: 0,
-    }));
+    let observe = request(HarnessRequestKind::Observe {
+        request: HarnessObserveRequest {
+            retention: None,
+            target,
+            after: None,
+            limit: 1,
+            wait_millis: 0,
+        },
+    });
     let observation = HarnessObservation {
         observation_id: "binding-observed".into(),
         session_id: "child".into(),
@@ -289,20 +313,22 @@ fn confirmation_is_fenced_to_exact_prepared_selection_and_native_evidence() {
     };
     let response = reply(
         HarnessOperation::Observe,
-        HarnessServiceResponseKind::Observations(HarnessObservationPage {
-            live: Vec::new(),
-            retention: None,
-            hydration_requests: Vec::new(),
-            inventory_page: None,
-            observations: vec![observation],
-            next_after: Some("binding-observed".into()),
-            completeness: HarnessCompleteness::Complete,
-            status: status(),
-        }),
+        HarnessServiceResponseKind::Observations {
+            response: HarnessObservationPage {
+                live: Vec::new(),
+                retention: None,
+                hydration_requests: Vec::new(),
+                inventory_page: None,
+                observations: vec![observation],
+                next_after: Some("binding-observed".into()),
+                completeness: HarnessCompleteness::Complete,
+                status: status(),
+            },
+        },
     );
     assert!(response.validate_for(&observe).is_ok());
     let mut invalid_response = response;
-    if let HarnessServiceResponseKind::Observations(page) = &mut invalid_response.kind
+    if let HarnessServiceResponseKind::Observations { response: page } = &mut invalid_response.kind
         && let HarnessObservationKind::BindingConfirmed { binding, .. } =
             &mut page.observations[0].kind
     {
@@ -312,10 +338,12 @@ fn confirmation_is_fenced_to_exact_prepared_selection_and_native_evidence() {
         invalid_response.validate_for(&observe),
         Err(HarnessContractError::WrongOwner)
     );
-    let unselected = HarnessSessionTarget::Prepared(HarnessPreparedSession {
-        requested_native_session_id: None,
-        ..prepared()
-    });
+    let unselected = HarnessSessionTarget::Prepared {
+        session: HarnessPreparedSession {
+            requested_native_session_id: None,
+            ..prepared()
+        },
+    };
     assert!(
         unselected
             .validate_confirmation("open", &confirmed())
@@ -331,7 +359,9 @@ fn prepared_response_cannot_address_another_child_or_generation() {
         generation: 7,
         value: HarnessResponseValue::Cancel,
     };
-    let target = HarnessSessionTarget::Prepared(prepared());
+    let target = HarnessSessionTarget::Prepared {
+        session: prepared(),
+    };
     assert!(
         request(HarnessRequestKind::Respond {
             target: target.clone(),
@@ -363,33 +393,39 @@ fn prepared_response_cannot_address_another_child_or_generation() {
 }
 #[test]
 fn process_loss_remains_uncertain_and_prepared_reconciliation_is_not_a_binding() {
-    let request = request(HarnessRequestKind::Reconcile(HarnessReconcileRequest {
-        session_id: "child".into(),
-        generation: 7,
-        open_id: Some("open".into()),
-        submission_id: None,
-        attempt_id: None,
-        binding: None,
-    }));
+    let request = request(HarnessRequestKind::Reconcile {
+        request: HarnessReconcileRequest {
+            session_id: "child".into(),
+            generation: 7,
+            open_id: Some("open".into()),
+            submission_id: None,
+            attempt_id: None,
+            binding: None,
+        },
+    });
     assert!(
         reply(
             HarnessOperation::Reconcile,
-            HarnessServiceResponseKind::Reconciled(HarnessReconciliation::Uncertain)
+            HarnessServiceResponseKind::Reconciled {
+                response: HarnessReconciliation::Uncertain
+            }
         )
         .validate_for(&request)
         .is_ok()
     );
     let response = reply(
         HarnessOperation::Reconcile,
-        HarnessServiceResponseKind::Reconciled(HarnessReconciliation::KnownPrepared {
-            prepared: prepared(),
-            receipt: None,
-            status: status(),
-        }),
+        HarnessServiceResponseKind::Reconciled {
+            response: HarnessReconciliation::KnownPrepared {
+                prepared: prepared(),
+                receipt: None,
+                status: status(),
+            },
+        },
     );
     assert!(response.validate_for(&request).is_ok());
     let mut mismatched = request;
-    if let HarnessRequestKind::Reconcile(value) = &mut mismatched.kind {
+    if let HarnessRequestKind::Reconcile { request: value } = &mut mismatched.kind {
         value.open_id = Some("other-open".into());
     }
     assert_eq!(

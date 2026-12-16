@@ -1,4 +1,4 @@
-//! Optional `bcode.harness.models/v1` service: `agy models` discovery and exact selected open.
+//! Optional `harness-models/v1` service: `agy models` discovery and exact selected open.
 //! Advertised models are not entitlement or proof of successful inference. Discovery and the
 //! native open run without holding plugin state.
 use crate::transport::{AcpError, probe_version, run_bounded_cli};
@@ -57,8 +57,10 @@ impl AntigravityHarnessPlugin {
         if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
             return ServiceResponse::error("invalid_request", "Model request exceeds bound");
         }
-        let Ok(request) = serde_json::from_slice::<HarnessModelsRequest>(&context.request.payload)
-        else {
+        let Ok(request) = bcode_harness_models::decode_models_request(
+            &context.request.operation,
+            &context.request.payload,
+        ) else {
             return ServiceResponse::error("invalid_request", "Invalid model request");
         };
         if request.validate().is_err()
@@ -75,12 +77,12 @@ impl AntigravityHarnessPlugin {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             instance_id: request.instance.instance_id.clone(),
-            kind: result.unwrap_or_else(HarnessModelsResponseKind::Failure),
+            kind: result.unwrap_or_else(|response| HarnessModelsResponseKind::Failure { response }),
         };
         if response.validate_for(&request).is_err() {
             return ServiceResponse::error("invalid_response", "Model response violates contract");
         }
-        ServiceResponse::json(&response).unwrap_or_else(|_| {
+        bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
             ServiceResponse::error("invalid_response", "Model response encoding failed")
         })
     }
@@ -133,7 +135,7 @@ impl AntigravityHarnessPlugin {
                 let (binding, effective_model_id) =
                     self.open(&request.instance, open, Some(selection))?;
                 Ok(HarnessModelsResponseKind::Selected {
-                    target: HarnessSessionTarget::Confirmed(binding),
+                    target: HarnessSessionTarget::Confirmed { session: binding },
                     evidence: HarnessModelEvidence {
                         requested_model_id: selection.model_id.clone(),
                         effective_model_id,

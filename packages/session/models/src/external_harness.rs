@@ -268,7 +268,7 @@ impl ExternalHarnessRequest {
             .validate()
             .map_err(|_| "invalid harness request".to_owned())?;
         let kind = match &value.kind {
-            HarnessRequestKind::Open(v) => ExternalHarnessRequestKind::Open(v.clone()),
+            HarnessRequestKind::Open { request: v } => ExternalHarnessRequestKind::Open(v.clone()),
             HarnessRequestKind::Submit { target, submission } => {
                 ExternalHarnessRequestKind::Submit {
                     target: target.clone(),
@@ -281,10 +281,18 @@ impl ExternalHarnessRequest {
                     response: response.clone(),
                 }
             }
-            HarnessRequestKind::Interrupt(v) => ExternalHarnessRequestKind::Interrupt(v.clone()),
-            HarnessRequestKind::Configure(v) => ExternalHarnessRequestKind::Configure(v.clone()),
-            HarnessRequestKind::Close(v) => ExternalHarnessRequestKind::Close(v.clone()),
-            HarnessRequestKind::Reconcile(v) => ExternalHarnessRequestKind::Reconcile(v.clone()),
+            HarnessRequestKind::Interrupt { request: v } => {
+                ExternalHarnessRequestKind::Interrupt(v.clone())
+            }
+            HarnessRequestKind::Configure { request: v } => {
+                ExternalHarnessRequestKind::Configure(v.clone())
+            }
+            HarnessRequestKind::Close { request: v } => {
+                ExternalHarnessRequestKind::Close(v.clone())
+            }
+            HarnessRequestKind::Reconcile { request: v } => {
+                ExternalHarnessRequestKind::Reconcile(v.clone())
+            }
             _ => return Err("operation cannot enter canonical mutation store".into()),
         };
         Ok(Self {
@@ -299,7 +307,7 @@ impl ExternalHarnessRequest {
     /// Rejects selected requests; use their retained extension envelope instead.
     pub fn request(&self) -> Result<HarnessRequest, String> {
         let kind = match &self.kind {
-            ExternalHarnessRequestKind::Open(v) => HarnessRequestKind::Open(v.clone()),
+            ExternalHarnessRequestKind::Open(v) => HarnessRequestKind::Open { request: v.clone() },
             ExternalHarnessRequestKind::OpenSelected(_) => {
                 return Err("selected open cannot be downgraded to legacy Open".into());
             }
@@ -315,10 +323,18 @@ impl ExternalHarnessRequest {
                     response: response.clone(),
                 }
             }
-            ExternalHarnessRequestKind::Interrupt(v) => HarnessRequestKind::Interrupt(v.clone()),
-            ExternalHarnessRequestKind::Configure(v) => HarnessRequestKind::Configure(v.clone()),
-            ExternalHarnessRequestKind::Close(v) => HarnessRequestKind::Close(v.clone()),
-            ExternalHarnessRequestKind::Reconcile(v) => HarnessRequestKind::Reconcile(v.clone()),
+            ExternalHarnessRequestKind::Interrupt(v) => {
+                HarnessRequestKind::Interrupt { request: v.clone() }
+            }
+            ExternalHarnessRequestKind::Configure(v) => {
+                HarnessRequestKind::Configure { request: v.clone() }
+            }
+            ExternalHarnessRequestKind::Close(v) => {
+                HarnessRequestKind::Close { request: v.clone() }
+            }
+            ExternalHarnessRequestKind::Reconcile(v) => {
+                HarnessRequestKind::Reconcile { request: v.clone() }
+            }
         };
         Ok(HarnessRequest {
             schema_version: self.schema_version,
@@ -396,7 +412,7 @@ impl ExternalHarnessResponse {
                     evidence: evidence.clone(),
                 }
             }
-            bcode_harness_models::HarnessModelsResponseKind::Failure(failure) => {
+            bcode_harness_models::HarnessModelsResponseKind::Failure { response: failure } => {
                 ExternalHarnessResponseKind::Failure(*failure)
             }
             bcode_harness_models::HarnessModelsResponseKind::Models { .. } => {
@@ -433,7 +449,7 @@ impl ExternalHarnessResponse {
                 }
             }
             ExternalHarnessResponseKind::Failure(failure) => {
-                bcode_harness_models::HarnessModelsResponseKind::Failure(*failure)
+                bcode_harness_models::HarnessModelsResponseKind::Failure { response: *failure }
             }
             _ => return Err("selected open requires selected result evidence".into()),
         };
@@ -473,11 +489,13 @@ impl ExternalHarnessResponse {
             .validate_for(request)
             .map_err(|_| "invalid retained harness response".to_owned())?;
         let kind = match &response.kind {
-            HarnessServiceResponseKind::Prepared(v) => {
+            HarnessServiceResponseKind::Prepared { response: v } => {
                 ExternalHarnessResponseKind::Prepared(v.clone())
             }
-            HarnessServiceResponseKind::Opened(v) => ExternalHarnessResponseKind::Opened(v.clone()),
-            HarnessServiceResponseKind::Receipt(v) => {
+            HarnessServiceResponseKind::Opened { response: v } => {
+                ExternalHarnessResponseKind::Opened(v.clone())
+            }
+            HarnessServiceResponseKind::Receipt { response: v } => {
                 ExternalHarnessResponseKind::Receipt(v.clone())
             }
             HarnessServiceResponseKind::Acknowledged { mutation_id } => {
@@ -485,10 +503,12 @@ impl ExternalHarnessResponse {
                     mutation_id: mutation_id.clone(),
                 }
             }
-            HarnessServiceResponseKind::Reconciled(v) => {
+            HarnessServiceResponseKind::Reconciled { response: v } => {
                 ExternalHarnessResponseKind::Reconciled(v.clone())
             }
-            HarnessServiceResponseKind::Failure(v) => ExternalHarnessResponseKind::Failure(*v),
+            HarnessServiceResponseKind::Failure { response: v } => {
+                ExternalHarnessResponseKind::Failure(*v)
+            }
             _ => return Err("response cannot enter canonical mutation store".into()),
         };
         Ok(Self {
@@ -506,22 +526,26 @@ impl ExternalHarnessResponse {
             ExternalHarnessResponseKind::Selected { .. } => {
                 return Err("selected result cannot be downgraded".into());
             }
-            ExternalHarnessResponseKind::Prepared(v) => {
-                HarnessServiceResponseKind::Prepared(v.clone())
-            }
-            ExternalHarnessResponseKind::Opened(v) => HarnessServiceResponseKind::Opened(v.clone()),
-            ExternalHarnessResponseKind::Receipt(v) => {
-                HarnessServiceResponseKind::Receipt(v.clone())
-            }
+            ExternalHarnessResponseKind::Prepared(v) => HarnessServiceResponseKind::Prepared {
+                response: v.clone(),
+            },
+            ExternalHarnessResponseKind::Opened(v) => HarnessServiceResponseKind::Opened {
+                response: v.clone(),
+            },
+            ExternalHarnessResponseKind::Receipt(v) => HarnessServiceResponseKind::Receipt {
+                response: v.clone(),
+            },
             ExternalHarnessResponseKind::Acknowledged { mutation_id } => {
                 HarnessServiceResponseKind::Acknowledged {
                     mutation_id: mutation_id.clone(),
                 }
             }
-            ExternalHarnessResponseKind::Reconciled(v) => {
-                HarnessServiceResponseKind::Reconciled(v.clone())
+            ExternalHarnessResponseKind::Reconciled(v) => HarnessServiceResponseKind::Reconciled {
+                response: v.clone(),
+            },
+            ExternalHarnessResponseKind::Failure(v) => {
+                HarnessServiceResponseKind::Failure { response: *v }
             }
-            ExternalHarnessResponseKind::Failure(v) => HarnessServiceResponseKind::Failure(*v),
         };
         Ok(HarnessServiceResponse {
             schema_version: self.schema_version,
@@ -1076,44 +1100,53 @@ impl ExternalHarnessOperation {
                 after,
                 page,
                 host_decisions,
-            } => {
-                instance
-                    .validate()
-                    .map_err(|_| "invalid page instance".to_owned())?;
-                validate_host_decisions(page, host_decisions)?;
-                if !page.live.is_empty() {
-                    return Err("transient live sidecar must be stripped before commit".into());
-                }
-                HarnessServiceResponse {
-                    schema_version: HARNESS_SCHEMA_VERSION,
-                    request_id: "canonical-page".into(),
-                    operation: HarnessOperation::Observe,
-                    kind: HarnessServiceResponseKind::Observations(page.clone()),
-                }
+            } => self.validate_observation_page(instance, after.as_ref(), page, host_decisions)?,
+        }
+        Ok(())
+    }
+
+    fn validate_observation_page(
+        &self,
+        instance: &HarnessInstance,
+        after: Option<&String>,
+        page: &HarnessObservationPage,
+        host_decisions: &[HostApprovalDecision],
+    ) -> Result<(), String> {
+        instance
+            .validate()
+            .map_err(|_| "invalid page instance".to_owned())?;
+        validate_host_decisions(page, host_decisions)?;
+        if !page.live.is_empty() {
+            return Err("transient live sidecar must be stripped before commit".into());
+        }
+        HarnessServiceResponse {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "canonical-page".into(),
+            operation: HarnessOperation::Observe,
+            kind: HarnessServiceResponseKind::Observations {
+                response: page.clone(),
+            },
+        }
+        .validate()
+        .map_err(|_| "invalid bounded native page".to_owned())?;
+        if after.into_iter().chain(page.next_after.iter()).any(|v| {
+            v.is_empty() || v.len() > MAX_HARNESS_ID_BYTES || v.chars().any(char::is_control)
+        }) || page.observations.len() > MAX_HARNESS_OBSERVATIONS
+        {
+            return Err("invalid native page bounds".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for observation in &page.observations {
+            if !seen.insert(&observation.observation_id) {
+                return Err("duplicate native observation identity".into());
+            }
+            observation
                 .validate()
-                .map_err(|_| "invalid bounded native page".to_owned())?;
-                if after.iter().chain(page.next_after.iter()).any(|v| {
-                    v.is_empty()
-                        || v.len() > MAX_HARNESS_ID_BYTES
-                        || v.chars().any(char::is_control)
-                }) || page.observations.len() > MAX_HARNESS_OBSERVATIONS
-                {
-                    return Err("invalid native page bounds".into());
-                }
-                let mut seen = std::collections::BTreeSet::new();
-                for observation in &page.observations {
-                    if !seen.insert(&observation.observation_id) {
-                        return Err("duplicate native observation identity".into());
-                    }
-                    observation
-                        .validate()
-                        .map_err(|_| "invalid native page observation".to_owned())?;
-                    if observation.session_id != self.owner.session_id.to_string()
-                        || observation.generation != self.owner.generation
-                    {
-                        return Err("native page owner mismatch".into());
-                    }
-                }
+                .map_err(|_| "invalid native page observation".to_owned())?;
+            if observation.session_id != self.owner.session_id.to_string()
+                || observation.generation != self.owner.generation
+            {
+                return Err("native page owner mismatch".into());
             }
         }
         Ok(())
@@ -1254,14 +1287,16 @@ mod native_parity_tests {
     }
 
     fn target(owner: &ExternalHarnessOwner) -> HarnessSessionTarget {
-        HarnessSessionTarget::Confirmed(HarnessSessionBinding {
-            schema_version: HARNESS_SCHEMA_VERSION,
-            session_id: owner.session_id.to_string(),
-            instance_id: "instance".into(),
-            native_session_id: "native".into(),
-            native_version: "1".into(),
-            generation: owner.generation,
-        })
+        HarnessSessionTarget::Confirmed {
+            session: HarnessSessionBinding {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                session_id: owner.session_id.to_string(),
+                instance_id: "instance".into(),
+                native_session_id: "native".into(),
+                native_version: "1".into(),
+                generation: owner.generation,
+            },
+        }
     }
 
     fn operation(
@@ -1383,13 +1418,15 @@ mod native_parity_tests {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: "configure".into(),
             instance: instance(),
-            kind: HarnessRequestKind::Configure(HarnessConfigureRequest {
-                target: target(&owner),
-                mutation_id: "configure".into(),
-                setting: HarnessSessionSetting::PermissionMode {
-                    mode: HarnessPermissionMode::Plan,
+            kind: HarnessRequestKind::Configure {
+                request: HarnessConfigureRequest {
+                    target: target(&owner),
+                    mutation_id: "configure".into(),
+                    setting: HarnessSessionSetting::PermissionMode {
+                        mode: HarnessPermissionMode::Plan,
+                    },
                 },
-            }),
+            },
         };
         let retained = ExternalHarnessRequest::from_request(&request).unwrap();
         assert!(retained.requires_native_parity());
@@ -1399,7 +1436,7 @@ mod native_parity_tests {
         );
         assert!(matches!(
             retained.request().unwrap().kind,
-            HarnessRequestKind::Configure(_)
+            HarnessRequestKind::Configure { .. }
         ));
         let claimed = operation(
             &owner,

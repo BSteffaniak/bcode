@@ -253,7 +253,7 @@ mod tests {
         let settled = ManagedFlowSnapshot {
             revision: 2,
             phase: ManagedFlowPhase::Settled,
-            readiness,
+            readiness: readiness.clone(),
             needs_sensitive_interaction: false,
             ..pending.clone()
         };

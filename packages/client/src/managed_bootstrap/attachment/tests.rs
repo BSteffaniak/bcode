@@ -15,14 +15,16 @@ fn snapshot(session_id: SessionId) -> ManagedSessionTargetSnapshot {
     ManagedSessionTargetSnapshot {
         session_id,
         instance,
-        target: HarnessSessionTarget::Prepared(HarnessPreparedSession {
-            open_id: "retained-open".into(),
-            session_id: session_id.to_string(),
-            instance_id: "primary".into(),
-            generation: 1,
-            native_version: "verified-version".into(),
-            requested_native_session_id: None,
-        }),
+        target: HarnessSessionTarget::Prepared {
+            session: HarnessPreparedSession {
+                open_id: "retained-open".into(),
+                session_id: session_id.to_string(),
+                instance_id: "primary".into(),
+                generation: 1,
+                native_version: "verified-version".into(),
+                requested_native_session_id: None,
+            },
+        },
     }
 }
 
@@ -61,12 +63,15 @@ fn binding_requires_exact_canonical_owner_without_promoting_prepared() {
     let owner = SessionId::new();
     let mut evidence = snapshot(owner);
     verify_binding(owner, &evidence).unwrap();
-    assert!(matches!(evidence.target, HarnessSessionTarget::Prepared(_)));
+    assert!(matches!(
+        evidence.target,
+        HarnessSessionTarget::Prepared { .. }
+    ));
     assert!(verify_binding(SessionId::new(), &evidence).is_err());
     evidence.instance.instance_id = "other".into();
     assert!(verify_binding(owner, &evidence).is_err());
     let mut evidence = snapshot(owner);
-    if let HarnessSessionTarget::Prepared(prepared) = &mut evidence.target {
+    if let HarnessSessionTarget::Prepared { session: prepared } = &mut evidence.target {
         prepared.session_id = SessionId::new().to_string();
     }
     assert!(verify_binding(owner, &evidence).is_err());
@@ -102,7 +107,7 @@ fn retained_input_is_confined_to_bound_session_and_submit_operation() {
     };
     let interrupt = HarnessRequest {
         request_id: "interrupt".into(),
-        kind: HarnessRequestKind::Interrupt(control),
+        kind: HarnessRequestKind::Interrupt { request: control },
         ..request
     };
     let retained = ExternalHarnessRequest::from_request(&interrupt).unwrap();

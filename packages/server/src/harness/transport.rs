@@ -2,6 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use super::auth_inspection::AdmissionEvidenceChecks as _;
 use bcode_harness_models::{HarnessRequest, HarnessServiceResponse};
 
 tokio::task_local! {
@@ -100,7 +101,7 @@ impl ManagedHarnessTransport for HarnessPluginTransport {
         &self,
         request: &HarnessRequest,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
-        if let bcode_harness_models::HarnessRequestKind::Open(open) = &request.kind {
+        if let bcode_harness_models::HarnessRequestKind::Open { request: open } = &request.kind {
             let admitted = CREDENTIAL_CALLER
                 .try_with(|(caller, _, call)| (caller.clone(), Arc::clone(call)))
                 .ok();
@@ -112,7 +113,7 @@ impl ManagedHarnessTransport for HarnessPluginTransport {
                     schema_version: request.schema_version,
                     request_id: request.request_id.clone(),
                     instance: request.instance.clone(),
-                    kind: bcode_harness_models::HarnessRequestKind::Open(open),
+                    kind: bcode_harness_models::HarnessRequestKind::Open { request: open },
                 };
                 if wire_request.validate().is_ok() {
                     return self
@@ -241,20 +242,21 @@ fn validate_auth_result(
     ),
     ManagedHarnessError,
 > {
-    use bcode_harness_models::{HarnessRequestKind, HarnessServiceResponseKind};
-    let evidence = if matches!(&request.kind, HarnessRequestKind::AuthStatus { .. }) {
-        super::auth_inspection::decode_inspection(payload)?
-    } else {
-        None
-    };
-    let response: HarnessServiceResponse =
-        serde_json::from_slice(payload).map_err(|_| ManagedHarnessError::Invalid)?;
+    use bcode_harness_models::HarnessServiceResponseKind;
+    let response: HarnessServiceResponse = bcode_harness_models::decode_response_frame(payload)
+        .map_err(|_| ManagedHarnessError::Invalid)?;
     response
         .validate_for(request)
         .map_err(|_| ManagedHarnessError::Invalid)?;
+    let evidence = match &response.kind {
+        HarnessServiceResponseKind::AuthStatus { admission, .. } => admission.clone(),
+        _ => None,
+    };
     let status = match &response.kind {
-        HarnessServiceResponseKind::AuthStatus(status) => Some(status),
-        HarnessServiceResponseKind::AuthStep(step) => Some(&step.status),
+        HarnessServiceResponseKind::AuthStatus {
+            response: status, ..
+        } => Some(status),
+        HarnessServiceResponseKind::AuthStep { response: step } => Some(&step.status),
         _ => None,
     };
     if let Some(status) = status
@@ -264,7 +266,10 @@ fn validate_auth_result(
         return Err(ManagedHarnessError::StaleOwner);
     }
     if let Some(value) = &evidence {
-        let HarnessServiceResponseKind::AuthStatus(status) = &response.kind else {
+        let HarnessServiceResponseKind::AuthStatus {
+            response: status, ..
+        } = &response.kind
+        else {
             return Err(ManagedHarnessError::Invalid);
         };
         value.validate_for(&admission.instance, status)?;
@@ -283,12 +288,16 @@ fn decode_readonly_auth(
     ) {
         return Err(ManagedHarnessError::Unsupported);
     }
-    let response: HarnessServiceResponse =
-        serde_json::from_slice(payload).map_err(|_| ManagedHarnessError::Invalid)?;
+    let response: HarnessServiceResponse = bcode_harness_models::decode_response_frame(payload)
+        .map_err(|_| ManagedHarnessError::Invalid)?;
     response
         .validate_for(request)
         .map_err(|_| ManagedHarnessError::Invalid)?;
-    let bcode_harness_models::HarnessServiceResponseKind::AuthStatus(status) = response.kind else {
+    let bcode_harness_models::HarnessServiceResponseKind::AuthStatus {
+        response: status,
+        admission,
+    } = response.kind
+    else {
         return Err(ManagedHarnessError::Invalid);
     };
     if status.namespace.plugin_id != request.instance.plugin_id
@@ -298,7 +307,7 @@ fn decode_readonly_auth(
     {
         return Err(ManagedHarnessError::StaleOwner);
     }
-    if let Some(evidence) = super::auth_inspection::decode_inspection(payload)? {
+    if let Some(evidence) = &admission {
         evidence.validate_for(&request.instance, &status)?;
     }
     Ok(super::InspectedHarnessAuth {
@@ -376,7 +385,8 @@ impl SensitiveHarnessAuthRequest {
             .take_request()
             .ok_or(ManagedHarnessError::Conflict)?;
         method.validate_client_terminal(&request.instance)?;
-        let bcode_harness_models::HarnessRequestKind::AuthBegin(flow) = &request.kind else {
+        let bcode_harness_models::HarnessRequestKind::AuthBegin { request: flow } = &request.kind
+        else {
             return Err(ManagedHarnessError::Unsupported);
         };
         if flow.method_id != method.method_id || flow.input.is_some() {
@@ -421,7 +431,9 @@ impl HarnessPluginTransport {
         let (response, evidence) = self
             .invoke_auth_inner(admission, SensitiveHarnessAuthRequest::status(admission))
             .await?;
-        let bcode_harness_models::HarnessServiceResponseKind::AuthStatus(status) = response.kind
+        let bcode_harness_models::HarnessServiceResponseKind::AuthStatus {
+            response: status, ..
+        } = response.kind
         else {
             return Err(ManagedHarnessError::Invalid);
         };
@@ -454,13 +466,13 @@ impl HarnessPluginTransport {
         validate_auth_selection(admission, &request)?;
         match &request.kind {
             HarnessRequestKind::AuthStatus { verify: false } => {}
-            HarnessRequestKind::AuthBegin(flow)
-            | HarnessRequestKind::AuthContinue(flow)
-            | HarnessRequestKind::AuthCancel(flow) => {
+            HarnessRequestKind::AuthBegin { request: flow }
+            | HarnessRequestKind::AuthContinue { request: flow }
+            | HarnessRequestKind::AuthCancel { request: flow } => {
                 if admission.scope.method.is_empty() || flow.method_id != admission.scope.method {
                     return Err(ManagedHarnessError::Unsupported);
                 }
-                if matches!(&request.kind, HarnessRequestKind::AuthBegin(_))
+                if matches!(&request.kind, HarnessRequestKind::AuthBegin { .. })
                     && !admission.fresh_begin_authorized
                     && !terminal_preparation
                 {
@@ -580,9 +592,9 @@ impl HarnessPluginTransport {
         if !matches!(
             &request.kind,
             bcode_harness_models::HarnessRequestKind::AuthStatus { verify: false }
-                | bcode_harness_models::HarnessRequestKind::AuthBegin(_)
-                | bcode_harness_models::HarnessRequestKind::AuthContinue(_)
-                | bcode_harness_models::HarnessRequestKind::AuthCancel(_)
+                | bcode_harness_models::HarnessRequestKind::AuthBegin { .. }
+                | bcode_harness_models::HarnessRequestKind::AuthContinue { .. }
+                | bcode_harness_models::HarnessRequestKind::AuthCancel { .. }
         ) {
             return Err(ManagedHarnessError::Unsupported);
         }
@@ -596,7 +608,8 @@ impl HarnessPluginTransport {
             .ok_or(ManagedHarnessError::Unavailable)?;
         bcode_plugin::harness::harness_contribution(manifest)
             .map_err(|_| ManagedHarnessError::Unavailable)?;
-        let bytes = serde_json::to_vec(request).map_err(|_| ManagedHarnessError::Invalid)?;
+        let bytes = bcode_harness_models::encode_harness_request(request)
+            .map_err(|_| ManagedHarnessError::Invalid)?;
         if bytes.len() > MAX_CALL_BYTES {
             return Err(ManagedHarnessError::Invalid);
         }
@@ -608,7 +621,7 @@ impl HarnessPluginTransport {
                 .await?
                 .invoke_service_with_bridge_scoped(
                     plugin_id,
-                    bcode_harness_models::HARNESS_INTERFACE_ID,
+                    bcode_harness_models::contract::INTERFACE_ID.as_str(),
                     request.kind.operation().as_str(),
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
@@ -665,9 +678,6 @@ impl HarnessPluginTransport {
         plugin_id: &str,
         request: &bcode_harness_models::HarnessCandidatesRequest,
     ) -> Result<bcode_harness_models::HarnessCandidatesResponse, ManagedHarnessError> {
-        use bcode_harness_models::{
-            HARNESS_CANDIDATES_INTERFACE_ID, HARNESS_DISCOVER_CANDIDATES_OPERATION,
-        };
         request
             .validate()
             .map_err(|_| ManagedHarnessError::Invalid)?;
@@ -683,21 +693,25 @@ impl HarnessPluginTransport {
         if manifest
             .services
             .iter()
-            .filter(|service| service.interface_id == HARNESS_CANDIDATES_INTERFACE_ID)
+            .filter(|service| {
+                service.interface_id
+                    == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
+            })
             .count()
             != 1
         {
             return Err(ManagedHarnessError::Unsupported);
         }
-        let bytes = serde_json::to_vec(request).map_err(|_| ManagedHarnessError::Invalid)?;
+        let bytes = bcode_harness_models::encode_discover_candidates_request(request)
+            .map_err(|_| ManagedHarnessError::Invalid)?;
         let response = tokio::time::timeout(
             CALL_TIMEOUT,
             self.configuration_view()
                 .await?
                 .invoke_service_with_bridge_scoped(
                     plugin_id,
-                    HARNESS_CANDIDATES_INTERFACE_ID,
-                    HARNESS_DISCOVER_CANDIDATES_OPERATION,
+                    bcode_harness_models::candidates_contract::INTERFACE_ID.as_str(),
+                    bcode_harness_models::candidates_contract::OP_DISCOVER_CANDIDATES.as_str(),
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
                     None,
@@ -712,7 +726,8 @@ impl HarnessPluginTransport {
             return Err(ManagedHarnessError::Invalid);
         }
         let response: bcode_harness_models::HarnessCandidatesResponse =
-            serde_json::from_slice(&response.payload).map_err(|_| ManagedHarnessError::Invalid)?;
+            bcode_harness_models::decode_response_frame(&response.payload)
+                .map_err(|_| ManagedHarnessError::Invalid)?;
         response
             .validate_for(request, plugin_id)
             .map_err(|_| ManagedHarnessError::Invalid)?;
@@ -723,9 +738,6 @@ impl HarnessPluginTransport {
         &self,
         request: &bcode_harness_models::HarnessPrepareCandidateRequest,
     ) -> Result<bcode_harness_models::HarnessPrepareCandidateResponse, ManagedHarnessError> {
-        use bcode_harness_models::{
-            HARNESS_CANDIDATES_INTERFACE_ID, HARNESS_PREPARE_CANDIDATE_OPERATION,
-        };
         request
             .validate()
             .map_err(|_| ManagedHarnessError::Invalid)?;
@@ -742,21 +754,25 @@ impl HarnessPluginTransport {
         if manifest
             .services
             .iter()
-            .filter(|service| service.interface_id == HARNESS_CANDIDATES_INTERFACE_ID)
+            .filter(|service| {
+                service.interface_id
+                    == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
+            })
             .count()
             != 1
         {
             return Err(ManagedHarnessError::Unsupported);
         }
-        let bytes = serde_json::to_vec(request).map_err(|_| ManagedHarnessError::Invalid)?;
+        let bytes = bcode_harness_models::encode_prepare_candidate_request(request)
+            .map_err(|_| ManagedHarnessError::Invalid)?;
         let response = tokio::time::timeout(
             CALL_TIMEOUT,
             self.configuration_view()
                 .await?
                 .invoke_service_with_bridge_scoped(
                     plugin_id,
-                    HARNESS_CANDIDATES_INTERFACE_ID,
-                    HARNESS_PREPARE_CANDIDATE_OPERATION,
+                    bcode_harness_models::candidates_contract::INTERFACE_ID.as_str(),
+                    bcode_harness_models::candidates_contract::OP_PREPARE_CANDIDATE.as_str(),
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
                     None,
@@ -771,7 +787,8 @@ impl HarnessPluginTransport {
             return Err(ManagedHarnessError::Invalid);
         }
         let response: bcode_harness_models::HarnessPrepareCandidateResponse =
-            serde_json::from_slice(&response.payload).map_err(|_| ManagedHarnessError::Invalid)?;
+            bcode_harness_models::decode_response_frame(&response.payload)
+                .map_err(|_| ManagedHarnessError::Invalid)?;
         response
             .validate_for(request, plugin_id)
             .map_err(|_| ManagedHarnessError::Conflict)?;
@@ -798,7 +815,6 @@ impl HarnessPluginTransport {
         &self,
         request: &bcode_harness_models::HarnessModelsRequest,
     ) -> Result<bcode_harness_models::HarnessModelsResponse, ManagedHarnessError> {
-        use bcode_harness_models::HARNESS_MODELS_INTERFACE_ID;
         request
             .validate()
             .map_err(|_| ManagedHarnessError::Invalid)?;
@@ -812,7 +828,8 @@ impl HarnessPluginTransport {
             .ok_or(ManagedHarnessError::Unavailable)?;
         bcode_plugin::harness::harness_contribution(manifest)
             .map_err(|_| ManagedHarnessError::Unavailable)?;
-        let bytes = serde_json::to_vec(request).map_err(|_| ManagedHarnessError::Invalid)?;
+        let bytes = bcode_harness_models::encode_models_request(request)
+            .map_err(|_| ManagedHarnessError::Invalid)?;
         let inspect = HarnessRequest {
             schema_version: request.schema_version,
             request_id: request.request_id.clone(),
@@ -827,7 +844,7 @@ impl HarnessPluginTransport {
                 .await?
                 .invoke_service_with_bridge_scoped(
                     plugin_id,
-                    HARNESS_MODELS_INTERFACE_ID,
+                    bcode_harness_models::models_contract::INTERFACE_ID.as_str(),
                     request.kind.operation(),
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
@@ -843,7 +860,8 @@ impl HarnessPluginTransport {
             return Err(ManagedHarnessError::Invalid);
         }
         let response: bcode_harness_models::HarnessModelsResponse =
-            serde_json::from_slice(&response.payload).map_err(|_| ManagedHarnessError::Invalid)?;
+            bcode_harness_models::decode_response_frame(&response.payload)
+                .map_err(|_| ManagedHarnessError::Invalid)?;
         response
             .validate_for(request)
             .map_err(|_| ManagedHarnessError::Invalid)?;
@@ -884,7 +902,8 @@ impl HarnessPluginTransport {
         if plugin_id.is_empty() || plugin_id.len() > 512 {
             return Err(ManagedHarnessError::Invalid);
         }
-        let bytes = serde_json::to_vec(request).map_err(|_| ManagedHarnessError::Invalid)?;
+        let bytes = bcode_harness_models::encode_harness_request(request)
+            .map_err(|_| ManagedHarnessError::Invalid)?;
         if bytes.len() > MAX_CALL_BYTES {
             return Err(ManagedHarnessError::Invalid);
         }
@@ -897,7 +916,7 @@ impl HarnessPluginTransport {
                 .await?
                 .invoke_service_with_bridge_scoped(
                     plugin_id,
-                    bcode_harness_models::HARNESS_INTERFACE_ID,
+                    bcode_harness_models::contract::INTERFACE_ID.as_str(),
                     operation,
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
@@ -910,7 +929,8 @@ impl HarnessPluginTransport {
         if response.payload.len() > MAX_CALL_BYTES || response.error.is_some() {
             return Err(ManagedHarnessError::Invalid);
         }
-        serde_json::from_slice(&response.payload).map_err(|_| ManagedHarnessError::Invalid)
+        bcode_harness_models::decode_response_frame(&response.payload)
+            .map_err(|_| ManagedHarnessError::Invalid)
     }
 }
 
@@ -965,6 +985,10 @@ mod auth_tests {
         assert!(!admission.fresh_begin_authorized);
     }
 
+    fn encode(response: &HarnessServiceResponse) -> Vec<u8> {
+        bcode_harness_models::encode_response_frame(response).unwrap()
+    }
+
     #[test]
     fn auth_result_validation_preserves_correlation_and_namespace_fencing() {
         use bcode_harness_models::{
@@ -977,53 +1001,51 @@ mod auth_tests {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation: HarnessOperation::AuthStatus,
-            kind: HarnessServiceResponseKind::AuthStatus(ManagedAuthStatus {
-                namespace: admission.scope.namespace.clone(),
-                custody: admission.scope.custody,
-                readiness: AuthReadiness::LoginRequired,
-            }),
+            kind: HarnessServiceResponseKind::AuthStatus {
+                response: ManagedAuthStatus {
+                    namespace: admission.scope.namespace.clone(),
+                    custody: admission.scope.custody,
+                    readiness: AuthReadiness::LoginRequired,
+                },
+                admission: None,
+            },
         };
-        let payload = serde_json::to_vec(&response).unwrap();
+        let payload = encode(&response);
         let (_, evidence) = validate_auth_result(&admission, &request, &payload).unwrap();
         assert!(evidence.is_none());
         let readonly = decode_readonly_auth(&request, &payload).unwrap();
         assert_eq!(readonly.status.namespace, admission.scope.namespace);
         assert!(readonly.admission.is_none());
-        let mut with_evidence: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-        with_evidence["kind"]["response"]["admission"] = serde_json::json!({
-            "schema_version": 1, "instance": request.instance,
-            "method_id": "native-login", "native_login": "inactive"
-        });
-        let readonly =
-            decode_readonly_auth(&request, &serde_json::to_vec(&with_evidence).unwrap()).unwrap();
+        let mut with_evidence = response.clone();
+        if let HarnessServiceResponseKind::AuthStatus { admission, .. } = &mut with_evidence.kind {
+            *admission = Some(bcode_harness_models::HarnessAuthAdmissionEvidence {
+                schema_version: 1,
+                instance: request.instance.clone(),
+                method_id: "native-login".into(),
+                native_login: bcode_harness_models::HarnessNativeLoginState::Inactive,
+            });
+        }
+        let readonly = decode_readonly_auth(&request, &encode(&with_evidence)).unwrap();
         assert!(readonly.admission.is_none());
         assert_eq!(readonly.status.namespace, admission.scope.namespace);
         response.request_id = "different-request".into();
         assert!(matches!(
-            validate_auth_result(
-                &admission,
-                &request,
-                &serde_json::to_vec(&response).unwrap()
-            ),
+            validate_auth_result(&admission, &request, &encode(&response)),
             Err(ManagedHarnessError::Invalid)
         ));
         response.request_id.clone_from(&request.request_id);
-        let HarnessServiceResponseKind::AuthStatus(status) = &mut response.kind else {
+        let HarnessServiceResponseKind::AuthStatus {
+            response: status, ..
+        } = &mut response.kind
+        else {
             panic!("fixture")
         };
         status.namespace.credential_namespace = "/different-account".into();
-        assert!(
-            validate_auth_result(
-                &admission,
-                &request,
-                &serde_json::to_vec(&response).unwrap()
-            )
-            .is_err()
-        );
+        assert!(validate_auth_result(&admission, &request, &encode(&response)).is_err());
         // The shared response contract rejects WrongOwner before the transport-local
         // namespace check; this remains a fail-closed invalid response, not readable status.
         assert!(matches!(
-            decode_readonly_auth(&request, &serde_json::to_vec(&response).unwrap()),
+            decode_readonly_auth(&request, &encode(&response)),
             Err(ManagedHarnessError::Invalid)
         ));
     }

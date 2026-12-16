@@ -53,7 +53,7 @@ impl Normalizer {
     #[cfg(test)]
     pub fn new(binding: HarnessSessionBinding) -> Self {
         Self::with_target(
-            HarnessSessionTarget::Confirmed(binding),
+            HarnessSessionTarget::Confirmed { session: binding },
             "confirmed-open".into(),
         )
     }
@@ -105,8 +105,8 @@ impl Normalizer {
         &mut self,
         native_id: &str,
     ) -> Result<Vec<HarnessObservation>, HarnessContractError> {
-        let HarnessSessionTarget::Prepared(prepared) = &self.target else {
-            if let HarnessSessionTarget::Confirmed(binding) = &self.target
+        let HarnessSessionTarget::Prepared { session: prepared } = &self.target else {
+            if let HarnessSessionTarget::Confirmed { session: binding } = &self.target
                 && binding.native_session_id != native_id
             {
                 return Err(HarnessContractError::WrongOwner);
@@ -122,7 +122,9 @@ impl Normalizer {
             generation: prepared.generation,
         };
         self.target.validate_confirmation(&self.open_id, &binding)?;
-        self.target = HarnessSessionTarget::Confirmed(binding.clone());
+        self.target = HarnessSessionTarget::Confirmed {
+            session: binding.clone(),
+        };
         Ok(self
             .observation(HarnessObservationKind::BindingConfirmed {
                 open_id: self.open_id.clone(),

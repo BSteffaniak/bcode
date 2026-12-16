@@ -210,7 +210,9 @@ impl Fixture {
     fn submit_request(&self, text: &str) -> ExternalHarnessRequest {
         Self::request(
             ExternalHarnessRequestKind::Submit {
-                target: HarnessSessionTarget::Confirmed(self.binding(GENERATION)),
+                target: HarnessSessionTarget::Confirmed {
+                    session: self.binding(GENERATION),
+                },
                 submission: HarnessSubmission {
                     submission_id: "submission-1".into(),
                     attempt_id: "attempt-1".into(),
@@ -227,7 +229,9 @@ impl Fixture {
     fn respond_request(&self, request_id: &str) -> ExternalHarnessRequest {
         Self::request(
             ExternalHarnessRequestKind::Respond {
-                target: HarnessSessionTarget::Confirmed(self.binding(GENERATION)),
+                target: HarnessSessionTarget::Confirmed {
+                    session: self.binding(GENERATION),
+                },
                 response: HarnessResponse {
                     response_id: "response-1".into(),
                     request_id: request_id.into(),
@@ -1763,7 +1767,7 @@ fn native_conversation_stream_projects_native_items_without_lifecycle_noise() {
     durable_all(&mut pair, &events);
 
     // Turn 1: the first submission targets the prepared session; output streams live first.
-    let prepared_target = HarnessSessionTarget::Prepared(prepared);
+    let prepared_target = HarnessSessionTarget::Prepared { session: prepared };
     let events = native_turn_submission(&mut fixture, GENERATION, "daemon", &prepared_target, 1);
     durable_all(&mut pair, &events);
     let mut preamble = native_turn_preamble(1);
@@ -1820,7 +1824,9 @@ fn native_conversation_stream_projects_native_items_without_lifecycle_noise() {
          the tool card are new: {:#?}",
         pair.items()
     );
-    let confirmed = HarnessSessionTarget::Confirmed(fixture.binding(GENERATION));
+    let confirmed = HarnessSessionTarget::Confirmed {
+        session: fixture.binding(GENERATION),
+    };
     let approval = Fixture::request(
         ExternalHarnessRequestKind::Respond {
             target: confirmed.clone(),
@@ -1998,7 +2004,9 @@ fn native_conversation_stream_projects_native_items_without_lifecycle_noise() {
     durable_all(&mut pair, &events);
 
     // Turn 3 continues on the resumed native session.
-    let resumed = HarnessSessionTarget::Confirmed(resumed_binding);
+    let resumed = HarnessSessionTarget::Confirmed {
+        session: resumed_binding,
+    };
     let events = native_turn_submission(&mut fixture, RECOVERED, "daemon-2", &resumed, 3);
     durable_all(&mut pair, &events);
     let page = page_of(&mut fixture, RECOVERED, &native_turn_preamble(3));
@@ -2254,14 +2262,16 @@ fn selected_open(fixture: &mut Fixture, effective_model_id: Option<&str>) -> [Se
             },
         })
         .unwrap();
-    let target = HarnessSessionTarget::Prepared(bcode_harness_models::HarnessPreparedSession {
-        open_id: "open-1".into(),
-        session_id: fixture.session_id.to_string(),
-        instance_id: "work".into(),
-        generation: GENERATION,
-        native_version: "1.0".into(),
-        requested_native_session_id: None,
-    });
+    let target = HarnessSessionTarget::Prepared {
+        session: bcode_harness_models::HarnessPreparedSession {
+            open_id: "open-1".into(),
+            session_id: fixture.session_id.to_string(),
+            instance_id: "work".into(),
+            generation: GENERATION,
+            native_version: "1.0".into(),
+            requested_native_session_id: None,
+        },
+    };
     delivered(
         fixture,
         GENERATION,
@@ -2286,7 +2296,9 @@ fn model_switch(
     let mutation = format!("configure-{model_id}");
     let request = Fixture::request(
         ExternalHarnessRequestKind::Configure(bcode_harness_models::HarnessConfigureRequest {
-            target: HarnessSessionTarget::Confirmed(fixture.binding(GENERATION)),
+            target: HarnessSessionTarget::Confirmed {
+                session: fixture.binding(GENERATION),
+            },
             mutation_id: mutation.clone(),
             setting: bcode_harness_models::HarnessSessionSetting::Model {
                 model_id: model_id.into(),

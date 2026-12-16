@@ -1,40 +1,26 @@
 //! Managed authentication contracts. Sensitive payloads are transient transport only;
 //! they must never enter session events, model context, telemetry, or request tracing.
 
-use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
 
-/// Supported execution boundary for a plugin-authenticated login method.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthPreparationMode {
-    /// Begin may mutate native state; positive native inactivity admission is required.
-    NativeProtocol,
-    /// Begin only prepares a client-terminal plan; it must not launch native login.
-    ClientTerminal,
+/// The managed authentication types generated from `bpdl/managed-auth.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/managed_auth.rs"));
 }
 
-/// Custody is explicit; native login never implies an empty host vault profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthCustodyMode {
-    /// Supported native login owns credential storage and refresh.
-    NativeManaged,
-    /// Host-owned, plugin-scoped vault credentials; no general enumeration is granted.
-    VaultManaged,
-    /// An explicit external credential source, not an ambient fallback.
-    External,
-}
-
-/// Verified actual credential namespace, independent of session/instance identity.
-/// The owning plugin supplies native namespace semantics; the daemon verifies selection.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct AuthNamespace {
-    /// Canonical enabled plugin owner.
-    pub plugin_id: String,
-    /// Canonical opaque identity of actual credential storage, not a display profile.
-    pub credential_namespace: String,
-}
+pub use bpdl::managed_auth::{
+    AuthCustodyMode, AuthNamespace, AuthPreparationMode, AuthReadiness, AuthSensitiveInput,
+    ManagedAuthFailure, ManagedAuthHandle, ManagedAuthStatus, ManagedFlowPhase,
+    ManagedFlowSnapshot, SensitiveAuthInteraction,
+};
 
 impl AuthNamespace {
     /// Validate bounds, without resolving paths or inferring namespace equivalence.
@@ -44,118 +30,17 @@ impl AuthNamespace {
     }
 }
 
-/// Sanitized reason; provider errors and callback material are never diagnostic text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ManagedAuthFailure {
-    /// Credentials are absent.
-    Missing,
-    /// Credentials expired.
-    Expired,
-    /// Credentials were rejected.
-    Rejected,
-    /// Remote verification could not reach the service.
-    Network,
-    /// Service throttled verification/login.
-    RateLimited,
-    /// Managed policy disallows this operation or billing route.
-    Policy,
-    /// Native login is not supported by this version/protocol.
-    Unsupported,
-    /// An attempted mutation has no authoritative outcome; inspect, never replay.
-    Uncertain,
+impl PartialOrd for AuthNamespace {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
-/// Local readiness and remote verification are distinct facts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthReadiness {
-    /// No trustworthy inspection has completed (including daemon restart).
-    Unknown,
-    /// Usable local configuration observed; not proof of remote acceptance.
-    Ready,
-    /// User interaction required.
-    LoginRequired,
-    /// An explicit remote verification succeeded.
-    Verified,
-    /// Normalized inspection or verification failure.
-    Blocked(ManagedAuthFailure),
-}
-
-/// Secret-free observation, not an enduring authorization to execute.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManagedAuthStatus {
-    /// Actual namespace inspected.
-    pub namespace: AuthNamespace,
-    /// Explicit custody route selected by admission.
-    pub custody: AuthCustodyMode,
-    /// Observation; callers must not silently change custody when blocked.
-    pub readiness: AuthReadiness,
-}
-
-/// Live-daemon flow identity. A handle is correlation, not caller authority.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManagedAuthHandle {
-    /// Unique daemon boot identity; restart always invalidates callback material.
-    pub daemon_epoch: String,
-    /// Monotonic identifier within this boot.
-    pub flow_id: u64,
-}
-
-/// Ephemeral coordination phase, independent of session execution settlement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ManagedFlowPhase {
-    /// Waiting for interaction or an explicit poll.
-    Pending,
-    /// A one-shot command awaits acknowledgment.
-    InFlight,
-    /// Cleanup requested; acknowledgment is not proof of no effects.
-    Cancelling,
-    /// Outcome unknown; read-only inspection required, never automatic replay.
-    Uncertain,
-    /// An authoritative terminal auth response was observed.
-    Settled,
-}
-
-/// Secret-free live daemon observation, not a durable reconnect checkpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManagedFlowSnapshot {
-    /// Boot-scoped flow identity.
-    pub handle: ManagedAuthHandle,
-    /// Current one-shot step revision; clients reject older live observations.
-    pub revision: u64,
-    /// Coordination state, not session execution state.
-    pub phase: ManagedFlowPhase,
-    /// Explicit native readiness observation.
-    pub readiness: AuthReadiness,
-    /// Dedicated sensitive auth surface has an interaction; no material included.
-    pub needs_sensitive_interaction: bool,
-}
-
-/// Sensitive interaction dedicated to the authentication surface, never generic Prompt.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SensitiveAuthInteraction {
-    /// Native-supported browser/device login.
-    Browser {
-        /// Correlates a single interaction revision.
-        request_id: String,
-        /// Sensitive authorization URL, not a public diagnostic.
-        url: String,
-        /// Optional sensitive device code.
-        user_code: Option<String>,
-    },
-    /// Hidden entry for a callback URL, one-time code, or secret.
-    Input {
-        /// Correlates a single interaction revision.
-        request_id: String,
-    },
-    /// Version-gated native handoff; no fabricated RPC login protocol.
-    NativeHandoff {
-        /// Correlates a single interaction revision.
-        request_id: String,
-    },
+impl Ord for AuthNamespace {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.plugin_id, &self.credential_namespace)
+            .cmp(&(&other.plugin_id, &other.credential_namespace))
+    }
 }
 
 impl SensitiveAuthInteraction {
@@ -186,12 +71,6 @@ impl SensitiveAuthInteraction {
     }
 }
 
-impl std::fmt::Debug for SensitiveAuthInteraction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SensitiveAuthInteraction { <redacted> }")
-    }
-}
-
 impl Drop for SensitiveAuthInteraction {
     fn drop(&mut self) {
         if let Self::Browser { url, user_code, .. } = self {
@@ -203,20 +82,13 @@ impl Drop for SensitiveAuthInteraction {
     }
 }
 
-/// Dedicated hidden input. Serialization is ONLY for ephemeral, trace-exempt transport.
-#[derive(Serialize, Deserialize)]
-pub struct AuthSensitiveInput {
-    request_id: String,
-    value: String,
-}
-
 impl AuthSensitiveInput {
     /// Create bounded secret input; invalid input is cleared on drop.
     /// # Errors
     /// Returns `InvalidInput` for missing/oversized identifiers or values.
     pub fn new(request_id: String, value: String) -> Result<Self, InvalidSensitiveInput> {
         let input = Self { request_id, value };
-        if !bounded(&input.request_id, 256) || !bounded(&input.value, 16384) {
+        if !input.is_valid() {
             return Err(InvalidSensitiveInput);
         }
         Ok(input)
@@ -234,16 +106,10 @@ impl AuthSensitiveInput {
         &self.value
     }
 
-    /// Deserialize does not bypass semantic input bounds.
+    /// Decoding does not check semantic input bounds; receivers check them here.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         bounded(&self.request_id, 256) && bounded(&self.value, 16384)
-    }
-}
-
-impl std::fmt::Debug for AuthSensitiveInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AuthSensitiveInput { <redacted> }")
     }
 }
 

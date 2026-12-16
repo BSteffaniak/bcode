@@ -85,7 +85,9 @@ fn native_setup_request() -> PrepareNativeSetupRequest {
         schema_version: request.schema_version,
         request_id: request.request_id.clone(),
         plugin_id: native.instance.plugin_id.clone(),
-        kind: bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared(Box::new(native)),
+        kind: bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared {
+            response: Box::new(native),
+        },
     };
     PrepareNativeSetupRequest {
         request,
@@ -154,7 +156,7 @@ fn native_setup_combines_exact_proposals_and_rejects_changed_preparation() {
     let setup = native_setup_request();
     let request = setup.request.clone();
     let mut response = setup.response.clone();
-    let bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared(native) =
+    let bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared { response: native } =
         &response.kind
     else {
         panic!("fixture must contain a prepared proposal");
@@ -183,8 +185,9 @@ fn native_setup_combines_exact_proposals_and_rejects_changed_preparation() {
     assert!(prepared.revalidate(&request, &response).is_ok());
     let mut changed = native;
     changed.adapter_settings = json!({"native_owned": "changed"});
-    response.kind =
-        bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared(Box::new(changed));
+    response.kind = bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared {
+        response: Box::new(changed),
+    };
     assert!(prepared.revalidate(&request, &response).is_err());
     response.request_id = "different-request".into();
     assert!(prepared.revalidate(&request, &response).is_err());

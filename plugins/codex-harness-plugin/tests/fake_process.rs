@@ -1265,7 +1265,9 @@ fn login_cancel_distinguishes_not_found_and_does_not_replay() {
         assert_eq!(
             canceled.status.readiness,
             if not_found {
-                AuthReadiness::Blocked(ManagedAuthFailure::Uncertain)
+                AuthReadiness::Blocked {
+                    failure: ManagedAuthFailure::Uncertain,
+                }
             } else {
                 AuthReadiness::LoginRequired
             }
@@ -1529,12 +1531,12 @@ fn invoke_harness(
 ) -> bcode_harness_models::HarnessServiceResponse {
     let response = invoke_plugin(
         plugin,
-        bcode_harness_models::HARNESS_INTERFACE_ID,
+        bcode_harness_models::contract::INTERFACE_ID.as_str(),
         request.kind.operation().as_str(),
-        serde_json::to_vec(request).unwrap(),
+        bcode_harness_models::encode_harness_request(request).unwrap(),
     );
     assert!(response.error.is_none(), "{:?}", response.error);
-    serde_json::from_slice(&response.payload).unwrap()
+    bcode_harness_models::decode_response_frame(&response.payload).unwrap()
 }
 
 fn invoke_tool_queue(
@@ -1543,12 +1545,12 @@ fn invoke_tool_queue(
 ) -> bcode_harness_models::ManagedToolQueueResponse {
     let response = invoke_plugin(
         plugin,
-        bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID,
+        bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str(),
         request.operation(),
-        serde_json::to_vec(request).unwrap(),
+        bcode_harness_models::encode_tool_queue_request(request).unwrap(),
     );
     assert!(response.error.is_none(), "{:?}", response.error);
-    serde_json::from_slice(&response.payload).unwrap()
+    bcode_harness_models::decode_response_frame(&response.payload).unwrap()
 }
 
 #[test]
@@ -1635,19 +1637,24 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: "req-open".into(),
             instance: instance.clone(),
-            kind: HarnessRequestKind::Open(HarnessOpenRequest {
-                context: None,
-                open_id: "open-1".into(),
-                session_id: "bcode-session".into(),
-                generation: 7,
-                working_directory: launch.working_directory.to_string_lossy().into_owned(),
-                resume: None,
-                parent_assistance: None,
-                bridged_tools: bridged_ads(),
-            }),
+            kind: HarnessRequestKind::Open {
+                request: HarnessOpenRequest {
+                    context: None,
+                    open_id: "open-1".into(),
+                    session_id: "bcode-session".into(),
+                    generation: 7,
+                    working_directory: launch.working_directory.to_string_lossy().into_owned(),
+                    resume: None,
+                    parent_assistance: None,
+                    bridged_tools: bridged_ads(),
+                },
+            },
         },
     );
-    let HarnessServiceResponseKind::Opened(confirmed_binding) = open.kind else {
+    let HarnessServiceResponseKind::Opened {
+        response: confirmed_binding,
+    } = open.kind
+    else {
         panic!("expected Opened, got {:?}", open.kind);
     };
 
@@ -1679,7 +1686,9 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
             request_id: "req-submit".into(),
             instance: instance.clone(),
             kind: HarnessRequestKind::Submit {
-                target: HarnessSessionTarget::Confirmed(confirmed_binding.clone()),
+                target: HarnessSessionTarget::Confirmed {
+                    session: confirmed_binding.clone(),
+                },
                 submission: HarnessSubmission {
                     placement: HarnessPlacement::NextTurn,
                     ..submission("bridged-ocr")
@@ -1689,10 +1698,12 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
     );
     assert!(matches!(
         submit.kind,
-        HarnessServiceResponseKind::Receipt(HarnessReceipt {
-            state: HarnessDeliveryState::NativeAccepted,
-            ..
-        })
+        HarnessServiceResponseKind::Receipt {
+            response: HarnessReceipt {
+                state: HarnessDeliveryState::NativeAccepted,
+                ..
+            }
+        }
     ));
 
     let mut after = None;
@@ -1706,16 +1717,20 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: format!("req-obs-{}", all_observations.len()),
                 instance: instance.clone(),
-                kind: HarnessRequestKind::Observe(HarnessObserveRequest {
-                    target: HarnessSessionTarget::Confirmed(confirmed_binding.clone()),
-                    after: after.clone(),
-                    limit: 16,
-                    wait_millis: 20,
-                    retention: None,
-                }),
+                kind: HarnessRequestKind::Observe {
+                    request: HarnessObserveRequest {
+                        target: HarnessSessionTarget::Confirmed {
+                            session: confirmed_binding.clone(),
+                        },
+                        after: after.clone(),
+                        limit: 16,
+                        wait_millis: 20,
+                        retention: None,
+                    },
+                },
             },
         );
-        if let HarnessServiceResponseKind::Observations(page) = obs.kind {
+        if let HarnessServiceResponseKind::Observations { response: page } = obs.kind {
             after = page.next_after;
             all_observations.extend(page.observations);
         }
@@ -1814,16 +1829,20 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: format!("req-obs-end-{}", all_observations.len()),
                 instance: instance.clone(),
-                kind: HarnessRequestKind::Observe(HarnessObserveRequest {
-                    target: HarnessSessionTarget::Confirmed(confirmed_binding.clone()),
-                    after: after.clone(),
-                    limit: 16,
-                    wait_millis: 20,
-                    retention: None,
-                }),
+                kind: HarnessRequestKind::Observe {
+                    request: HarnessObserveRequest {
+                        target: HarnessSessionTarget::Confirmed {
+                            session: confirmed_binding.clone(),
+                        },
+                        after: after.clone(),
+                        limit: 16,
+                        wait_millis: 20,
+                        retention: None,
+                    },
+                },
             },
         );
-        if let HarnessServiceResponseKind::Observations(page) = obs.kind {
+        if let HarnessServiceResponseKind::Observations { response: page } = obs.kind {
             after = page.next_after;
             for event in page.observations {
                 if matches!(

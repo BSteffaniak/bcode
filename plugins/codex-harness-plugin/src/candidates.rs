@@ -7,13 +7,12 @@ use crate::config::InstanceConfig;
 use crate::transport::{AppServer, CodexError, Launch};
 use crate::{AUTH_PROVIDER_ID, PLUGIN_ID};
 use bcode_harness_models::{
-    HARNESS_DISCOVER_CANDIDATES_OPERATION, HARNESS_PREPARE_CANDIDATE_OPERATION,
     HARNESS_SCHEMA_VERSION, HarnessAuthBinding, HarnessAuthCustody,
-    HarnessCandidateExecutableIdentity, HarnessCandidateReadiness, HarnessCandidatesRequest,
-    HarnessCandidatesResponse, HarnessCandidatesResponseKind, HarnessFailure,
-    HarnessInstallationCandidate, HarnessInstance, HarnessPrepareCandidateRequest,
-    HarnessPrepareCandidateResponse, HarnessPrepareCandidateResponseKind, HarnessPreparedCandidate,
-    MAX_HARNESS_CANDIDATES, MAX_HARNESS_WIRE_BYTES,
+    HarnessCandidateExecutableIdentity, HarnessCandidateReadiness, HarnessCandidatesResponse,
+    HarnessCandidatesResponseKind, HarnessFailure, HarnessInstallationCandidate, HarnessInstance,
+    HarnessPrepareCandidateRequest, HarnessPrepareCandidateResponse,
+    HarnessPrepareCandidateResponseKind, HarnessPreparedCandidate, MAX_HARNESS_CANDIDATES,
+    MAX_HARNESS_WIRE_BYTES,
 };
 use bcode_plugin_sdk::prelude::{NativeServiceContext, ServiceResponse};
 use std::collections::BTreeSet;
@@ -146,7 +145,7 @@ fn executable_identity(
             .modified()
             .ok()
             .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-            .map(|value| value.as_nanos()),
+            .and_then(|value| u64::try_from(value.as_nanos()).ok()),
         file_key,
     }))
 }
@@ -286,17 +285,21 @@ fn fresh_candidates() -> Result<HarnessCandidatesResponseKind, HarnessFailure> {
     Ok(discover(&SearchEnvironment::trusted_host()?))
 }
 
-/// Serve `bcode.harness.candidates/v1` (`discover_candidates` and `prepare_candidate`).
+/// Serve `harness-candidates/v1` (`discover_candidates` and `prepare_candidate`).
 pub fn candidates_service(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.operation == HARNESS_PREPARE_CANDIDATE_OPERATION {
+    if context.request.operation
+        == bcode_harness_models::candidates_contract::OP_PREPARE_CANDIDATE.as_str()
+    {
         return prepare_candidate_service(context);
     }
-    if context.request.operation != HARNESS_DISCOVER_CANDIDATES_OPERATION
+    if context.request.operation
+        != bcode_harness_models::candidates_contract::OP_DISCOVER_CANDIDATES.as_str()
         || context.request.payload.len() > 4096
     {
         return ServiceResponse::error("invalid_request", "Invalid candidate discovery operation");
     }
-    let Ok(request) = serde_json::from_slice::<HarnessCandidatesRequest>(&context.request.payload)
+    let Ok(request) =
+        bcode_harness_models::decode_discover_candidates_request(&context.request.payload)
     else {
         return ServiceResponse::error("invalid_request", "Invalid candidate discovery request");
     };
@@ -310,12 +313,13 @@ pub fn candidates_service(context: &NativeServiceContext) -> ServiceResponse {
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: request.request_id.clone(),
         plugin_id: PLUGIN_ID.into(),
-        kind: fresh_candidates().unwrap_or_else(HarnessCandidatesResponseKind::Failure),
+        kind: fresh_candidates()
+            .unwrap_or_else(|response| HarnessCandidatesResponseKind::Failure { response }),
     };
     if response.validate_for(&request, PLUGIN_ID).is_err() {
         return ServiceResponse::error("invalid_response", "Invalid candidate discovery metadata");
     }
-    ServiceResponse::json(&response)
+    bcode_plugin_sdk::harness::harness_frame(&response)
         .unwrap_or_else(|_| ServiceResponse::error("invalid_response", "Candidate encoding failed"))
 }
 
@@ -324,7 +328,7 @@ fn prepare_candidate_service(context: &NativeServiceContext) -> ServiceResponse 
         return ServiceResponse::error("invalid_request", "Candidate preparation exceeds bounds");
     }
     let Ok(request) =
-        serde_json::from_slice::<HarnessPrepareCandidateRequest>(&context.request.payload)
+        bcode_harness_models::decode_prepare_candidate_request(&context.request.payload)
     else {
         return ServiceResponse::error("invalid_request", "Invalid candidate preparation request");
     };
@@ -340,9 +344,12 @@ fn prepare_candidate_service(context: &NativeServiceContext) -> ServiceResponse 
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: request.request_id.clone(),
         plugin_id: PLUGIN_ID.into(),
-        kind: result.map_or_else(HarnessPrepareCandidateResponseKind::Failure, |prepared| {
-            HarnessPrepareCandidateResponseKind::Prepared(Box::new(prepared))
-        }),
+        kind: result.map_or_else(
+            |response| HarnessPrepareCandidateResponseKind::Failure { response },
+            |prepared| HarnessPrepareCandidateResponseKind::Prepared {
+                response: Box::new(prepared),
+            },
+        ),
     };
     if response.validate_for(&request, PLUGIN_ID).is_err() {
         return ServiceResponse::error(
@@ -350,7 +357,7 @@ fn prepare_candidate_service(context: &NativeServiceContext) -> ServiceResponse 
             "Invalid candidate preparation metadata",
         );
     }
-    ServiceResponse::json(&response).unwrap_or_else(|_| {
+    bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
         ServiceResponse::error("invalid_response", "Candidate preparation encoding failed")
     })
 }
@@ -522,7 +529,9 @@ mod tests {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             plugin_id: PLUGIN_ID.into(),
-            kind: HarnessPrepareCandidateResponseKind::Prepared(Box::new(prepared)),
+            kind: HarnessPrepareCandidateResponseKind::Prepared {
+                response: Box::new(prepared),
+            },
         };
         assert!(response.validate_for(&request, PLUGIN_ID).is_ok());
         let mut changed = candidate();

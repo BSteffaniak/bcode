@@ -19,12 +19,12 @@ pub mod tool_bridge;
 pub mod transport;
 
 use bcode_harness_models::{
-    HARNESS_INTERFACE_ID, HARNESS_SCHEMA_VERSION, HarnessAuthStep, HarnessCapabilities,
-    HarnessCapability, HarnessConfigureRequest, HarnessControlRequest, HarnessFailure,
-    HarnessInspection, HarnessInstance, HarnessObservationPage, HarnessObserveRequest,
-    HarnessOpenRequest, HarnessReconciliation, HarnessRequest, HarnessRequestKind,
-    HarnessServiceResponse, HarnessServiceResponseKind, HarnessSessionBinding,
-    HarnessSessionTarget, HarnessSupportLevel, MAX_HARNESS_WIRE_BYTES,
+    HARNESS_SCHEMA_VERSION, HarnessAuthStep, HarnessCapabilities, HarnessCapability,
+    HarnessConfigureRequest, HarnessControlRequest, HarnessFailure, HarnessInspection,
+    HarnessInstance, HarnessObservationPage, HarnessObserveRequest, HarnessOpenRequest,
+    HarnessReconciliation, HarnessRequest, HarnessRequestKind, HarnessServiceResponse,
+    HarnessServiceResponseKind, HarnessSessionBinding, HarnessSessionTarget, HarnessSupportLevel,
+    MAX_HARNESS_WIRE_BYTES,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_provider_auth_models::managed::{
@@ -114,7 +114,7 @@ pub(crate) struct PluginState {
     /// Short-TTL cache for `agy models` discovery, keyed by `(executable, config_namespace)`.
     cached_models:
         BTreeMap<(String, String), (Instant, String, Vec<bcode_harness_models::HarnessModel>)>,
-    /// Per-session ephemeral host-issued managed-tool queues (`bcode.harness.tool-queue/v1`).
+    /// Per-session ephemeral host-issued managed-tool queues (`harness-tool-queue/v1`).
     tool_queues: BTreeMap<String, Arc<Mutex<tool_bridge::Queue>>>,
 }
 
@@ -173,26 +173,32 @@ impl ConcurrentRustPlugin for AntigravityHarnessPlugin {
 
 fn observe_wait(context: &NativeServiceContext) -> Option<(HarnessRequest, Duration)> {
     if context.plugin_id != PLUGIN_ID
-        || context.request.interface_id != HARNESS_INTERFACE_ID
+        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID.as_str()
         || context.request.operation != "observe"
         || context.request.payload.len() > MAX_HARNESS_WIRE_BYTES
     {
         return None;
     }
-    let request: HarnessRequest = serde_json::from_slice(&context.request.payload).ok()?;
+    let request = bcode_harness_models::decode_harness_request(
+        &context.request.operation,
+        &context.request.payload,
+    )
+    .ok()?;
     request.validate().ok()?;
-    let HarnessRequestKind::Observe(observe) = &request.kind else {
+    let HarnessRequestKind::Observe { request: observe } = &request.kind else {
         return None;
     };
     let wait = Duration::from_millis(u64::from(observe.wait_millis));
     (!wait.is_zero()).then_some((request, wait))
 }
 
-/// Decode and admit one `bcode.harness/v3` request, or the service error to return.
+/// Decode and admit one `harness/v1` request, or the service error to return.
 fn decode_harness_request(
     context: &NativeServiceContext,
 ) -> Result<HarnessRequest, ServiceResponse> {
-    if context.plugin_id != PLUGIN_ID || context.request.interface_id != HARNESS_INTERFACE_ID {
+    if context.plugin_id != PLUGIN_ID
+        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID.as_str()
+    {
         return Err(ServiceResponse::error(
             "unsupported_interface",
             "Antigravity harness interface mismatch",
@@ -204,7 +210,10 @@ fn decode_harness_request(
             "Antigravity harness request exceeds bounds",
         ));
     }
-    let Ok(request) = context.request.payload_json::<HarnessRequest>() else {
+    let Ok(request) = bcode_harness_models::decode_harness_request(
+        &context.request.operation,
+        &context.request.payload,
+    ) else {
         return Err(ServiceResponse::error(
             "invalid_request",
             "Invalid typed Antigravity harness request",
@@ -239,7 +248,7 @@ fn encode_harness_response(
             "Antigravity harness response failed contract validation",
         );
     }
-    ServiceResponse::json(&response).unwrap_or_else(|_| {
+    bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
         ServiceResponse::error(
             "encode_failed",
             "Antigravity harness response encoding failed",
@@ -264,7 +273,7 @@ impl AntigravityHarnessPlugin {
         wait: Duration,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) {
-        let HarnessRequestKind::Observe(observe) = &request.kind else {
+        let HarnessRequestKind::Observe { request: observe } = &request.kind else {
             return;
         };
         let deadline = Instant::now() + wait;
@@ -303,32 +312,32 @@ impl AntigravityHarnessPlugin {
 
     fn invoke(&self, context: &NativeServiceContext) -> ServiceResponse {
         if context.plugin_id == PLUGIN_ID {
-            match context.request.interface_id.as_str() {
-                bcode_harness_models::HARNESS_CANDIDATES_INTERFACE_ID => {
-                    return candidates::candidates_service(context);
-                }
-                bcode_harness_models::HARNESS_MODELS_INTERFACE_ID => {
-                    return self.models_service(context);
-                }
-                bcode_harness_models::HARNESS_RECOVERY_INTERFACE_ID => {
-                    return self.recovery_service(context);
-                }
-                bcode_harness_models::TERMINAL_AUTH_INTERFACE_ID => {
-                    return terminal_auth::prepare_login_service(context);
-                }
-                bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID => {
-                    return self.tool_queue_service(context);
-                }
-                _ => {}
+            let interface = context.request.interface_id.as_str();
+            if interface == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str() {
+                return candidates::candidates_service(context);
+            }
+            if interface == bcode_harness_models::models_contract::INTERFACE_ID.as_str() {
+                return self.models_service(context);
+            }
+            if interface == bcode_harness_models::recovery_contract::INTERFACE_ID.as_str() {
+                return self.recovery_service(context);
+            }
+            if interface == bcode_harness_models::TERMINAL_AUTH_INTERFACE_ID {
+                return terminal_auth::prepare_login_service(context);
+            }
+            if interface == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str() {
+                return self.tool_queue_service(context);
             }
         }
         let request = match decode_harness_request(context) {
             Ok(request) => request,
             Err(response) => return response,
         };
-        let kind = self
-            .handle(&request, context)
-            .unwrap_or_else(|error| HarnessServiceResponseKind::Failure(failure(error)));
+        let kind = self.handle(&request, context).unwrap_or_else(|error| {
+            HarnessServiceResponseKind::Failure {
+                response: failure(error),
+            }
+        });
         encode_harness_response(&request, kind)
     }
 
@@ -358,17 +367,21 @@ impl AntigravityHarnessPlugin {
                     }
                     version
                 };
-                Ok(HarnessServiceResponseKind::Inspection(HarnessInspection {
-                    native_version,
-                    executable_identity: instance.executable.clone(),
-                    config_namespace: instance.config_namespace.clone(),
-                    capabilities: capabilities(),
-                }))
+                Ok(HarnessServiceResponseKind::Inspection {
+                    response: HarnessInspection {
+                        native_version,
+                        executable_identity: instance.executable.clone(),
+                        config_namespace: instance.config_namespace.clone(),
+                        capabilities: capabilities(),
+                    },
+                })
             }
-            HarnessRequestKind::Open(open) => self
+            HarnessRequestKind::Open { request: open } => self
                 .open(instance, open, None)
-                .map(|(binding, _)| HarnessServiceResponseKind::Opened(binding)),
-            HarnessRequestKind::Configure(configure) => self.configure(instance, configure),
+                .map(|(binding, _)| HarnessServiceResponseKind::Opened { response: binding }),
+            HarnessRequestKind::Configure { request: configure } => {
+                self.configure(instance, configure)
+            }
             HarnessRequestKind::AuthStatus { verify } => {
                 if *verify {
                     return Err(AcpError::Unsupported);
@@ -383,22 +396,26 @@ impl AntigravityHarnessPlugin {
                         .lock()
                         .is_ok_and(|state| state.has_connected_session(instance))
                 {
-                    return Ok(HarnessServiceResponseKind::AuthStatus(ManagedAuthStatus {
-                        namespace: AuthNamespace {
-                            plugin_id: PLUGIN_ID.to_owned(),
-                            credential_namespace: instance.auth.credential_namespace.clone(),
+                    return Ok(HarnessServiceResponseKind::AuthStatus {
+                        response: ManagedAuthStatus {
+                            namespace: AuthNamespace {
+                                plugin_id: PLUGIN_ID.to_owned(),
+                                credential_namespace: instance.auth.credential_namespace.clone(),
+                            },
+                            custody: AuthCustodyMode::NativeManaged,
+                            readiness: AuthReadiness::Ready,
                         },
-                        custody: AuthCustodyMode::NativeManaged,
-                        readiness: AuthReadiness::Ready,
-                    }));
+                        admission: None,
+                    });
                 }
-                Ok(HarnessServiceResponseKind::AuthStatus(
-                    auth::inspect_status(&launch, &instance.auth)?,
-                ))
+                Ok(HarnessServiceResponseKind::AuthStatus {
+                    response: auth::inspect_status(&launch, &instance.auth)?,
+                    admission: None,
+                })
             }
-            HarnessRequestKind::AuthBegin(auth_req)
-            | HarnessRequestKind::AuthContinue(auth_req)
-            | HarnessRequestKind::AuthCancel(auth_req)
+            HarnessRequestKind::AuthBegin { request: auth_req }
+            | HarnessRequestKind::AuthContinue { request: auth_req }
+            | HarnessRequestKind::AuthCancel { request: auth_req }
                 if auth_req.method_id == terminal_auth::NATIVE_LOGIN_METHOD =>
             {
                 self.terminal_login_step(instance, &request.kind, auth_req, &configuration)
@@ -409,21 +426,21 @@ impl AntigravityHarnessPlugin {
 
     fn tool_queue_service(&self, context: &NativeServiceContext) -> ServiceResponse {
         use bcode_harness_models::{
-            MAX_MANAGED_TOOL_MESSAGE_BYTES, ManagedToolQueueRequest as Request,
-            ManagedToolQueueResponse as Response,
+            MAX_MANAGED_TOOL_MESSAGE_BYTES, ManagedToolQueueResponse as Response,
         };
         if context.request.payload.len() > MAX_MANAGED_TOOL_MESSAGE_BYTES {
-            return ServiceResponse::json(&Response::Rejected)
+            return bcode_plugin_sdk::harness::harness_frame(&Response::Rejected)
                 .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"));
         }
-        let result = context
-            .request
-            .payload_json::<Request>()
-            .ok()
-            .filter(|req| req.validate().is_ok() && req.operation() == context.request.operation)
-            .and_then(|req| self.state.lock().ok()?.handle_tool_queue(req))
-            .unwrap_or(Response::Rejected);
-        ServiceResponse::json(&result)
+        let result = bcode_harness_models::decode_tool_queue_request(
+            &context.request.operation,
+            &context.request.payload,
+        )
+        .ok()
+        .filter(|req| req.validate().is_ok() && req.operation() == context.request.operation)
+        .and_then(|req| self.state.lock().ok()?.handle_tool_queue(req))
+        .unwrap_or(Response::Rejected);
+        bcode_plugin_sdk::harness::harness_frame(&result)
             .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"))
     }
 
@@ -481,7 +498,7 @@ impl AntigravityHarnessPlugin {
         {
             let mut state = self.lock()?;
             match kind {
-                HarnessRequestKind::AuthBegin(_) => {
+                HarnessRequestKind::AuthBegin { .. } => {
                     if let Some(retained) = state.terminal_flows.get(&auth_req.flow_id) {
                         if retained != instance {
                             return Err(AcpError::Stale);
@@ -495,24 +512,29 @@ impl AntigravityHarnessPlugin {
                             .insert(auth_req.flow_id.clone(), instance.clone());
                     }
                 }
-                HarnessRequestKind::AuthCancel(_) => {
+                HarnessRequestKind::AuthCancel { .. } => {
                     if state.terminal_flows.get(&auth_req.flow_id) != Some(instance) {
                         return Err(AcpError::Stale);
                     }
                     state.terminal_flows.remove(&auth_req.flow_id);
-                    return Ok(HarnessServiceResponseKind::AuthStep(HarnessAuthStep {
-                        flow_id: auth_req.flow_id.clone(),
-                        complete: true,
-                        interaction: None,
-                        status: ManagedAuthStatus {
-                            namespace: AuthNamespace {
-                                plugin_id: PLUGIN_ID.to_owned(),
-                                credential_namespace: instance.auth.credential_namespace.clone(),
+                    return Ok(HarnessServiceResponseKind::AuthStep {
+                        response: HarnessAuthStep {
+                            flow_id: auth_req.flow_id.clone(),
+                            complete: true,
+                            interaction: None,
+                            status: ManagedAuthStatus {
+                                namespace: AuthNamespace {
+                                    plugin_id: PLUGIN_ID.to_owned(),
+                                    credential_namespace: instance
+                                        .auth
+                                        .credential_namespace
+                                        .clone(),
+                                },
+                                custody: AuthCustodyMode::NativeManaged,
+                                readiness: AuthReadiness::Unknown,
                             },
-                            custody: AuthCustodyMode::NativeManaged,
-                            readiness: AuthReadiness::Unknown,
                         },
-                    }));
+                    });
                 }
                 _ => {
                     if state.terminal_flows.get(&auth_req.flow_id) != Some(instance) {
@@ -530,14 +552,16 @@ impl AntigravityHarnessPlugin {
                 state.terminal_flows.remove(&auth_req.flow_id);
             }
         }
-        Ok(HarnessServiceResponseKind::AuthStep(HarnessAuthStep {
-            flow_id: auth_req.flow_id.clone(),
-            status,
-            complete,
-            interaction: (!complete).then(|| SensitiveAuthInteraction::NativeHandoff {
-                request_id: auth_req.flow_id.clone(),
-            }),
-        }))
+        Ok(HarnessServiceResponseKind::AuthStep {
+            response: HarnessAuthStep {
+                flow_id: auth_req.flow_id.clone(),
+                status,
+                complete,
+                interaction: (!complete).then(|| SensitiveAuthInteraction::NativeHandoff {
+                    request_id: auth_req.flow_id.clone(),
+                }),
+            },
+        })
     }
 }
 
@@ -714,7 +738,7 @@ impl PluginState {
         instance: &HarnessInstance,
         observe: &HarnessObserveRequest,
     ) -> ObservationReadiness {
-        let HarnessSessionTarget::Confirmed(binding) = &observe.target else {
+        let HarnessSessionTarget::Confirmed { session: binding } = &observe.target else {
             return ObservationReadiness::Run;
         };
         let Some(owner) = self.owners.get_mut(&binding.session_id) else {
@@ -765,10 +789,11 @@ impl PluginState {
     ) -> Result<HarnessServiceResponseKind, AcpError> {
         match kind {
             HarnessRequestKind::Submit { target, submission } => {
-                Ok(HarnessServiceResponseKind::Receipt(
-                    self.session(instance, confirmed(target)?)?
+                Ok(HarnessServiceResponseKind::Receipt {
+                    response: self
+                        .session(instance, confirmed(target)?)?
                         .submit(submission)?,
-                ))
+                })
             }
             HarnessRequestKind::Respond { target, response } => {
                 self.session(instance, confirmed(target)?)?
@@ -777,28 +802,32 @@ impl PluginState {
                     mutation_id: response.response_id.clone(),
                 })
             }
-            HarnessRequestKind::Interrupt(control) => self.handle_interrupt(instance, control),
-            HarnessRequestKind::Close(control) => self.handle_close(instance, control),
-            HarnessRequestKind::Observe(observe) => self.handle_observe(instance, observe),
-            HarnessRequestKind::Reconcile(reconcile) => {
+            HarnessRequestKind::Interrupt { request: control } => {
+                self.handle_interrupt(instance, control)
+            }
+            HarnessRequestKind::Close { request: control } => self.handle_close(instance, control),
+            HarnessRequestKind::Observe { request: observe } => {
+                self.handle_observe(instance, observe)
+            }
+            HarnessRequestKind::Reconcile { request: reconcile } => {
                 let Some(binding) = &reconcile.binding else {
-                    return Ok(HarnessServiceResponseKind::Reconciled(
-                        HarnessReconciliation::Uncertain,
-                    ));
+                    return Ok(HarnessServiceResponseKind::Reconciled {
+                        response: HarnessReconciliation::Uncertain,
+                    });
                 };
                 if reconcile.submission_id.is_some() || reconcile.open_id.is_some() {
-                    return Ok(HarnessServiceResponseKind::Reconciled(
-                        HarnessReconciliation::Uncertain,
-                    ));
+                    return Ok(HarnessServiceResponseKind::Reconciled {
+                        response: HarnessReconciliation::Uncertain,
+                    });
                 }
                 let status = self.session(instance, binding)?.reconcile()?;
-                Ok(HarnessServiceResponseKind::Reconciled(
-                    HarnessReconciliation::Known {
+                Ok(HarnessServiceResponseKind::Reconciled {
+                    response: HarnessReconciliation::Known {
                         binding: binding.clone(),
                         receipt: None,
                         status,
                     },
-                ))
+                })
             }
             _ => Err(AcpError::Unsupported),
         }
@@ -1085,7 +1114,9 @@ impl PluginState {
             && observe.after == *after
             && observe.after != owner.next
         {
-            return Ok(HarnessServiceResponseKind::Observations(page.clone()));
+            return Ok(HarnessServiceResponseKind::Observations {
+                response: page.clone(),
+            });
         }
         if observe.after != owner.next {
             return Err(AcpError::Uncertain);
@@ -1107,8 +1138,8 @@ impl PluginState {
             || inventory_page.is_some()
             || completeness == bcode_harness_models::HarnessCompleteness::Gap;
         if !transfers {
-            return Ok(HarnessServiceResponseKind::Observations(
-                HarnessObservationPage {
+            return Ok(HarnessServiceResponseKind::Observations {
+                response: HarnessObservationPage {
                     live,
                     retention: None,
                     hydration_requests,
@@ -1118,7 +1149,7 @@ impl PluginState {
                     completeness,
                     status,
                 },
-            ));
+            });
         }
         let retention = Some(session.retention_page(&observations)?);
         owner.page_number = owner.page_number.checked_add(1).ok_or(AcpError::Bounds)?;
@@ -1140,7 +1171,7 @@ impl PluginState {
         retained.live = Vec::new();
         owner.previous = Some((observe.after.clone(), retained));
         owner.next = next_after;
-        Ok(HarnessServiceResponseKind::Observations(page))
+        Ok(HarnessServiceResponseKind::Observations { response: page })
     }
 
     fn session(
@@ -1178,8 +1209,8 @@ const fn failure(error: AcpError) -> HarnessFailure {
 
 const fn confirmed(target: &HarnessSessionTarget) -> Result<&HarnessSessionBinding, AcpError> {
     match target {
-        HarnessSessionTarget::Confirmed(binding) => Ok(binding),
-        HarnessSessionTarget::Prepared(_) => Err(AcpError::Unsupported),
+        HarnessSessionTarget::Confirmed { session: binding } => Ok(binding),
+        HarnessSessionTarget::Prepared { .. } => Err(AcpError::Unsupported),
     }
 }
 
@@ -1249,14 +1280,16 @@ mod tests {
 
     #[test]
     fn prepared_target_is_not_promoted_to_an_invented_acp_session() {
-        let target = HarnessSessionTarget::Prepared(HarnessPreparedSession {
-            open_id: "open".into(),
-            session_id: "session".into(),
-            instance_id: "instance".into(),
-            generation: 1,
-            native_version: "1.5.15".into(),
-            requested_native_session_id: None,
-        });
+        let target = HarnessSessionTarget::Prepared {
+            session: HarnessPreparedSession {
+                open_id: "open".into(),
+                session_id: "session".into(),
+                instance_id: "instance".into(),
+                generation: 1,
+                native_version: "1.5.15".into(),
+                requested_native_session_id: None,
+            },
+        };
         assert_eq!(confirmed(&target), Err(AcpError::Unsupported));
     }
 
@@ -1376,7 +1409,10 @@ mod tests {
             .manifest_toml
             .as_deref()
             .expect("embedded manifest");
-        assert!(manifest_toml.contains(bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID));
+        assert!(
+            manifest_toml
+                .contains(bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str())
+        );
         assert!(manifest_toml.contains("bridge_tool_prefix = \"mcp__bcode-tools__\""));
         assert!(manifest_toml.contains("shell.run"));
     }
@@ -1384,17 +1420,19 @@ mod tests {
     #[test]
     fn tool_queue_service_enforces_scope_and_operation_matching() {
         use bcode_harness_models::{
-            MANAGED_TOOL_QUEUE_INTERFACE_ID, ManagedToolQueueRequest, ManagedToolQueueResponse,
-            ManagedToolQueueScope,
+            ManagedToolQueueRequest, ManagedToolQueueResponse, ManagedToolQueueScope,
         };
         let plugin = AntigravityHarnessPlugin::default();
         let invoke_queue = |operation: &str, request: &ManagedToolQueueRequest| {
             let context = NativeServiceContext {
                 plugin_id: PLUGIN_ID.into(),
                 request: ServiceRequest {
-                    interface_id: MANAGED_TOOL_QUEUE_INTERFACE_ID.into(),
+                    interface_id: bcode_harness_models::tool_queue_contract::INTERFACE_ID
+                        .as_str()
+                        .into(),
                     operation: operation.into(),
-                    payload: serde_json::to_vec(request).expect("encode"),
+                    payload: bcode_harness_models::encode_tool_queue_request(request)
+                        .expect("encode"),
                 },
                 config: bcode_plugin_sdk::PluginConfigContext::default(),
                 events: bcode_plugin_sdk::ServiceEventEmitter::default(),
@@ -1407,8 +1445,10 @@ mod tests {
                 transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
             };
             let response = plugin.invoke_service_concurrent(context);
-            serde_json::from_slice::<ManagedToolQueueResponse>(&response.payload)
-                .expect("decode response")
+            bcode_harness_models::decode_response_frame::<ManagedToolQueueResponse>(
+                &response.payload,
+            )
+            .expect("decode response")
         };
 
         let scope = ManagedToolQueueScope {

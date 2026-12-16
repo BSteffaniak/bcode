@@ -1,6 +1,6 @@
 # Codex managed harness plugin
 
-Native `codex app-server --listen stdio://` backend for the shared `bcode.harness/v3`
+Native `codex app-server --listen stdio://` backend for the shared `harness/v1`
 contract, not a model provider. Verified against the installed Codex CLI `0.164.0`
 (app-server experimental API surface).
 
@@ -12,13 +12,13 @@ contract, not a model provider. Verified against the installed Codex CLI `0.164.
   it directly and dynamic packaging wraps the same definition. Distribution enablement
   is host-owned.
 * Services declared in `bcode-plugin.toml`:
-  * `bcode.harness/v3` — managed sessions;
-  * `bcode.harness.candidates/v1` — setup discovery (`discover_candidates`,
+  * `harness/v1` — managed sessions;
+  * `harness-candidates/v1` — setup discovery (`discover_candidates`,
     `prepare_candidate`);
-  * `bcode.harness.models/v1` — native `model/list` discovery and exact selected open;
-  * `bcode.harness.recovery/v1` — exact resume preflight and physical release evidence;
+  * `harness-models/v1` — native `model/list` discovery and exact selected open;
+  * `harness-recovery/v1` — exact resume preflight and physical release evidence;
   * `bcode.harness.terminal-auth/v1` — client-terminal `codex login` preparation;
-  * `bcode.harness.tool-queue/v1` — host-issued ordinary-tool queue for bridged Bcode tools
+  * `harness-tool-queue/v1` — host-issued ordinary-tool queue for bridged Bcode tools
     advertised via `thread/start` `dynamicTools` and executed on `item/tool/call` (ephemeral
     inspection/auth threads remain `no_mcp`-isolated with no bridged tools). `[managed_tools]`
     declares Codex's `covered_tools` (`shell.run`, `filesystem.write`, `filesystem.edit`,

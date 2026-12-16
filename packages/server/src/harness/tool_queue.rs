@@ -5,10 +5,9 @@ mod tests;
 use super::{ManagedHarnessError, ManagedToolBridge, ManagedToolEndpoint};
 use crate::{ServerState, TurnCancelState, harness_dispatch::ManagedCaller};
 use bcode_harness_models::{
-    HarnessRequestKind, MANAGED_TOOL_BRIDGE_VERSION, MANAGED_TOOL_QUEUE_INTERFACE_ID,
-    MAX_MANAGED_TOOL_MESSAGE_BYTES, MAX_MANAGED_TOOL_QUEUE, ManagedToolOperation,
-    ManagedToolOutcome, ManagedToolQueueRequest, ManagedToolQueueResponse, ManagedToolQueueScope,
-    ManagedToolRequest, ManagedToolResponse,
+    HarnessRequestKind, MANAGED_TOOL_BRIDGE_VERSION, MAX_MANAGED_TOOL_MESSAGE_BYTES,
+    MAX_MANAGED_TOOL_QUEUE, ManagedToolOperation, ManagedToolOutcome, ManagedToolQueueRequest,
+    ManagedToolQueueResponse, ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
 };
 use bcode_ipc::harness::ManagedSessionCall;
 use bcode_session_models::{SessionId, TurnExecutionOptions, TurnPermissionMode};
@@ -351,10 +350,10 @@ fn queue_eligible(state: &ServerState, caller: &ManagedCaller, call: &ManagedSes
             .manifests()
             .get(&call.harness.instance.plugin_id)
             .is_some_and(|manifest| {
-                manifest
-                    .services
-                    .iter()
-                    .any(|service| service.interface_id == MANAGED_TOOL_QUEUE_INTERFACE_ID)
+                manifest.services.iter().any(|service| {
+                    service.interface_id
+                        == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+                })
             })
 }
 
@@ -394,12 +393,13 @@ async fn queue_call(
     request
         .validate()
         .map_err(|_| ManagedHarnessError::Invalid)?;
-    let payload = serde_json::to_vec(request).map_err(|_| ManagedHarnessError::Invalid)?;
+    let payload = bcode_harness_models::encode_tool_queue_request(request)
+        .map_err(|_| ManagedHarnessError::Invalid)?;
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         state.plugins.invoke_service_scoped(
             plugin,
-            MANAGED_TOOL_QUEUE_INTERFACE_ID,
+            bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str(),
             request.operation(),
             payload,
             bcode_plugin::PluginInvocationScope::session(request.scope().session_id.clone()),
@@ -425,7 +425,7 @@ async fn queue_call(
     if result.payload.len() > MAX_MANAGED_TOOL_MESSAGE_BYTES || result.error.is_some() {
         return Err(ManagedHarnessError::Invalid);
     }
-    serde_json::from_slice(&result.payload).map_err(|_| {
+    bcode_harness_models::decode_response_frame(&result.payload).map_err(|_| {
         tracing::warn!(target: "bcode_server::harness", operation, category = "invalid_response_shape", "managed tool queue service failed");
         ManagedHarnessError::Invalid
     })

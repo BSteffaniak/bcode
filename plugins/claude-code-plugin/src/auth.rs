@@ -204,11 +204,12 @@ impl AuthFlows {
                 if *verify {
                     return Err(HarnessFailure::Unsupported);
                 }
-                Ok(HarnessServiceResponseKind::AuthStatus(
-                    inspect(&request.instance, options).await?,
-                ))
+                Ok(HarnessServiceResponseKind::AuthStatus {
+                    response: inspect(&request.instance, options).await?,
+                    admission: None,
+                })
             }
-            HarnessRequestKind::AuthBegin(flow) => {
+            HarnessRequestKind::AuthBegin { request: flow } => {
                 if flow.method_id != "native-login" || flow.input.is_some() {
                     return Err(HarnessFailure::Unsupported);
                 }
@@ -224,42 +225,20 @@ impl AuthFlows {
                     self.flows
                         .insert(flow.flow_id.clone(), request.instance.clone());
                 }
-                let status = inspect(&request.instance, options).await?;
-                let complete = status.readiness == AuthReadiness::Ready;
-                if complete {
-                    self.flows.remove(&flow.flow_id);
-                }
-                Ok(HarnessServiceResponseKind::AuthStep(HarnessAuthStep {
-                    flow_id: flow.flow_id.clone(),
-                    status,
-                    complete,
-                    interaction: (!complete).then(|| SensitiveAuthInteraction::NativeHandoff {
-                        request_id: flow.flow_id.clone(),
-                    }),
-                }))
+                self.handoff_step(&flow.flow_id, &request.instance, options)
+                    .await
             }
-            HarnessRequestKind::AuthContinue(flow) => {
+            HarnessRequestKind::AuthContinue { request: flow } => {
                 if flow.method_id != "native-login" || flow.input.is_some() {
                     return Err(HarnessFailure::Unsupported);
                 }
                 if self.flows.get(&flow.flow_id) != Some(&request.instance) {
                     return Err(HarnessFailure::Conflict);
                 }
-                let status = inspect(&request.instance, options).await?;
-                let complete = status.readiness == AuthReadiness::Ready;
-                if complete {
-                    self.flows.remove(&flow.flow_id);
-                }
-                Ok(HarnessServiceResponseKind::AuthStep(HarnessAuthStep {
-                    flow_id: flow.flow_id.clone(),
-                    status,
-                    complete,
-                    interaction: (!complete).then(|| SensitiveAuthInteraction::NativeHandoff {
-                        request_id: flow.flow_id.clone(),
-                    }),
-                }))
+                self.handoff_step(&flow.flow_id, &request.instance, options)
+                    .await
             }
-            HarnessRequestKind::AuthCancel(flow) => {
+            HarnessRequestKind::AuthCancel { request: flow } => {
                 if flow.method_id != "native-login" || flow.input.is_some() {
                     return Err(HarnessFailure::Unsupported);
                 }
@@ -268,19 +247,47 @@ impl AuthFlows {
                 }
                 self.flows.remove(&flow.flow_id);
                 // Cancel the local flow, not shared native credentials or another waiter's login.
-                Ok(HarnessServiceResponseKind::AuthStep(HarnessAuthStep {
-                    flow_id: flow.flow_id.clone(),
-                    complete: true,
-                    interaction: None,
-                    status: ManagedAuthStatus {
-                        namespace: namespace(&request.instance),
-                        custody: AuthCustodyMode::NativeManaged,
-                        readiness: AuthReadiness::Unknown,
+                Ok(HarnessServiceResponseKind::AuthStep {
+                    response: HarnessAuthStep {
+                        flow_id: flow.flow_id.clone(),
+                        complete: true,
+                        interaction: None,
+                        status: ManagedAuthStatus {
+                            namespace: namespace(&request.instance),
+                            custody: AuthCustodyMode::NativeManaged,
+                            readiness: AuthReadiness::Unknown,
+                        },
                     },
-                }))
+                })
             }
             _ => Err(HarnessFailure::InvalidRequest),
         }
+    }
+}
+impl AuthFlows {
+    /// The step of a native handoff flow: complete once native login is ready, otherwise
+    /// still waiting on the handoff.
+    async fn handoff_step(
+        &mut self,
+        flow_id: &str,
+        instance: &HarnessInstance,
+        options: &LaunchOptions,
+    ) -> Result<HarnessServiceResponseKind, HarnessFailure> {
+        let status = inspect(instance, options).await?;
+        let complete = status.readiness == AuthReadiness::Ready;
+        if complete {
+            self.flows.remove(flow_id);
+        }
+        Ok(HarnessServiceResponseKind::AuthStep {
+            response: HarnessAuthStep {
+                flow_id: flow_id.to_owned(),
+                status,
+                complete,
+                interaction: (!complete).then(|| SensitiveAuthInteraction::NativeHandoff {
+                    request_id: flow_id.to_owned(),
+                }),
+            },
+        })
     }
 }
 fn api_readiness(request: &HarnessRequest) -> Result<HarnessServiceResponseKind, HarnessFailure> {
@@ -290,11 +297,14 @@ fn api_readiness(request: &HarnessRequest) -> Result<HarnessServiceResponseKind,
     ) {
         return Err(HarnessFailure::Unsupported);
     }
-    Ok(HarnessServiceResponseKind::AuthStatus(ManagedAuthStatus {
-        namespace: namespace(&request.instance),
-        custody: AuthCustodyMode::VaultManaged,
-        readiness: AuthReadiness::Ready,
-    }))
+    Ok(HarnessServiceResponseKind::AuthStatus {
+        response: ManagedAuthStatus {
+            namespace: namespace(&request.instance),
+            custody: AuthCustodyMode::VaultManaged,
+            readiness: AuthReadiness::Ready,
+        },
+        admission: None,
+    })
 }
 
 fn namespace(instance: &HarnessInstance) -> AuthNamespace {
@@ -371,8 +381,8 @@ mod tests {
             for kind in [
                 HarnessRequestKind::AuthStatus { verify: false },
                 HarnessRequestKind::AuthStatus { verify: true },
-                HarnessRequestKind::AuthBegin(flow()),
-                HarnessRequestKind::AuthContinue(flow()),
+                HarnessRequestKind::AuthBegin { request: flow() },
+                HarnessRequestKind::AuthContinue { request: flow() },
             ] {
                 let local_status = matches!(kind, HarnessRequestKind::AuthStatus { verify: false });
                 let remote_status = matches!(kind, HarnessRequestKind::AuthStatus { verify: true });
@@ -390,7 +400,9 @@ mod tests {
                 {
                     assert!(matches!(result, Err(HarnessFailure::Unsupported)));
                     assert!(flows.flows.is_empty());
-                } else if local_status || matches!(request.kind, HarnessRequestKind::AuthBegin(_)) {
+                } else if local_status
+                    || matches!(request.kind, HarnessRequestKind::AuthBegin { .. })
+                {
                     // The missing executable reaches sanitized status preflight failure,
                     // rather than the support gate. No native program can be launched.
                     assert!(matches!(result, Err(HarnessFailure::Authentication)));

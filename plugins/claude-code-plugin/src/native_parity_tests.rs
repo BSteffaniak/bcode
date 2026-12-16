@@ -347,7 +347,7 @@ fn live_sidecar_is_offered_once_waking_pages_and_matching_durable_identity() {
     // Live text alone makes a waiting observe ready, without durable evidence.
     assert!(state.ready_to_offer());
     assert!(!state.durable_ready());
-    let HarnessServiceResponseKind::Observations(page) = state
+    let HarnessServiceResponseKind::Observations { response: page } = state
         .observation_page(&prepared, &observe, &Settlement::Running)
         .unwrap()
     else {
@@ -363,7 +363,7 @@ fn live_sidecar_is_offered_once_waking_pages_and_matching_durable_identity() {
     // and never forces a canonical commit per coalesced live window.
     assert_eq!(page.retention, None);
     // Repeating the unacknowledged page never repeats offered live text.
-    let HarnessServiceResponseKind::Observations(repeat) = state
+    let HarnessServiceResponseKind::Observations { response: repeat } = state
         .observation_page(&prepared, &observe, &Settlement::Running)
         .unwrap()
     else {

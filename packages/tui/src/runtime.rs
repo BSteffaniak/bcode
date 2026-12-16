@@ -1737,8 +1737,8 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
                     schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                     request_id: recovery.recovery_id,
                     operation: bcode_harness_models::HarnessOperation::Open,
-                    kind: bcode_harness_models::HarnessServiceResponseKind::Opened(
-                        bcode_harness_models::HarnessSessionBinding {
+                    kind: bcode_harness_models::HarnessServiceResponseKind::Opened {
+                        response: bcode_harness_models::HarnessSessionBinding {
                             schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                             session_id: owner.to_string(),
                             instance_id: "primary".into(),
@@ -1746,7 +1746,7 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
                             native_version: "fixture".into(),
                             generation: 2,
                         },
-                    ),
+                    },
                 };
                 Response::Ok(ResponsePayload::ManagedSession {
                     response: bcode_ipc::ManagedSessionResponse {
@@ -2087,18 +2087,22 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
         let kind = match call.harness.kind {
             HarnessRequestKind::Submit { submission, .. } => {
                 assert_eq!(submission.text, "input during held poll");
-                HarnessServiceResponseKind::Receipt(bcode_harness_models::HarnessReceipt {
-                    submission_id: submission.submission_id,
-                    attempt_id: submission.attempt_id,
-                    session_id: owner.to_string(),
-                    generation: 1,
-                    state: bcode_harness_models::HarnessDeliveryState::Accepted,
-                    native_request_id: None,
-                })
+                HarnessServiceResponseKind::Receipt {
+                    response: bcode_harness_models::HarnessReceipt {
+                        submission_id: submission.submission_id,
+                        attempt_id: submission.attempt_id,
+                        session_id: owner.to_string(),
+                        generation: 1,
+                        state: bcode_harness_models::HarnessDeliveryState::Accepted,
+                        native_request_id: None,
+                    },
+                }
             }
-            HarnessRequestKind::Interrupt(control) => HarnessServiceResponseKind::Acknowledged {
-                mutation_id: control.mutation_id,
-            },
+            HarnessRequestKind::Interrupt { request: control } => {
+                HarnessServiceResponseKind::Acknowledged {
+                    mutation_id: control.mutation_id,
+                }
+            }
             _ => panic!("only input/control during held poll"),
         };
         serde_json::to_string(&bcode_harness_models::HarnessServiceResponse {

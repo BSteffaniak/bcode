@@ -211,7 +211,9 @@ impl CodexAuth {
             self.status()
                 .unwrap_or_else(|_| self.status_value(AuthReadiness::Unknown))
         } else {
-            self.status_value(AuthReadiness::Blocked(ManagedAuthFailure::Rejected))
+            self.status_value(AuthReadiness::Blocked {
+                failure: ManagedAuthFailure::Rejected,
+            })
         };
         self.flows
             .get_mut(flow_id)
@@ -245,7 +247,9 @@ impl CodexAuth {
             return Err(CodexError::Uncertain);
         }
         // Fence before sending; lost ack never causes a second cancel RPC.
-        let uncertain = self.status_value(AuthReadiness::Blocked(ManagedAuthFailure::Uncertain));
+        let uncertain = self.status_value(AuthReadiness::Blocked {
+            failure: ManagedAuthFailure::Uncertain,
+        });
         self.flows
             .get_mut(flow_id)
             .ok_or(CodexError::Stale)?
@@ -255,9 +259,9 @@ impl CodexAuth {
             .call("account/login/cancel", json!({"loginId":login_id}))?;
         let status = match result["status"].as_str() {
             Some("canceled") => self.status_value(AuthReadiness::LoginRequired),
-            Some("notFound") => {
-                self.status_value(AuthReadiness::Blocked(ManagedAuthFailure::Uncertain))
-            }
+            Some("notFound") => self.status_value(AuthReadiness::Blocked {
+                failure: ManagedAuthFailure::Uncertain,
+            }),
             _ => return Err(CodexError::Protocol),
         };
         self.flows

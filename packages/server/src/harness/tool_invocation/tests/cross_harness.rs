@@ -10,7 +10,7 @@ use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessAuthBinding, HarnessAuthCustody, HarnessCapabilities,
     HarnessCapability, HarnessCompleteness, HarnessInstance, HarnessInteraction,
     HarnessInteractionKind, HarnessObservation, HarnessObservationKind, HarnessRequest,
-    HarnessRequestKind, HarnessSupportLevel, MANAGED_TOOL_QUEUE_INTERFACE_ID,
+    HarnessRequestKind, HarnessSupportLevel,
 };
 use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,11 +155,10 @@ async fn bundled_harness_plugins_declare_tool_queue_and_managed_tools_manifests(
             .get(plugin_id)
             .unwrap_or_else(|| panic!("expected manifest for {plugin_id}"));
         assert!(
-            manifest
-                .services
-                .iter()
-                .any(|service| service.interface_id == MANAGED_TOOL_QUEUE_INTERFACE_ID),
-            "{plugin_id} must declare {MANAGED_TOOL_QUEUE_INTERFACE_ID}"
+            manifest.services.iter().any(|service| service.interface_id
+                == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()),
+            "{plugin_id} must declare {}",
+            bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
         );
         assert_ne!(
             manifest.managed_tools.covered_tools,

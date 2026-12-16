@@ -13,7 +13,7 @@ name = "Status-only auth fixture"
 version = "0.0.1"
 [[services]]
 class = "service"
-interface_id = "bcode.harness/v3"
+interface_id = "harness/v1"
 name = "Status-only native harness"
 [concurrency]
 type = "exclusive"
@@ -28,14 +28,18 @@ static MUTATION_CALLS: AtomicUsize = AtomicUsize::new(0);
 struct StatusOnly;
 impl RustPlugin for StatusOnly {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        let request: HarnessRequest = serde_json::from_slice(&context.request.payload).unwrap();
+        let request: HarnessRequest = bcode_harness_models::decode_harness_request(
+            &context.request.operation,
+            &context.request.payload,
+        )
+        .unwrap();
         let kind = if matches!(
             request.kind,
             HarnessRequestKind::AuthStatus { verify: false }
         ) {
             STATUS_CALLS.fetch_add(1, Ordering::SeqCst);
-            HarnessServiceResponseKind::AuthStatus(
-                bcode_provider_auth_models::managed::ManagedAuthStatus {
+            HarnessServiceResponseKind::AuthStatus {
+                response: bcode_provider_auth_models::managed::ManagedAuthStatus {
                     namespace: bcode_provider_auth_models::managed::AuthNamespace {
                         plugin_id: request.instance.plugin_id.clone(),
                         credential_namespace: request.instance.auth.credential_namespace.clone(),
@@ -43,12 +47,15 @@ impl RustPlugin for StatusOnly {
                     custody: request.instance.auth.custody,
                     readiness: bcode_provider_auth_models::managed::AuthReadiness::Ready,
                 },
-            )
+                admission: None,
+            }
         } else {
             MUTATION_CALLS.fetch_add(1, Ordering::SeqCst);
-            HarnessServiceResponseKind::Failure(HarnessFailure::Unsupported)
+            HarnessServiceResponseKind::Failure {
+                response: HarnessFailure::Unsupported,
+            }
         };
-        ServiceResponse::json(&HarnessServiceResponse {
+        bcode_plugin_sdk::harness::harness_frame(&HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation: request.kind.operation(),
@@ -119,16 +126,18 @@ async fn retained_status_fixture(
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: "fixture-open".into(),
         instance: instance.clone(),
-        kind: HarnessRequestKind::Open(HarnessOpenRequest {
-            context: None,
-            open_id: "fixture-open".into(),
-            session_id: session.id.to_string(),
-            generation: 1,
-            working_directory: root.to_str().unwrap().into(),
-            resume: None,
-            parent_assistance: None,
-            bridged_tools: Vec::new(),
-        }),
+        kind: HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "fixture-open".into(),
+                session_id: session.id.to_string(),
+                generation: 1,
+                working_directory: root.to_str().unwrap().into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+        },
     };
     sessions
         .prepare_external_harness_open(&owner, &open, capabilities, None)
@@ -146,14 +155,16 @@ async fn retained_status_fixture(
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: open.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(HarnessPreparedSession {
-                    open_id: "fixture-open".into(),
-                    session_id: session.id.to_string(),
-                    instance_id: "primary".into(),
-                    generation: 1,
-                    native_version: "fixture".into(),
-                    requested_native_session_id: None,
-                }),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: HarnessPreparedSession {
+                        open_id: "fixture-open".into(),
+                        session_id: session.id.to_string(),
+                        instance_id: "primary".into(),
+                        generation: 1,
+                        native_version: "fixture".into(),
+                        requested_native_session_id: None,
+                    },
+                },
             },
         )
         .await

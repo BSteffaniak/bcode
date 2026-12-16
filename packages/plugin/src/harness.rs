@@ -5,8 +5,8 @@
 
 use crate::{PluginHost, PluginManifest, ServiceResponse};
 use bcode_harness_models::{
-    HARNESS_INTERFACE_ID, HarnessContractError, HarnessRequest, HarnessServiceResponse,
-    MAX_HARNESS_ID_BYTES, MAX_HARNESS_OBSERVATIONS, MAX_HARNESS_WIRE_BYTES,
+    HarnessContractError, HarnessRequest, HarnessServiceResponse, MAX_HARNESS_ID_BYTES,
+    MAX_HARNESS_OBSERVATIONS, contract,
 };
 use bcode_plugin_models::harness::{
     HarnessContribution, HarnessDiscoveryPage, PluginOwnedHarnessContribution,
@@ -43,7 +43,7 @@ pub fn harness_contribution(
     let mut services = manifest
         .services
         .iter()
-        .filter(|service| service.interface_id == HARNESS_INTERFACE_ID);
+        .filter(|service| service.interface_id == contract::INTERFACE_ID.as_str());
     let service = services.next().ok_or(HarnessRoutingError::Unavailable)?;
     if services.next().is_some() {
         return Err(HarnessRoutingError::Ambiguous);
@@ -70,7 +70,7 @@ pub fn harness_contribution(
 
 /// Decode bounded service output without reflecting plugin errors or native payloads.
 /// # Errors
-/// Rejects service failure, excessive/invalid JSON and mismatched response evidence.
+/// Rejects service failure, an excessive or malformed frame and mismatched response evidence.
 pub fn decode_harness_response(
     response: &ServiceResponse,
     request: &HarnessRequest,
@@ -78,11 +78,8 @@ pub fn decode_harness_response(
     if response.error.is_some() {
         return Err(HarnessRoutingError::Invocation);
     }
-    if response.payload.len() > MAX_HARNESS_WIRE_BYTES {
-        return Err(HarnessContractError::BoundsExceeded.into());
-    }
-    let decoded: HarnessServiceResponse = serde_json::from_slice(&response.payload)
-        .map_err(|_| HarnessRoutingError::Contract(HarnessContractError::InvalidShape))?;
+    let decoded: HarnessServiceResponse =
+        bcode_harness_models::decode_response_frame(&response.payload)?;
     decoded.validate_for(request)?;
     Ok(decoded)
 }
@@ -118,7 +115,7 @@ impl PluginHost {
                 || !manifest
                     .services
                     .iter()
-                    .any(|service| service.interface_id == HARNESS_INTERFACE_ID)
+                    .any(|service| service.interface_id == contract::INTERFACE_ID.as_str())
             {
                 continue;
             }
@@ -171,12 +168,11 @@ impl PluginHost {
             return Err(HarnessRoutingError::Ambiguous);
         }
         harness_contribution(plugin.manifest())?;
-        let payload = serde_json::to_vec(request)
-            .map_err(|_| HarnessRoutingError::Contract(HarnessContractError::InvalidShape))?;
+        let payload = bcode_harness_models::encode_harness_request(request)?;
         let response = self
             .invoke_service(
                 &request.instance.plugin_id,
-                HARNESS_INTERFACE_ID,
+                contract::INTERFACE_ID.as_str(),
                 request.kind.operation().as_str(),
                 payload,
             )
@@ -192,7 +188,7 @@ mod tests {
     fn discovery_uses_manifest_owner_and_rejects_duplicate_services() {
         let mut manifest: PluginManifest = serde_json::from_value(serde_json::json!({
             "id": "canonical-plugin", "name": "Native", "version": "1.0.0",
-            "services": [{ "interface_id": HARNESS_INTERFACE_ID, "name": "Native Harness" }],
+            "services": [{ "interface_id": contract::INTERFACE_ID.as_str(), "name": "Native Harness" }],
             "runtime": { "type": "native", "abi_version": crate::CURRENT_PLUGIN_ABI_VERSION, "library": "native.so" }
         })).unwrap();
         let registered = harness_contribution(&manifest).unwrap();

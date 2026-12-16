@@ -47,7 +47,7 @@ fn native_setup_has_its_own_bounded_allowance_without_widening_other_routes() {
     assert!(validate_route("arbitrary.service/v1", "prepare_setup", &payload).is_err());
     assert!(
         validate_route(
-            bcode_harness_models::HARNESS_CANDIDATES_INTERFACE_ID,
+            bcode_harness_models::candidates_contract::INTERFACE_ID.as_str(),
             "prepare_candidate",
             &payload
         )

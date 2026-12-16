@@ -137,14 +137,16 @@ mod tests {
     use super::*;
     use bcode_harness_models::HarnessSessionBinding;
     fn binding() -> HarnessSessionTarget {
-        HarnessSessionTarget::Confirmed(HarnessSessionBinding {
-            schema_version: 1,
-            session_id: "child".into(),
-            instance_id: "instance".into(),
-            native_session_id: "native".into(),
-            native_version: "tested".into(),
-            generation: 9,
-        })
+        HarnessSessionTarget::Confirmed {
+            session: HarnessSessionBinding {
+                schema_version: 1,
+                session_id: "child".into(),
+                instance_id: "instance".into(),
+                native_session_id: "native".into(),
+                native_version: "tested".into(),
+                generation: 9,
+            },
+        }
     }
     fn request(method: &str, params: &Value) -> CallbackRequest {
         CallbackRequest::McpMessage {

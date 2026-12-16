@@ -5,25 +5,25 @@ version = "0.0.1"
 [[services]]
 class        = "service"
 description  = "Native Codex app-server managed session backend"
-interface_id = "bcode.harness/v3"
+interface_id = "harness/v1"
 name         = "Codex managed sessions"
 
 [[services]]
 class        = "query"
 description  = "Bounded non-mutating installed Codex CLI candidates with native account readiness"
-interface_id = "bcode.harness.candidates/v1"
+interface_id = "harness-candidates/v1"
 name         = "Codex setup candidates"
 
 [[services]]
 class        = "service"
 description  = "Native model/list discovery and exact selected thread start"
-interface_id = "bcode.harness.models/v1"
+interface_id = "harness-models/v1"
 name         = "Codex model selection"
 
 [[services]]
 class        = "service"
 description  = "Exact thread resume preflight and physical app-server release evidence; Close acknowledgement alone never proves release"
-interface_id = "bcode.harness.recovery/v1"
+interface_id = "harness-recovery/v1"
 name         = "Codex recovery evidence"
 
 [[services]]
@@ -35,7 +35,7 @@ name         = "Codex native terminal login preparation"
 [[services]]
 class        = "service"
 description  = "Ephemeral bounded queue; daemon admission only, no credentials or synchronous nested tool calls"
-interface_id = "bcode.harness.tool-queue/v1"
+interface_id = "harness-tool-queue/v1"
 name         = "Host-issued ordinary-tool queue"
 
 [managed_tools]

@@ -110,7 +110,7 @@ impl Session {
                 request_id: submission_id.into(),
                 instance: instance(),
                 kind: ExternalHarnessRequestKind::Submit {
-                    target: HarnessSessionTarget::Confirmed(binding),
+                    target: HarnessSessionTarget::Confirmed { session: binding },
                     submission,
                 },
             },
@@ -317,8 +317,8 @@ impl Session {
                 operation: bcode_harness_models::HarnessOperation::Open,
                 kind:
                     bcode_session_models::external_harness::ExternalHarnessResponseKind::Selected {
-                        target: HarnessSessionTarget::Prepared(
-                            bcode_harness_models::HarnessPreparedSession {
+                        target: HarnessSessionTarget::Prepared {
+                            session: bcode_harness_models::HarnessPreparedSession {
                                 open_id: "open-1".into(),
                                 session_id: self.id.to_string(),
                                 instance_id: "work".into(),
@@ -326,7 +326,7 @@ impl Session {
                                 native_version: "1.0".into(),
                                 requested_native_session_id: None,
                             },
-                        ),
+                        },
                         evidence: bcode_harness_models::HarnessModelEvidence {
                             requested_model_id: "opus".into(),
                             effective_model_id: Some(effective_model_id.into()),

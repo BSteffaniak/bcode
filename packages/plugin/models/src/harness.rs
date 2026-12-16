@@ -1,6 +1,6 @@
 //! Typed registration metadata for enabled harness plugins.
 use bcode_harness_models::{
-    HARNESS_INTERFACE_ID, HARNESS_SCHEMA_VERSION, HarnessContractError, MAX_HARNESS_ID_BYTES,
+    HARNESS_SCHEMA_VERSION, HarnessContractError, MAX_HARNESS_ID_BYTES, contract,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +18,7 @@ impl HarnessContribution {
     /// Rejects unsupported versions/interfaces, blank or excessive identifiers/labels.
     pub fn validate(&self) -> Result<(), HarnessContractError> {
         if self.schema_version != HARNESS_SCHEMA_VERSION
-            || self.service_interface_id != HARNESS_INTERFACE_ID
+            || self.service_interface_id != contract::INTERFACE_ID.as_str()
         {
             return Err(HarnessContractError::UnsupportedVersion);
         }
@@ -56,7 +56,7 @@ mod tests {
             schema_version: 1,
             harness_id: "native".into(),
             display_name: "Native".into(),
-            service_interface_id: HARNESS_INTERFACE_ID.into(),
+            service_interface_id: contract::INTERFACE_ID.as_str().into(),
         };
         assert!(value.validate().is_ok());
         value.schema_version = 2;

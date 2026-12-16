@@ -59,16 +59,18 @@ pub fn managed_start_call(
             schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
             request_id: open_id.clone(),
             instance,
-            kind: bcode_harness_models::HarnessRequestKind::Open(HarnessOpenRequest {
-                context: None,
-                open_id,
-                session_id: session_id.to_string(),
-                generation: 1,
-                working_directory,
-                resume: None,
-                parent_assistance: None,
-                bridged_tools: Vec::new(),
-            }),
+            kind: bcode_harness_models::HarnessRequestKind::Open {
+                request: HarnessOpenRequest {
+                    context: None,
+                    open_id,
+                    session_id: session_id.to_string(),
+                    generation: 1,
+                    working_directory,
+                    resume: None,
+                    parent_assistance: None,
+                    bridged_tools: Vec::new(),
+                },
+            },
         },
     })
 }
@@ -83,13 +85,13 @@ pub fn managed_started_session(
         .validate()
         .map_err(|_| unavailable("Invalid native start response"))?;
     let matches = match &response.kind {
-        bcode_harness_models::HarnessServiceResponseKind::Prepared(t) => {
+        bcode_harness_models::HarnessServiceResponseKind::Prepared { response: t } => {
             t.session_id == session_id.to_string()
                 && t.open_id == request_id
                 && t.instance_id == instance_id
                 && t.generation == 1
         }
-        bcode_harness_models::HarnessServiceResponseKind::Opened(t) => {
+        bcode_harness_models::HarnessServiceResponseKind::Opened { response: t } => {
             t.session_id == session_id.to_string()
                 && t.instance_id == instance_id
                 && t.generation == 1
@@ -330,7 +332,7 @@ async fn start_managed(
         uuid::Uuid::new_v4().to_string(),
         &request.working_directory,
     )?;
-    let bcode_harness_models::HarnessRequestKind::Open(open) = call.harness.kind else {
+    let bcode_harness_models::HarnessRequestKind::Open { request: open } = call.harness.kind else {
         unreachable!()
     };
     let response = client

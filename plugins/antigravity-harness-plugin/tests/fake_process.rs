@@ -9,16 +9,15 @@ use bcode_antigravity_harness_plugin::transport::{
     AcpError, Launch, probe_version, run_bounded_cli,
 };
 use bcode_harness_models::{
-    HARNESS_INTERFACE_ID, HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAuthBinding,
-    HarnessAuthCustody, HarnessCompleteness, HarnessConnectivity, HarnessControlRequest,
-    HarnessExecutionEvent, HarnessInstance, HarnessObservation, HarnessObservationKind,
-    HarnessObserveRequest, HarnessOpenRequest, HarnessPermissionMode, HarnessPlacement,
-    HarnessRequest, HarnessRequestKind, HarnessResponse, HarnessResponseValue,
-    HarnessServiceResponse, HarnessServiceResponseKind, HarnessSessionBinding,
-    HarnessSessionSetting, HarnessSessionTarget, HarnessSubmission, HarnessTerminalDisposition,
-    MANAGED_TOOL_BRIDGE_VERSION, MANAGED_TOOL_QUEUE_INTERFACE_ID, ManagedToolAdvertisement,
-    ManagedToolOperation, ManagedToolOutcome, ManagedToolQueueRequest, ManagedToolQueueResponse,
-    ManagedToolQueueScope, ManagedToolResponse,
+    HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAuthBinding, HarnessAuthCustody,
+    HarnessCompleteness, HarnessConnectivity, HarnessControlRequest, HarnessExecutionEvent,
+    HarnessInstance, HarnessObservation, HarnessObservationKind, HarnessObserveRequest,
+    HarnessOpenRequest, HarnessPermissionMode, HarnessPlacement, HarnessRequest,
+    HarnessRequestKind, HarnessResponse, HarnessResponseValue, HarnessServiceResponse,
+    HarnessServiceResponseKind, HarnessSessionBinding, HarnessSessionSetting, HarnessSessionTarget,
+    HarnessSubmission, HarnessTerminalDisposition, MANAGED_TOOL_BRIDGE_VERSION,
+    ManagedToolAdvertisement, ManagedToolOperation, ManagedToolOutcome, ManagedToolQueueRequest,
+    ManagedToolQueueResponse, ManagedToolQueueScope, ManagedToolResponse,
 };
 use bcode_plugin_sdk::prelude::{
     ConcurrentRustPlugin, NativeServiceContext, ServiceBridge, ServiceRequest,
@@ -591,9 +590,10 @@ fn invoke_harness(
     let context = NativeServiceContext {
         plugin_id: "bcode.antigravity-harness".into(),
         request: ServiceRequest {
-            interface_id: HARNESS_INTERFACE_ID.into(),
+            interface_id: bcode_harness_models::contract::INTERFACE_ID.as_str().into(),
             operation,
-            payload: serde_json::to_vec(&request).expect("encode harness request"),
+            payload: bcode_harness_models::encode_harness_request(&request)
+                .expect("encode harness request"),
         },
         config: PluginConfigContext::default(),
         events: bcode_plugin_sdk::ServiceEventEmitter::default(),
@@ -608,7 +608,7 @@ fn invoke_harness(
         raw.error
     );
     let decoded: HarnessServiceResponse =
-        serde_json::from_slice(&raw.payload).expect("decode harness response");
+        bcode_harness_models::decode_response_frame(&raw.payload).expect("decode harness response");
     decoded.kind
 }
 
@@ -619,9 +619,12 @@ fn invoke_tool_queue(
     let context = NativeServiceContext {
         plugin_id: "bcode.antigravity-harness".into(),
         request: ServiceRequest {
-            interface_id: MANAGED_TOOL_QUEUE_INTERFACE_ID.into(),
+            interface_id: bcode_harness_models::tool_queue_contract::INTERFACE_ID
+                .as_str()
+                .into(),
             operation: request.operation().into(),
-            payload: serde_json::to_vec(request).expect("encode queue request"),
+            payload: bcode_harness_models::encode_tool_queue_request(request)
+                .expect("encode queue request"),
         },
         config: PluginConfigContext::default(),
         events: bcode_plugin_sdk::ServiceEventEmitter::default(),
@@ -635,7 +638,7 @@ fn invoke_tool_queue(
         "unexpected queue error: {:?}",
         raw.error
     );
-    serde_json::from_slice(&raw.payload).expect("decode queue response")
+    bcode_harness_models::decode_response_frame(&raw.payload).expect("decode queue response")
 }
 
 fn observe_plugin_until<F>(
@@ -657,15 +660,19 @@ where
             plugin,
             instance,
             &format!("obs-{seq}"),
-            HarnessRequestKind::Observe(HarnessObserveRequest {
-                target: HarnessSessionTarget::Confirmed(binding.clone()),
-                after: after.clone(),
-                limit: 16,
-                wait_millis: 50,
-                retention: None,
-            }),
+            HarnessRequestKind::Observe {
+                request: HarnessObserveRequest {
+                    target: HarnessSessionTarget::Confirmed {
+                        session: binding.clone(),
+                    },
+                    after: after.clone(),
+                    limit: 16,
+                    wait_millis: 50,
+                    retention: None,
+                },
+            },
         );
-        let HarnessServiceResponseKind::Observations(page) = kind else {
+        let HarnessServiceResponseKind::Observations { response: page } = kind else {
             panic!("expected Observations, got {kind:?}");
         };
         if let Some(next) = page.next_after {
@@ -705,18 +712,20 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
         &plugin,
         &instance,
         "open-1",
-        HarnessRequestKind::Open(HarnessOpenRequest {
-            context: None,
-            open_id: "open-1".into(),
-            session_id: "bcode-sess-bridge".into(),
-            generation: 1,
-            working_directory: launch.working_directory.to_string_lossy().into_owned(),
-            resume: None,
-            parent_assistance: None,
-            bridged_tools: vec![ocr_advertisement()],
-        }),
+        HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "open-1".into(),
+                session_id: "bcode-sess-bridge".into(),
+                generation: 1,
+                working_directory: launch.working_directory.to_string_lossy().into_owned(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: vec![ocr_advertisement()],
+            },
+        },
     );
-    let HarnessServiceResponseKind::Opened(binding) = opened else {
+    let HarnessServiceResponseKind::Opened { response: binding } = opened else {
         panic!("expected Opened, got {opened:?}");
     };
 
@@ -755,7 +764,9 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
         &instance,
         "sub-unbound",
         HarnessRequestKind::Submit {
-            target: HarnessSessionTarget::Confirmed(binding.clone()),
+            target: HarnessSessionTarget::Confirmed {
+                session: binding.clone(),
+            },
             submission: HarnessSubmission {
                 submission_id: "sub-unbound".into(),
                 attempt_id: "att-unbound".into(),
@@ -792,7 +803,9 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
         &instance,
         "sub-list",
         HarnessRequestKind::Submit {
-            target: HarnessSessionTarget::Confirmed(binding.clone()),
+            target: HarnessSessionTarget::Confirmed {
+                session: binding.clone(),
+            },
             submission: HarnessSubmission {
                 submission_id: "sub-list".into(),
                 attempt_id: "att-list".into(),
@@ -861,7 +874,9 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
         &instance,
         "sub-call",
         HarnessRequestKind::Submit {
-            target: HarnessSessionTarget::Confirmed(binding.clone()),
+            target: HarnessSessionTarget::Confirmed {
+                session: binding.clone(),
+            },
             submission: HarnessSubmission {
                 submission_id: "sub-call".into(),
                 attempt_id: "att-call".into(),
@@ -962,7 +977,9 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
         &instance,
         "sub-revoke",
         HarnessRequestKind::Submit {
-            target: HarnessSessionTarget::Confirmed(binding.clone()),
+            target: HarnessSessionTarget::Confirmed {
+                session: binding.clone(),
+            },
             submission: HarnessSubmission {
                 submission_id: "sub-revoke".into(),
                 attempt_id: "att-revoke".into(),
@@ -1002,11 +1019,15 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
         &plugin,
         &instance,
         "close-1",
-        HarnessRequestKind::Close(HarnessControlRequest {
-            mutation_id: "close-1".into(),
-            target: HarnessSessionTarget::Confirmed(binding.clone()),
-            expected_submission_id: None,
-        }),
+        HarnessRequestKind::Close {
+            request: HarnessControlRequest {
+                mutation_id: "close-1".into(),
+                target: HarnessSessionTarget::Confirmed {
+                    session: binding.clone(),
+                },
+                expected_submission_id: None,
+            },
+        },
     );
     std::fs::remove_file(launch.gemini_dir.join("mcp_handshake.json")).expect("clear handshake");
     let mut resume_binding = binding;
@@ -1015,18 +1036,20 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
         &plugin,
         &instance,
         "open-2",
-        HarnessRequestKind::Open(HarnessOpenRequest {
-            context: None,
-            open_id: "open-2".into(),
-            session_id: "bcode-sess-bridge".into(),
-            generation: 2,
-            working_directory: launch.working_directory.to_string_lossy().into_owned(),
-            resume: Some(resume_binding),
-            parent_assistance: None,
-            bridged_tools: vec![ocr_advertisement()],
-        }),
+        HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "open-2".into(),
+                session_id: "bcode-sess-bridge".into(),
+                generation: 2,
+                working_directory: launch.working_directory.to_string_lossy().into_owned(),
+                resume: Some(resume_binding),
+                parent_assistance: None,
+                bridged_tools: vec![ocr_advertisement()],
+            },
+        },
     );
-    assert!(matches!(resumed, HarnessServiceResponseKind::Opened(_)));
+    assert!(matches!(resumed, HarnessServiceResponseKind::Opened { .. }));
     let resume_handshake: Value = serde_json::from_str(
         &std::fs::read_to_string(launch.gemini_dir.join("mcp_handshake.json"))
             .expect("mcp_handshake.json written during session/resume"),
@@ -1048,18 +1071,20 @@ fn empty_bridged_tools_passes_empty_mcp_servers_and_keeps_queue_service_bindable
         &plugin,
         &instance,
         "open-empty",
-        HarnessRequestKind::Open(HarnessOpenRequest {
-            context: None,
-            open_id: "open-empty".into(),
-            session_id: "bcode-sess-empty".into(),
-            generation: 1,
-            working_directory: launch.working_directory.to_string_lossy().into_owned(),
-            resume: None,
-            parent_assistance: None,
-            bridged_tools: Vec::new(),
-        }),
+        HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "open-empty".into(),
+                session_id: "bcode-sess-empty".into(),
+                generation: 1,
+                working_directory: launch.working_directory.to_string_lossy().into_owned(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+        },
     );
-    assert!(matches!(opened, HarnessServiceResponseKind::Opened(_)));
+    assert!(matches!(opened, HarnessServiceResponseKind::Opened { .. }));
 
     let handshake: Value = serde_json::from_str(
         &std::fs::read_to_string(launch.gemini_dir.join("mcp_handshake.json"))
@@ -1069,7 +1094,7 @@ fn empty_bridged_tools_passes_empty_mcp_servers_and_keeps_queue_service_bindable
     assert_eq!(handshake["mcpServersCount"], 0);
 
     // Host `ToolQueueHost::install` binds on `Submit` whenever the plugin declares
-    // `bcode.harness.tool-queue/v1`; inert sessions stay bindable with an empty queue.
+    // `harness-tool-queue/v1`; inert sessions stay bindable with an empty queue.
     let scope = ManagedToolQueueScope {
         session_id: "bcode-sess-empty".into(),
         generation: 1,

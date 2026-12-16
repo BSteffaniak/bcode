@@ -31,11 +31,67 @@ pub use tool_queue::*;
 
 use serde::{Deserialize, Serialize};
 
-/// Independently versioned plugin service boundary.
-///
-/// Version three separates foreground outcomes, background work, and continuations.
-/// Earlier plugins are not admitted through this interface; the envelope shape remains schema one.
-pub const HARNESS_INTERFACE_ID: &str = "bcode.harness/v3";
+/// The harness contracts generated from `bpdl/harness.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/harness.rs"));
+}
+/// Interface identity, operations and endpoints of `harness/v1`.
+pub use bpdl::harness as contract;
+pub use bpdl::harness::{
+    HarnessActivity, HarnessAssistanceGrant, HarnessAttemptIdentity, HarnessAttention,
+    HarnessAuthAdmissionEvidence, HarnessAuthBinding, HarnessAuthRequest, HarnessAuthStep,
+    HarnessCanonicalAck, HarnessCapabilities, HarnessCapability, HarnessChoice,
+    HarnessCompleteness, HarnessCompletionRequirement, HarnessConfigureRequest,
+    HarnessConnectivity, HarnessContext, HarnessContinuation, HarnessControlRequest,
+    HarnessDeliveryState, HarnessExecutionEvent, HarnessExecutionStatus, HarnessFailure,
+    HarnessHydrationReply, HarnessHydrationRequest, HarnessHydrationResolution, HarnessInspection,
+    HarnessInstance, HarnessInteraction, HarnessInteractionKind, HarnessInventoryConsistency,
+    HarnessInventoryPage, HarnessLiveStream, HarnessLiveUpdate, HarnessNativeLoginState,
+    HarnessNativeReference, HarnessNativeReferenceKind, HarnessNotificationState,
+    HarnessObservation, HarnessObservationKind, HarnessObservationPage, HarnessObserveRequest,
+    HarnessOpenRequest, HarnessOperation, HarnessPermissionMode, HarnessPlacement,
+    HarnessPreparedSession, HarnessReceipt, HarnessReconcileRequest, HarnessReconciliation,
+    HarnessRequest, HarnessRequestKind, HarnessResponse, HarnessResponseValue,
+    HarnessRetentionContext, HarnessRetentionPage, HarnessServiceResponse,
+    HarnessServiceResponseKind, HarnessSessionBinding, HarnessSessionSetting, HarnessSessionTarget,
+    HarnessSubmission, HarnessSupportLevel, HarnessTerminalDisposition, HarnessTrackingCoverage,
+    HarnessWorkKind, HarnessWorkState, ManagedToolAdvertisement,
+};
+/// Interface identity, operations and endpoints of `harness-candidates/v1`.
+pub use bpdl::harness_candidates as candidates_contract;
+pub use bpdl::harness_candidates::{
+    HarnessCandidateExecutableIdentity, HarnessCandidateReadiness, HarnessCandidatesRequest,
+    HarnessCandidatesResponse, HarnessCandidatesResponseKind, HarnessInstallationCandidate,
+    HarnessPrepareCandidateRequest, HarnessPrepareCandidateResponse,
+    HarnessPrepareCandidateResponseKind, HarnessPreparedCandidate,
+};
+/// Interface identity, operations and endpoints of `harness-models/v1`.
+pub use bpdl::harness_models as models_contract;
+pub use bpdl::harness_models::{
+    HarnessModel, HarnessModelEvidence, HarnessModelSelection, HarnessModelsRequest,
+    HarnessModelsRequestKind, HarnessModelsResponse, HarnessModelsResponseKind,
+};
+/// Interface identity, operations and endpoints of `harness-recovery/v1`.
+pub use bpdl::harness_recovery as recovery_contract;
+pub use bpdl::harness_recovery::{
+    HarnessRecoveryRequest, HarnessRecoveryRequestKind, HarnessRecoveryResponse,
+    HarnessRecoveryResponseKind,
+};
+/// Interface identity, operations and endpoints of `harness-tool-queue/v1`.
+pub use bpdl::harness_tool_queue as tool_queue_contract;
+pub use bpdl::harness_tool_queue::{
+    ManagedToolOperation, ManagedToolOutcome, ManagedToolQueueRequest, ManagedToolQueueResponse,
+    ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
+};
+
 /// Optional plugin-declared native terminal authentication preparation service.
 ///
 /// `prepare_login` accepts the existing schema-one request identity and selected instance,
@@ -145,3 +201,5 @@ pub(crate) fn wire<T: Serialize>(value: &T, maximum: usize) -> Result<(), Harnes
 
 mod registrations;
 pub use registrations::*;
+mod wire;
+pub use wire::*;

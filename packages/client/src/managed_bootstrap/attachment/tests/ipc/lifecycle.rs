@@ -13,7 +13,9 @@ enum BindingChange {
 
 fn changed_binding(owner: SessionId, change: BindingChange) -> ManagedSessionTargetSnapshot {
     let mut binding = snapshot(owner);
-    let bcode_harness_models::HarnessSessionTarget::Prepared(target) = &mut binding.target else {
+    let bcode_harness_models::HarnessSessionTarget::Prepared { session: target } =
+        &mut binding.target
+    else {
         unreachable!();
     };
     match change {
@@ -27,8 +29,8 @@ fn changed_binding(owner: SessionId, change: BindingChange) -> ManagedSessionTar
             target.session_id = replacement.to_string();
         }
         BindingChange::Confirmed => {
-            binding.target = bcode_harness_models::HarnessSessionTarget::Confirmed(
-                bcode_harness_models::HarnessSessionBinding {
+            binding.target = bcode_harness_models::HarnessSessionTarget::Confirmed {
+                session: bcode_harness_models::HarnessSessionBinding {
                     schema_version: HARNESS_SCHEMA_VERSION,
                     session_id: owner.to_string(),
                     instance_id: "primary".into(),
@@ -36,7 +38,7 @@ fn changed_binding(owner: SessionId, change: BindingChange) -> ManagedSessionTar
                     native_version: "verified-version".into(),
                     generation: 1,
                 },
-            );
+            };
         }
     }
     binding.validate().unwrap();

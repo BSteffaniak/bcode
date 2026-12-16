@@ -243,7 +243,7 @@ impl Flow {
                     ManagedFlowPhase::Settled => 3,
                 }),
             phase: self.phase,
-            readiness: self.readiness,
+            readiness: self.readiness.clone(),
             needs_sensitive_interaction: self.interaction.is_some(),
         }
     }
@@ -772,7 +772,7 @@ impl ManagedAuthCoordinator {
         }
         let was_cancelling = flow.phase == ManagedFlowPhase::Cancelling;
         flow.clear_sensitive();
-        flow.readiness = response.readiness;
+        flow.readiness = response.readiness.clone();
         if response.terminal {
             flow.phase = ManagedFlowPhase::Settled;
         } else if was_cancelling {
@@ -1239,11 +1239,18 @@ mod tests {
         );
         assert!(registry.retire(&handle).is_err());
         registry
-            .reconcile_inactive(&handle, AuthReadiness::Blocked(ManagedAuthFailure::Expired))
+            .reconcile_inactive(
+                &handle,
+                AuthReadiness::Blocked {
+                    failure: ManagedAuthFailure::Expired,
+                },
+            )
             .unwrap();
         assert_eq!(
             registry.snapshot(&handle, &waiter("a")).unwrap().readiness,
-            AuthReadiness::Blocked(ManagedAuthFailure::Expired)
+            AuthReadiness::Blocked {
+                failure: ManagedAuthFailure::Expired
+            }
         );
         registry
             .acknowledge_terminal(&handle, &waiter("a"))

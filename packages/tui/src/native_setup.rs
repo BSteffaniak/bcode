@@ -113,7 +113,7 @@ async fn candidates() -> Result<(Vec<HarnessInstallationCandidate>, bool), CliEr
                 candidates.extend(found);
                 complete &= covered;
             }
-            bcode_harness_models::HarnessCandidatesResponseKind::Failure(_) => complete = false,
+            bcode_harness_models::HarnessCandidatesResponseKind::Failure { .. } => complete = false,
         }
     }
     Ok((candidates, complete))
@@ -296,7 +296,7 @@ async fn prepare(
 ) -> Result<(NativeSetup, HarnessPrepareCandidateResponse), CliError> {
     let client = bcode_client::ManagedSessionClient::default_endpoint();
     let response = client.prepare_candidate(request.clone()).await?;
-    let HarnessPrepareCandidateResponseKind::Prepared(native) = &response.kind else {
+    let HarnessPrepareCandidateResponseKind::Prepared { response: native } = &response.kind else {
         return Err(unavailable("installation preparation rejected"));
     };
     let adapter = config
@@ -327,7 +327,7 @@ fn verify(
     response
         .validate_for(request, &request.candidate.plugin_id)
         .map_err(|_| unavailable("preparation mismatch"))?;
-    if !matches!(&response.kind, HarnessPrepareCandidateResponseKind::Prepared(native) if native.as_ref() == &prepared.native)
+    if !matches!(&response.kind, HarnessPrepareCandidateResponseKind::Prepared { response: native } if native.as_ref() == &prepared.native)
         || prepared.harness.prepared.instance != prepared.native.instance
         || prepared.harness.prepared.selection
             != serde_json::json!({"kind":"instance","instance_id":request.instance_id})

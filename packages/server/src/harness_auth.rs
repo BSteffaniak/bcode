@@ -140,8 +140,10 @@ impl HarnessAuthInvocation {
                     input: None,
                 };
                 (
-                    HarnessRequestKind::AuthBegin(value),
-                    HarnessRequestKind::AuthBegin(validation),
+                    HarnessRequestKind::AuthBegin { request: value },
+                    HarnessRequestKind::AuthBegin {
+                        request: validation,
+                    },
                 )
             }
             ManagedAuthAction::Continue(input) => {
@@ -156,8 +158,10 @@ impl HarnessAuthInvocation {
                     input: None,
                 };
                 (
-                    HarnessRequestKind::AuthContinue(value),
-                    HarnessRequestKind::AuthContinue(validation),
+                    HarnessRequestKind::AuthContinue { request: value },
+                    HarnessRequestKind::AuthContinue {
+                        request: validation,
+                    },
                 )
             }
             ManagedAuthAction::Cancel => {
@@ -172,8 +176,10 @@ impl HarnessAuthInvocation {
                     input: None,
                 };
                 (
-                    HarnessRequestKind::AuthCancel(value),
-                    HarnessRequestKind::AuthCancel(validation),
+                    HarnessRequestKind::AuthCancel { request: value },
+                    HarnessRequestKind::AuthCancel {
+                        request: validation,
+                    },
                 )
             }
         };
@@ -512,7 +518,9 @@ impl HarnessAuthService {
             self.delivery_uncertain(&invocation.issued.ticket).await?;
             return Err(CoordinationError::Invalid);
         }
-        let bcode_harness_models::HarnessServiceResponseKind::AuthStep(step) = response.kind else {
+        let bcode_harness_models::HarnessServiceResponseKind::AuthStep { response: step } =
+            response.kind
+        else {
             self.delivery_uncertain(&invocation.issued.ticket).await?;
             return Err(CoordinationError::Busy);
         };
@@ -520,7 +528,7 @@ impl HarnessAuthService {
         // acknowledgment alone cannot authorize releasing the namespace reservation.
         let cancel_without_settlement_proof = matches!(
             invocation.validation.kind,
-            bcode_harness_models::HarnessRequestKind::AuthCancel(_)
+            bcode_harness_models::HarnessRequestKind::AuthCancel { .. }
         );
         self.accept_plugin_response(
             authenticated_plugin_id,
@@ -993,7 +1001,7 @@ mod tests {
         let request = invocation.take_request().unwrap();
         assert!(matches!(
             request.kind,
-            bcode_harness_models::HarnessRequestKind::AuthBegin(_)
+            bcode_harness_models::HarnessRequestKind::AuthBegin { .. }
         ));
         assert!(request.kind.operation().is_sensitive());
         assert!(invocation.take_request().is_none());

@@ -470,10 +470,10 @@ pub fn classify_response(
 ) -> ManagedResponseOutcome {
     match result {
         Ok(response) => match &response.kind {
-            HarnessServiceResponseKind::Failure(HarnessFailure::Uncertain) => {
-                ManagedResponseOutcome::Uncertain
-            }
-            HarnessServiceResponseKind::Failure(_) => ManagedResponseOutcome::Refused,
+            HarnessServiceResponseKind::Failure {
+                response: HarnessFailure::Uncertain,
+            } => ManagedResponseOutcome::Uncertain,
+            HarnessServiceResponseKind::Failure { .. } => ManagedResponseOutcome::Refused,
             _ => ManagedResponseOutcome::Acknowledged,
         },
         Err(bcode_client::ClientError::Server { code, .. }) => {
@@ -957,15 +957,15 @@ mod tests {
             ManagedResponseOutcome::Acknowledged
         );
         assert_eq!(
-            classify_response(&response(HarnessServiceResponseKind::Failure(
-                HarnessFailure::Conflict
-            ))),
+            classify_response(&response(HarnessServiceResponseKind::Failure {
+                response: HarnessFailure::Conflict
+            })),
             ManagedResponseOutcome::Refused
         );
         assert_eq!(
-            classify_response(&response(HarnessServiceResponseKind::Failure(
-                HarnessFailure::Uncertain
-            ))),
+            classify_response(&response(HarnessServiceResponseKind::Failure {
+                response: HarnessFailure::Uncertain
+            })),
             ManagedResponseOutcome::Uncertain
         );
         assert_eq!(

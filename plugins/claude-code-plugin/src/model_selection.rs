@@ -33,7 +33,10 @@ impl PluginState {
         if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
             return ServiceResponse::error("invalid_request", "Model request exceeds bound");
         }
-        let request: HarnessModelsRequest = match serde_json::from_slice(&context.request.payload) {
+        let request: HarnessModelsRequest = match bcode_harness_models::decode_models_request(
+            &context.request.operation,
+            &context.request.payload,
+        ) {
             Ok(request) => request,
             Err(_) => return ServiceResponse::error("invalid_request", "Invalid model request"),
         };
@@ -75,12 +78,12 @@ impl PluginState {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             instance_id: request.instance.instance_id.clone(),
-            kind: result.unwrap_or_else(HarnessModelsResponseKind::Failure),
+            kind: result.unwrap_or_else(|response| HarnessModelsResponseKind::Failure { response }),
         };
         if response.validate_for(&request).is_err() {
             return ServiceResponse::error("invalid_response", "Model response violates contract");
         }
-        ServiceResponse::json(&response).unwrap_or_else(|_| {
+        bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
             ServiceResponse::error("invalid_response", "Model response encoding failed")
         })
     }
@@ -142,11 +145,11 @@ impl PluginState {
                     .open_with_model(&request.instance, open, selected, context, Some(selection))
                     .await?;
                 let target = match opened {
-                    HarnessServiceResponseKind::Prepared(value) => {
-                        HarnessSessionTarget::Prepared(value)
+                    HarnessServiceResponseKind::Prepared { response: value } => {
+                        HarnessSessionTarget::Prepared { session: value }
                     }
-                    HarnessServiceResponseKind::Opened(value) => {
-                        HarnessSessionTarget::Confirmed(value)
+                    HarnessServiceResponseKind::Opened { response: value } => {
+                        HarnessSessionTarget::Confirmed { session: value }
                     }
                     _ => return Err(HarnessFailure::Uncertain),
                 };

@@ -3,20 +3,16 @@ use crate::{
     HARNESS_SCHEMA_VERSION, HarnessContractError, MAX_HARNESS_ITEMS, MAX_HARNESS_PREVIEW_BYTES,
     MAX_HARNESS_TOOL_INPUT_BYTES, MAX_HARNESS_VENDOR_BYTES, bounded, id, text, wire,
 };
-use serde::{Deserialize, Serialize};
+use crate::{
+    HarnessAuthBinding, HarnessCapabilities, HarnessCapability, HarnessInstance,
+    HarnessInteraction, HarnessInteractionKind, HarnessObservation, HarnessObservationKind,
+    HarnessPlacement, HarnessPreparedSession, HarnessResponse, HarnessResponseValue,
+    HarnessSessionBinding, HarnessSessionTarget, HarnessSubmission, HarnessSupportLevel,
+};
 
 /// Reuse provider-auth custody rather than defining a second auth subsystem.
 pub use bcode_provider_auth_models::managed::AuthCustodyMode as HarnessAuthCustody;
 
-/// Reference to the existing plugin-owned provider-auth registration and profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessAuthBinding {
-    pub provider_id: String,
-    pub profile: String,
-    /// Actual shared native credential namespace; used to coordinate login waiters.
-    pub credential_namespace: String,
-    pub custody: HarnessAuthCustody,
-}
 impl HarnessAuthBinding {
     /// Validate non-secret references. Does not read credentials or prove readiness.
     /// # Errors
@@ -28,15 +24,6 @@ impl HarnessAuthBinding {
     }
 }
 
-/// Explicit executable/config selection. Host resolves paths under its admission policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessInstance {
-    pub instance_id: String,
-    pub plugin_id: String,
-    pub executable: String,
-    pub config_namespace: String,
-    pub auth: HarnessAuthBinding,
-}
 impl HarnessInstance {
     /// Validate bounded instance references, not filesystem authority.
     /// # Errors
@@ -56,17 +43,6 @@ impl HarnessInstance {
     }
 }
 
-/// Native-confirmed Bcode/native association, never an echo of requested selection.
-/// Generation must match verified host ownership; transport readiness alone is insufficient.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessSessionBinding {
-    pub schema_version: u16,
-    pub session_id: String,
-    pub instance_id: String,
-    pub native_session_id: String,
-    pub native_version: String,
-    pub generation: u64,
-}
 impl HarnessSessionBinding {
     /// Validate compatibility and bounded identity.
     /// # Errors
@@ -103,20 +79,6 @@ impl HarnessSessionBinding {
     }
 }
 
-/// Prepared live transport correlation, never proof of native creation or resume.
-///
-/// A first submission is allowed only on the existing host-owned live transport.
-/// Process loss before confirmation is uncertain; this DTO never authorizes replay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessPreparedSession {
-    pub open_id: String,
-    pub session_id: String,
-    pub instance_id: String,
-    pub generation: u64,
-    pub native_version: String,
-    /// Requested selection only, not an identity observed from the native process.
-    pub requested_native_session_id: Option<String>,
-}
 impl HarnessPreparedSession {
     /// Validate bounded correlation fields without asserting native confirmation.
     /// # Errors
@@ -136,51 +98,38 @@ impl HarnessPreparedSession {
     }
 }
 
-/// Explicit routing state.
-///
-/// Neither variant grants execution authority; the host
-/// verifies live ownership and byte-equivalent retained target before every operation.
-/// In particular observe/control requests must not substitute a caller-selected child,
-/// generation, open identity or native selection for the host's admitted target.
-/// Prepared targets cannot be used to resume or recreate a transport after process loss.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", content = "session", rename_all = "snake_case")]
-pub enum HarnessSessionTarget {
-    Prepared(HarnessPreparedSession),
-    Confirmed(HarnessSessionBinding),
-}
 impl HarnessSessionTarget {
     /// Validate shape, not authority or process liveness.
     /// # Errors
     /// Rejects malformed target fields and unsupported confirmed binding versions.
     pub fn validate(&self) -> Result<(), HarnessContractError> {
         match self {
-            Self::Prepared(value) => value.validate(),
-            Self::Confirmed(value) => value.validate(),
+            Self::Prepared { session: value } => value.validate(),
+            Self::Confirmed { session: value } => value.validate(),
         }
     }
     /// Canonical Bcode identity, independent of native identity confirmation.
     #[must_use]
     pub fn session_id(&self) -> &str {
         match self {
-            Self::Prepared(value) => &value.session_id,
-            Self::Confirmed(value) => &value.session_id,
+            Self::Prepared { session: value } => &value.session_id,
+            Self::Confirmed { session: value } => &value.session_id,
         }
     }
     /// Explicit instance routing identity.
     #[must_use]
     pub fn instance_id(&self) -> &str {
         match self {
-            Self::Prepared(value) => &value.instance_id,
-            Self::Confirmed(value) => &value.instance_id,
+            Self::Prepared { session: value } => &value.instance_id,
+            Self::Confirmed { session: value } => &value.instance_id,
         }
     }
     /// Host ownership generation; never inferred from native process state.
     #[must_use]
     pub const fn generation(&self) -> u64 {
         match self {
-            Self::Prepared(value) => value.generation,
-            Self::Confirmed(value) => value.generation,
+            Self::Prepared { session: value } => value.generation,
+            Self::Confirmed { session: value } => value.generation,
         }
     }
     /// Validate exact session/generation correlation, not ownership authority.
@@ -216,7 +165,7 @@ impl HarnessSessionTarget {
             return Err(HarnessContractError::WrongOwner);
         }
         match self {
-            Self::Prepared(value) => {
+            Self::Prepared { session: value } => {
                 if value.open_id != open_id
                     || value.native_version != binding.native_version
                     || value
@@ -227,50 +176,26 @@ impl HarnessSessionTarget {
                     return Err(HarnessContractError::WrongOwner);
                 }
             }
-            Self::Confirmed(value) if value != binding => {
+            Self::Confirmed { session: value } if value != binding => {
                 return Err(HarnessContractError::WrongOwner);
             }
-            Self::Confirmed(_) => {}
+            Self::Confirmed { .. } => {}
         }
         Ok(())
     }
 }
 
-/// Capability support is conditional, not a guessed boolean.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessSupportLevel {
-    Unsupported,
-    Supported,
-    Constrained,
-    Unknown,
-}
-/// Semantic capability declaration with bounded, user-visible limitations.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessCapability {
-    pub support: HarnessSupportLevel,
-    pub constraints: Vec<String>,
-}
 impl HarnessCapability {
     /// Explicitly unsupported capability with no constraints.
     ///
-    /// Used as the serde default for capabilities added after a plugin was built, so an
-    /// older inspection never advertises a newer control surface.
+    /// The decoded default of capabilities added after a plugin was built, so an older
+    /// inspection never advertises a newer control surface.
     #[must_use]
     pub const fn unsupported() -> Self {
         Self {
             support: HarnessSupportLevel::Unsupported,
             constraints: Vec::new(),
         }
-    }
-
-    /// Whether this is exactly the [`Self::unsupported`] default.
-    ///
-    /// Later-added capabilities skip serialization in this state so previously retained
-    /// capability payloads round-trip byte-for-byte.
-    #[must_use]
-    pub fn is_unsupported_default(&self) -> bool {
-        self.support == HarnessSupportLevel::Unsupported && self.constraints.is_empty()
     }
 
     fn validate(&self) -> Result<(), HarnessContractError> {
@@ -285,31 +210,6 @@ impl HarnessCapability {
         }
         Ok(())
     }
-}
-/// Plugin-owned capabilities. Historical readability is independent of resume support.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessCapabilities {
-    pub resume: HarnessCapability,
-    pub steering: HarnessCapability,
-    pub approval: HarnessCapability,
-    pub questions: HarnessCapability,
-    pub assistance: HarnessCapability,
-    pub interrupt: HarnessCapability,
-    pub authoritative_settlement: HarnessCapability,
-    pub background_continuation: HarnessCapability,
-    pub authentication: HarnessCapability,
-    /// Mid-session native model switching through `HarnessRequestKind::Configure`.
-    #[serde(
-        default = "HarnessCapability::unsupported",
-        skip_serializing_if = "HarnessCapability::is_unsupported_default"
-    )]
-    pub model_switch: HarnessCapability,
-    /// Mid-session native permission-mode changes through `HarnessRequestKind::Configure`.
-    #[serde(
-        default = "HarnessCapability::unsupported",
-        skip_serializing_if = "HarnessCapability::is_unsupported_default"
-    )]
-    pub permission_mode: HarnessCapability,
 }
 impl HarnessCapabilities {
     /// Validate bounded capability descriptions.
@@ -335,23 +235,6 @@ impl HarnessCapabilities {
     }
 }
 
-/// Explicit placement: steering must name the native turn being changed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HarnessPlacement {
-    NextTurn,
-    Steer { expected_native_turn_id: String },
-}
-/// Retained mutation identity. Retrying observation is safe; resending is not implied.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessSubmission {
-    pub submission_id: String,
-    pub attempt_id: String,
-    pub session_id: String,
-    pub generation: u64,
-    pub text: String,
-    pub placement: HarnessPlacement,
-}
 impl HarnessSubmission {
     /// Validate bounded retained submission fields.
     /// # Errors
@@ -373,116 +256,7 @@ impl HarnessSubmission {
         Ok(())
     }
 }
-/// Native acknowledgement is not proof of completion or absence of side effects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessDeliveryState {
-    Accepted,
-    Prepared,
-    DeliveryAttempted,
-    NativeAccepted,
-    Executing,
-    Settled,
-    Uncertain,
-    Rejected,
-}
-/// Delivery evidence, retained by canonical host storage rather than a plugin journal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessReceipt {
-    pub submission_id: String,
-    pub attempt_id: String,
-    pub session_id: String,
-    pub generation: u64,
-    pub state: HarnessDeliveryState,
-    pub native_request_id: Option<String>,
-}
 
-macro_rules! semantic_enum {
-    ($name:ident { $($variant:ident),+ }) => {
-        #[doc = "Orthogonal normalized execution evidence; unknown is not terminal."]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        pub enum $name { $($variant),+ }
-    };
-}
-semantic_enum!(HarnessConnectivity {
-    Connected,
-    Disconnected,
-    Unknown
-});
-semantic_enum!(HarnessActivity {
-    Idle,
-    Running,
-    Interrupted,
-    Settled,
-    Unknown
-});
-semantic_enum!(HarnessAttention {
-    None,
-    Approval,
-    Question,
-    Assistance,
-    Authentication,
-    Unknown
-});
-semantic_enum!(HarnessContinuation {
-    Available,
-    Unavailable,
-    Unknown
-});
-semantic_enum!(HarnessCompleteness {
-    Complete,
-    Partial,
-    Gap,
-    Unknown
-});
-/// Connectivity, activity, attention and completeness must not be conflated.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessExecutionStatus {
-    pub connectivity: HarnessConnectivity,
-    pub activity: HarnessActivity,
-    pub attention: HarnessAttention,
-    pub continuation: HarnessContinuation,
-    pub completeness: HarnessCompleteness,
-}
-
-/// Interaction category, not a Bcode tool-dispatch request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessInteractionKind {
-    Approval,
-    Question,
-    Assistance,
-}
-/// Bounded choice with a stable machine identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessChoice {
-    pub choice_id: String,
-    pub label: String,
-    /// What choosing it means, when the native agent explains its options.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-}
-/// A native request observed under the canonical generation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessInteraction {
-    pub request_id: String,
-    pub session_id: String,
-    pub generation: u64,
-    pub kind: HarnessInteractionKind,
-    pub prompt: String,
-    /// Human-readable requested scope; grants no authority.
-    pub scope: String,
-    pub choices: Vec<HarnessChoice>,
-    /// Native tool the request concerns, when the native protocol names one.
-    ///
-    /// Display-only correlation; it never dispatches or authorizes a Bcode tool.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_name: Option<String>,
-    /// Bounded, untrusted preview of the native tool input for presentation only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_preview: Option<String>,
-}
 impl HarnessInteraction {
     /// Validate bounded interaction shape, including unique choices.
     /// # Errors
@@ -517,36 +291,6 @@ impl HarnessInteraction {
         }
         Ok(())
     }
-}
-/// Explicit user/host decision; generic content cannot masquerade as approval.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HarnessResponseValue {
-    Approval {
-        approved: bool,
-        /// Why, for the native agent: chiefly why a request was denied, so the agent can
-        /// adapt instead of guessing. Delivered through the native protocol where it has a
-        /// place for it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
-    Answer {
-        choice_id: Option<String>,
-        text: String,
-    },
-    Assistance {
-        text: String,
-    },
-    Cancel,
-}
-/// Generation-fenced native interaction response with retained mutation identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessResponse {
-    pub response_id: String,
-    pub request_id: String,
-    pub session_id: String,
-    pub generation: u64,
-    pub value: HarnessResponseValue,
 }
 impl HarnessResponse {
     /// Validate shape against the exact outstanding interaction.
@@ -596,162 +340,6 @@ impl HarnessResponse {
     }
 }
 
-/// Authoritative native turn outcome, distinct from background-work settlement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessTerminalDisposition {
-    Completed,
-    Interrupted,
-    Failed,
-}
-
-/// Normalized observations only. Tool/subagent activity is never dispatched as Bcode work.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HarnessObservationKind {
-    /// Independent foreground, background, continuation, and tracking-coverage evidence.
-    Execution {
-        event: crate::HarnessExecutionEvent,
-    },
-    /// Native acceptance evidence for the exact retained submission and attempt.
-    ///
-    /// Session and generation are inherited from the enclosing observation. Native
-    /// producers must establish this association from protocol evidence, never from
-    /// binding confirmation, result text, idle or settlement alone. A native request
-    /// ID is not a native turn ID. Host admission must verify the retained pair before
-    /// canonical publication; this mapping proves neither settlement nor replay safety.
-    SubmissionAccepted {
-        submission_id: String,
-        attempt_id: String,
-        native_turn_id: String,
-    },
-    /// Main-thread native reply explicitly consumed the retained submission attempt.
-    /// This proves neither native turn identity, settlement nor replay safety.
-    SubmissionConsumed {
-        submission_id: String,
-        attempt_id: String,
-        native_frame_id: String,
-    },
-    /// Native result explicitly attributes its response to the retained attempt.
-    /// Queued user sends exclude native automatic/background work: zero is not settlement.
-    SubmissionResultObserved {
-        submission_id: String,
-        attempt_id: String,
-        native_frame_id: String,
-        is_error: bool,
-        queued_user_sends: Option<u32>,
-    },
-    /// Native-proven identity; requested IDs and initialize transport readiness are insufficient.
-    BindingConfirmed {
-        open_id: String,
-        binding: HarnessSessionBinding,
-    },
-    /// Untrusted assistant display text.
-    ///
-    /// `segment_id` names the native assistant segment; when present, durable text and the
-    /// transient live sidecar map to the same item through [`crate::harness_stream_identity`].
-    Text {
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        segment_id: Option<String>,
-    },
-    /// Observed native tool activity; never dispatched as a Bcode tool.
-    Tool {
-        native_tool_id: String,
-        name: String,
-        status: String,
-        /// Bounded compact JSON of the native tool input, for display only.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        input_json: Option<String>,
-    },
-    /// Untrusted native reasoning display text.
-    ///
-    /// `opaque` marks redacted/encrypted reasoning whose text is a placeholder rather than
-    /// readable content.
-    Reasoning {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        segment_id: Option<String>,
-        text: String,
-        opaque: bool,
-    },
-    /// Bounded, untrusted output reported by the native harness for an observed native tool.
-    ///
-    /// This is display evidence for the native tool identified by `native_tool_id`; it is
-    /// never a Bcode tool result and never enters Bcode tool dispatch.
-    ToolResult {
-        native_tool_id: String,
-        output: String,
-        is_error: bool,
-        /// The producer omitted part of the native output to respect bounds.
-        truncated: bool,
-    },
-    /// Native-reported usage for one native result, normalized to portable counters.
-    Usage {
-        input_tokens: u64,
-        output_tokens: u64,
-        cache_read_input_tokens: u64,
-        cache_creation_input_tokens: u64,
-        /// Native-reported cost attributable to this result, in millionths of a US dollar,
-        /// when reported. Producers whose native harness reports a running total convert it
-        /// to the increment, so consumers may add usage observations together.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        total_cost_micros: Option<u64>,
-        /// Native-reported wall duration, when reported.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration_ms: Option<u64>,
-        /// Native model identity the usage is attributed to, when reported.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
-    },
-    Subagent {
-        native_agent_id: String,
-        status: String,
-    },
-    Interaction {
-        interaction: HarnessInteraction,
-    },
-    /// The native harness withdrew the outstanding interaction `request_id` (cancelled,
-    /// aborted with its turn, or lost with its connection). It can no longer be answered.
-    ///
-    /// This is neither an answer nor a Bcode decision; it only ends the pending prompt.
-    InteractionWithdrawn {
-        request_id: String,
-    },
-    Status {
-        status: HarnessExecutionStatus,
-    },
-    Result {
-        text: String,
-    },
-    Diagnostic {
-        code: String,
-        message: String,
-    },
-    /// Native-proven terminal disposition, not proof of background-work settlement.
-    NativeTurnTerminal {
-        native_turn_id: String,
-        disposition: HarnessTerminalDisposition,
-    },
-    /// Only this explicit authoritative evidence can claim native settlement.
-    Settlement {
-        native_turn_id: String,
-    },
-    /// Plugin-approved sanitized detail, never raw secret-bearing protocol input.
-    Vendor {
-        namespace: String,
-        detail: serde_json::Value,
-    },
-}
-/// Stable bounded observation identity and native correlations.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessObservation {
-    pub observation_id: String,
-    pub session_id: String,
-    pub generation: u64,
-    pub native_correlations: Vec<String>,
-    pub completeness: HarnessCompleteness,
-    pub kind: HarnessObservationKind,
-}
 impl HarnessObservation {
     /// Validate normalized semantic payload and bounded vendor detail.
     /// # Errors

@@ -119,16 +119,18 @@ async fn managed_session_with_native_usage(root: &Path) -> SessionId {
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: "open-request".into(),
         instance: instance(),
-        kind: HarnessRequestKind::Open(HarnessOpenRequest {
-            context: None,
-            open_id: "open".into(),
-            session_id: session.id.to_string(),
-            generation: 1,
-            working_directory: "/tmp".into(),
-            resume: None,
-            parent_assistance: None,
-            bridged_tools: Vec::new(),
-        }),
+        kind: HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "open".into(),
+                session_id: session.id.to_string(),
+                generation: 1,
+                working_directory: "/tmp".into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+        },
     };
     sessions
         .claim_external_harness_request(&owner, &request)
@@ -150,7 +152,7 @@ async fn managed_session_with_native_usage(root: &Path) -> SessionId {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: request.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared),
+                kind: HarnessServiceResponseKind::Prepared { response: prepared },
             },
         )
         .await

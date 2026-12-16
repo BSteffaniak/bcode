@@ -205,8 +205,8 @@ async fn peer(mut stream: bcode_ipc::LocalIpcStream, owner: bcode_session_models
                         schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                         request_id: call.harness.request_id.clone(),
                         operation: bcode_harness_models::HarnessOperation::Submit,
-                        kind: bcode_harness_models::HarnessServiceResponseKind::Receipt(
-                            bcode_harness_models::HarnessReceipt {
+                        kind: bcode_harness_models::HarnessServiceResponseKind::Receipt {
+                            response: bcode_harness_models::HarnessReceipt {
                                 submission_id: submission.submission_id.clone(),
                                 attempt_id: submission.attempt_id.clone(),
                                 session_id: owner.to_string(),
@@ -214,7 +214,7 @@ async fn peer(mut stream: bcode_ipc::LocalIpcStream, owner: bcode_session_models
                                 state: bcode_harness_models::HarnessDeliveryState::Accepted,
                                 native_request_id: None,
                             },
-                        ),
+                        },
                     })
                     .unwrap()
                 }

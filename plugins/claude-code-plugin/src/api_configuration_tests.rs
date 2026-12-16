@@ -79,7 +79,7 @@ fn context(grant: &Grant) -> NativeServiceContext {
     NativeServiceContext {
         plugin_id: crate::PLUGIN_ID.into(),
         request: ServiceRequest {
-            interface_id: bcode_harness_models::HARNESS_INTERFACE_ID.into(),
+            interface_id: bcode_harness_models::contract::INTERFACE_ID.as_str().into(),
             operation: "open".into(),
             payload: Vec::new(),
         },
@@ -190,20 +190,21 @@ fn api_inspection_is_nonsecret_and_does_not_require_credential_readiness() {
     });
     context.config.config = serde_json::json!({"instances":{"api-instance":config}});
     context.request.operation = "inspect".into();
-    context.request.payload = serde_json::to_vec(&bcode_harness_models::HarnessRequest {
-        schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
-        request_id: "inspect".into(),
-        instance,
-        kind: bcode_harness_models::HarnessRequestKind::Inspect,
-    })
-    .unwrap();
+    context.request.payload =
+        bcode_harness_models::encode_harness_request(&bcode_harness_models::HarnessRequest {
+            schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+            request_id: "inspect".into(),
+            instance,
+            kind: bcode_harness_models::HarnessRequestKind::Inspect,
+        })
+        .unwrap();
     let response = crate::ClaudeCodePlugin::default().invoke_service(context);
     assert!(response.error.is_none());
     let response: bcode_harness_models::HarnessServiceResponse =
-        serde_json::from_slice(&response.payload).unwrap();
+        bcode_harness_models::decode_response_frame(&response.payload).unwrap();
     assert!(matches!(
         &response.kind,
-        bcode_harness_models::HarnessServiceResponseKind::Inspection(_)
+        bcode_harness_models::HarnessServiceResponseKind::Inspection { .. }
     ));
     assert!(
         !serde_json::to_string(&response)

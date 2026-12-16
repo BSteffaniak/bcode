@@ -7682,14 +7682,16 @@ mod scheduler_tests {
                     },
                 },
                 kind: HarnessRequestKind::Submit {
-                    target: HarnessSessionTarget::Prepared(HarnessPreparedSession {
-                        open_id: "open".into(),
-                        session_id: session_id.to_string(),
-                        instance_id: "native".into(),
-                        generation: 3,
-                        native_version: "1".into(),
-                        requested_native_session_id: None,
-                    }),
+                    target: HarnessSessionTarget::Prepared {
+                        session: HarnessPreparedSession {
+                            open_id: "open".into(),
+                            session_id: session_id.to_string(),
+                            instance_id: "native".into(),
+                            generation: 3,
+                            native_version: "1".into(),
+                            requested_native_session_id: None,
+                        },
+                    },
                     submission: HarnessSubmission {
                         submission_id: identity.into(),
                         attempt_id: format!("attempt-{identity}"),
@@ -7835,8 +7837,8 @@ mod scheduler_tests {
                 schema_version: 1,
                 request_id: identity.0.clone(),
                 operation: bcode_harness_models::HarnessOperation::Submit,
-                kind: bcode_harness_models::HarnessServiceResponseKind::Receipt(
-                    bcode_harness_models::HarnessReceipt {
+                kind: bcode_harness_models::HarnessServiceResponseKind::Receipt {
+                    response: bcode_harness_models::HarnessReceipt {
                         submission_id: identity.0.clone(),
                         attempt_id: format!("attempt-{}", identity.0),
                         session_id: session_id.to_string(),
@@ -7844,7 +7846,7 @@ mod scheduler_tests {
                         state: bcode_harness_models::HarnessDeliveryState::Uncertain,
                         native_request_id: None,
                     },
-                ),
+                },
             },
         )
         .unwrap();
@@ -8125,20 +8127,18 @@ mod scheduler_tests {
                 .requests
                 .insert(identity.0.clone(), retained.clone());
             let kind = state.map_or(
-                bcode_harness_models::HarnessServiceResponseKind::Failure(
-                    bcode_harness_models::HarnessFailure::Conflict,
-                ),
-                |state| {
-                    bcode_harness_models::HarnessServiceResponseKind::Receipt(
-                        bcode_harness_models::HarnessReceipt {
-                            submission_id: identity.0.clone(),
-                            attempt_id: format!("attempt-{}", identity.0),
-                            session_id: session_id.to_string(),
-                            generation: 3,
-                            state,
-                            native_request_id: None,
-                        },
-                    )
+                bcode_harness_models::HarnessServiceResponseKind::Failure {
+                    response: bcode_harness_models::HarnessFailure::Conflict,
+                },
+                |state| bcode_harness_models::HarnessServiceResponseKind::Receipt {
+                    response: bcode_harness_models::HarnessReceipt {
+                        submission_id: identity.0.clone(),
+                        attempt_id: format!("attempt-{}", identity.0),
+                        session_id: session_id.to_string(),
+                        generation: 3,
+                        state,
+                        native_request_id: None,
+                    },
                 },
             );
             let result = managed_receipt_result(&chat, &identity, &retained, kind);

@@ -2228,7 +2228,7 @@ fn claim_keys(request: &ExternalHarnessRequest) -> Vec<(String, String)> {
         ("mutation".into(), mutation_key(request)),
     ];
     if let ExternalHarnessRequestKind::Submit {
-        target: bcode_harness_models::HarnessSessionTarget::Prepared(prepared),
+        target: bcode_harness_models::HarnessSessionTarget::Prepared { session: prepared },
         ..
     } = &request.kind
     {
@@ -3159,7 +3159,8 @@ fn apply_binding_record(result: &mut ExternalHarnessState, record: &R) -> Sessio
         R::DeliveryCompleted { response, .. } => {
             result.binding = match &response.kind {
                 ExternalHarnessResponseKind::Selected {
-                    target: bcode_harness_models::HarnessSessionTarget::Confirmed(binding),
+                    target:
+                        bcode_harness_models::HarnessSessionTarget::Confirmed { session: binding },
                     ..
                 }
                 | ExternalHarnessResponseKind::Opened(binding)
@@ -3167,7 +3168,7 @@ fn apply_binding_record(result: &mut ExternalHarnessState, record: &R) -> Sessio
                     bcode_harness_models::HarnessReconciliation::Known { binding, .. },
                 ) => Some(binding.clone()),
                 ExternalHarnessResponseKind::Selected {
-                    target: bcode_harness_models::HarnessSessionTarget::Prepared(_),
+                    target: bcode_harness_models::HarnessSessionTarget::Prepared { .. },
                     ..
                 }
                 | ExternalHarnessResponseKind::Prepared(_)
@@ -3181,13 +3182,12 @@ fn apply_binding_record(result: &mut ExternalHarnessState, record: &R) -> Sessio
                 ExternalHarnessResponseKind::Prepared(prepared)
                 | ExternalHarnessResponseKind::Reconciled(
                     bcode_harness_models::HarnessReconciliation::KnownPrepared { prepared, .. },
-                ) => Some(bcode_harness_models::HarnessSessionTarget::Prepared(
-                    prepared.clone(),
-                )),
-                _ => result
-                    .binding
-                    .clone()
-                    .map(bcode_harness_models::HarnessSessionTarget::Confirmed),
+                ) => Some(bcode_harness_models::HarnessSessionTarget::Prepared {
+                    session: prepared.clone(),
+                }),
+                _ => result.binding.clone().map(|session| {
+                    bcode_harness_models::HarnessSessionTarget::Confirmed { session }
+                }),
             };
         }
         R::ObservationPage { page, .. } => {
@@ -3202,9 +3202,8 @@ fn apply_binding_record(result: &mut ExternalHarnessState, record: &R) -> Sessio
                 })
                 .ok_or_else(invalid)?;
             result.binding = Some(binding.clone());
-            result.target = Some(bcode_harness_models::HarnessSessionTarget::Confirmed(
-                binding,
-            ));
+            result.target =
+                Some(bcode_harness_models::HarnessSessionTarget::Confirmed { session: binding });
         }
         R::Configured { .. }
         | R::TransportReleased { .. }
@@ -3313,7 +3312,9 @@ async fn validate_transport_released(
     release: &bcode_session_models::external_harness::ExternalHarnessTransportRelease,
 ) -> SessionDbResult<()> {
     release.validate_for(&op.owner).map_err(|_| invalid())?;
-    let target = bcode_harness_models::HarnessSessionTarget::Confirmed(release.binding.clone());
+    let target = bcode_harness_models::HarnessSessionTarget::Confirmed {
+        session: release.binding.clone(),
+    };
     if current.instance != release.instance
         || current.binding.as_ref() != Some(&release.binding)
         || current.target.as_ref() != Some(&target)
@@ -4722,7 +4723,7 @@ async fn validate_claim(
         ExternalHarnessRequestKind::Reconcile(_) => {}
     }
     if let ExternalHarnessRequestKind::Submit {
-        target: bcode_harness_models::HarnessSessionTarget::Prepared(prepared),
+        target: bcode_harness_models::HarnessSessionTarget::Prepared { session: prepared },
         submission,
     } = &request.kind
         && (!matches!(
@@ -4764,7 +4765,7 @@ async fn validate_completion(
     if let Some(target) = &current.target {
         match &response.kind {
             ExternalHarnessResponseKind::Selected {
-                target: bcode_harness_models::HarnessSessionTarget::Confirmed(binding),
+                target: bcode_harness_models::HarnessSessionTarget::Confirmed { session: binding },
                 ..
             }
             | ExternalHarnessResponseKind::Opened(binding)
@@ -4772,22 +4773,26 @@ async fn validate_completion(
                 bcode_harness_models::HarnessReconciliation::Known { binding, .. },
             ) => {
                 let open_id = match target {
-                    bcode_harness_models::HarnessSessionTarget::Prepared(v) => v.open_id.as_str(),
-                    bcode_harness_models::HarnessSessionTarget::Confirmed(_) => "confirmed",
+                    bcode_harness_models::HarnessSessionTarget::Prepared { session: v } => {
+                        v.open_id.as_str()
+                    }
+                    bcode_harness_models::HarnessSessionTarget::Confirmed { .. } => "confirmed",
                 };
                 target
                     .validate_confirmation(open_id, binding)
                     .map_err(|_| invalid())?;
             }
             ExternalHarnessResponseKind::Selected {
-                target: bcode_harness_models::HarnessSessionTarget::Prepared(prepared),
+                target: bcode_harness_models::HarnessSessionTarget::Prepared { session: prepared },
                 ..
             }
             | ExternalHarnessResponseKind::Prepared(prepared)
             | ExternalHarnessResponseKind::Reconciled(
                 bcode_harness_models::HarnessReconciliation::KnownPrepared { prepared, .. },
             ) if target
-                != &bcode_harness_models::HarnessSessionTarget::Prepared(prepared.clone()) =>
+                != &bcode_harness_models::HarnessSessionTarget::Prepared {
+                    session: prepared.clone(),
+                } =>
             {
                 return Err(invalid());
             }
@@ -5672,8 +5677,8 @@ mod migration_key_tests {
                     schema_version: 1,
                     request_id: "recover".into(),
                     instance,
-                    kind: bcode_harness_models::HarnessRequestKind::Open(
-                        bcode_harness_models::HarnessOpenRequest {
+                    kind: bcode_harness_models::HarnessRequestKind::Open {
+                        request: bcode_harness_models::HarnessOpenRequest {
                             context: None,
                             open_id: "recover".into(),
                             session_id: next.session_id.to_string(),
@@ -5683,7 +5688,7 @@ mod migration_key_tests {
                             parent_assistance: None,
                             bridged_tools: Vec::new(),
                         },
-                    ),
+                    },
                 },
             )
             .unwrap(),
@@ -5794,8 +5799,8 @@ mod migration_key_tests {
             request_id: request.request_id.clone(),
             instance_id: request.instance.instance_id.clone(),
             kind: bcode_harness_models::HarnessModelsResponseKind::Selected {
-                target: bcode_harness_models::HarnessSessionTarget::Prepared(
-                    bcode_harness_models::HarnessPreparedSession {
+                target: bcode_harness_models::HarnessSessionTarget::Prepared {
+                    session: bcode_harness_models::HarnessPreparedSession {
                         open_id: open.open_id.clone(),
                         session_id: open.session_id.clone(),
                         instance_id: request.instance.instance_id.clone(),
@@ -5803,7 +5808,7 @@ mod migration_key_tests {
                         native_version: "fixture-version".into(),
                         requested_native_session_id: None,
                     },
-                ),
+                },
                 evidence: bcode_harness_models::HarnessModelEvidence {
                     requested_model_id: selection.model_id.clone(),
                     effective_model_id: None,
@@ -5836,7 +5841,7 @@ mod migration_key_tests {
         response.validate_for(&retained).unwrap();
         assert!(response.response().is_err());
         assert!(
-            matches!(response.kind, ExternalHarnessResponseKind::Selected { target: bcode_harness_models::HarnessSessionTarget::Prepared(_), ref evidence } if evidence.effective_model_id.is_none())
+            matches!(response.kind, ExternalHarnessResponseKind::Selected { target: bcode_harness_models::HarnessSessionTarget::Prepared { .. }, ref evidence } if evidence.effective_model_id.is_none())
         );
         let changed =
             ExternalHarnessRequest::from_models_request(&selected_request(&owner, "other-model"))
@@ -5881,13 +5886,13 @@ mod migration_key_tests {
             schema_version: 1,
             request_id: "legacy-open".into(),
             instance: request.instance.clone(),
-            kind: bcode_harness_models::HarnessRequestKind::Open(
-                bcode_harness_models::HarnessOpenRequest {
+            kind: bcode_harness_models::HarnessRequestKind::Open {
+                request: bcode_harness_models::HarnessOpenRequest {
                     context: None,
                     open_id: "legacy-open".into(),
                     ..retained.open().unwrap().clone()
                 },
-            ),
+            },
         })
         .unwrap();
         assert_eq!(mutation_key(retained), mutation_key(&legacy));
@@ -5895,7 +5900,7 @@ mod migration_key_tests {
         assert!(
             matches!(
                 legacy.request().unwrap().kind,
-                bcode_harness_models::HarnessRequestKind::Open(_)
+                bcode_harness_models::HarnessRequestKind::Open { .. }
             ),
             "legacy Open remains legacy"
         );
@@ -5986,7 +5991,7 @@ mod migration_key_tests {
         assert!(prepared.binding.is_none());
         assert!(matches!(
             prepared.target,
-            Some(bcode_harness_models::HarnessSessionTarget::Prepared(_))
+            Some(bcode_harness_models::HarnessSessionTarget::Prepared { .. })
         ));
         let mut corrupt = response;
         if let ExternalHarnessResponseKind::Selected { evidence, .. } = &mut corrupt.kind {

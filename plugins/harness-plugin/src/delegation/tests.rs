@@ -96,7 +96,7 @@ impl FakeApplication {
         let request: HarnessRequest = serde_json::from_value(payload["harness"].clone()).unwrap();
         let mut children = self.children.borrow_mut();
         match (operation, &request.kind) {
-            ("start", HarnessRequestKind::Open(open)) => {
+            ("start", HarnessRequestKind::Open { request: open }) => {
                 assert_eq!(payload["parent_session_id"], PARENT);
                 let child = children.entry(open.session_id.clone()).or_default();
                 if child.target.is_some() && child.open_id != open.open_id {
@@ -111,8 +111,8 @@ impl FakeApplication {
                         .push(format!("open:{}", open.session_id));
                     child.instance = Some(request.instance.clone());
                     child.open_id.clone_from(&open.open_id);
-                    child.target = Some(HarnessSessionTarget::Prepared(
-                        bcode_harness_models::HarnessPreparedSession {
+                    child.target = Some(HarnessSessionTarget::Prepared {
+                        session: bcode_harness_models::HarnessPreparedSession {
                             open_id: open.open_id.clone(),
                             session_id: open.session_id.clone(),
                             instance_id: request.instance.instance_id.clone(),
@@ -120,9 +120,11 @@ impl FakeApplication {
                             native_version: "1.0.0".into(),
                             requested_native_session_id: None,
                         },
-                    ));
+                    });
                 }
-                let HarnessSessionTarget::Prepared(prepared) = child.target.clone().unwrap() else {
+                let HarnessSessionTarget::Prepared { session: prepared } =
+                    child.target.clone().unwrap()
+                else {
                     unreachable!()
                 };
                 Ok(Self::response(
@@ -158,7 +160,7 @@ impl FakeApplication {
                     .submissions
                     .insert(submission.submission_id.clone(), submission.text.clone());
                 child.running = true;
-                if let HarnessSessionTarget::Prepared(prepared) = &current {
+                if let HarnessSessionTarget::Prepared { session: prepared } = &current {
                     let binding = bcode_harness_models::HarnessSessionBinding {
                         schema_version: 1,
                         session_id: prepared.session_id.clone(),
@@ -167,7 +169,9 @@ impl FakeApplication {
                         native_version: "1.0.0".into(),
                         generation: 1,
                     };
-                    child.target = Some(HarnessSessionTarget::Confirmed(binding.clone()));
+                    child.target = Some(HarnessSessionTarget::Confirmed {
+                        session: binding.clone(),
+                    });
                     Self::observation(
                         child,
                         &submission.session_id,
@@ -232,7 +236,7 @@ impl FakeApplication {
                     assert_eq!(*value, serde_json::to_string(&response.value).unwrap());
                     return Ok(Self::response(
                         &request,
-                        &json!({"kind":"acknowledged","response":{"mutation_id":response.response_id}}),
+                        &json!({"kind":"acknowledged","mutation_id":response.response_id}),
                     ));
                 }
                 if Some(target) != child.target.as_ref()
@@ -271,14 +275,14 @@ impl FakeApplication {
                 Self::finish(child, &session, &submission, "attempt", &text);
                 Ok(Self::response(
                     &request,
-                    &json!({"kind":"acknowledged","response":{"mutation_id":response.response_id}}),
+                    &json!({"kind":"acknowledged","mutation_id":response.response_id}),
                 ))
             }
-            ("interrupt", HarnessRequestKind::Interrupt(control)) => {
+            ("interrupt", HarnessRequestKind::Interrupt { request: control }) => {
                 self.effects.borrow_mut().push("interrupt".into());
                 Ok(Self::response(
                     &request,
-                    &json!({"kind":"acknowledged","response":{"mutation_id":control.mutation_id}}),
+                    &json!({"kind":"acknowledged","mutation_id":control.mutation_id}),
                 ))
             }
             _ => panic!("unexpected managed operation {operation}"),
@@ -442,11 +446,12 @@ fn exact_retry_before_confirmation_resubmits_identical_retained_identities() {
     {
         let mut children = app.children.borrow_mut();
         let child = children.get_mut(&session).unwrap();
-        let HarnessSessionTarget::Confirmed(binding) = child.target.clone().unwrap() else {
+        let HarnessSessionTarget::Confirmed { session: binding } = child.target.clone().unwrap()
+        else {
             panic!("fake confirms on first submission")
         };
-        child.target = Some(HarnessSessionTarget::Prepared(
-            bcode_harness_models::HarnessPreparedSession {
+        child.target = Some(HarnessSessionTarget::Prepared {
+            session: bcode_harness_models::HarnessPreparedSession {
                 open_id: child.open_id.clone(),
                 session_id: binding.session_id,
                 instance_id: binding.instance_id,
@@ -454,7 +459,7 @@ fn exact_retry_before_confirmation_resubmits_identical_retained_identities() {
                 native_version: "1.0.0".into(),
                 requested_native_session_id: None,
             },
-        ));
+        });
     }
     let retried = run(&app, "call-1", &delegate_input("first"));
     assert!(!retried.is_error, "{}", retried.output);

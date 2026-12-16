@@ -1,6 +1,6 @@
 # Antigravity managed harness plugin
 
-Native `agy acp --stdio --disable-telemetry` backend for the shared `bcode.harness/v3`
+Native `agy acp --stdio --disable-telemetry` backend for the shared `harness/v1`
 contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
 
 ## Integration and API
@@ -10,13 +10,13 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
 * `plugin_definition()` is the plugin's single shared definition; bundled hosts register
   it directly and dynamic packaging wraps the same definition.
 * Services declared in `bcode-plugin.toml`:
-  * `bcode.harness/v3` — managed sessions;
-  * `bcode.harness.candidates/v1` — setup discovery (`discover_candidates`, `prepare_candidate`);
-  * `bcode.harness.models/v1` — `agy models` discovery and exact selected open;
-  * `bcode.harness.recovery/v1` — exact resume preflight (`session/resume`) and physical process
+  * `harness/v1` — managed sessions;
+  * `harness-candidates/v1` — setup discovery (`discover_candidates`, `prepare_candidate`);
+  * `harness-models/v1` — `agy models` discovery and exact selected open;
+  * `harness-recovery/v1` — exact resume preflight (`session/resume`) and physical process
     release evidence;
   * `bcode.harness.terminal-auth/v1` — client-terminal `agy acp --login` preparation;
-  * `bcode.harness.tool-queue/v1` — host-issued ordinary-tool queue backed by a per-session
+  * `harness-tool-queue/v1` — host-issued ordinary-tool queue backed by a per-session
     ephemeral loopback (`127.0.0.1:0`) Bearer-authenticated Streamable HTTP MCP server
     (`bcode-tools` at `/mcp`, passed via ACP `mcpServers`). `[managed_tools]` declares
     `bridge_tool_prefix = "mcp__bcode-tools__"` and Antigravity's natively `covered_tools`.

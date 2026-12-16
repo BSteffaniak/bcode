@@ -7,17 +7,7 @@ use bcode_harness_models::HarnessInstance;
 use bcode_provider_auth_models::managed::{AuthReadiness, ManagedAuthStatus};
 use serde::{Deserialize, Serialize};
 
-/// Positive native login activity observation. An empty host registry is never `Inactive`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessNativeLoginState {
-    /// Plugin positively verified no unresolved native login in this exact namespace.
-    Inactive,
-    /// Plugin observed a native login; do not start another one.
-    Active,
-    /// Native login state cannot be verified, including after process loss.
-    Unknown,
-}
+pub use bcode_harness_models::{HarnessAuthAdmissionEvidence, HarnessNativeLoginState};
 
 /// Plugin-declared execution boundary. Terminal preparation is not native inactivity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,23 +67,6 @@ impl HarnessAuthMethodEvidence {
     }
 }
 
-/// Optional `admission` field inside the existing auth-status response payload.
-///
-/// The producer must derive method and login activity from its supported native protocol,
-/// never from display names, credential readiness alone, or an empty daemon flow registry.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessAuthAdmissionEvidence {
-    /// Independent inspection schema; only one is supported.
-    pub schema_version: u16,
-    /// Exact enabled native executable/config/credential selection inspected.
-    pub instance: HarnessInstance,
-    /// Native method selected by the plugin for this instance/custody, not host-guessed.
-    pub method_id: String,
-    /// Positive native login activity evidence, independent of credential readiness.
-    pub native_login: HarnessNativeLoginState,
-}
-
 /// Read-only inspected status plus optional native admission evidence.
 /// A status without evidence remains actionable to clients, but grants no new begin.
 pub struct InspectedHarnessAuth {
@@ -103,11 +76,26 @@ pub struct InspectedHarnessAuth {
     pub admission: Option<HarnessAuthAdmissionEvidence>,
 }
 
-impl HarnessAuthAdmissionEvidence {
+/// Host checks of plugin-derived native admission evidence.
+pub trait AdmissionEvidenceChecks {
     /// Validate plugin evidence against the exact canonical selection and status.
     /// # Errors
     /// Rejects unsupported versions, invalid methods and contradictory instance/namespace/custody.
-    pub fn validate_for(
+    fn validate_for(
+        &self,
+        instance: &HarnessInstance,
+        status: &ManagedAuthStatus,
+    ) -> Result<(), ManagedHarnessError>;
+
+    /// Credential readiness is not inactivity proof. Blocked/unknown readiness cannot begin.
+    fn permits_fresh_begin(&self, status: &ManagedAuthStatus) -> bool;
+}
+
+impl AdmissionEvidenceChecks for HarnessAuthAdmissionEvidence {
+    /// Validate plugin evidence against the exact canonical selection and status.
+    /// # Errors
+    /// Rejects unsupported versions, invalid methods and contradictory instance/namespace/custody.
+    fn validate_for(
         &self,
         instance: &HarnessInstance,
         status: &ManagedAuthStatus,
@@ -133,39 +121,13 @@ impl HarnessAuthAdmissionEvidence {
     }
 
     /// Credential readiness is not inactivity proof. Blocked/unknown readiness cannot begin.
-    #[must_use]
-    pub fn permits_fresh_begin(&self, status: &ManagedAuthStatus) -> bool {
+    fn permits_fresh_begin(&self, status: &ManagedAuthStatus) -> bool {
         self.native_login == HarnessNativeLoginState::Inactive
             && matches!(
                 status.readiness,
                 AuthReadiness::Ready | AuthReadiness::Verified | AuthReadiness::LoginRequired
             )
     }
-}
-
-/// Decode an already bounded auth-status envelope without changing the ordinary wire variant.
-/// Unknown admission versions and malformed evidence fail closed instead of being discarded.
-pub(super) fn decode_inspection(
-    bytes: &[u8],
-) -> Result<Option<HarnessAuthAdmissionEvidence>, ManagedHarnessError> {
-    #[derive(Deserialize)]
-    struct Envelope {
-        kind: StatusKind,
-    }
-    #[derive(Deserialize)]
-    #[serde(tag = "kind", content = "response", rename_all = "snake_case")]
-    enum StatusKind {
-        AuthStatus(Extension),
-    }
-    #[derive(Deserialize)]
-    struct Extension {
-        #[serde(default)]
-        admission: Option<HarnessAuthAdmissionEvidence>,
-    }
-    let envelope: Envelope =
-        serde_json::from_slice(bytes).map_err(|_| ManagedHarnessError::Invalid)?;
-    let StatusKind::AuthStatus(extension) = envelope.kind;
-    Ok(extension.admission)
 }
 
 #[cfg(test)]
@@ -263,21 +225,6 @@ mod tests {
         assert_eq!(
             method.validate_client_terminal(&native.instance),
             Err(ManagedHarnessError::Unsupported)
-        );
-    }
-
-    #[test]
-    fn legacy_status_remains_readable_but_grants_no_admission() {
-        let bytes = br#"{"kind":{"kind":"auth_status","response":{"namespace":{},"custody":"native_managed","readiness":"login_required"}}}"#;
-        assert!(decode_inspection(bytes).unwrap().is_none());
-        let (evidence, _) = fixture();
-        let bytes = serde_json::to_vec(
-            &serde_json::json!({"kind":{"kind":"auth_status","response":{"admission":evidence}}}),
-        )
-        .unwrap();
-        assert_eq!(
-            decode_inspection(&bytes).unwrap().unwrap().method_id,
-            "plugin-selected"
         );
     }
 }

@@ -631,7 +631,7 @@ fn harness_call(
     response
         .validate_for(&request)
         .map_err(|_| CallFailure::Invalid)?;
-    if let HarnessServiceResponseKind::Failure(failure) = response.kind {
+    if let HarnessServiceResponseKind::Failure { response: failure } = response.kind {
         return Err(CallFailure::Harness(failure));
     }
     Ok(response)
@@ -760,7 +760,7 @@ fn delegate(
             match existing.target {
                 // Confirmation only follows native receipt of the first user input: the first
                 // turn was delivered. Never re-send it under a different target.
-                HarnessSessionTarget::Confirmed(_) => {
+                HarnessSessionTarget::Confirmed { .. } => {
                     return Outcome::ok(json!({
                         "session_id": child,
                         "instance_id": instance.instance_id,
@@ -769,7 +769,7 @@ fn delegate(
                         "next": "Poll harness.result with this session_id.",
                     }));
                 }
-                prepared @ HarnessSessionTarget::Prepared(_) => prepared,
+                prepared @ HarnessSessionTarget::Prepared { .. } => prepared,
             }
         }
         Ok(None) => {
@@ -777,27 +777,29 @@ fn delegate(
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: ids.open_id.clone(),
                 instance: instance.clone(),
-                kind: HarnessRequestKind::Open(HarnessOpenRequest {
-                    context: None,
-                    open_id: ids.open_id.clone(),
-                    session_id: child.clone(),
-                    generation: 1,
-                    working_directory: scope.working_directory.clone(),
-                    resume: None,
-                    parent_assistance: None,
-                    bridged_tools: Vec::new(),
-                }),
+                kind: HarnessRequestKind::Open {
+                    request: HarnessOpenRequest {
+                        context: None,
+                        open_id: ids.open_id.clone(),
+                        session_id: child.clone(),
+                        generation: 1,
+                        working_directory: scope.working_directory.clone(),
+                        resume: None,
+                        parent_assistance: None,
+                        bridged_tools: Vec::new(),
+                    },
+                },
             };
             let payload = managed_request(Some(&child), Some(&scope.parent_session_id), &request);
             match harness_call(app, "start", payload) {
                 Ok(HarnessServiceResponse {
-                    kind: HarnessServiceResponseKind::Prepared(prepared),
+                    kind: HarnessServiceResponseKind::Prepared { response: prepared },
                     ..
-                }) => HarnessSessionTarget::Prepared(prepared),
+                }) => HarnessSessionTarget::Prepared { session: prepared },
                 Ok(HarnessServiceResponse {
-                    kind: HarnessServiceResponseKind::Opened(binding),
+                    kind: HarnessServiceResponseKind::Opened { response: binding },
                     ..
-                }) => HarnessSessionTarget::Confirmed(binding),
+                }) => HarnessSessionTarget::Confirmed { session: binding },
                 Ok(_) => return failure_output(Some(&child), "open", &CallFailure::Invalid),
                 Err(failure) => return failure_output(Some(&child), "open", &failure),
             }
@@ -853,7 +855,7 @@ fn submit(
     let payload = managed_request(Some(child), None, &request);
     match harness_call(app, "followup", payload)? {
         HarnessServiceResponse {
-            kind: HarnessServiceResponseKind::Receipt(_),
+            kind: HarnessServiceResponseKind::Receipt { .. },
             ..
         } => Ok(()),
         _ => Err(CallFailure::Invalid),
@@ -1007,11 +1009,13 @@ fn interrupt(
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: mutation_id.clone(),
         instance: existing.instance,
-        kind: HarnessRequestKind::Interrupt(HarnessControlRequest {
-            target: existing.target,
-            mutation_id,
-            expected_submission_id: None,
-        }),
+        kind: HarnessRequestKind::Interrupt {
+            request: HarnessControlRequest {
+                target: existing.target,
+                mutation_id,
+                expected_submission_id: None,
+            },
+        },
     };
     let result = harness_call(
         app,

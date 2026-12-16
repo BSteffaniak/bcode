@@ -1,4 +1,4 @@
-//! Optional `bcode.harness.recovery/v1` evidence: exact resume preflight and physical
+//! Optional `harness-recovery/v1` evidence: exact resume preflight and physical
 //! transport release. Never reconstructs release from a Close acknowledgement alone and never
 //! adopts a most-recent or unrelated native thread.
 use crate::transport::CodexError;
@@ -26,7 +26,7 @@ impl PluginState {
                 )
             },
             |response| {
-                ServiceResponse::json(&response).unwrap_or_else(|_| {
+                bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
                     ServiceResponse::error("invalid_response", "Recovery response encoding failed")
                 })
             },
@@ -40,8 +40,11 @@ impl PluginState {
         if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
             return Err(CodexError::Bounds);
         }
-        let request: HarnessRecoveryRequest =
-            serde_json::from_slice(&context.request.payload).map_err(|_| CodexError::Protocol)?;
+        let request: HarnessRecoveryRequest = bcode_harness_models::decode_recovery_request(
+            &context.request.operation,
+            &context.request.payload,
+        )
+        .map_err(|_| CodexError::Protocol)?;
         if request.schema_version != HARNESS_RECOVERY_SCHEMA_VERSION
             || request.request_id.trim().is_empty()
             || request.request_id.len() > MAX_HARNESS_ID_BYTES
@@ -71,7 +74,7 @@ impl PluginState {
                 if context.request.operation != "release_transport" {
                     return Err(CodexError::Protocol);
                 }
-                let HarnessSessionTarget::Confirmed(binding) = &control.target else {
+                let HarnessSessionTarget::Confirmed { session: binding } = &control.target else {
                     return Err(CodexError::Unsupported);
                 };
                 let owner = self
@@ -152,7 +155,9 @@ pub fn validate_resume(
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: open.open_id.clone(),
         instance: instance.clone(),
-        kind: HarnessRequestKind::Open(open.clone()),
+        kind: HarnessRequestKind::Open {
+            request: open.clone(),
+        },
     };
     request.validate().map_err(|_| CodexError::Protocol)?;
     let binding = open.resume.as_ref().ok_or(CodexError::Protocol)?;
@@ -258,7 +263,9 @@ mod tests {
     #[test]
     fn release_requires_exact_close_and_physical_reap() {
         let close = HarnessControlRequest {
-            target: HarnessSessionTarget::Confirmed(open(1, "a-b", "1").resume.unwrap()),
+            target: HarnessSessionTarget::Confirmed {
+                session: open(1, "a-b", "1").resume.unwrap(),
+            },
             mutation_id: "close-1".into(),
             expected_submission_id: None,
         };

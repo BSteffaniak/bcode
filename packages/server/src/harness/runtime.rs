@@ -128,11 +128,10 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         let supplied_target = match &kind {
             HarnessRequestKind::Submit { target, .. }
             | HarnessRequestKind::Respond { target, .. } => Some(target),
-            HarnessRequestKind::Observe(value) => Some(&value.target),
-            HarnessRequestKind::Interrupt(value) | HarnessRequestKind::Close(value) => {
-                Some(&value.target)
-            }
-            HarnessRequestKind::Configure(value) => Some(&value.target),
+            HarnessRequestKind::Observe { request: value } => Some(&value.target),
+            HarnessRequestKind::Interrupt { request: value }
+            | HarnessRequestKind::Close { request: value } => Some(&value.target),
+            HarnessRequestKind::Configure { request: value } => Some(&value.target),
             _ => None,
         };
         if supplied_target.is_some_and(|target| session.target.as_ref() != Some(target)) {
@@ -207,7 +206,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         };
         if let (
             HarnessRequestKind::Submit { submission, .. },
-            HarnessServiceResponseKind::Receipt(receipt),
+            HarnessServiceResponseKind::Receipt { response: receipt },
         ) = (&request.kind, &response.kind)
             && policy::receipt(submission, receipt).is_err()
         {
@@ -219,10 +218,10 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             return Err(ManagedHarnessError::Uncertain);
         }
         match (&request.kind, &response.kind) {
-            (HarnessRequestKind::Submit { .. }, HarnessServiceResponseKind::Receipt(_)) => {
+            (HarnessRequestKind::Submit { .. }, HarnessServiceResponseKind::Receipt { .. }) => {
                 self.activity.submitted(owner.session_id);
             }
-            (HarnessRequestKind::Close(_), HarnessServiceResponseKind::Acknowledged { .. }) => {
+            (HarnessRequestKind::Close { .. }, HarnessServiceResponseKind::Acknowledged { .. }) => {
                 self.activity.closed(owner.session_id);
             }
             _ => {}
@@ -243,7 +242,10 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             .request(owner, request_id, HarnessRequestKind::Inspect)
             .await?;
         let response = self.native(&request).await?;
-        let HarnessServiceResponseKind::Inspection(inspection) = response.kind else {
+        let HarnessServiceResponseKind::Inspection {
+            response: inspection,
+        } = response.kind
+        else {
             return Err(ManagedHarnessError::Unavailable);
         };
         Ok(inspection)
@@ -295,7 +297,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                     && matches!(
                         &response.kind,
                         HarnessModelsResponseKind::Selected { .. }
-                            | HarnessModelsResponseKind::Failure(_)
+                            | HarnessModelsResponseKind::Failure { .. }
                     ) =>
             {
                 response
@@ -354,15 +356,21 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             return Err(ManagedHarnessError::StaleOwner);
         }
         let (session, request) = self
-            .request(owner, open.open_id.clone(), HarnessRequestKind::Open(open))
+            .request(
+                owner,
+                open.open_id.clone(),
+                HarnessRequestKind::Open { request: open },
+            )
             .await?;
-        let HarnessRequestKind::Open(open) = &request.kind else {
+        let HarnessRequestKind::Open { request: open } = &request.kind else {
             return Err(ManagedHarnessError::Invalid);
         };
         if let Some(resume) = &open.resume
             && ((!constraints_validated
                 && session.target.as_ref()
-                    != Some(&HarnessSessionTarget::Confirmed(resume.clone())))
+                    != Some(&HarnessSessionTarget::Confirmed {
+                        session: resume.clone(),
+                    }))
                 || (constraints_validated && session.target.is_some())
                 || session.binding.as_ref() != Some(resume))
         {
@@ -481,22 +489,24 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             owner,
             &session,
             request_id,
-            HarnessRequestKind::Observe(HarnessObserveRequest {
-                target: target.clone(),
-                retention,
-                after,
-                limit,
-                wait_millis,
-            }),
+            HarnessRequestKind::Observe {
+                request: HarnessObserveRequest {
+                    target: target.clone(),
+                    retention,
+                    after,
+                    limit,
+                    wait_millis,
+                },
+            },
         )?;
         let response = self.native(&request).await.inspect_err(|error| {
             tracing::warn!(target: "bcode_server::harness", stage = "observe_native", category = %error, "managed observation stage failed");
         })?;
-        if let HarnessServiceResponseKind::Failure(failure) = &response.kind {
+        if let HarnessServiceResponseKind::Failure { response: failure } = &response.kind {
             tracing::warn!(target: "bcode_server::harness", stage = "observe_native_failure", category = ?failure, "managed observation stage failed");
             return Err(observation_failure(*failure));
         }
-        let HarnessServiceResponseKind::Observations(mut page) = response.kind else {
+        let HarnessServiceResponseKind::Observations { response: mut page } = response.kind else {
             tracing::warn!(target: "bcode_server::harness", stage = "observe_response_family", "managed observation stage failed");
             return Err(ManagedHarnessError::Unavailable);
         };
@@ -601,11 +611,13 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             .request(
                 owner,
                 mutation_id.clone(),
-                HarnessRequestKind::Interrupt(HarnessControlRequest {
-                    target,
-                    mutation_id,
-                    expected_submission_id,
-                }),
+                HarnessRequestKind::Interrupt {
+                    request: HarnessControlRequest {
+                        target,
+                        mutation_id,
+                        expected_submission_id,
+                    },
+                },
             )
             .await?;
         // Cancellation revokes parent assistance independently of whether this native
@@ -639,11 +651,13 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             .request(
                 owner,
                 mutation_id.clone(),
-                HarnessRequestKind::Configure(bcode_harness_models::HarnessConfigureRequest {
-                    target,
-                    mutation_id,
-                    setting,
-                }),
+                HarnessRequestKind::Configure {
+                    request: bcode_harness_models::HarnessConfigureRequest {
+                        target,
+                        mutation_id,
+                        setting,
+                    },
+                },
             )
             .await?;
         self.mutate(owner, &request).await
@@ -668,11 +682,13 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             .request(
                 owner,
                 mutation_id.clone(),
-                HarnessRequestKind::Close(HarnessControlRequest {
-                    target,
-                    mutation_id,
-                    expected_submission_id: None,
-                }),
+                HarnessRequestKind::Close {
+                    request: HarnessControlRequest {
+                        target,
+                        mutation_id,
+                        expected_submission_id: None,
+                    },
+                },
             )
             .await?;
         self.mutate(owner, &request).await
@@ -698,10 +714,15 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             .request(
                 owner,
                 request_id,
-                HarnessRequestKind::Reconcile(reconciliation),
+                HarnessRequestKind::Reconcile {
+                    request: reconciliation,
+                },
             )
             .await?;
-        let HarnessRequestKind::Reconcile(reconciliation) = &request.kind else {
+        let HarnessRequestKind::Reconcile {
+            request: reconciliation,
+        } = &request.kind
+        else {
             return Err(ManagedHarnessError::Invalid);
         };
         if reconciliation.binding != session.binding {
@@ -729,16 +750,17 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             DeliveryClaim::New | DeliveryClaim::Uncertain => {}
         }
         let response = self.native(&request).await?;
-        if let HarnessServiceResponseKind::Reconciled(
-            HarnessReconciliation::Known {
-                receipt: Some(receipt),
-                ..
-            }
-            | HarnessReconciliation::KnownPrepared {
-                receipt: Some(receipt),
-                ..
-            },
-        ) = &response.kind
+        if let HarnessServiceResponseKind::Reconciled {
+            response:
+                HarnessReconciliation::Known {
+                    receipt: Some(receipt),
+                    ..
+                }
+                | HarnessReconciliation::KnownPrepared {
+                    receipt: Some(receipt),
+                    ..
+                },
+        } = &response.kind
         {
             if let Some(prior) = self
                 .store
@@ -786,12 +808,12 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: "canonical-history".into(),
             operation: HarnessOperation::Observe,
-            kind: HarnessServiceResponseKind::Observations(page),
+            kind: HarnessServiceResponseKind::Observations { response: page },
         };
         envelope
             .validate()
             .map_err(|_| ManagedHarnessError::Invalid)?;
-        let HarnessServiceResponseKind::Observations(page) = envelope.kind else {
+        let HarnessServiceResponseKind::Observations { response: page } = envelope.kind else {
             return Err(ManagedHarnessError::Invalid);
         };
         Ok(page)

@@ -625,23 +625,27 @@ async fn selected_evidence_survives_exact_index_rebuild_reopen_and_corruption_ro
             ExternalHarnessClaim::New
         ));
         let target = if confirmed {
-            HarnessSessionTarget::Confirmed(HarnessSessionBinding {
-                schema_version: HARNESS_SCHEMA_VERSION,
-                session_id: session.to_string(),
-                instance_id: request.instance.instance_id.clone(),
-                native_session_id: "recorded-native-session".into(),
-                native_version: "synthetic-native-v1".into(),
-                generation: 1,
-            })
+            HarnessSessionTarget::Confirmed {
+                session: HarnessSessionBinding {
+                    schema_version: HARNESS_SCHEMA_VERSION,
+                    session_id: session.to_string(),
+                    instance_id: request.instance.instance_id.clone(),
+                    native_session_id: "recorded-native-session".into(),
+                    native_version: "synthetic-native-v1".into(),
+                    generation: 1,
+                },
+            }
         } else {
-            HarnessSessionTarget::Prepared(HarnessPreparedSession {
-                open_id: request.request_id.clone(),
-                session_id: session.to_string(),
-                instance_id: request.instance.instance_id.clone(),
-                generation: 1,
-                native_version: "synthetic-native-v1".into(),
-                requested_native_session_id: None,
-            })
+            HarnessSessionTarget::Prepared {
+                session: HarnessPreparedSession {
+                    open_id: request.request_id.clone(),
+                    session_id: session.to_string(),
+                    instance_id: request.instance.instance_id.clone(),
+                    generation: 1,
+                    native_version: "synthetic-native-v1".into(),
+                    requested_native_session_id: None,
+                },
+            }
         };
         let response = HarnessModelsResponse {
             schema_version: HARNESS_SCHEMA_VERSION,

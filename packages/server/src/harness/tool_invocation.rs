@@ -7,10 +7,9 @@ use super::{CanonicalHarnessStore, HarnessOwner, ManagedHarnessStore};
 use crate::harness_dispatch::{ManagedCaller, ManagedSessionAdmission};
 use crate::*;
 use bcode_harness_models::{
-    MANAGED_TOOL_BRIDGE_VERSION, MANAGED_TOOL_QUEUE_INTERFACE_ID, MAX_BRIDGED_TOOL_ADVERTISEMENTS,
-    MAX_HARNESS_WIRE_BYTES, MAX_MANAGED_TOOL_MESSAGE_BYTES, ManagedToolAdvertisement,
-    ManagedToolNameMap, ManagedToolOperation, ManagedToolOutcome, ManagedToolRequest,
-    ManagedToolResponse,
+    MANAGED_TOOL_BRIDGE_VERSION, MAX_BRIDGED_TOOL_ADVERTISEMENTS, MAX_HARNESS_WIRE_BYTES,
+    MAX_MANAGED_TOOL_MESSAGE_BYTES, ManagedToolAdvertisement, ManagedToolNameMap,
+    ManagedToolOperation, ManagedToolOutcome, ManagedToolRequest, ManagedToolResponse,
 };
 use bcode_ipc::harness::ManagedSessionCall;
 use bcode_session_models::{ExternalHarnessOwner, ManagedToolClaimOutcome, ManagedToolIdentity};
@@ -376,7 +375,7 @@ pub(super) async fn resolve_exposed_tools(
 /// Build bounded, non-authoritative bridged tool advertisements for an admitted `Open` request.
 ///
 /// Advertisements carry zero execution authority: actual discovery, authorization, and dispatch
-/// remain gated by the host-admitted `bcode.harness.tool-queue/v1` endpoint.
+/// remain gated by the host-admitted `harness-tool-queue/v1` endpoint.
 pub(super) async fn build_bridged_tool_advertisements(
     state: &Arc<ServerState>,
     caller: &ManagedCaller,
@@ -394,10 +393,10 @@ pub(super) async fn build_bridged_tool_advertisements(
         .manifests()
         .get(plugin_id)
         .is_some_and(|manifest| {
-            manifest
-                .services
-                .iter()
-                .any(|service| service.interface_id == MANAGED_TOOL_QUEUE_INTERFACE_ID)
+            manifest.services.iter().any(|service| {
+                service.interface_id
+                    == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+            })
         });
     if !supports_queue {
         return Vec::new();

@@ -688,7 +688,7 @@ pub fn bridge(
             response.validate_for(&request).map_err(|_| ())?;
             if matches!(
                 response.kind,
-                bcode_harness_models::HarnessServiceResponseKind::Failure(_)
+                bcode_harness_models::HarnessServiceResponseKind::Failure { .. }
             ) {
                 return Err(());
             }

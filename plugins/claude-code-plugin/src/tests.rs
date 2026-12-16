@@ -222,12 +222,12 @@ fn observation_ack_boundary_retires_1100_attempts_without_losing_pending_work() 
         let request = HarnessObserveRequest {
             // The previous cycle ended on an unretained idle page: no acknowledgment.
             retention: None,
-            target: HarnessSessionTarget::Confirmed(binding()),
+            target: HarnessSessionTarget::Confirmed { session: binding() },
             after: after.clone(),
             limit: 32,
             wait_millis: 0,
         };
-        let HarnessServiceResponseKind::Observations(page) = stream
+        let HarnessServiceResponseKind::Observations { response: page } = stream
             .observation_page(&prepared, &request, &Settlement::Settled)
             .unwrap()
         else {
@@ -241,7 +241,7 @@ fn observation_ack_boundary_retires_1100_attempts_without_losing_pending_work() 
             after: after.clone(),
             ..request
         };
-        let HarnessServiceResponseKind::Observations(empty) = stream
+        let HarnessServiceResponseKind::Observations { response: empty } = stream
             .observation_page(&prepared, &request, &Settlement::Settled)
             .unwrap()
         else {
@@ -468,7 +468,9 @@ fn eof_stream_fixture() -> (HarnessPreparedSession, HarnessSessionTarget, Stream
         native_version: "tested-version".into(),
         requested_native_session_id: Some("native".into()),
     };
-    let prepared_target = HarnessSessionTarget::Prepared(prepared.clone());
+    let prepared_target = HarnessSessionTarget::Prepared {
+        session: prepared.clone(),
+    };
     let stream = StreamState {
         wake: std::sync::Arc::default(),
         normalizer: Normalizer::with_target(prepared_target.clone(), prepared.open_id.clone()),
@@ -495,23 +497,18 @@ fn eof_after_confirmation_and_interaction_keeps_retained_evidence_readable() {
     stream.disconnected();
     assert!(stream.normalizer.pending.is_empty());
     let mut observe = eof_observe_request(prepared_target);
-    let HarnessServiceResponseKind::Observations(page) = stream
+    let HarnessServiceResponseKind::Observations { response: page } = stream
         .observation_page(&prepared, &observe, &Settlement::Uncertain)
         .unwrap()
     else {
         panic!("expected retained page")
     };
-    assert_eq!(page.observations.len(), 3);
-    assert!(matches!(
-        &page.observations[0].kind,
-        HarnessObservationKind::BindingConfirmed { .. }
-    ));
-    assert!(matches!(
-        &page.observations[1].kind,
-        HarnessObservationKind::Interaction { .. }
-    ));
-    assert!(matches!(&page.observations[2].kind,
-        HarnessObservationKind::InteractionWithdrawn { request_id } if request_id == "callback"));
+    let kinds: Vec<_> = page.observations.iter().map(|value| &value.kind).collect();
+    assert!(matches!(kinds.as_slice(), [
+        HarnessObservationKind::BindingConfirmed { .. },
+        HarnessObservationKind::Interaction { .. },
+        HarnessObservationKind::InteractionWithdrawn { request_id },
+    ] if request_id == "callback"));
     assert_eq!(page.completeness, HarnessCompleteness::Gap);
     assert_eq!(
         page.status.connectivity,
@@ -536,18 +533,20 @@ fn eof_after_confirmation_and_interaction_keeps_retained_evidence_readable() {
             .observation_page(&prepared, &observe, &Settlement::Uncertain)
             .is_ok()
     );
-    let HarnessSessionTarget::Confirmed(mut stale) = observe.target.clone() else {
+    let HarnessSessionTarget::Confirmed { session: mut stale } = observe.target.clone() else {
         panic!("expected confirmed target")
     };
     stale.generation += 1;
-    observe.target = HarnessSessionTarget::Confirmed(stale);
+    observe.target = HarnessSessionTarget::Confirmed { session: stale };
     assert!(matches!(
         stream.observation_page(&prepared, &observe, &Settlement::Uncertain),
         Err(HarnessFailure::StaleGeneration)
     ));
     let mut wrong_prepared = prepared.clone();
     wrong_prepared.open_id = "another-open".into();
-    observe.target = HarnessSessionTarget::Prepared(wrong_prepared);
+    observe.target = HarnessSessionTarget::Prepared {
+        session: wrong_prepared,
+    };
     assert!(matches!(
         stream.observation_page(&prepared, &observe, &Settlement::Uncertain),
         Err(HarnessFailure::StaleGeneration)
@@ -557,7 +556,7 @@ fn eof_after_confirmation_and_interaction_keeps_retained_evidence_readable() {
     let replayed = stream
         .observation_page(&prepared, &observe, &Settlement::Uncertain)
         .unwrap();
-    let HarnessServiceResponseKind::Observations(replayed) = replayed else {
+    let HarnessServiceResponseKind::Observations { response: replayed } = replayed else {
         panic!("retained replay")
     };
     assert_eq!(
@@ -575,7 +574,7 @@ fn eof_after_confirmation_and_interaction_keeps_retained_evidence_readable() {
         }),
         hydration: Vec::new(),
     });
-    let HarnessServiceResponseKind::Observations(drained) = stream
+    let HarnessServiceResponseKind::Observations { response: drained } = stream
         .observation_page(&prepared, &observe, &Settlement::Uncertain)
         .unwrap()
     else {
@@ -1015,15 +1014,17 @@ fn prepared_open_never_invents_confirmation_and_first_init_promotes_once() {
         native_version: "tested-version".into(),
         requested_native_session_id: Some("requested-native".into()),
     };
-    let target = HarnessSessionTarget::Prepared(prepared.clone());
+    let target = HarnessSessionTarget::Prepared {
+        session: prepared.clone(),
+    };
     assert!(
-        matches!(open_response(&target), HarnessServiceResponseKind::Prepared(value) if value == prepared)
+        matches!(open_response(&target), HarnessServiceResponseKind::Prepared { response: value } if value == prepared)
     );
     let mut normalizer = Normalizer::with_target(target, "open".into());
     assert!(normalizer.confirmation("different-native").is_err());
     assert!(matches!(
         normalizer.target,
-        HarnessSessionTarget::Prepared(_)
+        HarnessSessionTarget::Prepared { .. }
     ));
     let observations = normalizer.confirmation("requested-native").unwrap();
     assert_eq!(observations.len(), 1);
@@ -1033,7 +1034,7 @@ fn prepared_open_never_invents_confirmation_and_first_init_promotes_once() {
     );
     assert!(matches!(
         open_response(&normalizer.target),
-        HarnessServiceResponseKind::Opened(_)
+        HarnessServiceResponseKind::Opened { .. }
     ));
     assert_eq!(
         normalizer.confirmation("requested-native").unwrap(),
@@ -1051,8 +1052,10 @@ fn prepared_target_supports_scoped_interaction_without_sentinel_binding() {
         native_version: "tested-version".into(),
         requested_native_session_id: Some("requested-native".into()),
     };
-    let mut normalizer =
-        Normalizer::with_target(HarnessSessionTarget::Prepared(prepared), "open".into());
+    let mut normalizer = Normalizer::with_target(
+        HarnessSessionTarget::Prepared { session: prepared },
+        "open".into(),
+    );
     normalizer.assistance_grant = Some(assistance_grant("host text-only grant"));
     let observations = normalizer.event(admitted_assistance_event());
     assert!(
@@ -1061,7 +1064,7 @@ fn prepared_target_supports_scoped_interaction_without_sentinel_binding() {
     );
     assert!(matches!(
         normalizer.target,
-        HarnessSessionTarget::Prepared(_)
+        HarnessSessionTarget::Prepared { .. }
     ));
 }
 #[test]
@@ -1111,7 +1114,7 @@ fn oversized_or_malformed_requests_do_not_start_a_runtime() {
         let context = NativeServiceContext {
             plugin_id: PLUGIN_ID.into(),
             request: bcode_plugin_sdk::ServiceRequest {
-                interface_id: HARNESS_INTERFACE_ID.into(),
+                interface_id: bcode_harness_models::contract::INTERFACE_ID.as_str().into(),
                 operation: "open".into(),
                 payload,
             },

@@ -30,15 +30,14 @@ use bcode_claude_code::{ClaudeClient, ClaudeSession, Event, Settlement};
 #[cfg(test)]
 use bcode_harness_models::HarnessAuthCustody;
 use bcode_harness_models::{
-    HARNESS_INTERFACE_ID, HARNESS_SCHEMA_VERSION, HarnessAttemptIdentity, HarnessAttention,
-    HarnessCapability, HarnessCompleteness, HarnessContractError, HarnessControlRequest,
-    HarnessDeliveryState, HarnessFailure, HarnessInspection, HarnessInstance,
-    HarnessInteractionKind, HarnessObservation, HarnessObservationKind, HarnessObservationPage,
-    HarnessObserveRequest, HarnessOpenRequest, HarnessPlacement, HarnessPreparedSession,
-    HarnessReceipt, HarnessReconcileRequest, HarnessReconciliation, HarnessRequest,
-    HarnessRequestKind, HarnessResponse, HarnessServiceResponse, HarnessServiceResponseKind,
-    HarnessSessionTarget, HarnessSubmission, HarnessSupportLevel, MAX_HARNESS_ID_BYTES,
-    MAX_HARNESS_WIRE_BYTES,
+    HARNESS_SCHEMA_VERSION, HarnessAttemptIdentity, HarnessAttention, HarnessCapability,
+    HarnessCompleteness, HarnessContractError, HarnessControlRequest, HarnessDeliveryState,
+    HarnessFailure, HarnessInspection, HarnessInstance, HarnessInteractionKind, HarnessObservation,
+    HarnessObservationKind, HarnessObservationPage, HarnessObserveRequest, HarnessOpenRequest,
+    HarnessPlacement, HarnessPreparedSession, HarnessReceipt, HarnessReconcileRequest,
+    HarnessReconciliation, HarnessRequest, HarnessRequestKind, HarnessResponse,
+    HarnessServiceResponse, HarnessServiceResponseKind, HarnessSessionTarget, HarnessSubmission,
+    HarnessSupportLevel, MAX_HARNESS_ID_BYTES, MAX_HARNESS_WIRE_BYTES,
 };
 use bcode_plugin_sdk::prelude::*;
 use config::{Config, InstanceConfig};
@@ -250,8 +249,8 @@ impl StreamState {
         {
             execution_status.attention = HarnessAttention::Assistance;
         }
-        Ok(HarnessServiceResponseKind::Observations(
-            HarnessObservationPage {
+        Ok(HarnessServiceResponseKind::Observations {
+            response: HarnessObservationPage {
                 // Transient: offered once, never retained and not covered by the digest.
                 live: self.normalizer.take_live(),
                 retention,
@@ -269,7 +268,7 @@ impl StreamState {
                 },
                 status: execution_status,
             },
-        ))
+        })
     }
 }
 
@@ -282,7 +281,7 @@ fn retained_target_matches(
         return false;
     }
     retained == proposed
-        || matches!(proposed, HarnessSessionTarget::Prepared(value) if value == prepared)
+        || matches!(proposed, HarnessSessionTarget::Prepared { session: value } if value == prepared)
 }
 
 struct Process {
@@ -416,11 +415,15 @@ impl PluginState {
             ManagedToolQueueRequest as Request, ManagedToolQueueResponse as Response,
         };
         if context.request.payload.len() > bcode_harness_models::MAX_MANAGED_TOOL_MESSAGE_BYTES {
-            return ServiceResponse::json(&Response::Rejected)
+            return bcode_plugin_sdk::harness::harness_frame(&Response::Rejected)
                 .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"));
         }
         let result = (|| {
-            let request: Request = context.request.payload_json().ok()?;
+            let request = bcode_harness_models::decode_tool_queue_request(
+                &context.request.operation,
+                &context.request.payload,
+            )
+            .ok()?;
             if request.validate().is_err() || request.operation() != context.request.operation {
                 return None;
             }
@@ -507,7 +510,7 @@ impl PluginState {
             }
         })()
         .unwrap_or(Response::Rejected);
-        ServiceResponse::json(&result)
+        bcode_plugin_sdk::harness::harness_frame(&result)
             .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"))
     }
 }
@@ -551,7 +554,7 @@ impl ClaudeCodePlugin {
         wait: std::time::Duration,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) {
-        let HarnessRequestKind::Observe(observe) = &request.kind else {
+        let HarnessRequestKind::Observe { request: observe } = &request.kind else {
             return;
         };
         let deadline = std::time::Instant::now() + wait;
@@ -606,15 +609,19 @@ enum ObservationReadiness {
 /// Bounded wait requested by a valid harness `observe`; other requests never wait.
 fn observe_wait(context: &NativeServiceContext) -> Option<(HarnessRequest, std::time::Duration)> {
     if context.plugin_id != PLUGIN_ID
-        || context.request.interface_id != HARNESS_INTERFACE_ID
+        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID.as_str()
         || context.request.operation != "observe"
         || context.request.payload.len() > MAX_HARNESS_WIRE_BYTES
     {
         return None;
     }
-    let request: HarnessRequest = serde_json::from_slice(&context.request.payload).ok()?;
+    let request = bcode_harness_models::decode_harness_request(
+        &context.request.operation,
+        &context.request.payload,
+    )
+    .ok()?;
     request.validate().ok()?;
-    let HarnessRequestKind::Observe(observe) = &request.kind else {
+    let HarnessRequestKind::Observe { request: observe } = &request.kind else {
         return None;
     };
     let wait = std::time::Duration::from_millis(u64::from(observe.wait_millis));
@@ -654,22 +661,26 @@ impl PluginState {
 
     pub(crate) fn invoke_service(&mut self, context: &NativeServiceContext) -> ServiceResponse {
         if context.plugin_id == PLUGIN_ID
-            && context.request.interface_id == bcode_harness_models::HARNESS_CANDIDATES_INTERFACE_ID
+            && context.request.interface_id
+                == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
         {
             return self.candidates_service(context);
         }
         if context.plugin_id == PLUGIN_ID
-            && context.request.interface_id == bcode_harness_models::HARNESS_MODELS_INTERFACE_ID
+            && context.request.interface_id
+                == bcode_harness_models::models_contract::INTERFACE_ID.as_str()
         {
             return self.invoke_models_service(context);
         }
         if context.plugin_id == PLUGIN_ID
-            && context.request.interface_id == bcode_harness_models::HARNESS_RECOVERY_INTERFACE_ID
+            && context.request.interface_id
+                == bcode_harness_models::recovery_contract::INTERFACE_ID.as_str()
         {
             return self.recovery_service(context);
         }
         if context.plugin_id == PLUGIN_ID
-            && context.request.interface_id == bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID
+            && context.request.interface_id
+                == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
         {
             return self.tool_queue_service(context);
         }
@@ -681,30 +692,28 @@ impl PluginState {
         {
             return prepare_handoff(context);
         }
-        if context.plugin_id != PLUGIN_ID || context.request.interface_id != HARNESS_INTERFACE_ID {
+        if context.plugin_id != PLUGIN_ID
+            || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID.as_str()
+        {
             return ServiceResponse::error(
                 "unsupported_interface",
                 "Claude harness interface unavailable",
             );
         }
-        if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
-            return ServiceResponse::error("invalid_request", "Harness request exceeds wire bound");
-        }
-        let request: HarnessRequest = match serde_json::from_slice(&context.request.payload) {
-            Ok(request) => request,
-            Err(_) => {
-                return ServiceResponse::error("invalid_request", "Invalid typed harness request");
+        // Decoding bounds the frame, validates the request and matches its kind to the
+        // operation it was sent to.
+        let request = match bcode_harness_models::decode_harness_request(
+            &context.request.operation,
+            &context.request.payload,
+        ) {
+            Ok(request) if request.instance.plugin_id == PLUGIN_ID => request,
+            _ => {
+                return ServiceResponse::error(
+                    "invalid_request",
+                    "Harness contract or operation mismatch",
+                );
             }
         };
-        if request.validate().is_err()
-            || request.instance.plugin_id != PLUGIN_ID
-            || request.kind.operation().as_str() != context.request.operation
-        {
-            return ServiceResponse::error(
-                "invalid_request",
-                "Harness contract or operation mismatch",
-            );
-        }
         let configuration: Config = match context.config() {
             Ok(value) => value,
             Err(_) => {
@@ -715,10 +724,7 @@ impl PluginState {
             }
         };
         let Some(selected) = configuration.instances.get(&request.instance.instance_id) else {
-            return reply(
-                &request,
-                HarnessServiceResponseKind::Failure(HarnessFailure::Unavailable),
-            );
+            return unavailable(&request);
         };
         if self.runtime.is_none() {
             match tokio::runtime::Builder::new_multi_thread()
@@ -728,25 +734,19 @@ impl PluginState {
             {
                 Ok(runtime) => self.runtime = Some(runtime),
                 Err(_) => {
-                    return reply(
-                        &request,
-                        HarnessServiceResponseKind::Failure(HarnessFailure::Unavailable),
-                    );
+                    return unavailable(&request);
                 }
             }
         }
         // A long-lived runtime keeps subprocess readers alive between service invocations.
         let Some(runtime) = self.runtime.take() else {
-            return reply(
-                &request,
-                HarnessServiceResponseKind::Failure(HarnessFailure::Unavailable),
-            );
+            return unavailable(&request);
         };
         let result = runtime.block_on(self.invoke(&request, selected, context));
         self.runtime = Some(runtime);
         reply(
             &request,
-            result.unwrap_or_else(HarnessServiceResponseKind::Failure),
+            result.unwrap_or_else(|response| HarnessServiceResponseKind::Failure { response }),
         )
     }
 }
@@ -814,35 +814,40 @@ impl PluginState {
                     } else {
                         native_auth_capability(options.auth_support)
                     };
-                Ok(HarnessServiceResponseKind::Inspection(HarnessInspection {
-                    native_version: selected.exact_version.clone(),
-                    executable_identity: request.instance.executable.clone(),
-                    config_namespace: request.instance.config_namespace.clone(),
-                    capabilities,
-                }))
+                Ok(HarnessServiceResponseKind::Inspection {
+                    response: HarnessInspection {
+                        native_version: selected.exact_version.clone(),
+                        executable_identity: request.instance.executable.clone(),
+                        config_namespace: request.instance.config_namespace.clone(),
+                        capabilities,
+                    },
+                })
             }
-            HarnessRequestKind::Open(open) => {
+            HarnessRequestKind::Open { request: open } => {
                 self.open(&request.instance, open, selected, context).await
             }
             HarnessRequestKind::Submit { target, submission } => {
                 self.submit(&request.instance, target, submission).await
             }
-            HarnessRequestKind::Observe(observe) => self.observe(&request.instance, observe),
+            HarnessRequestKind::Observe { request: observe } => {
+                self.observe(&request.instance, observe)
+            }
             HarnessRequestKind::Respond { target, response } => {
                 self.respond(&request.instance, target, response).await
             }
-            HarnessRequestKind::Interrupt(control) | HarnessRequestKind::Close(control) => {
+            HarnessRequestKind::Interrupt { request: control }
+            | HarnessRequestKind::Close { request: control } => {
                 self.control(
                     &request.instance,
                     control,
-                    matches!(&request.kind, HarnessRequestKind::Close(_)),
+                    matches!(&request.kind, HarnessRequestKind::Close { .. }),
                 )
                 .await
             }
-            HarnessRequestKind::Reconcile(reconcile) => {
+            HarnessRequestKind::Reconcile { request: reconcile } => {
                 self.reconcile(&request.instance, reconcile)
             }
-            HarnessRequestKind::Configure(configure) => {
+            HarnessRequestKind::Configure { request: configure } => {
                 self.configure(&request.instance, configure).await
             }
             HarnessRequestKind::AuthStatus { verify: false } => {
@@ -859,28 +864,14 @@ impl PluginState {
                     && options.auth_support != bcode_claude_code::NativeAuthSupport::Unknown
                     && self.has_live_process_for(&request.instance)
                 {
-                    return Ok(HarnessServiceResponseKind::AuthStatus(
-                        bcode_provider_auth_models::managed::ManagedAuthStatus {
-                            namespace: bcode_provider_auth_models::managed::AuthNamespace {
-                                plugin_id: request.instance.plugin_id.clone(),
-                                credential_namespace: request
-                                    .instance
-                                    .auth
-                                    .credential_namespace
-                                    .clone(),
-                            },
-                            custody:
-                                bcode_provider_auth_models::managed::AuthCustodyMode::NativeManaged,
-                            readiness: bcode_provider_auth_models::managed::AuthReadiness::Ready,
-                        },
-                    ));
+                    return Ok(live_native_auth_ready(&request.instance));
                 }
                 self.auth.invoke(request, &options).await
             }
             HarnessRequestKind::AuthStatus { verify: true }
-            | HarnessRequestKind::AuthBegin(_)
-            | HarnessRequestKind::AuthContinue(_)
-            | HarnessRequestKind::AuthCancel(_) => {
+            | HarnessRequestKind::AuthBegin { .. }
+            | HarnessRequestKind::AuthContinue { .. }
+            | HarnessRequestKind::AuthCancel { .. } => {
                 let options = selected.options_with_context(
                     &request.instance,
                     selected.config_directory.clone(),
@@ -900,7 +891,9 @@ impl PluginState {
         let process = self.process(instance, target)?;
         if let Some((original, receipt)) = process.submissions.get(&submission.submission_id) {
             return if original == submission {
-                Ok(HarnessServiceResponseKind::Receipt(receipt.clone()))
+                Ok(HarnessServiceResponseKind::Receipt {
+                    response: receipt.clone(),
+                })
             } else {
                 Err(HarnessFailure::Conflict)
             };
@@ -912,7 +905,7 @@ impl PluginState {
             // Never evict exact UUID/attempt ownership while this process can emit frames.
             return Err(HarnessFailure::Unavailable);
         }
-        if matches!(target, HarnessSessionTarget::Prepared(_))
+        if matches!(target, HarnessSessionTarget::Prepared { .. })
             && process
                 .stream
                 .lock()
@@ -962,8 +955,12 @@ impl PluginState {
         );
         // A completed write is not a native acceptance acknowledgement.
         let native_selection = match target {
-            HarnessSessionTarget::Prepared(value) => value.requested_native_session_id.as_deref(),
-            HarnessSessionTarget::Confirmed(value) => Some(value.native_session_id.as_str()),
+            HarnessSessionTarget::Prepared { session: value } => {
+                value.requested_native_session_id.as_deref()
+            }
+            HarnessSessionTarget::Confirmed { session: value } => {
+                Some(value.native_session_id.as_str())
+            }
         };
         receipt.state = if process
             .client
@@ -979,7 +976,7 @@ impl PluginState {
             submission.submission_id.clone(),
             (submission.clone(), receipt.clone()),
         );
-        Ok(HarnessServiceResponseKind::Receipt(receipt))
+        Ok(HarnessServiceResponseKind::Receipt { response: receipt })
     }
     fn observe(
         &mut self,
@@ -1179,9 +1176,9 @@ impl PluginState {
         reconcile: &HarnessReconcileRequest,
     ) -> Result<HarnessServiceResponseKind, HarnessFailure> {
         let Some(process) = self.processes.get(&reconcile.session_id) else {
-            return Ok(HarnessServiceResponseKind::Reconciled(
-                HarnessReconciliation::Uncertain,
-            ));
+            return Ok(HarnessServiceResponseKind::Reconciled {
+                response: HarnessReconciliation::Uncertain,
+            });
         };
         let target = process
             .stream
@@ -1193,10 +1190,10 @@ impl PluginState {
         if target.generation() != reconcile.generation || process.instance != *instance {
             return Err(HarnessFailure::StaleGeneration);
         }
-        let HarnessSessionTarget::Confirmed(binding) = target else {
-            return Ok(HarnessServiceResponseKind::Reconciled(
-                HarnessReconciliation::Uncertain,
-            ));
+        let HarnessSessionTarget::Confirmed { session: binding } = target else {
+            return Ok(HarnessServiceResponseKind::Reconciled {
+                response: HarnessReconciliation::Uncertain,
+            });
         };
         if reconcile
             .open_id
@@ -1220,17 +1217,17 @@ impl PluginState {
             return Err(HarnessFailure::Conflict);
         }
         if reconcile.submission_id.is_some() && receipt.is_none() {
-            return Ok(HarnessServiceResponseKind::Reconciled(
-                HarnessReconciliation::Uncertain,
-            ));
+            return Ok(HarnessServiceResponseKind::Reconciled {
+                response: HarnessReconciliation::Uncertain,
+            });
         }
-        Ok(HarnessServiceResponseKind::Reconciled(
-            HarnessReconciliation::Known {
+        Ok(HarnessServiceResponseKind::Reconciled {
+            response: HarnessReconciliation::Known {
                 binding,
                 receipt,
                 status: normalize::status(&process.client.settlement()),
             },
-        ))
+        })
     }
     /// Advance a retained session's observation state for a waiting `observe`. Returns the
     /// wake handle and current sequence while nothing durable is ready to offer; `Run`
@@ -1374,7 +1371,9 @@ impl PluginState {
             if retained_instance != instance || self.opens.get(&open.session_id) != Some(open) {
                 return Err(HarnessFailure::Conflict);
             }
-            return Ok(Some(HarnessServiceResponseKind::Prepared(prepared.clone())));
+            return Ok(Some(HarnessServiceResponseKind::Prepared {
+                response: prepared.clone(),
+            }));
         }
         Ok(None)
     }
@@ -1468,7 +1467,7 @@ impl PluginState {
             && open.resume.is_none()
             && let Some(prepared) = self.prepare_auth_only(instance, open, &options).await?
         {
-            return Ok(HarnessServiceResponseKind::Prepared(prepared));
+            return Ok(HarnessServiceResponseKind::Prepared { response: prepared });
         }
         // This DTO is correlation, not proof of authorization: host admission must
         // replace/verify client input against both current owner scopes before dispatch.
@@ -1649,8 +1648,12 @@ async fn prepare_stream(
     // The binding keeps its recorded native version; the probed version only gates
     // verified features below.
     let initial_target = open.resume.as_ref().map_or_else(
-        || HarnessSessionTarget::Prepared(prepared.clone()),
-        |binding| HarnessSessionTarget::Confirmed(binding.clone()),
+        || HarnessSessionTarget::Prepared {
+            session: prepared.clone(),
+        },
+        |binding| HarnessSessionTarget::Confirmed {
+            session: binding.clone(),
+        },
     );
     let mut normalizer = Normalizer::with_target(initial_target, open.open_id.clone());
     match client.identity_state() {
@@ -1743,7 +1746,7 @@ mod host_tools_diagnostic_tests {
         let mut stream = StreamState {
             wake: Arc::default(),
             normalizer: Normalizer::with_target(
-                HarnessSessionTarget::Prepared(prepared),
+                HarnessSessionTarget::Prepared { session: prepared },
                 "open".into(),
             ),
             observations: VecDeque::new(),
@@ -1997,10 +2000,12 @@ const fn configure_failure(error: &bcode_claude_code::Error) -> HarnessFailure {
 
 fn open_response(target: &HarnessSessionTarget) -> HarnessServiceResponseKind {
     match target {
-        HarnessSessionTarget::Prepared(value) => {
-            HarnessServiceResponseKind::Prepared(value.clone())
-        }
-        HarnessSessionTarget::Confirmed(value) => HarnessServiceResponseKind::Opened(value.clone()),
+        HarnessSessionTarget::Prepared { session: value } => HarnessServiceResponseKind::Prepared {
+            response: value.clone(),
+        },
+        HarnessSessionTarget::Confirmed { session: value } => HarnessServiceResponseKind::Opened {
+            response: value.clone(),
+        },
     }
 }
 fn prepare_handoff(context: &NativeServiceContext) -> ServiceResponse {
@@ -2050,6 +2055,33 @@ fn prepare_handoff(context: &NativeServiceContext) -> ServiceResponse {
     }
 }
 
+/// Native-account readiness of an instance with a connected live process.
+fn live_native_auth_ready(instance: &HarnessInstance) -> HarnessServiceResponseKind {
+    use bcode_provider_auth_models::managed::{
+        AuthCustodyMode, AuthNamespace, AuthReadiness, ManagedAuthStatus,
+    };
+    HarnessServiceResponseKind::AuthStatus {
+        response: ManagedAuthStatus {
+            namespace: AuthNamespace {
+                plugin_id: instance.plugin_id.clone(),
+                credential_namespace: instance.auth.credential_namespace.clone(),
+            },
+            custody: AuthCustodyMode::NativeManaged,
+            readiness: AuthReadiness::Ready,
+        },
+        admission: None,
+    }
+}
+
+fn unavailable(request: &HarnessRequest) -> ServiceResponse {
+    reply(
+        request,
+        HarnessServiceResponseKind::Failure {
+            response: HarnessFailure::Unavailable,
+        },
+    )
+}
+
 fn reply(request: &HarnessRequest, kind: HarnessServiceResponseKind) -> ServiceResponse {
     let response = HarnessServiceResponse {
         schema_version: HARNESS_SCHEMA_VERSION,
@@ -2060,7 +2092,7 @@ fn reply(request: &HarnessRequest, kind: HarnessServiceResponseKind) -> ServiceR
     if response.validate().is_err() {
         return ServiceResponse::error("invalid_response", "Harness response exceeds contract");
     }
-    ServiceResponse::json(&response).unwrap_or_else(|_| {
+    bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
         ServiceResponse::error("invalid_response", "Harness response encoding failed")
     })
 }

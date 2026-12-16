@@ -1363,7 +1363,7 @@ mod tests {
     ))]
     #[test]
     fn managed_harness_plugins_declare_tool_queue_and_managed_tools_metadata() {
-        const TOOL_QUEUE_INTERFACE: &str = "bcode.harness.tool-queue/v1";
+        const TOOL_QUEUE_INTERFACE: &str = "harness-tool-queue/v1";
         let plugins = super::static_bundled_plugins();
         let harness_ids = [
             "bcode.claude-code",
@@ -1455,7 +1455,7 @@ mod tests {
     ))]
     #[test]
     fn disabling_one_managed_harness_preserves_peer_tool_queue_declarations() {
-        const TOOL_QUEUE_INTERFACE: &str = "bcode.harness.tool-queue/v1";
+        const TOOL_QUEUE_INTERFACE: &str = "harness-tool-queue/v1";
         let plugins = super::static_bundled_plugins();
         let harness_ids = [
             "bcode.claude-code",

@@ -506,8 +506,8 @@ fn managed_start_call(
             schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
             request_id: open_id.clone(),
             instance,
-            kind: bcode_harness_models::HarnessRequestKind::Open(
-                bcode_harness_models::HarnessOpenRequest {
+            kind: bcode_harness_models::HarnessRequestKind::Open {
+                request: bcode_harness_models::HarnessOpenRequest {
                     context: None,
                     open_id,
                     session_id: session_id.to_string(),
@@ -517,7 +517,7 @@ fn managed_start_call(
                     parent_assistance: None,
                     bridged_tools: Vec::new(),
                 },
-            ),
+            },
         },
     };
     call.harness
@@ -537,13 +537,13 @@ fn managed_started_session(
         .validate()
         .map_err(|_| CliError::InvalidArguments("Invalid managed startup response".into()))?;
     let target_matches = match &response.kind {
-        bcode_harness_models::HarnessServiceResponseKind::Prepared(target) => {
+        bcode_harness_models::HarnessServiceResponseKind::Prepared { response: target } => {
             target.session_id == session_id.to_string()
                 && target.open_id == request_id
                 && target.instance_id == instance_id
                 && target.generation == 1
         }
-        bcode_harness_models::HarnessServiceResponseKind::Opened(target) => {
+        bcode_harness_models::HarnessServiceResponseKind::Opened { response: target } => {
             target.session_id == session_id.to_string()
                 && target.instance_id == instance_id
                 && target.generation == 1
@@ -583,7 +583,7 @@ async fn launch_selected_managed(
     let cwd = std::fs::canonicalize(std::env::current_dir()?)?;
     let session_id = bcode_session_models::SessionId::new();
     let call = managed_start_call(instance, session_id, uuid::Uuid::new_v4().to_string(), &cwd)?;
-    let bcode_harness_models::HarnessRequestKind::Open(open) = call.harness.kind else {
+    let bcode_harness_models::HarnessRequestKind::Open { request: open } = call.harness.kind else {
         return Err(CliError::InvalidArguments(
             "Invalid selected creation intent".into(),
         ));
@@ -1700,7 +1700,8 @@ mod tests {
         .unwrap();
         assert_eq!(call.session_id, Some(session));
         assert!(call.parent_session_id.is_none());
-        let bcode_harness_models::HarnessRequestKind::Open(open) = &call.harness.kind else {
+        let bcode_harness_models::HarnessRequestKind::Open { request: open } = &call.harness.kind
+        else {
             panic!("open required")
         };
         assert_eq!(open.session_id, session.to_string());
@@ -1710,29 +1711,32 @@ mod tests {
             schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
             request_id: "retained-open".into(),
             operation: HarnessOperation::Open,
-            kind: HarnessServiceResponseKind::Prepared(HarnessPreparedSession {
-                open_id: "retained-open".into(),
-                session_id: session.to_string(),
-                instance_id: "native-account".into(),
-                generation: 1,
-                native_version: "fixture".into(),
-                requested_native_session_id: None,
-            }),
+            kind: HarnessServiceResponseKind::Prepared {
+                response: HarnessPreparedSession {
+                    open_id: "retained-open".into(),
+                    session_id: session.to_string(),
+                    instance_id: "native-account".into(),
+                    generation: 1,
+                    native_version: "fixture".into(),
+                    requested_native_session_id: None,
+                },
+            },
         };
         assert_eq!(
             super::managed_started_session(&response, session, "retained-open", "native-account")
                 .unwrap(),
             session
         );
-        response.kind =
-            HarnessServiceResponseKind::Opened(bcode_harness_models::HarnessSessionBinding {
+        response.kind = HarnessServiceResponseKind::Opened {
+            response: bcode_harness_models::HarnessSessionBinding {
                 schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                 session_id: session.to_string(),
                 instance_id: "native-account".into(),
                 native_session_id: "native-confirmed".into(),
                 native_version: "fixture".into(),
                 generation: 1,
-            });
+            },
+        };
         assert_eq!(
             super::managed_started_session(&response, session, "retained-open", "native-account")
                 .unwrap(),
@@ -1747,8 +1751,9 @@ mod tests {
             )
             .is_err()
         );
-        response.kind =
-            HarnessServiceResponseKind::Failure(bcode_harness_models::HarnessFailure::Uncertain);
+        response.kind = HarnessServiceResponseKind::Failure {
+            response: bcode_harness_models::HarnessFailure::Uncertain,
+        };
         assert!(
             super::managed_started_session(&response, session, "retained-open", "native-account")
                 .is_err()
@@ -1763,9 +1768,9 @@ mod tests {
                 schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                 request_id: "retained-open".into(),
                 operation: bcode_harness_models::HarnessOperation::Open,
-                kind: bcode_harness_models::HarnessServiceResponseKind::Failure(
-                    bcode_harness_models::HarnessFailure::Uncertain,
-                ),
+                kind: bcode_harness_models::HarnessServiceResponseKind::Failure {
+                    response: bcode_harness_models::HarnessFailure::Uncertain,
+                },
             })
             .unwrap(),
             error: None,

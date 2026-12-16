@@ -182,14 +182,16 @@ mod tests {
         ManagedDelegationBinding {
             session_id: session.into(),
             instance: instance(),
-            target: HarnessSessionTarget::Prepared(HarnessPreparedSession {
-                open_id: "open".into(),
-                session_id: session.into(),
-                instance_id: instance_id.into(),
-                generation: 1,
-                native_version: "1.0.0".into(),
-                requested_native_session_id: None,
-            }),
+            target: HarnessSessionTarget::Prepared {
+                session: HarnessPreparedSession {
+                    open_id: "open".into(),
+                    session_id: session.into(),
+                    instance_id: instance_id.into(),
+                    generation: 1,
+                    native_version: "1.0.0".into(),
+                    requested_native_session_id: None,
+                },
+            },
         }
     }
 

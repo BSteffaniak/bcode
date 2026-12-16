@@ -88,7 +88,7 @@ pub trait ManagedHarnessStore: Send + Sync {
     ) -> impl Future<Output = Result<Box<dyn Send + Sync>, ManagedHarnessError>> + Send {
         let _ = owner;
         async move {
-            if matches!(&request.kind, bcode_harness_models::HarnessRequestKind::Open(open) if open.parent_assistance.is_some())
+            if matches!(&request.kind, bcode_harness_models::HarnessRequestKind::Open { request: open } if open.parent_assistance.is_some())
                 || matches!(&request.kind, bcode_harness_models::HarnessRequestKind::Respond { response, .. }
                     if matches!(&response.value, bcode_harness_models::HarnessResponseValue::Assistance { .. }))
             {

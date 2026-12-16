@@ -24,7 +24,7 @@ impl PluginState {
                 )
             },
             |response| {
-                ServiceResponse::json(&response).unwrap_or_else(|_| {
+                bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
                     ServiceResponse::error("invalid_response", "Harness response encoding failed")
                 })
             },
@@ -38,8 +38,11 @@ impl PluginState {
         if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
             return Err(HarnessFailure::InvalidRequest);
         }
-        let request: HarnessRecoveryRequest = serde_json::from_slice(&context.request.payload)
-            .map_err(|_| HarnessFailure::InvalidRequest)?;
+        let request: HarnessRecoveryRequest = bcode_harness_models::decode_recovery_request(
+            &context.request.operation,
+            &context.request.payload,
+        )
+        .map_err(|_| HarnessFailure::InvalidRequest)?;
         if request.schema_version != HARNESS_RECOVERY_SCHEMA_VERSION
             || request.request_id.trim().is_empty()
             || request.request_id.len() > MAX_HARNESS_ID_BYTES
@@ -140,7 +143,9 @@ fn validate_resume_selection(
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: open.open_id.clone(),
         instance: instance.clone(),
-        kind: HarnessRequestKind::Open(open.clone()),
+        kind: HarnessRequestKind::Open {
+            request: open.clone(),
+        },
     };
     request
         .validate()

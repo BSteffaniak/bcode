@@ -14,9 +14,9 @@ impl ManagedSessionAdmission for CanonicalManagedAdmission {
                 &call.harness.kind,
                 HarnessRequestKind::Submit { .. }
                     | HarnessRequestKind::Respond { .. }
-                    | HarnessRequestKind::Interrupt(_)
-                    | HarnessRequestKind::Close(_)
-                    | HarnessRequestKind::Configure(_)
+                    | HarnessRequestKind::Interrupt { .. }
+                    | HarnessRequestKind::Close { .. }
+                    | HarnessRequestKind::Configure { .. }
             ) {
                 return Ok(None);
             }
@@ -51,10 +51,10 @@ impl ManagedSessionAdmission for CanonicalManagedAdmission {
             let supplied = match &call.harness.kind {
                 HarnessRequestKind::Submit { target, .. }
                 | HarnessRequestKind::Respond { target, .. } => target,
-                HarnessRequestKind::Interrupt(control) | HarnessRequestKind::Close(control) => {
+                HarnessRequestKind::Interrupt { request: control } | HarnessRequestKind::Close { request: control } => {
                     &control.target
                 }
-                HarnessRequestKind::Configure(configure) => &configure.target,
+                HarnessRequestKind::Configure { request: configure } => &configure.target,
                 _ => return Err(ManagedHarnessError::Invalid),
             };
             supplied
@@ -200,15 +200,15 @@ impl CanonicalManagedAdmission {
                 return Err(ManagedHarnessError::Conflict);
             }
             let generation = match &call.harness.kind {
-                HarnessRequestKind::Open(value) => value.generation,
+                HarnessRequestKind::Open { request: value } => value.generation,
                 HarnessRequestKind::Submit { submission, .. } => submission.generation,
                 HarnessRequestKind::Respond { response, .. } => response.generation,
-                HarnessRequestKind::Observe(value) => value.target.generation(),
-                HarnessRequestKind::Interrupt(value) | HarnessRequestKind::Close(value) => {
+                HarnessRequestKind::Observe { request: value } => value.target.generation(),
+                HarnessRequestKind::Interrupt { request: value } | HarnessRequestKind::Close { request: value } => {
                     value.target.generation()
                 }
-                HarnessRequestKind::Configure(value) => value.target.generation(),
-                HarnessRequestKind::Reconcile(value) => value.generation,
+                HarnessRequestKind::Configure { request: value } => value.target.generation(),
+                HarnessRequestKind::Reconcile { request: value } => value.generation,
                 HarnessRequestKind::Inspect => {
                     self.store.current_owner(session_id).await?.generation
                 }
@@ -223,16 +223,16 @@ impl CanonicalManagedAdmission {
             let supplied_target = match &call.harness.kind {
                 HarnessRequestKind::Submit { target, .. }
                 | HarnessRequestKind::Respond { target, .. } => Some(target),
-                HarnessRequestKind::Observe(value) => Some(&value.target),
-                HarnessRequestKind::Interrupt(value) | HarnessRequestKind::Close(value) => {
+                HarnessRequestKind::Observe { request: value } => Some(&value.target),
+                HarnessRequestKind::Interrupt { request: value } | HarnessRequestKind::Close { request: value } => {
                     Some(&value.target)
                 }
-                HarnessRequestKind::Configure(value) => Some(&value.target),
+                HarnessRequestKind::Configure { request: value } => Some(&value.target),
                 _ => None,
             };
             let supplied_binding = match &call.harness.kind {
-                HarnessRequestKind::Open(value) => value.resume.as_ref(),
-                HarnessRequestKind::Reconcile(value) => value.binding.as_ref(),
+                HarnessRequestKind::Open { request: value } => value.resume.as_ref(),
+                HarnessRequestKind::Reconcile { request: value } => value.binding.as_ref(),
                 _ => None,
             };
             if selected.instance != call.harness.instance

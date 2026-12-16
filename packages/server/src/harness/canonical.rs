@@ -354,7 +354,7 @@ impl CanonicalHarnessStore {
                 if summary.parent_id != parent_id {
                     return Err(ManagedHarnessError::Conflict);
                 }
-                let HarnessRequestKind::Open(open) = &request.kind else {
+                let HarnessRequestKind::Open { request: open } = &request.kind else {
                     return Err(ManagedHarnessError::Invalid);
                 };
                 if super::admission::canonical_directory(&summary.working_directory).await?
@@ -606,12 +606,12 @@ impl CanonicalHarnessStore {
                 return Err(ManagedHarnessError::Conflict);
             }
         }
-        if matches!(snapshot.target, Some(HarnessSessionTarget::Prepared(_)))
+        if matches!(snapshot.target, Some(HarnessSessionTarget::Prepared { .. }))
             && snapshot.binding.is_some()
         {
             return Err(ManagedHarnessError::Conflict);
         }
-        if let Some(HarnessSessionTarget::Confirmed(binding)) = &snapshot.target
+        if let Some(HarnessSessionTarget::Confirmed { session: binding }) = &snapshot.target
             && snapshot.binding.as_ref() != Some(binding)
         {
             return Err(ManagedHarnessError::Conflict);
@@ -737,7 +737,7 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
     ) -> Result<Box<dyn Send + Sync>, ManagedHarnessError> {
         if matches!(
             &request.kind,
-            HarnessRequestKind::Interrupt(_) | HarnessRequestKind::Close(_)
+            HarnessRequestKind::Interrupt { .. } | HarnessRequestKind::Close { .. }
         ) {
             return Ok(Box::new(self.assistance.revoke(owner.session_id).await));
         }
@@ -759,7 +759,7 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
                 false
             };
         let proposed = match &request.kind {
-            HarnessRequestKind::Open(open) => open.parent_assistance.as_ref(),
+            HarnessRequestKind::Open { request: open } => open.parent_assistance.as_ref(),
             HarnessRequestKind::Respond { .. } if assistance_response => {
                 Some(retained.ok_or(ManagedHarnessError::StaleOwner)?)
             }
@@ -830,9 +830,9 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
             schema_version: request.schema_version,
             request_id: request.request_id.clone(),
             instance_id: request.instance.instance_id.clone(),
-            kind: bcode_harness_models::HarnessModelsResponseKind::Failure(
-                bcode_harness_models::HarnessFailure::Uncertain,
-            ),
+            kind: bcode_harness_models::HarnessModelsResponseKind::Failure {
+                response: bcode_harness_models::HarnessFailure::Uncertain,
+            },
         };
         state
             .sessions

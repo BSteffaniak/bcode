@@ -1,5 +1,6 @@
 //! Caller, workspace, enabled-plugin and canonical owner admission for daemon entrypoints.
 
+use super::auth_inspection::AdmissionEvidenceChecks as _;
 use super::{
     CanonicalHarnessStore, HarnessOwner, ManagedHarnessError, ManagedHarnessStore,
     ManagedHarnessTransport,
@@ -118,7 +119,7 @@ impl CanonicalManagedAdmission {
             .resume_request
             .request()
             .map_err(|_| ManagedHarnessError::Invalid)?;
-        let HarnessRequestKind::Open(open) = &resume_request.kind else {
+        let HarnessRequestKind::Open { request: open } = &resume_request.kind else {
             return Err(ManagedHarnessError::Invalid);
         };
         if canonical_directory(&summary.working_directory).await? != cwd
@@ -911,7 +912,7 @@ impl CanonicalManagedAdmission {
         call.harness
             .validate()
             .map_err(|_| ManagedHarnessError::Invalid)?;
-        let HarnessRequestKind::Open(open) = &call.harness.kind else {
+        let HarnessRequestKind::Open { request: open } = &call.harness.kind else {
             return Err(ManagedHarnessError::Invalid);
         };
         if open.resume.is_some()
@@ -1010,7 +1011,9 @@ impl CanonicalManagedAdmission {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: request.open.open_id.clone(),
                 instance: request.instance.clone(),
-                kind: HarnessRequestKind::Open(request.open.clone()),
+                kind: HarnessRequestKind::Open {
+                    request: request.open.clone(),
+                },
             },
             parent_session_id: request.parent_session_id.map(|id| id.to_string()),
             assistance_destination_session_id: None,
@@ -1032,7 +1035,7 @@ impl CanonicalManagedAdmission {
         };
         let state = self.store.state()?;
         let session_id = match &call.harness.kind {
-            HarnessRequestKind::Open(open) => open
+            HarnessRequestKind::Open { request: open } => open
                 .session_id
                 .parse()
                 .map_err(|_| ManagedHarnessError::Invalid)?,
@@ -1049,7 +1052,10 @@ impl CanonicalManagedAdmission {
         inspection
             .validate_for(&inspection_request)
             .map_err(|_| ManagedHarnessError::Invalid)?;
-        let HarnessServiceResponseKind::Inspection(inspection) = inspection.kind else {
+        let HarnessServiceResponseKind::Inspection {
+            response: inspection,
+        } = inspection.kind
+        else {
             return Err(ManagedHarnessError::Unavailable);
         };
         // The plugin, not the host, interprets executable/config/account namespace semantics.
@@ -1118,8 +1124,10 @@ pub(super) fn validate_retained_target(
     }
     // Historical Prepared requests remain readable after the same open is confirmed.
     // This permits no dispatch: the complete retained request must still match afterward.
-    let (HarnessSessionTarget::Prepared(prepared), Some(HarnessSessionTarget::Confirmed(binding))) =
-        (supplied, selected.target.as_ref())
+    let (
+        HarnessSessionTarget::Prepared { session: prepared },
+        Some(HarnessSessionTarget::Confirmed { session: binding }),
+    ) = (supplied, selected.target.as_ref())
     else {
         return Err(ManagedHarnessError::Conflict);
     };
@@ -1191,15 +1199,14 @@ async fn initialize_primary_sessions_root(root: &Path) -> Result<(), ManagedHarn
 
 pub(super) fn target(call: &ManagedSessionCall) -> Result<SessionId, ManagedHarnessError> {
     let identity: &str = match &call.harness.kind {
-        HarnessRequestKind::Open(value) => &value.session_id,
+        HarnessRequestKind::Open { request: value } => &value.session_id,
         HarnessRequestKind::Submit { submission, .. } => &submission.session_id,
         HarnessRequestKind::Respond { response, .. } => &response.session_id,
-        HarnessRequestKind::Observe(value) => value.target.session_id(),
-        HarnessRequestKind::Interrupt(value) | HarnessRequestKind::Close(value) => {
-            value.target.session_id()
-        }
-        HarnessRequestKind::Configure(value) => value.target.session_id(),
-        HarnessRequestKind::Reconcile(value) => &value.session_id,
+        HarnessRequestKind::Observe { request: value } => value.target.session_id(),
+        HarnessRequestKind::Interrupt { request: value }
+        | HarnessRequestKind::Close { request: value } => value.target.session_id(),
+        HarnessRequestKind::Configure { request: value } => value.target.session_id(),
+        HarnessRequestKind::Reconcile { request: value } => &value.session_id,
         HarnessRequestKind::Inspect => return call.session_id.ok_or(ManagedHarnessError::Invalid),
         _ => return Err(ManagedHarnessError::Unsupported),
     };
@@ -1335,24 +1342,28 @@ mod tests {
         };
         let session_id = SessionId::new();
         let mut call = call();
-        call.harness.kind = HarnessRequestKind::Open(HarnessOpenRequest {
-            context: None,
-            open_id: "open".into(),
-            session_id: session_id.to_string(),
-            generation: 1,
-            working_directory: "/workspace".into(),
-            resume: None,
-            parent_assistance: None,
-            bridged_tools: Vec::new(),
-        });
-        let prepared = HarnessSessionTarget::Prepared(HarnessPreparedSession {
-            open_id: "open".into(),
-            session_id: session_id.to_string(),
-            generation: 1,
-            instance_id: call.harness.instance.instance_id.clone(),
-            native_version: "v1".into(),
-            requested_native_session_id: Some("native".into()),
-        });
+        call.harness.kind = HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "open".into(),
+                session_id: session_id.to_string(),
+                generation: 1,
+                working_directory: "/workspace".into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+        };
+        let prepared = HarnessSessionTarget::Prepared {
+            session: HarnessPreparedSession {
+                open_id: "open".into(),
+                session_id: session_id.to_string(),
+                generation: 1,
+                instance_id: call.harness.instance.instance_id.clone(),
+                native_version: "v1".into(),
+                requested_native_session_id: Some("native".into()),
+            },
+        };
         let cap = bcode_harness_models::HarnessCapability {
             support: HarnessSupportLevel::Supported,
             constraints: vec![],
@@ -1388,7 +1399,7 @@ mod tests {
             instance: call.harness.instance.clone(),
             capabilities,
             binding: Some(binding.clone()),
-            target: Some(HarnessSessionTarget::Confirmed(binding)),
+            target: Some(HarnessSessionTarget::Confirmed { session: binding }),
             observation_after: None,
             prepared_open: Some(
                 bcode_session_models::external_harness::ExternalHarnessRequest::from_request(
@@ -1400,7 +1411,10 @@ mod tests {
         assert_eq!(validate_retained_target(&selected, &prepared), Ok(()));
         let original = selected.target.clone();
         for changed in 0..4 {
-            let Some(HarnessSessionTarget::Confirmed(mut binding)) = original.clone() else {
+            let Some(HarnessSessionTarget::Confirmed {
+                session: mut binding,
+            }) = original.clone()
+            else {
                 unreachable!()
             };
             match changed {
@@ -1409,12 +1423,12 @@ mod tests {
                 2 => binding.generation += 1,
                 _ => binding.session_id = SessionId::new().to_string(),
             }
-            selected.target = Some(HarnessSessionTarget::Confirmed(binding));
+            selected.target = Some(HarnessSessionTarget::Confirmed { session: binding });
             assert!(validate_retained_target(&selected, &prepared).is_err());
         }
         selected.target = original;
         // A selected-model open prepares the target just like a legacy open.
-        let HarnessRequestKind::Open(open) = &call.harness.kind else {
+        let HarnessRequestKind::Open { request: open } = &call.harness.kind else {
             unreachable!()
         };
         selected.prepared_open = Some(
@@ -1448,16 +1462,18 @@ mod tests {
         let id = SessionId::new();
         request.session_id = Some(id);
         assert_eq!(target(&request), Ok(id));
-        request.harness.kind = HarnessRequestKind::Open(HarnessOpenRequest {
-            context: None,
-            open_id: "open".into(),
-            session_id: SessionId::new().to_string(),
-            generation: 1,
-            working_directory: "/workspace".into(),
-            resume: None,
-            parent_assistance: None,
-            bridged_tools: Vec::new(),
-        });
+        request.harness.kind = HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "open".into(),
+                session_id: SessionId::new().to_string(),
+                generation: 1,
+                working_directory: "/workspace".into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+        };
         assert_eq!(target(&request), Err(ManagedHarnessError::Conflict));
     }
 

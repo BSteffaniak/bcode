@@ -1,4 +1,4 @@
-//! Optional `bcode.harness.models/v1` service: native `model/list` discovery and exact
+//! Optional `harness-models/v1` service: native `model/list` discovery and exact
 //! selected open. Advertised models are not entitlement or proof of successful inference.
 use crate::transport::{AppServer, CodexError};
 use crate::{PLUGIN_ID, PluginState, config::Config, failure, launch};
@@ -70,8 +70,10 @@ impl PluginState {
         if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
             return ServiceResponse::error("invalid_request", "Model request exceeds bound");
         }
-        let Ok(request) = serde_json::from_slice::<HarnessModelsRequest>(&context.request.payload)
-        else {
+        let Ok(request) = bcode_harness_models::decode_models_request(
+            &context.request.operation,
+            &context.request.payload,
+        ) else {
             return ServiceResponse::error("invalid_request", "Invalid model request");
         };
         if request.validate().is_err()
@@ -88,12 +90,12 @@ impl PluginState {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             instance_id: request.instance.instance_id.clone(),
-            kind: result.unwrap_or_else(HarnessModelsResponseKind::Failure),
+            kind: result.unwrap_or_else(|response| HarnessModelsResponseKind::Failure { response }),
         };
         if response.validate_for(&request).is_err() {
             return ServiceResponse::error("invalid_response", "Model response violates contract");
         }
-        ServiceResponse::json(&response).unwrap_or_else(|_| {
+        bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
             ServiceResponse::error("invalid_response", "Model response encoding failed")
         })
     }
@@ -135,7 +137,7 @@ impl PluginState {
             }
             HarnessModelsRequestKind::OpenSelected { open, selection } => {
                 let opened = self.handle_open(&request.instance, open, context, Some(selection))?;
-                let HarnessServiceResponseKind::Opened(binding) = opened else {
+                let HarnessServiceResponseKind::Opened { response: binding } = opened else {
                     return Err(CodexError::Uncertain);
                 };
                 let effective_model_id = self
@@ -143,7 +145,7 @@ impl PluginState {
                     .get(&open.session_id)
                     .and_then(|owner| owner.effective_model.clone());
                 Ok(HarnessModelsResponseKind::Selected {
-                    target: HarnessSessionTarget::Confirmed(binding),
+                    target: HarnessSessionTarget::Confirmed { session: binding },
                     evidence: HarnessModelEvidence {
                         requested_model_id: selection.model_id.clone(),
                         // Native thread/start reports the configured model for the thread.

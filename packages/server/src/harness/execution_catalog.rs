@@ -47,7 +47,8 @@ pub async fn discover_candidates(
         .iter()
         .filter(|(_, manifest)| {
             manifest.services.iter().any(|service| {
-                service.interface_id == bcode_harness_models::HARNESS_CANDIDATES_INTERFACE_ID
+                service.interface_id
+                    == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
             })
         })
         .map(|(plugin_id, _)| plugin_id.clone())
@@ -68,9 +69,9 @@ pub async fn discover_candidates(
                     schema_version: HARNESS_SCHEMA_VERSION,
                     request_id: request_id.clone(),
                     plugin_id,
-                    kind: bcode_harness_models::HarnessCandidatesResponseKind::Failure(
-                        bcode_harness_models::HarnessFailure::Unavailable,
-                    ),
+                    kind: bcode_harness_models::HarnessCandidatesResponseKind::Failure {
+                        response: bcode_harness_models::HarnessFailure::Unavailable,
+                    },
                 })
         }))
         .await;
@@ -313,7 +314,7 @@ async fn discover_harnesses(
                             models,
                         })
                     }
-                    HarnessModelsResponseKind::Failure(_)
+                    HarnessModelsResponseKind::Failure { .. }
                     | HarnessModelsResponseKind::Selected { .. } => {
                         Err(ManagedExecutionCatalogIssue {
                             instance_id: Some(instance.instance_id),
@@ -367,8 +368,9 @@ async fn recorded_selected_start(
                     let response = response
                         .models_response(&durable)
                         .map_err(|_| ManagedHarnessError::Conflict)?;
-                    if let bcode_harness_models::HarnessModelsResponseKind::Failure(failure) =
-                        &response.kind
+                    if let bcode_harness_models::HarnessModelsResponseKind::Failure {
+                        response: failure,
+                    } = &response.kind
                     {
                         return Err(match failure {
                             bcode_harness_models::HarnessFailure::Uncertain => {

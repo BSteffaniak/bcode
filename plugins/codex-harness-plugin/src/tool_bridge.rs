@@ -2,7 +2,7 @@
 //!
 //! Native callbacks never execute Bcode tools or call back into the daemon synchronously:
 //! incoming `item/tool/call` requests enqueue here, the host drains and authorizes them via
-//! `bcode.harness.tool-queue/v1`, and host completions deliver the JSON-RPC reply back to
+//! `harness-tool-queue/v1`, and host completions deliver the JSON-RPC reply back to
 //! the live `app-server` transport.
 
 use bcode_harness_models::{
@@ -101,7 +101,7 @@ pub fn dynamic_tool_declarations(
 }
 
 /// Ephemeral, bounded per-session queue correlating Codex `item/tool/call` requests with
-/// host-issued `bcode.harness.tool-queue/v1` operations.
+/// host-issued `harness-tool-queue/v1` operations.
 #[derive(Default)]
 pub struct Queue {
     scope: Option<ManagedToolQueueScope>,

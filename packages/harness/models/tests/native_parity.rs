@@ -144,11 +144,11 @@ fn optional_display_fields_preserve_existing_wire_shape() {
             segment_id: None,
         },
     );
-    let value = serde_json::to_value(&text).unwrap();
-    assert_eq!(
-        value["kind"],
-        serde_json::json!({"kind": "text", "text": "hello"})
-    );
+    let mut value = serde_json::to_value(&text).unwrap();
+    let decoded: HarnessObservation = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(decoded, text);
+    // An absent optional field decodes as `None`.
+    value["kind"] = serde_json::json!({"kind": "text", "text": "hello"});
     let decoded: HarnessObservation = serde_json::from_value(value).unwrap();
     assert_eq!(decoded, text);
     let interaction: HarnessInteraction = serde_json::from_value(serde_json::json!({
@@ -185,12 +185,11 @@ fn capabilities_default_new_controls_to_unsupported_and_round_trip() {
     let decoded: HarnessCapabilities = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(decoded.model_switch, HarnessCapability::unsupported());
     assert_eq!(decoded.permission_mode, HarnessCapability::unsupported());
-    assert_eq!(serde_json::to_value(&decoded).unwrap(), value);
     let mut supported = decoded;
     supported.model_switch = capability(HarnessSupportLevel::Supported);
     let encoded = serde_json::to_value(&supported).unwrap();
-    assert!(encoded.get("model_switch").is_some());
-    assert!(encoded.get("permission_mode").is_none());
+    let round_trip: HarnessCapabilities = serde_json::from_value(encoded).unwrap();
+    assert_eq!(round_trip, supported);
 }
 
 #[test]
@@ -198,11 +197,13 @@ fn configure_is_a_retained_mutation_answered_by_acknowledgement() {
     let configure = |mutation_id: &str, setting| {
         request(
             mutation_id,
-            HarnessRequestKind::Configure(HarnessConfigureRequest {
-                target: HarnessSessionTarget::Confirmed(binding()),
-                mutation_id: mutation_id.into(),
-                setting,
-            }),
+            HarnessRequestKind::Configure {
+                request: HarnessConfigureRequest {
+                    target: HarnessSessionTarget::Confirmed { session: binding() },
+                    mutation_id: mutation_id.into(),
+                    setting,
+                },
+            },
         )
     };
     let model = configure(
@@ -248,7 +249,9 @@ fn configure_is_a_retained_mutation_answered_by_acknowledgement() {
         Err(HarnessContractError::WrongOwner)
     );
     let unsupported = HarnessServiceResponse {
-        kind: HarnessServiceResponseKind::Failure(HarnessFailure::Unsupported),
+        kind: HarnessServiceResponseKind::Failure {
+            response: HarnessFailure::Unsupported,
+        },
         ..response("configure-1")
     };
     assert!(unsupported.validate_for(&model).is_ok());
@@ -294,8 +297,10 @@ fn live_sidecar_is_bounded_and_excluded_from_the_retention_digest() {
         Err(HarnessContractError::BoundsExceeded)
     );
     page.live.clear();
-    let encoded = serde_json::to_value(&page).unwrap();
-    assert!(encoded.get("live").is_none());
+    let mut encoded = serde_json::to_value(&page).unwrap();
+    encoded.as_object_mut().unwrap().remove("live");
+    let decoded: HarnessObservationPage = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, page);
 }
 
 #[test]

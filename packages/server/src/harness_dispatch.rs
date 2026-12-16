@@ -290,8 +290,7 @@ impl std::fmt::Debug for dyn ManagedSessionBackend {
 }
 
 use bcode_harness_models::{
-    HARNESS_RECOVERY_INTERFACE_ID as NATIVE_RECOVERY_INTERFACE, HARNESS_RECOVERY_SCHEMA_VERSION,
-    HarnessRecoveryRequest as NativeRecoveryRequest,
+    HARNESS_RECOVERY_SCHEMA_VERSION, HarnessRecoveryRequest as NativeRecoveryRequest,
     HarnessRecoveryRequestKind as NativeRecoveryKind,
     HarnessRecoveryResponse as NativeRecoveryResponse,
     HarnessRecoveryResponseKind as NativeRecoveryResult,
@@ -309,12 +308,14 @@ fn validate_native_recovery_request(
     }
     let kind = match &request.kind {
         NativeRecoveryKind::PrepareResume { request: open } if open.resume.is_some() => {
-            HarnessRequestKind::Open(open.clone())
+            HarnessRequestKind::Open {
+                request: open.clone(),
+            }
         }
         NativeRecoveryKind::PrepareResume { .. } => return Err(ManagedHarnessError::Invalid),
-        NativeRecoveryKind::ReleaseTransport { request: control } => {
-            HarnessRequestKind::Close(control.clone())
-        }
+        NativeRecoveryKind::ReleaseTransport { request: control } => HarnessRequestKind::Close {
+            request: control.clone(),
+        },
     };
     bcode_harness_models::HarnessRequest {
         schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
@@ -367,10 +368,6 @@ async fn native_recovery_service(
     request: &NativeRecoveryRequest,
 ) -> Result<NativeRecoveryResult, ManagedHarnessError> {
     validate_native_recovery_request(request)?;
-    let operation = match &request.kind {
-        NativeRecoveryKind::PrepareResume { .. } => "prepare_resume",
-        NativeRecoveryKind::ReleaseTransport { .. } => "release_transport",
-    };
     // No vendor fallback or generic arbitrary service route. Exactly one declared
     // service on the canonically selected enabled plugin is required.
     if state
@@ -379,14 +376,16 @@ async fn native_recovery_service(
         .iter()
         .filter(|(plugin, service)| {
             plugin == &request.instance.plugin_id
-                && service.interface_id == NATIVE_RECOVERY_INTERFACE
+                && service.interface_id
+                    == bcode_harness_models::recovery_contract::INTERFACE_ID.as_str()
         })
         .count()
         != 1
     {
         return Err(ManagedHarnessError::Unsupported);
     }
-    let payload = serde_json::to_vec(request).map_err(|_| ManagedHarnessError::Invalid)?;
+    let (operation, payload) = bcode_harness_models::encode_recovery_request(request)
+        .map_err(|_| ManagedHarnessError::Invalid)?;
     if payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
         return Err(ManagedHarnessError::Invalid);
     }
@@ -394,8 +393,8 @@ async fn native_recovery_service(
         std::time::Duration::from_secs(30),
         view.invoke_service_with_bridge_scoped(
             &request.instance.plugin_id,
-            NATIVE_RECOVERY_INTERFACE,
-            operation,
+            bcode_harness_models::recovery_contract::INTERFACE_ID.as_str(),
+            operation.as_str(),
             payload,
             bcode_plugin::PluginInvocationScope::session(match &request.kind {
                 NativeRecoveryKind::PrepareResume { request: open } => open.session_id.clone(),
@@ -415,7 +414,8 @@ async fn native_recovery_service(
         return Err(ManagedHarnessError::Unavailable);
     }
     let response: NativeRecoveryResponse =
-        serde_json::from_slice(&response.payload).map_err(|_| ManagedHarnessError::Invalid)?;
+        bcode_harness_models::decode_response_frame(&response.payload)
+            .map_err(|_| ManagedHarnessError::Invalid)?;
     validate_native_recovery_result(request, response)
 }
 
@@ -433,12 +433,15 @@ async fn record_shutdown_transport_release(
     let store = crate::harness::CanonicalHarnessStore::new(state);
     let _hold = store.acquire(owner).await?;
     let selected = store.selected(owner).await?;
-    let Some(bcode_harness_models::HarnessSessionTarget::Confirmed(binding)) = selected.target
+    let Some(bcode_harness_models::HarnessSessionTarget::Confirmed { session: binding }) =
+        selected.target
     else {
         // Prepared-only sessions cannot be resumed and receive no fabricated native identity.
         return Ok(());
     };
-    let target = bcode_harness_models::HarnessSessionTarget::Confirmed(binding.clone());
+    let target = bcode_harness_models::HarnessSessionTarget::Confirmed {
+        session: binding.clone(),
+    };
     let request = NativeRecoveryRequest {
         schema_version: 1,
         request_id: mutation_id.clone(),
@@ -640,7 +643,9 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                     schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                     request_id: request.open.open_id.clone(),
                     instance: request.instance.clone(),
-                    kind: HarnessRequestKind::Open(request.open.clone()),
+                    kind: HarnessRequestKind::Open {
+                        request: request.open.clone(),
+                    },
                 },
                 parent_session_id: request.parent_session_id.map(|id| id.to_string()),
                 assistance_destination_session_id: None,
@@ -728,7 +733,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 .await?;
             if !matches!(
                 selected.target,
-                Some(bcode_harness_models::HarnessSessionTarget::Confirmed(_))
+                Some(bcode_harness_models::HarnessSessionTarget::Confirmed { .. })
             ) {
                 return Ok(false);
             }
@@ -760,7 +765,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             )
             .map_err(|_| ManagedHarnessError::Invalid)?;
             self.admit_tool_queue(&state, caller, &owner, &call).await?;
-            let HarnessRequestKind::Open(open) = call.harness.kind else {
+            let HarnessRequestKind::Open { request: open } = call.harness.kind else {
                 return Err(ManagedHarnessError::Invalid);
             };
             crate::harness::with_credential_admission(
@@ -823,8 +828,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                     schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                     request_id: format!("attachment-admission:{}", uuid::Uuid::new_v4()),
                     instance: snapshot.instance,
-                    kind: HarnessRequestKind::Observe(
-                        bcode_harness_models::HarnessObserveRequest {
+                    kind: HarnessRequestKind::Observe {
+                        request: bcode_harness_models::HarnessObserveRequest {
                             target: snapshot.target.ok_or(ManagedHarnessError::Conflict)?,
                             // Admission shape only: the application reads the real actor cursor
                             // under its observer guard before constructing any native request.
@@ -833,7 +838,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                             limit: query.limit,
                             wait_millis: 0,
                         },
-                    ),
+                    },
                 },
                 parent_session_id: None,
                 assistance_destination_session_id: None,
@@ -1030,13 +1035,13 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             // identical historical outcome.
             if matches!(
                 &call.harness.kind,
-                HarnessRequestKind::Open(_)
+                HarnessRequestKind::Open { .. }
                     | HarnessRequestKind::Submit { .. }
                     | HarnessRequestKind::Respond { .. }
-                    | HarnessRequestKind::Interrupt(_)
-                    | HarnessRequestKind::Close(_)
-                    | HarnessRequestKind::Configure(_)
-                    | HarnessRequestKind::Reconcile(_)
+                    | HarnessRequestKind::Interrupt { .. }
+                    | HarnessRequestKind::Close { .. }
+                    | HarnessRequestKind::Configure { .. }
+                    | HarnessRequestKind::Reconcile { .. }
             ) && let Some(response) = self
                 .admission
                 .retained_result(caller, &call)
@@ -1072,7 +1077,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             let failed_submit_scope = self.admit_tool_queue(&state, caller, &owner, &call).await?;
             let operation = call.harness.kind.operation();
             let release_mutation = match &call.harness.kind {
-                HarnessRequestKind::Close(control) => Some(control.mutation_id.clone()),
+                HarnessRequestKind::Close { request: control } => Some(control.mutation_id.clone()),
                 _ => None,
             };
             let result = crate::harness::with_credential_admission(
@@ -1165,11 +1170,10 @@ const fn call_target(
         HarnessRequestKind::Submit { target, .. } | HarnessRequestKind::Respond { target, .. } => {
             Some(target)
         }
-        HarnessRequestKind::Observe(value) => Some(&value.target),
-        HarnessRequestKind::Interrupt(value) | HarnessRequestKind::Close(value) => {
-            Some(&value.target)
-        }
-        HarnessRequestKind::Configure(value) => Some(&value.target),
+        HarnessRequestKind::Observe { request: value } => Some(&value.target),
+        HarnessRequestKind::Interrupt { request: value }
+        | HarnessRequestKind::Close { request: value } => Some(&value.target),
+        HarnessRequestKind::Configure { request: value } => Some(&value.target),
         _ => None,
     }
 }
@@ -1312,8 +1316,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
             request_id: request_id.to_owned(),
             operation: bcode_harness_models::HarnessOperation::Submit,
-            kind: bcode_harness_models::HarnessServiceResponseKind::Receipt(
-                bcode_harness_models::HarnessReceipt {
+            kind: bcode_harness_models::HarnessServiceResponseKind::Receipt {
+                response: bcode_harness_models::HarnessReceipt {
                     submission_id: submission.submission_id.clone(),
                     attempt_id: submission.attempt_id.clone(),
                     session_id: submission.session_id.clone(),
@@ -1321,7 +1325,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                     state: bcode_harness_models::HarnessDeliveryState::Accepted,
                     native_request_id: None,
                 },
-            ),
+            },
         }))
     }
 
@@ -1529,9 +1533,9 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             ) => return Ok(false),
             Ok(response) => matches!(
                 response.kind,
-                bcode_harness_models::HarnessServiceResponseKind::Failure(
-                    bcode_harness_models::HarnessFailure::Conflict
-                )
+                bcode_harness_models::HarnessServiceResponseKind::Failure {
+                    response: bcode_harness_models::HarnessFailure::Conflict
+                }
             ),
             Err(_) => false,
         };
@@ -1559,14 +1563,16 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                 request_id: format!("delegated-admission:{}", uuid::Uuid::new_v4()),
                 instance: snapshot.instance,
-                kind: HarnessRequestKind::Observe(bcode_harness_models::HarnessObserveRequest {
-                    target: snapshot.target.ok_or(ManagedHarnessError::Conflict)?,
-                    // Admission shape only: the drain reads the real committed actor cursor.
-                    retention: None,
-                    after: None,
-                    limit,
-                    wait_millis: 0,
-                }),
+                kind: HarnessRequestKind::Observe {
+                    request: bcode_harness_models::HarnessObserveRequest {
+                        target: snapshot.target.ok_or(ManagedHarnessError::Conflict)?,
+                        // Admission shape only: the drain reads the real committed actor cursor.
+                        retention: None,
+                        after: None,
+                        limit,
+                        wait_millis: 0,
+                    },
+                },
             },
             parent_session_id: None,
             assistance_destination_session_id: None,
@@ -1587,7 +1593,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         caller: &ManagedCaller,
         call: &ManagedSessionCall,
     ) -> Result<HarnessOwner, ManagedHarnessError> {
-        if matches!(&call.harness.kind, HarnessRequestKind::Open(value) if value.resume.is_none()) {
+        if matches!(&call.harness.kind, HarnessRequestKind::Open { request: value } if value.resume.is_none())
+        {
             self.admission
                 .create(caller, call)
                 .await
@@ -1633,7 +1640,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
             request_id,
             operation: bcode_harness_models::HarnessOperation::Inspect,
-            kind: bcode_harness_models::HarnessServiceResponseKind::Inspection(value),
+            kind: bcode_harness_models::HarnessServiceResponseKind::Inspection { response: value },
         })
     }
 
@@ -1696,7 +1703,9 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
             request_id,
             operation: bcode_harness_models::HarnessOperation::Observe,
-            kind: bcode_harness_models::HarnessServiceResponseKind::Observations(value),
+            kind: bcode_harness_models::HarnessServiceResponseKind::Observations {
+                response: value,
+            },
         })
     }
 
@@ -1710,11 +1719,11 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         // Retained-result early return must precede this admission; replay never issues grants.
         if matches!(
             call.harness.kind,
-            HarnessRequestKind::Interrupt(_) | HarnessRequestKind::Close(_)
+            HarnessRequestKind::Interrupt { .. } | HarnessRequestKind::Close { .. }
         ) {
             self.tool_queues.revoke(state, owner.session_id).await;
             Ok(None)
-        } else if matches!(call.harness.kind, HarnessRequestKind::Configure(_)) {
+        } else if matches!(call.harness.kind, HarnessRequestKind::Configure { .. }) {
             // Configuration neither issues nor revokes native tool grants.
             Ok(None)
         } else {
@@ -1749,7 +1758,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 self.inspect_admitted(application.as_ref(), owner, request_id)
                     .await
             }
-            HarnessRequestKind::Open(value) => {
+            HarnessRequestKind::Open { request: value } => {
                 check(&value.session_id, value.generation)?;
                 if let Some(app) = &application {
                     app.open(owner, value).await
@@ -1780,17 +1789,17 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                     self.runtime.respond(owner, response).await
                 }
             }
-            HarnessRequestKind::Observe(value) => {
+            HarnessRequestKind::Observe { request: value } => {
                 check(value.target.session_id(), value.target.generation())?;
                 self.observe_admitted(application.as_ref(), owner, request_id, value)
                     .await
             }
-            HarnessRequestKind::Interrupt(value) => {
+            HarnessRequestKind::Interrupt { request: value } => {
                 check(value.target.session_id(), value.target.generation())?;
                 self.interrupt_admitted(application.as_ref(), owner, value)
                     .await
             }
-            HarnessRequestKind::Close(value) => {
+            HarnessRequestKind::Close { request: value } => {
                 check(value.target.session_id(), value.target.generation())?;
                 if let Some(app) = &application {
                     app.close(owner.session_id, value.mutation_id).await
@@ -1798,7 +1807,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                     self.runtime.close(owner, value.mutation_id).await
                 }
             }
-            HarnessRequestKind::Reconcile(value) => {
+            HarnessRequestKind::Reconcile { request: value } => {
                 check(&value.session_id, value.generation)?;
                 if let Some(app) = &application {
                     app.reconcile(owner.session_id, request_id, value).await
@@ -1806,7 +1815,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                     self.runtime.reconcile(owner, request_id, value).await
                 }
             }
-            HarnessRequestKind::Configure(value) => {
+            HarnessRequestKind::Configure { request: value } => {
                 check(value.target.session_id(), value.target.generation())?;
                 // Mid-session configuration is an interactive client control only.
                 let Some(app) = &application else {
@@ -1817,9 +1826,9 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             }
             // Native auth envelopes are never accepted from ordinary/model callers.
             HarnessRequestKind::AuthStatus { .. }
-            | HarnessRequestKind::AuthBegin(_)
-            | HarnessRequestKind::AuthContinue(_)
-            | HarnessRequestKind::AuthCancel(_) => Err(ManagedHarnessError::Invalid),
+            | HarnessRequestKind::AuthBegin { .. }
+            | HarnessRequestKind::AuthContinue { .. }
+            | HarnessRequestKind::AuthCancel { .. } => Err(ManagedHarnessError::Invalid),
         };
         drop(application);
         result
@@ -1880,7 +1889,7 @@ fn failure(error: ManagedHarnessError) -> ErrorResponse {
 /// The session an explicit observe reads.
 fn observed_session(call: &ManagedSessionCall) -> Option<SessionId> {
     match &call.harness.kind {
-        HarnessRequestKind::Observe(value) => value.target.session_id().parse().ok(),
+        HarnessRequestKind::Observe { request: value } => value.target.session_id().parse().ok(),
         _ => None,
     }
 }
@@ -2139,7 +2148,7 @@ fn recovery_intent(
         schema_version: 1,
         request_id: query.recovery_id.clone(),
         instance: snapshot.instance,
-        kind: HarnessRequestKind::Open(open),
+        kind: HarnessRequestKind::Open { request: open },
     };
     let recovery = bcode_session_models::external_harness::ExternalHarnessRecovery {
         previous_owner: snapshot.owner,
@@ -2159,7 +2168,7 @@ async fn preflight_recovery_resume(
     view: &bcode_plugin::PluginServiceConfigView,
     request: bcode_harness_models::HarnessRequest,
 ) -> Result<(), ManagedHarnessError> {
-    let HarnessRequestKind::Open(open) = request.kind else {
+    let HarnessRequestKind::Open { request: open } = request.kind else {
         return Err(ManagedHarnessError::Invalid);
     };
     let native = NativeRecoveryRequest {
@@ -2298,8 +2307,8 @@ mod recovery_route_tests {
             instance,
             kind: NativeRecoveryKind::ReleaseTransport {
                 request: bcode_harness_models::HarnessControlRequest {
-                    target: bcode_harness_models::HarnessSessionTarget::Confirmed(
-                        bcode_harness_models::HarnessSessionBinding {
+                    target: bcode_harness_models::HarnessSessionTarget::Confirmed {
+                        session: bcode_harness_models::HarnessSessionBinding {
                             schema_version: 1,
                             session_id: session,
                             instance_id: "fixture".into(),
@@ -2307,7 +2316,7 @@ mod recovery_route_tests {
                             native_version: "exact-version".into(),
                             generation: 3,
                         },
-                    ),
+                    },
                     mutation_id: "close".into(),
                     expected_submission_id: None,
                 },
@@ -2380,7 +2389,9 @@ mod recovery_route_tests {
             .is_err()
         );
         let mut foreign = control.target.clone();
-        if let bcode_harness_models::HarnessSessionTarget::Confirmed(binding) = &mut foreign {
+        if let bcode_harness_models::HarnessSessionTarget::Confirmed { session: binding } =
+            &mut foreign
+        {
             binding.generation += 1;
         }
         assert!(
@@ -2403,7 +2414,9 @@ mod recovery_route_tests {
         let NativeRecoveryKind::ReleaseTransport { request: control } = release.kind else {
             unreachable!()
         };
-        let bcode_harness_models::HarnessSessionTarget::Confirmed(binding) = control.target else {
+        let bcode_harness_models::HarnessSessionTarget::Confirmed { session: binding } =
+            control.target
+        else {
             unreachable!()
         };
         let open = bcode_harness_models::HarnessOpenRequest {
@@ -2747,7 +2760,7 @@ async fn dispatch_request(
             .decode_call()
             .map_err(|message| ErrorResponse::new("managed_session_invalid", message))?;
         // Configuration is an interactive client control; others never reach a claim.
-        if matches!(call.harness.kind, HarnessRequestKind::Configure(_))
+        if matches!(call.harness.kind, HarnessRequestKind::Configure { .. })
             && !matches!(caller, ManagedCaller::Client(_))
         {
             return Err(failure(ManagedHarnessError::Unsupported));
@@ -3540,7 +3553,9 @@ async fn dispatch_auth_status(
         response
             .validate_for(&outgoing)
             .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-        let bcode_harness_models::HarnessServiceResponseKind::AuthStatus(status) = response.kind
+        let bcode_harness_models::HarnessServiceResponseKind::AuthStatus {
+            response: status, ..
+        } = response.kind
         else {
             return Err(failure(ManagedHarnessError::Invalid));
         };
@@ -3826,9 +3841,9 @@ async fn invoke_sensitive_auth(
     if !matches!(
         request.kind,
         HarnessRequestKind::AuthStatus { .. }
-            | HarnessRequestKind::AuthBegin(_)
-            | HarnessRequestKind::AuthContinue(_)
-            | HarnessRequestKind::AuthCancel(_)
+            | HarnessRequestKind::AuthBegin { .. }
+            | HarnessRequestKind::AuthContinue { .. }
+            | HarnessRequestKind::AuthCancel { .. }
     ) {
         return Err(ManagedHarnessError::Invalid);
     }
@@ -3843,7 +3858,8 @@ async fn invoke_sensitive_auth(
         .ok_or(ManagedHarnessError::Unavailable)?;
     bcode_plugin::harness::harness_contribution(manifest)
         .map_err(|_| ManagedHarnessError::Unavailable)?;
-    let bytes = serde_json::to_vec(request).map_err(|_| ManagedHarnessError::Invalid)?;
+    let bytes = bcode_harness_models::encode_harness_request(request)
+        .map_err(|_| ManagedHarnessError::Invalid)?;
     if bytes.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
         return Err(ManagedHarnessError::Invalid);
     }
@@ -3852,7 +3868,7 @@ async fn invoke_sensitive_auth(
         std::time::Duration::from_secs(30),
         view.invoke_service_with_bridge_scoped(
             &request.instance.plugin_id,
-            bcode_harness_models::HARNESS_INTERFACE_ID,
+            bcode_harness_models::contract::INTERFACE_ID.as_str(),
             request.kind.operation().as_str(),
             bytes,
             bcode_plugin::PluginInvocationScope::Global,
@@ -3869,7 +3885,8 @@ async fn invoke_sensitive_auth(
         return Err(ManagedHarnessError::Invalid);
     }
     let decoded: HarnessServiceResponse =
-        serde_json::from_slice(&response.payload).map_err(|_| ManagedHarnessError::Invalid)?;
+        bcode_harness_models::decode_response_frame(&response.payload)
+            .map_err(|_| ManagedHarnessError::Invalid)?;
     decoded
         .validate_for(request)
         .map_err(|_| ManagedHarnessError::Invalid)?;

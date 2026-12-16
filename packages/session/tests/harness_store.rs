@@ -33,7 +33,9 @@ async fn check_foreign_retained_submit(completed: bool) {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: opening.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared(&owner)),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: prepared(&owner),
+                },
             },
         )
         .await
@@ -43,7 +45,9 @@ async fn check_foreign_retained_submit(completed: bool) {
         request_id: "retained-submit".into(),
         instance: instance(),
         kind: HarnessRequestKind::Submit {
-            target: HarnessSessionTarget::Prepared(prepared(&owner)),
+            target: HarnessSessionTarget::Prepared {
+                session: prepared(&owner),
+            },
             submission: HarnessSubmission {
                 submission_id: "retained-input".into(),
                 attempt_id: "retained-attempt".into(),
@@ -74,14 +78,16 @@ async fn check_foreign_retained_submit(completed: bool) {
                     schema_version: HARNESS_SCHEMA_VERSION,
                     request_id: request.request_id.clone(),
                     operation: HarnessOperation::Submit,
-                    kind: HarnessServiceResponseKind::Receipt(HarnessReceipt {
-                        submission_id: "retained-input".into(),
-                        attempt_id: "retained-attempt".into(),
-                        session_id: session.id.to_string(),
-                        generation: 1,
-                        state: HarnessDeliveryState::NativeAccepted,
-                        native_request_id: Some("native-request".into()),
-                    }),
+                    kind: HarnessServiceResponseKind::Receipt {
+                        response: HarnessReceipt {
+                            submission_id: "retained-input".into(),
+                            attempt_id: "retained-attempt".into(),
+                            session_id: session.id.to_string(),
+                            generation: 1,
+                            state: HarnessDeliveryState::NativeAccepted,
+                            native_request_id: Some("native-request".into()),
+                        },
+                    },
                 },
             )
             .await
@@ -201,7 +207,9 @@ async fn check_typed_submission_acceptance(
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: opening.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared(&owner)),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: prepared(&owner),
+                },
             },
         )
         .await
@@ -211,7 +219,9 @@ async fn check_typed_submission_acceptance(
         request_id: "acceptance-submit".into(),
         instance: instance(),
         kind: HarnessRequestKind::Submit {
-            target: HarnessSessionTarget::Prepared(prepared(&owner)),
+            target: HarnessSessionTarget::Prepared {
+                session: prepared(&owner),
+            },
             submission: HarnessSubmission {
                 submission_id: "accepted-input".into(),
                 attempt_id: "accepted-attempt".into(),
@@ -247,14 +257,16 @@ async fn check_typed_submission_acceptance(
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: submit.request_id.clone(),
                 operation: HarnessOperation::Submit,
-                kind: HarnessServiceResponseKind::Receipt(HarnessReceipt {
-                    submission_id: "accepted-input".into(),
-                    attempt_id: "accepted-attempt".into(),
-                    session_id: session.id.to_string(),
-                    generation: 1,
-                    state: HarnessDeliveryState::NativeAccepted,
-                    native_request_id: Some("not-a-native-turn".into()),
-                }),
+                kind: HarnessServiceResponseKind::Receipt {
+                    response: HarnessReceipt {
+                        submission_id: "accepted-input".into(),
+                        attempt_id: "accepted-attempt".into(),
+                        session_id: session.id.to_string(),
+                        generation: 1,
+                        state: HarnessDeliveryState::NativeAccepted,
+                        native_request_id: Some("not-a-native-turn".into()),
+                    },
+                },
             },
         )
         .await
@@ -422,7 +434,7 @@ async fn check_typed_submission_acceptance(
         serde_json::from_value(serde_json::to_value(&submit).unwrap()).unwrap();
     merged_submit.request_id = "merged-submit".into();
     if let HarnessRequestKind::Submit { target, submission } = &mut merged_submit.kind {
-        *target = HarnessSessionTarget::Confirmed(binding);
+        *target = HarnessSessionTarget::Confirmed { session: binding };
         submission.submission_id = "merged-input".into();
         submission.attempt_id = "merged-attempt".into();
     }
@@ -945,16 +957,18 @@ fn open(owner: &ExternalHarnessOwner) -> HarnessRequest {
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: "open-request".into(),
         instance: instance(),
-        kind: HarnessRequestKind::Open(HarnessOpenRequest {
-            context: None,
-            open_id: "open".into(),
-            session_id: owner.session_id.to_string(),
-            generation: 1,
-            working_directory: "/tmp".into(),
-            resume: None,
-            parent_assistance: None,
-            bridged_tools: Vec::new(),
-        }),
+        kind: HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "open".into(),
+                session_id: owner.session_id.to_string(),
+                generation: 1,
+                working_directory: "/tmp".into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+        },
     }
 }
 fn prepared(owner: &ExternalHarnessOwner) -> HarnessPreparedSession {
@@ -1061,7 +1075,9 @@ async fn claim_and_completion_are_exact_retry_fenced_and_uncertain_without_ack()
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: request.request_id.clone(),
         operation: HarnessOperation::Open,
-        kind: HarnessServiceResponseKind::Prepared(prepared(&owner)),
+        kind: HarnessServiceResponseKind::Prepared {
+            response: prepared(&owner),
+        },
     };
     sessions
         .complete_external_harness_request(&owner, &request, &response)
@@ -1082,7 +1098,7 @@ async fn claim_and_completion_are_exact_retry_fenced_and_uncertain_without_ack()
     assert!(state.binding.is_none());
     assert!(matches!(
         state.target,
-        Some(HarnessSessionTarget::Prepared(_))
+        Some(HarnessSessionTarget::Prepared { .. })
     ));
     let mut foreign = owner.clone();
     foreign.daemon_id = "foreign".into();
@@ -1127,7 +1143,9 @@ async fn page_cursor_and_observations_commit_atomically_and_survive_without_plug
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: request.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared(&owner)),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: prepared(&owner),
+                },
             },
         )
         .await
@@ -1249,7 +1267,9 @@ async fn prepared_first_submit_is_fenced_until_matching_native_confirmation() {
         .claim_external_harness_request(&owner, &request)
         .await
         .unwrap();
-    let target = HarnessSessionTarget::Prepared(prepared(&owner));
+    let target = HarnessSessionTarget::Prepared {
+        session: prepared(&owner),
+    };
     let submit =
         |request_id: &str, submission_id: &str, target: HarnessSessionTarget| HarnessRequest {
             schema_version: HARNESS_SCHEMA_VERSION,
@@ -1283,7 +1303,9 @@ async fn prepared_first_submit_is_fenced_until_matching_native_confirmation() {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: request.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared(&owner)),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: prepared(&owner),
+                },
             },
         )
         .await
@@ -1349,7 +1371,9 @@ async fn prepared_first_submit_is_fenced_until_matching_native_confirmation() {
             .await
             .unwrap()
             .target,
-        Some(HarnessSessionTarget::Confirmed(binding.clone()))
+        Some(HarnessSessionTarget::Confirmed {
+            session: binding.clone()
+        })
     );
     assert!(
         sessions
@@ -1364,7 +1388,7 @@ async fn prepared_first_submit_is_fenced_until_matching_native_confirmation() {
                 &submit(
                     "submit-4",
                     "input-4",
-                    HarnessSessionTarget::Confirmed(binding)
+                    HarnessSessionTarget::Confirmed { session: binding }
                 )
             )
             .await
@@ -1379,7 +1403,7 @@ async fn retained_top_level_prepare_preserves_requested_identity_and_exact_open(
     let sessions = manager(root.path());
     let owner = owner(SessionId::new());
     let mut request = open(&owner);
-    if let HarnessRequestKind::Open(open) = &mut request.kind {
+    if let HarnessRequestKind::Open { request: open } = &mut request.kind {
         open.working_directory = root.path().to_string_lossy().into_owned();
     }
     let first = sessions
@@ -1397,7 +1421,7 @@ async fn retained_top_level_prepare_preserves_requested_identity_and_exact_open(
     assert!(selected.binding.is_none());
     assert!(selected.prepared_open.is_some());
     let mut changed = open(&owner);
-    if let HarnessRequestKind::Open(v) = &mut changed.kind {
+    if let HarnessRequestKind::Open { request: v } = &mut changed.kind {
         v.open_id = "different".into();
         v.working_directory = root.path().to_string_lossy().into_owned();
     }
@@ -1434,7 +1458,7 @@ async fn retained_child_prepare_uses_normal_parentage() {
         .unwrap();
     let owner = owner(SessionId::new());
     let mut request = open(&owner);
-    if let HarnessRequestKind::Open(v) = &mut request.kind {
+    if let HarnessRequestKind::Open { request: v } = &mut request.kind {
         v.working_directory = root.path().to_string_lossy().into_owned();
     }
     let child = sessions
@@ -1492,7 +1516,9 @@ async fn offline_snapshot_preserves_prepared_and_confirmed_without_owner_acquisi
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: request.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared(&owner)),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: prepared(&owner),
+                },
             },
         )
         .await
@@ -1504,7 +1530,9 @@ async fn offline_snapshot_preserves_prepared_and_confirmed_without_owner_acquisi
         .unwrap();
     assert_eq!(
         live.target,
-        Some(HarnessSessionTarget::Prepared(prepared(&owner)))
+        Some(HarnessSessionTarget::Prepared {
+            session: prepared(&owner)
+        })
     );
     assert!(live.binding.is_none());
     sessions
@@ -1576,7 +1604,9 @@ async fn offline_snapshot_preserves_prepared_and_confirmed_without_owner_acquisi
         .unwrap();
     assert_eq!(
         active.target,
-        Some(HarnessSessionTarget::Confirmed(binding.clone()))
+        Some(HarnessSessionTarget::Confirmed {
+            session: binding.clone()
+        })
     );
     assert_eq!(active.binding, Some(binding));
     sessions
@@ -1710,7 +1740,9 @@ async fn execution_fixture_with_manager(
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: opening.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared(&owner)),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: prepared(&owner),
+                },
             },
         )
         .await
@@ -1720,7 +1752,9 @@ async fn execution_fixture_with_manager(
         request_id: "execution-submit".into(),
         instance: instance(),
         kind: HarnessRequestKind::Submit {
-            target: HarnessSessionTarget::Prepared(prepared(&owner)),
+            target: HarnessSessionTarget::Prepared {
+                session: prepared(&owner),
+            },
             submission: HarnessSubmission {
                 submission_id: "execution-input".into(),
                 attempt_id: "execution-attempt".into(),
@@ -3664,7 +3698,9 @@ async fn execution_many_completed_origins_remain_exactly_readable_without_global
             request_id: format!("submit-{index}"),
             instance: instance(),
             kind: HarnessRequestKind::Submit {
-                target: HarnessSessionTarget::Confirmed(binding.clone()),
+                target: HarnessSessionTarget::Confirmed {
+                    session: binding.clone(),
+                },
                 submission: HarnessSubmission {
                     submission_id: attempt.submission_id.clone(),
                     attempt_id: attempt.attempt_id.clone(),
@@ -4080,7 +4116,9 @@ async fn execution_attention_tracks_pending_and_acknowledged_interaction() {
         request_id: "answer".into(),
         instance: instance(),
         kind: HarnessRequestKind::Respond {
-            target: HarnessSessionTarget::Prepared(prepared(&owner)),
+            target: HarnessSessionTarget::Prepared {
+                session: prepared(&owner),
+            },
             response: HarnessResponse {
                 response_id: "answer".into(),
                 request_id: "question".into(),
@@ -4417,7 +4455,9 @@ async fn withdrawn_interaction_is_no_longer_answerable() {
         request_id: "late-answer".into(),
         instance: instance(),
         kind: HarnessRequestKind::Respond {
-            target: HarnessSessionTarget::Prepared(prepared(&owner)),
+            target: HarnessSessionTarget::Prepared {
+                session: prepared(&owner),
+            },
             response: HarnessResponse {
                 response_id: "late-answer".into(),
                 request_id: "question".into(),
@@ -4527,7 +4567,9 @@ async fn managed_input_names_the_session_and_survives_reopening() {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: request.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared(&owner)),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: prepared(&owner),
+                },
             },
         )
         .await
@@ -4537,7 +4579,9 @@ async fn managed_input_names_the_session_and_survives_reopening() {
         request_id: "submit-1".into(),
         instance: instance(),
         kind: HarnessRequestKind::Submit {
-            target: HarnessSessionTarget::Prepared(prepared(&owner)),
+            target: HarnessSessionTarget::Prepared {
+                session: prepared(&owner),
+            },
             submission: HarnessSubmission {
                 submission_id: "input-1".into(),
                 attempt_id: "attempt".into(),
@@ -4611,7 +4655,9 @@ async fn prepared_harness(root: &std::path::Path) -> (SessionManager, ExternalHa
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: request.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared(&owner)),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: prepared(&owner),
+                },
             },
         )
         .await
@@ -4803,7 +4849,9 @@ async fn prepared_history_fixture(
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: request.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared(&owner)),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: prepared(&owner),
+                },
             },
         )
         .await

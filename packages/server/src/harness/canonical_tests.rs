@@ -22,16 +22,18 @@ fn request() -> HarnessRequest {
                 custody: HarnessAuthCustody::NativeManaged,
             },
         },
-        kind: HarnessRequestKind::Open(HarnessOpenRequest {
-            context: None,
-            open_id: "open".into(),
-            session_id,
-            generation: 1,
-            working_directory: "/workspace".into(),
-            resume: None,
-            parent_assistance: None,
-            bridged_tools: Vec::new(),
-        }),
+        kind: HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "open".into(),
+                session_id,
+                generation: 1,
+                working_directory: "/workspace".into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+        },
     }
 }
 
@@ -52,21 +54,23 @@ fn canonical_delivery_contract_retains_full_open_and_rejects_auth() {
 #[test]
 fn recorded_result_preserves_correlation_without_native_redispatch() {
     let input = request();
-    let HarnessRequestKind::Open(open) = &input.kind else {
+    let HarnessRequestKind::Open { request: open } = &input.kind else {
         panic!("fixture")
     };
     let response = HarnessServiceResponse {
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: input.request_id.clone(),
         operation: HarnessOperation::Open,
-        kind: HarnessServiceResponseKind::Opened(HarnessSessionBinding {
-            schema_version: HARNESS_SCHEMA_VERSION,
-            session_id: open.session_id.clone(),
-            instance_id: input.instance.instance_id.clone(),
-            native_session_id: "native-observed".into(),
-            native_version: "fixture-v1".into(),
-            generation: 1,
-        }),
+        kind: HarnessServiceResponseKind::Opened {
+            response: HarnessSessionBinding {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                session_id: open.session_id.clone(),
+                instance_id: input.instance.instance_id.clone(),
+                native_session_id: "native-observed".into(),
+                native_version: "fixture-v1".into(),
+                generation: 1,
+            },
+        },
     };
     let retained = ExternalHarnessResponse::from_response(&input, &response).unwrap();
     retained.response().unwrap().validate_for(&input).unwrap();
@@ -109,7 +113,9 @@ async fn record_prepared_submission(
         request_id: "submit".into(),
         instance: instance.clone(),
         kind: HarnessRequestKind::Submit {
-            target: HarnessSessionTarget::Prepared(prepared.clone()),
+            target: HarnessSessionTarget::Prepared {
+                session: prepared.clone(),
+            },
             submission: HarnessSubmission {
                 submission_id: "submit".into(),
                 attempt_id: "attempt".into(),
@@ -132,14 +138,16 @@ async fn record_prepared_submission(
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: "submit".into(),
                 operation: HarnessOperation::Submit,
-                kind: HarnessServiceResponseKind::Receipt(HarnessReceipt {
-                    submission_id: "submit".into(),
-                    attempt_id: "attempt".into(),
-                    session_id: owner.session_id.to_string(),
-                    generation: owner.generation,
-                    state: HarnessDeliveryState::NativeAccepted,
-                    native_request_id: None,
-                }),
+                kind: HarnessServiceResponseKind::Receipt {
+                    response: HarnessReceipt {
+                        submission_id: "submit".into(),
+                        attempt_id: "attempt".into(),
+                        session_id: owner.session_id.to_string(),
+                        generation: owner.generation,
+                        state: HarnessDeliveryState::NativeAccepted,
+                        native_request_id: None,
+                    },
+                },
             },
         )
         .await
@@ -156,7 +164,7 @@ impl super::ManagedHarnessTransport for AttachmentPollTransport {
         &self,
         request: &HarnessRequest,
     ) -> Result<HarnessServiceResponse, super::ManagedHarnessError> {
-        let HarnessRequestKind::Observe(query) = &request.kind else {
+        let HarnessRequestKind::Observe { request: query } = &request.kind else {
             panic!("only native Observe allowed")
         };
         query
@@ -174,36 +182,38 @@ impl super::ManagedHarnessTransport for AttachmentPollTransport {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation: HarnessOperation::Observe,
-            kind: HarnessServiceResponseKind::Observations(HarnessObservationPage {
-                live: Vec::new(),
-                retention: None,
-                hydration_requests: Vec::new(),
-                inventory_page: None,
-                observations: if index == 0 {
-                    Vec::new()
-                } else {
-                    vec![HarnessObservation {
-                        observation_id: format!("poll-output-{index}"),
-                        session_id: self.owner.session_id.to_string(),
-                        generation: 1,
-                        native_correlations: Vec::new(),
-                        completeness: HarnessCompleteness::Complete,
-                        kind: HarnessObservationKind::Diagnostic {
-                            code: "native_output".into(),
-                            message: "UI receives native output".into(),
-                        },
-                    }]
-                },
-                next_after: Some(format!("poll-{}", index + 1)),
-                completeness: HarnessCompleteness::Complete,
-                status: HarnessExecutionStatus {
-                    connectivity: HarnessConnectivity::Connected,
-                    activity: HarnessActivity::Running,
-                    attention: HarnessAttention::None,
-                    continuation: HarnessContinuation::Available,
+            kind: HarnessServiceResponseKind::Observations {
+                response: HarnessObservationPage {
+                    live: Vec::new(),
+                    retention: None,
+                    hydration_requests: Vec::new(),
+                    inventory_page: None,
+                    observations: if index == 0 {
+                        Vec::new()
+                    } else {
+                        vec![HarnessObservation {
+                            observation_id: format!("poll-output-{index}"),
+                            session_id: self.owner.session_id.to_string(),
+                            generation: 1,
+                            native_correlations: Vec::new(),
+                            completeness: HarnessCompleteness::Complete,
+                            kind: HarnessObservationKind::Diagnostic {
+                                code: "native_output".into(),
+                                message: "UI receives native output".into(),
+                            },
+                        }]
+                    },
+                    next_after: Some(format!("poll-{}", index + 1)),
                     completeness: HarnessCompleteness::Complete,
+                    status: HarnessExecutionStatus {
+                        connectivity: HarnessConnectivity::Connected,
+                        activity: HarnessActivity::Running,
+                        attention: HarnessAttention::None,
+                        continuation: HarnessContinuation::Available,
+                        completeness: HarnessCompleteness::Complete,
+                    },
                 },
-            }),
+            },
         })
     }
 }
@@ -370,7 +380,7 @@ async fn prepared_observation_fixture() -> (
         daemon_id: "daemon".into(),
     };
     let mut opening = request();
-    let HarnessRequestKind::Open(open) = &mut opening.kind else {
+    let HarnessRequestKind::Open { request: open } = &mut opening.kind else {
         panic!("fixture")
     };
     open.session_id = session.id.to_string();
@@ -415,7 +425,9 @@ async fn prepared_observation_fixture() -> (
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: opening.request_id.clone(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared.clone()),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: prepared.clone(),
+                },
             },
         )
         .await
@@ -452,7 +464,9 @@ async fn check_prepared_observation_cursor() {
     let current = sessions.external_harness_state(&owner).await.unwrap();
     assert_eq!(
         current.target,
-        Some(HarnessSessionTarget::Confirmed(binding.clone()))
+        Some(HarnessSessionTarget::Confirmed {
+            session: binding.clone()
+        })
     );
     acknowledge_answer_and_interrupt(&sessions, &owner, &opening.instance, binding).await;
     assert_settlement_cursor(&sessions, &owner, &first).await;
@@ -537,7 +551,9 @@ async fn acknowledge_answer_and_interrupt(
         request_id: "answer".into(),
         instance: instance.clone(),
         kind: HarnessRequestKind::Respond {
-            target: HarnessSessionTarget::Confirmed(binding.clone()),
+            target: HarnessSessionTarget::Confirmed {
+                session: binding.clone(),
+            },
             response: HarnessResponse {
                 response_id: "answer".into(),
                 request_id: "native-question".into(),
@@ -554,11 +570,13 @@ async fn acknowledge_answer_and_interrupt(
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: "interrupt".into(),
         instance: instance.clone(),
-        kind: HarnessRequestKind::Interrupt(HarnessControlRequest {
-            target: HarnessSessionTarget::Confirmed(binding),
-            mutation_id: "interrupt".into(),
-            expected_submission_id: None,
-        }),
+        kind: HarnessRequestKind::Interrupt {
+            request: HarnessControlRequest {
+                target: HarnessSessionTarget::Confirmed { session: binding },
+                mutation_id: "interrupt".into(),
+                expected_submission_id: None,
+            },
+        },
     };
     for request in [&answer, &interrupt] {
         sessions
@@ -754,7 +772,7 @@ impl super::ManagedHarnessTransport for CursorResetTransport {
         Output = Result<HarnessServiceResponse, super::ManagedHarnessError>,
     > + Send {
         let result = (|| {
-            let HarnessRequestKind::Observe(observe) = &request.kind else {
+            let HarnessRequestKind::Observe { request: observe } = &request.kind else {
                 return Err(super::ManagedHarnessError::Unsupported);
             };
             let mut expected = self.expected_after.lock().unwrap();
@@ -763,9 +781,9 @@ impl super::ManagedHarnessTransport for CursorResetTransport {
                     schema_version: HARNESS_SCHEMA_VERSION,
                     request_id: request.request_id.clone(),
                     operation: HarnessOperation::Observe,
-                    kind: HarnessServiceResponseKind::Failure(
-                        bcode_harness_models::HarnessFailure::Uncertain,
-                    ),
+                    kind: HarnessServiceResponseKind::Failure {
+                        response: bcode_harness_models::HarnessFailure::Uncertain,
+                    },
                 });
             }
             let idle = HarnessExecutionStatus {
@@ -782,7 +800,7 @@ impl super::ManagedHarnessTransport for CursorResetTransport {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: request.request_id.clone(),
                 operation: HarnessOperation::Observe,
-                kind: HarnessServiceResponseKind::Observations(page),
+                kind: HarnessServiceResponseKind::Observations { response: page },
             })
         })();
         std::future::ready(result)

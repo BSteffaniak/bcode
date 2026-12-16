@@ -9,13 +9,12 @@ use crate::config::InstanceConfig;
 use crate::transport::{AcpServer, Launch};
 use crate::{AUTH_PROVIDER_ID, PLUGIN_ID};
 use bcode_harness_models::{
-    HARNESS_DISCOVER_CANDIDATES_OPERATION, HARNESS_PREPARE_CANDIDATE_OPERATION,
     HARNESS_SCHEMA_VERSION, HarnessAuthBinding, HarnessAuthCustody,
-    HarnessCandidateExecutableIdentity, HarnessCandidateReadiness, HarnessCandidatesRequest,
-    HarnessCandidatesResponse, HarnessCandidatesResponseKind, HarnessFailure,
-    HarnessInstallationCandidate, HarnessInstance, HarnessPrepareCandidateRequest,
-    HarnessPrepareCandidateResponse, HarnessPrepareCandidateResponseKind, HarnessPreparedCandidate,
-    MAX_HARNESS_CANDIDATES, MAX_HARNESS_WIRE_BYTES,
+    HarnessCandidateExecutableIdentity, HarnessCandidateReadiness, HarnessCandidatesResponse,
+    HarnessCandidatesResponseKind, HarnessFailure, HarnessInstallationCandidate, HarnessInstance,
+    HarnessPrepareCandidateRequest, HarnessPrepareCandidateResponse,
+    HarnessPrepareCandidateResponseKind, HarnessPreparedCandidate, MAX_HARNESS_CANDIDATES,
+    MAX_HARNESS_WIRE_BYTES,
 };
 use bcode_plugin_sdk::prelude::{NativeServiceContext, ServiceResponse};
 use bcode_provider_auth_models::managed::AuthReadiness;
@@ -141,7 +140,7 @@ fn executable_identity(
             .modified()
             .ok()
             .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-            .map(|value| value.as_nanos()),
+            .and_then(|value| u64::try_from(value.as_nanos()).ok()),
         file_key,
     }))
 }
@@ -159,7 +158,7 @@ fn inspect_account(launch: &Launch) -> HarnessCandidateReadiness {
             HarnessCandidateReadiness::ExistingNativeLogin
         }
         Ok(AuthReadiness::LoginRequired) => HarnessCandidateReadiness::LoginRequired,
-        Ok(AuthReadiness::Unknown | AuthReadiness::Blocked(_)) | Err(_) => {
+        Ok(AuthReadiness::Unknown | AuthReadiness::Blocked { .. }) | Err(_) => {
             HarnessCandidateReadiness::Unknown
         }
     }
@@ -260,7 +259,7 @@ fn prepare_from_discovery(
     })
 }
 
-/// Serve `bcode.harness.candidates/v1` (`discover_candidates` and `prepare_candidate`).
+/// Serve `harness-candidates/v1` (`discover_candidates` and `prepare_candidate`).
 pub fn candidates_service(context: &NativeServiceContext) -> ServiceResponse {
     if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
         return ServiceResponse::error("invalid_request", "Candidates request exceeds bounds");
@@ -269,8 +268,13 @@ pub fn candidates_service(context: &NativeServiceContext) -> ServiceResponse {
         return ServiceResponse::error("cancelled", "Candidates request cancelled");
     }
     match context.request.operation.as_str() {
-        HARNESS_DISCOVER_CANDIDATES_OPERATION => {
-            let Ok(request) = context.request.payload_json::<HarnessCandidatesRequest>() else {
+        operation
+            if operation
+                == bcode_harness_models::candidates_contract::OP_DISCOVER_CANDIDATES.as_str() =>
+        {
+            let Ok(request) =
+                bcode_harness_models::decode_discover_candidates_request(&context.request.payload)
+            else {
                 return ServiceResponse::error("invalid_request", "Invalid candidates request");
             };
             if request.validate().is_err() {
@@ -278,7 +282,7 @@ pub fn candidates_service(context: &NativeServiceContext) -> ServiceResponse {
             }
             let kind = match SearchEnvironment::trusted_host() {
                 Ok(env) => discover(&env),
-                Err(failure) => HarnessCandidatesResponseKind::Failure(failure),
+                Err(failure) => HarnessCandidatesResponseKind::Failure { response: failure },
             };
             let response = HarnessCandidatesResponse {
                 schema_version: HARNESS_SCHEMA_VERSION,
@@ -292,13 +296,15 @@ pub fn candidates_service(context: &NativeServiceContext) -> ServiceResponse {
                     "Candidates response failed validation",
                 );
             }
-            ServiceResponse::json(&response)
+            bcode_plugin_sdk::harness::harness_frame(&response)
                 .unwrap_or_else(|_| ServiceResponse::error("encode_failed", "Encoding failed"))
         }
-        HARNESS_PREPARE_CANDIDATE_OPERATION => {
-            let Ok(request) = context
-                .request
-                .payload_json::<HarnessPrepareCandidateRequest>()
+        operation
+            if operation
+                == bcode_harness_models::candidates_contract::OP_PREPARE_CANDIDATE.as_str() =>
+        {
+            let Ok(request) =
+                bcode_harness_models::decode_prepare_candidate_request(&context.request.payload)
             else {
                 return ServiceResponse::error("invalid_request", "Invalid prepare request");
             };
@@ -307,12 +313,14 @@ pub fn candidates_service(context: &NativeServiceContext) -> ServiceResponse {
             }
             let kind = match SearchEnvironment::trusted_host() {
                 Ok(env) => match prepare_from_discovery(&request, discover(&env)) {
-                    Ok(prepared) => {
-                        HarnessPrepareCandidateResponseKind::Prepared(Box::new(prepared))
+                    Ok(prepared) => HarnessPrepareCandidateResponseKind::Prepared {
+                        response: Box::new(prepared),
+                    },
+                    Err(failure) => {
+                        HarnessPrepareCandidateResponseKind::Failure { response: failure }
                     }
-                    Err(failure) => HarnessPrepareCandidateResponseKind::Failure(failure),
                 },
-                Err(failure) => HarnessPrepareCandidateResponseKind::Failure(failure),
+                Err(failure) => HarnessPrepareCandidateResponseKind::Failure { response: failure },
             };
             let response = HarnessPrepareCandidateResponse {
                 schema_version: HARNESS_SCHEMA_VERSION,
@@ -326,7 +334,7 @@ pub fn candidates_service(context: &NativeServiceContext) -> ServiceResponse {
                     "Prepare candidate response failed validation",
                 );
             }
-            ServiceResponse::json(&response)
+            bcode_plugin_sdk::harness::harness_frame(&response)
                 .unwrap_or_else(|_| ServiceResponse::error("encode_failed", "Encoding failed"))
         }
         _ => ServiceResponse::error("unsupported_operation", "Unsupported candidates operation"),

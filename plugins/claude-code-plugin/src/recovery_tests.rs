@@ -33,7 +33,9 @@ fn fixture() -> (HarnessInstance, HarnessOpenRequest, InstanceConfig) {
 fn release_requires_exact_retained_close_after_reap() {
     let (_, open, _) = fixture();
     let control = HarnessControlRequest {
-        target: HarnessSessionTarget::Confirmed(open.resume.unwrap()),
+        target: HarnessSessionTarget::Confirmed {
+            session: open.resume.unwrap(),
+        },
         mutation_id: "close-exact".into(),
         expected_submission_id: None,
     };
@@ -46,7 +48,7 @@ fn release_requires_exact_retained_close_after_reap() {
     changed.mutation_id = "other-close".into();
     assert!(validate_release(true, Some(&control), &changed).is_err());
     changed = control.clone();
-    let HarnessSessionTarget::Confirmed(binding) = &mut changed.target else {
+    let HarnessSessionTarget::Confirmed { session: binding } = &mut changed.target else {
         panic!()
     };
     binding.generation += 1;

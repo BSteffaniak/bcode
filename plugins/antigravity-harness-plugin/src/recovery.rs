@@ -1,4 +1,4 @@
-//! Optional `bcode.harness.recovery/v1` evidence: exact resume preflight and physical
+//! Optional `harness-recovery/v1` evidence: exact resume preflight and physical
 //! transport release. Never reconstructs release from a Close acknowledgement alone and never
 //! adopts a most-recent or unrelated native session.
 use crate::transport::AcpError;
@@ -28,7 +28,7 @@ impl AntigravityHarnessPlugin {
                 )
             },
             |response| {
-                ServiceResponse::json(&response).unwrap_or_else(|_| {
+                bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
                     ServiceResponse::error("invalid_response", "Recovery response encoding failed")
                 })
             },
@@ -42,8 +42,11 @@ impl AntigravityHarnessPlugin {
         if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
             return Err(AcpError::Bounds);
         }
-        let request: HarnessRecoveryRequest =
-            serde_json::from_slice(&context.request.payload).map_err(|_| AcpError::Protocol)?;
+        let request: HarnessRecoveryRequest = bcode_harness_models::decode_recovery_request(
+            &context.request.operation,
+            &context.request.payload,
+        )
+        .map_err(|_| AcpError::Protocol)?;
         if request.schema_version != HARNESS_RECOVERY_SCHEMA_VERSION
             || request.request_id.trim().is_empty()
             || request.request_id.len() > MAX_HARNESS_ID_BYTES
@@ -73,7 +76,7 @@ impl AntigravityHarnessPlugin {
                 if context.request.operation != "release_transport" {
                     return Err(AcpError::Protocol);
                 }
-                let HarnessSessionTarget::Confirmed(binding) = &control.target else {
+                let HarnessSessionTarget::Confirmed { session: binding } = &control.target else {
                     return Err(AcpError::Unsupported);
                 };
                 // Gather evidence under the lock; the bounded reap wait runs without it.

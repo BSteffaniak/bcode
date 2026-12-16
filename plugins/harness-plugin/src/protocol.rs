@@ -36,28 +36,30 @@ impl ManagedSessionRequest {
             .validate()
             .map_err(|_| "invalid harness request")?;
         let matches = match operation {
-            "start" => matches!(self.harness.kind, HarnessRequestKind::Open(_)),
+            "start" => matches!(self.harness.kind, HarnessRequestKind::Open { .. }),
             "inspect" => matches!(
                 self.harness.kind,
                 HarnessRequestKind::Inspect
-                    | HarnessRequestKind::Observe(_)
-                    | HarnessRequestKind::Reconcile(_)
+                    | HarnessRequestKind::Observe { .. }
+                    | HarnessRequestKind::Reconcile { .. }
             ),
             "followup" => matches!(self.harness.kind, HarnessRequestKind::Submit { .. }),
             "respond" => matches!(self.harness.kind, HarnessRequestKind::Respond { .. }),
-            "interrupt" => matches!(self.harness.kind, HarnessRequestKind::Interrupt(_)),
+            "interrupt" => matches!(self.harness.kind, HarnessRequestKind::Interrupt { .. }),
             _ => false,
         };
         if !matches || (operation != "start" && self.parent_session_id.is_some()) {
             return Err("managed operation mismatch");
         }
         let mutation_id = match &self.harness.kind {
-            HarnessRequestKind::Open(open) => Some(open.open_id.as_str()),
+            HarnessRequestKind::Open { request: open } => Some(open.open_id.as_str()),
             HarnessRequestKind::Submit { submission, .. } => {
                 Some(submission.submission_id.as_str())
             }
             HarnessRequestKind::Respond { response, .. } => Some(response.response_id.as_str()),
-            HarnessRequestKind::Interrupt(control) => Some(control.mutation_id.as_str()),
+            HarnessRequestKind::Interrupt { request: control } => {
+                Some(control.mutation_id.as_str())
+            }
             _ => None,
         };
         if mutation_id.is_some_and(|id| id != self.harness.request_id) {
@@ -129,7 +131,17 @@ mod tests {
             "instance_id":"instance", "plugin_id":"test.harness", "executable":"/explicit/harness", "config_namespace":"isolated",
             "auth":{"provider_id":"test.auth", "profile":"native", "credential_namespace":"isolated", "custody":"native_managed"}
         }, "kind":{"operation":operation}}, "parent_session_id":null, "assistance_destination_session_id":null});
-        request["harness"]["kind"]["request"] = body;
+        // Cases carrying one request record nest it under `request`; the others
+        // carry their fields beside the tag.
+        if matches!(operation, "submit" | "respond" | "auth_status") {
+            if let (Some(kind), Some(fields)) =
+                (request["harness"]["kind"].as_object_mut(), body.as_object())
+            {
+                kind.extend(fields.clone());
+            }
+        } else {
+            request["harness"]["kind"]["request"] = body;
+        }
         request
     }
 
@@ -164,7 +176,7 @@ mod tests {
         );
         response["assistance_destination_session_id"] = json!("parent");
         assert!(validated_payload("respond", response.clone()).is_ok());
-        response["harness"]["kind"]["request"]["response"]["generation"] = json!(1);
+        response["harness"]["kind"]["response"]["generation"] = json!(1);
         assert!(validated_payload("respond", response).is_err());
     }
 
@@ -178,8 +190,7 @@ mod tests {
             }}),
         );
         assert!(validated_payload("followup", followup.clone()).is_ok());
-        followup["harness"]["kind"]["request"]["submission"]["submission_id"] =
-            json!("replacement");
+        followup["harness"]["kind"]["submission"]["submission_id"] = json!("replacement");
         assert!(validated_payload("followup", followup).is_err());
         let control = request(
             "interrupt",
@@ -199,7 +210,7 @@ mod tests {
             "text":"First user input","placement":{"kind":"next_turn"}}}),
         );
         assert!(validated_payload("followup", call.clone()).is_ok());
-        call["harness"]["kind"]["request"]["submission"]["placement"] =
+        call["harness"]["kind"]["submission"]["placement"] =
             json!({"kind":"steer","expected_native_turn_id":"invented"});
         assert!(validated_payload("followup", call).is_err());
     }

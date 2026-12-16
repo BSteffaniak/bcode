@@ -166,14 +166,16 @@ mod tests {
     use bcode_harness_models::{HARNESS_SCHEMA_VERSION, HarnessSessionBinding};
 
     fn binding() -> HarnessSessionTarget {
-        HarnessSessionTarget::Confirmed(HarnessSessionBinding {
-            schema_version: HARNESS_SCHEMA_VERSION,
-            session_id: "session".into(),
-            instance_id: "instance".into(),
-            native_session_id: "native".into(),
-            native_version: "1".into(),
-            generation: 7,
-        })
+        HarnessSessionTarget::Confirmed {
+            session: HarnessSessionBinding {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                session_id: "session".into(),
+                instance_id: "instance".into(),
+                native_session_id: "native".into(),
+                native_version: "1".into(),
+                generation: 7,
+            },
+        }
     }
 
     #[test]

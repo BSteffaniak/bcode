@@ -74,11 +74,12 @@ fn validate_selected_attachment(
 ) -> Result<(), TuiError> {
     use bcode_harness_models::HarnessSessionTarget;
     let compatible = match (expected, actual) {
-        (HarnessSessionTarget::Prepared(prepared), HarnessSessionTarget::Confirmed(binding)) => {
-            expected
-                .validate_confirmation(&prepared.open_id, binding)
-                .is_ok()
-        }
+        (
+            HarnessSessionTarget::Prepared { session: prepared },
+            HarnessSessionTarget::Confirmed { session: binding },
+        ) => expected
+            .validate_confirmation(&prepared.open_id, binding)
+            .is_ok(),
         _ => expected == actual,
     };
     if !compatible {
@@ -466,7 +467,7 @@ impl TerminalShell {
             let mut flow = commands.auth_flow().await?;
             let result = Box::pin(self.run_managed_auth_handoff(&mut flow, interface)).await;
             let message = match result {
-                Ok((_, status)) => managed_auth_outcome(status.readiness),
+                Ok((_, status)) => managed_auth_outcome(&status.readiness),
                 Err(_) => {
                     "Native login outcome is unavailable; inspect /auth status before explicitly attempting login again. No automatic retry."
                 }
@@ -732,7 +733,7 @@ fn finish_screen<T, W: std::io::Write>(
 }
 
 const fn managed_auth_outcome(
-    readiness: bcode_provider_auth_models::managed::AuthReadiness,
+    readiness: &bcode_provider_auth_models::managed::AuthReadiness,
 ) -> &'static str {
     use bcode_provider_auth_models::managed::AuthReadiness;
     match readiness {
@@ -745,7 +746,7 @@ const fn managed_auth_outcome(
         AuthReadiness::Unknown => {
             "Native authentication readiness remains unknown. Child exit does not prove readiness; no automatic retry."
         }
-        AuthReadiness::Blocked(_) => {
+        AuthReadiness::Blocked { .. } => {
             "Native authentication is blocked. No account or billing fallback was selected."
         }
     }
@@ -949,14 +950,16 @@ mod tests {
     #[test]
     fn selected_attachment_rejects_replacement_identity_or_generation() {
         use bcode_harness_models::{HarnessPreparedSession, HarnessSessionTarget};
-        let expected = HarnessSessionTarget::Prepared(HarnessPreparedSession {
-            open_id: "open".into(),
-            session_id: "session".into(),
-            instance_id: "instance".into(),
-            generation: 1,
-            native_version: "verified-version".into(),
-            requested_native_session_id: None,
-        });
+        let expected = HarnessSessionTarget::Prepared {
+            session: HarnessPreparedSession {
+                open_id: "open".into(),
+                session_id: "session".into(),
+                instance_id: "instance".into(),
+                generation: 1,
+                native_version: "verified-version".into(),
+                requested_native_session_id: None,
+            },
+        };
         assert!(super::validate_selected_attachment(&expected, &expected).is_ok());
         for replacement in [
             HarnessPreparedSession {
@@ -979,7 +982,9 @@ mod tests {
             assert!(
                 super::validate_selected_attachment(
                     &expected,
-                    &HarnessSessionTarget::Prepared(replacement)
+                    &HarnessSessionTarget::Prepared {
+                        session: replacement
+                    }
                 )
                 .is_err()
             );
@@ -989,11 +994,13 @@ mod tests {
     #[test]
     fn native_child_exit_is_not_auth_readiness() {
         use bcode_provider_auth_models::managed::AuthReadiness;
-        assert!(super::managed_auth_outcome(AuthReadiness::Unknown).contains("unknown"));
+        assert!(super::managed_auth_outcome(&AuthReadiness::Unknown).contains("unknown"));
         assert!(
-            super::managed_auth_outcome(AuthReadiness::LoginRequired).contains("still requires")
+            super::managed_auth_outcome(&AuthReadiness::LoginRequired).contains("still requires")
         );
-        assert!(super::managed_auth_outcome(AuthReadiness::Ready).contains("observed by the host"));
+        assert!(
+            super::managed_auth_outcome(&AuthReadiness::Ready).contains("observed by the host")
+        );
     }
     use super::*;
     use bmux_keyboard::{KeyCode, KeyStroke};

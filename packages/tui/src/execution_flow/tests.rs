@@ -13,7 +13,7 @@ fn open_intent_preserves_workspace_identity_and_never_inherits_history() {
     assert_eq!(call.parent_session_id, None);
     assert_eq!(call.assistance_destination_session_id, None);
     assert_eq!(call.harness.instance, instance);
-    let bcode_harness_models::HarnessRequestKind::Open(open) = call.harness.kind else {
+    let bcode_harness_models::HarnessRequestKind::Open { request: open } = call.harness.kind else {
         panic!("expected open")
     };
     assert_eq!(open.session_id, session_id.to_string());

@@ -2,31 +2,10 @@
 //!
 //! Live updates are presentation hints only: they are never persisted, never part of the
 //! observation digest, and are superseded by the durable observation with the same identity.
+use crate::HarnessLiveUpdate;
 use crate::{HarnessContractError, MAX_HARNESS_LIVE_UPDATES, id, text};
 use serde::{Deserialize, Serialize};
 
-/// Which assistant stream a transient live update extends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessLiveStream {
-    /// Assistant display text, finalized by `HarnessObservationKind::Text`.
-    Text,
-    /// Readable reasoning text, finalized by `HarnessObservationKind::Reasoning`.
-    Reasoning,
-}
-
-/// One contiguous transient append to a native assistant segment.
-///
-/// `offset` is the UTF-8 byte offset of `text` within the segment's accumulated live text.
-/// Consumers must reject non-contiguous appends rather than guessing. The text is untrusted
-/// display content and grants no authority.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessLiveUpdate {
-    pub stream: HarnessLiveStream,
-    pub segment_id: String,
-    pub offset: u64,
-    pub text: String,
-}
 impl HarnessLiveUpdate {
     /// Validate bounded identity and text.
     /// # Errors
@@ -113,6 +92,7 @@ pub fn harness_stream_identity(generation: u64, segment_id: &str) -> HarnessStre
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HarnessLiveStream;
 
     #[test]
     fn identity_is_generation_scoped_and_matches_item_schemes() {

@@ -1,7 +1,7 @@
 //! Ephemeral loopback Streamable HTTP MCP bridge for host-authorized ordinary Bcode tools.
 //!
 //! Never calls back into the daemon synchronously: incoming MCP `tools/list` (when bound) and
-//! `tools/call` requests enqueue onto the bounded `bcode.harness.tool-queue/v1` queue, wait on a
+//! `tools/call` requests enqueue onto the bounded `harness-tool-queue/v1` queue, wait on a
 //! per-request condvar without holding plugin or queue locks, and return once the host completes
 //! or revokes the queue scope.
 //!

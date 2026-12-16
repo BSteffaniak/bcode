@@ -5961,9 +5961,9 @@ fn managed_plugin_interface(request: &AgentSkillPluginRequest) -> bool {
         | AgentSkillPluginRequest::InvokePluginService { interface_id, .. }
         | AgentSkillPluginRequest::InvokePluginServiceContextual { interface_id, .. } => {
             interface_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID
-                || interface_id == bcode_harness_models::HARNESS_INTERFACE_ID
-                || interface_id == bcode_harness_models::HARNESS_MODELS_INTERFACE_ID
-                || interface_id == bcode_harness_models::HARNESS_CANDIDATES_INTERFACE_ID
+                || interface_id == bcode_harness_models::contract::INTERFACE_ID.as_str()
+                || interface_id == bcode_harness_models::models_contract::INTERFACE_ID.as_str()
+                || interface_id == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
         }
         _ => false,
     }
@@ -6028,9 +6028,10 @@ async fn handle_managed_routed_request(
             AgentSkillPluginRequest::CallPluginService { interface_id, .. }
             | AgentSkillPluginRequest::InvokePluginService { interface_id, .. }
             | AgentSkillPluginRequest::InvokePluginServiceContextual { interface_id, .. } => {
-                interface_id == bcode_harness_models::HARNESS_INTERFACE_ID
-                    || interface_id == bcode_harness_models::HARNESS_MODELS_INTERFACE_ID
-                    || interface_id == bcode_harness_models::HARNESS_CANDIDATES_INTERFACE_ID
+                interface_id == bcode_harness_models::contract::INTERFACE_ID.as_str()
+                    || interface_id == bcode_harness_models::models_contract::INTERFACE_ID.as_str()
+                    || interface_id
+                        == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
             }
             _ => false,
         } =>
@@ -31388,11 +31389,11 @@ async fn optional_judgement_payload_resolution(
 
 fn managed_callback_route_refusal(route_id: &str) -> Option<ToolInvocationServiceResolution> {
     (route_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID
-        || route_id == bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID)
-        .then(|| ToolInvocationServiceResolution::Failed {
-            code: "managed_session_invocation_context_required".into(),
-            message: "managed sessions require the authenticated plugin callback".into(),
-        })
+        || route_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str())
+    .then(|| ToolInvocationServiceResolution::Failed {
+        code: "managed_session_invocation_context_required".into(),
+        message: "managed sessions require the authenticated plugin callback".into(),
+    })
 }
 
 struct ServerInputRouter<'a> {

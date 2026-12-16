@@ -190,11 +190,9 @@ impl PreparedNativeSetup {
             .validate_for(request, &self.native.instance.plugin_id)
             .map_err(|_| "invalid native setup correlation")?;
         match &response.kind {
-            bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared(prepared)
-                if prepared.as_ref() == &self.native =>
-            {
-                Ok(())
-            }
+            bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared {
+                response: prepared,
+            } if prepared.as_ref() == &self.native => Ok(()),
             _ => Err("native setup changed; prepare and review again"),
         }
     }
@@ -550,7 +548,7 @@ fn prepare_native_setup(
     {
         return invalid();
     }
-    let bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared(native) =
+    let bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared { response: native } =
         request.response.kind
     else {
         return ServiceResponse::error(

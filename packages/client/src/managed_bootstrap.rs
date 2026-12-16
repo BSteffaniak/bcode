@@ -278,7 +278,7 @@ impl ManagedSessionClient {
             .validate_for(&native)
             .map_err(|_| ClientError::Protocol("invalid selected start response".into()))?;
         // A native start failure is not a changed selection; say what the tool reported.
-        if let bcode_harness_models::HarnessModelsResponseKind::Failure(failure) =
+        if let bcode_harness_models::HarnessModelsResponseKind::Failure { response: failure } =
             &response.response.kind
         {
             return Err(ClientError::Protocol(native_start_failure(*failure).into()));
@@ -295,7 +295,7 @@ impl ManagedSessionClient {
             || response.selection.target.model.model_id != request.selection.model_id
             || matches!(
                 &response.response.kind,
-                bcode_harness_models::HarnessModelsResponseKind::Failure(_)
+                bcode_harness_models::HarnessModelsResponseKind::Failure { .. }
             )
         {
             return Err(ClientError::Protocol(
@@ -481,7 +481,7 @@ fn validate_native_setup(payload: &[u8]) -> Result<(), ClientError> {
         || !(request.adapter_configuration.is_null() || request.adapter_configuration.is_object())
         || !matches!(
             request.response.kind,
-            bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared(_)
+            bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared { .. }
         )
     {
         return Err(invalid());

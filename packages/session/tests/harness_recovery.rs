@@ -127,22 +127,26 @@ async fn confirmed(root: &std::path::Path, sessions: &SessionManager) -> Externa
         .unwrap();
     let open = request(
         "open",
-        HarnessRequestKind::Open(HarnessOpenRequest {
-            context: None,
-            open_id: "open".into(),
-            session_id: owner.session_id.to_string(),
-            generation: 1,
-            working_directory: root.to_str().unwrap().into(),
-            resume: None,
-            parent_assistance: None,
-            bridged_tools: Vec::new(),
-        }),
+        HarnessRequestKind::Open {
+            request: HarnessOpenRequest {
+                context: None,
+                open_id: "open".into(),
+                session_id: owner.session_id.to_string(),
+                generation: 1,
+                working_directory: root.to_str().unwrap().into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            },
+        },
     );
     deliver(
         sessions,
         &owner,
         &open,
-        HarnessServiceResponseKind::Opened(binding(&owner)),
+        HarnessServiceResponseKind::Opened {
+            response: binding(&owner),
+        },
     )
     .await;
     owner
@@ -150,7 +154,9 @@ async fn confirmed(root: &std::path::Path, sessions: &SessionManager) -> Externa
 
 fn control(owner: &ExternalHarnessOwner, mutation_id: &str) -> HarnessControlRequest {
     HarnessControlRequest {
-        target: HarnessSessionTarget::Confirmed(binding(owner)),
+        target: HarnessSessionTarget::Confirmed {
+            session: binding(owner),
+        },
         mutation_id: mutation_id.into(),
         expected_submission_id: None,
     }
@@ -182,11 +188,15 @@ async fn configuration_is_claimed_completed_and_retry_fenced() {
     let configure_request = |setting| {
         request(
             "configure-model",
-            HarnessRequestKind::Configure(HarnessConfigureRequest {
-                target: HarnessSessionTarget::Confirmed(binding(&owner)),
-                mutation_id: "configure-model".into(),
-                setting,
-            }),
+            HarnessRequestKind::Configure {
+                request: HarnessConfigureRequest {
+                    target: HarnessSessionTarget::Confirmed {
+                        session: binding(&owner),
+                    },
+                    mutation_id: "configure-model".into(),
+                    setting,
+                },
+            },
         )
     };
     let configure = configure_request(HarnessSessionSetting::Model {
@@ -221,7 +231,9 @@ async fn configuration_is_claimed_completed_and_retry_fenced() {
     let state = sessions.external_harness_state(&owner).await.unwrap();
     assert_eq!(
         state.target,
-        Some(HarnessSessionTarget::Confirmed(binding(&owner))),
+        Some(HarnessSessionTarget::Confirmed {
+            session: binding(&owner)
+        }),
         "configuration never rebinds the native identity"
     );
 }
@@ -242,7 +254,12 @@ async fn transport_release_requires_exact_acknowledged_close_and_ends_the_owner(
             .await
             .is_err()
     );
-    let close = request("close", HarnessRequestKind::Close(control(&owner, "close")));
+    let close = request(
+        "close",
+        HarnessRequestKind::Close {
+            request: control(&owner, "close"),
+        },
+    );
     deliver(
         &sessions,
         &owner,
@@ -289,7 +306,9 @@ async fn transport_release_requires_exact_acknowledged_close_and_ends_the_owner(
     );
     let interrupt = request(
         "late-interrupt",
-        HarnessRequestKind::Interrupt(control(&owner, "late-interrupt")),
+        HarnessRequestKind::Interrupt {
+            request: control(&owner, "late-interrupt"),
+        },
     );
     assert!(
         sessions
@@ -334,16 +353,18 @@ fn recovery_with(
         capabilities: capabilities(),
         resume_request: ExternalHarnessRequest::from_request(&request(
             recover_id,
-            HarnessRequestKind::Open(HarnessOpenRequest {
-                context: None,
-                open_id: recover_id.into(),
-                session_id: next.session_id.to_string(),
-                generation: next.generation,
-                working_directory: working_directory.into(),
-                resume: Some(resumed),
-                parent_assistance: None,
-                bridged_tools: Vec::new(),
-            }),
+            HarnessRequestKind::Open {
+                request: HarnessOpenRequest {
+                    context: None,
+                    open_id: recover_id.into(),
+                    session_id: next.session_id.to_string(),
+                    generation: next.generation,
+                    working_directory: working_directory.into(),
+                    resume: Some(resumed),
+                    parent_assistance: None,
+                    bridged_tools: Vec::new(),
+                },
+            },
         ))
         .unwrap(),
     }
@@ -388,7 +409,12 @@ async fn recovery_transfers_a_released_generation_exactly_once_to_a_new_daemon()
             .commit_external_harness_page(&owner, None, &empty_page(Some("gen-1-page")), Vec::new())
             .await
             .unwrap();
-        let close = request("close", HarnessRequestKind::Close(control(&owner, "close")));
+        let close = request(
+            "close",
+            HarnessRequestKind::Close {
+                request: control(&owner, "close"),
+            },
+        );
         deliver(
             &sessions,
             &owner,
@@ -484,11 +510,13 @@ async fn recovery_transfers_a_released_generation_exactly_once_to_a_new_daemon()
         &sessions,
         &next,
         &resume,
-        HarnessServiceResponseKind::Opened(resumed.clone()),
+        HarnessServiceResponseKind::Opened {
+            response: resumed.clone(),
+        },
     )
     .await;
     let state = sessions.external_harness_state(&next).await.unwrap();
-    let target = HarnessSessionTarget::Confirmed(resumed);
+    let target = HarnessSessionTarget::Confirmed { session: resumed };
     assert_eq!(state.target.as_ref(), Some(&target));
     // The previous owner's retained page is not a predecessor of the recovered connection:
     // the first observe carries no acknowledgment, and its page commits without one.
@@ -544,7 +572,9 @@ async fn close_and_release(
 ) {
     let close = request(
         close_id,
-        HarnessRequestKind::Close(control(owner, close_id)),
+        HarnessRequestKind::Close {
+            request: control(owner, close_id),
+        },
     );
     deliver(
         sessions,
@@ -587,10 +617,12 @@ async fn recover_and_resume(
         sessions,
         next,
         &resume,
-        HarnessServiceResponseKind::Opened(resumed.clone()),
+        HarnessServiceResponseKind::Opened {
+            response: resumed.clone(),
+        },
     )
     .await;
-    HarnessSessionTarget::Confirmed(resumed)
+    HarnessSessionTarget::Confirmed { session: resumed }
 }
 
 #[tokio::test]
@@ -760,7 +792,9 @@ async fn a_daemon_that_died_without_releasing_is_recovered_from_its_exact_tail()
         &sessions,
         &next,
         &resume,
-        HarnessServiceResponseKind::Opened(resumed.clone()),
+        HarnessServiceResponseKind::Opened {
+            response: resumed.clone(),
+        },
     )
     .await;
     let _guard = sessions
@@ -768,7 +802,10 @@ async fn a_daemon_that_died_without_releasing_is_recovered_from_its_exact_tail()
         .await
         .unwrap();
     let state = sessions.external_harness_state(&next).await.unwrap();
-    assert_eq!(state.target, Some(HarnessSessionTarget::Confirmed(resumed)));
+    assert_eq!(
+        state.target,
+        Some(HarnessSessionTarget::Confirmed { session: resumed })
+    );
     sessions
         .commit_external_harness_page(&next, None, &empty_page(None), Vec::new())
         .await

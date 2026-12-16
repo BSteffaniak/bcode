@@ -37,8 +37,8 @@ fn binding(i: &mut Inspector, v: &HarnessSessionBinding) -> Result {
 }
 fn target(i: &mut Inspector, v: &HarnessSessionTarget) -> Result {
     match v {
-        HarnessSessionTarget::Confirmed(v) => binding(i, v),
-        HarnessSessionTarget::Prepared(v) => {
+        HarnessSessionTarget::Confirmed { session: v } => binding(i, v),
+        HarnessSessionTarget::Prepared { session: v } => {
             i.nodes(1, 5)?;
             for text in [&v.open_id, &v.session_id, &v.instance_id, &v.native_version] {
                 i.text(text, 6)?;
@@ -415,14 +415,16 @@ mod selected_tests {
 
     #[test]
     fn selected_evidence_accounts_for_effective_model_spare_capacity() {
-        let target = HarnessSessionTarget::Prepared(bcode_harness_models::HarnessPreparedSession {
-            open_id: "open".into(),
-            session_id: "session".into(),
-            instance_id: "instance".into(),
-            generation: 1,
-            native_version: "version".into(),
-            requested_native_session_id: None,
-        });
+        let target = HarnessSessionTarget::Prepared {
+            session: bcode_harness_models::HarnessPreparedSession {
+                open_id: "open".into(),
+                session_id: "session".into(),
+                instance_id: "instance".into(),
+                generation: 1,
+                native_version: "version".into(),
+                requested_native_session_id: None,
+            },
+        };
         let mut evidence = bcode_harness_models::HarnessModelEvidence {
             requested_model_id: "requested-model".into(),
             effective_model_id: Some("effective-model".into()),

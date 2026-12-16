@@ -3716,14 +3716,16 @@ mod tests {
                     },
                 },
                 kind: HarnessRequestKind::Submit {
-                    target: HarnessSessionTarget::Prepared(HarnessPreparedSession {
-                        open_id: "open".into(),
-                        session_id: session_id.to_string(),
-                        instance_id: "native".into(),
-                        generation: 3,
-                        native_version: "1".into(),
-                        requested_native_session_id: None,
-                    }),
+                    target: HarnessSessionTarget::Prepared {
+                        session: HarnessPreparedSession {
+                            open_id: "open".into(),
+                            session_id: session_id.to_string(),
+                            instance_id: "native".into(),
+                            generation: 3,
+                            native_version: "1".into(),
+                            requested_native_session_id: None,
+                        },
+                    },
                     submission: HarnessSubmission {
                         submission_id: "original".into(),
                         attempt_id: "attempt-original".into(),
@@ -3766,7 +3768,7 @@ mod tests {
                 &mut next.kind
             {
                 submission.session_id = session_id.to_string();
-                if let HarnessSessionTarget::Prepared(prepared) = target {
+                if let HarnessSessionTarget::Prepared { session: prepared } = target {
                     prepared.session_id = session_id.to_string();
                 }
             }
@@ -3778,7 +3780,7 @@ mod tests {
             &mut overflow.kind
         {
             submission.session_id = overflow_session.to_string();
-            if let HarnessSessionTarget::Prepared(prepared) = target {
+            if let HarnessSessionTarget::Prepared { session: prepared } = target {
                 prepared.session_id = overflow_session.to_string();
             }
         }

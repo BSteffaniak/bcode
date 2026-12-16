@@ -77,7 +77,7 @@ fn retained_submission_and_steering_are_generation_fenced() {
     };
     assert_eq!(
         request(HarnessRequestKind::Submit {
-            target: HarnessSessionTarget::Confirmed(binding()),
+            target: HarnessSessionTarget::Confirmed { session: binding() },
             submission: submission.clone()
         })
         .validate(),
@@ -86,7 +86,7 @@ fn retained_submission_and_steering_are_generation_fenced() {
     submission.generation = 7;
     assert!(
         request(HarnessRequestKind::Submit {
-            target: HarnessSessionTarget::Confirmed(binding()),
+            target: HarnessSessionTarget::Confirmed { session: binding() },
             submission: submission.clone()
         })
         .validate()
@@ -102,30 +102,34 @@ fn retained_submission_and_steering_are_generation_fenced() {
 }
 #[test]
 fn native_result_does_not_imply_settlement_and_page_is_bounded() {
-    let request = request(HarnessRequestKind::Observe(HarnessObserveRequest {
-        retention: None,
-        target: HarnessSessionTarget::Confirmed(binding()),
-        after: None,
-        limit: 1,
-        wait_millis: 0,
-    }));
+    let request = request(HarnessRequestKind::Observe {
+        request: HarnessObserveRequest {
+            retention: None,
+            target: HarnessSessionTarget::Confirmed { session: binding() },
+            after: None,
+            limit: 1,
+            wait_millis: 0,
+        },
+    });
     let mut response = HarnessServiceResponse {
         schema_version: 1,
         request_id: "request".into(),
         operation: HarnessOperation::Observe,
-        kind: HarnessServiceResponseKind::Observations(HarnessObservationPage {
-            live: Vec::new(),
-            retention: None,
-            hydration_requests: Vec::new(),
-            inventory_page: None,
-            observations: vec![observation("one")],
-            next_after: Some("cursor".into()),
-            completeness: HarnessCompleteness::Partial,
-            status: status(),
-        }),
+        kind: HarnessServiceResponseKind::Observations {
+            response: HarnessObservationPage {
+                live: Vec::new(),
+                retention: None,
+                hydration_requests: Vec::new(),
+                inventory_page: None,
+                observations: vec![observation("one")],
+                next_after: Some("cursor".into()),
+                completeness: HarnessCompleteness::Partial,
+                status: status(),
+            },
+        },
     };
     assert!(response.validate_for(&request).is_ok());
-    if let HarnessServiceResponseKind::Observations(page) = &mut response.kind {
+    if let HarnessServiceResponseKind::Observations { response: page } = &mut response.kind {
         assert_eq!(page.status.activity, HarnessActivity::Running);
         page.observations.push(observation("two"));
     }
@@ -136,33 +140,37 @@ fn native_result_does_not_imply_settlement_and_page_is_bounded() {
 }
 #[test]
 fn stale_observation_and_duplicate_identity_are_rejected() {
-    let request = request(HarnessRequestKind::Observe(HarnessObserveRequest {
-        retention: None,
-        target: HarnessSessionTarget::Confirmed(binding()),
-        after: None,
-        limit: 2,
-        wait_millis: 0,
-    }));
+    let request = request(HarnessRequestKind::Observe {
+        request: HarnessObserveRequest {
+            retention: None,
+            target: HarnessSessionTarget::Confirmed { session: binding() },
+            after: None,
+            limit: 2,
+            wait_millis: 0,
+        },
+    });
     let mut response = HarnessServiceResponse {
         schema_version: 1,
         request_id: "request".into(),
         operation: HarnessOperation::Observe,
-        kind: HarnessServiceResponseKind::Observations(HarnessObservationPage {
-            live: Vec::new(),
-            retention: None,
-            hydration_requests: Vec::new(),
-            inventory_page: None,
-            observations: vec![observation("one"), observation("one")],
-            next_after: None,
-            completeness: HarnessCompleteness::Complete,
-            status: status(),
-        }),
+        kind: HarnessServiceResponseKind::Observations {
+            response: HarnessObservationPage {
+                live: Vec::new(),
+                retention: None,
+                hydration_requests: Vec::new(),
+                inventory_page: None,
+                observations: vec![observation("one"), observation("one")],
+                next_after: None,
+                completeness: HarnessCompleteness::Complete,
+                status: status(),
+            },
+        },
     };
     assert_eq!(
         response.validate_for(&request),
         Err(HarnessContractError::InvalidShape)
     );
-    if let HarnessServiceResponseKind::Observations(page) = &mut response.kind {
+    if let HarnessServiceResponseKind::Observations { response: page } = &mut response.kind {
         page.observations.pop();
         page.observations[0].generation = 6;
     }
@@ -173,19 +181,23 @@ fn stale_observation_and_duplicate_identity_are_rejected() {
 }
 #[test]
 fn uncertain_reconciliation_and_control_ack_are_not_settlement() {
-    let request = request(HarnessRequestKind::Reconcile(HarnessReconcileRequest {
-        session_id: "session".into(),
-        generation: 7,
-        open_id: None,
-        submission_id: Some("submission".into()),
-        attempt_id: Some("attempt".into()),
-        binding: Some(binding()),
-    }));
+    let request = request(HarnessRequestKind::Reconcile {
+        request: HarnessReconcileRequest {
+            session_id: "session".into(),
+            generation: 7,
+            open_id: None,
+            submission_id: Some("submission".into()),
+            attempt_id: Some("attempt".into()),
+            binding: Some(binding()),
+        },
+    });
     let response = HarnessServiceResponse {
         schema_version: 1,
         request_id: "request".into(),
         operation: HarnessOperation::Reconcile,
-        kind: HarnessServiceResponseKind::Reconciled(HarnessReconciliation::Uncertain),
+        kind: HarnessServiceResponseKind::Reconciled {
+            response: HarnessReconciliation::Uncertain,
+        },
     };
     assert!(response.validate_for(&request).is_ok());
     assert_eq!(
@@ -275,11 +287,15 @@ fn vendor_detail_and_native_correlations_are_bounded() {
 #[test]
 fn auth_inputs_use_existing_redacted_ephemeral_transport_contract() {
     use bcode_provider_auth_models::managed::AuthSensitiveInput;
-    let request = request(HarnessRequestKind::AuthContinue(HarnessAuthRequest {
-        flow_id: "flow".into(),
-        method_id: "native-login".into(),
-        input: Some(AuthSensitiveInput::new("prompt".into(), "SECRET-CALLBACK".into()).unwrap()),
-    }));
+    let request = request(HarnessRequestKind::AuthContinue {
+        request: HarnessAuthRequest {
+            flow_id: "flow".into(),
+            method_id: "native-login".into(),
+            input: Some(
+                AuthSensitiveInput::new("prompt".into(), "SECRET-CALLBACK".into()).unwrap(),
+            ),
+        },
+    });
     assert!(request.validate().is_ok());
     assert!(!format!("{request:?}").contains("SECRET-CALLBACK"));
     assert!(request.kind.operation().is_sensitive());
@@ -289,13 +305,15 @@ fn instance_and_native_binding_cannot_be_substituted() {
     let mut foreign = binding();
     foreign.instance_id = "other".into();
     assert_eq!(
-        request(HarnessRequestKind::Observe(HarnessObserveRequest {
-            retention: None,
-            target: HarnessSessionTarget::Confirmed(foreign),
-            after: None,
-            limit: 1,
-            wait_millis: 0
-        }))
+        request(HarnessRequestKind::Observe {
+            request: HarnessObserveRequest {
+                retention: None,
+                target: HarnessSessionTarget::Confirmed { session: foreign },
+                after: None,
+                limit: 1,
+                wait_millis: 0
+            }
+        })
         .validate(),
         Err(HarnessContractError::WrongOwner)
     );
@@ -335,7 +353,11 @@ fn absent_parent_assistance_decodes_without_enabling_a_grant() {
     }))
     .unwrap();
     assert!(open.parent_assistance.is_none());
-    assert!(request(HarnessRequestKind::Open(open)).validate().is_ok());
+    assert!(
+        request(HarnessRequestKind::Open { request: open })
+            .validate()
+            .is_ok()
+    );
 }
 
 #[test]
@@ -344,9 +366,11 @@ fn malformed_parent_assistance_fails_closed() {
     let grant = open.parent_assistance.as_ref().unwrap();
     // Shape validity is not an admission or authority assertion.
     assert!(
-        request(HarnessRequestKind::Open(open.clone()))
-            .validate()
-            .is_ok()
+        request(HarnessRequestKind::Open {
+            request: open.clone()
+        })
+        .validate()
+        .is_ok()
     );
     for field in ["admission_id", "child_session_id", "parent_session_id"] {
         for invalid in [
@@ -360,7 +384,10 @@ fn malformed_parent_assistance_fails_closed() {
             let mut invalid_open = open.clone();
             invalid_open.parent_assistance = Some(malformed);
             assert_eq!(
-                request(HarnessRequestKind::Open(invalid_open)).validate(),
+                request(HarnessRequestKind::Open {
+                    request: invalid_open
+                })
+                .validate(),
                 Err(HarnessContractError::InvalidIdentity)
             );
         }
@@ -371,7 +398,10 @@ fn malformed_parent_assistance_fails_closed() {
         let mut invalid_open = open.clone();
         invalid_open.parent_assistance = Some(serde_json::from_value(encoded).unwrap());
         assert_eq!(
-            request(HarnessRequestKind::Open(invalid_open)).validate(),
+            request(HarnessRequestKind::Open {
+                request: invalid_open
+            })
+            .validate(),
             Err(HarnessContractError::InvalidShape)
         );
     }
@@ -388,7 +418,10 @@ fn malformed_parent_assistance_fails_closed() {
             HarnessContractError::InvalidShape
         };
         assert_eq!(
-            request(HarnessRequestKind::Open(invalid_open)).validate(),
+            request(HarnessRequestKind::Open {
+                request: invalid_open
+            })
+            .validate(),
             Err(expected)
         );
     }
@@ -399,7 +432,10 @@ fn malformed_parent_assistance_fails_closed() {
         .unwrap()
         .parent_session_id = "child".into();
     assert_eq!(
-        request(HarnessRequestKind::Open(same_session)).validate(),
+        request(HarnessRequestKind::Open {
+            request: same_session
+        })
+        .validate(),
         Err(HarnessContractError::InvalidShape)
     );
     let mut missing_field = serde_json::to_value(grant).unwrap();
@@ -415,54 +451,58 @@ fn parent_assistance_must_match_exact_child_open_identity_and_generation() {
     let mut open = assistance_open();
     open.parent_assistance.as_mut().unwrap().child_session_id = "other-child".into();
     assert_eq!(
-        request(HarnessRequestKind::Open(open)).validate(),
+        request(HarnessRequestKind::Open { request: open }).validate(),
         Err(HarnessContractError::WrongOwner)
     );
     let mut open = assistance_open();
     open.parent_assistance.as_mut().unwrap().child_generation = 6;
     assert_eq!(
-        request(HarnessRequestKind::Open(open)).validate(),
+        request(HarnessRequestKind::Open { request: open }).validate(),
         Err(HarnessContractError::StaleGeneration)
     );
 }
 #[test]
 fn page_transferring_nothing_may_omit_retention_after_an_acknowledged_predecessor() {
     let digest = harness_observations_digest(&[observation("one")]).unwrap();
-    let request = request(HarnessRequestKind::Observe(HarnessObserveRequest {
-        retention: Some(HarnessRetentionContext {
-            connection_id: "connection".into(),
-            acknowledgment: Some(HarnessCanonicalAck {
-                page_id: "connection:1".into(),
-                canonical_revision: 9,
-                observations_digest: digest,
+    let request = request(HarnessRequestKind::Observe {
+        request: HarnessObserveRequest {
+            retention: Some(HarnessRetentionContext {
+                connection_id: "connection".into(),
+                acknowledgment: Some(HarnessCanonicalAck {
+                    page_id: "connection:1".into(),
+                    canonical_revision: 9,
+                    observations_digest: digest,
+                }),
+                hydration: Vec::new(),
             }),
-            hydration: Vec::new(),
-        }),
-        target: HarnessSessionTarget::Confirmed(binding()),
-        after: Some("one".into()),
-        limit: 4,
-        wait_millis: 0,
-    }));
+            target: HarnessSessionTarget::Confirmed { session: binding() },
+            after: Some("one".into()),
+            limit: 4,
+            wait_millis: 0,
+        },
+    });
     let page = |observations: Vec<HarnessObservation>, retention| HarnessServiceResponse {
         schema_version: 1,
         request_id: "request".into(),
         operation: HarnessOperation::Observe,
-        kind: HarnessServiceResponseKind::Observations(HarnessObservationPage {
-            live: Vec::new(),
-            retention,
-            hydration_requests: Vec::new(),
-            inventory_page: None,
-            next_after: observations.last().map(|item| item.observation_id.clone()),
-            observations,
-            completeness: HarnessCompleteness::Complete,
-            status: status(),
-        }),
+        kind: HarnessServiceResponseKind::Observations {
+            response: HarnessObservationPage {
+                live: Vec::new(),
+                retention,
+                hydration_requests: Vec::new(),
+                inventory_page: None,
+                next_after: observations.last().map(|item| item.observation_id.clone()),
+                observations,
+                completeness: HarnessCompleteness::Complete,
+                status: status(),
+            },
+        },
     };
     // An idle or live-only window transfers nothing and needs no acknowledgment.
     assert!(page(Vec::new(), None).validate_for(&request).is_ok());
     // Such a window keeps the canonical cursor by echoing the request's.
     let mut kept_cursor = page(Vec::new(), None);
-    if let HarnessServiceResponseKind::Observations(value) = &mut kept_cursor.kind {
+    if let HarnessServiceResponseKind::Observations { response: value } = &mut kept_cursor.kind {
         value.next_after = Some("one".into());
     }
     assert!(kept_cursor.validate_for(&request).is_ok());
@@ -484,7 +524,7 @@ fn page_transferring_nothing_may_omit_retention_after_an_acknowledged_predecesso
     );
     // A retained page carrying evidence must still advance the cursor.
     let mut stalled = page(two.clone(), Some(retained("connection", &two)));
-    if let HarnessServiceResponseKind::Observations(value) = &mut stalled.kind {
+    if let HarnessServiceResponseKind::Observations { response: value } = &mut stalled.kind {
         value.next_after = Some("one".into());
     }
     assert_eq!(
@@ -498,15 +538,16 @@ fn page_transferring_nothing_may_omit_retention_after_an_acknowledged_predecesso
 }
 
 #[test]
-fn open_context_is_optional_bounded_and_absent_from_the_wire_when_unset() {
+fn open_context_is_optional_bounded_and_null_on_the_wire_when_unset() {
     let mut open = assistance_open();
     open.parent_assistance = None;
     assert!(open.validate().is_ok());
-    assert!(
-        serde_json::to_value(&open)
-            .unwrap()
-            .get("context")
-            .is_none()
+    // BPDL serializes an absent optional as null rather than omitting it.
+    let wire = serde_json::to_value(&open).unwrap();
+    assert!(wire["context"].is_null());
+    assert_eq!(
+        serde_json::from_value::<HarnessOpenRequest>(wire).unwrap(),
+        open
     );
 
     open.context = Some(HarnessContext {

@@ -69,7 +69,7 @@ impl Store {
         request: &HarnessRequest,
     ) -> Result<Box<dyn Send + Sync>, ManagedHarnessError> {
         self.verify(owner)?;
-        if matches!(&request.kind, HarnessRequestKind::Open(open) if open.parent_assistance.is_some())
+        if matches!(&request.kind, HarnessRequestKind::Open { request: open } if open.parent_assistance.is_some())
             || matches!(&request.kind, HarnessRequestKind::Respond { response, .. }
                 if matches!(&response.value, HarnessResponseValue::Assistance { .. }))
         {
@@ -77,7 +77,7 @@ impl Store {
         }
         if matches!(
             &request.kind,
-            HarnessRequestKind::Interrupt(_) | HarnessRequestKind::Close(_)
+            HarnessRequestKind::Interrupt { .. } | HarnessRequestKind::Close { .. }
         ) {
             self.revocations.fetch_add(1, Ordering::SeqCst);
         }
@@ -105,16 +105,20 @@ impl Store {
             },
             binding: (!self.prepared).then(|| self.binding()),
             target: Some(if self.prepared {
-                HarnessSessionTarget::Prepared(HarnessPreparedSession {
-                    open_id: "retained-open".into(),
-                    session_id: self.owner.session_id.to_string(),
-                    instance_id: "instance".into(),
-                    generation: self.owner.generation,
-                    native_version: "1".into(),
-                    requested_native_session_id: None,
-                })
+                HarnessSessionTarget::Prepared {
+                    session: HarnessPreparedSession {
+                        open_id: "retained-open".into(),
+                        session_id: self.owner.session_id.to_string(),
+                        instance_id: "instance".into(),
+                        generation: self.owner.generation,
+                        native_version: "1".into(),
+                        requested_native_session_id: None,
+                    },
+                }
             } else {
-                HarnessSessionTarget::Confirmed(self.binding())
+                HarnessSessionTarget::Confirmed {
+                    session: self.binding(),
+                }
             }),
             capabilities: HarnessCapabilities {
                 model_switch: bcode_harness_models::HarnessCapability::unsupported(),
@@ -358,7 +362,7 @@ impl ManagedHarnessTransport for ObserveRetention {
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
         std::future::ready(()).await;
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let HarnessRequestKind::Observe(observe) = &request.kind else {
+        let HarnessRequestKind::Observe { request: observe } = &request.kind else {
             panic!("expected read-only observation");
         };
         assert_eq!(observe.retention.as_ref(), Some(&self.expected));
@@ -656,16 +660,20 @@ impl ManagedHarnessTransport for SteeringPlugin {
                     .lock()
                     .unwrap()
                     .push(submission.placement.clone());
-                HarnessServiceResponseKind::Receipt(HarnessReceipt {
-                    submission_id: submission.submission_id.clone(),
-                    attempt_id: submission.attempt_id.clone(),
-                    session_id: submission.session_id.clone(),
-                    generation: submission.generation,
-                    state: HarnessDeliveryState::NativeAccepted,
-                    native_request_id: Some("native-request".into()),
-                })
+                HarnessServiceResponseKind::Receipt {
+                    response: HarnessReceipt {
+                        submission_id: submission.submission_id.clone(),
+                        attempt_id: submission.attempt_id.clone(),
+                        session_id: submission.session_id.clone(),
+                        generation: submission.generation,
+                        state: HarnessDeliveryState::NativeAccepted,
+                        native_request_id: Some("native-request".into()),
+                    },
+                }
             }
-            _ => HarnessServiceResponseKind::Failure(HarnessFailure::Unsupported),
+            _ => HarnessServiceResponseKind::Failure {
+                response: HarnessFailure::Unsupported,
+            },
         };
         Ok(HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
@@ -707,10 +715,12 @@ async fn declared_steering_is_routed_and_the_plugin_enforces_its_constraint() {
             .unwrap();
         assert!(matches!(
             accepted.kind,
-            HarnessServiceResponseKind::Receipt(HarnessReceipt {
-                state: HarnessDeliveryState::NativeAccepted,
-                ..
-            })
+            HarnessServiceResponseKind::Receipt {
+                response: HarnessReceipt {
+                    state: HarnessDeliveryState::NativeAccepted,
+                    ..
+                }
+            }
         ));
         let mismatched = runtime
             .submit(&owner, steer(&owner, "stale-steer", "turn-6"))
@@ -718,7 +728,9 @@ async fn declared_steering_is_routed_and_the_plugin_enforces_its_constraint() {
             .unwrap();
         assert!(matches!(
             mismatched.kind,
-            HarnessServiceResponseKind::Failure(HarnessFailure::Unsupported)
+            HarnessServiceResponseKind::Failure {
+                response: HarnessFailure::Unsupported
+            }
         ));
         assert_eq!(plugin.delivered.lock().unwrap().len(), 1);
     }
@@ -735,7 +747,9 @@ async fn declared_steering_is_routed_and_the_plugin_enforces_its_constraint() {
         .unwrap();
     assert!(matches!(
         refused.kind,
-        HarnessServiceResponseKind::Failure(HarnessFailure::Unsupported)
+        HarnessServiceResponseKind::Failure {
+            response: HarnessFailure::Unsupported
+        }
     ));
     assert!(plugin.delivered.lock().unwrap().is_empty());
 }
@@ -841,14 +855,16 @@ impl ManagedHarnessTransport for SelectedAck {
             request_id: request.request_id.clone(),
             instance_id: request.instance.instance_id.clone(),
             kind: HarnessModelsResponseKind::Selected {
-                target: HarnessSessionTarget::Prepared(HarnessPreparedSession {
-                    open_id: open.open_id.clone(),
-                    session_id: open.session_id.clone(),
-                    instance_id: request.instance.instance_id.clone(),
-                    generation: open.generation,
-                    native_version: "1".into(),
-                    requested_native_session_id: None,
-                }),
+                target: HarnessSessionTarget::Prepared {
+                    session: HarnessPreparedSession {
+                        open_id: open.open_id.clone(),
+                        session_id: open.session_id.clone(),
+                        instance_id: request.instance.instance_id.clone(),
+                        generation: open.generation,
+                        native_version: "1".into(),
+                        requested_native_session_id: None,
+                    },
+                },
                 evidence: HarnessModelEvidence {
                     requested_model_id: selection.model_id.clone(),
                     effective_model_id: None,

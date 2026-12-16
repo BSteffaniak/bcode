@@ -125,7 +125,7 @@ fn retained_ids_parent_and_working_directory_build_existing_start() {
     assert_eq!(call.parent_session_id, Some(parent.to_string()));
     assert!(call.assistance_destination_session_id.is_none());
     assert_eq!(call.harness.request_id, "retained-open");
-    let HarnessRequestKind::Open(open) = &call.harness.kind else {
+    let HarnessRequestKind::Open { request: open } = &call.harness.kind else {
         panic!("expected open");
     };
     assert_eq!(open.open_id, call.harness.request_id);
@@ -148,7 +148,7 @@ fn retained_ids_parent_and_working_directory_build_existing_start() {
 fn generated_ids_are_exact_and_never_resume_or_self_parent() {
     let mut options = options(&["test", "open", "--default-instance"]);
     let call = options.build_call(instance()).unwrap();
-    let HarnessRequestKind::Open(open) = &call.harness.kind else {
+    let HarnessRequestKind::Open { request: open } = &call.harness.kind else {
         panic!("expected open");
     };
     assert_eq!(open.open_id, call.harness.request_id);

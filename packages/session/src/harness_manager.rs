@@ -640,7 +640,9 @@ impl SessionManager {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation: request.kind.operation(),
-            kind: HarnessServiceResponseKind::Failure(HarnessFailure::Uncertain),
+            kind: HarnessServiceResponseKind::Failure {
+                response: HarnessFailure::Uncertain,
+            },
         };
         self.complete_external_harness_request(owner, request, &response)
             .await

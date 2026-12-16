@@ -40,16 +40,18 @@ env = "BCODE_MANAGED_CATALOG_OPEN_UNSET_CREDENTIAL_714B"
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: "retained-open".into(),
             instance: snapshot(owner).instance,
-            kind: HarnessRequestKind::Open(bcode_harness_models::HarnessOpenRequest {
-                context: None,
-                open_id: "retained-open".into(),
-                session_id: owner.to_string(),
-                generation: 1,
-                working_directory: directory.path().to_str().unwrap().into(),
-                resume: None,
-                parent_assistance: None,
-                bridged_tools: Vec::new(),
-            }),
+            kind: HarnessRequestKind::Open {
+                request: bcode_harness_models::HarnessOpenRequest {
+                    context: None,
+                    open_id: "retained-open".into(),
+                    session_id: owner.to_string(),
+                    generation: 1,
+                    working_directory: directory.path().to_str().unwrap().into(),
+                    resume: None,
+                    parent_assistance: None,
+                    bridged_tools: Vec::new(),
+                },
+            },
         },
         parent_session_id: None,
         assistance_destination_session_id: None,
@@ -448,8 +450,8 @@ fn managed_response(
                     assert_eq!(operation, ManagedSessionOperation::Followup);
                     assert_eq!(submission.session_id, owner.to_string());
                     assert_eq!(submission.text, "input while receive pending");
-                    bcode_harness_models::HarnessServiceResponseKind::Receipt(
-                        bcode_harness_models::HarnessReceipt {
+                    bcode_harness_models::HarnessServiceResponseKind::Receipt {
+                        response: bcode_harness_models::HarnessReceipt {
                             submission_id: submission.submission_id.clone(),
                             attempt_id: submission.attempt_id.clone(),
                             session_id: submission.session_id.clone(),
@@ -457,9 +459,9 @@ fn managed_response(
                             state: bcode_harness_models::HarnessDeliveryState::Accepted,
                             native_request_id: None,
                         },
-                    )
+                    }
                 }
-                HarnessRequestKind::Interrupt(control) => {
+                HarnessRequestKind::Interrupt { request: control } => {
                     assert_eq!(operation, ManagedSessionOperation::Interrupt);
                     bcode_harness_models::HarnessServiceResponseKind::Acknowledged {
                         mutation_id: control.mutation_id.clone(),

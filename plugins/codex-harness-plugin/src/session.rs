@@ -156,7 +156,7 @@ impl CodexSession {
     /// Open with optional model selection and host-supplied bridged tool advertisements.
     ///
     /// Advertisements carry zero execution authority; bridged tool calls remain inert until
-    /// the host binds `bcode.harness.tool-queue/v1` for this session and generation.
+    /// the host binds `harness-tool-queue/v1` for this session and generation.
     ///
     /// # Errors
     /// Same as [`Self::open_with_model`]; oversized advertisement lists are rejected before launch.

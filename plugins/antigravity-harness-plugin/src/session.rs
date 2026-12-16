@@ -1,6 +1,6 @@
 //! Antigravity ACP session state machine.
 //!
-//! Translates `bcode.harness/v3` operations onto a single `agy acp --stdio --disable-telemetry`
+//! Translates `harness/v1` operations onto a single `agy acp --stdio --disable-telemetry`
 //! process bound to one confirmed ACP `sessionId`.
 use crate::display::{
     Display, bounded_id, extract_chunk_text, format_permission_preview, native_tool_name,

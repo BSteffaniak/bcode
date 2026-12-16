@@ -563,7 +563,7 @@ impl PluginManifest {
         // Native harnesses produce tool units too: the native agent's own tools.
         let provides_tools = self.services.iter().any(|service| {
             service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
-                || service.interface_id.starts_with("bcode.harness/")
+                || service.interface_id == bcode_harness_models::contract::INTERFACE_ID.as_str()
         });
         self.presentation.effective(&self.id, provides_tools)
     }

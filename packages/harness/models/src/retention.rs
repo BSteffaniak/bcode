@@ -1,36 +1,16 @@
 //! Read-only canonical retention handoff. Acknowledgment transfers storage responsibility,
 //! never execution authority or proof that pending work/notifications have completed.
 use crate::{
+    HarnessCanonicalAck, HarnessHydrationReply, HarnessHydrationRequest,
+    HarnessHydrationResolution, HarnessInventoryPage, HarnessNativeReference,
+    HarnessNativeReferenceKind, HarnessRetentionContext, HarnessRetentionPage,
+};
+use crate::{
     HarnessContractError, HarnessObservation, MAX_HARNESS_ITEMS, MAX_HARNESS_WIRE_BYTES, id, wire,
 };
-use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 
-/// Native correlation namespace, scoped by the enclosing session binding/generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessNativeReferenceKind {
-    /// Native turn.
-    Turn,
-    /// Native item; optionally turn-scoped when the protocol supplies that scope.
-    Item,
-    /// Native managed process.
-    Process,
-    /// Native delegated agent.
-    Agent,
-}
-/// Genuine native reference; never an adapter-created execution identity.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessNativeReference {
-    /// Native identity namespace.
-    pub kind: HarnessNativeReferenceKind,
-    /// Native identity in that namespace.
-    pub native_id: String,
-    /// Turn discriminator when native item identities are turn-scoped.
-    pub native_turn_id: Option<String>,
-}
 impl HarnessNativeReference {
     /// Match normalized evidence in this native namespace, never adapter IDs.
     ///
@@ -100,17 +80,6 @@ impl HarnessNativeReference {
         Ok(())
     }
 }
-/// Exact delivered page retained by the adapter until post-commit acknowledgment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessRetentionPage {
-    /// Ephemeral adapter connection identity, not a native turn.
-    pub connection_id: String,
-    /// Stable retryable delivered-page identity.
-    pub page_id: String,
-    /// SHA-256 of the ordered observations encoded by `harness_observations_digest`.
-    pub observations_digest: String,
-}
 impl HarnessRetentionPage {
     /// Validate page identities and digest encoding.
     /// # Errors
@@ -120,17 +89,6 @@ impl HarnessRetentionPage {
         id(&self.page_id)?;
         digest_shape(&self.observations_digest)
     }
-}
-/// Authenticated host assertion of canonical recording, not cryptographic attestation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessCanonicalAck {
-    /// Exact adapter page recorded by the host.
-    pub page_id: String,
-    /// Canonical committed revision containing the exact observations.
-    pub canonical_revision: u64,
-    /// Exact ordered-observation digest from the retained page.
-    pub observations_digest: String,
 }
 impl HarnessCanonicalAck {
     /// Validate structural shape; adapters separately compare the retained connection/page.
@@ -142,15 +100,6 @@ impl HarnessCanonicalAck {
         digest_shape(&self.observations_digest)
     }
 }
-/// Adapter request for bounded canonical native-correlation hydration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessHydrationRequest {
-    /// Connection-local stable lookup identity.
-    pub request_id: String,
-    /// Exact native correlation to resolve in the enclosing target only.
-    pub reference: HarnessNativeReference,
-}
 impl HarnessHydrationRequest {
     /// Validate read-only lookup shape.
     /// # Errors
@@ -159,33 +108,6 @@ impl HarnessHydrationRequest {
         id(&self.request_id)?;
         self.reference.validate()
     }
-}
-/// Bounded result of a canonical lookup. Absence is not lifecycle completion.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "resolution", rename_all = "snake_case", deny_unknown_fields)]
-pub enum HarnessHydrationResolution {
-    /// Canonical correlated observations, including native acceptance when needed.
-    Found {
-        /// Ordered canonical evidence; never an invented reconstructed outcome.
-        observations: Vec<HarnessObservation>,
-    },
-    /// No matching canonical evidence at the supplied revision.
-    Absent,
-    /// Bounded authoritative lookup was unavailable; do not silently create a new identity.
-    Unavailable,
-}
-/// Read-only host reply, correlated to a specific outstanding adapter request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessHydrationReply {
-    /// Outstanding connection-local request identity.
-    pub request_id: String,
-    /// Must equal the outstanding native reference.
-    pub reference: HarnessNativeReference,
-    /// Canonical revision at which lookup was performed.
-    pub canonical_revision: u64,
-    /// Canonical evidence or explicit incomplete lookup result.
-    pub resolution: HarnessHydrationResolution,
 }
 impl HarnessHydrationReply {
     /// Validate bounded evidence and target scope; semantic association remains host-owned.
@@ -223,19 +145,6 @@ impl HarnessHydrationReply {
         wire(self, MAX_HARNESS_WIRE_BYTES)
     }
 }
-/// Optional host-supplied retention context for one exact observe target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessRetentionContext {
-    /// Exact adapter connection; host restart cannot adopt another transport.
-    pub connection_id: String,
-    /// Only supplied after canonical commit of the exact delivered page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acknowledgment: Option<HarnessCanonicalAck>,
-    /// Bounded replies to outstanding canonical lookup requests.
-    #[serde(default)]
-    pub hydration: Vec<HarnessHydrationReply>,
-}
 impl HarnessRetentionContext {
     /// Validate target-scoped read-only evidence.
     /// # Errors
@@ -268,26 +177,6 @@ impl HarnessRetentionContext {
         }
         wire(self, MAX_HARNESS_WIRE_BYTES)
     }
-}
-/// Native inventory consistency. Traversal completion is not comprehensive coverage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessInventoryConsistency {
-    /// Each native page reads a changing inventory independently.
-    NonAtomic,
-}
-/// Progress of one bounded positive-evidence inventory traversal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessInventoryPage {
-    /// Adapter-owned scan identity, not a native snapshot token.
-    pub scan_id: String,
-    /// Zero-based page ordinal in this traversal.
-    pub page_index: u64,
-    /// Opaque native continuation cursor; absent means traversal ended only.
-    pub next_cursor: Option<String>,
-    /// Explicit native consistency semantics.
-    pub consistency: HarnessInventoryConsistency,
 }
 impl HarnessInventoryPage {
     /// Validate bounded scan/cursor shape.
@@ -374,5 +263,21 @@ const fn revision(revision: u64) -> Result<(), HarnessContractError> {
         Err(HarnessContractError::InvalidShape)
     } else {
         Ok(())
+    }
+}
+
+impl PartialOrd for HarnessNativeReference {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HarnessNativeReference {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.kind, &self.native_id, &self.native_turn_id).cmp(&(
+            other.kind,
+            &other.native_id,
+            &other.native_turn_id,
+        ))
     }
 }

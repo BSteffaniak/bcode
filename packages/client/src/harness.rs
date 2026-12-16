@@ -278,12 +278,12 @@ fn command_submission_placement(
 
 fn response_command_text(response: &HarnessServiceResponse) -> Result<String, ClientError> {
     let body = match &response.kind {
-        HarnessServiceResponseKind::Failure(failure) => {
+        HarnessServiceResponseKind::Failure { response: failure } => {
             return Ok(format!(
                 "Native response not accepted: {failure:?}. No automatic replay."
             ));
         }
-        HarnessServiceResponseKind::Receipt(receipt) => format!(
+        HarnessServiceResponseKind::Receipt { response: receipt } => format!(
             "Native response delivery {:?}. Not settlement; no automatic replay.",
             receipt.state
         ),
@@ -428,7 +428,7 @@ impl BcodeClient {
         response
             .validate()
             .map_err(|_| ClientError::Protocol("invalid managed recovery response".into()))?;
-        if let HarnessServiceResponseKind::Opened(binding) = &response.kind
+        if let HarnessServiceResponseKind::Opened { response: binding } = &response.kind
             && (binding.session_id != request.session_id.to_string()
                 || binding.instance_id != request.instance_id
                 || binding.generation <= request.expected_generation)
@@ -584,7 +584,10 @@ impl BcodeClient {
                 },
             )
             .await?;
-        let HarnessServiceResponseKind::Inspection(inspection) = inspection.kind else {
+        let HarnessServiceResponseKind::Inspection {
+            response: inspection,
+        } = inspection.kind
+        else {
             return Err(ClientError::UnexpectedResponse);
         };
         let capability = match &value {
@@ -718,7 +721,7 @@ impl BcodeClient {
     ) -> Result<Option<String>, ClientError> {
         if matches!(
             snapshot.target,
-            bcode_harness_models::HarnessSessionTarget::Prepared(_)
+            bcode_harness_models::HarnessSessionTarget::Prepared { .. }
         ) {
             return Ok(Some("Steering requires a confirmed native session".into()));
         }
@@ -738,7 +741,10 @@ impl BcodeClient {
                 },
             )
             .await?;
-        let HarnessServiceResponseKind::Inspection(inspection) = &inspected.kind else {
+        let HarnessServiceResponseKind::Inspection {
+            response: inspection,
+        } = &inspected.kind
+        else {
             return Ok(Some(
                 "Could not confirm this harness can steer a running turn".into(),
             ));
@@ -838,7 +844,7 @@ impl BcodeClient {
             return Ok("No managed native target is recorded".into());
         };
         let detail = match snapshot.target {
-            bcode_harness_models::HarnessSessionTarget::Prepared(prepared) => format!(
+            bcode_harness_models::HarnessSessionTarget::Prepared { session: prepared } => format!(
                 "Prepared · generation {} · open {} · requested native selection {} (unconfirmed). Not created/resumed/settled. First input: /native send {} <submission-id> <attempt-id> <text>. Existing live transport only; no automatic recreation.",
                 prepared.generation,
                 prepared.open_id,
@@ -848,7 +854,7 @@ impl BcodeClient {
                     .unwrap_or("new conversation"),
                 prepared.generation
             ),
-            bcode_harness_models::HarnessSessionTarget::Confirmed(binding) => format!(
+            bcode_harness_models::HarnessSessionTarget::Confirmed { session: binding } => format!(
                 "Native identity confirmed: {} · generation {}. Confirmation is not settlement or assignment completion.",
                 binding.native_session_id, binding.generation
             ),
@@ -965,11 +971,11 @@ impl BcodeClient {
                     )
                     .await?;
                 match response.kind {
-                    HarnessServiceResponseKind::Receipt(receipt) => Ok(format!(
+                    HarnessServiceResponseKind::Receipt { response: receipt } => Ok(format!(
                         "Native submission delivery {:?}. Not assignment completion; no automatic replay.",
                         receipt.state
                     )),
-                    HarnessServiceResponseKind::Failure(failure) => Ok(format!(
+                    HarnessServiceResponseKind::Failure { response: failure } => Ok(format!(
                         "Native submission not accepted: {failure:?}. No automatic replay."
                     )),
                     _ => Err(ClientError::UnexpectedResponse),
@@ -1246,14 +1252,16 @@ mod tests {
                     custody: HarnessAuthCustody::NativeManaged,
                 },
             },
-            target: HarnessSessionTarget::Prepared(HarnessPreparedSession {
-                open_id: "open".into(),
-                session_id: session_id.to_string(),
-                instance_id: "instance".into(),
-                generation: 3,
-                native_version: "1.0".into(),
-                requested_native_session_id: Some("requested-only".into()),
-            }),
+            target: HarnessSessionTarget::Prepared {
+                session: HarnessPreparedSession {
+                    open_id: "open".into(),
+                    session_id: session_id.to_string(),
+                    instance_id: "instance".into(),
+                    generation: 3,
+                    native_version: "1.0".into(),
+                    requested_native_session_id: Some("requested-only".into()),
+                },
+            },
         }
     }
 
@@ -1267,7 +1275,7 @@ mod tests {
         assert_eq!(decoded, snapshot);
         assert!(matches!(
             decoded.target,
-            bcode_harness_models::HarnessSessionTarget::Prepared(_)
+            bcode_harness_models::HarnessSessionTarget::Prepared { .. }
         ));
         assert!(decode_target_snapshot(&json, SessionId::new()).is_err());
         assert!(decode_target_snapshot("{\"record\":{}}", snapshot.session_id).is_err());

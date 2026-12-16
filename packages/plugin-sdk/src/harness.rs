@@ -1,6 +1,6 @@
 //! Typed harness service adapter for native plugins.
 //!
-//! Plugins declare `bcode.harness/v3` in their ordinary manifest `services` list.
+//! Plugins declare `harness/v1` in their ordinary manifest `services` list.
 //! Registration uses that existing manifest boundary, not a new native ABI callback.
 //! The host remains responsible for admission, credential delivery and ownership fencing.
 
@@ -24,27 +24,43 @@ pub trait HarnessService {
 /// Decode one bounded invocation and validate operation and plugin ownership before dispatch.
 ///
 /// # Errors
-/// Returns secret-safe contract errors for oversize/invalid JSON, operation mismatch,
-/// invalid identities, unsupported versions or a request claiming another plugin owner.
+/// Returns secret-safe contract errors for an oversize or malformed frame, operation
+/// mismatch, invalid identities, unsupported versions or a request claiming another plugin
+/// owner.
 pub fn decode_harness_request(
     context: &NativeServiceContext,
 ) -> Result<HarnessRequest, HarnessContractError> {
-    if context.request.interface_id != HARNESS_INTERFACE_ID {
+    if context.request.interface_id != contract::INTERFACE_ID.as_str() {
         return Err(HarnessContractError::UnsupportedVersion);
     }
-    if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
-        return Err(HarnessContractError::BoundsExceeded);
-    }
-    let request: HarnessRequest = serde_json::from_slice(&context.request.payload)
-        .map_err(|_| HarnessContractError::InvalidShape)?;
-    request.validate()?;
+    let request = bcode_harness_models::decode_harness_request(
+        &context.request.operation,
+        &context.request.payload,
+    )?;
     if request.instance.plugin_id != context.plugin_id {
         return Err(HarnessContractError::WrongOwner);
     }
-    if request.kind.operation().as_str() != context.request.operation {
-        return Err(HarnessContractError::OperationMismatch);
-    }
     Ok(request)
+}
+
+/// The service response carrying `response`, an answer of any harness contract, as its
+/// checked response frame.
+///
+/// # Errors
+///
+/// Returns an error when the response cannot be encoded.
+pub fn harness_frame<T: serde::Serialize>(
+    response: &T,
+) -> Result<ServiceResponse, HarnessContractError> {
+    encode_response_frame(response).map(ServiceResponse::ok)
+}
+
+/// Answer a harness invocation with `response`'s checked response frame.
+#[must_use]
+pub fn harness_response(response: &HarnessServiceResponse) -> ServiceResponse {
+    harness_frame(response).unwrap_or_else(|_| {
+        ServiceResponse::error("harness.encode", "harness response encoding failed")
+    })
 }
 
 /// Dispatch a typed bounded harness request through an ordinary native service hook.
@@ -73,9 +89,7 @@ pub fn dispatch_harness(
             "invalid harness response contract",
         );
     }
-    ServiceResponse::json(&response).unwrap_or_else(|_| {
-        ServiceResponse::error("harness.encode", "harness response encoding failed")
-    })
+    harness_response(&response)
 }
 
 #[cfg(test)]
@@ -102,9 +116,9 @@ mod tests {
         NativeServiceContext {
             plugin_id: "plugin".into(),
             request: crate::ServiceRequest {
-                interface_id: HARNESS_INTERFACE_ID.into(),
+                interface_id: contract::INTERFACE_ID.as_str().into(),
                 operation: "inspect".into(),
-                payload: serde_json::to_vec(&request).unwrap(),
+                payload: encode_harness_request(&request).unwrap(),
             },
             config: crate::PluginConfigContext::default(),
             events: crate::ServiceEventEmitter::default(),
@@ -125,7 +139,9 @@ mod tests {
                     schema_version: HARNESS_SCHEMA_VERSION,
                     request_id: request.request_id.clone(),
                     operation: request.kind.operation(),
-                    kind: HarnessServiceResponseKind::Failure(HarnessFailure::Unsupported),
+                    kind: HarnessServiceResponseKind::Failure {
+                        response: HarnessFailure::Unsupported,
+                    },
                 }
             }
         }

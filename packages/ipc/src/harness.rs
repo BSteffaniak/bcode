@@ -2,7 +2,7 @@
 use bcode_harness_models::{HarnessRequest, HarnessRequestKind, MAX_HARNESS_WIRE_BYTES};
 use serde::{Deserialize, Serialize};
 
-/// Host application interface. Native plugins use `bcode.harness/v3` instead.
+/// Host application interface. Native plugins use `harness/v1` instead.
 pub const MANAGED_SESSION_INTERFACE_ID: &str = "bcode.managed-session/v1";
 /// Application envelope version.
 pub const MANAGED_SESSION_VERSION: u16 = 1;
@@ -127,10 +127,10 @@ mod configure_tests {
                 schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                 request_id: request_id.into(),
                 instance,
-                kind: HarnessRequestKind::Configure(
-                    bcode_harness_models::HarnessConfigureRequest {
-                        target: bcode_harness_models::HarnessSessionTarget::Confirmed(
-                            bcode_harness_models::HarnessSessionBinding {
+                kind: HarnessRequestKind::Configure {
+                    request: bcode_harness_models::HarnessConfigureRequest {
+                        target: bcode_harness_models::HarnessSessionTarget::Confirmed {
+                            session: bcode_harness_models::HarnessSessionBinding {
                                 schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                                 session_id: session.to_string(),
                                 instance_id: "configured".into(),
@@ -138,13 +138,13 @@ mod configure_tests {
                                 native_version: "1".into(),
                                 generation: 2,
                             },
-                        ),
+                        },
                         mutation_id: mutation_id.into(),
                         setting: bcode_harness_models::HarnessSessionSetting::Model {
                             model_id: "model".into(),
                         },
                     },
-                ),
+                },
             },
             parent_session_id: None,
             assistance_destination_session_id: None,
@@ -614,8 +614,12 @@ impl ManagedSessionTargetSnapshot {
         self.target
             .validate_owner(&self.session_id.to_string(), self.target.generation())?;
         let instance_id = match &self.target {
-            bcode_harness_models::HarnessSessionTarget::Prepared(value) => &value.instance_id,
-            bcode_harness_models::HarnessSessionTarget::Confirmed(value) => &value.instance_id,
+            bcode_harness_models::HarnessSessionTarget::Prepared { session: value } => {
+                &value.instance_id
+            }
+            bcode_harness_models::HarnessSessionTarget::Confirmed { session: value } => {
+                &value.instance_id
+            }
         };
         if instance_id != &self.instance.instance_id {
             return Err(bcode_harness_models::HarnessContractError::InvalidShape);
@@ -693,57 +697,55 @@ impl ManagedSessionRequest {
             .map_err(|_| "invalid harness contract")?;
         // The host composes an Open's context for each delivery and never retains it; a caller
         // cannot supply one.
-        if matches!(&call.harness.kind, HarnessRequestKind::Open(open) if open.context.is_some()) {
+        if matches!(&call.harness.kind, HarnessRequestKind::Open { request: open } if open.context.is_some())
+        {
             return Err("managed open context is host-composed");
         }
         let matches = matches!(
             (&self.operation, &call.harness.kind),
-            (ManagedSessionOperation::Start, HarnessRequestKind::Open(_))
-                | (
-                    ManagedSessionOperation::Inspect,
-                    HarnessRequestKind::Inspect
-                        | HarnessRequestKind::Observe(_)
-                        | HarnessRequestKind::Reconcile(_)
-                )
-                | (
-                    ManagedSessionOperation::Followup,
-                    HarnessRequestKind::Submit { .. }
-                )
-                | (
-                    ManagedSessionOperation::Respond,
-                    HarnessRequestKind::Respond { .. }
-                )
-                | (
-                    ManagedSessionOperation::Interrupt,
-                    HarnessRequestKind::Interrupt(_)
-                )
-                | (
-                    ManagedSessionOperation::Configure,
-                    HarnessRequestKind::Configure(_)
-                )
-                | (
-                    ManagedSessionOperation::Observe,
-                    HarnessRequestKind::Observe(_)
-                )
-                | (ManagedSessionOperation::Close, HarnessRequestKind::Close(_))
-                | (
-                    ManagedSessionOperation::Reconcile,
-                    HarnessRequestKind::Reconcile(_)
-                )
+            (
+                ManagedSessionOperation::Start,
+                HarnessRequestKind::Open { .. }
+            ) | (
+                ManagedSessionOperation::Inspect,
+                HarnessRequestKind::Inspect
+                    | HarnessRequestKind::Observe { .. }
+                    | HarnessRequestKind::Reconcile { .. }
+            ) | (
+                ManagedSessionOperation::Followup,
+                HarnessRequestKind::Submit { .. }
+            ) | (
+                ManagedSessionOperation::Respond,
+                HarnessRequestKind::Respond { .. }
+            ) | (
+                ManagedSessionOperation::Interrupt,
+                HarnessRequestKind::Interrupt { .. }
+            ) | (
+                ManagedSessionOperation::Configure,
+                HarnessRequestKind::Configure { .. }
+            ) | (
+                ManagedSessionOperation::Observe,
+                HarnessRequestKind::Observe { .. }
+            ) | (
+                ManagedSessionOperation::Close,
+                HarnessRequestKind::Close { .. }
+            ) | (
+                ManagedSessionOperation::Reconcile,
+                HarnessRequestKind::Reconcile { .. }
+            )
         );
         if !matches {
             return Err("managed session operation mismatch");
         }
         let mutation_id = match &call.harness.kind {
-            HarnessRequestKind::Open(value) => Some(value.open_id.as_str()),
+            HarnessRequestKind::Open { request: value } => Some(value.open_id.as_str()),
             HarnessRequestKind::Submit { submission, .. } => {
                 Some(submission.submission_id.as_str())
             }
             HarnessRequestKind::Respond { response, .. } => Some(response.response_id.as_str()),
-            HarnessRequestKind::Interrupt(value) | HarnessRequestKind::Close(value) => {
-                Some(value.mutation_id.as_str())
-            }
-            HarnessRequestKind::Configure(value) => Some(value.mutation_id.as_str()),
+            HarnessRequestKind::Interrupt { request: value }
+            | HarnessRequestKind::Close { request: value } => Some(value.mutation_id.as_str()),
+            HarnessRequestKind::Configure { request: value } => Some(value.mutation_id.as_str()),
             _ => None,
         };
         if mutation_id.is_some_and(|id| id != call.harness.request_id) {
@@ -1009,10 +1011,10 @@ mod tests {
             instance: serde_json::from_value(serde_json::json!({"instance_id":"instance","plugin_id":"native",
                 "executable":"/explicit/native","config_namespace":"/isolated/config",
                 "auth":{"provider_id":"auth","profile":"native","credential_namespace":"/isolated/config","custody":"native_managed"}})).unwrap(),
-            target: bcode_harness_models::HarnessSessionTarget::Prepared(bcode_harness_models::HarnessPreparedSession {
+            target: bcode_harness_models::HarnessSessionTarget::Prepared { session: bcode_harness_models::HarnessPreparedSession {
                 open_id: "open".into(), session_id: "062eb7ca-1970-4e5c-9f2e-43121a388b11".into(),
                 instance_id: "instance".into(), generation: 1, native_version: "1.2.3".into(), requested_native_session_id: None,
-            }),
+            } },
         };
         snapshot.validate().unwrap();
         let encoded = serde_json::to_string(&Some(snapshot.clone())).unwrap();
@@ -1054,7 +1056,9 @@ mod tests {
                     },
                 },
                 kind: HarnessRequestKind::Submit {
-                    target: HarnessSessionTarget::Prepared(prepared.clone()),
+                    target: HarnessSessionTarget::Prepared {
+                        session: prepared.clone(),
+                    },
                     submission: HarnessSubmission {
                         submission_id: "submit".into(),
                         attempt_id: "attempt".into(),
@@ -1073,7 +1077,7 @@ mod tests {
         };
         let decoded = request.decode_call().unwrap();
         assert!(
-            matches!(decoded.harness.kind, HarnessRequestKind::Submit { target: HarnessSessionTarget::Prepared(value), .. } if value == prepared)
+            matches!(decoded.harness.kind, HarnessRequestKind::Submit { target: HarnessSessionTarget::Prepared { session: value }, .. } if value == prepared)
         );
         let response = ManagedSessionResponse {
             schema_version: MANAGED_SESSION_VERSION,
@@ -1081,7 +1085,9 @@ mod tests {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: "open".into(),
                 operation: HarnessOperation::Open,
-                kind: HarnessServiceResponseKind::Prepared(prepared.clone()),
+                kind: HarnessServiceResponseKind::Prepared {
+                    response: prepared.clone(),
+                },
             })
             .unwrap(),
         };
@@ -1094,7 +1100,7 @@ mod tests {
         let decoded: HarnessServiceResponse =
             serde_json::from_str(&response.response_json).unwrap();
         assert!(
-            matches!(decoded.kind, HarnessServiceResponseKind::Prepared(value) if value == prepared)
+            matches!(decoded.kind, HarnessServiceResponseKind::Prepared { response: value } if value == prepared)
         );
     }
 
@@ -1191,16 +1197,18 @@ mod tests {
                             custody: HarnessAuthCustody::NativeManaged,
                         },
                     },
-                    kind: HarnessRequestKind::Open(HarnessOpenRequest {
-                        open_id: "open".into(),
-                        session_id: "062eb7ca-1970-4e5c-9f2e-43121a388b11".into(),
-                        generation: 1,
-                        working_directory: "/workspace".into(),
-                        resume: None,
-                        parent_assistance: None,
-                        bridged_tools: Vec::new(),
-                        context,
-                    }),
+                    kind: HarnessRequestKind::Open {
+                        request: HarnessOpenRequest {
+                            open_id: "open".into(),
+                            session_id: "062eb7ca-1970-4e5c-9f2e-43121a388b11".into(),
+                            generation: 1,
+                            working_directory: "/workspace".into(),
+                            resume: None,
+                            parent_assistance: None,
+                            bridged_tools: Vec::new(),
+                            context,
+                        },
+                    },
                 },
             })
             .unwrap(),

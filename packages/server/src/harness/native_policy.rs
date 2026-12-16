@@ -175,7 +175,7 @@ fn bridged_tool_approval(
 ) -> Option<HostApprovalDecision> {
     let manifest = state.plugins.registry().manifests().get(plugin_id)?;
     let declares_queue = manifest.services.iter().any(|service| {
-        service.interface_id == bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID
+        service.interface_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
     });
     if !declares_queue {
         return None;
@@ -517,11 +517,11 @@ name = "Bridge approval fixture"
 version = "0.0.1"
 [[services]]
 class = "service"
-interface_id = "bcode.harness/v3"
+interface_id = "harness/v1"
 name = "Native lifecycle"
 [[services]]
 class = "service"
-interface_id = "bcode.harness.tool-queue/v1"
+interface_id = "harness-tool-queue/v1"
 name = "Host queue"
 [managed_tools]
 bridge_tool_prefix = "mcp__bcode-tools__"

@@ -497,8 +497,8 @@ impl ProductRegistrations {
         self
     }
 
-    /// Every served generated contract, the SDK-served tool, command and
-    /// model-provider contracts included (a manifest declares which of them it
+    /// Every served generated contract, the SDK-served tool, command,
+    /// model-provider and harness contracts included (a manifest declares which of them it
     /// serves).
     fn served_contracts(&self) -> Vec<ProductServiceContract> {
         let mut contracts = self.service_contracts.clone();
@@ -517,6 +517,34 @@ impl ProductRegistrations {
             bcode_command::contract::SERVICE_CONTRACT,
             bcode_command::bpdl::SERVICE_PACKAGES,
         ));
+        for (interface_id, contract) in [
+            (
+                bcode_harness_models::contract::INTERFACE_ID,
+                bcode_harness_models::contract::SERVICE_CONTRACT,
+            ),
+            (
+                bcode_harness_models::recovery_contract::INTERFACE_ID,
+                bcode_harness_models::recovery_contract::SERVICE_CONTRACT,
+            ),
+            (
+                bcode_harness_models::candidates_contract::INTERFACE_ID,
+                bcode_harness_models::candidates_contract::SERVICE_CONTRACT,
+            ),
+            (
+                bcode_harness_models::models_contract::INTERFACE_ID,
+                bcode_harness_models::models_contract::SERVICE_CONTRACT,
+            ),
+            (
+                bcode_harness_models::tool_queue_contract::INTERFACE_ID,
+                bcode_harness_models::tool_queue_contract::SERVICE_CONTRACT,
+            ),
+        ] {
+            contracts.push(ProductServiceContract::new(
+                interface_id,
+                contract,
+                bcode_harness_models::bpdl::SERVICE_PACKAGES,
+            ));
+        }
         contracts
     }
 }

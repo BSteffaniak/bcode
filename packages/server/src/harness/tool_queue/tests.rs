@@ -11,11 +11,11 @@ name = "Fresh Start queue fixture"
 version = "0.0.1"
 [[services]]
 class = "service"
-interface_id = "bcode.harness/v3"
+interface_id = "harness/v1"
 name = "Native lifecycle"
 [[services]]
 class = "service"
-interface_id = "bcode.harness.tool-queue/v1"
+interface_id = "harness-tool-queue/v1"
 name = "Host queue"
 [concurrency]
 type = "exclusive"
@@ -62,107 +62,131 @@ fn prepared_response(
     instance: &HarnessInstance,
 ) -> HarnessServiceResponseKind {
     OPENS.fetch_add(1, Ordering::SeqCst);
-    HarnessServiceResponseKind::Prepared(HarnessPreparedSession {
-        open_id: open.open_id.clone(),
-        session_id: open.session_id.clone(),
-        instance_id: instance.instance_id.clone(),
-        generation: open.generation,
-        native_version: "fixture".into(),
-        requested_native_session_id: Some(open.session_id.clone()),
-    })
+    HarnessServiceResponseKind::Prepared {
+        response: HarnessPreparedSession {
+            open_id: open.open_id.clone(),
+            session_id: open.session_id.clone(),
+            instance_id: instance.instance_id.clone(),
+            generation: open.generation,
+            native_version: "fixture".into(),
+            requested_native_session_id: Some(open.session_id.clone()),
+        },
+    }
+}
+
+impl StartQueue {
+    fn queue_response(&mut self, request: ManagedToolQueueRequest) -> ManagedToolQueueResponse {
+        match request {
+            ManagedToolQueueRequest::Bind { scope } => {
+                BINDS.fetch_add(1, Ordering::SeqCst);
+                self.bind_attempts += 1;
+                self.scope = Some(scope);
+                self.catalog_pending = true;
+                // Simulate a bind applied natively with an unusable acknowledgement.
+                // The host must revoke even though it cannot accept this response.
+                if self.bind_attempts == 1 {
+                    ManagedToolQueueResponse::Rejected
+                } else {
+                    ManagedToolQueueResponse::Bound
+                }
+            }
+            ManagedToolQueueRequest::Revoke { scope } => {
+                if self.scope.as_ref() == Some(&scope) {
+                    self.scope = None;
+                }
+                ManagedToolQueueResponse::Revoked
+            }
+            ManagedToolQueueRequest::Drain { scope } => {
+                if FAIL_DRAIN.swap(false, Ordering::SeqCst) {
+                    ManagedToolQueueResponse::Rejected
+                } else if self.scope.as_ref() == Some(&scope) {
+                    let requests = if std::mem::take(&mut self.catalog_pending)
+                        || CONFIRMED_CATALOG.swap(false, Ordering::SeqCst)
+                    {
+                        vec![ManagedToolRequest {
+                            version: MANAGED_TOOL_BRIDGE_VERSION,
+                            request_id: "fixture-catalog".into(),
+                            operation: ManagedToolOperation::Catalog {
+                                after: None,
+                                limit: 1,
+                            },
+                        }]
+                    } else {
+                        vec![]
+                    };
+                    ManagedToolQueueResponse::Requests { requests }
+                } else {
+                    ManagedToolQueueResponse::Rejected
+                }
+            }
+            ManagedToolQueueRequest::Complete { response, .. } => {
+                assert!(
+                    matches!(response.outcome, ManagedToolOutcome::Catalog { .. }),
+                    "fresh admitted queue must deliver a catalog, not a rejected liveness result"
+                );
+                COMPLETIONS.fetch_add(1, Ordering::SeqCst);
+                ManagedToolQueueResponse::Completed
+            }
+        }
+    }
 }
 
 impl RustPlugin for StartQueue {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == MANAGED_TOOL_QUEUE_INTERFACE_ID {
+        if context.request.interface_id
+            == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+        {
             QUEUES.fetch_add(1, Ordering::SeqCst);
-            let request: ManagedToolQueueRequest = context.request.payload_json().unwrap();
-            let response = match request {
-                ManagedToolQueueRequest::Bind { scope } => {
-                    BINDS.fetch_add(1, Ordering::SeqCst);
-                    self.bind_attempts += 1;
-                    self.scope = Some(scope);
-                    self.catalog_pending = true;
-                    // Simulate a bind applied natively with an unusable acknowledgement.
-                    // The host must revoke even though it cannot accept this response.
-                    if self.bind_attempts == 1 {
-                        ManagedToolQueueResponse::Rejected
-                    } else {
-                        ManagedToolQueueResponse::Bound
-                    }
-                }
-                ManagedToolQueueRequest::Revoke { scope } => {
-                    if self.scope.as_ref() == Some(&scope) {
-                        self.scope = None;
-                    }
-                    ManagedToolQueueResponse::Revoked
-                }
-                ManagedToolQueueRequest::Drain { scope } => {
-                    if FAIL_DRAIN.swap(false, Ordering::SeqCst) {
-                        ManagedToolQueueResponse::Rejected
-                    } else if self.scope.as_ref() == Some(&scope) {
-                        let requests = if std::mem::take(&mut self.catalog_pending)
-                            || CONFIRMED_CATALOG.swap(false, Ordering::SeqCst)
-                        {
-                            vec![ManagedToolRequest {
-                                version: MANAGED_TOOL_BRIDGE_VERSION,
-                                request_id: "fixture-catalog".into(),
-                                operation: ManagedToolOperation::Catalog {
-                                    after: None,
-                                    limit: 1,
-                                },
-                            }]
-                        } else {
-                            vec![]
-                        };
-                        ManagedToolQueueResponse::Requests { requests }
-                    } else {
-                        ManagedToolQueueResponse::Rejected
-                    }
-                }
-                ManagedToolQueueRequest::Complete { response, .. } => {
-                    assert!(
-                        matches!(response.outcome, ManagedToolOutcome::Catalog { .. }),
-                        "fresh admitted queue must deliver a catalog, not a rejected liveness result"
-                    );
-                    COMPLETIONS.fetch_add(1, Ordering::SeqCst);
-                    ManagedToolQueueResponse::Completed
-                }
-            };
-            return ServiceResponse::json(&response).unwrap();
+            let request: ManagedToolQueueRequest = bcode_harness_models::decode_tool_queue_request(
+                &context.request.operation,
+                &context.request.payload,
+            )
+            .unwrap();
+            let response = self.queue_response(request);
+            return bcode_plugin_sdk::harness::harness_frame(&response).unwrap();
         }
-        let request: HarnessRequest = context.request.payload_json().unwrap();
+        let request: HarnessRequest = bcode_harness_models::decode_harness_request(
+            &context.request.operation,
+            &context.request.payload,
+        )
+        .unwrap();
         let kind = match &request.kind {
             HarnessRequestKind::Inspect => {
                 if FAIL_INSPECT.swap(false, Ordering::SeqCst) {
                     return ServiceResponse::error("unavailable", "fixture inspection unavailable");
                 }
-                HarnessServiceResponseKind::Inspection(HarnessInspection {
-                    native_version: "fixture".into(),
-                    executable_identity: request.instance.executable.clone(),
-                    config_namespace: request.instance.config_namespace.clone(),
-                    capabilities: capabilities(),
-                })
+                HarnessServiceResponseKind::Inspection {
+                    response: HarnessInspection {
+                        native_version: "fixture".into(),
+                        executable_identity: request.instance.executable.clone(),
+                        config_namespace: request.instance.config_namespace.clone(),
+                        capabilities: capabilities(),
+                    },
+                }
             }
-            HarnessRequestKind::Open(open) => prepared_response(open, &request.instance),
+            HarnessRequestKind::Open { request: open } => {
+                prepared_response(open, &request.instance)
+            }
             HarnessRequestKind::Submit { submission, .. } => {
                 SUBMITS.fetch_add(1, Ordering::SeqCst);
                 assert!(
                     self.scope.is_some(),
                     "first input requires an installed host queue"
                 );
-                HarnessServiceResponseKind::Receipt(HarnessReceipt {
-                    submission_id: submission.submission_id.clone(),
-                    attempt_id: submission.attempt_id.clone(),
-                    session_id: submission.session_id.clone(),
-                    generation: submission.generation,
-                    state: HarnessDeliveryState::NativeAccepted,
-                    native_request_id: Some("fixture-request".into()),
-                })
+                HarnessServiceResponseKind::Receipt {
+                    response: HarnessReceipt {
+                        submission_id: submission.submission_id.clone(),
+                        attempt_id: submission.attempt_id.clone(),
+                        session_id: submission.session_id.clone(),
+                        generation: submission.generation,
+                        state: HarnessDeliveryState::NativeAccepted,
+                        native_request_id: Some("fixture-request".into()),
+                    },
+                }
             }
             _ => panic!("unexpected lifecycle operation"),
         };
-        ServiceResponse::json(&HarnessServiceResponse {
+        bcode_plugin_sdk::harness::harness_frame(&HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation: request.kind.operation(),
@@ -223,16 +247,18 @@ fn fresh_open_call(session: SessionId, directory: &std::path::Path) -> ManagedSe
                     custody: HarnessAuthCustody::NativeManaged,
                 },
             },
-            kind: HarnessRequestKind::Open(HarnessOpenRequest {
-                context: None,
-                open_id: "fresh-open".into(),
-                session_id: session.to_string(),
-                generation: 1,
-                working_directory: directory.to_str().unwrap().into(),
-                resume: None,
-                parent_assistance: None,
-                bridged_tools: Vec::new(),
-            }),
+            kind: HarnessRequestKind::Open {
+                request: HarnessOpenRequest {
+                    context: None,
+                    open_id: "fresh-open".into(),
+                    session_id: session.to_string(),
+                    generation: 1,
+                    working_directory: directory.to_str().unwrap().into(),
+                    resume: None,
+                    parent_assistance: None,
+                    bridged_tools: Vec::new(),
+                },
+            },
         },
     }
 }
@@ -284,7 +310,7 @@ fn fresh_start_journey() -> std::pin::Pin<Box<dyn std::future::Future<Output = (
         let response: HarnessServiceResponse = serde_json::from_str(&first.response_json).unwrap();
         assert!(matches!(
             response.kind,
-            HarnessServiceResponseKind::Prepared(_)
+            HarnessServiceResponseKind::Prepared { .. }
         ));
         let snapshot = state
             .sessions
@@ -479,7 +505,7 @@ fn check_observation_authority(
     progressed.owner.generation += 1;
     assert!(validate(after, &progressed).is_err());
     let mut replaced = after.clone();
-    if let Some(HarnessSessionTarget::Confirmed(binding)) = &mut replaced.target {
+    if let Some(HarnessSessionTarget::Confirmed { session: binding }) = &mut replaced.target {
         binding.native_session_id = "replacement-native-session".into();
         replaced.binding = Some(binding.clone());
     }
@@ -538,7 +564,7 @@ async fn confirmed_grant_journey(
         .unwrap()
         .unwrap();
     let before_confirmation = selected.clone();
-    let Some(HarnessSessionTarget::Prepared(prepared)) = selected.target else {
+    let Some(HarnessSessionTarget::Prepared { session: prepared }) = selected.target else {
         panic!("fresh Open must still be prepared");
     };
     let page = confirmation_and_tool_page(session, prepared, selected.owner.generation);
@@ -790,11 +816,11 @@ name = "Bypass queue fixture"
 version = "0.0.1"
 [[services]]
 class = "service"
-interface_id = "bcode.harness/v3"
+interface_id = "harness/v1"
 name = "Native lifecycle"
 [[services]]
 class = "service"
-interface_id = "bcode.harness.tool-queue/v1"
+interface_id = "harness-tool-queue/v1"
 name = "Host queue"
 [managed_tools]
 bridge_tool_prefix = "mcp__bcode-tools__"
@@ -813,8 +839,14 @@ struct BypassQueuePlugin {
 
 impl RustPlugin for BypassQueuePlugin {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == MANAGED_TOOL_QUEUE_INTERFACE_ID {
-            let request: ManagedToolQueueRequest = context.request.payload_json().unwrap();
+        if context.request.interface_id
+            == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+        {
+            let request: ManagedToolQueueRequest = bcode_harness_models::decode_tool_queue_request(
+                &context.request.operation,
+                &context.request.payload,
+            )
+            .unwrap();
             let response = match request {
                 ManagedToolQueueRequest::Bind { scope } => {
                     self.scope = Some(scope);
@@ -835,45 +867,51 @@ impl RustPlugin for BypassQueuePlugin {
                 }
                 ManagedToolQueueRequest::Complete { .. } => ManagedToolQueueResponse::Completed,
             };
-            return ServiceResponse::json(&response).unwrap();
+            return bcode_plugin_sdk::harness::harness_frame(&response).unwrap();
         }
-        let request: HarnessRequest = context.request.payload_json().unwrap();
+        let request: HarnessRequest = bcode_harness_models::decode_harness_request(
+            &context.request.operation,
+            &context.request.payload,
+        )
+        .unwrap();
         let kind = match &request.kind {
-            HarnessRequestKind::Inspect => {
-                HarnessServiceResponseKind::Inspection(HarnessInspection {
+            HarnessRequestKind::Inspect => HarnessServiceResponseKind::Inspection {
+                response: HarnessInspection {
                     native_version: "fixture".into(),
                     executable_identity: request.instance.executable.clone(),
                     config_namespace: request.instance.config_namespace.clone(),
                     capabilities: capabilities(),
-                })
-            }
-            HarnessRequestKind::Open(open) => {
+                },
+            },
+            HarnessRequestKind::Open { request: open } => {
                 assert!(
                     !open.bridged_tools.is_empty(),
                     "queue-capable harness must receive pre-open bridged tool advertisements"
                 );
-                HarnessServiceResponseKind::Prepared(HarnessPreparedSession {
-                    open_id: open.open_id.clone(),
-                    session_id: open.session_id.clone(),
-                    instance_id: request.instance.instance_id.clone(),
-                    generation: open.generation,
-                    native_version: "fixture".into(),
-                    requested_native_session_id: Some(open.session_id.clone()),
-                })
+                HarnessServiceResponseKind::Prepared {
+                    response: HarnessPreparedSession {
+                        open_id: open.open_id.clone(),
+                        session_id: open.session_id.clone(),
+                        instance_id: request.instance.instance_id.clone(),
+                        generation: open.generation,
+                        native_version: "fixture".into(),
+                        requested_native_session_id: Some(open.session_id.clone()),
+                    },
+                }
             }
-            HarnessRequestKind::Submit { submission, .. } => {
-                HarnessServiceResponseKind::Receipt(HarnessReceipt {
+            HarnessRequestKind::Submit { submission, .. } => HarnessServiceResponseKind::Receipt {
+                response: HarnessReceipt {
                     submission_id: submission.submission_id.clone(),
                     attempt_id: submission.attempt_id.clone(),
                     session_id: submission.session_id.clone(),
                     generation: submission.generation,
                     state: HarnessDeliveryState::NativeAccepted,
                     native_request_id: Some("req".into()),
-                })
-            }
+                },
+            },
             _ => panic!("unexpected operation"),
         };
-        ServiceResponse::json(&HarnessServiceResponse {
+        bcode_plugin_sdk::harness::harness_frame(&HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation: request.kind.operation(),
@@ -965,16 +1003,18 @@ async fn bypass_queue_fixture() -> (
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: "open-1".into(),
             instance: instance.clone(),
-            kind: HarnessRequestKind::Open(HarnessOpenRequest {
-                context: None,
-                open_id: "open-1".into(),
-                session_id: session.to_string(),
-                generation: 1,
-                working_directory: root.path().to_str().unwrap().into(),
-                resume: None,
-                parent_assistance: None,
-                bridged_tools: Vec::new(),
-            }),
+            kind: HarnessRequestKind::Open {
+                request: HarnessOpenRequest {
+                    context: None,
+                    open_id: "open-1".into(),
+                    session_id: session.to_string(),
+                    generation: 1,
+                    working_directory: root.path().to_str().unwrap().into(),
+                    resume: None,
+                    parent_assistance: None,
+                    bridged_tools: Vec::new(),
+                },
+            },
         },
     };
     // Open receives non-empty bridged_tools (asserted inside BypassQueuePlugin).
@@ -1154,16 +1194,18 @@ async fn delegated_queue_fixture() -> (
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: "open-child".into(),
             instance: instance.clone(),
-            kind: HarnessRequestKind::Open(HarnessOpenRequest {
-                context: None,
-                open_id: "open-child".into(),
-                session_id: child.to_string(),
-                generation: 1,
-                working_directory: root.path().to_str().unwrap().into(),
-                resume: None,
-                parent_assistance: None,
-                bridged_tools: Vec::new(),
-            }),
+            kind: HarnessRequestKind::Open {
+                request: HarnessOpenRequest {
+                    context: None,
+                    open_id: "open-child".into(),
+                    session_id: child.to_string(),
+                    generation: 1,
+                    working_directory: root.path().to_str().unwrap().into(),
+                    resume: None,
+                    parent_assistance: None,
+                    bridged_tools: Vec::new(),
+                },
+            },
         },
     };
     crate::harness_dispatch::dispatch(
@@ -1294,16 +1336,18 @@ async fn parent_tool_calls_opening_children_advertise_bridged_tools() {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: "resume-child".into(),
             instance,
-            kind: HarnessRequestKind::Open(HarnessOpenRequest {
-                context: None,
-                open_id: "resume-child".into(),
-                session_id: child.to_string(),
-                generation: 1,
-                working_directory: root.path().to_str().unwrap().into(),
-                resume: None,
-                parent_assistance: None,
-                bridged_tools: Vec::new(),
-            }),
+            kind: HarnessRequestKind::Open {
+                request: HarnessOpenRequest {
+                    context: None,
+                    open_id: "resume-child".into(),
+                    session_id: child.to_string(),
+                    generation: 1,
+                    working_directory: root.path().to_str().unwrap().into(),
+                    resume: None,
+                    parent_assistance: None,
+                    bridged_tools: Vec::new(),
+                },
+            },
         },
     };
     let advertised = super::super::tool_invocation::build_bridged_tool_advertisements(

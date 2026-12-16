@@ -110,7 +110,8 @@ pub async fn commit(
     native
         .validate_for(&query.prepare, &query.prepare.candidate.plugin_id)
         .map_err(|_| ManagedHarnessError::Invalid)?;
-    let bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared(prepared) = native.kind
+    let bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared { response: prepared } =
+        native.kind
     else {
         return Err(ManagedHarnessError::Unavailable);
     };

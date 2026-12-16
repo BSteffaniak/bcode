@@ -12,7 +12,7 @@ name = "Managed tools fixture"
 version = "0.0.1"
 [[services]]
 class = "service"
-interface_id = "bcode.harness/v3"
+interface_id = "harness/v1"
 name = "Managed fixture"
 [concurrency]
 type = "exclusive"
@@ -25,12 +25,16 @@ library = "unused-managed-tool-fixture"
 struct NeverNative;
 impl RustPlugin for NeverNative {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        let request: HarnessRequest = context.request.payload_json().unwrap();
+        let request: HarnessRequest = bcode_harness_models::decode_harness_request(
+            &context.request.operation,
+            &context.request.payload,
+        )
+        .unwrap();
         assert!(
             matches!(request.kind, HarnessRequestKind::Respond { .. }),
             "only explicit offline approval delivery may invoke this fixture"
         );
-        ServiceResponse::json(&HarnessServiceResponse {
+        bcode_plugin_sdk::harness::harness_frame(&HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation: HarnessOperation::Respond,
@@ -622,7 +626,7 @@ async fn queue_service_is_not_a_public_or_invocation_routing_capability() {
     let direct = crate::plugin_operations::invoke_service(
         &state,
         "test.managed-tools",
-        MANAGED_TOOL_QUEUE_INTERFACE_ID,
+        bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str(),
         "bind".into(),
         vec![],
     )
@@ -630,13 +634,18 @@ async fn queue_service_is_not_a_public_or_invocation_routing_capability() {
     assert!(direct.is_err());
     let discovered = crate::plugin_operations::call_service(
         &state,
-        MANAGED_TOOL_QUEUE_INTERFACE_ID,
+        bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str(),
         "bind".into(),
         vec![],
     )
     .await;
     assert!(discovered.is_err());
-    assert!(crate::managed_callback_route_refusal(MANAGED_TOOL_QUEUE_INTERFACE_ID).is_some());
+    assert!(
+        crate::managed_callback_route_refusal(
+            bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+        )
+        .is_some()
+    );
 }
 
 #[tokio::test]
@@ -869,11 +878,11 @@ name = "Covered managed tools fixture"
 version = "0.0.1"
 [[services]]
 class = "service"
-interface_id = "bcode.harness/v3"
+interface_id = "harness/v1"
 name = "Managed fixture"
 [[services]]
 class = "service"
-interface_id = "bcode.harness.tool-queue/v1"
+interface_id = "harness-tool-queue/v1"
 name = "Host queue"
 [managed_tools]
 bridge_tool_prefix = "mcp__bcode-tools__"

@@ -1,35 +1,18 @@
 //! Versioned bounded service envelopes. Auth payloads are ephemeral and trace-exempt.
 use crate::{
-    HARNESS_SCHEMA_VERSION, HarnessCapabilities, HarnessCompleteness, HarnessContractError,
-    HarnessExecutionStatus, HarnessInstance, HarnessObservation, HarnessObservationKind,
-    HarnessPlacement, HarnessPreparedSession, HarnessReceipt, HarnessResponse,
-    HarnessResponseValue, HarnessSessionBinding, HarnessSessionTarget, HarnessSubmission,
-    MAX_HARNESS_OBSERVATIONS, MAX_HARNESS_WIRE_BYTES, id, text, wire,
+    HARNESS_SCHEMA_VERSION, HarnessCompleteness, HarnessContractError, HarnessInstance,
+    HarnessObservationKind, HarnessPlacement, HarnessReceipt, HarnessResponseValue,
+    HarnessSessionBinding, HarnessSessionTarget, MAX_HARNESS_OBSERVATIONS, MAX_HARNESS_WIRE_BYTES,
+    id, text, wire,
 };
-use bcode_provider_auth_models::managed::{
-    AuthSensitiveInput, ManagedAuthStatus, SensitiveAuthInteraction,
+use crate::{
+    HarnessAssistanceGrant, HarnessContext, HarnessControlRequest, HarnessObservationPage,
+    HarnessObserveRequest, HarnessOpenRequest, HarnessOperation, HarnessReconcileRequest,
+    HarnessReconciliation, HarnessRequest, HarnessRequestKind, HarnessServiceResponse,
+    HarnessServiceResponseKind, HarnessSessionSetting,
 };
-use serde::{Deserialize, Serialize};
+use bcode_provider_auth_models::managed::ManagedAuthStatus;
 
-/// Exactly one semantic operation per invocation; unknown operations fail closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessOperation {
-    Inspect,
-    Open,
-    Submit,
-    Observe,
-    Respond,
-    Interrupt,
-    /// Mid-session native setting change; acknowledgement is not proof of effect.
-    Configure,
-    Close,
-    Reconcile,
-    AuthStatus,
-    AuthBegin,
-    AuthContinue,
-    AuthCancel,
-}
 impl HarnessOperation {
     /// Stable service ABI operation name.
     #[must_use]
@@ -60,23 +43,6 @@ impl HarnessOperation {
     }
 }
 
-/// Host-supplied correlation for explicitly admitted parent assistance, not authority.
-///
-/// Clients cannot self-grant assistance. The host must reauthorize this grant before
-/// activation and reauthorize each response and revocation against current ownership
-/// and policy. Native observations, configuration and parentage alone never enable
-/// assistance. Validation below checks shape/correlation only, not admission validity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessAssistanceGrant {
-    /// Retained host admission correlation, not a bearer capability.
-    pub admission_id: String,
-    pub child_session_id: String,
-    pub child_generation: u64,
-    pub parent_session_id: String,
-    pub parent_generation: u64,
-    /// Explicit nonempty semantic scope, bounded by `MAX_HARNESS_TEXT_BYTES`.
-    pub scope: String,
-}
 impl HarnessAssistanceGrant {
     /// Check bounded identities, distinct sessions and nonzero generations.
     /// Does not authorize assistance or prove current ownership/policy.
@@ -110,45 +76,6 @@ impl HarnessAssistanceGrant {
         }
         Ok(())
     }
-}
-
-/// Host-retained open identity. A lost native creation acknowledgement requires reconcile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessOpenRequest {
-    pub open_id: String,
-    pub session_id: String,
-    pub generation: u64,
-    pub working_directory: String,
-    /// Resume only the exact host-verified binding; never search/adopt unrelated sessions.
-    pub resume: Option<HarnessSessionBinding>,
-    /// Optional host-admitted correlation only. Absence disables parent assistance;
-    /// clients cannot self-grant by supplying this field. Host reauthorization is
-    /// required for activation, responses and revocation under current ownership.
-    #[serde(default)]
-    pub parent_assistance: Option<HarnessAssistanceGrant>,
-    /// Non-authoritative bridged Bcode tool advertisements for this session.
-    ///
-    /// Carries zero execution authority; actual discovery, authorization, and dispatch
-    /// remain gated by the host-admitted `bcode.harness.tool-queue/v1` endpoint.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bridged_tools: Vec<crate::ManagedToolAdvertisement>,
-    /// Host-composed Bcode instructions for the native process this Open starts or resumes.
-    ///
-    /// Request-only: the host attaches it to the delivered request each time a process is
-    /// opened, including resumes, and never retains it with the session or its canonical
-    /// request. A plugin delivers it through its harness's own instruction mechanism (an
-    /// appended system prompt, developer instructions, or a prefix on the first message) and
-    /// ignores it when its harness has none. Absent when the host contributes nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<HarnessContext>,
-}
-
-/// Supplementary Bcode instructions for a harness process, next to the harness's own system
-/// prompt. See [`HarnessOpenRequest::context`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessContext {
-    /// Instruction text, at most [`crate::MAX_HARNESS_TEXT_BYTES`] and never blank.
-    pub text: String,
 }
 
 impl HarnessContext {
@@ -216,54 +143,7 @@ impl HarnessOpenRequest {
         wire(self, MAX_HARNESS_WIRE_BYTES)
     }
 }
-/// Bounded observation page request. A cursor is opaque, not evidence of retention.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessObserveRequest {
-    /// Optional post-commit retention acknowledgement and read-only hydration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention: Option<crate::HarnessRetentionContext>,
-    pub target: HarnessSessionTarget,
-    pub after: Option<String>,
-    pub limit: u16,
-    /// Bounded long poll; readers must drain native pipes independently.
-    pub wait_millis: u32,
-}
-/// Retained control mutation identity. Interrupt acknowledgement is not settlement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessControlRequest {
-    pub target: HarnessSessionTarget,
-    pub mutation_id: String,
-    /// For an interrupt: the submission whose turn the caller saw running when it asked.
-    ///
-    /// A plugin that tracks its active submission interrupts only that turn; when a different
-    /// turn (or none) is active, the interrupt is acknowledged without native effect, so a
-    /// stale or repeated interrupt never stops the next turn. `None` interrupts whatever runs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_submission_id: Option<String>,
-}
-/// Native permission posture selectable mid-session.
-///
-/// Host policy still governs every Bcode-side decision; this selects only native behavior.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessPermissionMode {
-    /// Native default: ask before mutating tools.
-    Default,
-    /// Native plan mode: read-only planning without mutation.
-    Plan,
-    /// Native accept-edits mode: file edits proceed without per-edit approval.
-    AcceptEdits,
-}
 
-/// One explicit mid-session native setting.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HarnessSessionSetting {
-    /// Switch the native model for subsequent turns. The identity is plugin-advertised.
-    Model { model_id: String },
-    /// Switch the native permission mode for subsequent tool use.
-    PermissionMode { mode: HarnessPermissionMode },
-}
 impl HarnessSessionSetting {
     /// Validate bounded setting shape, not native availability.
     /// # Errors
@@ -276,60 +156,6 @@ impl HarnessSessionSetting {
     }
 }
 
-/// Retained configuration mutation identity. Acknowledgement is not proof of native effect;
-/// an ambiguous outcome is never replayed automatically.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessConfigureRequest {
-    pub target: HarnessSessionTarget,
-    pub mutation_id: String,
-    pub setting: HarnessSessionSetting,
-}
-
-/// Read-only reconciliation of retained identities, never implicit mutation replay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessReconcileRequest {
-    pub session_id: String,
-    pub generation: u64,
-    pub open_id: Option<String>,
-    pub submission_id: Option<String>,
-    pub attempt_id: Option<String>,
-    pub binding: Option<HarnessSessionBinding>,
-}
-/// One transient auth-flow step; flow/input must not be persisted or replayed after restart.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HarnessAuthRequest {
-    pub flow_id: String,
-    pub method_id: String,
-    pub input: Option<AuthSensitiveInput>,
-}
-
-/// Semantic payload, not a generic JSON method bag.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "operation", content = "request", rename_all = "snake_case")]
-pub enum HarnessRequestKind {
-    Inspect,
-    Open(HarnessOpenRequest),
-    Submit {
-        target: HarnessSessionTarget,
-        submission: HarnessSubmission,
-    },
-    Observe(HarnessObserveRequest),
-    Respond {
-        target: HarnessSessionTarget,
-        response: HarnessResponse,
-    },
-    Interrupt(HarnessControlRequest),
-    /// Mid-session native setting change, answered by `Acknowledged` or `Failure`.
-    Configure(HarnessConfigureRequest),
-    Close(HarnessControlRequest),
-    Reconcile(HarnessReconcileRequest),
-    AuthStatus {
-        verify: bool,
-    },
-    AuthBegin(HarnessAuthRequest),
-    AuthContinue(HarnessAuthRequest),
-    AuthCancel(HarnessAuthRequest),
-}
 impl HarnessRequestKind {
     /// Retained mutation identity of a control request answered by `Acknowledged`.
     ///
@@ -337,8 +163,10 @@ impl HarnessRequestKind {
     #[must_use]
     pub fn control_mutation_id(&self) -> Option<&str> {
         match self {
-            Self::Interrupt(value) | Self::Close(value) => Some(&value.mutation_id),
-            Self::Configure(value) => Some(&value.mutation_id),
+            Self::Interrupt { request: value } | Self::Close { request: value } => {
+                Some(&value.mutation_id)
+            }
+            Self::Configure { request: value } => Some(&value.mutation_id),
             _ => None,
         }
     }
@@ -348,28 +176,20 @@ impl HarnessRequestKind {
     pub const fn operation(&self) -> HarnessOperation {
         match self {
             Self::Inspect => HarnessOperation::Inspect,
-            Self::Open(_) => HarnessOperation::Open,
+            Self::Open { .. } => HarnessOperation::Open,
             Self::Submit { .. } => HarnessOperation::Submit,
-            Self::Observe(_) => HarnessOperation::Observe,
+            Self::Observe { .. } => HarnessOperation::Observe,
             Self::Respond { .. } => HarnessOperation::Respond,
-            Self::Interrupt(_) => HarnessOperation::Interrupt,
-            Self::Configure(_) => HarnessOperation::Configure,
-            Self::Close(_) => HarnessOperation::Close,
-            Self::Reconcile(_) => HarnessOperation::Reconcile,
+            Self::Interrupt { .. } => HarnessOperation::Interrupt,
+            Self::Configure { .. } => HarnessOperation::Configure,
+            Self::Close { .. } => HarnessOperation::Close,
+            Self::Reconcile { .. } => HarnessOperation::Reconcile,
             Self::AuthStatus { .. } => HarnessOperation::AuthStatus,
-            Self::AuthBegin(_) => HarnessOperation::AuthBegin,
-            Self::AuthContinue(_) => HarnessOperation::AuthContinue,
-            Self::AuthCancel(_) => HarnessOperation::AuthCancel,
+            Self::AuthBegin { .. } => HarnessOperation::AuthBegin,
+            Self::AuthContinue { .. } => HarnessOperation::AuthContinue,
+            Self::AuthCancel { .. } => HarnessOperation::AuthCancel,
         }
     }
-}
-/// Version and correlation are checked before any native mutation.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HarnessRequest {
-    pub schema_version: u16,
-    pub request_id: String,
-    pub instance: HarnessInstance,
-    pub kind: HarnessRequestKind,
 }
 impl HarnessRequest {
     /// Validate size, compatibility, identity and internal ownership consistency.
@@ -382,66 +202,40 @@ impl HarnessRequest {
         id(&self.request_id)?;
         self.instance.validate()?;
         match &self.kind {
-            HarnessRequestKind::Open(value) => validate_open_request(value, &self.instance)?,
+            HarnessRequestKind::Open { request: value } => {
+                validate_open_request(value, &self.instance)?;
+            }
             HarnessRequestKind::Submit { target, submission } => {
                 submission.validate()?;
                 target.validate_owner(&submission.session_id, submission.generation)?;
                 validate_target_instance(target, &self.instance)?;
-                if matches!(target, HarnessSessionTarget::Prepared(_))
+                if matches!(target, HarnessSessionTarget::Prepared { .. })
                     && !matches!(submission.placement, HarnessPlacement::NextTurn)
                 {
                     return Err(HarnessContractError::InvalidShape);
                 }
             }
-            HarnessRequestKind::Observe(value) => {
-                if value.limit == 0
-                    || usize::from(value.limit) > MAX_HARNESS_OBSERVATIONS
-                    || value.wait_millis > 30_000
-                {
-                    return Err(HarnessContractError::BoundsExceeded);
-                }
-                if let Some(cursor) = &value.after {
-                    id(cursor)?;
-                }
-                validate_target_instance(&value.target, &self.instance)?;
-                if let Some(retention) = &value.retention {
-                    retention.validate_for(value.target.session_id(), value.target.generation())?;
-                }
+            HarnessRequestKind::Observe { request: value } => {
+                validate_observe(value, &self.instance)?;
             }
             HarnessRequestKind::Respond { target, response } => {
                 id(&response.response_id)?;
                 id(&response.request_id)?;
                 target.validate_owner(&response.session_id, response.generation)?;
                 validate_target_instance(target, &self.instance)?;
-                match &response.value {
-                    HarnessResponseValue::Answer {
-                        choice_id,
-                        text: value,
-                    } => {
-                        if let Some(choice) = choice_id {
-                            id(choice)?;
-                        }
-                        text(value)?;
-                    }
-                    HarnessResponseValue::Assistance { text: value } => text(value)?,
-                    HarnessResponseValue::Approval { reason, .. } => {
-                        if let Some(reason) = reason {
-                            crate::reason(reason)?;
-                        }
-                    }
-                    HarnessResponseValue::Cancel => {}
-                }
+                validate_response_value(&response.value)?;
                 // Plugin must also validate_for the exact outstanding interaction.
             }
-            HarnessRequestKind::Interrupt(value) | HarnessRequestKind::Close(value) => {
+            HarnessRequestKind::Interrupt { request: value }
+            | HarnessRequestKind::Close { request: value } => {
                 validate_control(value, &self.instance)?;
             }
-            HarnessRequestKind::Configure(value) => {
+            HarnessRequestKind::Configure { request: value } => {
                 id(&value.mutation_id)?;
                 validate_target_instance(&value.target, &self.instance)?;
                 value.setting.validate()?;
             }
-            HarnessRequestKind::Reconcile(value) => {
+            HarnessRequestKind::Reconcile { request: value } => {
                 id(&value.session_id)?;
                 if value.generation == 0
                     || value.submission_id.is_some() != value.attempt_id.is_some()
@@ -461,13 +255,13 @@ impl HarnessRequest {
                     }
                 }
             }
-            HarnessRequestKind::AuthBegin(value)
-            | HarnessRequestKind::AuthContinue(value)
-            | HarnessRequestKind::AuthCancel(value) => {
+            HarnessRequestKind::AuthBegin { request: value }
+            | HarnessRequestKind::AuthContinue { request: value }
+            | HarnessRequestKind::AuthCancel { request: value } => {
                 id(&value.flow_id)?;
                 id(&value.method_id)?;
                 if let Some(input) = &value.input
-                    && (!matches!(self.kind, HarnessRequestKind::AuthContinue(_))
+                    && (!matches!(self.kind, HarnessRequestKind::AuthContinue { .. })
                         || !input.is_valid())
                 {
                     return Err(HarnessContractError::InvalidShape);
@@ -479,44 +273,6 @@ impl HarnessRequest {
     }
 }
 
-/// Native executable and config provenance returned by a non-mutating inspection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessInspection {
-    pub native_version: String,
-    pub executable_identity: String,
-    pub config_namespace: String,
-    pub capabilities: HarnessCapabilities,
-}
-/// Bounded page with explicit retention/completeness. Empty does not mean settled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessObservationPage {
-    /// Retry-stable identity/digest for canonical post-commit acknowledgment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention: Option<crate::HarnessRetentionPage>,
-    /// Bounded canonical read requests; these grant no native mutation authority.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hydration_requests: Vec<crate::HarnessHydrationRequest>,
-    /// Positive-evidence native scan progress, never comprehensive settlement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inventory_page: Option<crate::HarnessInventoryPage>,
-    pub observations: Vec<HarnessObservation>,
-    /// Opaque cursor for the next page.
-    ///
-    /// For canonical history reads it is always present and resumes exactly, possibly in the
-    /// middle of a stored native page. A page may contain zero observations while still
-    /// advancing this cursor (for example over stored pages without observations), so an empty
-    /// page is not end-of-history: a reader has caught up only when the returned cursor equals
-    /// the cursor it sent.
-    pub next_after: Option<String>,
-    pub completeness: HarnessCompleteness,
-    pub status: HarnessExecutionStatus,
-    /// Transient live text appends for in-progress native segments.
-    ///
-    /// Never persisted and not covered by the retention observations digest: the host strips
-    /// this sidecar before canonical commit and publishes it only as live session events.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub live: Vec<crate::HarnessLiveUpdate>,
-}
 impl HarnessObservationPage {
     /// Validate optional retention, hydration requests and non-atomic inventory progress.
     /// # Errors
@@ -548,75 +304,6 @@ impl HarnessObservationPage {
     }
 }
 
-/// No-effect proof is explicit and separate from unknown delivery.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum HarnessReconciliation {
-    /// Existing live transport found, without native-confirmed identity. Never implies safe replay.
-    KnownPrepared {
-        prepared: HarnessPreparedSession,
-        receipt: Option<HarnessReceipt>,
-        status: HarnessExecutionStatus,
-    },
-    Known {
-        binding: HarnessSessionBinding,
-        receipt: Option<HarnessReceipt>,
-        status: HarnessExecutionStatus,
-    },
-    /// Native inspection could not establish outcome. Must not automatically resend.
-    Uncertain,
-    /// Positive native evidence that this exact retained mutation was not applied.
-    NotApplied,
-}
-/// Sanitized failure category. Raw native errors are not public diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessFailure {
-    Unsupported,
-    InvalidRequest,
-    Unavailable,
-    StaleGeneration,
-    Conflict,
-    Authentication,
-    Policy,
-    Uncertain,
-}
-/// Transient login output reuses provider-auth sensitive effects and sanitized status.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HarnessAuthStep {
-    pub flow_id: String,
-    pub status: ManagedAuthStatus,
-    pub interaction: Option<SensitiveAuthInteraction>,
-    pub complete: bool,
-}
-/// Responses retain their semantic family; a receipt never stands in for settlement.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "response", rename_all = "snake_case")]
-pub enum HarnessServiceResponseKind {
-    Inspection(HarnessInspection),
-    /// Native identity has not yet been confirmed; never creation-success evidence.
-    Prepared(HarnessPreparedSession),
-    /// Only native-confirmed identity may be reported here.
-    Opened(HarnessSessionBinding),
-    Receipt(HarnessReceipt),
-    Observations(HarnessObservationPage),
-    /// A control message was acknowledged; no assertion about native termination.
-    Acknowledged {
-        mutation_id: String,
-    },
-    Reconciled(HarnessReconciliation),
-    AuthStatus(ManagedAuthStatus),
-    AuthStep(HarnessAuthStep),
-    Failure(HarnessFailure),
-}
-/// Versioned reply. `request_id` and `operation` must match the pending invocation.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HarnessServiceResponse {
-    pub schema_version: u16,
-    pub request_id: String,
-    pub operation: HarnessOperation,
-    pub kind: HarnessServiceResponseKind,
-}
 impl HarnessServiceResponse {
     /// Validate bounded data and compatibility independent of a pending request.
     /// # Errors
@@ -627,16 +314,16 @@ impl HarnessServiceResponse {
         }
         id(&self.request_id)?;
         match &self.kind {
-            HarnessServiceResponseKind::Inspection(value) => {
+            HarnessServiceResponseKind::Inspection { response: value } => {
                 id(&value.native_version)?;
                 text(&value.executable_identity)?;
                 text(&value.config_namespace)?;
                 value.capabilities.validate()?;
             }
-            HarnessServiceResponseKind::Prepared(value) => value.validate()?,
-            HarnessServiceResponseKind::Opened(value) => value.validate()?,
-            HarnessServiceResponseKind::Receipt(value) => validate_receipt(value)?,
-            HarnessServiceResponseKind::Observations(value) => {
+            HarnessServiceResponseKind::Prepared { response: value } => value.validate()?,
+            HarnessServiceResponseKind::Opened { response: value } => value.validate()?,
+            HarnessServiceResponseKind::Receipt { response: value } => validate_receipt(value)?,
+            HarnessServiceResponseKind::Observations { response: value } => {
                 value.validate_retention()?;
                 if value.observations.len() > MAX_HARNESS_OBSERVATIONS {
                     return Err(HarnessContractError::BoundsExceeded);
@@ -653,31 +340,37 @@ impl HarnessServiceResponse {
                 }
             }
             HarnessServiceResponseKind::Acknowledged { mutation_id } => id(mutation_id)?,
-            HarnessServiceResponseKind::Reconciled(HarnessReconciliation::Known {
-                binding,
-                receipt,
-                ..
-            }) => {
+            HarnessServiceResponseKind::Reconciled {
+                response:
+                    HarnessReconciliation::Known {
+                        binding, receipt, ..
+                    },
+            } => {
                 binding.validate()?;
                 if let Some(receipt) = receipt {
                     validate_receipt(receipt)?;
                     binding.validate_owner(&receipt.session_id, receipt.generation)?;
                 }
             }
-            HarnessServiceResponseKind::Reconciled(HarnessReconciliation::KnownPrepared {
-                prepared,
-                receipt,
-                ..
-            }) => {
+            HarnessServiceResponseKind::Reconciled {
+                response:
+                    HarnessReconciliation::KnownPrepared {
+                        prepared, receipt, ..
+                    },
+            } => {
                 prepared.validate()?;
                 if let Some(receipt) = receipt {
                     validate_receipt(receipt)?;
-                    HarnessSessionTarget::Prepared(prepared.clone())
-                        .validate_owner(&receipt.session_id, receipt.generation)?;
+                    HarnessSessionTarget::Prepared {
+                        session: prepared.clone(),
+                    }
+                    .validate_owner(&receipt.session_id, receipt.generation)?;
                 }
             }
-            HarnessServiceResponseKind::AuthStatus(value) => validate_auth_status(value)?,
-            HarnessServiceResponseKind::AuthStep(value) => {
+            HarnessServiceResponseKind::AuthStatus {
+                response: value, ..
+            } => validate_auth_status(value)?,
+            HarnessServiceResponseKind::AuthStep { response: value } => {
                 id(&value.flow_id)?;
                 validate_auth_status(&value.status)?;
                 if let Some(interaction) = &value.interaction
@@ -686,7 +379,8 @@ impl HarnessServiceResponse {
                     return Err(HarnessContractError::InvalidShape);
                 }
             }
-            HarnessServiceResponseKind::Reconciled(_) | HarnessServiceResponseKind::Failure(_) => {}
+            HarnessServiceResponseKind::Reconciled { .. }
+            | HarnessServiceResponseKind::Failure { .. } => {}
         }
         wire(self, MAX_HARNESS_WIRE_BYTES)
     }
@@ -699,41 +393,26 @@ impl HarnessServiceResponse {
         if self.request_id != request.request_id || self.operation != request.kind.operation() {
             return Err(HarnessContractError::OperationMismatch);
         }
-        if matches!(self.kind, HarnessServiceResponseKind::Failure(_)) {
+        if matches!(self.kind, HarnessServiceResponseKind::Failure { .. }) {
             return Ok(());
         }
         match (&request.kind, &self.kind) {
-            (HarnessRequestKind::Inspect, HarnessServiceResponseKind::Inspection(value)) => {
+            (
+                HarnessRequestKind::Inspect,
+                HarnessServiceResponseKind::Inspection { response: value },
+            ) => {
                 if value.config_namespace != request.instance.config_namespace {
                     return Err(HarnessContractError::WrongOwner);
                 }
             }
-            (HarnessRequestKind::Open(open), HarnessServiceResponseKind::Prepared(prepared)) => {
-                if open.resume.is_some() {
-                    return Err(HarnessContractError::InvalidShape);
-                }
-                HarnessSessionTarget::Prepared(prepared.clone())
-                    .validate_owner(&open.session_id, open.generation)?;
-                if prepared.open_id != open.open_id
-                    || prepared.instance_id != request.instance.instance_id
-                {
-                    return Err(HarnessContractError::WrongOwner);
-                }
-            }
-            (HarnessRequestKind::Open(open), HarnessServiceResponseKind::Opened(binding)) => {
-                binding.validate_owner(&open.session_id, open.generation)?;
-                if binding.instance_id != request.instance.instance_id
-                    || open
-                        .resume
-                        .as_ref()
-                        .is_some_and(|expected| expected != binding)
-                {
-                    return Err(HarnessContractError::WrongOwner);
-                }
-            }
+            (
+                HarnessRequestKind::Open { request: open },
+                HarnessServiceResponseKind::Prepared { .. }
+                | HarnessServiceResponseKind::Opened { .. },
+            ) => validate_open_reply(&self.kind, open, &request.instance)?,
             (
                 HarnessRequestKind::Submit { submission, .. },
-                HarnessServiceResponseKind::Receipt(receipt),
+                HarnessServiceResponseKind::Receipt { response: receipt },
             ) => {
                 if receipt.session_id != submission.session_id
                     || receipt.submission_id != submission.submission_id
@@ -746,8 +425,8 @@ impl HarnessServiceResponse {
                 }
             }
             (
-                HarnessRequestKind::Observe(observe),
-                HarnessServiceResponseKind::Observations(page),
+                HarnessRequestKind::Observe { request: observe },
+                HarnessServiceResponseKind::Observations { response: page },
             ) => validate_observation_page_for(page, observe)?,
             (
                 HarnessRequestKind::Respond { response, .. },
@@ -765,18 +444,20 @@ impl HarnessServiceResponse {
                 }
             }
             (
-                HarnessRequestKind::Reconcile(value),
-                HarnessServiceResponseKind::Reconciled(result),
+                HarnessRequestKind::Reconcile { request: value },
+                HarnessServiceResponseKind::Reconciled { response: result },
             ) => validate_reconciliation_for(result, value, &request.instance)?,
             (
                 HarnessRequestKind::AuthStatus { .. },
-                HarnessServiceResponseKind::AuthStatus(status),
+                HarnessServiceResponseKind::AuthStatus {
+                    response: status, ..
+                },
             ) => validate_auth_owner(status, request)?,
             (
-                HarnessRequestKind::AuthBegin(value)
-                | HarnessRequestKind::AuthContinue(value)
-                | HarnessRequestKind::AuthCancel(value),
-                HarnessServiceResponseKind::AuthStep(step),
+                HarnessRequestKind::AuthBegin { request: value }
+                | HarnessRequestKind::AuthContinue { request: value }
+                | HarnessRequestKind::AuthCancel { request: value },
+                HarnessServiceResponseKind::AuthStep { response: step },
             ) => {
                 if step.flow_id != value.flow_id {
                     return Err(HarnessContractError::WrongOwner);
@@ -878,7 +559,9 @@ fn validate_reconciliation_for(
             if value.binding.is_some() {
                 return Err(HarnessContractError::InvalidShape);
             }
-            let target = HarnessSessionTarget::Prepared(prepared.clone());
+            let target = HarnessSessionTarget::Prepared {
+                session: prepared.clone(),
+            };
             target.validate_owner(&value.session_id, value.generation)?;
             validate_target_instance(&target, instance)?;
             if value.open_id.as_ref() != Some(&prepared.open_id) {
@@ -895,6 +578,79 @@ fn validate_reconciliation_for(
         return Err(HarnessContractError::WrongOwner);
     }
     Ok(())
+}
+
+fn validate_open_reply(
+    kind: &HarnessServiceResponseKind,
+    open: &HarnessOpenRequest,
+    instance: &HarnessInstance,
+) -> Result<(), HarnessContractError> {
+    match kind {
+        HarnessServiceResponseKind::Prepared { response: prepared } => {
+            if open.resume.is_some() {
+                return Err(HarnessContractError::InvalidShape);
+            }
+            HarnessSessionTarget::Prepared {
+                session: prepared.clone(),
+            }
+            .validate_owner(&open.session_id, open.generation)?;
+            if prepared.open_id != open.open_id || prepared.instance_id != instance.instance_id {
+                return Err(HarnessContractError::WrongOwner);
+            }
+        }
+        HarnessServiceResponseKind::Opened { response: binding } => {
+            binding.validate_owner(&open.session_id, open.generation)?;
+            if binding.instance_id != instance.instance_id
+                || open
+                    .resume
+                    .as_ref()
+                    .is_some_and(|expected| expected != binding)
+            {
+                return Err(HarnessContractError::WrongOwner);
+            }
+        }
+        _ => return Err(HarnessContractError::OperationMismatch),
+    }
+    Ok(())
+}
+
+fn validate_observe(
+    value: &HarnessObserveRequest,
+    instance: &HarnessInstance,
+) -> Result<(), HarnessContractError> {
+    if value.limit == 0
+        || usize::from(value.limit) > MAX_HARNESS_OBSERVATIONS
+        || value.wait_millis > 30_000
+    {
+        return Err(HarnessContractError::BoundsExceeded);
+    }
+    if let Some(cursor) = &value.after {
+        id(cursor)?;
+    }
+    validate_target_instance(&value.target, instance)?;
+    if let Some(retention) = &value.retention {
+        retention.validate_for(value.target.session_id(), value.target.generation())?;
+    }
+    Ok(())
+}
+
+fn validate_response_value(value: &HarnessResponseValue) -> Result<(), HarnessContractError> {
+    match value {
+        HarnessResponseValue::Answer {
+            choice_id,
+            text: value,
+        } => {
+            if let Some(choice) = choice_id {
+                id(choice)?;
+            }
+            text(value)
+        }
+        HarnessResponseValue::Assistance { text: value } => text(value),
+        HarnessResponseValue::Approval { reason, .. } => {
+            reason.as_deref().map_or(Ok(()), crate::reason)
+        }
+        HarnessResponseValue::Cancel => Ok(()),
+    }
 }
 
 fn validate_control(
