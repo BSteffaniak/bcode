@@ -57,6 +57,8 @@ build_tools = [
     "harness.queue",
     "harness.dequeue",
     "harness.dispatch",
+    # The outcome ledger: record the user's requested outcomes and keep their states current.
+    "harness.ledger",
     # Offered by the workflow plugin: start and steer workflow runs, and read their state.
     "workflow.run",
     "workflow.spawn",
@@ -121,6 +123,8 @@ build_tools = [
     "feedback.detach_occurrence",
 ]
 build_preauthorizations = [
+    # The outcome ledger changes only this session's record of requested outcomes.
+    "harness.ledger",
     # Feedback tools change only feedback records; agents cannot verify or dismiss items.
     "feedback.record",
     "feedback.triage",
@@ -147,6 +151,8 @@ plan_disabled_tools = [
     "harness.enqueue",
     "harness.dequeue",
     "harness.dispatch",
+    # Plan reads the ledger's summary through harness.context.
+    "harness.ledger",
     "workflow.run",
     "workflow.spawn",
     "workflow.edit_plan",

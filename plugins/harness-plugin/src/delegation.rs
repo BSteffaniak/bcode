@@ -74,6 +74,8 @@ pub enum SimpleInvocation {
     Dequeue(crate::queue::DequeueInput),
     /// `harness.dispatch`.
     Dispatch(crate::queue::DispatchInput),
+    /// `harness.ledger`.
+    Ledger(crate::ledger::LedgerInput),
 }
 
 /// Delegate a self-contained task to a Bcode child or a configured external coding agent.
@@ -229,6 +231,9 @@ impl SimpleInvocation {
             crate::queue::DISPATCH_TOOL => {
                 Self::Dispatch(serde_json::from_value(arguments.clone()).map_err(invalid)?)
             }
+            crate::ledger::LEDGER_TOOL => {
+                Self::Ledger(serde_json::from_value(arguments.clone()).map_err(invalid)?)
+            }
             _ => return Err("unknown harness tool".into()),
         };
         invocation.validate()?;
@@ -276,6 +281,7 @@ impl SimpleInvocation {
             Self::Enqueue(input) => input.validate(),
             Self::Dequeue(input) => input.validate(),
             Self::Dispatch(input) => input.validate(),
+            Self::Ledger(input) => input.validate(),
         }
     }
 
@@ -298,17 +304,19 @@ impl SimpleInvocation {
             | Self::Enqueue(_)
             | Self::Queue(_)
             | Self::Dequeue(_)
-            | Self::Dispatch(_) => &[],
+            | Self::Dispatch(_)
+            | Self::Ledger(_) => &[],
         }
     }
 
     /// Whether this invocation only reads (and drains observations); all others mutate.
     #[must_use]
     pub const fn read_only(&self) -> bool {
-        matches!(
-            self,
-            Self::Result(_) | Self::Wait(_) | Self::Context(_) | Self::Queue(_)
-        )
+        match self {
+            Self::Result(_) | Self::Wait(_) | Self::Context(_) | Self::Queue(_) => true,
+            Self::Ledger(input) => input.read_only(),
+            _ => false,
+        }
     }
 }
 
@@ -722,7 +730,8 @@ pub fn execute(
         | SimpleInvocation::Enqueue(_)
         | SimpleInvocation::Queue(_)
         | SimpleInvocation::Dequeue(_)
-        | SimpleInvocation::Dispatch(_) => Outcome::error(
+        | SimpleInvocation::Dispatch(_)
+        | SimpleInvocation::Ledger(_) => Outcome::error(
             json!({"status":"failed","reason":"native_delegation_unavailable","hint":"Bcode child delegation is disabled."}),
         ),
     }

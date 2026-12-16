@@ -672,9 +672,17 @@ pub fn context(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcom
         delegate_tool: Some(crate::delegation::DELEGATE_TOOL.to_owned()),
     };
     match call::<NativeContextResponse>(app, NATIVE_DELEGATION_CONTEXT_OPERATION, &request) {
-        Ok(response) => Outcome::ok(
-            serde_json::to_value(response).unwrap_or_else(|_| json!({"status":"unavailable"})),
-        ),
+        Ok(response) => {
+            let mut output =
+                serde_json::to_value(response).unwrap_or_else(|_| json!({"status":"unavailable"}));
+            // The outcome ledger's counts and open items, when the session records outcomes.
+            if let Some(ledger) = crate::ledger::context_summary(app)
+                && let Some(object) = output.as_object_mut()
+            {
+                object.insert("ledger".into(), ledger);
+            }
+            Outcome::ok(output)
+        }
         Err(failure) => native_failure(None, "context", &failure),
     }
 }

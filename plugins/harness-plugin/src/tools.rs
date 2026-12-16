@@ -135,10 +135,11 @@ fn simple_definitions(
         });
         definitions.push(ToolDefinition {
             name: crate::native::CONTEXT_TOOL.into(),
-            description: "Describe this Bcode session for delegation: session_id, parent, nesting depth, workspace, current model, available agent profiles, existing children with their status, the delegation limits, whether this session can delegate (can_delegate), the nesting levels still available (remaining_depth, unlimited when absent) and how many more children may run now (active_children_headroom).".into(),
+            description: "Describe this Bcode session for delegation: session_id, parent, nesting depth, workspace, current model, available agent profiles, existing children with their status, the delegation limits, whether this session can delegate (can_delegate), the nesting levels still available (remaining_depth, unlimited when absent) and how many more children may run now (active_children_headroom); when this session records outcomes with harness.ledger, also the ledger's counts per state and its open items (ledger).".into(),
             input_schema: json!({"type":"object", "additionalProperties":false, "properties": {}}),
         });
         definitions.extend(crate::queue::definitions(queue_settings));
+        definitions.push(crate::ledger::definition());
     }
     definitions
 }
@@ -244,6 +245,7 @@ const fn native_operation(invocation: &crate::delegation::SimpleInvocation) -> &
         S::Queue(_) => q::NATIVE_DELEGATION_QUEUE_OPERATION,
         S::Dequeue(_) => q::NATIVE_DELEGATION_DEQUEUE_OPERATION,
         S::Dispatch(_) => q::NATIVE_DELEGATION_DISPATCH_OPERATION,
+        S::Ledger(_) => bcode_session_models::outcome_ledger::NATIVE_DELEGATION_LEDGER_OPERATION,
     }
 }
 
@@ -305,7 +307,8 @@ fn prepare_simple(
         | S::Enqueue(_)
         | S::Queue(_)
         | S::Dequeue(_)
-        | S::Dispatch(_) => {
+        | S::Dispatch(_)
+        | S::Ledger(_) => {
             if !native.enabled {
                 return Err("Bcode child delegation is disabled".into());
             }
@@ -593,6 +596,7 @@ fn invoke_native(
         S::Queue(_) => Some(crate::queue::queue(app, settings)),
         S::Dequeue(input) => Some(crate::queue::dequeue(app, input)),
         S::Dispatch(input) => Some(crate::queue::dispatch(app, input, settings)),
+        S::Ledger(input) => Some(crate::ledger::ledger(app, input)),
     }
 }
 
@@ -739,6 +743,7 @@ mod tests {
             crate::queue::QUEUE_TOOL,
             crate::queue::DEQUEUE_TOOL,
             crate::queue::DISPATCH_TOOL,
+            crate::ledger::LEDGER_TOOL,
         ]) {
             assert!(names.iter().any(|name| name == tool), "{tool} missing");
         }

@@ -322,7 +322,25 @@ pub fn queue(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcome 
             "tasks": [],
             "note": "This session has no work queue. harness.enqueue creates one.",
         })),
-        Ok(response) => Outcome::ok(present(&response)),
+        Ok(response) => {
+            let mut output = present(&response);
+            // States of the ledger items the listed tasks reference.
+            let references = output["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|task| task["ledger_refs"].as_array())
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let items = crate::ledger::referenced_items(app, &references);
+            if !items.is_null() {
+                output["ledger_items"] = items;
+            }
+            Outcome::ok(output)
+        }
         Err(failure) => crate::native::native_failure(None, "queue", &failure),
     }
 }
