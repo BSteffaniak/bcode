@@ -267,7 +267,20 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
       }, 'canonical turn finished');
       await checkpoint('terminal');
       if (scenario.kind === 'permission-approve' || scenario.kind === 'batch-approve') {
-        const producerAction = regions.find(region => !region.disabled && region.id.startsWith('bcode-web/transcript-item:') && region.label === 'Producer action');
+        const committedProducerAction = () => regions.find(region => !region.disabled && region.id.startsWith('bcode-web/transcript-item:') && region.label === 'Producer action');
+        let producerAction = committedProducerAction();
+        // The batch turn (two tool cards, two permission cards and the reply) is taller
+        // than the 30-row viewport, which follows the latest output: scroll the
+        // committed transcript back with real wheel input until a tool card's action
+        // is committed on screen.
+        for (let tick = 0; !producerAction && tick < 24; tick++) {
+          const rect = canvas.getBoundingClientRect();
+          canvas.dispatchEvent(new WheelEvent('wheel', {deltaY:-100, deltaMode:0,
+            clientX:rect.left + rect.width / 2, clientY:rect.top + rect.height / 4, bubbles:true, cancelable:true}));
+          await pause();
+          await mounted.refresh();
+          producerAction = committedProducerAction();
+        }
         assert(producerAction, `filesystem producer supplied no committed local action: ${JSON.stringify(regions)}`);
         const before = await checkpoint('producer-before');
         const sequence = observed.snapshot.latest_sequence;
