@@ -40,6 +40,7 @@ This inventory classifies Bcode operational limits so hardcoded defaults do not 
 | --- | --- | ---: | --- | --- |
 | `max_depth` | Harness plugin | Unlimited | Optional policy limit | Rejects delegation below the configured depth. |
 | `max_active_children` | Harness plugin | 32 | Configurable bounded default | Rejects delegation while the parent has this many active children. |
+| `min_free_disk_bytes` | Harness plugin | 4 GiB | Configurable bounded default (0 disables) | Refuses a new child worktree while its filesystem has less free space; queued tasks wait instead of blocking. |
 
 ## Filesystem edit limits
 

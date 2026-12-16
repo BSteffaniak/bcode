@@ -190,10 +190,39 @@ flight, blocked items, delivered items without evidence). See
 
 ## 5. Resource budgets
 
-* Worktree creation checks free space on the target filesystem and refuses
-  with a clear error below a configured floor.
-* `harness.context` reports free disk space for the workspace alongside
-  delegation headroom so coordinators can size fan-out.
+Fan-out is bounded by `max_active_children`, and disk space by a floor on new
+child worktrees: `min_free_disk_bytes` in the native delegation settings,
+default 4 GiB, zero to disable. It is an absolute floor because what runs out
+is room for one more checkout and its build outputs, which does not grow with
+disk size.
+
+* Creating a child worktree (`harness.delegate` with `worktree_name`, or a
+  queued task with one) reads free space on the filesystem that receives it
+  (the configured worktree root, or its nearest existing ancestor) under the
+  daemon's worktree creation serialization. Below the floor it refuses with
+  `native_delegation_disk_space_low`, naming the directory, the free space
+  and the floor, before anything is created. A reading is an observation, not
+  a reservation, and an unreadable filesystem does not refuse creation. The
+  reading reuses `bcode_confined_fs` volume queries; no dependency was added.
+* The dispatcher treats the refusal as transient: the task stays queued
+  rather than blocked (blocking would block its dependents and need each one
+  restored by hand), the pass stops there to keep priority order, and the
+  session gets one `deferred` dispatcher notification per low-space episode.
+  The task is retried at the next trigger; every `harness.dispatch` call
+  triggers a pass, so a coordinator that freed space with nothing running can
+  retry. A session waiting for space does not keep the daemon from stopping
+  for idleness; its marker stays, so the next startup retries it.
+* `harness.context` reports `disk` alongside delegation headroom: free space
+  on the workspace's filesystem, on the worktree root's filesystem when it
+  differs, the floor, and whether a new worktree would be refused now. It
+  costs two volume queries and loading the repository's worktree
+  configuration. The harness plugin adds a sentence sizing worktree fan-out
+  against the floor.
+* Background shell jobs are not checked: their logs are already capped, and
+  the floor belongs to the harness plugin's settings, which the shell plugin
+  does not read.
+
+See [native delegation](native-delegation.md#limits).
 
 ## Execution context for host-produced work
 

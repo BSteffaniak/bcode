@@ -18,7 +18,8 @@ instance is configured) creates a native Bcode child of the calling session thro
 `harness.context` are offered with it; `harness.continue`, `harness.result` and
 `harness.interrupt` try the native interface first and fall back to the managed-session path for
 external children. Native delegation is enabled by default and configured under
-`[plugins.config."bcode.harness".native]` (`enabled`, `max_depth`, `max_active_children`). See
+`[plugins.config."bcode.harness".native]` (`enabled`, `max_depth`, `max_active_children`,
+`queue_concurrency`, `min_free_disk_bytes`). See
 [`docs/native-delegation.md`](../../docs/native-delegation.md).
 
 For native children:
@@ -26,6 +27,8 @@ For native children:
 * `worktree_name` asks the host to create a new Git worktree (repository `[worktree]`
   configuration, base `HEAD`) and run the child there; the delegate result reports its path and
   branch. Worktrees are never removed automatically (`worktree.remove` after integration).
+  Creation is refused (`native_delegation_disk_space_low`) while the worktree filesystem has less
+  than `min_free_disk_bytes` free (default 4 GiB; 0 disables).
 * Pending entries carry bounded previews of what is asked (tool, argument preview with
   secret-named fields withheld, policy reason, resources, question text). Only the user answers.
 * Refusals carry the host code as `reason` and, from the native delegation interface only, the
@@ -34,8 +37,9 @@ For native children:
   unavailable; the hint is to `harness.continue` the same child.
 * `harness.wait` fits every child into a 12 KiB output, shortening latest results
   (`latest_result_truncated`) before identities, statuses, failures or prompts.
-* `harness.context` reports `can_delegate`, `remaining_depth`, `active_children` and
-  `active_children_headroom`.
+* `harness.context` reports `can_delegate`, `remaining_depth`, `active_children`,
+  `active_children_headroom` and `disk` (free space for the workspace and new worktrees, the
+  floor, and a `note` sizing worktree fan-out).
 
 ## Model-facing delegation shapes
 

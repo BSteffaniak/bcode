@@ -69,6 +69,13 @@ maximum parallel throughput; integrate each child's branch afterwards (merge or 
 
 * Credentials are resolved before anything is created on disk, and creation runs under the
   `harness.delegate` permission like any other mutation of this tool.
+* Creation is refused with `native_delegation_disk_space_low` when the filesystem that receives
+  the worktree (the configured worktree root, or its nearest existing ancestor) has less free
+  space than `min_free_disk_bytes` (see [limits](#limits)). Nothing is created; the detail names
+  the directory, the free space and the floor. The check runs under the creation serialization,
+  so each creation sees the space earlier ones used. A reading is an observation, not a
+  reservation: builds in running children can still fill the disk afterwards. A filesystem whose
+  free space cannot be read does not refuse creation.
 * An identical retry of a delegation whose child exists reuses that child and its directory; it
   never creates a second worktree. A retry after the worktree was created but the child was not
   creates the next free name.
@@ -142,12 +149,17 @@ enabled = true            # offer Bcode children (default true)
 max_depth = 4             # optional; unlimited when omitted
 max_active_children = 32  # default 32
 queue_concurrency = 4     # target concurrency of a new work queue (default 4)
+min_free_disk_bytes = 4294967296  # free space new worktrees must leave (default 4 GiB; 0 disables)
 ```
 
 * `max_depth` bounds how deep a delegated child may sit below its root session; a root session's
   child has depth 1. The check walks at most `max_depth` ancestors.
 * `max_active_children` bounds a parent's simultaneously running, queued or waiting children.
   Counting reads bounded activity pages.
+* `min_free_disk_bytes` is the free space the worktree filesystem must have for a new child
+  worktree (`worktree_name`) to be created. The default, 4 GiB, is an absolute floor rather than a
+  fraction of the disk: what runs out is room for one more checkout and its build outputs, which
+  does not grow with disk size. Delegations without a new worktree are not checked.
 
 Exceeding a limit returns a typed failure (`native_delegation_depth_exceeded`,
 `native_delegation_active_children_exhausted`) the model can act on.
@@ -155,7 +167,13 @@ Exceeding a limit returns a typed failure (`native_delegation_depth_exceeded`,
 `harness.context` reports `can_delegate` (the calling turn's agent is offered `harness.delegate`
 under the turn's tool policy and the depth limit allows another level), `remaining_depth`
 (`max_depth - depth`; absent when unlimited), `active_children` and
-`active_children_headroom` (how many more children may start now).
+`active_children_headroom` (how many more children may start now). It also reports `disk`:
+`workspace_available_bytes` for the session's workspace filesystem, `worktree_root` and
+`worktree_available_bytes` when new worktrees go to a different filesystem, `min_free_bytes`,
+and `worktree_creation_refused` when a new worktree would be refused now. The plugin adds a
+one-sentence `note` sizing worktree fan-out against the floor. The readings cost two volume
+queries plus loading the repository's worktree configuration; an unreadable filesystem is
+omitted.
 
 ## Failures
 
@@ -240,7 +258,16 @@ settled whenever the session has fewer active children than its target concurren
 `queue_concurrency`, at most `max_active_children`) and dispatch is not paused. It starts the task
 through the same path as `harness.delegate`: the same limits and reservations, credentials, worktree
 creation, spawn, permission policy and interaction routing. A task whose start finds no free
-delegation slot stays queued. A task that cannot start for another reason, such as the parent's
+delegation slot stays queued. A task whose new worktree is refused for low disk space
+(`native_delegation_disk_space_low`) also stays queued, because freeing space can clear it:
+blocking it would also block its dependents and need each one restored by hand. The pass stops
+there, keeping priority order, and the session is told once per low-space episode (a `deferred`
+notification with the refusal as its reason); the episode ends when a later start gets past the
+space check. The task is retried at the next trigger, and every `harness.dispatch` call triggers a
+pass, so a coordinator that freed space with nothing running retries with `harness.dispatch`
+(for example `paused: false`). A session waiting for space does not keep the daemon from stopping
+for idleness, but its marker stays, so the next startup retries it. A task that cannot start for
+another reason, such as the parent's
 account being unavailable to children (`native_delegation_account_unavailable`) or a worktree
 failure, becomes blocked with that reason instead of being retried. The dispatcher runs after
 enqueue and dispatch changes, after a delegated child of the session settles (once the child's
@@ -266,11 +293,14 @@ bypasses permission policy only when the enqueuing turn could pass bypass to chi
 been revoked since, and the session is still in bypass; that link is daemon memory only, so after
 a daemon restart queued `inherit` tasks start enforcing.
 
-**Notifications.** Each start, and each task found blocked, is reported to the session through a
-[session notification](orchestration-runtime.md#1-session-notifications) worded by the enqueuing
-plugin (`bcode.dispatch-notifier/v1` in `bcode_plugin_sdk::dispatch_notification`). The
-idempotency key `queue:<task_id>:<attempt>:<started|blocked>` delivers each at most once; the
-attempt grows each time a blocked task is returned to the queue. The children's own outcomes are
+**Notifications.** Each start, each task found blocked, and each low-space deferral is reported to
+the session through a [session notification](orchestration-runtime.md#1-session-notifications)
+worded by the enqueuing plugin (`bcode.dispatch-notifier/v1` in
+`bcode_plugin_sdk::dispatch_notification`). The idempotency key
+`queue:<task_id>:<attempt>:<started|blocked>` delivers each at most once; the attempt grows each
+time a blocked task is returned to the queue. A deferral's key adds the episode's start time
+(`queue:<task_id>:<attempt>:deferred:<unix_ms>`); episodes are daemon memory, so a restarted
+daemon may report a continuing low-space episode once more. The children's own outcomes are
 reported as usual.
 
 **Bounds.** At most 32 tasks per call and 1 MiB of prompt text per call, 64 queued or blocked
