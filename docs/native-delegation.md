@@ -14,8 +14,8 @@ default; external coding agents remain available as configured targets of the sa
 | Tool | Purpose |
 | --- | --- |
 | `harness.delegate` | Create a child of this session, submit `prompt` as its first turn and return its `session_id` immediately. |
-| `harness.wait` | Block until any (default) or all named children settle, fail or need attention, or a timeout passes. |
-| `harness.result` | Summarize one child: status, latest assistant text, pending prompts. |
+| `harness.wait` | Block until any (default) or all named children settle, fail or need attention, or a timeout passes. Accepts queued task IDs (see [work queue](#work-queue)). |
+| `harness.result` | Summarize one child: status, latest assistant text, pending prompts. Accepts a queued task ID. |
 | `harness.continue` | Submit the next turn to a child. |
 | `harness.interrupt` | Interrupt a child's active turn and clear its queue. |
 | `harness.context` | This session's ID, parent, depth, workspace, model, agent profiles, children, limits, and whether and how much it can still delegate. |
@@ -252,6 +252,17 @@ A task's identity (`task_id`) is the child session it starts, derived from the e
 invocation, the task's position and its prompt, so an identical retry finds its tasks already
 queued. States are `queued`, `blocked` (with a host-authored `reason`), `started` (its
 `child_session_id` is the `task_id`) and `cancelled`.
+
+**Waiting on tasks.** `harness.wait` and `harness.result` accept a `task_id` wherever they accept
+a child. The host looks the ID up among the caller's delegated children first and then in the
+caller's own queue only; a task of another session's queue stays `native_delegation_not_found`.
+Before its child starts, a task reports status `queued`, `blocked` (its reason in `failure`) or
+`cancelled`, with its title. A wait keeps waiting for a queued task, follows its child once it
+starts until the child settles, fails or needs attention, and returns a task that is or becomes
+blocked or cancelled with that status, under the usual `until` and timeout. Queue changes publish
+no activity, so a wait that follows a task also rechecks the queue every 500 ms. These statuses
+are additions to `NativeChildStatus` that only queued task IDs produce, which earlier builds
+refused as unknown sessions.
 
 **Dispatch.** The host dispatcher starts the highest-priority queued task whose dependencies
 settled whenever the session has fewer active children than its target concurrency (default

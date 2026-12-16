@@ -116,9 +116,9 @@ fn simple_definitions(
         },
         ToolDefinition {
             name: crate::delegation::RESULT_TOOL.into(),
-            description: "Check a delegated child session: status (running, settled, needs_attention, interrupted, failed, failed_transient), latest_result text, the failure reason and pending approvals/questions with a preview of what they ask. Settled means idle, not accepted: review latest_result. For external agents, pass the returned cursor as after to read only newer activity.".into(),
+            description: "Check a delegated child session: status (running, settled, needs_attention, interrupted, failed, failed_transient), latest_result text, the failure reason and pending approvals/questions with a preview of what they ask. Settled means idle, not accepted: review latest_result. A task_id from this session's work queue (harness.enqueue) is accepted too: before its child starts it reports queued, blocked (failure says why) or cancelled. For external agents, pass the returned cursor as after to read only newer activity.".into(),
             input_schema: json!({"type":"object", "additionalProperties":false, "required":["session_id"], "properties": {
-                "session_id": {"type":"string", "description":"Delegated child session_id."},
+                "session_id": {"type":"string", "description":"Delegated child session_id, or a task_id from this session's work queue."},
                 "after": {"type":"string", "description":"External agents only: cursor from a previous harness.result."},
             }}),
         },
@@ -126,9 +126,9 @@ fn simple_definitions(
     if native {
         definitions.push(ToolDefinition {
             name: crate::native::WAIT_TOOL.into(),
-            description: "Block until delegated Bcode children settle, fail or need attention (until \"any\", the default, or \"all\"), or the timeout passes. Returns every child's status, failure reason and pending prompts, with latest_result previews shortened to share one output budget (latest_result_truncated marks a shortened preview; harness.result returns the longer text). Prefer this to repeatedly calling harness.result.".into(),
+            description: "Block until delegated Bcode children settle, fail or need attention (until \"any\", the default, or \"all\"), or the timeout passes. Returns every child's status, failure reason and pending prompts, with latest_result previews shortened to share one output budget (latest_result_truncated marks a shortened preview; harness.result returns the longer text). Task IDs from this session's work queue (harness.enqueue) are accepted too: a queued task keeps the wait going until its child starts and then settles, and a task that is or becomes blocked (failure says why) or cancelled returns with that status. Prefer this to repeatedly calling harness.result.".into(),
             input_schema: json!({"type":"object", "additionalProperties":false, "required":["session_ids"], "properties": {
-                "session_ids": {"type":"array", "items":{"type":"string"}, "minItems":1, "maxItems": bcode_session_models::delegation::MAX_DELEGATION_BATCH, "description":"Delegated Bcode child session_ids."},
+                "session_ids": {"type":"array", "items":{"type":"string"}, "minItems":1, "maxItems": bcode_session_models::delegation::MAX_DELEGATION_BATCH, "description":"Delegated Bcode child session_ids, or task_ids from this session's work queue."},
                 "until": {"type":"string", "enum":["any","all"], "description":"Return when any child (default) or all children stop running."},
                 "timeout_seconds": {"type":"integer", "minimum":0, "maximum": bcode_session_models::delegation::MAX_DELEGATION_WAIT_MS / 1000, "description":"Deadline in seconds (default 300)."},
             }}),

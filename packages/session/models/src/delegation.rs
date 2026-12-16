@@ -374,7 +374,8 @@ impl NativeContinueRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeResultRequest {
-    /// Children to summarize, at most [`MAX_DELEGATION_BATCH`].
+    /// Children to summarize, at most [`MAX_DELEGATION_BATCH`]. The task ID of a task in the
+    /// calling session's work queue is accepted too, since it is the child the task starts.
     pub session_ids: Vec<SessionId>,
 }
 
@@ -393,7 +394,9 @@ pub enum NativeWaitUntil {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeWaitRequest {
-    /// Children to wait for, at most [`MAX_DELEGATION_BATCH`].
+    /// Children to wait for, at most [`MAX_DELEGATION_BATCH`]. The task ID of a task in the
+    /// calling session's work queue is accepted too: the wait follows it until it starts and
+    /// then its child, and a task that becomes blocked or is cancelled returns.
     pub session_ids: Vec<SessionId>,
     /// Completion condition.
     #[serde(default)]
@@ -478,6 +481,13 @@ pub enum NativeChildStatus {
     Interrupted,
     /// State cannot be verified.
     Unknown,
+    /// A task of the parent's work queue that has not started its child yet.
+    Queued,
+    /// A task of the parent's work queue that will not start until someone acts; the summary's
+    /// `failure` carries the host-authored reason.
+    Blocked,
+    /// A task of the parent's work queue that was cancelled before it started.
+    Cancelled,
 }
 
 impl NativeChildStatus {
@@ -502,11 +512,12 @@ impl NativeChildStatus {
 
     /// Whether a waiter should stop waiting for this child.
     ///
-    /// Unverifiable state (for example a child whose scheduler is not yet observed) keeps
-    /// waiting; a wait still returns at its deadline.
+    /// Unverifiable state (for example a child whose scheduler is not yet observed) and a
+    /// queued task that has not started keep waiting; a wait still returns at its deadline. A
+    /// blocked or cancelled task returns, since it will not start on its own.
     #[must_use]
     pub const fn is_terminal_for_wait(self) -> bool {
-        !matches!(self, Self::Running | Self::Unknown)
+        !matches!(self, Self::Running | Self::Unknown | Self::Queued)
     }
 }
 
@@ -565,7 +576,8 @@ pub struct NativeChildSummary {
     /// Whether `latest_result` was truncated.
     #[serde(default)]
     pub latest_result_truncated: bool,
-    /// Why the latest turn did not complete, bounded; absent when it completed or is running.
+    /// Why the latest turn did not complete, or why a queued task is blocked, bounded; absent
+    /// when it completed or is running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
     /// Pending interactions, at most [`MAX_DELEGATION_PENDING`].

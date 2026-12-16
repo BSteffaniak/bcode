@@ -24,6 +24,7 @@ use bcode_session_models::delegation::{
 use bcode_session_models::delegation_queue::DEFAULT_QUEUE_CONCURRENCY;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 use crate::delegation::{CallFailure, InvocationScope, ManagedApplication, Outcome};
 
@@ -443,6 +444,11 @@ pub fn result(app: &dyn ManagedApplication, session_id: &str) -> Option<Outcome>
         Ok(mut response) => response.children.pop().map(|summary| {
             let note = if summary.status == NativeChildStatus::FailedTransient {
                 TRANSIENT_HINT
+            } else if matches!(
+                summary.status,
+                NativeChildStatus::Queued | NativeChildStatus::Blocked | NativeChildStatus::Cancelled
+            ) {
+                "This work queue task has not started its child: queued tasks start as lanes free up, a blocked task (failure says why) starts only after harness.dequeue reprioritizes it, and a cancelled task never starts. harness.wait follows a queued task until its child settles."
             } else {
                 "settled means the child is idle, not that its work is accepted; review latest_result."
             };
@@ -516,7 +522,7 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
                 "next": if response.timed_out {
                     "No child reached the condition before the deadline; wait again or check harness.result."
                 } else {
-                    "Review each child's status and latest_result; a failed child reports why in failure. needs_attention means the user must answer a prompt in this session (pending says what is asked). A shortened latest_result (latest_result_truncated) is available in full from harness.result."
+                    "Review each child's status and latest_result; a failed child reports why in failure. needs_attention means the user must answer a prompt in this session (pending says what is asked). A queued task has not started yet; a blocked one reports why in failure and starts only after harness.dequeue reprioritizes it. A shortened latest_result (latest_result_truncated) is available in full from harness.result."
                 },
             });
             if transient {
@@ -539,17 +545,19 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
 /// Guidance that keeps a coordinator's lanes full: present when a listed child returned
 /// while others still run, or when at most one listed child is still working.
 fn pipeline_hint(response: &NativeSummariesResponse) -> Option<String> {
-    let working = response
-        .children
-        .iter()
-        .filter(|child| {
-            matches!(
-                child.status,
-                NativeChildStatus::Running | NativeChildStatus::NeedsAttention
-            )
-        })
-        .count();
-    let returned = response.children.len() - working;
+    let count = |statuses: &[NativeChildStatus]| {
+        response
+            .children
+            .iter()
+            .filter(|child| statuses.contains(&child.status))
+            .count()
+    };
+    let working = count(&[
+        NativeChildStatus::Running,
+        NativeChildStatus::NeedsAttention,
+    ]);
+    let queued = count(&[NativeChildStatus::Queued]);
+    let returned = response.children.len() - working - queued;
     if response.children.is_empty() || (returned == 0 && working > 1) {
         return None;
     }
@@ -557,6 +565,12 @@ fn pipeline_hint(response: &NativeSummariesResponse) -> Option<String> {
         "{returned} of the {} listed children returned and {working} still running.",
         response.children.len()
     );
+    if queued > 0 {
+        let _ = write!(
+            hint,
+            " {queued} listed queued task(s) have not started yet."
+        );
+    }
     if returned > 0 {
         hint.push_str(" Before waiting again, integrate or redirect what returned and delegate any ready independent work, so finished lanes are replaced instead of the batch draining.");
     }

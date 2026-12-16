@@ -1044,3 +1044,147 @@ async fn queues_survive_reopening_the_session_store() {
         other => panic!("unexpected event {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // One scenario: a task followed from queued to each end state.
+async fn waits_and_results_follow_queued_tasks_until_they_settle_block_or_are_cancelled() {
+    use bcode_session_models::delegation::{NATIVE_DELEGATION_RESULT_OPERATION, NativeChildStatus};
+    let fixture = Fixture::new().await;
+    let parent = fixture.coordinator().await;
+    fixture
+        .dispatch(
+            parent,
+            serde_json::json!({"paused": true, "target_concurrency": 4, "limits": limits()}),
+        )
+        .await;
+    let queued = fixture
+        .enqueue(
+            parent,
+            vec![
+                task("echo-all lane", "lane", 0, &[]),
+                task("echo-all dropped", "dropped", 0, &[]),
+                task("echo-all orphan", "orphan", 0, &["dropped"]),
+            ],
+        )
+        .await;
+    let lane = task_id(&queued, "lane");
+    let dropped = task_id(&queued, "dropped");
+    let orphan = task_id(&queued, "orphan");
+
+    // A queued task's ID names the child it will start; before that it reports as queued.
+    let result: NativeSummariesResponse = fixture
+        .call(
+            parent,
+            NATIVE_DELEGATION_RESULT_OPERATION,
+            serde_json::json!({"session_ids": [lane, dropped]}),
+        )
+        .await;
+    assert!(
+        result
+            .children
+            .iter()
+            .all(|child| child.status == NativeChildStatus::Queued),
+        "{result:?}"
+    );
+    assert_eq!(result.children[0].session_id, lane);
+    assert_eq!(result.children[0].title.as_deref(), Some("lane"));
+    // A wait keeps waiting while the task stays queued.
+    let waited: NativeSummariesResponse = fixture
+        .call(
+            parent,
+            NATIVE_DELEGATION_WAIT_OPERATION,
+            serde_json::json!({"session_ids": [lane], "timeout_ms": 300}),
+        )
+        .await;
+    assert!(waited.timed_out, "{waited:?}");
+    assert_eq!(waited.children[0].status, NativeChildStatus::Queued);
+
+    // A task cancelled while a wait follows it returns as cancelled.
+    let (waited, ()) = tokio::join!(
+        fixture.call::<NativeSummariesResponse>(
+            parent,
+            NATIVE_DELEGATION_WAIT_OPERATION,
+            serde_json::json!({"session_ids": [dropped], "timeout_ms": 30_000}),
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _: NativeQueueResponse = fixture
+                .call(
+                    parent,
+                    NATIVE_DELEGATION_DEQUEUE_OPERATION,
+                    serde_json::json!({"tasks": ["dropped"], "action": "cancel"}),
+                )
+                .await;
+        }
+    );
+    assert!(!waited.timed_out, "{waited:?}");
+    assert_eq!(waited.children[0].status, NativeChildStatus::Cancelled);
+
+    // Resuming dispatch: the queued task starts and its child settles, while the dependent of
+    // the cancelled task becomes blocked and returns with the reason.
+    let (waited, ()) = tokio::join!(
+        fixture.call::<NativeSummariesResponse>(
+            parent,
+            NATIVE_DELEGATION_WAIT_OPERATION,
+            serde_json::json!({
+                "session_ids": [lane, orphan],
+                "until": NativeWaitUntil::All,
+                "timeout_ms": 60_000,
+            }),
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = fixture
+                .dispatch(
+                    parent,
+                    serde_json::json!({"paused": false, "limits": limits()}),
+                )
+                .await;
+        }
+    );
+    assert!(!waited.timed_out, "{waited:?}");
+    assert_eq!(waited.children[0].session_id, lane);
+    assert_eq!(waited.children[0].status, NativeChildStatus::Settled);
+    assert_eq!(waited.children[1].status, NativeChildStatus::Blocked);
+    assert!(
+        waited.children[1]
+            .failure
+            .as_deref()
+            .is_some_and(|reason| reason.contains("dependency dropped was cancelled")),
+        "{waited:?}"
+    );
+
+    // Only the caller's own queue is consulted: another session cannot name these tasks.
+    assert_eq!(
+        fixture
+            .failure(
+                fixture.root_session,
+                NATIVE_DELEGATION_WAIT_OPERATION,
+                serde_json::json!({"session_ids": [orphan], "timeout_ms": 100}),
+            )
+            .await,
+        "native_delegation_not_found"
+    );
+    assert_eq!(
+        fixture
+            .failure(
+                fixture.root_session,
+                NATIVE_DELEGATION_RESULT_OPERATION,
+                serde_json::json!({"session_ids": [orphan]}),
+            )
+            .await,
+        "native_delegation_not_found"
+    );
+    // An ID that is neither a child nor a task of the caller's queue is unknown.
+    assert_eq!(
+        fixture
+            .failure(
+                parent,
+                NATIVE_DELEGATION_RESULT_OPERATION,
+                serde_json::json!({"session_ids": [SessionId::new()]}),
+            )
+            .await,
+        "native_delegation_not_found"
+    );
+    drop(fixture);
+}

@@ -770,9 +770,16 @@ async fn dependencies(
                             dependency.task_id
                         ));
                     }
+                    NativeChildStatus::Blocked | NativeChildStatus::Cancelled => {
+                        return Dependency::Failed(format!(
+                            "dependency {key} (child {}) did not start",
+                            dependency.task_id
+                        ));
+                    }
                     NativeChildStatus::Running
                     | NativeChildStatus::NeedsAttention
-                    | NativeChildStatus::Unknown => waiting = true,
+                    | NativeChildStatus::Unknown
+                    | NativeChildStatus::Queued => waiting = true,
                 }
             }
         }

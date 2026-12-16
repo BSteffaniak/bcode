@@ -39,8 +39,9 @@ use bcode_session_models::delegation::{
     bounded_single_line,
 };
 use bcode_session_models::delegation_queue::{
-    NATIVE_DELEGATION_DEQUEUE_OPERATION, NATIVE_DELEGATION_DISPATCH_OPERATION,
-    NATIVE_DELEGATION_ENQUEUE_OPERATION, NATIVE_DELEGATION_QUEUE_OPERATION,
+    DelegationQueueTask, DelegationTaskState, NATIVE_DELEGATION_DEQUEUE_OPERATION,
+    NATIVE_DELEGATION_DISPATCH_OPERATION, NATIVE_DELEGATION_ENQUEUE_OPERATION,
+    NATIVE_DELEGATION_QUEUE_OPERATION,
 };
 use bcode_session_models::{
     ClientId, ExecutionInteractionRoute, ModelTurnOutcome, SessionActivityQuery,
@@ -64,6 +65,8 @@ const MAX_CANCEL_SCAN_PAGES: usize = 2;
 const MAX_CONTEXT_CHILDREN: usize = 16;
 const MAX_CONTEXT_DEPTH_WALK: u32 = 256;
 const WAIT_POLL: Duration = Duration::from_secs(2);
+/// Poll interval while a wait follows a queued task, whose queue changes publish no activity.
+const WAIT_TASK_POLL: Duration = Duration::from_millis(500);
 
 /// Per-parent in-flight delegation slot reservations.
 ///
@@ -260,11 +263,12 @@ impl Failure {
     }
 }
 
+/// Failure code of a session that does not exist.
+const NOT_FOUND: &str = "native_delegation_not_found";
+
 pub fn session_failure(error: &bcode_session::SessionError) -> Failure {
     match error {
-        bcode_session::SessionError::NotFound(_) => {
-            Failure::new("native_delegation_not_found", "session not found")
-        }
+        bcode_session::SessionError::NotFound(_) => Failure::new(NOT_FOUND, "session not found"),
         _ => Failure::new(
             "native_delegation_unavailable",
             "session state could not be read",
@@ -1334,27 +1338,142 @@ async fn result(
 ) -> Result<NativeSummariesResponse, Failure> {
     bcode_session_models::delegation::validate_batch(&input.session_ids)
         .map_err(|message| Failure::new("native_delegation_invalid_request", message))?;
-    let children = verified_children(state, caller.session_id, &input.session_ids).await?;
-    let mut summaries = Vec::with_capacity(children.len());
-    for child in &children {
-        summaries.push(summarize(state, child).await);
-    }
+    let mut targets = resolve_targets(state, caller.session_id, &input.session_ids).await?;
+    let summaries = observe_targets(state, caller.session_id, &mut targets).await;
     Ok(NativeSummariesResponse {
         children: summaries,
         timed_out: false,
     })
 }
 
-async fn verified_children(
+/// One session a result or wait names: a delegated child of the caller, or a task of the
+/// caller's own work queue that has not started its child yet (the task ID is that child's ID).
+#[derive(Debug)]
+enum Target {
+    Child(SessionSummary),
+    Task(SessionId),
+}
+
+/// Resolve each named session against the caller's delegated children, then against the
+/// caller's own work queue. Another session's queue is never consulted, so a task queued by
+/// another session stays unknown.
+async fn resolve_targets(
     state: &ServerState,
     caller: SessionId,
     session_ids: &[SessionId],
-) -> Result<Vec<SessionSummary>, Failure> {
-    let mut children = Vec::with_capacity(session_ids.len());
+) -> Result<Vec<Target>, Failure> {
+    let mut targets = Vec::with_capacity(session_ids.len());
+    let mut queue = None;
     for session_id in session_ids {
-        children.push(require_delegated_child(state, caller, *session_id).await?.0);
+        match require_delegated_child(state, caller, *session_id).await {
+            Ok((summary, _)) => targets.push(Target::Child(summary)),
+            Err(failure) if failure.code == NOT_FOUND => {
+                if queue.is_none() {
+                    queue = Some(crate::delegation_queue::load(state, caller).await?);
+                }
+                let queued = queue
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|queue| {
+                        queue.tasks.iter().any(|task| {
+                            task.task_id == *session_id
+                                && task.state != DelegationTaskState::Started
+                        })
+                    });
+                if !queued {
+                    return Err(failure);
+                }
+                targets.push(Target::Task(*session_id));
+            }
+            Err(failure) => return Err(failure),
+        }
     }
-    Ok(children)
+    Ok(targets)
+}
+
+/// The summary of a task that has not started its child.
+fn task_summary(task: &DelegationQueueTask) -> NativeChildSummary {
+    let status = match task.state {
+        DelegationTaskState::Queued => NativeChildStatus::Queued,
+        DelegationTaskState::Blocked => NativeChildStatus::Blocked,
+        DelegationTaskState::Cancelled => NativeChildStatus::Cancelled,
+        DelegationTaskState::Started => NativeChildStatus::Unknown,
+    };
+    NativeChildSummary {
+        session_id: task.task_id,
+        title: task.title.as_deref().map(|title| bounded(title, 256).0),
+        status,
+        latest_result: None,
+        latest_result_truncated: false,
+        failure: (task.state == DelegationTaskState::Blocked)
+            .then(|| task.reason.clone())
+            .flatten(),
+        pending: Vec::new(),
+        issue: None,
+    }
+}
+
+/// The summary of a target whose state cannot be read.
+fn unknown_summary(session_id: SessionId, issue: &str) -> NativeChildSummary {
+    NativeChildSummary {
+        session_id,
+        title: None,
+        status: NativeChildStatus::Unknown,
+        latest_result: None,
+        latest_result_truncated: false,
+        failure: None,
+        pending: Vec::new(),
+        issue: Some(issue.to_owned()),
+    }
+}
+
+/// Summarize every target in order. A task whose child started becomes a child target.
+async fn observe_targets(
+    state: &ServerState,
+    caller: SessionId,
+    targets: &mut [Target],
+) -> Vec<NativeChildSummary> {
+    let queue = if targets
+        .iter()
+        .any(|target| matches!(target, Target::Task(_)))
+    {
+        Some(crate::delegation_queue::load(state, caller).await)
+    } else {
+        None
+    };
+    let mut summaries = Vec::with_capacity(targets.len());
+    for target in targets.iter_mut() {
+        if let Target::Task(task_id) = *target {
+            let task = match &queue {
+                Some(Ok(queue)) => queue
+                    .as_ref()
+                    .and_then(|queue| queue.tasks.iter().find(|task| task.task_id == task_id)),
+                _ => {
+                    summaries.push(unknown_summary(task_id, "the work queue could not be read"));
+                    continue;
+                }
+            };
+            if let Some(task) = task.filter(|task| task.state != DelegationTaskState::Started) {
+                summaries.push(task_summary(task));
+                continue;
+            }
+            // Started (or no longer retained): follow the child it started.
+            match require_delegated_child(state, caller, task_id).await {
+                Ok((summary, _)) => *target = Target::Child(summary),
+                Err(_) => {
+                    summaries.push(unknown_summary(
+                        task_id,
+                        "the task started but its child could not be read",
+                    ));
+                    continue;
+                }
+            }
+        }
+        if let Target::Child(child) = target {
+            summaries.push(summarize(state, child).await);
+        }
+    }
+    summaries
 }
 
 fn wait_satisfied(until: NativeWaitUntil, summaries: &[NativeChildSummary]) -> bool {
@@ -1376,14 +1495,11 @@ async fn wait(
     input
         .validate()
         .map_err(|message| Failure::new("native_delegation_invalid_request", message))?;
-    let children = verified_children(state, caller.session_id, &input.session_ids).await?;
+    let mut targets = resolve_targets(state, caller.session_id, &input.session_ids).await?;
     let deadline = Instant::now() + Duration::from_millis(input.timeout_ms);
     let mut changes = state.activity_changes.subscribe();
     loop {
-        let mut summaries = Vec::with_capacity(children.len());
-        for child in &children {
-            summaries.push(summarize(state, child).await);
-        }
+        let summaries = observe_targets(state, caller.session_id, &mut targets).await;
         if wait_satisfied(input.until, &summaries) {
             return Ok(NativeSummariesResponse {
                 children: summaries,
@@ -1397,7 +1513,16 @@ async fn wait(
                 timed_out: true,
             });
         }
-        let pause = (deadline - now).min(WAIT_POLL);
+        // Queue changes are not activity changes; a waited task is rechecked sooner.
+        let poll = if targets
+            .iter()
+            .any(|target| matches!(target, Target::Task(_)))
+        {
+            WAIT_TASK_POLL
+        } else {
+            WAIT_POLL
+        };
+        let pause = (deadline - now).min(poll);
         tokio::select! {
             () = caller.cancel_state.cancelled() => {
                 return Err(Failure::new("native_delegation_cancelled", "the wait was cancelled"));

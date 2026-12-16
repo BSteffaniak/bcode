@@ -138,6 +138,10 @@ delegating directly:
 * `harness.queue`: the queue with each task's state (`queued`, `blocked`,
   `started` with child session, `cancelled`) and the session's target
   concurrency.
+* `harness.wait` and `harness.result` accept a task's ID (the child it will
+  start): a queued, blocked or cancelled task reports that status, and a wait
+  follows a queued task until its child settles. Only the caller's own queue
+  is consulted.
 * `harness.dequeue`: cancel or reprioritize queued tasks; reprioritizing a
   blocked task returns it to the queue.
 * `harness.dispatch`: set the target concurrency (bounded by
