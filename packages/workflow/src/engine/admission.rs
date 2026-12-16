@@ -218,6 +218,7 @@ fn build(
         idempotency_key: submission.idempotency_key,
         session: submission.session,
         working_directory: submission.working_directory,
+        pre_approved_tools: submission.pre_approved_tools,
         lease: Some(lease_for(core, now)),
         head_seq: 0,
         created_at: now,
@@ -347,6 +348,8 @@ pub async fn admit_child(
         idempotency_key: Some(key),
         session: None,
         working_directory: parent.run.working_directory.clone(),
+        // A pre-approval covers the run the person launched, not runs it calls.
+        pre_approved_tools: Vec::new(),
         lease: Some(lease_for(core, now)),
         head_seq: 0,
         created_at: now,

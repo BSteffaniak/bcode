@@ -119,6 +119,7 @@ pub fn summary(run: &RunRecord, tasks: &[TaskRecord]) -> RunSummary {
         session: run.session.clone(),
         parent: run.parent.as_ref().map(|parent| parent.run_id.clone()),
         working_directory: run.working_directory.clone(),
+        pre_approved_tools: run.pre_approved_tools.clone(),
     }
 }
 

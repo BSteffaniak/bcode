@@ -114,6 +114,59 @@ pub struct PreviewCommandResponse {
     pub analysis_valid: bool,
 }
 
+/// Read-only, best-effort preview of the tools an agent will likely ask a person about under the
+/// current policy, so a launcher can offer to pre-approve them. Never grants anything.
+pub const OP_PREVIEW_TOOL_APPROVALS: &str = "preview_tool_approvals";
+
+/// Request for [`OP_PREVIEW_TOOL_APPROVALS`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewToolApprovalsRequest {
+    /// Agent profile to preview; the provider's default agent when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Exact tools the agent's turns are limited to; every tool the agent enables when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_allowlist: Option<Vec<String>>,
+    /// Resolved declarative configuration; the provider's own configuration when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_config_toml: Option<Box<String>>,
+}
+
+/// How likely a tool is to ask a person, from its rules alone (no particular call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolApprovalLikelihood {
+    /// Calls the rules do not single out ask: the tool's fallback is `ask`.
+    Asks,
+    /// Some calls ask: a rule for particular commands, paths or URLs says `ask`.
+    MayAsk,
+}
+
+/// One tool that will likely ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolApprovalPreview {
+    /// Exact model-callable tool name.
+    pub tool: String,
+    /// How likely it asks.
+    pub likelihood: ToolApprovalLikelihood,
+    /// Why, in a short phrase.
+    pub reason: String,
+}
+
+/// Response for [`OP_PREVIEW_TOOL_APPROVALS`].
+///
+/// Best effort: it lists tools whose rules make them ask (exact tool rules and the shell,
+/// filesystem and web rule categories). A tool without rules that changes something asks too
+/// when the call is mutating, which no preview can tell without the call; such tools are not
+/// listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewToolApprovalsResponse {
+    /// The agent previewed.
+    pub agent_id: String,
+    /// The tools that will likely ask, in tool-name order.
+    pub tools: Vec<ToolApprovalPreview>,
+}
+
 /// Operation for reporting the active policy config source/status.
 pub const OP_POLICY_STATUS: &str = "policy_status";
 

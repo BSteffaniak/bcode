@@ -276,6 +276,42 @@ declares it (see [Interaction routing](permissions.md#interaction-routing)).
 * Detaching a run from its session does not move prompts of agent children already spawned: they
   are canonical children of that session and keep routing there.
 
+#### Pre-approving tools for a run
+
+A run's agents can be launched with some tools pre-approved, so they pause less often. Only the
+person launching the run chooses them, and only for that run:
+
+* **Preview.** Before starting, the launchers ask the workflow service what the run's agents will
+  likely ask about (`run.preview_approvals`, read-only). The service reads the definition's agent
+  steps (grouped by profile and `tools.allow`) and asks the agent policy owner
+  (`bcode.agent-profile/v1` `preview_tool_approvals`) which of each agent's tools its rules make
+  ask: an exact `ask` rule, or the shell, file write/edit/read and web rule categories whose
+  fallback asks ("asks") or that have an `ask` rule for some commands, paths or URLs ("may ask").
+  It is best effort: a tool without rules that changes something asks too when its call is
+  mutating, which no preview can tell, and agents a script starts are previewed as the default
+  agent.
+* **Choice.** Without a choice nothing is pre-approved; the launcher shows the preview and the
+  flag that pre-approves its tools. `--pre-approve <tool>[,<tool>]` pre-approves exactly the named
+  tools, `--pre-approve-listed` every tool the preview lists. They work with `bcode workflows run`,
+  `bcode goal`, `/goal` and `/loop` (where the preview appears in the reply, with how to stop and
+  relaunch with the tools pre-approved). The workflows UI launch form and the `workflow.run` tool
+  never pre-approve anything.
+* **Scope.** The run records the exact tool names (`pre_approved_tools`, shown by `bcode workflows
+  inspect`, `RunSummary.pre_approved_tools` and the `/workflows` run overview). Every agent turn the
+  run admits carries them, including continuations of lost turns, turns admitted by another daemon
+  after a restart, `shared` turns in the launching session and steps added by plan revisions. Turns
+  of other runs, the launching session's own turns, sub-agents an agent delegates to, runs started
+  by `call` steps, retries and continuations of the run (`/goal continue`, `bcode goal continue`)
+  do not have them: choose again when launching those. Nothing adds to the list after launch; to
+  withdraw it, abort the run.
+* **Effect.** A pre-approved tool runs without a prompt only where the agent policy itself would
+  ask for that tool. Denials, uncertain shell analyses, skill prompts, read-only or disabled turn
+  tool policies and every structural check still apply, and the run is never put in permission
+  bypass. A pre-approval covers every call of the tool: a pre-approved `shell.run` runs any command
+  your rules do not deny. See [Turn pre-approvals](permissions.md#turn-pre-approvals).
+* **Compatibility.** The field is additive. Runs recorded before it have none, and a build that
+  does not know it ignores it, so its agents ask as before.
+
 ### `script` (provided by plugins)
 
 Runs a script: `runtime` (`js` or `lua`) and `entry`, the script's file name beside the
@@ -1049,6 +1085,11 @@ the plugin to enable.
 | `bcode goal <objective> [options]` | the `goal` template, followed until it ends |
 | `bcode goal continue <run> [--max-iterations <n>]` | the `goal` template, continuing `<run>`, followed until it ends |
 | `bcode goal answer <run> <text>` | nothing new: answers the question `<run>` waits on |
+
+`/loop`, `/goal` and `bcode goal` take `--pre-approve <tool>[,<tool>]` or `--pre-approve-listed`
+to pre-approve tools for the run's agents; without either they show which tools the agents will
+likely ask about and how to pre-approve them (see
+[Pre-approving tools for a run](#pre-approving-tools-for-a-run)).
 
 The slash commands start the run in the session's directory, as the session's run, so its
 agents work in child sessions of the session. In the terminal UI they open `/workflows` on

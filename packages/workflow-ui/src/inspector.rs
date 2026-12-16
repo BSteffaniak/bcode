@@ -538,6 +538,9 @@ fn run_overview(context: &InspectorContext<'_>, snapshot: &RunSnapshot, b: &mut 
     if let Some(session) = &summary.session {
         b.field("session", session.clone());
     }
+    if !summary.pre_approved_tools.is_empty() {
+        b.field("pre-approved", summary.pre_approved_tools.join(", "));
+    }
     b.field("open gates", summary.open_gates.to_string());
     if summary.blocked_on_person > 0 {
         b.line(Line::from_spans(vec![

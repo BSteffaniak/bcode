@@ -21,6 +21,7 @@
 //! service threads) or [`WorkflowHost::call_async`]. Both run the operation on the host's
 //! runtime.
 
+pub mod approvals;
 pub(crate) mod service;
 pub mod snapshot;
 
@@ -155,6 +156,8 @@ pub(crate) struct Hosted {
     pub(crate) templates: Vec<Template>,
     /// What the registrations left out, and why.
     pub(crate) registration_diagnostics: Vec<Diagnostic>,
+    /// The daemon's plugins, for read-only questions to their owners.
+    pub(crate) plugin_services: Option<Arc<dyn bcode_workflow::PluginServices>>,
     pub(crate) config_dir: Option<PathBuf>,
     pub(crate) state_dir: Option<PathBuf>,
 }
@@ -642,6 +645,7 @@ async fn run_host(shared: Arc<Shared>, options: HostOptions) {
     };
     let registrations = (options.registrations)().await;
     let templates = registrations.templates().to_vec();
+    let plugin_services = registrations.services();
     let (registry, runtimes, triggers, registration_diagnostics) = registrations.into_parts();
     for diagnostic in &registration_diagnostics {
         tracing::warn!(
@@ -664,6 +668,7 @@ async fn run_host(shared: Arc<Shared>, options: HostOptions) {
         triggers: Arc::new(triggers),
         templates,
         registration_diagnostics,
+        plugin_services,
         config_dir: options.config_dir,
         state_dir: options.state_dir,
     });

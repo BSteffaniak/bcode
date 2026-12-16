@@ -64,6 +64,14 @@
 //! An abort cancels the child's turn and ends the task as aborted. Detaching the run from its
 //! session changes nothing here.
 //!
+//! # Pre-approved tools
+//!
+//! Every turn the step admits (the first and each continuation) carries the run's
+//! [`pre_approved_tools`](bcode_workflow::models::RunRecord::pre_approved_tools), which only the
+//! person launching the run sets. The daemon answers with them only prompts its agent policy
+//! itself would show for those exact tools in that turn; denials and every other check stand.
+//! The run record is durable, so turns admitted after a restart carry the same list.
+//!
 //! The step's `tools.allow` list limits the agent's tools. Sessions have no deny list, so
 //! `tools.deny` is refused (`agent_tools_deny_unsupported`) rather than ignored.
 //!
@@ -479,6 +487,7 @@ impl AgentKind {
                         .as_ref()
                         .map(|schema| &schema.0),
                 ),
+                pre_approved_tools: runtime.run().pre_approved_tools.clone(),
             },
             idempotency_key: key,
             interaction_destination: None,
@@ -563,6 +572,7 @@ impl AgentKind {
                         .as_ref()
                         .map(|schema| &schema.0),
                 ),
+                pre_approved_tools: runtime.run().pre_approved_tools.clone(),
             },
             idempotency_key: format!(
                 "workflow/{}/{}/{attempt}/resume-{resume}",

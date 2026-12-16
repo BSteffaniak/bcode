@@ -10,6 +10,7 @@ use bcode_workflow::models::{Diagnostic, Format, RunId, Submission, SubmissionTa
 use bcode_workflow::representation;
 use bcode_workflow::storage::{RunCursor, RunOrder, RunQuery};
 use bcode_workflow::{EngineError, TriggerError};
+use bcode_workflow_plugin_models::approvals::{ApprovalPreview, PreviewApprovalsRequest};
 use bcode_workflow_plugin_models::{
     AbortRequest, CatalogRequest, CatalogResponse, DetachRequest, Done, EditPlanRequest,
     EmitTriggerEventRequest, EmitTriggerEventResponse, EmittedTriggerEvent, InspectRunRequest,
@@ -184,6 +185,7 @@ pub(super) async fn dispatch(
             encode(&TriggerStatusResponse { bindings })
         }
         op::EMIT_TRIGGER_EVENT => encode(&emit(hosted, decode(&payload)?).await?),
+        op::PREVIEW_APPROVALS => encode(&preview_approvals(hosted, decode(&payload)?).await?),
         other => Err(ServiceFailure::new(
             error::UNSUPPORTED_OPERATION,
             format!("unknown workflow operation {other}"),
@@ -313,13 +315,15 @@ fn save_definition(request: SaveDefinitionRequest) -> Result<SaveDefinitionRespo
     Ok(SaveDefinitionResponse { path })
 }
 
-async fn start(hosted: &Hosted, request: StartRunRequest) -> Result<StartRunResponse> {
-    let workspace = absolute(request.workspace, "workspace")?;
-    let snapshot = hosted.discover(hosted.roots(workspace.as_deref())).await;
-    let reader = hosted.engine.reader();
-    let definition = hosted
+/// Register the catalog entry `name` and return its pinned identity.
+async fn register(
+    hosted: &Hosted,
+    catalog: &bcode_workflow::models::Catalog,
+    name: &str,
+) -> Result<bcode_workflow::models::DefinitionRef> {
+    hosted
         .engine
-        .register(&snapshot.catalog, &request.definition)
+        .register(catalog, name)
         .await
         .map_err(|failure| match failure {
             RegisterError::NotFound(name) => ServiceFailure::new(
@@ -336,7 +340,41 @@ async fn start(hosted: &Hosted, request: StartRunRequest) -> Result<StartRunResp
             RegisterError::Storage(failure) => {
                 ServiceFailure::new(error::FAILED, failure.to_string())
             }
+        })
+}
+
+/// What the agents of the catalog entry a start would run will likely ask about. Read-only.
+async fn preview_approvals(
+    hosted: &Hosted,
+    request: PreviewApprovalsRequest,
+) -> Result<ApprovalPreview> {
+    let workspace = absolute(request.workspace, "workspace")?;
+    let snapshot = hosted.discover(hosted.roots(workspace.as_deref())).await;
+    let definition = register(hosted, &snapshot.catalog, &request.definition).await?;
+    let workflow = hosted
+        .engine
+        .reader()
+        .definition(&definition)
+        .await
+        .map_err(|failure| ServiceFailure::new(error::FAILED, failure.to_string()))?
+        .ok_or_else(|| {
+            ServiceFailure::new(error::NOT_FOUND, format!("no definition {definition}"))
         })?;
+    Ok(super::approvals::preview(hosted.plugin_services.as_ref(), &workflow).await)
+}
+
+async fn start(hosted: &Hosted, request: StartRunRequest) -> Result<StartRunResponse> {
+    let workspace = absolute(request.workspace, "workspace")?;
+    // Checked before anything is registered or admitted: a list a turn would refuse is refused
+    // when the person chooses it, not when an agent step first runs.
+    if !bcode_session_models::valid_pre_approved_tools(&request.pre_approved_tools) {
+        return Err(rejected(
+            "pre-approved tools must be at most 256 distinct exact tool names (no patterns)",
+        ));
+    }
+    let snapshot = hosted.discover(hosted.roots(workspace.as_deref())).await;
+    let reader = hosted.engine.reader();
+    let definition = register(hosted, &snapshot.catalog, &request.definition).await?;
     let existing = match &request.idempotency_key {
         Some(key) => reader
             .submission(&key.as_str().into())
@@ -354,6 +392,7 @@ async fn start(hosted: &Hosted, request: StartRunRequest) -> Result<StartRunResp
         partition_key: None,
         session: request.session,
         working_directory: workspace,
+        pre_approved_tools: request.pre_approved_tools,
     };
     let submitted = hosted
         .engine
@@ -556,6 +595,8 @@ async fn retry(hosted: &Hosted, request: RetryRequest) -> Result<RetryResponse> 
         partition_key: root.and_then(|task| task.partition_key.clone()),
         session: inspection.run.session.clone(),
         working_directory: inspection.run.working_directory.clone(),
+        // A retry is a new run: its pre-approvals are chosen again when it is launched.
+        pre_approved_tools: Vec::new(),
     };
     let submitted = hosted
         .engine

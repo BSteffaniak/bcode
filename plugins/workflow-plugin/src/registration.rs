@@ -27,6 +27,9 @@ pub struct Registrations {
     triggers: TriggerKinds,
     templates: Vec<Template>,
     diagnostics: Vec<Diagnostic>,
+    /// The daemon's plugins, for read-only questions to their owners (what a run's agents will
+    /// likely ask about).
+    services: Option<Arc<dyn PluginServices>>,
 }
 
 impl std::fmt::Debug for Registrations {
@@ -49,7 +52,21 @@ impl Registrations {
             triggers: contributions.triggers,
             templates: contributions.templates,
             diagnostics: contributions.diagnostics,
+            services: None,
         }
+    }
+
+    /// Ask `services` the plugins' read-only questions.
+    #[must_use]
+    pub fn with_services(mut self, services: Arc<dyn PluginServices>) -> Self {
+        self.services = Some(services);
+        self
+    }
+
+    /// The daemon's plugins, when known.
+    #[must_use]
+    pub fn services(&self) -> Option<Arc<dyn PluginServices>> {
+        self.services.clone()
     }
 
     /// Add `diagnostics` to the ones reported.
@@ -137,5 +154,5 @@ pub async fn collect_registrations(
         options,
     )
     .await;
-    Registrations::from_contributions(contributions)
+    Registrations::from_contributions(contributions).with_services(Arc::clone(services))
 }

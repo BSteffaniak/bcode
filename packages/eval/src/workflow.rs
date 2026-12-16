@@ -402,6 +402,8 @@ async fn execute_async(
         workspace: Some(workspace.canonicalize()?),
         session: None,
         idempotency_key: None,
+        // Eval runs keep the evaluated permission behavior: nothing is pre-approved.
+        pre_approved_tools: Vec::new(),
     };
     let _daemon_env = prepare_agent_daemon_isolation(variant, rep_dir)?;
     let client = bcode_client::BcodeClient::default_endpoint()

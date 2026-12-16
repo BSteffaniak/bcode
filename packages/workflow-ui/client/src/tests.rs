@@ -48,6 +48,7 @@ impl WorkflowService for Flaky {
             session: None,
             parent: None,
             working_directory: None,
+            pre_approved_tools: Vec::new(),
         };
         let revision = format!("r{call}");
         let response = WatchRunsResponse {

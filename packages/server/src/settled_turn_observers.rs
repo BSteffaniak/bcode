@@ -493,12 +493,12 @@ mod tests {
             current,
         );
         let before = CALLS.load(Ordering::SeqCst);
-        dispatch(
+        Box::pin(dispatch(
             state,
             facts,
             &bcode_session_models::WorkId::new("parent"),
             &mut commands,
-        )
+        ))
         .await;
         assert_eq!(
             CALLS.load(Ordering::SeqCst),

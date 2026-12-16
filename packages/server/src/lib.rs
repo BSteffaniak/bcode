@@ -29319,6 +29319,9 @@ struct ServerAuthorizationCoordinator<'a> {
     allow_user_questions: bool,
     permission_mode: bcode_session_models::TurnPermissionMode,
     agent_id: &'a str,
+    /// Exact tool names pre-approved for this turn at admission
+    /// ([`bcode_session_models::TurnExecutionOptions::pre_approved_tools`]).
+    pre_approved_tools: &'a [String],
 }
 
 impl<'a> ServerAuthorizationCoordinator<'a> {
@@ -29340,7 +29343,17 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             allow_user_questions: true,
             permission_mode,
             agent_id,
+            pre_approved_tools: &[],
         }
+    }
+
+    /// Whether a prompt the agent policy asked for, on its own, is answered by the turn's
+    /// pre-approval of the call's exact tool. Only a definite `ask` qualifies: denials, uncertain
+    /// analyses, skill prompts and `always_ask` turns always reach a person.
+    fn pre_approves(self, tool_name: &str, policy_asked_definitely: bool) -> bool {
+        policy_asked_definitely
+            && self.permission_mode != bcode_session_models::TurnPermissionMode::AlwaysAsk
+            && self.pre_approved_tools.iter().any(|tool| tool == tool_name)
     }
 
     /// Whether the turn skips discretionary permission policy: admitted in bypass, and not
@@ -29452,6 +29465,8 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
         if let SkillToolPolicyOutcome::Deny { reason } = skill_decision {
             return ToolAuthorizationDecision::Deny(reason);
         }
+        let policy_asked_definitely =
+            agent_decision.decision == AgentDecision::Ask && !agent_decision.uncertain;
         // A denial that holds only because the policy cannot tell exactly what the command does
         // is the person's call: ask (permission bypass then allows it). Definite denials stand.
         if agent_decision.uncertain {
@@ -29550,6 +29565,27 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
         };
 
         if !should_ask {
+            return ToolAuthorizationDecision::Allow;
+        }
+        if !skill_requests_permission
+            && self.pre_approves(&request.call.name, policy_asked_definitely)
+        {
+            append_trace_event(
+                self.state,
+                self.session_id,
+                None,
+                SessionTracePhase::ToolPolicyEvaluated,
+                SessionTracePayload::ToolPolicyEvaluated {
+                    tool_call_id: request.call.id.clone(),
+                    agent_id: self.agent_id.to_string(),
+                    decision: "pre_approved_for_turn".to_string(),
+                    reason: Some(format!(
+                        "`{}` was pre-approved for this turn when its work was launched",
+                        request.call.name
+                    )),
+                },
+            )
+            .await;
             return ToolAuthorizationDecision::Allow;
         }
         policy_context.batch = batch;
@@ -29955,6 +29991,7 @@ fn dispatch_prepared_model_tool_batch<'a>(
     let tool_policy = execution.tools;
     let permission_mode = execution.permission_mode;
     let allow_user_questions = execution.allow_user_questions;
+    let pre_approved_tools = execution.pre_approved_tools.clone();
     Box::pin(async move {
         let sink_capacity = calls.len().saturating_mul(256).max(1_024);
         let (sink, sink_receiver) = SessionInvocationSink::new(sink_capacity);
@@ -29969,6 +30006,7 @@ fn dispatch_prepared_model_tool_batch<'a>(
                 .for_production_batch(output_positions);
         let coordinator = ServerAuthorizationCoordinator {
             allow_user_questions,
+            pre_approved_tools: &pre_approved_tools,
             ..ServerAuthorizationCoordinator::new(
                 state,
                 session_id,
@@ -74020,6 +74058,198 @@ library = "libbcode_shell_plugin.dylib"
         let _ = read_only;
         let _ = disabled;
         let _ = bypass;
+        drop(state);
+    }
+
+    /// Authorize `request` with `coordinator`, denying any permission prompt it raises.
+    /// Returns the decision and whether it asked a person.
+    async fn authorize_answering_prompts_with_deny(
+        state: &ServerState,
+        coordinator: ServerAuthorizationCoordinator<'_>,
+        request: &ToolAuthorizationRequest,
+    ) -> (ToolAuthorizationDecision, bool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let asked = AtomicBool::new(false);
+        let done = AtomicBool::new(false);
+        let authorize = async {
+            let decision = coordinator.authorize_one(request, None).await;
+            done.store(true, Ordering::SeqCst);
+            decision
+        };
+        let answer = async {
+            while !done.load(Ordering::SeqCst) {
+                let pending = state
+                    .pending_permissions
+                    .lock()
+                    .await
+                    .keys()
+                    .next()
+                    .cloned();
+                if let Some(permission_id) = pending {
+                    asked.store(true, Ordering::SeqCst);
+                    assert!(
+                        interaction_operations::resolve_permission(
+                            state,
+                            &permission_id,
+                            false,
+                            false
+                        )
+                        .await
+                    );
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let (decision, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(authorize, answer)
+        }))
+        .await
+        .expect("authorization finishes");
+        (decision, asked.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn turn_pre_approvals_answer_only_the_named_tools_ask_without_bypassing() {
+        let sessions = SessionManager::default();
+        let session = sessions
+            .create_session(Some("pre-approved".to_owned()), test_working_directory())
+            .await
+            .expect("session");
+        let state = test_server_state(sessions);
+        let request_for = |name: &str| {
+            let call = bcode_model::ToolCall {
+                id: format!("{name}-call"),
+                name: name.to_owned(),
+                arguments: serde_json::json!({}),
+            };
+            let tool = RegisteredTool::plugin(
+                bcode_tool::ToolDefinition {
+                    name: call.name.clone(),
+                    description: "test mutation".to_owned(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                },
+                "bcode.test",
+            );
+            // No policy plugin is loaded: the host asks for a call that requires permission.
+            let mut metadata = policy_metadata(bcode_agent_profile::ToolPolicyOperation::Mutating);
+            metadata.requires_permission = true;
+            let facts = vec![bcode_tool::ToolAuthorizationFact {
+                namespace: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_NAMESPACE.to_owned(),
+                schema_version: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_SCHEMA_VERSION,
+                action: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_ACTION_INVOKE.to_owned(),
+                resource: Some(call.name.clone()),
+                metadata: serde_json::to_value(metadata).expect("metadata"),
+            }];
+            ToolAuthorizationRequest {
+                index: 0,
+                call,
+                tool,
+                facts,
+                context: bcode_agent_runtime::RuntimePermissionContext {
+                    session_id: session.id,
+                    agent_id: "build".to_owned(),
+                },
+            }
+        };
+        let pre_approved = request_for("test.mutate");
+        let other = request_for("test.other");
+        let granted = vec!["test.mutate".to_owned()];
+        let cancel = TurnCancelState::default();
+        let coordinator = |permission_mode, tool_policy, pre_approved_tools: &'static [String]| {
+            ServerAuthorizationCoordinator {
+                pre_approved_tools,
+                ..ServerAuthorizationCoordinator::new(
+                    &state,
+                    session.id,
+                    &cancel,
+                    1,
+                    tool_policy,
+                    permission_mode,
+                    "build",
+                )
+            }
+        };
+        let granted: &'static [String] = Box::leak(granted.into_boxed_slice());
+        let enforce = bcode_session_models::TurnPermissionMode::Enforce;
+        let enabled = bcode_session_models::TurnToolPolicy::Enabled;
+
+        // The pre-approved tool runs without a prompt.
+        let (decision, asked) = Box::pin(authorize_answering_prompts_with_deny(
+            &state,
+            coordinator(enforce, enabled, granted),
+            &pre_approved,
+        ))
+        .await;
+        assert_eq!(decision, ToolAuthorizationDecision::Allow);
+        assert!(!asked);
+        assert!(state.pending_permissions.lock().await.is_empty());
+
+        // Another tool in the same turn still asks.
+        let (decision, asked) = Box::pin(authorize_answering_prompts_with_deny(
+            &state,
+            coordinator(enforce, enabled, granted),
+            &other,
+        ))
+        .await;
+        assert!(asked, "tools outside the pre-approval still ask");
+        assert!(matches!(decision, ToolAuthorizationDecision::Deny(_)));
+
+        // A turn admitted without the pre-approval (any other turn, here or in another
+        // session) asks for the same tool.
+        let (decision, asked) = Box::pin(authorize_answering_prompts_with_deny(
+            &state,
+            coordinator(enforce, enabled, &[]),
+            &pre_approved,
+        ))
+        .await;
+        assert!(asked, "turns without the pre-approval are unaffected");
+        assert!(matches!(decision, ToolAuthorizationDecision::Deny(_)));
+
+        // `always_ask` turns ignore it, like every discretionary allowance.
+        let (decision, asked) = Box::pin(authorize_answering_prompts_with_deny(
+            &state,
+            coordinator(
+                bcode_session_models::TurnPermissionMode::AlwaysAsk,
+                enabled,
+                granted,
+            ),
+            &pre_approved,
+        ))
+        .await;
+        assert!(asked);
+        assert!(matches!(decision, ToolAuthorizationDecision::Deny(_)));
+
+        // Structural turn ceilings still deny: a pre-approval is not bypass.
+        for ceiling in [
+            bcode_session_models::TurnToolPolicy::ReadOnly,
+            bcode_session_models::TurnToolPolicy::Disabled,
+        ] {
+            let (decision, asked) = Box::pin(authorize_answering_prompts_with_deny(
+                &state,
+                coordinator(enforce, ceiling, granted),
+                &pre_approved,
+            ))
+            .await;
+            assert!(!asked);
+            assert!(matches!(
+                decision,
+                ToolAuthorizationDecision::Deny(reason) if reason.contains("read-only inspection policy")
+            ));
+        }
+        let mut malformed = pre_approved.clone();
+        malformed.facts.clear();
+        let (decision, _) = Box::pin(authorize_answering_prompts_with_deny(
+            &state,
+            coordinator(enforce, enabled, granted),
+            &malformed,
+        ))
+        .await;
+        assert!(matches!(
+            decision,
+            ToolAuthorizationDecision::Deny(reason) if reason.contains("authorization facts invalid")
+        ));
         drop(state);
     }
 

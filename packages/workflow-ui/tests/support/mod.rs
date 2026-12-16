@@ -301,6 +301,7 @@ pub async fn snapshot(engine: &Engine, run: &RunId) -> Result<RunSnapshot, Strin
             session: record.session.clone(),
             parent: record.parent.as_ref().map(|p| p.run_id.clone()),
             working_directory: None,
+            pre_approved_tools: record.pre_approved_tools.clone(),
         },
         graph: inspection.graph,
         tree: inspection.tree,

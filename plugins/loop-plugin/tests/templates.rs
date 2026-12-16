@@ -250,6 +250,7 @@ async fn snapshot(engine: &Engine, run: &RunId) -> RunSnapshot {
             session: record.session.clone(),
             parent: None,
             working_directory: record.working_directory,
+            pre_approved_tools: Vec::new(),
         },
         graph: inspection.graph,
         tree: inspection.tree,

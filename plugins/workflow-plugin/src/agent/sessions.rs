@@ -87,6 +87,8 @@ pub struct AgentExecution {
     pub tool_allowlist: Option<Vec<String>>,
     /// A JSON schema the turn's final answer must satisfy, and the correction rounds allowed.
     pub structured_output: Option<(Value, u32)>,
+    /// Exact tools the person who launched the run pre-approved for its agent turns.
+    pub pre_approved_tools: Vec<String>,
 }
 
 /// One agent turn to admit.
@@ -331,6 +333,7 @@ fn admission(request: &AgentTurnRequest) -> Result<TurnAdmissionMetadata, Sessio
             },
         ),
         interaction_route,
+        pre_approved_tools: request.execution.pre_approved_tools.clone(),
         ..TurnExecutionOptions::default()
     };
     Ok(TurnAdmissionMetadata {

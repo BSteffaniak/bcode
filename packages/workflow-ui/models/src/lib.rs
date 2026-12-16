@@ -23,6 +23,7 @@
 //! (including a definition's [`outline`](workflow::outline())) come from
 //! `bcode_workflow_models`, re-exported as [`workflow`]; this crate does not redefine them.
 
+pub mod approvals;
 mod attention;
 mod catalog;
 mod feed;

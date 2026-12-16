@@ -48,6 +48,9 @@ duration = "1ms"
 /// The shell plugin's id.
 const SHELL_PLUGIN: &str = "bcode.shell";
 
+/// The agent policy owner's id.
+const POLICY_PLUGIN: &str = "bcode.default-agents";
+
 /// Plugins as a daemon would list them: the shell plugin, which serves `shell.exec` through
 /// the step contract, the plugins of the linked runtimes, and the [`TEMPLATE_PLUGIN`], which
 /// contributes [`TEMPLATE`], each enabled unless named in `disabled`.
@@ -74,6 +77,7 @@ impl bcode_workflow::PluginServices for LinkedPlugins {
             bcode_workflow::models::contract::TEMPLATE_INTERFACE_ID => {
                 vec![TEMPLATE_PLUGIN.to_owned()]
             }
+            bcode_agent_profile::AGENT_PROFILE_INTERFACE_ID => vec![POLICY_PLUGIN.to_owned()],
             _ => Vec::new(),
         };
         plugins
@@ -100,6 +104,36 @@ impl bcode_workflow::PluginServices for LinkedPlugins {
                 }],
             })
             .expect("encode"));
+        }
+        if call.plugin_id == POLICY_PLUGIN {
+            assert_eq!(
+                call.operation,
+                bcode_agent_profile::OP_PREVIEW_TOOL_APPROVALS
+            );
+            let request: bcode_agent_profile::PreviewToolApprovalsRequest =
+                serde_json::from_value(call.payload).expect("preview request");
+            // A policy whose agents ask before shell commands and file writes.
+            let tools = ["filesystem.write", "shell.run"]
+                .into_iter()
+                .filter(|tool| {
+                    request
+                        .tool_allowlist
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.iter().any(|allowed| allowed == tool))
+                })
+                .map(|tool| bcode_agent_profile::ToolApprovalPreview {
+                    tool: tool.to_owned(),
+                    likelihood: bcode_agent_profile::ToolApprovalLikelihood::Asks,
+                    reason: "asks by rule".to_owned(),
+                })
+                .collect();
+            return Ok(
+                serde_json::to_value(bcode_agent_profile::PreviewToolApprovalsResponse {
+                    agent_id: request.agent_id.unwrap_or_else(|| "build".to_owned()),
+                    tools,
+                })
+                .expect("encode"),
+            );
         }
         if call.plugin_id == SHELL_PLUGIN {
             let payload = serde_json::to_vec(&call.payload).expect("encode");
@@ -178,6 +212,8 @@ struct FakeState {
     forks: Vec<(Value, String)>,
     /// Each admitted turn's interaction destination, by idempotency key.
     routes: BTreeMap<String, Option<String>>,
+    /// Each admitted turn's pre-approved tools, by idempotency key.
+    pre_approved: BTreeMap<String, Vec<String>>,
 }
 
 impl FakeSessions {
@@ -197,6 +233,10 @@ impl FakeSessions {
             .routes
             .entry(request.idempotency_key.clone())
             .or_insert_with(|| request.interaction_destination.clone());
+        state
+            .pre_approved
+            .entry(request.idempotency_key.clone())
+            .or_insert_with(|| request.execution.pre_approved_tools.clone());
         state
             .turns
             .entry(request.idempotency_key.clone())
@@ -1569,4 +1609,190 @@ async fn an_agent_step_waiting_on_a_person_is_reported_until_the_wait_ends() {
         done.error
     );
     assert_eq!(done.summary.blocked_on_person, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_approved_tools_reach_every_agent_turn_of_their_run_across_a_restart() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    fixture
+        .sessions
+        .lose_first_turn
+        .store(true, Ordering::SeqCst);
+    let parent = bcode_session_models::SessionId::new().to_string();
+    let granted = vec!["shell.run".to_owned(), "filesystem.write".to_owned()];
+    let first = fixture.host("daemon-a");
+    let run = client(&first)
+        .start(&StartRunRequest {
+            session: Some(parent.clone()),
+            pre_approved_tools: granted.clone(),
+            ..fixture.start("review")
+        })
+        .await
+        .expect("start")
+        .run_id;
+    let running = watch_until(&client(&first), &run, |snapshot| {
+        agent_session(snapshot, "review").is_some()
+    })
+    .await;
+    assert_eq!(
+        running.summary.pre_approved_tools, granted,
+        "the run shows its pre-approvals"
+    );
+    first.stop();
+
+    // The next daemon reads the pre-approval from the run's durable record: the continuation
+    // turn it admits for the lost one carries exactly the same list.
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    let second = fixture.host("daemon-b");
+    let done = watch_until(&client(&second), &run, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        done.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        done.error
+    );
+    assert_eq!(done.summary.pre_approved_tools, granted);
+    let state = fixture.sessions.recorded();
+    assert_eq!(
+        state.pre_approved.len(),
+        2,
+        "the lost turn and its continuation"
+    );
+    assert!(
+        state.pre_approved.values().all(|tools| *tools == granted),
+        "{:?}",
+        state.pre_approved
+    );
+
+    // Another run, launched without a pre-approval, gains nothing from the first.
+    let other = client(&second)
+        .start(&StartRunRequest {
+            session: Some(parent),
+            ..fixture.start("review")
+        })
+        .await
+        .expect("start")
+        .run_id;
+    let done = watch_until(&client(&second), &other, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(done.summary.pre_approved_tools, Vec::<String>::new());
+    let state = fixture.sessions.recorded();
+    let other_turns: Vec<_> = state
+        .pre_approved
+        .iter()
+        .filter(|(key, _)| key.contains(other.as_str()))
+        .collect();
+    assert_ne!(other_turns.len(), 0);
+    assert!(
+        other_turns.iter().all(|(_, tools)| tools.is_empty()),
+        "{other_turns:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pre_approval_must_name_exact_tools() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    let host = fixture.host("daemon-a");
+    for invalid in [vec!["shell.*".to_owned()], vec![String::new()]] {
+        let refused = client(&host)
+            .start(&StartRunRequest {
+                pre_approved_tools: invalid,
+                ..fixture.start("review")
+            })
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+    }
+    let listed = client(&host)
+        .list_runs(&bcode_workflow_plugin_models::ListRunsRequest::default())
+        .await
+        .expect("runs");
+    assert_eq!(listed.list.runs.len(), 0, "nothing was admitted");
+}
+
+#[test]
+fn a_run_recorded_before_pre_approvals_existed_has_none() {
+    let record: bcode_workflow::models::RunRecord = serde_json::from_value(json!({
+        "id": "run-1",
+        "definition": { "name": "review", "hash": "abc" },
+        "status": "active",
+        "root_task": 1,
+        "root_run": "run-1",
+        "depth": 0,
+        "policy": {},
+        "head_seq": 3,
+        "created_at": 0,
+    }))
+    .expect("an old run record decodes");
+    assert_eq!(record.pre_approved_tools, Vec::<String>::new());
+    let encoded = serde_json::to_value(&record).expect("encode");
+    assert!(encoded.get("pre_approved_tools").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_approval_preview_names_each_agent_and_the_tools_it_will_ask_about() {
+    let fixture = Fixture::new();
+    fixture.definition(
+        "pipeline",
+        r#"
+name = "pipeline"
+
+[[steps]]
+key = "plan"
+kind = "agent"
+prompt = "Plan."
+profile = "plan"
+tools = { allow = ["filesystem.read", "shell.run"] }
+
+[[steps]]
+key = "build"
+kind = "agent"
+needs = "plan"
+prompt = "Build."
+
+[[steps]]
+key = "review"
+kind = "agent"
+needs = "build"
+prompt = "Review."
+"#,
+    );
+    let host = fixture.host("daemon-a");
+    let preview: bcode_workflow_plugin_models::approvals::ApprovalPreview = client(&host)
+        .preview_approvals(
+            &bcode_workflow_plugin_models::approvals::PreviewApprovalsRequest {
+                definition: "pipeline".to_owned(),
+                workspace: Some(fixture.workspace.clone()),
+            },
+        )
+        .await
+        .expect("preview");
+    assert_eq!(preview.agents.len(), 2, "{preview:?}");
+    assert_eq!(preview.agents[0].steps, vec!["plan"]);
+    assert_eq!(preview.agents[0].profile.as_deref(), Some("plan"));
+    assert_eq!(
+        preview.agents[0]
+            .tools
+            .iter()
+            .map(|tool| tool.tool.as_str())
+            .collect::<Vec<_>>(),
+        vec!["shell.run"],
+        "the step's allowlist narrows what it can ask about"
+    );
+    assert_eq!(preview.agents[1].steps, vec!["build", "review"]);
+    assert_eq!(preview.tools(), vec!["filesystem.write", "shell.run"]);
+    assert!(!preview.dynamic_agents);
+    assert!(preview.notes.is_empty(), "{:?}", preview.notes);
+    // Previewing admits nothing.
+    let listed = client(&host)
+        .list_runs(&bcode_workflow_plugin_models::ListRunsRequest::default())
+        .await
+        .expect("runs");
+    assert_eq!(listed.list.runs.len(), 0);
 }

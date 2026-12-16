@@ -29,6 +29,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use bcode_workflow_ui::models::{BindingId, Diagnostic, TriggerEventOutcome, TriggerStatus};
+use bcode_workflow_ui::ui_models::approvals::ApprovalPreview;
 use bcode_workflow_ui::{HostError, HostFuture, WorkflowUiHost};
 use clap::{Args, Parser, Subcommand};
 
@@ -106,6 +107,13 @@ pub trait WorkflowCliHost: WorkflowUiHost {
         Box::pin(async { Err(HostError::failed("this host has no trigger ingress")) })
     }
 
+    /// What the agents of a run of the catalog entry `definition` will likely ask a person
+    /// about. Read-only.
+    fn preview_approvals(&self, definition: String) -> HostFuture<ApprovalPreview> {
+        let _ = definition;
+        Box::pin(async { Err(HostError::failed("this host cannot preview permissions")) })
+    }
+
     /// Every trigger binding's status.
     fn trigger_status(&self) -> HostFuture<Vec<TriggerStatus>> {
         Box::pin(async { Err(HostError::failed("this host has no triggers")) })
@@ -163,6 +171,18 @@ pub enum WorkflowsCommand {
         /// Print no progress while waiting, only the result.
         #[arg(long)]
         headless: bool,
+        /// Pre-approve these exact tools for this run's agent turns only: they do not ask
+        /// where the agent policy would ask. Denials still apply. Repeat or separate with
+        /// commas.
+        #[arg(
+            long = "pre-approve",
+            value_name = "TOOL[,TOOL]",
+            conflicts_with = "pre_approve_listed"
+        )]
+        pre_approve: Vec<String>,
+        /// Pre-approve every tool the permission preview lists for this run.
+        #[arg(long)]
+        pre_approve_listed: bool,
         /// Output.
         #[command(flatten)]
         output: Output,

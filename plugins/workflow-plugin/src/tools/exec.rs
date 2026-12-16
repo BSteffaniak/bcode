@@ -520,6 +520,9 @@ impl Context<'_> {
             partition_key: None,
             session,
             working_directory: self.workspace(),
+            // An agent starting a run never pre-approves anything: only a person launching a
+            // run can, from a client.
+            pre_approved_tools: Vec::new(),
         };
         let submitted = match &self.caller {
             Some(caller) => {

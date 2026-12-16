@@ -3067,6 +3067,20 @@ pub struct TurnExecutionOptions {
     /// Exact bounded skill contexts resolved for this turn before external dispatch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_contexts: Vec<SkillContextResponse>,
+    /// Exact tool names a person pre-approved for this turn when they launched the work that
+    /// admitted it (for example a workflow run's agent steps).
+    ///
+    /// A pre-approval answers only a permission prompt the agent policy itself would show for a
+    /// call of the named tool: it never overrides a policy or skill denial, an uncertain shell
+    /// analysis, a skill's own prompt, an `always_ask` turn, read-only or disabled turn tool
+    /// policy, or any structural check, and it never puts the turn in bypass. It is fixed at
+    /// admission and recorded with the turn, so a resumed turn keeps exactly it and no other
+    /// turn gains it.
+    ///
+    /// Compatibility: additive and safe to ignore. A build that does not know the field drops
+    /// it and asks as before, so it needs no execution-options version of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_approved_tools: Vec<String>,
 }
 
 /// Earliest persisted turn execution-options schema version accepted by this build.
@@ -3100,6 +3114,7 @@ impl Default for TurnExecutionOptions {
             request_context_id: None,
             structured_output: None,
             skill_contexts: Vec::new(),
+            pre_approved_tools: Vec::new(),
         }
     }
 }
@@ -3228,6 +3243,9 @@ pub enum TurnAdmissionMetadataError {
     RequestOnlyContextUnavailable,
     /// The selected agent profile is contributed by an application that is not connected.
     AgentProfileUnavailable(String),
+    /// A pre-approved tool entry is empty, too long, duplicated or a pattern rather than an
+    /// exact tool name, or there are too many.
+    InvalidPreApprovedTools,
 }
 
 impl Display for TurnAdmissionMetadataError {
@@ -3297,6 +3315,9 @@ impl Display for TurnAdmissionMetadataError {
                     "agent profile `{profile}` is unavailable: the application that provides it is not connected; choose another agent"
                 );
             }
+            Self::InvalidPreApprovedTools => {
+                "turn pre-approved tools must be at most 256 distinct exact tool names"
+            }
         })
     }
 }
@@ -3351,6 +3372,38 @@ fn validate_skill_contexts(
         }
         if skill.truncated {
             return Err(TurnAdmissionMetadataError::TruncatedSkillContext);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `tool` can name exactly one tool: not empty, bounded, and free of whitespace and
+/// pattern characters, so a pre-approval never reads as a glob.
+fn is_exact_tool_name(tool: &str) -> bool {
+    !tool.is_empty()
+        && tool.len() <= MAX_TURN_TOOL_NAME_BYTES
+        && !tool.chars().any(|character| {
+            character.is_whitespace() || matches!(character, '*' | '?' | '[' | ']' | '{' | '}')
+        })
+}
+
+/// Whether `tools` is an acceptable [`TurnExecutionOptions::pre_approved_tools`] list.
+///
+/// That is at most 256 distinct exact tool names. Launchers check it before recording a
+/// pre-approval, so a list a turn admission would refuse is refused when it is chosen.
+#[must_use]
+pub fn valid_pre_approved_tools(tools: &[String]) -> bool {
+    validate_pre_approved_tools(tools).is_ok()
+}
+
+fn validate_pre_approved_tools(tools: &[String]) -> Result<(), TurnAdmissionMetadataError> {
+    if tools.len() > MAX_TURN_TOOL_ALLOWLIST_ENTRIES {
+        return Err(TurnAdmissionMetadataError::InvalidPreApprovedTools);
+    }
+    let mut unique = std::collections::BTreeSet::new();
+    for tool in tools {
+        if !is_exact_tool_name(tool) || !unique.insert(tool.as_str()) {
+            return Err(TurnAdmissionMetadataError::InvalidPreApprovedTools);
         }
     }
     Ok(())
@@ -3477,6 +3530,7 @@ impl TurnAdmissionMetadata {
                 }
             }
         }
+        validate_pre_approved_tools(&self.execution.pre_approved_tools)?;
         if let Some(provider) = &self.execution.provider_plugin_id {
             if provider.is_empty() {
                 return Err(TurnAdmissionMetadataError::EmptyProviderPluginId);
@@ -6201,6 +6255,50 @@ mod tests {
             .unwrap()
             .version = 2;
         assert!(admission.validate().is_err());
+    }
+
+    #[test]
+    fn pre_approved_tools_are_exact_bounded_and_ignorable() {
+        let mut admission = TurnAdmissionMetadata::default();
+        admission.execution.pre_approved_tools =
+            vec!["shell.run".to_owned(), "filesystem.write".to_owned()];
+        admission.validate().unwrap();
+        let encoded = serde_json::to_value(&admission).unwrap();
+        let restored: TurnAdmissionMetadata = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(
+            restored, admission,
+            "a resumed turn keeps exactly its pre-approvals"
+        );
+        assert_eq!(
+            encoded["execution"]["schema_version"],
+            serde_json::json!(TURN_EXECUTION_OPTIONS_SCHEMA_VERSION),
+            "no new execution-options version is required"
+        );
+
+        // Options written before the field existed decode with none.
+        let legacy: TurnExecutionOptions =
+            serde_json::from_value(serde_json::json!({"schema_version": 7})).unwrap();
+        assert_eq!(legacy.pre_approved_tools, Vec::<String>::new());
+        let empty = serde_json::to_value(TurnExecutionOptions::default()).unwrap();
+        assert!(empty.get("pre_approved_tools").is_none());
+
+        for invalid in [
+            vec![String::new()],
+            vec!["shell.*".to_owned()],
+            vec!["*".to_owned()],
+            vec!["shell run".to_owned()],
+            vec!["shell.run".to_owned(), "shell.run".to_owned()],
+            vec!["x".repeat(MAX_TURN_TOOL_NAME_BYTES + 1)],
+            (0..=MAX_TURN_TOOL_ALLOWLIST_ENTRIES)
+                .map(|index| format!("tool.{index}"))
+                .collect(),
+        ] {
+            admission.execution.pre_approved_tools = invalid;
+            assert_eq!(
+                admission.validate(),
+                Err(TurnAdmissionMetadataError::InvalidPreApprovedTools)
+            );
+        }
     }
 
     #[test]

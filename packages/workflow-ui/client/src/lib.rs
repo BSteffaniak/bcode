@@ -28,6 +28,7 @@
 pub mod appearance;
 pub mod person;
 
+use bcode_workflow_plugin_models::approvals::{ApprovalPreview, PreviewApprovalsRequest};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -231,6 +232,18 @@ impl WorkflowClient {
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn start(&self, request: &StartRunRequest) -> Result<StartRunResponse, HostError> {
         self.call(op::START, request).await
+    }
+
+    /// What the agents of the run a start would launch will likely ask about. Read-only.
+    ///
+    /// # Errors
+    ///
+    /// * [`HostError`] as [`WorkflowService::call`].
+    pub async fn preview_approvals(
+        &self,
+        request: &PreviewApprovalsRequest,
+    ) -> Result<ApprovalPreview, HostError> {
+        self.call(op::PREVIEW_APPROVALS, request).await
     }
 
     /// Read a run.
@@ -761,6 +774,7 @@ impl WorkflowUiHost for ServiceHost {
             workspace: self.options.workspace.clone(),
             session: self.options.session.clone(),
             idempotency_key: None,
+            pre_approved_tools: request.pre_approved_tools,
         };
         Box::pin(async move { Ok(client.start(&request).await?.run_id) })
     }
@@ -911,6 +925,19 @@ impl WorkflowUiHost for ServiceHost {
 }
 
 impl WorkflowCliHost for ServiceHost {
+    fn preview_approvals(&self, definition: String) -> HostFuture<ApprovalPreview> {
+        let client = self.client.clone();
+        let workspace = self.options.workspace.clone();
+        Box::pin(async move {
+            client
+                .preview_approvals(&PreviewApprovalsRequest {
+                    definition,
+                    workspace,
+                })
+                .await
+        })
+    }
+
     fn validate(&self, path: PathBuf) -> HostFuture<Vec<Diagnostic>> {
         let client = self.client.clone();
         let path = if path.is_relative() {

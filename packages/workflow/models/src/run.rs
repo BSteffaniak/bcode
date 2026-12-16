@@ -215,6 +215,14 @@ pub struct RunRecord {
     /// inherit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<PathBuf>,
+    /// Exact tool names the person who started the run pre-approved for its agent steps'
+    /// turns. Only the submission sets it (never the definition, a `call` step or a trigger),
+    /// and nothing widens it afterwards; child runs do not inherit it.
+    ///
+    /// Compatibility: additive. Runs recorded before it existed have none; a build that does
+    /// not know it ignores it, so its agents ask as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_approved_tools: Vec<String>,
     /// The current execution authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<LeaseState>,
@@ -269,6 +277,10 @@ pub struct Submission {
     /// The directory the run's steps work in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<PathBuf>,
+    /// Exact tool names the submitter pre-approved for the run's agent turns; see
+    /// [`RunRecord::pre_approved_tools`]. Set only from an explicit choice by a person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_approved_tools: Vec<String>,
 }
 
 impl Submission {
@@ -286,7 +298,15 @@ impl Submission {
             partition_key: None,
             session: None,
             working_directory: None,
+            pre_approved_tools: Vec::new(),
         }
+    }
+
+    /// Pre-approve `tools` (exact names) for the run's agent turns.
+    #[must_use]
+    pub fn with_pre_approved_tools(mut self, tools: Vec<String>) -> Self {
+        self.pre_approved_tools = tools;
+        self
     }
 
     /// Set the idempotency key.

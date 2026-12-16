@@ -33,6 +33,7 @@ fn snapshot(run: &str, status: RunStatus, step: NodeStatus) -> RunSnapshot {
             session: None,
             parent: None,
             working_directory: None,
+            pre_approved_tools: Vec::new(),
         },
         graph: RunGraph {
             run_id: run_id.clone(),
@@ -219,6 +220,38 @@ impl WorkflowUiHost for FakeHost {
 }
 
 impl WorkflowCliHost for FakeHost {
+    fn preview_approvals(
+        &self,
+        _definition: String,
+    ) -> HostFuture<bcode_workflow_ui::ui_models::approvals::ApprovalPreview> {
+        use bcode_workflow_ui::ui_models::approvals::{
+            AgentApprovals, ApprovalLikelihood, ApprovalPreview, ApprovalTool,
+        };
+        Box::pin(async {
+            Ok(ApprovalPreview {
+                agents: vec![AgentApprovals {
+                    steps: vec!["build".into()],
+                    profile: None,
+                    tool_allowlist: None,
+                    tools: vec![
+                        ApprovalTool {
+                            tool: "filesystem.write".into(),
+                            likelihood: ApprovalLikelihood::Asks,
+                            reason: "asks before file writes no rule allows".into(),
+                        },
+                        ApprovalTool {
+                            tool: "shell.run".into(),
+                            likelihood: ApprovalLikelihood::Asks,
+                            reason: "asks before shell commands no rule allows".into(),
+                        },
+                    ],
+                }],
+                dynamic_agents: false,
+                notes: Vec::new(),
+            })
+        })
+    }
+
     fn emit_signal(
         &self,
         target: String,
@@ -538,4 +571,63 @@ async fn watch_says_when_a_step_is_blocked_on_a_person_and_how_to_resolve_it() {
         .find("build continues: nothing waits on a person any more")
         .expect("the unblock is reported");
     assert!(blocked_at < continued_at, "{err}");
+}
+
+#[tokio::test]
+async fn a_run_pre_approves_only_what_the_person_chose() {
+    // Without a choice, the preview is shown with the flags and nothing is pre-approved.
+    let host = FakeHost::new(Vec::new());
+    let (outcome, out, err) = exec(&host, &["run", "ship"]).await;
+    assert_eq!(outcome, Outcome::Completed);
+    assert_eq!(out.trim(), "r1");
+    assert!(err.contains("will likely ask before using"), "{err}");
+    assert!(err.contains("shell.run (asks"), "{err}");
+    assert!(err.contains("--pre-approve-listed"), "{err}");
+    assert_eq!(
+        host.calls.lock().unwrap().started[0].pre_approved_tools,
+        Vec::<String>::new()
+    );
+
+    // The listed tools, when asked for.
+    let host = FakeHost::new(Vec::new());
+    let (_, _, err) = exec(&host, &["run", "ship", "--pre-approve-listed"]).await;
+    assert!(
+        err.contains("pre-approved for this run: filesystem.write, shell.run"),
+        "{err}"
+    );
+    assert_eq!(
+        host.calls.lock().unwrap().started[0].pre_approved_tools,
+        vec!["filesystem.write", "shell.run"]
+    );
+
+    // Exactly the named tools, whatever the preview lists.
+    let host = FakeHost::new(Vec::new());
+    exec(
+        &host,
+        &[
+            "run",
+            "ship",
+            "--pre-approve",
+            "shell.run",
+            "--pre-approve",
+            "web.fetch,shell.run",
+        ],
+    )
+    .await;
+    assert_eq!(
+        host.calls.lock().unwrap().started[0].pre_approved_tools,
+        vec!["shell.run", "web.fetch"]
+    );
+    assert!(
+        WorkflowsArgs::try_parse_from([
+            "bcode-workflows",
+            "run",
+            "ship",
+            "--pre-approve",
+            "shell.run",
+            "--pre-approve-listed",
+        ])
+        .is_err(),
+        "the two choices conflict"
+    );
 }

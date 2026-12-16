@@ -14,7 +14,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
 
 use crate::continuation;
-use crate::runs::{self, Launch, Workflows};
+use crate::runs::{self, Launch, PreApproval, Workflows};
 use crate::templates;
 
 /// How the working agent may delegate.
@@ -89,6 +89,17 @@ struct GoalArgs {
     /// What an unavailable judgement model means (default withhold).
     #[arg(long, value_enum)]
     judge_failure: Option<JudgeFailure>,
+    /// Pre-approve these exact tools for this run's agent turns only: they do not ask where
+    /// the agent policy would ask. Denials still apply. Repeat or separate with commas.
+    #[arg(
+        long = "pre-approve",
+        value_name = "TOOL[,TOOL]",
+        conflicts_with = "pre_approve_listed"
+    )]
+    pre_approve: Vec<String>,
+    /// Pre-approve every tool the permission preview lists for this run.
+    #[arg(long)]
+    pre_approve_listed: bool,
     #[command(flatten)]
     follow: Follow,
 }
@@ -245,11 +256,22 @@ async fn run(args: GoalArgs) -> Result<i32, String> {
         Some(path) => std::path::absolute(path).map_err(|error| error.to_string())?,
         None => std::env::current_dir().map_err(|error| error.to_string())?,
     };
-    let launch = Launch {
+    let mut launch = Launch {
         workspace: Some(workspace),
         session: args.session.clone(),
+        pre_approved_tools: Vec::new(),
     };
     let workflows = Workflows::default_endpoint();
+    let choice = PreApproval::from_flags(&args.pre_approve, args.pre_approve_listed);
+    let (tools, preview) = workflows
+        .pre_approvals(templates::GOAL, &launch, choice)
+        .await?;
+    if !args.follow.json {
+        for line in pre_approval_lines(&tools, preview.as_ref()) {
+            eprintln!("{line}");
+        }
+    }
+    launch.pre_approved_tools = tools;
     let started = workflows
         .start(&launch.request(templates::GOAL, args.params()))
         .await?;
@@ -257,6 +279,27 @@ async fn run(args: GoalArgs) -> Result<i32, String> {
         eprintln!("goal run {} started", started.run_id);
     }
     follow(&workflows, started.run_id, args.follow, args.max_iterations).await
+}
+
+/// What `bcode goal` says about pre-approvals before starting: the chosen tools, or the
+/// permission preview with the flags that pre-approve its tools when nothing was chosen.
+fn pre_approval_lines(
+    tools: &[String],
+    preview: Option<&bcode_workflow_plugin_models::approvals::ApprovalPreview>,
+) -> Vec<String> {
+    if !tools.is_empty() {
+        return vec![format!("pre-approved for this run: {}", tools.join(", "))];
+    }
+    match preview {
+        Some(preview) if !preview.tools().is_empty() => {
+            let relaunch = format!(
+                "add --pre-approve-listed (or --pre-approve {})",
+                preview.tools().join(",")
+            );
+            preview.lines(Some(&relaunch))
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The questions in `snapshot` not yet printed, as lines telling how to answer them.

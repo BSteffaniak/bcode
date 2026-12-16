@@ -31,6 +31,9 @@
 
 pub mod person;
 
+/// What a run's agents will likely ask about, shown before launch.
+pub use bcode_workflow_ui_models::approvals;
+
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -114,6 +117,9 @@ pub mod op {
     /// [`SessionGlanceRequest`](crate::SessionGlanceRequest) →
     /// [`SessionGlance`](crate::ui::SessionGlance).
     pub const SESSION_GLANCE: &str = "session.glance";
+    /// [`PreviewApprovalsRequest`](crate::approvals::PreviewApprovalsRequest) →
+    /// [`ApprovalPreview`](crate::approvals::ApprovalPreview). Read-only; grants nothing.
+    pub const PREVIEW_APPROVALS: &str = "run.preview_approvals";
 }
 
 /// Error codes of the workflow service.
@@ -237,6 +243,13 @@ pub struct StartRunRequest {
     /// Resubmitting with the same key returns the existing run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Exact tool names the person launching the run pre-approved for its agent steps' turns:
+    /// those tools do not ask in this run's agent sessions, where the agent policy would
+    /// otherwise ask. Never set it without the person choosing it; see
+    /// [`op::PREVIEW_APPROVALS`] for what to show them first. Child runs, retries and
+    /// continuations do not inherit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_approved_tools: Vec<String>,
 }
 
 impl StartRunRequest {
@@ -250,6 +263,7 @@ impl StartRunRequest {
             workspace: None,
             session: None,
             idempotency_key: None,
+            pre_approved_tools: Vec::new(),
         }
     }
 }

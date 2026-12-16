@@ -158,6 +158,9 @@ impl RustPlugin for DefaultAgentsPlugin {
             OP_EVALUATE_TOOL_CALL => evaluate_tool(&context.request),
             OP_POLICY_STATUS => json_response(&policy_status()),
             bcode_agent_profile::OP_PREVIEW_COMMAND => preview_command(&context.request),
+            bcode_agent_profile::OP_PREVIEW_TOOL_APPROVALS => {
+                preview_tool_approvals(&context.request)
+            }
             OP_RESOLVE_POLICY_PROFILE_IDENTITY => resolve_policy_profile_identity(&context.request),
             _ => ServiceResponse::error(
                 "unsupported_operation",
@@ -433,6 +436,147 @@ fn evaluate_tool_request(
         }
     }
     Ok(evaluate_profile_tool_call(&agent, request, &cwd))
+}
+
+/// Bundled tools whose calls this policy decides by a rule category, and the category.
+const CATEGORY_TOOLS: [(&str, ToolRuleCategory); 10] = [
+    ("shell.run", ToolRuleCategory::Command),
+    ("filesystem.write", ToolRuleCategory::Write),
+    ("filesystem.edit", ToolRuleCategory::Edit),
+    ("filesystem.multi_edit", ToolRuleCategory::Edit),
+    ("filesystem.read", ToolRuleCategory::Read),
+    ("filesystem.list", ToolRuleCategory::Read),
+    ("filesystem.find", ToolRuleCategory::Read),
+    ("filesystem.grep", ToolRuleCategory::Read),
+    ("filesystem.stat", ToolRuleCategory::Read),
+    ("web.fetch", ToolRuleCategory::Web),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolRuleCategory {
+    Command,
+    Write,
+    Edit,
+    Read,
+    Web,
+}
+
+fn preview_tool_approvals(request: &ServiceRequest) -> ServiceResponse {
+    let Ok(request) = request.payload_json::<bcode_agent_profile::PreviewToolApprovalsRequest>()
+    else {
+        return ServiceResponse::error("invalid_request", "invalid tool approval preview request");
+    };
+    let (config, tools_config) = policy_and_tools_from_effective_toml(
+        request.effective_config_toml.as_deref().map(String::as_str),
+    )
+    .unwrap_or_else(|| (load_config().0, load_tools_config()));
+    match tool_approval_preview(&config, &tools_config, &request) {
+        Ok(response) => json_response(&response),
+        Err(message) => ServiceResponse::error("invalid_preview", message),
+    }
+}
+
+/// The tools `request`'s agent will likely ask about, from its rules: what an approval prompt
+/// would be shown for, not what is allowed.
+fn tool_approval_preview(
+    config: &AgentPermissionConfig,
+    tools_config: &bcode_config::ToolsConfig,
+    request: &bcode_agent_profile::PreviewToolApprovalsRequest,
+) -> Result<bcode_agent_profile::PreviewToolApprovalsResponse, String> {
+    let agent_id = request.agent_id.clone().unwrap_or_else(|| {
+        if config.agent.contains_key(BUILD_AGENT) || config.agent.is_empty() {
+            BUILD_AGENT.to_owned()
+        } else {
+            config.agent.keys().next().cloned().unwrap_or_default()
+        }
+    });
+    if !config.agent.contains_key(&agent_id) {
+        return Err(format!("unknown agent profile `{agent_id}`"));
+    }
+    let mut agent = agent_config(config, &agent_id);
+    apply_tool_selection(&mut agent, tools_config, &[]);
+    let tools = active_tools_for(&agent)
+        .into_iter()
+        .filter(|tool| {
+            request
+                .tool_allowlist
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(tool))
+        })
+        .filter_map(|tool| {
+            let (likelihood, reason) = tool_approval_likelihood(&agent, &tool)?;
+            Some(bcode_agent_profile::ToolApprovalPreview {
+                tool,
+                likelihood,
+                reason,
+            })
+        })
+        .collect();
+    Ok(bcode_agent_profile::PreviewToolApprovalsResponse { agent_id, tools })
+}
+
+/// How likely an enabled `tool` is to ask under `agent`'s rules, and why; `None` when its rules
+/// never ask (or cannot tell without a call).
+fn tool_approval_likelihood(
+    agent: &AgentConfig,
+    tool: &str,
+) -> Option<(bcode_agent_profile::ToolApprovalLikelihood, String)> {
+    use bcode_agent_policy::Action;
+    use bcode_agent_profile::ToolApprovalLikelihood::{Asks, MayAsk};
+
+    let category = CATEGORY_TOOLS
+        .iter()
+        .find_map(|(name, category)| (*name == tool).then_some(*category));
+    let Some(category) = category else {
+        return (agent.permission.tools.get(tool) == Some(&Action::Ask))
+            .then(|| (Asks, "a rule for this tool says ask".to_owned()));
+    };
+    let permission = &agent.permission;
+    let (rules, fallback_key, default, noun): (Vec<&BTreeMap<String, Action>>, &str, Action, &str) =
+        match category {
+            ToolRuleCategory::Command => {
+                let mut rules = vec![&permission.command, &permission.command_patterns];
+                if let Some(policy) = &permission.command_policy {
+                    for layer in &policy.layers {
+                        rules.push(&layer.command);
+                        rules.push(&layer.command_patterns);
+                    }
+                }
+                (rules, "*", Action::Ask, "shell commands")
+            }
+            ToolRuleCategory::Write => (vec![&permission.write], "**", Action::Ask, "file writes"),
+            ToolRuleCategory::Edit => (vec![&permission.edit], "**", Action::Ask, "file edits"),
+            ToolRuleCategory::Read => (vec![&permission.read], "**", Action::Allow, "file reads"),
+            ToolRuleCategory::Web => (vec![&permission.web], "*", Action::Ask, "web pages"),
+        };
+    let fallback = permission
+        .command_policy
+        .as_ref()
+        .filter(|_| category == ToolRuleCategory::Command)
+        .and_then(|policy| {
+            policy
+                .layers
+                .iter()
+                .rev()
+                .find_map(|layer| layer.command.get(fallback_key).copied())
+        })
+        .or_else(|| rules[0].get(fallback_key).copied())
+        .unwrap_or(default);
+    if fallback == Action::Ask {
+        return Some((Asks, format!("asks before {noun} no rule allows")));
+    }
+    if rules
+        .iter()
+        .any(|rules| rules.values().any(|action| *action == Action::Ask))
+    {
+        return Some((MayAsk, format!("asks before some {noun}, by rule")));
+    }
+    let path_tool = matches!(
+        category,
+        ToolRuleCategory::Write | ToolRuleCategory::Edit | ToolRuleCategory::Read
+    );
+    (path_tool && permission.external_directory == Action::Ask)
+        .then(|| (MayAsk, "asks before paths outside the workspace".to_owned()))
 }
 
 fn preview_command(request: &ServiceRequest) -> ServiceResponse {
@@ -1631,6 +1775,107 @@ tools = { "filesystem.read" = true }
         assert!(tools.contains(&"ask".to_string()));
         assert!(tools.contains(&"ocr.extract".to_string()));
         assert!(tools.contains(&"filesystem.grep".to_string()));
+    }
+
+    fn approval_preview_response(request: &impl serde::Serialize) -> ServiceResponse {
+        preview_tool_approvals(&ServiceRequest {
+            interface_id: AGENT_PROFILE_INTERFACE_ID.to_owned(),
+            operation: bcode_agent_profile::OP_PREVIEW_TOOL_APPROVALS.to_owned(),
+            payload: serde_json::to_vec(request).unwrap(),
+        })
+    }
+
+    #[test]
+    fn the_approval_preview_lists_the_tools_whose_rules_ask() {
+        use bcode_agent_profile::ToolApprovalLikelihood::{Asks, MayAsk};
+        let _guard = ENV_LOCK.lock().unwrap();
+        let root = unique_temp_dir();
+        let _state = StateGuard::set(&root.join("missing-permissions.toml"));
+        let preview = |agent: Option<&str>, allowlist: Option<&[&str]>, config: &str| {
+            let request = bcode_agent_profile::PreviewToolApprovalsRequest {
+                agent_id: agent.map(str::to_owned),
+                tool_allowlist: allowlist
+                    .map(|tools| tools.iter().map(|tool| (*tool).to_owned()).collect()),
+                effective_config_toml: Some(Box::new(config.to_owned())),
+            };
+            let response = approval_preview_response(&request);
+            let response: bcode_agent_profile::PreviewToolApprovalsResponse =
+                serde_json::from_slice(&response.payload).expect("preview");
+            response
+                .tools
+                .into_iter()
+                .map(|tool| (tool.tool, tool.likelihood))
+                .collect::<Vec<_>>()
+        };
+
+        // The default build agent asks before shell commands, file writes and edits, and web
+        // pages; it reads files without asking.
+        let build = preview(None, None, "");
+        for tool in [
+            "shell.run",
+            "filesystem.write",
+            "filesystem.edit",
+            "filesystem.multi_edit",
+            "web.fetch",
+        ] {
+            assert!(
+                build.contains(&(tool.to_owned(), Asks)),
+                "{tool}: {build:?}"
+            );
+        }
+        assert!(
+            build.iter().all(|(tool, _)| tool != "filesystem.read"),
+            "{build:?}"
+        );
+        // Preauthorized tools never ask.
+        assert!(
+            build.iter().all(|(tool, _)| tool != "feedback.report"),
+            "{build:?}"
+        );
+
+        // A step's allowlist narrows the preview to its tools.
+        assert_eq!(
+            preview(
+                Some(BUILD_AGENT),
+                Some(&["filesystem.read", "shell.run"]),
+                ""
+            ),
+            vec![("shell.run".to_owned(), Asks)]
+        );
+
+        // The plan agent cannot write and runs only the commands it allows.
+        let plan = preview(Some(PLAN_AGENT), None, "");
+        assert!(plan.iter().all(|(tool, _)| tool != "shell.run"), "{plan:?}");
+        assert!(
+            plan.iter().all(|(tool, _)| tool != "filesystem.write"),
+            "{plan:?}"
+        );
+
+        // Rules decide: an exact `ask`, an allowed fallback with an `ask` exception, an
+        // allowed category.
+        let configured = preview(
+            Some(BUILD_AGENT),
+            Some(&["shell.run", "filesystem.write", "workflow.run"]),
+            "[agent.build.tools]\n\"shell.run\" = true\n\"filesystem.write\" = true\n\"workflow.run\" = true\n\
+             [agent.build.permission]\ncommand = { \"*\" = \"allow\", \"git push *\" = \"ask\" }\n\
+             write = { \"**\" = \"allow\" }\n\
+             [agent.build.permission.tools]\n\"workflow.run\" = \"ask\"\n",
+        );
+        assert_eq!(
+            configured,
+            vec![
+                ("shell.run".to_owned(), MayAsk),
+                ("workflow.run".to_owned(), Asks),
+            ]
+        );
+
+        // An unknown agent is refused rather than guessed.
+        let response =
+            approval_preview_response(&bcode_agent_profile::PreviewToolApprovalsRequest {
+                agent_id: Some("nobody".to_owned()),
+                ..Default::default()
+            });
+        assert!(response.error.is_some());
     }
 
     #[test]

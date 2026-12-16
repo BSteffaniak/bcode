@@ -8,6 +8,7 @@ use std::time::Duration;
 use bcode_client::BcodeClient;
 use bcode_plugin_sdk::application::{PluginApplication, PluginApplicationFailure};
 use bcode_workflow_models::{RunId, RunStatus, SignalDelivery, TaskOutcome};
+use bcode_workflow_plugin_models::approvals::{ApprovalPreview, PreviewApprovalsRequest};
 use bcode_workflow_plugin_models::ui::{
     AbortTarget, RunSnapshot, RunSummary, SignalTarget, TaskTarget,
 };
@@ -117,6 +118,57 @@ impl<A: PluginApplication> Workflows<A> {
                 "the workflow service is unreachable: {} ({})",
                 failure.message, failure.code
             )
+        }
+    }
+
+    /// What the agents of a `template` run working in `workspace` will likely ask about.
+    ///
+    /// # Errors
+    ///
+    /// * The service's refusal or a transport failure, as text.
+    pub async fn preview_approvals(
+        &self,
+        template: &str,
+        workspace: Option<PathBuf>,
+    ) -> Result<ApprovalPreview, String> {
+        self.call(
+            op::PREVIEW_APPROVALS,
+            &PreviewApprovalsRequest {
+                definition: template.to_owned(),
+                workspace,
+            },
+        )
+        .await
+    }
+
+    /// The tools to pre-approve for a `template` run launched with `launch`, from `choice`,
+    /// and the permission preview when one was read: for [`PreApproval::Listed`] (an error
+    /// when it cannot be read) and for [`PreApproval::Nothing`], to show (best effort).
+    ///
+    /// # Errors
+    ///
+    /// * The preview could not be read for [`PreApproval::Listed`].
+    pub async fn pre_approvals(
+        &self,
+        template: &str,
+        launch: &Launch,
+        choice: PreApproval,
+    ) -> Result<(Vec<String>, Option<ApprovalPreview>), String> {
+        match choice {
+            PreApproval::Named(tools) => Ok((tools, None)),
+            PreApproval::Listed => {
+                let preview = self
+                    .preview_approvals(template, launch.workspace.clone())
+                    .await
+                    .map_err(|error| format!("the permission preview failed: {error}"))?;
+                Ok((preview.tools(), Some(preview)))
+            }
+            PreApproval::Nothing => Ok((
+                Vec::new(),
+                self.preview_approvals(template, launch.workspace.clone())
+                    .await
+                    .ok(),
+            )),
         }
     }
 
@@ -276,6 +328,8 @@ pub struct Launch {
     pub workspace: Option<PathBuf>,
     /// The session the run belongs to.
     pub session: Option<String>,
+    /// Exact tools the person pre-approved for the run's agent turns.
+    pub pre_approved_tools: Vec<String>,
 }
 
 impl Launch {
@@ -286,7 +340,35 @@ impl Launch {
             params,
             workspace: self.workspace.clone(),
             session: self.session.clone(),
+            pre_approved_tools: self.pre_approved_tools.clone(),
             ..StartRunRequest::new(template, Value::Null)
+        }
+    }
+}
+
+/// What the person chose to pre-approve for a run they launch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PreApproval {
+    /// Nothing (the default): the run's agents ask as usual.
+    #[default]
+    Nothing,
+    /// Every tool the permission preview lists.
+    Listed,
+    /// Exactly these tools.
+    Named(Vec<String>),
+}
+
+impl PreApproval {
+    /// The choice `--pre-approve` values and `--pre-approve-listed` make.
+    #[must_use]
+    pub fn from_flags<S: AsRef<str>>(named: &[S], listed: bool) -> Self {
+        let named = bcode_workflow_plugin_models::approvals::parse_tool_list(named);
+        if !named.is_empty() {
+            Self::Named(named)
+        } else if listed {
+            Self::Listed
+        } else {
+            Self::Nothing
         }
     }
 }

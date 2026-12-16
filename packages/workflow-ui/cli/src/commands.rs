@@ -18,6 +18,60 @@ use serde_json::Value;
 
 use crate::{Outcome, Output, WorkflowCliHost, WorkflowsCommand};
 
+/// The tools to pre-approve for a run of `definition`: exactly the ones named with
+/// `--pre-approve`, or the ones the permission preview lists with `--pre-approve-listed`;
+/// none otherwise. Without either flag the preview is printed (unless `quiet`) with the flag
+/// that pre-approves its tools: pre-approving is never the default.
+async fn choose_pre_approvals<H: WorkflowCliHost + ?Sized>(
+    host: &H,
+    definition: &str,
+    named: &[String],
+    listed: bool,
+    quiet: bool,
+    err: &mut (dyn Write + Send),
+) -> Result<Vec<String>> {
+    use bcode_workflow_ui::ui_models::approvals::parse_tool_list;
+    let named = parse_tool_list(named);
+    if !named.is_empty() {
+        line(
+            err,
+            &format!("pre-approved for this run: {}", named.join(", ")),
+        )?;
+        return Ok(named);
+    }
+    let preview = match host.preview_approvals(definition.to_owned()).await {
+        Ok(preview) => preview,
+        Err(error) if listed => return Err(host_failure("permission preview", &error)),
+        // The preview is advice; a host without it launches as usual.
+        Err(_) => return Ok(Vec::new()),
+    };
+    if listed {
+        let tools = preview.tools();
+        if tools.is_empty() {
+            line(
+                err,
+                "the permission preview lists no tools; nothing was pre-approved",
+            )?;
+        } else {
+            line(
+                err,
+                &format!("pre-approved for this run: {}", tools.join(", ")),
+            )?;
+        }
+        return Ok(tools);
+    }
+    if !quiet && !preview.tools().is_empty() {
+        let relaunch = format!(
+            "add --pre-approve-listed (or --pre-approve {})",
+            preview.tools().join(",")
+        );
+        for text in preview.lines(Some(&relaunch)) {
+            line(err, &text)?;
+        }
+    }
+    Ok(Vec::new())
+}
+
 /// A failed command: its outcome and what to tell the user.
 struct Failure(Outcome, String);
 
@@ -129,6 +183,15 @@ fn print_snapshot(out: &mut (dyn Write + Send), snapshot: &RunSnapshot) -> Resul
             summary.status.as_str()
         ),
     )?;
+    if !summary.pre_approved_tools.is_empty() {
+        line(
+            out,
+            &format!(
+                "  pre-approved for its agents: {}",
+                summary.pre_approved_tools.join(", ")
+            ),
+        )?;
+    }
     for node in &snapshot.graph.nodes {
         line(
             out,
@@ -388,13 +451,25 @@ async fn command_outcome(
             input,
             wait,
             headless,
+            pre_approve,
+            pre_approve_listed,
             output,
         } => {
             let input = parse_input(input.as_deref())?;
+            let pre_approved_tools = choose_pre_approvals(
+                host.as_ref(),
+                &name,
+                &pre_approve,
+                pre_approve_listed,
+                headless,
+                err,
+            )
+            .await?;
             let run = host
                 .start_run(StartRun {
                     definition: name,
                     input,
+                    pre_approved_tools,
                 })
                 .await
                 .map_err(|error| host_failure("run", &error))?;

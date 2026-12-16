@@ -184,6 +184,33 @@ refused before anything is created or admitted. Any client that may spawn a chil
 may declare the route for that new child; it cannot redirect the prompts of sessions that already
 exist.
 
+### Turn pre-approvals
+
+A turn may carry exact tool names a person pre-approved for it when they launched the work that
+admitted it (`TurnExecutionOptions::pre_approved_tools`). Workflow runs use it: the person launching
+a run can pre-approve tools for its agent steps' turns (see
+[Pre-approving tools for a run](workflows.md#pre-approving-tools-for-a-run)).
+
+* It answers only a prompt the agent policy itself would show for a call of a named tool: the
+  call's canonical tool name must match exactly, and the policy's decision must be a definite
+  `ask`. Policy and skill denials, uncertain shell analyses (a denial that would turn into a
+  prompt), a skill's own prompt, `always_ask` turns, read-only or disabled turn tool policies,
+  invalid authorization facts and every other structural check stand. Calls it allows are traced
+  as `pre_approved_for_turn`.
+* It is not permission bypass and never turns bypass on. It is fixed at admission like the rest of
+  the turn's options: nothing widens it later, and a steering message joins a running turn only when
+  its options are identical, so it cannot borrow that turn's pre-approvals. It is recorded with the turn, so a turn
+  resumed after a daemon restart keeps exactly it, and no other turn (in the same session or any
+  other) gains it.
+* Entries are at most 256 distinct exact tool names; empty names, whitespace and pattern characters
+  (`*`, `?`, `[`, `]`, `{`, `}`) are refused at admission.
+* The field is additive and safe to ignore: a build that does not know it drops it and asks as
+  before, so it needs no execution-options version of its own.
+* Managed external sessions (native agents that ask through their own harness) do not use it.
+
+For anything broader or lasting, use rules: `bcode permission add`, `approve --remember`, or
+`[agent.<id>.permission.*]` in `bcode.toml`.
+
 ## Actions
 
 * `allow` — run the tool immediately. No prompt.

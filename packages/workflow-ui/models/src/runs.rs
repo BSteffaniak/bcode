@@ -42,6 +42,10 @@ pub struct RunSummary {
     /// The directory its steps work in, when the submitter named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<std::path::PathBuf>,
+    /// Exact tools the person who launched it pre-approved for its agent steps' turns. Absent
+    /// from older services and runs without any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_approved_tools: Vec<String>,
 }
 
 /// The run list at one moment, newest first.

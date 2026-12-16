@@ -44,6 +44,11 @@ ids and commands (`perm:<id>`, `bcode inbox approve <id>`), built with the same 
 permissions through the same owner call as `bcode inbox approve|deny`. Items are observations: one may be resolved elsewhere before you act on it, and the
 inbox then says so.
 
+Tools pre-approved for a run when it was launched
+([pre-approving tools for a run](workflows.md#pre-approving-tools-for-a-run)) do not ask in its
+agent sessions, so they never become inbox items; everything else the run's agents ask still
+appears here.
+
 When the workflow plugin is disabled or a run cannot be read, the inbox still lists everything
 else and reports the gap as a diagnostic (a `note:` line, or `diagnostics` in JSON). Reads are
 bounded: at most 32 active runs are inspected and 64 session summaries read per refresh; anything

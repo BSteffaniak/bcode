@@ -18,7 +18,7 @@ use bcode_plugin_sdk::application::PluginApplication;
 use bcode_workflow_models::RunId;
 use serde_json::{Map, Value};
 
-use crate::runs::{self, Launch, Workflows};
+use crate::runs::{self, Launch, PreApproval, Workflows};
 use crate::templates;
 
 /// The plugin's identity.
@@ -29,10 +29,45 @@ pub const LOOP_COMMAND: &str = "loop";
 pub const GOAL_COMMAND: &str = "goal";
 
 const LOOP_USAGE: &str = "usage: /loop <prompt> --until <stop condition> [--max <iterations>] \
-                          | /loop status | /loop stop | /loop continue [<run>] [--max <n>]";
+                          [--pre-approve <tool,...> | --pre-approve-listed] | /loop status | \
+                          /loop stop | /loop continue [<run>] [--max <n>]";
 const GOAL_USAGE: &str = "usage: /goal <objective> [--until <stop condition>] [--max \
-                          <iterations>] [--swarm | --solo] | /goal status | /goal stop | \
-                          /goal continue [<run>] [--max <n>] | /goal answer <text>";
+                          <iterations>] [--swarm | --solo] [--pre-approve <tool,...> | \
+                          --pre-approve-listed] | /goal status | /goal stop | /goal continue \
+                          [<run>] [--max <n>] | /goal answer <text>";
+
+/// The switch that pre-approves every tool the permission preview lists.
+const PRE_APPROVE_LISTED: &str = "pre-approve-listed";
+
+/// Fold a pre-approval flag into `named`/`listed`; `false` when `flag` is not one.
+fn pre_approval_flag(flag: &str, value: &str, named: &mut Vec<String>, listed: &mut bool) -> bool {
+    match flag {
+        "pre-approve" => {
+            // Kept even when empty, so a bare `--pre-approve` is refused rather than ignored.
+            named.push(value.split_whitespace().collect::<Vec<_>>().join(","));
+            true
+        }
+        PRE_APPROVE_LISTED => {
+            *listed = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The pre-approval `named` and `listed` make, refusing both at once or an empty list.
+fn pre_approval(named: &[String], listed: bool, usage: &str) -> Result<PreApproval, String> {
+    let choice = PreApproval::from_flags(named, listed);
+    if listed && !named.is_empty() {
+        return Err(format!(
+            "--pre-approve and --pre-approve-listed conflict; {usage}"
+        ));
+    }
+    if !listed && !named.is_empty() && choice == PreApproval::Nothing {
+        return Err(format!("--pre-approve needs tool names; {usage}"));
+    }
+    Ok(choice)
+}
 
 /// The commands this plugin contributes.
 #[must_use]
@@ -78,8 +113,8 @@ fn command(id: &str, title: &str, description: &str) -> CommandContribution {
 /// What a command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Start a run with these parameters.
-    Start(Value),
+    /// Start a run with these parameters and what the person chose to pre-approve for it.
+    Start(Value, PreApproval),
     /// Report the session's newest run.
     Status,
     /// Abort the session's newest run.
@@ -180,9 +215,13 @@ pub fn parse_loop(arguments: &str) -> Result<Action, String> {
     if let Some(action) = parse_shared(arguments, LOOP_USAGE) {
         return action;
     }
-    let (prompt, flags) = split_flags(arguments, &[])?;
+    let (prompt, flags) = split_flags(arguments, &[PRE_APPROVE_LISTED])?;
     let mut params = Map::new();
+    let (mut named, mut listed) = (Vec::new(), false);
     for (flag, value) in flags {
+        if pre_approval_flag(flag, &value, &mut named, &mut listed) {
+            continue;
+        }
         match flag {
             "until" if !value.is_empty() => {
                 params.insert("stop_condition".into(), value.into());
@@ -197,7 +236,10 @@ pub fn parse_loop(arguments: &str) -> Result<Action, String> {
         return Err(LOOP_USAGE.to_owned());
     }
     params.insert("prompt".into(), prompt.into());
-    Ok(Action::Start(Value::Object(params)))
+    Ok(Action::Start(
+        Value::Object(params),
+        pre_approval(&named, listed, LOOP_USAGE)?,
+    ))
 }
 
 /// Parse `/goal` arguments.
@@ -218,9 +260,13 @@ pub fn parse_goal(arguments: &str) -> Result<Action, String> {
         }
         return Ok(Action::Answer(answer.to_owned()));
     }
-    let (objective, flags) = split_flags(arguments, &["swarm", "solo"])?;
+    let (objective, flags) = split_flags(arguments, &["swarm", "solo", PRE_APPROVE_LISTED])?;
     let mut params = Map::new();
+    let (mut named, mut listed) = (Vec::new(), false);
     for (flag, value) in flags {
+        if pre_approval_flag(flag, &value, &mut named, &mut listed) {
+            continue;
+        }
         match flag {
             "until" if !value.is_empty() => {
                 params.insert("stop_condition".into(), value.into());
@@ -238,14 +284,17 @@ pub fn parse_goal(arguments: &str) -> Result<Action, String> {
         return Err(GOAL_USAGE.to_owned());
     }
     params.insert("objective".into(), objective.into());
-    Ok(Action::Start(Value::Object(params)))
+    Ok(Action::Start(
+        Value::Object(params),
+        pre_approval(&named, listed, GOAL_USAGE)?,
+    ))
 }
 
 impl Action {
     /// The subcommand's name, for messages.
     const fn name(&self) -> &'static str {
         match self {
-            Self::Start(_) => "start",
+            Self::Start(..) => "start",
             Self::Status => "status",
             Self::Stop => "stop",
             Self::Continue { .. } => "continue",
@@ -303,15 +352,23 @@ async fn act<A: PluginApplication>(
     launch: Launch,
 ) -> Result<Reply, String> {
     match action {
-        Action::Start(params) => {
+        Action::Start(params, choice) => {
+            let mut launch = launch;
+            let (tools, preview) = workflows.pre_approvals(template, &launch, choice).await?;
+            launch.pre_approved_tools.clone_from(&tools);
             let started = workflows.start(&launch.request(template, params)).await?;
+            let mut text = format!(
+                "Started {template} run {run}. Its agents work in child sessions of this \
+                 one.\nFollow it with `/workflows {run}` or `bcode workflows watch {run}`; \
+                 `/{template} status` shows its iterations and `/{template} stop` stops it.",
+                run = started.run_id
+            );
+            for line in started_pre_approval_lines(template, &tools, preview.as_ref()) {
+                text.push('\n');
+                text.push_str(&line);
+            }
             Ok(Reply {
-                text: format!(
-                    "Started {template} run {run}. Its agents work in child sessions of this \
-                     one.\nFollow it with `/workflows {run}` or `bcode workflows watch {run}`; \
-                     `/{template} status` shows its iterations and `/{template} stop` stops it.",
-                    run = started.run_id
-                ),
+                text,
                 run: Some(started.run_id.to_string()),
             })
         }
@@ -355,6 +412,32 @@ async fn act<A: PluginApplication>(
                 }
             }
         }
+    }
+}
+
+/// What a started run's reply says about pre-approvals: the tools pre-approved, or the
+/// permission preview and how to relaunch with its tools pre-approved.
+fn started_pre_approval_lines(
+    template: &str,
+    tools: &[String],
+    preview: Option<&bcode_workflow_plugin_models::approvals::ApprovalPreview>,
+) -> Vec<String> {
+    if !tools.is_empty() {
+        return vec![format!(
+            "Pre-approved for this run's agents: {}.",
+            tools.join(", ")
+        )];
+    }
+    match preview {
+        Some(preview) if !preview.tools().is_empty() => {
+            let relaunch = format!(
+                "`/{template} stop`, then start it again with `--pre-approve-listed` (or \
+                 `--pre-approve {}`)",
+                preview.tools().join(",")
+            );
+            preview.lines(Some(&relaunch))
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -402,6 +485,7 @@ pub fn respond(request: &InvokeCommandRequest) -> InvokeCommandResponse {
             .as_ref()
             .and_then(|context| context.session_id)
             .map(|session| session.to_string()),
+        pre_approved_tools: Vec::new(),
     };
     let answered = runs::block_on(async move {
         act(&Workflows::default_endpoint(), template, action, launch).await
@@ -416,7 +500,7 @@ pub fn respond(request: &InvokeCommandRequest) -> InvokeCommandResponse {
 #[must_use]
 pub const fn params_of(action: &Action) -> Option<&Value> {
     match action {
-        Action::Start(params) => Some(params),
+        Action::Start(params, _) => Some(params),
         _ => None,
     }
 }
@@ -481,6 +565,16 @@ mod tests {
                 op::INSPECT => run,
                 op::SIGNAL => json!({ "delivery": "delivered" }),
                 op::START => json!({ "run_id": "run-2", "status": "active" }),
+                op::PREVIEW_APPROVALS => json!({
+                    "agents": [{
+                        "steps": ["planning/plan", "work/implement"],
+                        "tools": [{
+                            "tool": "shell.run",
+                            "likelihood": "asks",
+                            "reason": "asks before shell commands no rule allows",
+                        }],
+                    }],
+                }),
                 other => panic!("unexpected operation {other}"),
             };
             PluginServiceResponse {
@@ -578,7 +672,108 @@ mod tests {
         Launch {
             workspace: Some(std::path::PathBuf::from("/work")),
             session: Some("session-1".to_owned()),
+            pre_approved_tools: Vec::new(),
         }
+    }
+
+    #[test]
+    fn pre_approval_flags_parse_without_touching_the_parameters() {
+        let action = parse_goal("ship it --pre-approve shell.run,filesystem.write --solo").unwrap();
+        assert_eq!(
+            action,
+            Action::Start(
+                json!({ "objective": "ship it", "agents": "solo" }),
+                PreApproval::Named(vec!["shell.run".into(), "filesystem.write".into()]),
+            )
+        );
+        let action = parse_loop("fix it --pre-approve-listed --until it works").unwrap();
+        assert_eq!(
+            action,
+            Action::Start(
+                json!({ "prompt": "fix it", "stop_condition": "it works" }),
+                PreApproval::Listed,
+            )
+        );
+        assert!(matches!(
+            parse_goal("ship it").unwrap(),
+            Action::Start(_, PreApproval::Nothing)
+        ));
+        assert!(parse_goal("ship it --pre-approve-listed --pre-approve shell.run").is_err());
+        assert!(parse_goal("ship it --pre-approve").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_goal_pre_approves_only_what_was_chosen_and_shows_the_preview_otherwise() {
+        let started = |daemon: &Daemon| {
+            daemon
+                .calls()
+                .into_iter()
+                .find(|(operation, _)| operation == op::START)
+                .map(|(_, request)| request)
+                .expect("a start")
+        };
+
+        // Nothing chosen: nothing pre-approved, and the reply shows what will ask and how to
+        // relaunch with it pre-approved.
+        let workflows = Workflows::over(Daemon::serving(waiting_goal()));
+        let reply = act(
+            &workflows,
+            templates::GOAL,
+            parse_goal("ship it").unwrap(),
+            launch(),
+        )
+        .await
+        .expect("started");
+        let request = started(workflows.application());
+        assert!(request.get("pre_approved_tools").is_none(), "{request}");
+        assert!(reply.text.contains("shell.run (asks"), "{}", reply.text);
+        assert!(
+            reply.text.contains("--pre-approve-listed"),
+            "{}",
+            reply.text
+        );
+
+        // The listed tools, when chosen.
+        let workflows = Workflows::over(Daemon::serving(waiting_goal()));
+        let reply = act(
+            &workflows,
+            templates::GOAL,
+            parse_goal("ship it --pre-approve-listed").unwrap(),
+            launch(),
+        )
+        .await
+        .expect("started");
+        assert_eq!(
+            started(workflows.application())["pre_approved_tools"],
+            json!(["shell.run"])
+        );
+        assert!(
+            reply
+                .text
+                .contains("Pre-approved for this run's agents: shell.run.")
+        );
+
+        // Exactly the named tools, without reading the preview.
+        let workflows = Workflows::over(Daemon::serving(waiting_goal()));
+        act(
+            &workflows,
+            templates::GOAL,
+            parse_goal("ship it --pre-approve web.fetch").unwrap(),
+            launch(),
+        )
+        .await
+        .expect("started");
+        assert_eq!(
+            started(workflows.application())["pre_approved_tools"],
+            json!(["web.fetch"])
+        );
+        assert!(
+            workflows
+                .application()
+                .calls()
+                .iter()
+                .all(|(operation, _)| operation != op::PREVIEW_APPROVALS)
+        );
     }
 
     #[tokio::test]

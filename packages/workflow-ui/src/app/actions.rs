@@ -198,9 +198,11 @@ impl WorkflowUi {
                 form.submitting = true;
                 form.error = None;
                 let definition = definition.clone();
+                // The launch form offers no pre-approval yet; its runs ask as usual.
                 let request = StartRun {
                     definition: definition.clone(),
                     input,
+                    pre_approved_tools: Vec::new(),
                 };
                 let future = self.host.start_run(request);
                 self.spawn(future, move |result| Completion::Started {

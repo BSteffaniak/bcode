@@ -13,6 +13,9 @@ pub struct StartRun {
     /// The run input.
     #[serde(default)]
     pub input: Value,
+    /// Exact tools the person launching the run pre-approved for its agent steps' turns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_approved_tools: Vec<String>,
 }
 
 /// A task named by its id or by the step it executes.

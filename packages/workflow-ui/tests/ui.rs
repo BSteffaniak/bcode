@@ -501,6 +501,7 @@ async fn the_launch_form_keeps_rejected_values() {
         &StartRun {
             definition: "deploy".into(),
             input: json!({"branch": "main", "replicas": 3}),
+            pre_approved_tools: Vec::new(),
         }
     );
 }
