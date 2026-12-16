@@ -459,6 +459,7 @@ impl SessionHandle {
             store,
             lease: lease.map(Arc::new),
             ownership_guards: BTreeMap::new(),
+            db_write_ready: db.is_some(),
             db,
             last_manifest_summary: None,
             memory_usage_timestamps: BTreeMap::new(),
@@ -2113,6 +2114,10 @@ struct SessionActor {
     // Drop the database handle before the lease record so process-level file locks are always
     // relinquished before ownership metadata disappears.
     db: Option<SessionDb>,
+    /// Whether the cached handle was opened for writing, with its storage brought up to the
+    /// schema steps and extension projections this build maintains. An owned read caches a
+    /// plain handle, which the next write upgrades before using.
+    db_write_ready: bool,
     lease: Option<Arc<SessionLeaseGuard>>,
     ownership_guards: BTreeMap<SessionOwnershipKind, u64>,
     /// Summary identity of the most recent successfully written `manifest.json`.
@@ -3899,6 +3904,14 @@ impl SessionActor {
     /// connection, so handing out clones would let a backend connection — and its process-level
     /// file locks — outlive ownership release. Borrowing keeps the actor the sole owner.
     async fn session_db_for_write(&mut self) -> Result<&SessionDb, SessionError> {
+        if let Some(db) = self.db.as_ref()
+            && !self.db_write_ready
+        {
+            // An owned read cached this handle without the write open's upgrade.
+            db.upgrade_storage_on_load().await?;
+            db.validate_write_readiness().await?;
+            self.db_write_ready = true;
+        }
         if self.db.is_none() {
             let store = self
                 .store
@@ -3921,6 +3934,7 @@ impl SessionActor {
                 .await?
             };
             self.db = Some(db);
+            self.db_write_ready = true;
         }
         self.db
             .as_ref()
@@ -3952,6 +3966,7 @@ impl SessionActor {
             return Ok(Some(SessionDatabaseRead::Scoped(db)));
         }
         self.db = Some(db);
+        self.db_write_ready = false;
         Ok(self.db.as_ref().map(SessionDatabaseRead::Borrowed))
     }
 

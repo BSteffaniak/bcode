@@ -411,3 +411,42 @@ async fn storage_free_sessions_leave_producer_inputs_out_of_input_history() {
         ["typed prompt"]
     );
 }
+
+#[tokio::test]
+async fn attaching_before_the_first_write_still_catches_the_projection_up() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = SessionManager::persistent(root.path()).unwrap();
+    let session = manager
+        .create_session(None, root.path().into())
+        .await
+        .unwrap()
+        .id;
+    append(
+        &manager,
+        session,
+        message("typed prompt", TurnAdmissionMetadata::default()),
+    )
+    .await;
+    close(manager).await;
+    remove_projection(&open(root.path(), session).await).await;
+
+    // A reconnecting client attaches, then submits in the same manager.
+    let manager = SessionManager::persistent(root.path()).unwrap();
+    let attachment = manager
+        .attach_session(session, ClientId::new())
+        .await
+        .unwrap();
+    append(
+        &manager,
+        session,
+        message("next prompt", TurnAdmissionMetadata::default()),
+    )
+    .await;
+    drop(attachment);
+    close(manager).await;
+
+    assert_eq!(
+        reattached_history(root.path(), session).await,
+        ["typed prompt", "next prompt"]
+    );
+}
