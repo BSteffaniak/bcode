@@ -38,25 +38,36 @@ pub fn export(config: &bcode_config::TuiConfig, project: &Path) -> Result<String
 
 /// Export presentation with the enabled plugin contributors used by the native host.
 ///
+/// Frontend deployments activate on the blocking preparation worker, as the native
+/// host prepares them, so this runs inside the caller's Tokio runtime.
+///
 /// # Errors
 /// Returns plugin discovery, contributor conflict, or presentation configuration errors.
-pub fn export_with_plugins(
+pub async fn export_with_plugins(
     config: &bcode_config::BcodeConfig,
     project: &Path,
     selection: &bcode_plugin::PluginSelection,
     plugins: &[bcode_plugin::StaticBundledPlugin],
 ) -> Result<String, String> {
-    let presentation = crate::plugin_tui::load_default_presentation_with_static_bundled(
-        selection,
-        config.tui.visual_adapters.clone(),
-        plugins,
-    )
-    .map_err(|error| error.to_string())?;
-    let actions = presentation
-        .keymap_actions()
+    let selection = selection.clone();
+    let visual_adapters = config.tui.visual_adapters.clone();
+    let plugins = plugins.to_vec();
+    let (actions, visual_policy) = tokio::task::spawn_blocking(move || {
+        let presentation = crate::plugin_tui::load_default_presentation_with_static_bundled(
+            &selection,
+            visual_adapters,
+            &plugins,
+        )
         .map_err(|error| error.to_string())?;
-    let visual_policy = presentation.portable_visual_policy();
-    drop(presentation);
+        let actions = presentation
+            .keymap_actions()
+            .map_err(|error| error.to_string())?;
+        let visual_policy = presentation.portable_visual_policy();
+        drop(presentation);
+        Ok::<_, String>((actions, visual_policy))
+    })
+    .await
+    .map_err(|error| format!("presentation preparation worker failed: {error}"))??;
     export_with_actions_and_visual_policy(
         &config.tui,
         project,
@@ -310,6 +321,26 @@ fn motion_value(motion: TextMotion) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `bcode web` exports from its async command handler: frontend activation must
+    /// move to the blocking worker rather than block a runtime thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn plugin_presentation_exports_from_an_async_caller() {
+        let plugins = [bcode_plugin::StaticBundledPlugin::from_definition(
+            include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
+            bcode_question_plugin::plugin_definition,
+        )];
+        let encoded = export_with_plugins(
+            &bcode_config::BcodeConfig::default(),
+            Path::new("."),
+            &bcode_plugin::PluginSelection::all_enabled(),
+            &plugins,
+        )
+        .await
+        .expect("plugin presentation exports inside a runtime");
+        let policy: Value = serde_json::from_str(&encoded).expect("policy is JSON");
+        assert!(policy.is_object());
+    }
 
     #[test]
     fn policy_admission_rejects_one_over_each_limit_with_exact_measurements() {

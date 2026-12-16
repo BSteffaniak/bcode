@@ -81,15 +81,17 @@ fn production_actix_child() -> TestResult<()> {
         &bcode_config::ConfigEnvironmentSnapshot::new(BTreeMap::new(), root.clone()),
     )?;
     let client = BcodeClient::for_state_location(endpoint, locations.primary());
-    let policy = bcode_tui::browser_presentation::export_with_plugins(
-        &config(),
-        &root,
-        &bcode_plugin::PluginSelection {
-            mode: bcode_plugin::PluginSelectionMode::Explicit,
-            enabled: plugin_ids().into_iter().collect(),
-            disabled: BTreeSet::new(),
-        },
-        &static_plugins(),
+    let policy = tokio::runtime::Runtime::new()?.block_on(
+        bcode_tui::browser_presentation::export_with_plugins(
+            &config(),
+            &root,
+            &bcode_plugin::PluginSelection {
+                mode: bcode_plugin::PluginSelectionMode::Explicit,
+                enabled: plugin_ids().into_iter().collect(),
+                disabled: BTreeSet::new(),
+            },
+            &static_plugins(),
+        ),
     )?;
     let state = HyperChadAppState::new_in_working_directory(
         client,

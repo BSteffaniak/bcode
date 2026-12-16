@@ -1816,6 +1816,7 @@ async fn handle_web_command(
         &plugin_selection_for_config(&config),
         &static_bundled_plugins(),
     )
+    .await
     .map_err(CliError::HyperChadRender)?;
     let state =
         bcode_hyperchad::HyperChadAppState::with_presentation_policies_in_working_directory(
