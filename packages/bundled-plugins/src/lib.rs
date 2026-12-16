@@ -1659,6 +1659,7 @@ mod tests {
                     .loaded_plugins()
                     .iter()
                     .map(|plugin| bcode_plugin::RegisteredPlugin {
+                        library_path: None,
                         manifest_path: std::path::PathBuf::new(),
                         manifest: plugin.manifest().clone()
                     })
@@ -1698,6 +1699,7 @@ mod tests {
                     .loaded_plugins()
                     .iter()
                     .map(|plugin| bcode_plugin::RegisteredPlugin {
+                        library_path: None,
                         manifest_path: std::path::PathBuf::new(),
                         manifest: plugin.manifest().clone()
                     })

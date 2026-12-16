@@ -125,6 +125,7 @@ impl PresentationPluginBackend {
                     .loaded_plugins()
                     .iter()
                     .map(|plugin| bcode_plugin::RegisteredPlugin {
+                        library_path: None,
                         manifest_path: std::path::PathBuf::new(),
                         manifest: plugin.manifest().clone(),
                     })
@@ -4359,11 +4360,8 @@ library = "libcomposer_fixture.dylib"
         };
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/hello-plugin");
-        let manifest = bcode_plugin::discover_plugins_in_roots(&[root])
-            .expect("discover unchanged hello declaration")
-            .into_iter()
-            .find(|plugin| plugin.manifest.id == "example.hello")
-            .expect("hello product declaration")
+        let manifest = bcode_plugin::read_registered_plugin(&root.join("bcode-plugin.toml"))
+            .expect("read unchanged hello declaration")
             .manifest;
         PluginTuiPresentation::with_selected_frontend_deployments(
             runtime.clone(),
@@ -4983,12 +4981,8 @@ library = "libcomposer_fixture.dylib"
         );
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/hello-plugin");
-        let registered = bcode_plugin::discover_plugins_in_roots(&[root])
-            .expect("discover canonical hello product declaration");
-        let plugin = registered
-            .into_iter()
-            .find(|plugin| plugin.manifest.id == "example.hello")
-            .expect("canonical hello declaration must be registered");
+        let plugin = bcode_plugin::read_registered_plugin(&root.join("bcode-plugin.toml"))
+            .expect("read canonical hello product declaration");
         // Artifact selection is deployment data; the discovered declaration remains exact,
         // matching the declaration embedded by the shared author packaging path.
         let runtime: PluginRuntimeHost = PluginHost::load_native_backend_components(vec![(

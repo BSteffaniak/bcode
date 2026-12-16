@@ -6,6 +6,7 @@
 mod diagnostics;
 mod event_credit;
 pub mod harness;
+mod installed;
 pub mod interaction_controller;
 mod invocation_callbacks;
 mod json_service;
@@ -37,6 +38,7 @@ pub use bcode_plugin_sdk::{ServiceError, ServiceResponse};
 pub use bcode_provider_auth_models::{
     AuthContractError, AuthMethodContribution, AuthProviderContribution,
 };
+pub use installed::ARTIFACT_RECEIPT_FILE;
 pub use json_service::{JsonServiceCall, JsonServiceSchemas};
 pub use preload::{check_manifest_before_load, check_registered_plugin_before_load};
 pub use presentation::{PluginPresentationDeclaration, PluginToolPresentationMetadata};
@@ -162,9 +164,6 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-
-/// Default plugin manifest file name.
-pub const DEFAULT_PLUGIN_MANIFEST_FILE: &str = "bcode-plugin.toml";
 
 /// Sensitive invocation-only credential resolver. Never stores or serializes secret material.
 pub type SensitiveCredentialResolver = Arc<
@@ -954,6 +953,9 @@ impl NativePluginRuntime {
 pub struct RegisteredPlugin {
     pub manifest_path: PathBuf,
     pub manifest: PluginManifest,
+    /// The library an installed artifact's receipt names. `None` resolves the
+    /// manifest's `runtime.library` against `manifest_path`.
+    pub library_path: Option<PathBuf>,
 }
 
 impl RegisteredPlugin {
@@ -1870,6 +1872,9 @@ pub enum PluginLoadError {
     DeactivationOutcomeUnknown { plugin_id: String },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// An installed artifact under a discovery root is malformed or ambiguous.
+    #[error("invalid installed plugin artifact {path}: {message}")]
+    InstalledArtifact { path: PathBuf, message: String },
     #[error("failed to parse manifest {path}: {source}")]
     ManifestParse {
         path: PathBuf,
@@ -2063,26 +2068,28 @@ pub fn default_plugin_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Discover plugin manifests in the default plugin roots.
+/// Discover the plugin artifacts installed in the default plugin roots.
 ///
 /// # Errors
 ///
-/// Returns an error when a root or manifest cannot be read.
+/// As [`discover_plugins_in_roots`].
 pub fn discover_plugins() -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
     discover_plugins_in_roots(&default_plugin_roots())
 }
 
-/// Discover plugin manifests in a set of roots.
+/// Discover the backend artifacts BMUX's packager installed in each root
+/// (`<root>/<plugin id>/backend/<digests>/`, see [`ARTIFACT_RECEIPT_FILE`]).
 ///
 /// # Errors
 ///
-/// Returns an error when a root or manifest cannot be read.
+/// Returns an error when a root cannot be read, an installed artifact is malformed,
+/// or one root holds several backend artifacts of one plugin.
 pub fn discover_plugins_in_roots(
     roots: &[PathBuf],
 ) -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
     let mut plugins = Vec::new();
     for root in roots {
-        discover_plugins_in_root(root, &mut plugins)?;
+        installed::discover_installed_plugins(root, &mut plugins)?;
     }
     Ok(plugins)
 }
@@ -6458,34 +6465,18 @@ pub fn load_native_component_with_config(
     })
 }
 
-fn discover_plugins_in_root(
-    root: &Path,
-    plugins: &mut Vec<RegisteredPlugin>,
-) -> Result<(), PluginLoadError> {
-    if !root.exists() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(root)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            let manifest_path = path.join(DEFAULT_PLUGIN_MANIFEST_FILE);
-            if manifest_path.exists() {
-                plugins.push(read_registered_plugin(&manifest_path)?);
-            }
-        } else if path.file_name().and_then(|name| name.to_str())
-            == Some(DEFAULT_PLUGIN_MANIFEST_FILE)
-        {
-            plugins.push(read_registered_plugin(&path)?);
-        }
-    }
-    Ok(())
-}
-
-fn read_registered_plugin(path: &Path) -> Result<RegisteredPlugin, PluginLoadError> {
+/// Read a plugin declaration file, such as a plugin crate's `bcode-plugin.toml`,
+/// without discovering or loading an artifact for it.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read or is not a plugin manifest.
+pub fn read_registered_plugin(path: &Path) -> Result<RegisteredPlugin, PluginLoadError> {
     let manifest = read_manifest(path)?;
     Ok(RegisteredPlugin {
         manifest_path: path.to_path_buf(),
         manifest,
+        library_path: None,
     })
 }
 
@@ -6524,7 +6515,7 @@ mod tests {
     static BLOCKED_BRIDGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use semver::Version;
     use std::path::PathBuf;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn claude_code_manifest_presents_native_tools_without_diagnostics() {
@@ -6713,6 +6704,7 @@ library = "libdisabled.dylib"
         abi_version: u16,
     ) -> RegisteredPlugin {
         RegisteredPlugin {
+            library_path: None,
             manifest_path: PathBuf::from(format!("plugins/{id}/bcode-plugin.toml")),
             manifest: toml::from_str(&format!(
                 r#"
@@ -6953,6 +6945,7 @@ library = "libcommands.dylib"
         )
         .expect("manifest should parse");
         let plugin = RegisteredPlugin {
+            library_path: None,
             manifest_path: PathBuf::from("plugins/commands/bcode-plugin.toml"),
             manifest,
         };
@@ -7300,6 +7293,7 @@ library = "libauth_test.dylib"
             }),
         };
         let plugin = RegisteredPlugin {
+            library_path: None,
             manifest_path: PathBuf::from("plugins/example/bcode-plugin.toml"),
             manifest,
         };
@@ -7343,6 +7337,7 @@ library = "libauth_test.dylib"
             }),
         };
         let plugin = RegisteredPlugin {
+            library_path: None,
             manifest_path: PathBuf::from("plugins/invalid/bcode-plugin.toml"),
             manifest,
         };
@@ -8942,6 +8937,7 @@ library = "libexample_plugin.dylib"
     fn explicit_discovery_preserves_static_precedence_and_disablement() {
         let manifest_text = include_str!("../../../examples/hello-plugin/bcode-plugin.toml");
         let discovered = RegisteredPlugin {
+            library_path: None,
             manifest_path: PathBuf::from("/nonexistent/bcode-explicit-discovery/bcode-plugin.toml"),
             manifest: toml::from_str(manifest_text).expect("hello manifest"),
         };
@@ -9804,58 +9800,6 @@ library = "libexample_plugin.dylib"
             drop(invocation);
             assert_eq!(response.payload, b"ok");
         });
-    }
-
-    #[test]
-    fn discovers_and_loads_dynamic_plugin_when_fixture_is_configured() {
-        let Some(root) = std::env::var_os("BCODE_DYNAMIC_PLUGIN_TEST_ROOT") else {
-            return;
-        };
-        let plugins = discover_plugins_in_roots(&[PathBuf::from(root)]).expect("discovery");
-        let plugin = plugins
-            .iter()
-            .find(|plugin| plugin.manifest.id == "bcode.loop")
-            .expect("loop manifest");
-        let loaded = load_registered_plugin_with_config(
-            plugin,
-            crate::shared_instance_tests::fixture_config("bcode.loop"),
-        )
-        .expect("dynamic loop plugin loads");
-        assert_eq!(loaded.manifest().id, "bcode.loop");
-    }
-
-    #[test]
-    fn discovers_plugin_manifest_in_child_directory() {
-        let root = unique_temp_dir();
-        let plugin_dir = root.join("example-plugin");
-        std::fs::create_dir_all(&plugin_dir).expect("plugin dir should be created");
-        std::fs::write(
-            plugin_dir.join("bcode-plugin.toml"),
-            format!(
-                r#"
-id = "example.plugin"
-name = "Example Plugin"
-version = "0.1.0"
-
-[runtime]
-type = "native"
-abi_version = {CURRENT_PLUGIN_ABI_VERSION}
-library = "libexample_plugin.dylib"
-"#,
-            ),
-        )
-        .expect("manifest should be written");
-
-        let plugins =
-            discover_plugins_in_roots(std::slice::from_ref(&root)).expect("discovery should work");
-        assert_eq!(plugins.len(), 1);
-        assert_eq!(plugins[0].manifest.id, "example.plugin");
-        assert!(matches!(
-            plugins[0].manifest.runtime,
-            PluginRuntime::Native(_)
-        ));
-
-        std::fs::remove_dir_all(root).expect("temp dir should clean up");
     }
 
     #[test]
@@ -12539,14 +12483,6 @@ library = "libexample_plugin.dylib"
                 library: PathBuf::from("test"),
             }),
         }
-    }
-
-    fn unique_temp_dir() -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!("bcode-plugin-test-{nanos}"))
     }
 }
 

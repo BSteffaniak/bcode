@@ -366,12 +366,9 @@ fn dynamic_plugin_runtime(domain: &str, plugin_id: &str) -> bcode_plugin::Plugin
     );
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../../plugins/{domain}-plugin"));
-    let registered = bcode_plugin::discover_plugins_in_roots(&[root])
-        .expect("plugin manifest should be discovered");
-    let plugin = registered
-        .into_iter()
-        .find(|plugin| plugin.manifest.id == plugin_id)
-        .expect("plugin should be registered");
+    let plugin = bcode_plugin::read_registered_plugin(&root.join("bcode-plugin.toml"))
+        .expect("plugin manifest should be read");
+    assert_eq!(plugin.manifest.id, plugin_id);
     // Deployment selection is separate from the exact embedded declaration.
     // Normal host admission owns activation, contributions and scheduling.
     bcode_plugin::PluginRuntimeHost::from(

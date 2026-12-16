@@ -952,6 +952,7 @@ library = "LIBRARY"
 "#
         .replace("abi_version = 1", &abi);
         let registered = |id: &str, library: &str| bcode_plugin::RegisteredPlugin {
+            library_path: None,
             manifest_path: PathBuf::from(format!("plugins/{id}/bcode-plugin.toml")),
             manifest: toml::from_str(
                 &installed_manifest

@@ -16,27 +16,20 @@ fn hello_config() -> bcode_config::BcodeConfig {
     config
 }
 
-/// Stage the packaged hello backend as an installed plugin root:
-/// the verbatim declaration plus the artifact under its declared library name.
-fn hello_backend_root() -> tempfile::TempDir {
-    let artifact = PathBuf::from(
-        std::env::var_os("BCODE_HELLO_BACKEND_ARTIFACT").expect(
-            "BCODE_HELLO_BACKEND_ARTIFACT selects the packaged hello backend; package it with `python3 scripts/package-plugin-fixtures.py` (cargo nextest runs it)",
+/// The packaged hello backend's installed plugin root (BMUX's packaged layout),
+/// shared by every test rather than copied.
+fn hello_backend_root() -> PathBuf {
+    let root = PathBuf::from(
+        std::env::var_os("BCODE_HELLO_BACKEND_PLUGIN_ROOT").expect(
+            "BCODE_HELLO_BACKEND_PLUGIN_ROOT selects the installed hello backend; package it with `python3 scripts/package-plugin-fixtures.py` (cargo nextest runs it)",
         ),
     );
-    assert!(artifact.is_absolute() && artifact.is_file());
-    let manifest: bcode_plugin::PluginManifest = toml::from_str(HELLO_MANIFEST).unwrap();
-    let bcode_plugin::PluginRuntime::Native(runtime) = &manifest.runtime;
-    let root = tempfile::tempdir().unwrap();
-    let directory = root.path().join("hello");
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(directory.join("bcode-plugin.toml"), HELLO_MANIFEST).unwrap();
-    std::fs::copy(&artifact, directory.join(&runtime.library)).unwrap();
+    assert!(root.is_absolute() && root.is_dir());
     root
 }
 
-fn discovered_hello(root: &tempfile::TempDir) -> Vec<bcode_plugin::RegisteredPlugin> {
-    discover_plugins_for_cli(&[root.path().to_path_buf()]).unwrap()
+fn discovered_hello(root: &Path) -> Vec<bcode_plugin::RegisteredPlugin> {
+    discover_plugins_for_cli(&[root.to_path_buf()]).unwrap()
 }
 
 fn assert_echo(mut host: bcode_plugin::PluginHost) {

@@ -41,8 +41,8 @@ All scripts need Python 3.11+. Run them from the repository development shell.
   `BMUX_PLUGIN_PACKAGER` overrides it only to test other tooling.
 - `scripts/package-plugin-fixtures.py`: packages the dynamic test fixtures and
   exports their paths (below).
-- `scripts/stage-plugin.py`: packages one crate's backend and stages it with its
-  verbatim `bcode-plugin.toml`, as the smoke scripts need.
+- `scripts/stage-plugin.py`: packages one crate's backend and installs it into a
+  discovery root, as the smoke scripts need.
 - `scripts/install-bundled-plugins.py`: packages bundled crates and publishes
   immutable artifacts (`--install-root`).
 - `scripts/package-plugin-acceptance.py`: runs BMUX's acceptance driver over
@@ -66,6 +66,11 @@ variable:
 - `BCODE_QUESTION_BACKEND_ARTIFACT`: `plugins/question-plugin` backend
 - `BCODE_FILESYSTEM_BACKEND_ARTIFACT`: `plugins/filesystem-plugin` backend
 - `BCODE_SHELL_BACKEND_ARTIFACT`: `plugins/shell-plugin` backend
+
+Each backend is also installed, as BMUX publishes plugins, in a discovery root of
+its own, published as the matching `BCODE_*_BACKEND_PLUGIN_ROOT`. Tests discover
+that root (or link its plugin directory into theirs) rather than copying the
+library, so every test process loads the same file.
 
 `cargo nextest run` sets them up automatically. A nextest setup script in
 `.config/nextest.toml` runs `scripts/package-plugin-fixtures.py --nextest-env`

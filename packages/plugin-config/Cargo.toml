@@ -24,7 +24,6 @@ toml                = { workspace = true }
 
 [dev-dependencies]
 bcode_hello_plugin = { workspace = true }
-tempfile           = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sshenv_vault = { workspace = true, features = [

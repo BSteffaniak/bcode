@@ -54,7 +54,10 @@ pub fn check_registered_plugin_before_load(
 ) -> Result<PathBuf, PluginLoadError> {
     check_manifest_before_load(&plugin.manifest)?;
     let PluginRuntime::Native(runtime) = &plugin.manifest.runtime;
-    let library_path = resolve_library_path(&plugin.manifest_path, &runtime.library);
+    let library_path = plugin
+        .library_path
+        .clone()
+        .unwrap_or_else(|| resolve_library_path(&plugin.manifest_path, &runtime.library));
     if names_directory(&library_path) && !library_path.is_file() {
         return Err(PluginLoadError::LibraryNotFound {
             plugin_id: plugin.manifest.id.clone(),
@@ -77,6 +80,7 @@ mod tests {
 
     fn registered(directory: &Path, abi_version: u16, library: &str) -> RegisteredPlugin {
         RegisteredPlugin {
+            library_path: None,
             manifest_path: directory.join("bcode-plugin.toml"),
             manifest: toml::from_str(&format!(
                 r#"

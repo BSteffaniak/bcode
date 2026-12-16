@@ -3247,6 +3247,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml 1.2.2+spec-1.1.0",
@@ -3268,7 +3269,6 @@ dependencies = [
  "bmux_plugin_sdk",
  "serde_json",
  "sshenv_vault",
- "tempfile",
  "tokio",
  "toml 1.2.2+spec-1.1.0",
 ]

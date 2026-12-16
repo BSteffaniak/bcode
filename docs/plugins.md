@@ -51,7 +51,7 @@ $XDG_CONFIG_HOME/bcode/plugins
 <directory-containing-bcode>/plugins
 ```
 
-A discovery root may contain a plugin manifest directly or plugin subdirectories containing `bcode-plugin.toml`.
+A discovery root holds plugins as BMUX's packager installs them (`package-plugin.py --install-root`, `scripts/install-bundled-plugins.py` or `scripts/stage-plugin.py`): `<plugin id>/backend/<library digest>-<declaration digest>/` with the library, the `plugin.toml` declaration it embeds, and the `artifact.json` receipt naming the library. A plugin crate's `bcode-plugin.toml` is its source declaration, not an installed plugin.
 
 Inspect available plugins and services with:
 
@@ -130,10 +130,10 @@ The host includes the resolved theme fingerprint in serialized visual context an
 
 
 ```sh
-python3 scripts/stage-plugin.py examples/hello-plugin <discovery-root>/hello
+python3 scripts/stage-plugin.py examples/hello-plugin <discovery-root>
 ```
 
-This packages the crate's backend through BMUX's packager; see [Dynamic plugin packaging](dynamic-plugin-packaging.md). It then stages the library next to the verbatim `bcode-plugin.toml` under the declared library name. Run `bcode plugin check` before enabling it. The repository's [`smoke-native-plugin.sh`](../scripts/smoke-native-plugin.sh) demonstrates discovery, loading, service invocation, daemon routing, and event delivery.
+This packages the crate's backend through BMUX's packager; see [Dynamic plugin packaging](dynamic-plugin-packaging.md). It then installs it as BMUX publishes plugins: `<discovery-root>/<plugin id>/backend/<library digest>-<declaration digest>/` holds the library, the declaration it embeds (`plugin.toml`) and the receipt (`artifact.json`) naming the library. Bcode discovers only this layout, and refuses a root holding two backends of one plugin. Run `bcode plugin check` before enabling it. The repository's [`smoke-native-plugin.sh`](../scripts/smoke-native-plugin.sh) demonstrates discovery, loading, service invocation, daemon routing, and event delivery.
 
 ## Plugin-owned authentication
 

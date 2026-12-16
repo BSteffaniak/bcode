@@ -2959,17 +2959,7 @@ fn empty_plugin_commands_handle_closed_stdout_without_panicking() {
     }
 }
 
-fn plugin_discovery_fixture(root: &std::path::Path) {
-    let plugins = root.join("test-plugins");
-    std::fs::write(
-        root.join("bcode.toml"),
-        "[plugins]\nenabled = [\"test.discovery\"]\n",
-    )
-    .unwrap();
-    std::fs::create_dir(&plugins).unwrap();
-    std::fs::write(
-        plugins.join("bcode-plugin.toml"),
-        r#"
+const DISCOVERY_FIXTURE_DECLARATION: &str = r#"
 id = "test.discovery"
 name = "Discovery Fixture"
 version = "0.0.1"
@@ -2985,13 +2975,63 @@ interface_id = "test.unnamed/v1"
 type = "native"
 abi_version = 5
 library = "deliberately-absent.dylib"
-"#,
+"#;
+
+fn plugin_discovery_fixture(root: &std::path::Path) {
+    plugin_discovery_fixture_with(root, DISCOVERY_FIXTURE_DECLARATION);
+}
+
+/// Install `declaration` under `test-plugins` as BMUX's packager lays out an
+/// installed backend, with a receipt naming a library that is deliberately absent.
+fn plugin_discovery_fixture_with(root: &std::path::Path, declaration: &str) {
+    std::fs::write(
+        root.join("bcode.toml"),
+        "[plugins]\nenabled = [\"test.discovery\"]\n",
     )
     .unwrap();
+    let directory = root.join(discovery_artifact_dir(declaration));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("plugin.toml"), declaration).unwrap();
+    let receipt = serde_json::json!({
+        "schema_version": 1,
+        "plugin_id": "test.discovery",
+        "component": "backend",
+        "artifact_id": "discovery-fixture",
+        "sha256": "0".repeat(64),
+        "declaration_sha256": sha256_hex(declaration.as_bytes()),
+        "library": "deliberately-absent.dylib",
+        "declaration": "plugin.toml",
+        "shared_descriptor": {},
+    });
+    std::fs::write(directory.join("artifact.json"), receipt.to_string()).unwrap();
+}
+
+/// The discovery fixture's artifact directory, relative to the fixture root.
+fn discovery_artifact_dir(declaration: &str) -> String {
+    format!(
+        "test-plugins/test.discovery/backend/{}-{}",
+        "0".repeat(64),
+        sha256_hex(declaration.as_bytes())
+    )
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 #[test]
 fn plugin_list_exposes_manifest_identity_without_loading_native_code() {
+    let manifest_path = format!(
+        "{}/plugin.toml",
+        discovery_artifact_dir(DISCOVERY_FIXTURE_DECLARATION)
+    );
     for json in [false, true] {
         let mut args = vec!["plugin", "list", "--root", "test-plugins"];
         if json {
@@ -3006,13 +3046,13 @@ fn plugin_list_exposes_manifest_identity_without_loading_native_code() {
                 value,
                 serde_json::json!([{
                     "plugin_id": "test.discovery", "version": "0.0.1",
-                    "name": "Discovery Fixture", "manifest_path": "test-plugins/bcode-plugin.toml"
+                    "name": "Discovery Fixture", "manifest_path": manifest_path
                 }])
             );
         } else {
             assert_eq!(
-                output.stdout,
-                b"test.discovery\t0.0.1\tDiscovery Fixture\ttest-plugins/bcode-plugin.toml\n"
+                String::from_utf8(output.stdout).unwrap(),
+                format!("test.discovery\t0.0.1\tDiscovery Fixture\t{manifest_path}\n")
             );
         }
         let (reader, writer) = std::io::pipe().unwrap();
@@ -3167,14 +3207,10 @@ fn plugin_check_rejects_future_abi_before_native_loading() {
             args.push("--json");
         }
         let output = run_cli_with_fixture(&args, false, Stdio::piped(), |root| {
-            plugin_discovery_fixture(root);
-            let path = root.join("test-plugins/bcode-plugin.toml");
-            let manifest = std::fs::read_to_string(&path).unwrap();
-            std::fs::write(
-                path,
-                manifest.replace("abi_version = 5", "abi_version = 65535"),
-            )
-            .unwrap();
+            plugin_discovery_fixture_with(
+                root,
+                &DISCOVERY_FIXTURE_DECLARATION.replace("abi_version = 5", "abi_version = 65535"),
+            );
         });
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");

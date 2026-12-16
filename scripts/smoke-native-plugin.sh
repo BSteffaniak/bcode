@@ -20,13 +20,11 @@ cd "${root}"
 
 cargo build --quiet -p bcode --features "distribution${BCODE_SMOKE_EXTRA_FEATURES:+,${BCODE_SMOKE_EXTRA_FEATURES}}"
 
-plugin_dir="${workdir}/plugins/hello"
-daemon_plugin_dir="${workdir}/config/bcode/plugins/hello"
 # Package the hello crate's backend through the shared packager (no wrapper crate)
-# and stage it with its verbatim declaration.
-python3 scripts/stage-plugin.py examples/hello-plugin "${plugin_dir}" >/dev/null
-mkdir -p "${daemon_plugin_dir}"
-cp "${plugin_dir}"/* "${daemon_plugin_dir}/"
+# and install it, as BMUX publishes plugins, into the CLI and daemon roots.
+python3 scripts/stage-plugin.py examples/hello-plugin "${workdir}/plugins" >/dev/null
+mkdir -p "${workdir}/config/bcode"
+cp -R "${workdir}/plugins" "${workdir}/config/bcode/plugins"
 
 export BCODE_CONFIG="${workdir}/bcode.toml"
 cat >"${BCODE_CONFIG}" <<EOF

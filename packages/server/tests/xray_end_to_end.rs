@@ -854,6 +854,7 @@ fn load_dynamic_capture_provider() -> bcode_plugin::LoadedPlugin {
     );
     let plugin = bcode_plugin::load_registered_plugin_with_config(
         &bcode_plugin::RegisteredPlugin {
+            library_path: None,
             manifest,
             manifest_path: library.with_file_name("fixture-manifest.toml"),
         },
