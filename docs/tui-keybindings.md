@@ -54,7 +54,7 @@ conflicting defaults are rejected, and a configured key displaces prefix-related
 The git client (`bcode git`) registers its actions in `git.*` scopes; see
 [the git client documentation](git-ui.md#keybindings) for the scope order and default keys.
 
-The child monitor toggle (`tui.monitor.toggle`) defaults to `Ctrl+G` in chat.
+The session monitor toggle (`tui.monitor.toggle`) defaults to `Ctrl+G` in chat.
 The inbox (`tui.inbox.open`) defaults to `Alt+I` in chat; see [the inbox](inbox.md#notifications).
 Global session search (`tui.session.search`) is unbound by default, remains configurable, and
 appears in effective action discovery.
@@ -220,15 +220,16 @@ separate operations.
 
 `Ctrl+F` opens the command palette in the normal chat scope. Type to filter and press `Enter` to run a command. Plugins can contribute commands and complete TUI surfaces to the same palette.
 
-`Ctrl+G` toggles the child-session tree/monitor from the normal chat scope, configurable as
-`tui.monitor.toggle`. `/monitor` opens or refocuses the panel. While it owns focus,
-`Up`/`Down` select a row, `Right` toggles its branch, `Enter` opens the selected session,
-and `Left` opens the attached session's parent when available. `Esc` returns focus to
-the composer without hiding the panel; `Ctrl+G` refocuses it from the composer and
-closes it when the monitor already owns focus.
-Clicking a row selects/refocuses it; the separate chevron toggles expansion rather
-than opening the session. These navigation actions use the `monitor` keymap scope,
-and the panel footer reflects effective bindings.
+`Ctrl+G` (`tui.monitor.toggle`) opens or refocuses the [session monitor](child-sessions.md#session-monitor)
+from chat. `/monitor` also opens or refocuses it. The default view groups sessions by
+activity. Press `t` to switch between Activity and Tree, `/` to filter, `f` to cycle
+quick filters, `n` to jump to the next session needing attention, or `r` to refresh.
+Press `p` to pin or unpin the monitor. `Esc` returns to the composer, hiding the
+monitor unless it's pinned.
+
+In the `monitor` keymap scope, `Up`/`Down` select a row, `Right` toggles a tree
+branch, `Enter` opens the selected session, and `Left` opens the attached session's
+parent when available. The footer shows effective bindings.
 
 Global session search (`tui.session.search`) has no default shortcut;
 open `/sessions`, then use the session picker's `Ctrl+F` search route.

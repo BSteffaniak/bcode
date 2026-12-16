@@ -29,11 +29,40 @@ Maintenance requires exclusive verified ownership, preserves canonical history, 
 
 Confirmed child publication creates a durable parent transcript card with a stable child identity and a verified title snapshot. Its link opens the child through normal session navigation, not an external browser. Publication intent is not presented as successful creation. Child transcripts are not copied into the parent; refresh does not append history.
 
-The TUI offers a compact child activity overview and a raised, bordered monitor with a contrasting background. `/monitor` opens or refocuses it; Ctrl-G opens/refocuses it from the composer and closes it when already focused. Escape releases monitor focus to the composer without closing the panel or changing its draft. Loaded rows retain relationship order as observations refresh, and selection follows the session identity rather than an activity rank.
+### Session monitor
 
-Rows use hierarchy connectors and a separate expansion chevron. Clicking a row selects and focuses it without opening the session; clicking its chevron selects and toggles that branch. With monitor focus, Up/Down select, Right toggles expansion, Enter opens the selected session, and Left returns to the attached session's parent when available. The footer shows effective keybindings. Child navigation preserves parent presentation anchors.
+Press `Ctrl+G` in the composer or use `/monitor` to open or refocus the session monitor.
+Press `Esc` to return to the composer without changing your draft. The monitor hides
+unless you pin it with `p`. Press `p` again to unpin it.
 
-Running, queued, attention-needed, failed, idle, and unknown observations have both textual/icon labels and distinct status styling. Multiple facts may coexist. Taller panels show selected identity, observation age, parent relationship, and own-session evidence; wide panels place these details beside the tree. The header identifies the current parent with “You are here”. Collapsed branches show known descendant activity explicitly marked partial. Narrow/short panels prioritize title and status and omit secondary overview/detail rows to retain bounded navigation. Idle is not completion. Observation counts are not subtree totals; freshness, incomplete coverage, and monitoring failures do not erase accepted evidence.
+The default **Activity** view groups sessions by status: **Attention**, **Running**,
+**Queued**, **Failed**, and **Idle / unavailable**. The last two groups start collapsed.
+Rows show the session title first. Unavailable activity means the monitor lacks a
+reliable observation, not that the session is idle.
+
+| Key | Action while the monitor has focus |
+| --- | --- |
+| `n` | Jump to the next session needing attention. |
+| `/` | Filter the list by text. |
+| `f` | Cycle through quick filters. |
+| `r` | Refresh the monitor. |
+| `t` | Switch between Activity and Tree. |
+| `Up` / `Down` | Move the selection. |
+| `Right` | Toggle expansion in Tree. |
+| `Enter` | Open the selected session. |
+| `Left` | Open the attached session's parent, if available. |
+
+Clicking a session row selects it and focuses the monitor without opening the session.
+In **Tree**, click a branch's chevron to expand or collapse it. Collapsed branches
+show known descendant activity as partial. Selection follows session identity across
+refreshes. Child navigation preserves the parent's position. The footer shows the
+current keybindings.
+
+The inspector shows details such as the selected session's identity, parent,
+observation age, and own-session evidence. Wide panels show it beside the list.
+Narrow or short panels prioritize titles and statuses over secondary details.
+Counts are not subtree totals. Stale observations, incomplete coverage, and
+monitoring failures do not erase accepted evidence.
 
 Hierarchy is explored incrementally, including loaded collapsed coordinators. Continuation cursors and incomplete coverage remain visible; a bounded resident view does not impose a limit on durable tree depth or size.
 
