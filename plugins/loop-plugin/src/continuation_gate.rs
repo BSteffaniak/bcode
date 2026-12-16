@@ -110,8 +110,9 @@ pub struct GateConfig {
     pub coordinator_skills: BTreeSet<String>,
     /// Judges tried in order until one answers; an empty list never continues.
     pub judges: Vec<GateJudgeKind>,
-    /// Producers whose session notifications (such as a delegated child's outcome) start turns
-    /// the gate reviews like the user's own; turns from other producers are skipped.
+    /// Producers whose session notifications (a delegated child's outcome, a background
+    /// command's exit) start turns the gate reviews like the user's own; turns from other
+    /// producers are skipped.
     pub notification_producers: BTreeSet<String>,
 }
 
@@ -136,7 +137,12 @@ impl Default for GateConfig {
                 GateJudgeKind::SessionModel,
                 GateJudgeKind::SelfAudit,
             ],
-            notification_producers: BTreeSet::from(["bcode.harness".to_owned()]),
+            // Delegated-child outcomes and background-command exits wake a coordinator to
+            // continue the user's objective.
+            notification_producers: BTreeSet::from([
+                "bcode.harness".to_owned(),
+                "bcode.shell".to_owned(),
+            ]),
         }
     }
 }

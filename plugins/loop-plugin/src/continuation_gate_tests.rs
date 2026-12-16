@@ -651,6 +651,12 @@ fn notification_turns_are_reviewed_but_other_producers_are_not() {
     let follow_up = reviewed.follow_up.expect("a notification turn is reviewed");
     assert!(follow_up.correlation_id.starts_with("continuation-gate:1:"));
     assert!(follow_up.text.contains("Finish every lane"));
+    // A background command's exit continues the objective as well.
+    assert!(
+        decide(&started_by("bcode.shell"), &judge)
+            .follow_up
+            .is_some()
+    );
     let skipped = decide(&started_by("some.workflow"), &judge);
     assert!(skipped.follow_up.is_none());
     assert!(skipped.summary.unwrap().contains("another producer"));
