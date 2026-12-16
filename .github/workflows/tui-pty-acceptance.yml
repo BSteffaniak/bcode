@@ -25,6 +25,10 @@ on:
       - "xtask/src/architecture.rs"
       - "scripts/smoke-local-daemon.sh"
       - "scripts/smoke-tui-pty.sh"
+      - "scripts/smoke-bundled-plugins.sh"
+      - "scripts/install-bundled-plugins.py"
+      - "scripts/package-plugin.py"
+      - "scripts/package-plugin-fixtures.py"
 
   push:
     branches: [master]
@@ -50,6 +54,10 @@ on:
       - "xtask/src/architecture.rs"
       - "scripts/smoke-local-daemon.sh"
       - "scripts/smoke-tui-pty.sh"
+      - "scripts/smoke-bundled-plugins.sh"
+      - "scripts/install-bundled-plugins.py"
+      - "scripts/package-plugin.py"
+      - "scripts/package-plugin-fixtures.py"
 
   workflow_dispatch:
 
@@ -67,25 +75,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The test harness packages the plugin backends it drives (default agents,
+      # fake provider, question, worktree, metrics) through BMUX's packager.
       - name: Exercise non-interactive CLI process boundaries
         run: cargo test -p bcode --features app --test cli_process
-      - name: Exercise targeted cancellation through the real CLI and daemon
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build -p bcode_default_agents_plugin
-          case "$RUNNER_OS" in
-            Linux) library="$PWD/target/debug/libbcode_default_agents_plugin.so" ;;
-            macOS) library="$PWD/target/debug/libbcode_default_agents_plugin.dylib" ;;
-            *) echo "Unsupported runner platform" >&2; exit 1 ;;
-          esac
-          test -f "$library"
-          BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY="$library" \
-            cargo test -p bcode --features app --test cli_process \
-              targeted_cancellation_cli_reports_live_daemon_acknowledgement -- --ignored --exact
-          BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY="$library" \
-            cargo test -p bcode --features app --test cli_process \
-              waited_prompt_reports_unavailable_provider_through_live_daemon -- --ignored --exact
+      - name: Package bundled plugins and call them through generic JSON
+        run: scripts/smoke-bundled-plugins.sh
       - name: Exercise exact-turn observation through IPC
         run: cargo test -p bcode_client --lib turn_observation
       - name: Exercise daemon cancellation and ownership fences
