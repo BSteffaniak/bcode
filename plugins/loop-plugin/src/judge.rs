@@ -441,6 +441,7 @@ impl Judgement for HostJudgement<'_> {
             _ => None,
         };
         let request = OptionalRequest {
+            route: bcode_model::judgement::OptionalRoute::Judgement,
             feature: Feature::ProgressMonitoring,
             request: judgement::Request {
                 model_id: selection

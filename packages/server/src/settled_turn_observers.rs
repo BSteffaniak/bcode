@@ -19,6 +19,8 @@ use std::time::Duration;
 
 /// Overall deadline for one observer review, including its optional judgement.
 const REVIEW_DEADLINE: Duration = Duration::from_secs(45);
+/// Bound on letting cancelled judgement provider work settle before the review gives up.
+const JUDGEMENT_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Normalize both canonical conversational admission representations without product policy.
 #[must_use]
@@ -592,7 +594,8 @@ async fn invoke_review(
                     continue;
                 };
                 let Some(response) = answer_judgement_call(
-                    state, &config, call.request, &call.cancellation, &mut deadline, [cancellation, preempt],
+                    state, &config, session_id, call.request, &call.cancellation, &mut deadline,
+                    [cancellation, preempt],
                 ).await else {
                     invocation.cancel.cancel();
                     return Ok(None);
@@ -622,9 +625,15 @@ async fn invoke_review(
 
 /// Answer one review bridge call; only optional judgement is offered. `None` means the review
 /// deadline passed or the review was interrupted while judging.
-async fn answer_judgement_call(
+///
+/// The review is bound to `session_id` by the host-created dispatch, so this route alone can
+/// serve [`OptionalRoute::SessionModel`](bcode_model::judgement::OptionalRoute::SessionModel)
+/// with that session's own model. Interruption, the deadline or bridge-call cancellation
+/// cancels in-flight judgement provider work and lets it settle briefly before returning.
+pub async fn answer_judgement_call(
     state: &ServerState,
     config: &bcode_config::BcodeConfig,
+    session_id: SessionId,
     request: ServiceBridgeRequest,
     cancellation: &ServiceCancellation,
     deadline: &mut std::pin::Pin<&mut tokio::time::Sleep>,
@@ -653,26 +662,53 @@ async fn answer_judgement_call(
             ToolInvocationServiceResolution::Unsupported,
         )));
     };
-    let judged = super::plugin_operations::judge_correlated_optional(state, config, input, None);
-    tokio::pin!(judged);
-    let result = loop {
+    let judge_cancellation = ServiceCancellation::default();
+    let session_route = input.route == bcode_model::judgement::OptionalRoute::SessionModel;
+    // Erase the nested inference future type so the session runtime future stays provably Send.
+    let mut judged: std::pin::Pin<
+        Box<dyn std::future::Future<Output = bcode_model::judgement::OptionalResponse> + Send + '_>,
+    > = if session_route {
+        Box::pin(super::judgement_session_model::judge(
+            state,
+            config,
+            session_id,
+            input,
+            judge_cancellation.clone(),
+        ))
+    } else {
+        Box::pin(super::plugin_operations::judge_correlated_optional(
+            state, config, input, None,
+        ))
+    };
+    let stopped = loop {
         tokio::select! {
             biased;
-            () = &mut *deadline => return None,
-            result = &mut judged => break result,
+            () = &mut *deadline => break None,
+            result = &mut judged => {
+                return Some(Ok(ServiceBridgeResponse::Service(
+                    serde_json::to_value(result)
+                        .map_or(ToolInvocationServiceResolution::Unsupported, |payload| {
+                            ToolInvocationServiceResolution::Responded { payload }
+                        }),
+                )));
+            }
             () = tokio::time::sleep(Duration::from_millis(50)) => {
                 if interrupted() {
-                    return None;
+                    break None;
+                }
+                if cancellation.is_cancelled() {
+                    break Some(ToolInvocationServiceResolution::Cancelled);
                 }
             }
         }
     };
-    Some(Ok(ServiceBridgeResponse::Service(
-        serde_json::to_value(result)
-            .map_or(ToolInvocationServiceResolution::Unsupported, |payload| {
-                ToolInvocationServiceResolution::Responded { payload }
-            }),
-    )))
+    // Propagate cancellation into session-model provider work and let it settle instead of
+    // dropping it. Dropping the dedicated-provider future cancels its transient work.
+    judge_cancellation.cancel();
+    if session_route {
+        let _ = tokio::time::timeout(JUDGEMENT_SETTLE_TIMEOUT, &mut judged).await;
+    }
+    stopped.map(|resolution| Ok(ServiceBridgeResponse::Service(resolution)))
 }
 
 /// The trigger submission's accepted execution recipe, when it has a replayable one.

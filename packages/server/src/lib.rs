@@ -41,6 +41,7 @@ mod interaction_operations;
 mod invariant_guidance;
 mod judgement;
 mod judgement_history;
+mod judgement_session_model;
 mod managed_default_routing;
 mod milestones;
 mod model_check;
@@ -40099,6 +40100,7 @@ abi_version = 5
         let mut state = advisory_boundary_fixture_state();
         state.startup_config.judgement.mode = bcode_config::JudgementMode::Off;
         let input = bcode_model::judgement::OptionalRequest {
+            route: bcode_model::judgement::OptionalRoute::Judgement,
             feature: bcode_model::judgement::Feature::ToolResultTriage,
             selection: Some(bcode_model::judgement::SetupSelection {
                 provider_plugin_id: "bcode.test-advisory-boundary".into(),
@@ -63818,6 +63820,7 @@ library = "libbcode_shell_plugin.dylib"
             auth_profile: "judgement-fixture".into(),
         };
         let input = bcode_model::judgement::OptionalRequest {
+            route: bcode_model::judgement::OptionalRoute::Judgement,
             feature: bcode_model::judgement::Feature::EvalCategorization,
             selection: Some(selection.clone()),
             request: request.clone(),
@@ -63838,6 +63841,7 @@ library = "libbcode_shell_plugin.dylib"
                 .is_ready()
         );
         let input = bcode_model::judgement::OptionalRequest {
+            route: bcode_model::judgement::OptionalRoute::Judgement,
             selection: Some(bcode_model::judgement::SetupSelection {
                 provider_plugin_id: "disabled-provider".into(),
                 ..selection

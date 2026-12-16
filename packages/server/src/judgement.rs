@@ -10,7 +10,7 @@ use crate::ServerState;
 
 #[path = "judgement_optional.rs"]
 mod optional;
-pub use optional::OptionalJudgementAccess;
+pub use optional::{OptionalJudgementAccess, decision_projection, project_answers};
 
 /// Bounded disposable turn snapshots; independent turn handles never share operation state.
 #[derive(Debug, Default)]

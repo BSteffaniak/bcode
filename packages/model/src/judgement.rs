@@ -573,8 +573,32 @@ pub struct OptionalRequest {
     /// Exact selection, when explicitly pinned; never silently switch accounts.
     #[serde(default)]
     pub selection: Option<SetupSelection>,
+    /// Which model answers. Defaults to a dedicated judgement provider.
+    #[serde(default, skip_serializing_if = "OptionalRoute::is_judgement")]
+    pub route: OptionalRoute,
     /// Bounded state and typed questions. Auto replaces model ID centrally.
     pub request: Request,
+}
+
+/// Which model answers an optional request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionalRoute {
+    /// A dedicated `bcode.judgement-model-provider/v1` provider, selected centrally.
+    #[default]
+    Judgement,
+    /// The calling session's own conversational model, asked for strict structured output.
+    /// Only session-bound host routes (such as settled-turn reviews) can serve it; elsewhere
+    /// it is unavailable.
+    SessionModel,
+}
+
+impl OptionalRoute {
+    /// Whether this is the default dedicated-provider route.
+    #[must_use]
+    pub const fn is_judgement(&self) -> bool {
+        matches!(self, Self::Judgement)
+    }
 }
 
 /// Advisory result; absence always means retain ordinary caller behavior.
