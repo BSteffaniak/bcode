@@ -59,7 +59,7 @@ impl bcode_plugin_sdk::RustPlugin for FakeNotifier {
 }
 
 struct Fixture {
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     state: Arc<ServerState>,
     root_session: SessionId,
     cancel_state: TurnCancelState,
@@ -67,7 +67,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let root = tempfile::tempdir().expect("session root");
+        Self::at(tempfile::tempdir().expect("session root")).await
+    }
+
+    /// A daemon over the session store at `root`, as after a restart.
+    async fn at(root: tempfile::TempDir) -> Self {
         let sessions = SessionManager::persistent(root.path()).expect("persistent sessions");
         let mut state = crate::tests::test_server_state(sessions);
         state.plugins = crate::tests::load_test_plugins(
@@ -102,7 +106,7 @@ impl Fixture {
             .unwrap()
             .id;
         Self {
-            _root: root,
+            root,
             state,
             root_session,
             cancel_state: TurnCancelState::default(),
@@ -612,6 +616,7 @@ async fn paused_queues_do_not_keep_the_daemon_alive() {
     })
     .await;
     assert_eq!(fixture.state.delegation_queues.dispatchable_count(), 1);
+    assert_eq!(delegation_queue::marked(&fixture.state), vec![parent]);
     wait_for("idle shutdown waits for dispatchable work", || async {
         fixture
             .state
@@ -627,6 +632,7 @@ async fn paused_queues_do_not_keep_the_daemon_alive() {
         )
         .await;
     assert_eq!(fixture.state.delegation_queues.dispatchable_count(), 0);
+    assert_eq!(delegation_queue::marked(&fixture.state), Vec::new());
     drop(reservation);
     drop(fixture);
 }
@@ -801,6 +807,88 @@ async fn startup_recheck_dispatches_a_queue_a_stopped_daemon_left() {
     })
     .await;
     fixture.wait_all(parent, &[task_id]).await;
+    drop(fixture);
+}
+
+/// A daemon leaves a coordinator with one queued task and releases its session cleanly; returns
+/// the session store, the coordinator and the task.
+async fn queue_and_release_cleanly() -> (tempfile::TempDir, SessionId, SessionId) {
+    let first = Fixture::new().await;
+    let parent = first.coordinator().await;
+    // A reservation stands in for a running child, so the task stays queued.
+    let reservation = first
+        .state
+        .delegation_reservations
+        .reserve_for_test(parent, SessionId::new());
+    let mut waiting = task("echo-all after restart", "waiting", 0, &[]);
+    waiting.request.limits.max_active_children = 1;
+    let queued = first.enqueue(parent, vec![waiting]).await;
+    let task_id = task_id(&queued, "waiting");
+    wait_for("the pass evaluated the queue", || async {
+        !delegation_queue::pass_running(&first.state, parent)
+    })
+    .await;
+    assert_eq!(
+        state_of(&first.queue(parent).await, "waiting"),
+        DelegationTaskState::Queued
+    );
+    drop(reservation);
+    wait_for("the daemon releases the session cleanly", || async {
+        matches!(
+            first.state.sessions.release_session_ownership(parent).await,
+            Ok(bcode_session::SessionOwnershipRelease::Released
+                | bcode_session::SessionOwnershipRelease::AlreadyUnowned)
+        )
+    })
+    .await;
+    let _ = first
+        .state
+        .sessions
+        .release_session_ownership(first.root_session)
+        .await;
+    (first.root, parent, task_id)
+}
+
+/// A queue whose session a daemon released cleanly (no orphan recovery picks it up) is
+/// dispatched by the next daemon's startup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_dispatches_queues_of_sessions_released_cleanly() {
+    let (root, parent, task_id) = queue_and_release_cleanly().await;
+    let second = Fixture::at(root).await;
+    assert_eq!(delegation_queue::marked(&second.state), vec![parent]);
+    delegation_queue::recover(&second.state).await;
+    wait_for("the queued task starts after the restart", || async {
+        state_of(&second.queue(parent).await, "waiting") == DelegationTaskState::Started
+    })
+    .await;
+    second.wait_all(parent, &[task_id]).await;
+    wait_for("the drained queue is no longer marked", || async {
+        delegation_queue::marked(&second.state).is_empty()
+    })
+    .await;
+    drop(second);
+}
+
+/// A marker of a session deleted while no daemon ran is removed at startup.
+#[tokio::test]
+async fn startup_removes_markers_of_missing_sessions() {
+    let fixture = Fixture::new().await;
+    let missing = SessionId::new();
+    let dir = fixture
+        .state
+        .sessions
+        .session_store_root()
+        .unwrap()
+        .join("delegation-queues");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(missing.to_string()),
+        serde_json::json!({"version": 1, "session_id": missing}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(delegation_queue::marked(&fixture.state), vec![missing]);
+    delegation_queue::recover(&fixture.state).await;
+    assert_eq!(delegation_queue::marked(&fixture.state), Vec::new());
     drop(fixture);
 }
 

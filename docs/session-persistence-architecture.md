@@ -537,6 +537,7 @@ drops every preview while durable request/result history remains authoritative.
   session-artifacts/
     <session-id>/          # session-owned tool artifacts, sibling of canonical storage
   background-jobs/         # durable background-job registrations (plugin, job, owning session)
+  delegation-queues/       # markers of sessions whose delegation queue has dispatchable work
   catalog.db               # global summary cache and draft-session state
   catalogs/
     <build-namespace>/
@@ -574,6 +575,13 @@ Classification:
   [background commands](background-commands.md#host-contract)). A daemon reads them at startup
   (bounded), holds each one's file lock while it follows the job, and removes it once the job's
   exit was delivered.
+* `delegation-queues/` markers are coordination metadata, not session history: one small versioned
+  file per session whose delegation work queue has queued tasks and dispatch not paused. The
+  dispatcher writes and removes it as the queue changes; at startup a daemon scans the directory
+  (bounded) and rechecks each named session by reading its latest `delegation_queue_changed` event,
+  so sessions released cleanly resume dispatch without a catalog-wide scan or any history replay.
+  A marker never decides what is dispatched; one whose queue is no longer dispatchable, or whose
+  session no longer exists, is removed.
 
 ## Explicit model account selection
 

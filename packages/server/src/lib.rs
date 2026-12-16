@@ -4481,6 +4481,11 @@ async fn run_constructed_server_inner(
         let state = Arc::clone(&state);
         async move { background_jobs::recover(&state).await }
     });
+    // Queues with dispatchable work outlive daemons too, including sessions released cleanly.
+    tokio::spawn({
+        let state = Arc::clone(&state);
+        async move { delegation_queue::recover(&state).await }
+    });
     background_phase.finish();
     if daemon.idle_shutdown {
         state

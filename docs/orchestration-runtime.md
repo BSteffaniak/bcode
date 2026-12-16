@@ -144,10 +144,12 @@ host dispatcher starts the highest-priority ready task whenever the parent has
 fewer active children than its target and a delegation slot is free, using the
 same admission, limits, worktree creation, and spawn path as `harness.delegate`
 (`native_delegation::start_child`). It runs after enqueue and dispatch changes,
-after a delegated child of the parent settles, and when a daemon recovers a
-session a stopped daemon left behind (the startup recheck covers the sessions
-orphan recovery reschedules; a queue of a session released cleanly is
-dispatched again on its next queue change or child settlement). Each start sends
+after a delegated child of the parent settles, when a daemon recovers a
+session a stopped daemon left behind, and at daemon startup for every session
+whose queue is marked dispatchable (a small coordination file in the session
+store's `delegation-queues/` directory, found by a bounded scan; the canonical
+queue event still decides what starts), so a queue of a session released cleanly
+also dispatches after a restart. Each start sends
 a dispatcher notification, worded by the enqueuing plugin
 (`bcode.dispatch-notifier/v1`), so the coordinator knows which lane began. A
 task whose dependency failed, was interrupted, or was cancelled becomes

@@ -13,7 +13,17 @@
 //!
 //! * after enqueue and dispatch changes;
 //! * after a delegated child of the session settles, once the child's runtime is idle;
-//! * when this daemon recovers a session a stopped daemon left behind (startup recheck).
+//! * at daemon startup, for every session marked as holding dispatchable work, and when this
+//!   daemon recovers a session a stopped daemon left behind (startup recheck).
+//!
+//! A queue with queued tasks and dispatch not paused is marked by a small file in the session
+//! store's `delegation-queues/` directory (beside the session directories, which discovery
+//! ignores). The marker is coordination metadata, not session history: it only tells the next
+//! daemon which sessions to recheck, so startup finds them with a bounded directory scan instead
+//! of opening or replaying every session. The canonical queue event decides what is dispatched;
+//! a stale marker costs one bounded queue read and is removed. A session released cleanly (for
+//! example by a daemon that stopped normally) is therefore dispatched again at the next startup,
+//! not only once its queue changes or one of its children settles.
 //!
 //! Each start, and each task that cannot start, is reported to the session through a session
 //! notification worded by the plugin that enqueued the task (`bcode.dispatch-notifier/v1`).
@@ -56,6 +66,90 @@ const SETTLE_IDLE_POLL: Duration = Duration::from_millis(100);
 const MAX_REMEMBERED_WITHOUT_QUEUE: usize = 4096;
 /// Failure code of a dispatch that found no free delegation slot.
 const SLOTS_EXHAUSTED: &str = "native_delegation_active_children_exhausted";
+/// Directory of dispatchable-queue markers under the session store root.
+const MARKER_DIR: &str = "delegation-queues";
+/// Version of the marker files this build writes and reads.
+const MARKER_VERSION: u32 = 1;
+/// Marker files examined at startup, at most.
+const MAX_SCANNED_MARKERS: usize = 4_096;
+
+/// A dispatchable-queue marker, as stored. The file is named by the session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Marker {
+    version: u32,
+    session_id: SessionId,
+}
+
+fn marker_path(state: &ServerState, session: SessionId) -> Option<std::path::PathBuf> {
+    state
+        .sessions
+        .session_store_root()
+        .map(|root| root.join(MARKER_DIR).join(session.to_string()))
+}
+
+/// Record whether `session`'s queue holds dispatchable work, in daemon memory and in the
+/// durable marker the next daemon's startup reads. Marker failures are logged, not fatal: the
+/// queue itself stays canonical and dispatches on its next change or child settlement.
+fn note_dispatchable(state: &ServerState, session: SessionId, dispatchable: bool) {
+    state
+        .delegation_queues
+        .set_dispatchable(session, dispatchable);
+    let Some(path) = marker_path(state, session) else {
+        return;
+    };
+    let result = if dispatchable {
+        if path.exists() {
+            Ok(())
+        } else {
+            write_marker(&path, session)
+        }
+    } else {
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    };
+    if let Err(error) = result {
+        tracing::warn!(%session, %error, "delegation queue marker not updated");
+    }
+}
+
+fn write_marker(path: &std::path::Path, session: SessionId) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no marker directory"))?;
+    std::fs::create_dir_all(dir)?;
+    let bytes = serde_json::to_vec(&Marker {
+        version: MARKER_VERSION,
+        session_id: session,
+    })
+    .map_err(std::io::Error::other)?;
+    // Write beside and rename, so a reader never sees a partial marker.
+    let temporary = dir.join(format!(".{session}.tmp"));
+    std::fs::write(&temporary, bytes)?;
+    std::fs::rename(&temporary, path)
+}
+
+/// Sessions marked as holding dispatchable work: at most [`MAX_SCANNED_MARKERS`] files are
+/// examined; unreadable markers and markers of other versions are left untouched.
+fn marked_sessions(dir: &std::path::Path) -> Vec<SessionId> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .take(MAX_SCANNED_MARKERS)
+        .filter_map(|entry| {
+            let session = entry.file_name().to_str()?.parse::<SessionId>().ok()?;
+            let bytes = std::fs::read(entry.path()).ok()?;
+            serde_json::from_slice::<Marker>(&bytes)
+                .ok()
+                .filter(|marker| marker.version == MARKER_VERSION && marker.session_id == session)
+                .map(|marker| marker.session_id)
+        })
+        .collect()
+}
 
 /// Daemon-memory dispatcher state. The queue itself is durable; nothing here is.
 #[derive(Debug, Default)]
@@ -222,7 +316,8 @@ async fn persist(
         }
     }
     state.delegation_queues.forget_without_queue(session);
-    state.delegation_queues.set_dispatchable(
+    note_dispatchable(
+        state,
         session,
         !queue.paused
             && queue
@@ -707,18 +802,19 @@ async fn pass(state: &Arc<ServerState>, session: SessionId) -> Result<(), Failur
         let held = lock.lock().await;
         let Some(mut queue) = load(state, session).await? else {
             state.delegation_queues.remember_without_queue(session);
-            state.delegation_queues.set_dispatchable(session, false);
+            note_dispatchable(state, session, false);
             return Ok(());
         };
         if queue.paused {
-            state.delegation_queues.set_dispatchable(session, false);
+            note_dispatchable(state, session, false);
             return Ok(());
         }
         let (blocked, ready) = evaluate(state, &mut queue).await;
         if !blocked.is_empty() {
             persist(state, session, &mut queue, Vec::new()).await?;
         }
-        state.delegation_queues.set_dispatchable(
+        note_dispatchable(
+            state,
             session,
             queue
                 .tasks
@@ -948,6 +1044,7 @@ pub async fn recheck(state: &Arc<ServerState>, session: SessionId) {
         Ok(Some(queue)) => queue,
         Ok(None) => {
             state.delegation_queues.remember_without_queue(session);
+            note_dispatchable(state, session, false);
             return;
         }
         Err(failure) => {
@@ -964,6 +1061,60 @@ pub async fn recheck(state: &Arc<ServerState>, session: SessionId) {
         report(state, session, &queue, task, event).await;
     }
     trigger(state, session);
+}
+
+/// Startup recheck of every session marked as holding dispatchable work, including sessions a
+/// daemon released cleanly. The scan is bounded and reads no session history; each marked
+/// session's queue is read as its latest queue event. Markers of sessions that no longer exist
+/// are removed; a session another live daemon owns fails to open and is left to that daemon.
+pub async fn recover(state: &Arc<ServerState>) {
+    let Some(dir) = state
+        .sessions
+        .session_store_root()
+        .map(|root| root.join(MARKER_DIR))
+    else {
+        return;
+    };
+    let marked = tokio::task::spawn_blocking(move || marked_sessions(&dir))
+        .await
+        .unwrap_or_default();
+    if !marked.is_empty() {
+        tracing::info!(
+            sessions = marked.len(),
+            "rechecking sessions with queued delegation work"
+        );
+    }
+    for session in marked {
+        if state
+            .shutdown_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        match state.sessions.session_summary_non_owning(session).await {
+            Err(bcode_session::SessionError::NotFound(_)) => {
+                note_dispatchable(state, session, false);
+            }
+            // Anything else (including busy or damaged storage) still rechecks; reading the
+            // queue reports what is wrong without changing the marker.
+            _ => recheck(state, session).await,
+        }
+    }
+}
+
+/// Forget a session that went away: daemon memory and its marker.
+pub fn forget(state: &ServerState, session: SessionId) {
+    state.delegation_queues.forget(session);
+    note_dispatchable(state, session, false);
+}
+
+#[cfg(test)]
+pub fn marked(state: &ServerState) -> Vec<SessionId> {
+    state
+        .sessions
+        .session_store_root()
+        .map(|root| marked_sessions(&root.join(MARKER_DIR)))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

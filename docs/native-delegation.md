@@ -239,8 +239,14 @@ delegation slot stays queued. A task that cannot start for another reason, such 
 account being unavailable to children (`native_delegation_account_unavailable`) or a worktree
 failure, becomes blocked with that reason instead of being retried. The dispatcher runs after
 enqueue and dispatch changes, after a delegated child of the session settles (once the child's
-runtime is idle, so the freed lane is visible), and when a daemon recovers a session a stopped
-daemon left behind. One pass runs per session at a time.
+runtime is idle, so the freed lane is visible), when a daemon recovers a session a stopped
+daemon left behind, and at daemon startup for every session marked as holding dispatchable work.
+A queue with queued tasks and dispatch not paused is marked by a small file in the session store's
+`delegation-queues/` directory; startup scans it (bounded) instead of opening every session, so a
+queue whose session a daemon released cleanly, as on a normal restart, dispatches again without
+waiting for a queue change or child settlement. The marker only selects sessions to recheck: the
+canonical queue event decides what starts, and a stale marker is removed after one queue read. One
+pass runs per session at a time.
 
 **Dependencies.** A dependency is satisfied when its child settled. A dependency whose child
 failed or was interrupted, or a dependency task that was cancelled or is blocked, blocks its
