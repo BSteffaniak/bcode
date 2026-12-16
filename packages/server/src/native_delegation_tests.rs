@@ -103,6 +103,7 @@ fn delegate_request(child_id: SessionId) -> NativeDelegateRequest {
         create_worktree: None,
         permissions: SessionDelegationPermissions::AlwaysAsk,
         cancel_with_turn: true,
+        notify_parent: true,
         limits: NativeDelegationLimits::default(),
     }
 }
@@ -334,6 +335,7 @@ async fn clients_cannot_assert_a_delegation_intent() {
                     delegating_turn_id: None,
                     permissions: SessionDelegationPermissions::Inherit,
                     cancel_with_turn: false,
+                    notify_parent: true,
                 },
             )),
         },

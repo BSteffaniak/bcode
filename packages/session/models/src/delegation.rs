@@ -105,6 +105,24 @@ pub struct SessionDelegationIntent {
     pub permissions: SessionDelegationPermissions,
     /// Whether interrupting the delegating parent turn interrupts the child.
     pub cancel_with_turn: bool,
+    /// Whether the parent receives session notifications of the child's outcomes.
+    ///
+    /// Absent means `true`. Only an opt-out is stored, and a child that records one requires
+    /// the [`crate::DELEGATION_NOTIFY_OPT_OUT`] storage feature.
+    #[serde(
+        default = "notify_parent_default",
+        skip_serializing_if = "is_notify_parent_default"
+    )]
+    pub notify_parent: bool,
+}
+
+const fn notify_parent_default() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_notify_parent_default(value: &bool) -> bool {
+    *value
 }
 
 impl SessionDelegationIntent {
@@ -234,6 +252,9 @@ pub struct NativeDelegateRequest {
     /// Whether interrupting the delegating parent turn interrupts the child.
     #[serde(default)]
     pub cancel_with_turn: bool,
+    /// Whether the parent receives session notifications of the child's outcomes.
+    #[serde(default = "notify_parent_default")]
+    pub notify_parent: bool,
     /// Limits enforced before creation.
     #[serde(default)]
     pub limits: NativeDelegationLimits,
@@ -630,7 +651,26 @@ mod tests {
             delegating_turn_id: Some("turn-1".into()),
             permissions: SessionDelegationPermissions::Inherit,
             cancel_with_turn: true,
+            notify_parent: true,
         }
+    }
+
+    #[test]
+    fn notification_opt_out_is_the_only_stored_form() {
+        let default = serde_json::to_value(intent()).unwrap();
+        assert!(default.get("notify_parent").is_none());
+        let decoded: SessionDelegationIntent = serde_json::from_value(default).unwrap();
+        assert!(decoded.notify_parent);
+        let opted_out = SessionDelegationIntent {
+            notify_parent: false,
+            ..intent()
+        };
+        let value = serde_json::to_value(&opted_out).unwrap();
+        assert_eq!(value["notify_parent"], false);
+        assert_eq!(
+            serde_json::from_value::<SessionDelegationIntent>(value).unwrap(),
+            opted_out
+        );
     }
 
     #[test]
@@ -663,6 +703,7 @@ mod tests {
             create_worktree: None,
             permissions: SessionDelegationPermissions::default(),
             cancel_with_turn: false,
+            notify_parent: true,
             limits: NativeDelegationLimits::default(),
         }
     }

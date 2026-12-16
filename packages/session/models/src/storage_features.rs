@@ -62,6 +62,7 @@ pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
     PERMISSION_REQUEST_OWNER,
     PAGE_RESOURCES_RESOLVED,
     SUBMISSION_ACCOUNT_RECIPE,
+    DELEGATION_NOTIFY_OPT_OUT,
 ];
 
 /// Permission requests owned by something other than a tool call
@@ -89,6 +90,15 @@ pub const SUBMISSION_ACCOUNT_RECIPE: StorageFeature = StorageFeature {
     class: StorageFeatureClass::WriteIncompat,
 };
 
+/// Delegated children created with parent notifications turned off.
+///
+/// See [`crate::delegation::SessionDelegationIntent::notify_parent`]. Builds that predate the
+/// field reject the child's creation event, so they cannot read the session.
+pub const DELEGATION_NOTIFY_OPT_OUT: StorageFeature = StorageFeature {
+    id: "delegation_notify_opt_out",
+    class: StorageFeatureClass::ReadIncompat,
+};
+
 /// Whether this build implements the feature with this identifier.
 #[must_use]
 pub fn is_known_storage_feature(id: &str) -> bool {
@@ -106,6 +116,16 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
             vec![PERMISSION_REQUEST_OWNER]
         }
         crate::SessionEventKind::PageResourcesResolved { .. } => vec![PAGE_RESOURCES_RESOLVED],
+        crate::SessionEventKind::ChildSessionCreated {
+            spawning: Some(spawning),
+            ..
+        } if spawning
+            .delegation
+            .as_ref()
+            .is_some_and(|intent| !intent.notify_parent) =>
+        {
+            vec![DELEGATION_NOTIFY_OPT_OUT]
+        }
         crate::SessionEventKind::SubmissionAccepted { submission }
             if submission
                 .execution_descriptor
@@ -289,6 +309,46 @@ mod tests {
                 missing: vec![strange]
             }
         );
+    }
+
+    #[test]
+    fn only_a_delegation_notification_opt_out_requires_its_feature() {
+        let created = |notify_parent: bool| {
+            let child_id = crate::SessionId::new();
+            let creation = crate::SessionChildCreateRequest {
+                child_id,
+                parent_id: crate::SessionId::new(),
+                name: None,
+                working_directory: "/checkout".into(),
+            };
+            crate::SessionEventKind::ChildSessionCreated {
+                request: Box::new(creation.clone()),
+                spawning: Some(Box::new(crate::SessionSpawnRequest {
+                    delegation: Some(Box::new(crate::delegation::SessionDelegationIntent {
+                        version: crate::delegation::SESSION_DELEGATION_INTENT_VERSION,
+                        producer_plugin_id: "bcode.harness".into(),
+                        invocation_id: "call-1".into(),
+                        delegating_turn_id: None,
+                        permissions: crate::delegation::SessionDelegationPermissions::Inherit,
+                        cancel_with_turn: false,
+                        notify_parent,
+                    })),
+                    version: 1,
+                    creation,
+                    worktree_directory: None,
+                    input: "input".into(),
+                    admission: crate::TurnAdmissionMetadata::default(),
+                    auth_profile: None,
+                    managed: None,
+                })),
+            }
+        };
+        assert_eq!(event_storage_features(&created(true)), Vec::new());
+        assert_eq!(
+            event_storage_features(&created(false)),
+            vec![DELEGATION_NOTIFY_OPT_OUT]
+        );
+        assert!(is_known_storage_feature(DELEGATION_NOTIFY_OPT_OUT.id));
     }
 
     #[test]

@@ -28,6 +28,12 @@ invocation_operations = [
 ]
 name = "Configured Managed Harness Instances"
 
+[[services]]
+class        = "control"
+description  = "Word the notifications a parent receives when its delegated children finish, fail, are interrupted or wait on the user"
+interface_id = "bcode.child-outcome-notifier/v1"
+name         = "Delegated Child Notifications"
+
 [concurrency]
 max  = 64
 type = "limited"

@@ -14,6 +14,7 @@ pub(crate) mod account_routing;
 pub(crate) mod artifact_operations;
 mod auxiliary_generation;
 mod bcode_cli;
+mod child_outcome_notifications;
 mod external_auth;
 mod native_delegation;
 #[cfg(test)]
@@ -52,6 +53,8 @@ mod model_request_target;
 mod native_delegation_tests;
 mod page_resources;
 mod permission_mode;
+#[cfg(test)]
+mod session_notifications_tests;
 pub use command_application::CommandApplicationHandle;
 mod activity_changes;
 mod activity_watch;
@@ -104,6 +107,7 @@ mod host_failure_observers;
 #[cfg(all(test, unix))]
 mod permission_mode_tests;
 mod prompt_contributions;
+mod session_notifications;
 mod session_operations;
 mod session_search_operations;
 mod settled_turn_observers;
@@ -13573,6 +13577,30 @@ async fn next_pending_submission_command(
             .map(|index| hints.remove(index)));
     }
     for record in records {
+        // Discovery runs between turns, so notification steering still pending here targets a
+        // turn that ended without activating it (for example before a daemon restart).
+        if let bcode_session_models::SubmissionTarget::Steering { turn_id } =
+            &record.submission.target
+            && state
+                .session_current_turn(session_id)
+                .await
+                .is_none_or(|turn| turn.turn_id != turn_id.0)
+        {
+            match Box::pin(session_notifications::reaccept_stranded(
+                state, session_id, &record, false,
+            ))
+            .await
+            {
+                Ok(true) => {
+                    *after = None;
+                    return Ok(None);
+                }
+                Ok(false) => {}
+                Err(reason) => {
+                    tracing::warn!(%session_id, reason, "stranded notification steering deferred");
+                }
+            }
+        }
         if matches!(
             record.submission.target,
             bcode_session_models::SubmissionTarget::OwnTurn { .. }
@@ -14052,10 +14080,13 @@ async fn service_cancel_commands(
     }
 }
 
+/// Cancel steering still pending for `turn_id`. With `reaccept_notifications`, notification
+/// steering is re-accepted as a follow-up instead; the caller holds the admission lock.
 async fn cancel_pending_turn_submissions(
     state: &ServerState,
     session_id: SessionId,
     turn_id: &str,
+    reaccept_notifications: bool,
 ) -> Result<(), bcode_session::SessionError> {
     loop {
         let pending = state
@@ -14071,6 +14102,19 @@ async fn cancel_pending_turn_submissions(
             return Ok(());
         }
         for record in pending {
+            if reaccept_notifications {
+                match Box::pin(session_notifications::reaccept_stranded(
+                    state, session_id, &record, true,
+                ))
+                .await
+                {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(reason) => {
+                        tracing::warn!(%session_id, reason, "notification steering could not become a follow-up");
+                    }
+                }
+            }
             state
                 .sessions
                 .cancel_submission(session_id, record.receipt.submission_id)
@@ -14130,7 +14174,13 @@ async fn process_cancel_turn_command_inner(
         current_turn.clone()
     };
     if let Some(turn) = &current_turn
-        && let Err(error) = cancel_pending_turn_submissions(state, session_id, &turn.turn_id).await
+        && let Err(error) = Box::pin(cancel_pending_turn_submissions(
+            state,
+            session_id,
+            &turn.turn_id,
+            false,
+        ))
+        .await
     {
         tracing::warn!(%session_id, %error, "could not cancel pending steering");
     }
@@ -17540,7 +17590,16 @@ async fn settle_turn_lifecycle(
     if let Some(turn) = command_context.current_turn.lock().await.as_mut() {
         turn.execution = None;
     }
-    if let Err(error) = cancel_pending_turn_submissions(state, session_id, &turn_id).await {
+    // Notification steering this turn never activated becomes a follow-up, unless the turn was
+    // cancelled: whoever cancelled it decides what runs next.
+    if let Err(error) = Box::pin(cancel_pending_turn_submissions(
+        state,
+        session_id,
+        &turn_id,
+        !cancel_state.is_cancelled(),
+    ))
+    .await
+    {
         tracing::warn!(%session_id, %error, "terminal turn pending steering cancellation deferred");
     }
     let observer_cancel_requested = cancel_state.is_cancelled();
@@ -17587,7 +17646,7 @@ async fn settle_turn_lifecycle(
     let terminal_persisted = append_model_turn_finished_event(
         state,
         session_id,
-        turn_id,
+        turn_id.clone(),
         completion.outcome,
         completion.message.clone(),
     )
@@ -17603,6 +17662,15 @@ async fn settle_turn_lifecycle(
             terminal_persisted,
             &model_work_id,
             command_context,
+        ))
+        .await;
+    }
+    if terminal_persisted {
+        Box::pin(child_outcome_notifications::after_settlement(
+            state,
+            session_id,
+            &turn_id,
+            completion.outcome,
         ))
         .await;
     }

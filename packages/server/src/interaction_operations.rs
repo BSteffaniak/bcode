@@ -1432,6 +1432,9 @@ pub async fn register_pending_permission(
     );
     publish_session_event(state, &event).await;
     notify_interaction_destination(state, &routed.summary);
+    if routed.summary.interaction_route.is_some() {
+        crate::child_outcome_notifications::waiting_on_user(state, pending.summary.session_id);
+    }
     Ok(())
 }
 
@@ -2870,6 +2873,9 @@ async fn register_exchange_after_checkpoint(
         }),
     );
     notify_route_destination(state, route.as_ref());
+    if route.is_some() {
+        crate::child_outcome_notifications::waiting_on_user(state, session_id);
+    }
     Ok((resolution, notify, durable))
 }
 

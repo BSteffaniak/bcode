@@ -419,7 +419,7 @@ async fn submission_burst_pages_past_steering_and_cancels_all_turn_pages() {
         .unwrap()
         .unwrap();
     assert_eq!(command_submission_id(&command), Some(&own_id));
-    cancel_pending_turn_submissions(&state, session_id, "active")
+    cancel_pending_turn_submissions(&state, session_id, "active", false)
         .await
         .unwrap();
     for index in 0..70 {

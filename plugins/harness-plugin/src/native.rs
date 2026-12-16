@@ -141,6 +141,9 @@ pub struct NativeDelegateOptions {
     /// Whether interrupting the delegating turn interrupts the child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_with_turn: Option<bool>,
+    /// Whether this session is notified of the child's outcomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_parent: Option<bool>,
 }
 
 impl NativeDelegateOptions {
@@ -155,6 +158,7 @@ impl NativeDelegateOptions {
             && self.worktree_name.is_none()
             && self.permissions.is_none()
             && self.cancel_with_turn.is_none()
+            && self.notify_parent.is_none()
     }
 }
 
@@ -321,6 +325,7 @@ pub fn delegate(
             .map(|name| NativeWorktreeCreation { name }),
         permissions: options.permissions.unwrap_or_default(),
         cancel_with_turn: options.cancel_with_turn.unwrap_or(false),
+        notify_parent: options.notify_parent.unwrap_or(true),
         limits: settings.limits,
     };
     if let Err(message) = request.validate() {
@@ -667,6 +672,7 @@ pub fn delegate_option_properties() -> Value {
         "worktree_name": {"type":"string", "description":"Bcode child only: create a new Git worktree and branch named from this task name (from this checkout's HEAD, using the repository's worktree configuration) and run the child there. Use for concurrent writers or shared hot files. Not with cwd/worktree. The result reports path and branch; the worktree is never removed automatically."},
         "permissions": {"type":"string", "enum":["inherit","agent_profile","always_ask"], "description":"Bcode child only: inherit (default; never more than this session), agent_profile (the child agent's policy), always_ask (the user approves every permission-gated action)."},
         "cancel_with_turn": {"type":"boolean", "description":"Bcode child only: interrupting this turn also interrupts the child (default false)."},
+        "notify_parent": {"type":"boolean", "description":"Bcode child only: when the child's turn finishes, fails, is interrupted or starts waiting on the user, this session receives a short automatic message at its next step, or as a new turn when idle (default true). Set false when you will only collect the child with harness.wait."},
     })
 }
 
@@ -731,6 +737,7 @@ mod tests {
         let options = NativeDelegateOptions {
             permissions: Some(SessionDelegationPermissions::AlwaysAsk),
             cancel_with_turn: Some(true),
+            notify_parent: Some(false),
             ..NativeDelegateOptions::default()
         };
         let settings = NativeSettings::default();
@@ -742,6 +749,7 @@ mod tests {
         assert_eq!(calls[0].1["child_id"], calls[1].1["child_id"]);
         assert_eq!(calls[0].1["permissions"], "always_ask");
         assert_eq!(calls[0].1["cancel_with_turn"], true);
+        assert_eq!(calls[0].1["notify_parent"], false);
         assert_eq!(calls[0].1["limits"]["max_active_children"], 32);
         drop(calls);
         let _ = delegate(&recorder, &scope, "call-2", "task", &options, settings);

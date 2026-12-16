@@ -8,6 +8,7 @@
 pub mod configuration;
 mod delegation;
 mod native;
+mod notifications;
 mod protocol;
 mod tools;
 pub use delegation::{CONTINUE_TOOL, DELEGATE_TOOL, RESULT_TOOL, SIMPLE_TOOLS};
@@ -75,6 +76,7 @@ impl ConcurrentRustPlugin for HarnessPlugin {
             context.request.operation.as_str(),
         ) {
             (configuration::INTERFACE_ID, _) => configuration::invoke(&context),
+            (bcode_plugin_sdk::child_outcome::INTERFACE_ID, _) => notifications::invoke(&context),
             _ if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) => {
                 tools::invoke(&context)
             }

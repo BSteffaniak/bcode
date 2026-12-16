@@ -403,10 +403,13 @@ async fn input_waiting(state: &ServerState, session_id: SessionId) -> bool {
 }
 
 /// The trigger input's routing, reused so a follow-up runs like the turn it follows.
-struct TriggerInput {
-    client_id: ClientId,
-    execution: bcode_session_models::TurnExecutionOptions,
-    submission_id: Option<bcode_session_models::SubmissionId>,
+pub struct TriggerInput {
+    /// Client that submitted the input.
+    pub client_id: ClientId,
+    /// Execution options the input was admitted with.
+    pub execution: bcode_session_models::TurnExecutionOptions,
+    /// Submission that carried the input, when it was queued.
+    pub submission_id: Option<bcode_session_models::SubmissionId>,
 }
 
 struct GatheredContext {
@@ -759,8 +762,9 @@ async fn captured_descriptor(
 /// An account-bound session reuses the caller configuration its settled turn verified for the
 /// account, so the follow-up neither depends on the triggering client still being connected
 /// (it may have submitted hours earlier) nor picks up another client's route. Other sessions
-/// use the triggering client's context while it is connected; without one, the follow-up
-/// runs from its durable execution recipe when the actor discovers it.
+/// use the triggering client's context while it is connected. A delegated child without one
+/// uses the context its parent supplies to its delegated turns; other sessions run the
+/// follow-up from its durable execution recipe when the actor discovers it.
 pub async fn follow_up_runtime_context(
     state: &ServerState,
     session_id: SessionId,
@@ -771,7 +775,11 @@ pub async fn follow_up_runtime_context(
     {
         return Some(context);
     }
-    state.client_runtime_context(client_id).await
+    if let Some(context) = state.client_runtime_context(client_id).await {
+        return Some(context);
+    }
+    // A delegated child without a client runs like its next delegated turn would.
+    super::native_delegation::delegated_child_runtime(state, session_id).await
 }
 
 /// Admit one observer follow-up through ordinary submission, attributed to the observer.
@@ -782,33 +790,89 @@ async fn submit_follow_up(
     follow_up: FollowUp,
     trigger: &TriggerInput,
 ) -> Result<(), String> {
-    let source = &trigger.execution;
+    let origin = bcode_session_models::TurnOrigin {
+        // Attribution is the dispatched observer's identity, never response-supplied.
+        producer: provider.to_owned(),
+        correlation_id: Some(follow_up.correlation_id),
+        display_label: Some(follow_up.display_label),
+    };
+    let submission_id =
+        bcode_session_models::SubmissionId(format!("follow-up:{}", uuid::Uuid::new_v4()));
+    accept_follow_up(
+        state,
+        session_id,
+        submission_id,
+        follow_up.text,
+        origin,
+        trigger,
+        false,
+    )
+    .await
+}
+
+/// Admission for a follow-up attributed to `origin` that runs with the agent, tools, model and
+/// interaction route of `execution`; permission mode is stamped afresh.
+fn follow_up_admission(
+    origin: bcode_session_models::TurnOrigin,
+    execution: &bcode_session_models::TurnExecutionOptions,
+) -> bcode_session_models::TurnAdmissionMetadata {
     let mut admission = bcode_session_models::TurnAdmissionMetadata {
-        origin: Some(bcode_session_models::TurnOrigin {
-            // Attribution is the dispatched observer's identity, never response-supplied.
-            producer: provider.to_owned(),
-            correlation_id: Some(follow_up.correlation_id),
-            display_label: Some(follow_up.display_label),
-        }),
+        origin: Some(origin),
         ..bcode_session_models::TurnAdmissionMetadata::default()
     };
     // Same agent, tools and model as the turn it follows; permission mode is stamped afresh.
-    admission.execution.allow_user_questions = source.allow_user_questions;
-    admission.execution.tools = source.tools;
+    admission.execution.allow_user_questions = execution.allow_user_questions;
+    admission.execution.tools = execution.tools;
     admission
         .execution
         .tool_allowlist
-        .clone_from(&source.tool_allowlist);
+        .clone_from(&execution.tool_allowlist);
     admission
         .execution
         .agent_profile
-        .clone_from(&source.agent_profile);
+        .clone_from(&execution.agent_profile);
     admission
         .execution
         .provider_plugin_id
-        .clone_from(&source.provider_plugin_id);
-    admission.execution.model_id.clone_from(&source.model_id);
-    admission.execution.reasoning.clone_from(&source.reasoning);
+        .clone_from(&execution.provider_plugin_id);
+    admission.execution.model_id.clone_from(&execution.model_id);
+    admission
+        .execution
+        .reasoning
+        .clone_from(&execution.reasoning);
+    // A delegated child's follow-ups still surface their interactions in the parent's view.
+    admission
+        .execution
+        .interaction_route
+        .clone_from(&execution.interaction_route);
+    admission
+}
+
+/// Start `session_id`'s runtime. The declared `Send` future breaks the inference cycle between
+/// runtime creation and the runtime work that reaches this module.
+fn start_runtime(
+    state: &std::sync::Arc<ServerState>,
+    session_id: SessionId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = super::SessionRuntimeHandle> + Send + '_>> {
+    Box::pin(super::live_submission_runtime(state, session_id))
+}
+
+/// Accept `text` as a follow-up turn of its own in `session_id`, attributed to `origin` and
+/// running with the agent, tools and model of the `source` turn.
+///
+/// The submission identity makes acceptance idempotent: an identity that is already recorded
+/// is not accepted again. `admission_locked` says the caller already holds the session's turn
+/// admission lock.
+pub async fn accept_follow_up(
+    state: &ServerState,
+    session_id: SessionId,
+    submission_id: bcode_session_models::SubmissionId,
+    text: String,
+    origin: bcode_session_models::TurnOrigin,
+    source: &TriggerInput,
+    admission_locked: bool,
+) -> Result<(), String> {
+    let mut admission = follow_up_admission(origin, &source.execution);
     super::prepare_submission_admission(state, session_id, &mut admission)
         .await
         .map_err(|_| "follow-up admission rejected")?;
@@ -820,25 +884,38 @@ async fn submit_follow_up(
         )
         .await
         .map_err(|_| "follow-up session ownership unavailable")?;
-    let runtime_context = follow_up_runtime_context(state, session_id, trigger.client_id).await;
-    let inherited = inherited_descriptor(state, session_id, trigger).await;
+    let runtime_context = follow_up_runtime_context(state, session_id, source.client_id).await;
+    let inherited = inherited_descriptor(state, session_id, source).await;
     let execution_descriptor = if let Some(descriptor) = inherited {
         Some(descriptor)
     } else {
         captured_descriptor(state, session_id, &admission, runtime_context.as_ref()).await
     };
-    let submission_id =
-        bcode_session_models::SubmissionId(format!("follow-up:{}", uuid::Uuid::new_v4()));
-    let lock = super::turn_admission_lock(state, session_id).await;
-    let guard = lock.lock().await;
+    let lock = if admission_locked {
+        None
+    } else {
+        Some(super::turn_admission_lock(state, session_id).await)
+    };
+    let guard = match &lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let previous = state
+        .sessions
+        .submission(session_id, submission_id.clone())
+        .await
+        .map_err(|_| "follow-up acceptance could not be checked")?;
+    if previous.is_some() {
+        return Ok(());
+    }
     let record = state
         .sessions
         .accept_submission(
             session_id,
             bcode_session_models::PromptSubmission {
                 id: submission_id.clone(),
-                client_id: trigger.client_id,
-                text: follow_up.text,
+                client_id: source.client_id,
+                text,
                 admission,
                 requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
                 target: bcode_session_models::SubmissionTarget::OwnTurn {
@@ -856,22 +933,31 @@ async fn submit_follow_up(
     super::publish_submission_acceptance(state, session_id, &record.receipt)
         .await
         .map_err(|_| "follow-up acceptance was not published")?;
-    // Durable acceptance decides execution; a live hint only avoids waiting for discovery.
-    if matches!(
+    if !matches!(
         record.status,
         bcode_session_models::SubmissionStatus::Pending
-    ) && runtime_context.is_some()
+    ) {
+        return Ok(());
+    }
+    // Durable acceptance decides execution; a live hint only avoids waiting for discovery. An
+    // idle session without a runtime gets one, which discovers the pending input itself.
+    let handle = state
+        .session_runtimes
+        .lock_for(session_id)
+        .await
+        .get(&session_id)
+        .cloned();
+    let handle = match handle {
+        Some(handle) => Some(handle),
+        None => match state.shared() {
+            Some(shared) => Some(start_runtime(&shared, session_id).await),
+            None => None,
+        },
+    };
+    if let Some(handle) = handle
+        && runtime_context.is_some()
     {
-        let handle = state
-            .session_runtimes
-            .lock_for(session_id)
-            .await
-            .get(&session_id)
-            .cloned();
-        if let Some(handle) = handle {
-            super::wake_pending_submission(&handle, submission_id, runtime_context, ownership)
-                .await;
-        }
+        super::wake_pending_submission(&handle, submission_id, runtime_context, ownership).await;
     }
     Ok(())
 }

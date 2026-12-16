@@ -802,6 +802,20 @@ async fn child_runtime(
         .ok_or_else(|| unavailable("the verified configuration could not be passed to the child"))
 }
 
+/// The runtime context `child`'s next delegated turn would run with, when `child` is a
+/// delegated child whose parent can supply one.
+pub async fn delegated_child_runtime(
+    state: &ServerState,
+    child: SessionId,
+) -> Option<crate::ClientRuntimeContext> {
+    let (parent, _) = delegation_intent(state, child).await.ok().flatten()?;
+    let selection = crate::session_model_selection(state, parent).await;
+    child_runtime(state, parent, &selection)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Spawn failures whose identical retry reconciles with the same child.
 ///
 /// Creation is idempotent by child identity and the initial turn by its admission identity, so
@@ -1033,6 +1047,7 @@ async fn delegate(
         delegating_turn_id: turn.as_ref().map(|(turn_id, _)| turn_id.clone()),
         permissions: input.permissions,
         cancel_with_turn: input.cancel_with_turn,
+        notify_parent: input.notify_parent,
     };
     if let Some((recorded_parent, recorded)) = &existing
         && (*recorded_parent != caller.session_id || recorded != &intent)
@@ -1761,7 +1776,8 @@ async fn pending_interactions(
 }
 
 /// Bounded, non-mutating summary of one child.
-async fn summarize(state: &ServerState, child: &SessionSummary) -> NativeChildSummary {
+/// Bounded, non-mutating summary of one delegated child.
+pub async fn summarize(state: &ServerState, child: &SessionSummary) -> NativeChildSummary {
     let activity = crate::session_operations::activity(
         state,
         child.id,

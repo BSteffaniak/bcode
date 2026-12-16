@@ -273,7 +273,7 @@ fn delegates_natively(
         crate::delegation::resolve_instance(config, input.instance_id.as_deref())?;
     }
     if !native_target && !input.native_options().is_empty() {
-        return Err("title, agent, model, cwd, worktree, worktree_name, permissions and cancel_with_turn apply only to Bcode children (instance_id \"bcode\")".into());
+        return Err("title, agent, model, cwd, worktree, worktree_name, permissions, cancel_with_turn and notify_parent apply only to Bcode children (instance_id \"bcode\")".into());
     }
     Ok(native_target)
 }

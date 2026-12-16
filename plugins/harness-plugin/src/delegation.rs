@@ -102,6 +102,9 @@ pub struct DelegateInput {
     /// Bcode child only: whether interrupting the delegating turn interrupts the child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_with_turn: Option<bool>,
+    /// Bcode child only: whether this session is notified of the child's outcomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_parent: Option<bool>,
 }
 
 impl DelegateInput {
@@ -117,6 +120,7 @@ impl DelegateInput {
             worktree_name: self.worktree_name.clone(),
             permissions: self.permissions,
             cancel_with_turn: self.cancel_with_turn,
+            notify_parent: self.notify_parent,
         }
     }
 }

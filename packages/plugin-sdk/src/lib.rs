@@ -8,6 +8,7 @@
 pub mod application;
 pub mod artifact_resources;
 pub mod auxiliary_generation;
+pub mod child_outcome;
 pub mod command_service;
 pub mod composer;
 pub mod definition;
