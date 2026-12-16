@@ -29,7 +29,6 @@ bcode_plugin_sdk                    = { workspace = true, optional = true }
 bcode_shell_command_analysis        = { workspace = true, optional = true }
 bcode_shell_command_analysis_models = { workspace = true, optional = true }
 bcode_tool                          = { workspace = true, optional = true }
-bcode_tool_runtime                  = { workspace = true, optional = true }
 bcode_tui_components                = { workspace = true, optional = true }
 bcode_workflow_models               = { workspace = true, optional = true }
 bmux_keyboard                       = { workspace = true, optional = true }
@@ -83,7 +82,6 @@ native = [
     "dep:bcode_shell_command_analysis",
     "dep:bcode_shell_command_analysis_models",
     "dep:bcode_tool",
-    "dep:bcode_tool_runtime",
     "dep:dunce",
     "dep:hex",
     "dep:bmux_pty",

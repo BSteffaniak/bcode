@@ -36,7 +36,6 @@ bmux_tui_components = { workspace = true, features = [
     "text-input",
 ], optional = true }
 clap = { workspace = true, features = ["std"] }
-schemars = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
@@ -66,3 +65,8 @@ tui = [
     "dep:bmux_tui_components",
     "dep:tokio",
 ]
+
+[package.metadata.cargo-machete]
+# `switchy` is named only to select its Tokio backend for hosts (outside
+# `cfg(bmux_plugin_dylib)`); the SDK reaches switchy through bmux, never by name.
+ignored = ["switchy"]

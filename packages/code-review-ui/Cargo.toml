@@ -20,7 +20,6 @@ bcode_code_review_models = { workspace = true }
 bcode_plugin_models = { workspace = true }
 bcode_config = { workspace = true }
 bcode_config_layers = { workspace = true }
-bcode_ipc = { workspace = true }
 bcode_keymap = { workspace = true }
 bcode_markdown_render = { workspace = true }
 bcode_model = { workspace = true }

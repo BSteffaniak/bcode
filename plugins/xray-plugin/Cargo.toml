@@ -16,7 +16,6 @@ crate-type = ["rlib"]
 [dependencies]
 bcode_command        = { workspace = true }
 bcode_plugin_sdk     = { workspace = true }
-bcode_session_models = { workspace = true }
 serde_json           = { workspace = true }
 
 [features]

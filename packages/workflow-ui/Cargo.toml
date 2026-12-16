@@ -42,7 +42,6 @@ tokio = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-async-trait    = { workspace = true }
 bcode_workflow = { workspace = true }
 tokio = { workspace = true, features = [
     "macros",

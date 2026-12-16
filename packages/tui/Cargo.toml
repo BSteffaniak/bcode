@@ -59,7 +59,6 @@ bcode_tui_transcript = { workspace = true }
 bcode_usage_models = { workspace = true }
 bcode_worktree_models = { workspace = true }
 bcode_xray_inspector = { workspace = true }
-bmux_color = { workspace = true }
 bmux_html = { workspace = true }
 bmux_html_view = { workspace = true }
 bmux_image = { workspace = true, features = ["iterm2", "kitty", "sixel"] }

@@ -20,7 +20,6 @@ bcode_model                  = { workspace = true }
 bcode_model_provider_runtime = { workspace = true }
 bcode_plugin_sdk             = { workspace = true }
 bcode_xray                   = { workspace = true }
-bcode_xray_models            = { workspace = true }
 bmux_plugin_sdk              = { workspace = true }
 clap                         = { workspace = true, features = ["derive", "std"] }
 reqwest                      = { workspace = true, features = ["json"] }

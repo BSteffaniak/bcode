@@ -27,7 +27,6 @@ bcode_model = { workspace = true }
 bcode_model_catalog = { workspace = true }
 bcode_model_catalog_models = { workspace = true }
 bcode_model_provider_runtime = { workspace = true }
-bcode_page = { workspace = true }
 bcode_page_models = { workspace = true }
 bcode_plugin = { workspace = true }
 bcode_plugin_config = { workspace = true }
@@ -69,8 +68,6 @@ schemars = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-switchy_database = { workspace = true }
-switchy_database_connection = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = [
     "fs",
@@ -133,9 +130,6 @@ bcode_skills_plugin = { workspace = true }
 bcode_tantivy_session_search_plugin = { workspace = true }
 bcode_vim_edit_plugin = { workspace = true, features = ["tui"] }
 bcode_web_search_plugin = { workspace = true, features = ["frontend"] }
-bcode_worktree_plugin = { workspace = true, features = ["tui"] }
-bmux_keyboard = { workspace = true }
-bmux_tui = { workspace = true }
 hyperchad = { workspace = true, features = ["router", "router-form"] }
 png = { workspace = true }
 switchy = { workspace = true, features = ["database", "database-schema"] }

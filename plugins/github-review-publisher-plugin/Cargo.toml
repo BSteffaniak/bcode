@@ -23,7 +23,6 @@ serde_json                 = { workspace = true }
 thiserror                  = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one

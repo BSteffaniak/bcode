@@ -1703,7 +1703,6 @@ dependencies = [
  "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
  "bcode_xray",
- "bcode_xray_models",
  "bmux_plugin_sdk",
  "clap",
  "reqwest 0.12.28",
@@ -1732,7 +1731,6 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_xray",
- "bcode_xray_models",
  "clap",
  "reqwest 0.12.28",
  "rustls 0.23.46",
@@ -1937,7 +1935,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "yaml_serde",
  "zeroize",
 ]
 
@@ -2101,7 +2098,6 @@ dependencies = [
  "bcode_config",
  "bcode_config_layers",
  "bcode_default_agents_plugin",
- "bcode_ipc",
  "bcode_keymap",
  "bcode_markdown_render",
  "bcode_model",
@@ -2411,7 +2407,6 @@ dependencies = [
  "bcode_session_models",
  "bcode_tool",
  "bcode_xray",
- "bcode_xray_models",
  "hex",
  "image",
  "jsonschema",
@@ -2560,7 +2555,6 @@ version = "0.0.1-alpha.0"
 dependencies = [
  "bcode_forge_models",
  "reqwest 0.12.28",
- "serde",
  "serde_json",
  "tokio",
 ]
@@ -2694,7 +2688,6 @@ dependencies = [
  "bcode_plugin_sdk",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -2723,7 +2716,6 @@ dependencies = [
 name = "bcode_harness_plugin"
 version = "0.0.1-alpha.0"
 dependencies = [
- "bcode_agent_profile",
  "bcode_command",
  "bcode_confined_fs",
  "bcode_harness_models",
@@ -2734,7 +2726,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
- "toml 1.2.2+spec-1.1.0",
  "uuid",
 ]
 
@@ -2826,7 +2817,6 @@ dependencies = [
  "bcode_tool",
  "bcode_usage_models",
  "bcode_worktree_models",
- "bcode_xray_models",
  "bmux_codec",
  "bmux_ipc",
  "hex",
@@ -2848,7 +2838,6 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_provider_auth_models",
  "bcode_xray",
- "bcode_xray_models",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2988,13 +2977,10 @@ dependencies = [
  "bcode_command",
  "bcode_config",
  "bcode_plugin_sdk",
- "bcode_provider_auth_models",
- "bcode_tool",
  "bmux_keyboard",
  "bmux_tui",
  "bmux_tui_components",
  "serde_json",
- "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]
@@ -3104,7 +3090,6 @@ dependencies = [
  "bcode_session_models",
  "bcode_tool",
  "bcode_xray",
- "bcode_xray_models",
  "flate2",
  "jsonschema",
  "rand 0.9.5",
@@ -3136,7 +3121,6 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_session_import",
  "futures 0.3.34",
- "serde",
  "serde_json",
  "switchy_database",
  "switchy_database_connection",
@@ -3221,7 +3205,6 @@ dependencies = [
  "bcode_config",
  "bcode_plugin_sdk",
  "bcode_session_import",
- "serde",
  "serde_json",
 ]
 
@@ -3315,7 +3298,6 @@ dependencies = [
  "bmux_tui",
  "bmux_tui_components",
  "clap",
- "schemars",
  "serde",
  "serde_json",
  "switchy",
@@ -3530,7 +3512,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -3577,7 +3558,6 @@ dependencies = [
  "bcode_model_catalog",
  "bcode_model_catalog_models",
  "bcode_model_provider_runtime",
- "bcode_page",
  "bcode_page_models",
  "bcode_pi_session_import_plugin",
  "bcode_plugin",
@@ -3618,12 +3598,9 @@ dependencies = [
  "bcode_web_search_plugin",
  "bcode_worktree",
  "bcode_worktree_models",
- "bcode_worktree_plugin",
  "bcode_xray",
  "bcode_xray_models",
- "bmux_keyboard",
  "bmux_plugin_sdk",
- "bmux_tui",
  "chrono",
  "futures 0.3.34",
  "hex",
@@ -3637,8 +3614,6 @@ dependencies = [
  "sha2 0.11.1",
  "sshenv_vault",
  "switchy",
- "switchy_database",
- "switchy_database_connection",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3963,7 +3938,6 @@ dependencies = [
  "bcode_shell_command_analysis",
  "bcode_shell_command_analysis_models",
  "bcode_tool",
- "bcode_tool_runtime",
  "bcode_tui_components",
  "bcode_workflow_models",
  "bmux_keyboard",
@@ -4108,7 +4082,6 @@ name = "bcode_tool_runtime"
 version = "0.0.1-alpha.0"
 dependencies = [
  "bcode_xray",
- "bcode_xray_models",
  "dunce",
  "serde",
  "serde_json",
@@ -4165,7 +4138,6 @@ dependencies = [
  "bcode_vim_edit_plugin",
  "bcode_worktree_models",
  "bcode_xray_inspector",
- "bmux_color",
  "bmux_html",
  "bmux_html_view",
  "bmux_image",
@@ -4542,7 +4514,6 @@ dependencies = [
 name = "bcode_workflow_ui"
 version = "0.0.1-alpha.0"
 dependencies = [
- "async-trait",
  "bcode_keymap",
  "bcode_workflow",
  "bcode_workflow_models",
@@ -4705,7 +4676,6 @@ version = "0.0.1-alpha.0"
 dependencies = [
  "bcode_command",
  "bcode_plugin_sdk",
- "bcode_session_models",
  "serde_json",
 ]
 
