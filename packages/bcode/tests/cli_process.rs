@@ -755,6 +755,18 @@ fn graph_cli_json(root: &std::path::Path, arguments: &[&str]) -> serde_json::Val
     serde_json::from_slice(&output.stdout).expect("one complete JSON result")
 }
 
+/// Execute the CLI once, before any daemon startup is timed. The first execution of
+/// a freshly linked debug executable waits while the operating system inspects it
+/// (about 20 s on macOS for a 950 MB image), which is not daemon startup and must not
+/// count against its deadline.
+fn warm_cli_executable() {
+    static WARM: std::sync::Once = std::sync::Once::new();
+    WARM.call_once(|| {
+        let output = run_cli(&["--version"]);
+        assert!(output.status.success(), "{output:?}");
+    });
+}
+
 fn start_graph_test_daemon(root: &tempfile::TempDir) -> ForegroundDaemon {
     start_graph_test_daemon_with_setup(root, |_| {})
 }
@@ -771,6 +783,7 @@ fn start_graph_test_daemon_with_setup(
     )
     .unwrap();
     setup(&plugins);
+    warm_cli_executable();
     eprintln!("graph fixture phase: daemon_spawn_begin");
     let log = std::fs::File::create(root.path().join("daemon.log")).unwrap();
     let mut daemon = ForegroundDaemon(
@@ -3192,6 +3205,7 @@ fn plugin_command_consumes_live_worktree_append_effect() {
         "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.worktree\", \"bcode.default-agents\"]\n",
     )
     .unwrap();
+    warm_cli_executable();
     let mut daemon = ForegroundDaemon(
         isolated_cli(root.path())
             .args(["server", "run"])
