@@ -788,23 +788,18 @@ async fn child_runtime(
                 "no caller configuration has verified that account for the parent's current model selection; run a turn in the parent from a client whose configuration authorizes the account, then delegate again",
             )
         })?;
-    let launch = caller.launch.ok_or_else(|| {
-        unavailable(
+    if caller.launch.is_none() {
+        return Err(unavailable(
             "the configuration that verified the account carries no launch provenance, so a child could not pin the account",
+        ));
+    }
+    caller
+        .runtime_context(
+            selection,
+            attached.and_then(|context| context.working_directory),
         )
-    })?;
-    let effective_config = bcode_config::encode_effective_config(&caller.config)
-        .map_err(|_| unavailable("the verified configuration could not be passed to the child"))?;
-    Ok(Some(crate::ClientRuntimeContext {
-        config_launch: Some(Box::new(launch)),
-        working_directory: attached.and_then(|context| context.working_directory),
-        effective_config_toml: Some(Box::new(effective_config)),
-        selected_provider_plugin_id: selection.provider_plugin_id.clone(),
-        selected_model_id: selection.model_id.clone(),
-        requested_model_id: selection.requested_model_id.clone(),
-        provider_context: selection.provider_context.clone(),
-        ..crate::ClientRuntimeContext::default()
-    }))
+        .map(Some)
+        .ok_or_else(|| unavailable("the verified configuration could not be passed to the child"))
 }
 
 /// Spawn failures whose identical retry reconciles with the same child.

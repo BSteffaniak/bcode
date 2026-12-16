@@ -152,7 +152,7 @@ async fn evaluate(
 
 /// Resolve the session's current conversational selection exactly as compaction does, and
 /// whether its provider guarantees strict JSON schema output.
-async fn resolve_session_target(
+pub async fn resolve_session_target(
     state: &ServerState,
     session_id: SessionId,
 ) -> Option<(
@@ -162,7 +162,7 @@ async fn resolve_session_target(
 )> {
     let selection =
         super::session_model_selection_with_runtime_context(state, session_id, None).await;
-    let target = Box::pin(resolve_model_request_target(
+    let mut target = Box::pin(resolve_model_request_target(
         state,
         ModelRequestTargetInput {
             session_id: Some(session_id),
@@ -196,6 +196,19 @@ async fn resolve_session_target(
             bcode_model::NegotiatedFeatureSupport::Guaranteed { .. }
         )
     });
+    // The judge runs after the turn settled, usually with no client attached. An account-bound
+    // selection is materialized for dispatch with the configuration the session's turn
+    // verified, as compaction does; without it the request would reach the provider with no
+    // credentials. Routing and negotiation above stay credential-free, as they are for turns.
+    super::provider_accounts::materialize_for_session(
+        state,
+        session_id,
+        Some(&provider),
+        &target.model_id,
+        &mut target.provider_context,
+    )
+    .await
+    .ok()?;
     Some((provider, target, strict))
 }
 

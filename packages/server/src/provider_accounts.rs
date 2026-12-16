@@ -153,6 +153,51 @@ pub async fn authorized_account_caller(
     (current == caller.revision).then_some(caller)
 }
 
+impl AuthorizedAccountCaller {
+    /// A runtime context that stands for this caller executing `selection`.
+    ///
+    /// Host-produced work that outlives the request which started it (a settled turn's
+    /// follow-up, a delegated child) runs under the configuration the session's own turn
+    /// verified, not under whichever client happens to be connected. The account itself is
+    /// revalidated against that configuration when the work's turn starts. `None` when the
+    /// caller carries no launch provenance, which exact account routing keys on, or its
+    /// configuration cannot be encoded again.
+    #[must_use]
+    pub fn runtime_context(
+        self,
+        selection: &crate::SessionModelSelection,
+        working_directory: Option<std::path::PathBuf>,
+    ) -> Option<crate::ClientRuntimeContext> {
+        let launch = self.launch?;
+        let effective_config = bcode_config::encode_effective_config(&self.config).ok()?;
+        Some(crate::ClientRuntimeContext {
+            config_launch: Some(Box::new(launch)),
+            working_directory,
+            effective_config_toml: Some(Box::new(effective_config)),
+            selected_provider_plugin_id: selection.provider_plugin_id.clone(),
+            selected_model_id: selection.model_id.clone(),
+            requested_model_id: selection.requested_model_id.clone(),
+            provider_context: selection.provider_context.clone(),
+            ..crate::ClientRuntimeContext::default()
+        })
+    }
+}
+
+/// The runtime context host-produced work in `session` runs with when it is account-bound.
+///
+/// It stands for the caller configuration the session's latest turn verified for its current
+/// account selection, so the work does not depend on that turn's client still being
+/// connected. `None` when the session's selection has no account or no turn has verified it.
+pub async fn authorized_account_runtime_context(
+    state: &ServerState,
+    session: SessionId,
+) -> Option<crate::ClientRuntimeContext> {
+    let selection = crate::session_model_selection(state, session).await;
+    selection.provider_context.account_reference.as_ref()?;
+    let caller = authorized_account_caller(state, session).await?;
+    caller.runtime_context(&selection, None)
+}
+
 /// The configuration that authorized `session`'s current account-bound selection.
 pub async fn authorized_account_config(
     state: &ServerState,

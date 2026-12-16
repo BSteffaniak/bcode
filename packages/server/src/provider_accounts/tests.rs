@@ -76,7 +76,7 @@ impl ModelProvider for Provider {
         _: &bcode_plugin_sdk::NativeServiceContext,
         _: bcode_model::ProviderCapabilitiesRequest,
     ) -> Answer<bcode_model::ProviderCapabilities> {
-        Err(model_provider_service::unsupported())
+        Ok(capabilities())
     }
 
     fn validate_config(
@@ -191,6 +191,18 @@ impl ModelProvider for Provider {
                 "catalog_provider_id".into(),
             ],
         })
+    }
+}
+
+fn capabilities() -> bcode_model::ProviderCapabilities {
+    bcode_model::ProviderCapabilities {
+        provider_id: PROVIDER.into(),
+        display_name: "Account routing fixture".into(),
+        capabilities: Vec::new(),
+        feature_support: bcode_model::ModelFeatureSupport::default(),
+        auth_schemes: vec!["api_key".into()],
+        retry_rules: Vec::new(),
+        metadata: BTreeMap::new(),
     }
 }
 
@@ -538,6 +550,78 @@ async fn compaction_account_auth(
     Ok(context.auth.and_then(|auth| auth.profile))
 }
 
+/// Before any turn verifies the restored selection, work produced after a turn settles cannot
+/// route the account either: no client is attached to stand in for it.
+async fn assert_unverified_settled_turn_work_has_no_account(
+    state: &ServerState,
+    session_id: SessionId,
+) {
+    assert!(
+        crate::judgement_session_model::resolve_session_target(state, session_id)
+            .await
+            .is_none()
+    );
+    assert!(
+        crate::settled_turn_observers::follow_up_runtime_context(
+            state,
+            session_id,
+            bcode_session_models::ClientId::new()
+        )
+        .await
+        .is_none()
+    );
+}
+
+/// Work produced after an account-bound turn settles (the continuation judge and an observer's
+/// follow-up) runs with the account the turn verified, with no client attached.
+async fn assert_settled_turn_work_uses_the_verified_account(
+    state: &ServerState,
+    session_id: SessionId,
+) {
+    let (provider, target, _) =
+        crate::judgement_session_model::resolve_session_target(state, session_id)
+            .await
+            .expect("the judge resolves the session's account");
+    assert_eq!(provider, PROVIDER);
+    assert_eq!(target.model_id, "glm-5");
+    assert_eq!(
+        target.provider_context.account_reference.as_deref(),
+        Some("go")
+    );
+    let auth = target.provider_context.auth.as_ref().unwrap();
+    assert_eq!(auth.profile.as_deref(), Some("go"));
+    assert_eq!(auth.credentials["api_key"].value, "fixture-go-secret");
+
+    // The triggering client is gone; the follow-up still gets an executable context.
+    let runtime = crate::settled_turn_observers::follow_up_runtime_context(
+        state,
+        session_id,
+        bcode_session_models::ClientId::new(),
+    )
+    .await
+    .expect("a follow-up has the verified account's context");
+    assert_eq!(
+        runtime.provider_context.account_reference.as_deref(),
+        Some("go")
+    );
+    assert!(runtime.provider_context.auth.is_none(), "secret-free");
+    // ...which authorizes and pins the account exactly as the follow-up's turn does.
+    let mut selection = crate::session_model_selection(state, session_id).await;
+    assert!(
+        authorized_turn_config(state, session_id, Some(&runtime), &mut selection, u64::MAX)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    crate::account_routing::freeze_for_turn(state, session_id, &mut selection, Some(&runtime))
+        .await
+        .unwrap();
+    assert_eq!(
+        selection.provider_context.account_reference.as_deref(),
+        Some("go")
+    );
+}
+
 async fn assert_account_resume(
     restored: &ServerState,
     config: &bcode_config::BcodeConfig,
@@ -554,6 +638,7 @@ async fn assert_account_resume(
             .is_none()
     );
     assert!(compaction_account_auth(restored, session_id).await.is_err());
+    assert_unverified_settled_turn_work_has_no_account(restored, session_id).await;
     assert!(
         authorized_turn_config(restored, session_id, None, &mut selected, u64::MAX)
             .await
@@ -595,6 +680,10 @@ async fn assert_account_resume(
             .as_ref(),
         Some(&verified)
     );
+    Box::pin(assert_settled_turn_work_uses_the_verified_account(
+        restored, session_id,
+    ))
+    .await;
     // Compaction dispatches its own requests: they carry the account's credentials too.
     assert_eq!(
         compaction_account_auth(restored, session_id)

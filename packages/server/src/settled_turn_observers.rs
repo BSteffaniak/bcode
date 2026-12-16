@@ -754,6 +754,26 @@ async fn captured_descriptor(
     .await
 }
 
+/// The execution context a follow-up to the settled turn runs with.
+///
+/// An account-bound session reuses the caller configuration its settled turn verified for the
+/// account, so the follow-up neither depends on the triggering client still being connected
+/// (it may have submitted hours earlier) nor picks up another client's route. Other sessions
+/// use the triggering client's context while it is connected; without one, the follow-up
+/// runs from its durable execution recipe when the actor discovers it.
+pub async fn follow_up_runtime_context(
+    state: &ServerState,
+    session_id: SessionId,
+    client_id: ClientId,
+) -> Option<super::ClientRuntimeContext> {
+    if let Some(context) =
+        super::provider_accounts::authorized_account_runtime_context(state, session_id).await
+    {
+        return Some(context);
+    }
+    state.client_runtime_context(client_id).await
+}
+
 /// Admit one observer follow-up through ordinary submission, attributed to the observer.
 async fn submit_follow_up(
     state: &ServerState,
@@ -800,7 +820,7 @@ async fn submit_follow_up(
         )
         .await
         .map_err(|_| "follow-up session ownership unavailable")?;
-    let runtime_context = state.client_runtime_context(trigger.client_id).await;
+    let runtime_context = follow_up_runtime_context(state, session_id, trigger.client_id).await;
     let inherited = inherited_descriptor(state, session_id, trigger).await;
     let execution_descriptor = if let Some(descriptor) = inherited {
         Some(descriptor)
