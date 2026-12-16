@@ -6469,7 +6469,11 @@ pub fn draw_chat_frame<W: Write>(
             transcript.prepare(region, clock, &transcript_style);
             terminal
                 .set_scroll_region_acceleration(bmux_tui::terminal::ScrollRegionAcceleration::Auto);
-            transcript.frame_damage(damage, terminal.area())
+            if layout.monitor_overlays_body() {
+                damage
+            } else {
+                transcript.frame_damage(damage, terminal.area())
+            }
         }
         _ => damage,
     };
@@ -6518,6 +6522,12 @@ pub fn draw_chat_frame<W: Write>(
             let mut paint_background = |frame: &mut bmux_tui::paint::PaintCx<'_, '_>| {
                 if let Some(layout) = layout {
                     // The transcript body and latest bar are the transcript host's.
+                    let region = super::transcript_v2_host::paint::transcript_region(layout);
+                    if intersects(region) {
+                        let now = transcript.now();
+                        transcript.paint(region, frame, &transcript_style, now);
+                    }
+                    // Paint floating chrome over the body before higher-priority overlays.
                     render::render_prepared_damage_with(
                         &mut chat.app,
                         frame,
@@ -6528,11 +6538,6 @@ pub fn draw_chat_frame<W: Write>(
                                 && area != layout.body()
                         },
                     );
-                    let region = super::transcript_v2_host::paint::transcript_region(layout);
-                    if intersects(region) {
-                        let now = transcript.now();
-                        transcript.paint(region, frame, &transcript_style, now);
-                    }
                     if let Some(component_theme) = &inspector_component_theme {
                         transcript.paint_inspector(frame, &theme, component_theme);
                     }

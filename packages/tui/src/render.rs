@@ -355,6 +355,8 @@ pub struct FrameLayout {
     area: Rect,
     header: Rect,
     pub(crate) body: Rect,
+    monitor: Rect,
+    monitor_focused: bool,
     activity: Rect,
     status: Rect,
     composer: Rect,
@@ -394,7 +396,17 @@ pub fn transcript_area_for_frame(app: &BmuxApp, area: Rect) -> Rect {
     if area.is_empty() {
         return area;
     }
-    transcript_area_for_body(app, screen_rows(app, area).body)
+    let body = screen_rows(app, area).body;
+    if app.child_panel_open() && app.monitor_pinned() {
+        body.inset(bmux_tui::geometry::Insets::new(
+            0,
+            0,
+            monitor_height(body, true),
+            0,
+        ))
+    } else {
+        body
+    }
 }
 
 /// The full-width rows of one frame: header, transcript body, status line, and composer.
@@ -471,7 +483,8 @@ pub fn prepare_chrome_with_bottom_dock(
     }
     let layout = frame_layout(app, area)?;
     app.set_composer_content_area(layout.composer_content);
-    Some(layout.with_bottom_dock(dock_height))
+    let (layout, dock) = layout.with_bottom_dock(dock_height);
+    Some((layout.with_monitor(app), dock))
 }
 
 /// Prepare the shared chat chrome with a dock of `dock_height` rows that replaces the composer,
@@ -506,15 +519,12 @@ fn paint_child_monitor(
     intersects: impl Fn(Rect) -> bool,
 ) {
     use super::monitor_presentation::{MonitorAction, MonitorStyles};
-    let area = Rect::new(
-        layout.area.x,
-        layout.header.bottom(),
-        layout.area.width,
-        layout.body.y.saturating_sub(layout.header.bottom()),
-    );
+    let area = layout.monitor;
     if area.is_empty() || !intersects(area) {
         return;
     }
+    // Clear covered transcript hits, images and selection before painting the shell.
+    frame.occlude(LocalRect::terminal(area));
     let theme = TuiTheme::for_app(app);
     let styles = MonitorStyles {
         text: theme.text,
@@ -542,7 +552,7 @@ fn paint_child_monitor(
         &app.monitor_presentation(),
         &app.monitor_context(),
         area,
-        app.child_panel_focused(),
+        layout.monitor_focused,
         styles,
         frame,
     ) {
@@ -719,6 +729,43 @@ impl FrameLayout {
         )
     }
 
+    /// Resolve after other docks so the monitor never covers their controls. Stable viewport
+    /// budgets keep live tree updates from resizing the transcript or moving the popover.
+    fn with_monitor(mut self, app: &BmuxApp) -> Self {
+        if app.child_panel_open() {
+            self.monitor_focused = app.child_panel_focused();
+            self.place_monitor(app.monitor_pinned());
+        }
+        self
+    }
+
+    fn place_monitor(&mut self, pinned: bool) {
+        use bmux_tui::geometry::Insets;
+
+        let height = monitor_height(self.body, pinned);
+        if height == 0 {
+            return;
+        }
+        let (reserved, area) = self.with_bottom_dock(height);
+        if pinned {
+            self.body = reserved.body;
+            self.monitor = area;
+        } else {
+            let gutter = match area.width {
+                0..=49 => 0,
+                50..=105 => 1,
+                width => (width.saturating_sub(132) / 2).max(2),
+            };
+            self.monitor = area.inset(Insets::new(0, gutter, 0, gutter));
+        }
+    }
+
+    /// A stationary popover must not scroll with the transcript behind it.
+    #[must_use]
+    pub(crate) const fn monitor_overlays_body(self) -> bool {
+        !self.monitor.intersection(self.body).is_empty()
+    }
+
     fn with_bottom_dock(self, requested_height: u16) -> (Self, Rect) {
         let full_body = self.body;
         let maximum_height = full_body.height.saturating_sub(1);
@@ -753,30 +800,12 @@ fn frame_layout(app: &BmuxApp, area: Rect) -> Option<FrameLayout> {
         status,
         composer,
     } = screen_rows(app, area);
-    let panel_height = if app.child_panel_open() {
-        let presentation = app.monitor_presentation();
-        u16::try_from(
-            presentation
-                .rows
-                .len()
-                .saturating_add(8)
-                .saturating_add(usize::from(presentation.load_more)),
-        )
-        .unwrap_or(u16::MAX)
-        .min(body.height / 2)
-    } else {
-        0
-    };
-    let body = Rect::new(
-        body.x,
-        body.y.saturating_add(panel_height),
-        body.width,
-        body.height.saturating_sub(panel_height),
-    );
     Some(FrameLayout {
         area,
         header,
         body,
+        monitor: Rect::default(),
+        monitor_focused: false,
         activity,
         status,
         composer,
@@ -948,6 +977,10 @@ fn composer_content_area(area: Rect, theme: &TuiTheme) -> Rect {
         super::composer_submit::DEFAULT_PLACEHOLDER,
     );
     let layout = component.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
+    editor_rect(&layout, area)
+}
+
+fn editor_rect(layout: &bmux_tui::component::LayoutNode, area: Rect) -> Rect {
     let child = layout
         .find_logical_rect(&bmux_tui::component::LayoutId::new("composer.editor"))
         .expect("composer owns its editor");
@@ -1024,9 +1057,16 @@ fn short_session_id(session_id: &str) -> String {
     format!("#{}", session_id.chars().take(8).collect::<String>())
 }
 
-/// The transcript region of a frame body.
-pub const fn transcript_area_for_body(_app: &BmuxApp, area: Rect) -> Rect {
-    area
+/// Leave at least one transcript row and enough space for a framed monitor item.
+fn monitor_height(body: Rect, pinned: bool) -> u16 {
+    if body.width < 3 || body.height < 4 {
+        return 0;
+    }
+    if pinned {
+        (body.height / 2).clamp(3, 18)
+    } else {
+        body.height.saturating_sub(body.height / 4).min(24)
+    }
 }
 
 fn render_status(
@@ -1521,13 +1561,23 @@ fn render_composer(app: &mut BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, t
         },
         |placeholder| placeholder.as_str().to_owned(),
     );
+    // Keyboard ownership is stable across cursor blink phases.
+    let focused = !app.child_panel_focused() && !app.composer_submit.is_open();
+    let mut chrome = *theme;
+    if !focused {
+        chrome.composer_frame = theme.border;
+        chrome.composer_surface = app.presented_theme().canvas;
+        chrome.focused = theme.muted;
+    } else if app.child_panel_open() {
+        chrome.composer_frame = theme.focused.add_modifier(Modifier::BOLD);
+    }
     let panel = super::composer_submit::panel(
         &state,
         &policy,
         &app.composer_submit,
         &super::composer_submit::ComposerPresentation {
-            theme: *theme,
-            focused: app.cursor_visible(),
+            theme: chrome,
+            focused,
             enabled: !app.composer().text().trim().is_empty(),
             size: area.size(),
         },
@@ -1543,7 +1593,7 @@ fn render_composer(app: &mut BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, t
     );
     drop(panel);
     *app.composer_state_mut() = state.into_inner();
-    let inner = composer_content_area(area, theme);
+    let inner = editor_rect(&layout, area);
     app.set_composer_content_area(inner);
     let exclusion =
         super::composer_submit::trailing_exclusion(area.size(), theme.composer.controls);
@@ -1567,7 +1617,7 @@ fn render_composer(app: &mut BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, t
                 .layer(1),
         );
     }
-    if !app.cursor_visible() {
+    if !focused || !app.cursor_visible() {
         frame.set_cursor(bmux_tui::geometry::Point::new(inner.x, inner.y), false);
     }
 }

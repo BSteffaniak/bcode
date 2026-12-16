@@ -367,3 +367,57 @@ fn a_status_message_too_long_for_the_line_is_shown_shortened_not_dropped() {
         );
     }
 }
+
+#[test]
+fn popover_preserves_transcript_and_pinned_monitor_docks_above_other_controls() {
+    let app = app_with(|_| {});
+    for (width, height) in [(2, 24), (80, 6), (40, 16), (120, 30), (200, 60)] {
+        let base = frame_layout(&app, Rect::new(2, 3, width, height)).unwrap();
+        let (normal, dock) = base.with_bottom_dock(2);
+        let mut floating = normal;
+        floating.place_monitor(false);
+        let mut pinned = normal;
+        pinned.place_monitor(true);
+        assert_eq!(floating.body, normal.body);
+        assert!(!pinned.monitor_overlays_body());
+        if width < 3 || normal.body.height < 4 {
+            assert!(floating.monitor.is_empty() && pinned.monitor.is_empty());
+            continue;
+        }
+        assert!(floating.monitor_overlays_body());
+        assert_eq!(floating.monitor.bottom(), dock.y);
+        assert_eq!(pinned.monitor.bottom(), dock.y);
+        assert_eq!(pinned.body.bottom(), pinned.monitor.y);
+        assert_eq!(pinned.monitor.width, normal.body.width);
+        assert!(pinned.body.height > 0);
+    }
+    drop(app);
+}
+
+#[test]
+fn focused_monitor_hides_composer_cursor_and_occludes_only_covered_hits() {
+    let mut app = app_with(|_| {});
+    app.open_child_panel();
+    app.wake_cursor();
+    let area = Rect::new(0, 0, 100, 30);
+    let layout = prepare_frame(&mut app, area).unwrap();
+    assert!(layout.monitor_overlays_body());
+    let mut buffer = Buffer::empty(area);
+    let mut frame = Frame::new(&mut buffer);
+    let mut paint = PaintCx::new(&mut frame);
+    paint.push_hit(HitRegion::new("behind", layout.body));
+    render_prepared_damage_with(&mut app, &mut paint, layout, FrameChrome::default(), |_| {
+        true
+    });
+    assert_eq!(layout.composer_content, app.composer_content_area());
+    assert!(!frame.cursor().is_some_and(|cursor| cursor.visible));
+    let mut visible = frame
+        .hits()
+        .regions()
+        .iter()
+        .filter(|hit| hit.id.as_str() == "behind")
+        .peekable();
+    assert!(visible.peek().is_some());
+    assert!(visible.all(|hit| hit.area.intersection(layout.monitor).is_empty()));
+    drop(app);
+}
