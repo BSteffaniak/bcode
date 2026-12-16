@@ -1890,6 +1890,9 @@ pub enum SetModelError {
     /// An active skill requires retaining its model selection.
     #[error("skill {0} declares a required model; deactivate it before changing the session model")]
     SkillRequiredModelActive(String),
+    /// The selection names no provider and none can be resolved for it.
+    #[error("no model provider could be resolved for this model; select a provider explicitly")]
+    ProviderUnresolved,
     /// The selected external credential connection cannot be used with this model.
     #[error("{0}")]
     ExternalConnection(bcode_provider_auth_models::external::ExternalAuthError),
@@ -1950,6 +1953,36 @@ async fn check_model_override(
     Ok(())
 }
 
+/// The concrete provider a model selection records.
+///
+/// An explicitly requested provider is kept. A selection that names none (a model-only change)
+/// keeps the session's explicitly selected provider; otherwise the caller configuration's
+/// default provider applies, then the daemon's only model provider. `None` when none of these
+/// resolves.
+async fn selection_provider(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+    config: &bcode_config::BcodeConfig,
+    requested: Option<String>,
+) -> Option<String> {
+    if let Some(provider) = requested.as_deref().and_then(super::provider_to_selection) {
+        return Some(provider);
+    }
+    if let Ok(current) = state.sessions.current_runtime_selection(session_id).await
+        && current.model_selection_source.is_sticky()
+        && let Some(provider) = current
+            .provider_plugin_id
+            .as_deref()
+            .and_then(super::provider_to_selection)
+    {
+        return Some(provider);
+    }
+    config
+        .resolved_model_selection()
+        .provider_plugin_id
+        .or_else(|| super::model_provider_route(state, None).ok())
+}
+
 pub async fn set_model_checked(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
@@ -1964,8 +1997,12 @@ pub async fn set_model_checked(
         expected_revision,
     } = change;
     check_model_override(state, session_id, config).await?;
-    let provider = provider_plugin_id.unwrap_or_else(|| "<auto>".to_owned());
-    let selected_provider = super::provider_to_selection(&provider);
+    // The binding always names the concrete provider its turns run on, so turn verification,
+    // restoration and binding refresh never have to re-resolve an automatic provider.
+    let provider = selection_provider(state, session_id, config, provider_plugin_id)
+        .await
+        .ok_or(SetModelError::ProviderUnresolved)?;
+    let selected_provider = Some(provider.clone());
     let selected_model = super::model_to_selection(&model_id);
     // Validate the connection before recording anything, so a rejected selection changes nothing.
     let connection_context = match (&external_auth_binding, &selected_provider, &selected_model) {

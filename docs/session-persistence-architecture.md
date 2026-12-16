@@ -19,6 +19,13 @@ re-defaulted fields the configuration never set; a digest recorded by the earlie
 form still verifies a configuration this build serializes identically. A changed account,
 provider or model still requires reselection.
 
+A checked change always records a concrete provider. A selection that names none (a model-only
+change such as `/model NAME`) keeps the session's explicitly selected provider, else takes the
+caller configuration's default provider, else the daemon's only model provider, and is rejected
+when none resolves. The turn therefore verifies the same provider it runs on rather than
+re-resolving an automatic provider against configuration defaults. Bindings recorded with the
+automatic provider by earlier builds still require one reselection.
+
 A changed configuration alone is refreshed at submission admission. When an interactive
 submission's caller has an explicit effective configuration, the latest selection is an explicit
 user choice whose fingerprint no longer verifies, and the selection the submission would run is

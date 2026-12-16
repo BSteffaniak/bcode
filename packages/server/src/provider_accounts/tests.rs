@@ -1445,6 +1445,101 @@ async fn changed_or_unverifiable_selections_are_not_rebound() {
     );
 }
 
+/// Select `model` (and `provider`, when given) and return the provider the binding recorded.
+async fn select_recorded_provider(
+    state: &ServerState,
+    config: &bcode_config::BcodeConfig,
+    session_id: SessionId,
+    provider: Option<&str>,
+    model: &str,
+) -> String {
+    let expected_revision = state
+        .sessions
+        .session_model_revision(session_id)
+        .await
+        .unwrap();
+    let revision = crate::session_operations::set_model_checked(
+        state,
+        session_id,
+        config,
+        crate::session_operations::ModelChange {
+            provider_plugin_id: provider.map(str::to_owned),
+            model_id: model.to_owned(),
+            external_auth_binding: None,
+            account_reference: None,
+            expected_revision,
+        },
+    )
+    .await
+    .unwrap();
+    match state
+        .sessions
+        .session_events_range(session_id, revision, revision, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .kind
+    {
+        bcode_session_models::SessionEventKind::ModelChanged { provider, .. } => provider,
+        other => panic!("expected a model change, got {other:?}"),
+    }
+}
+
+/// A model-only selection with no configured default provider records the provider its turns run
+/// on, so the turn is authorized instead of asking for a reselect that records the same thing.
+#[tokio::test]
+async fn a_model_only_selection_binds_a_provider_its_turn_verifies() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    assert_eq!(config.resolved_model_selection().provider_plugin_id, None);
+    let sessions = bcode_session::SessionManager::default();
+    let session_id = sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    let state = std::sync::Arc::new(fixture_state(sessions, config.clone()));
+
+    // The daemon's only model provider is the one the turn runs on.
+    assert_eq!(
+        select_recorded_provider(&state, &config, session_id, None, "glm-5").await,
+        PROVIDER
+    );
+    let runtime = caller(&config);
+    let trigger = admit_from(
+        &state,
+        session_id,
+        Some(runtime.clone()),
+        bcode_session_models::TurnExecutionOptions::default(),
+    )
+    .await;
+    assert!(
+        turn_authorized(&state, session_id, Some(&runtime), &trigger)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // A model-only change keeps the provider the session explicitly selected.
+    assert_eq!(
+        select_recorded_provider(
+            &state,
+            &config,
+            session_id,
+            Some("bcode.other-provider"),
+            "glm-5"
+        )
+        .await,
+        "bcode.other-provider"
+    );
+    assert_eq!(
+        select_recorded_provider(&state, &config, session_id, None, "gpt-5").await,
+        "bcode.other-provider"
+    );
+    drop(state);
+}
+
 /// Descriptors written before accounts could be recorded still parse, without an account.
 #[test]
 fn descriptors_without_an_account_still_parse() {
