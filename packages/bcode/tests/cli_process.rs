@@ -2934,15 +2934,19 @@ interface_id = "test.unnamed/v1"
 [runtime]
 type = "native"
 abi_version = 5
-library = "deliberately-absent.dylib"
+library = "not-a-library.dylib"
 "#;
+
+const DISCOVERY_FIXTURE_LIBRARY: &str = "not-a-library.dylib";
 
 fn plugin_discovery_fixture(root: &std::path::Path) {
     plugin_discovery_fixture_with(root, DISCOVERY_FIXTURE_DECLARATION);
 }
 
 /// Install `declaration` under `test-plugins` as BMUX's packager lays out an
-/// installed backend, with a receipt naming a library that is deliberately absent.
+/// installed backend, with a library file that is no loadable library. The receipt's
+/// observed descriptor version and capabilities come from a real packaged fixture;
+/// its embedded metadata names this declaration.
 fn plugin_discovery_fixture_with(root: &std::path::Path, declaration: &str) {
     std::fs::write(
         root.join("bcode.toml"),
@@ -2952,6 +2956,7 @@ fn plugin_discovery_fixture_with(root: &std::path::Path, declaration: &str) {
     let directory = root.join(discovery_artifact_dir(declaration));
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join("plugin.toml"), declaration).unwrap();
+    std::fs::write(directory.join(DISCOVERY_FIXTURE_LIBRARY), b"not a library").unwrap();
     let receipt = serde_json::json!({
         "schema_version": 1,
         "plugin_id": "test.discovery",
@@ -2959,11 +2964,36 @@ fn plugin_discovery_fixture_with(root: &std::path::Path, declaration: &str) {
         "artifact_id": "discovery-fixture",
         "sha256": "0".repeat(64),
         "declaration_sha256": sha256_hex(declaration.as_bytes()),
-        "library": "deliberately-absent.dylib",
+        "library": DISCOVERY_FIXTURE_LIBRARY,
         "declaration": "plugin.toml",
-        "shared_descriptor": {},
+        "shared_descriptor": {
+            "version": packaged_descriptor()["version"],
+            "capabilities": packaged_descriptor()["capabilities"],
+            "metadata": {
+                "plugin_id": "test.discovery",
+                "version": "0.0.1",
+                "roles": ["backend"],
+                "required_capabilities": [],
+                "manifest_toml": declaration,
+            },
+        },
     });
     std::fs::write(directory.join("artifact.json"), receipt.to_string()).unwrap();
+}
+
+/// The descriptor (`version`, `capabilities`) BMUX's packager recorded for a real
+/// packaged backend fixture.
+fn packaged_descriptor() -> serde_json::Value {
+    let root =
+        fixture_plugin_root("BCODE_METRICS_BACKEND_PLUGIN_ROOT").join("bcode.metrics/backend");
+    let artifact = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("artifact.json").is_file())
+        .expect("installed metrics fixture");
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(artifact.join("artifact.json")).unwrap()).unwrap();
+    receipt["shared_descriptor"].clone()
 }
 
 /// The discovery fixture's artifact directory, relative to the fixture root.
@@ -3060,7 +3090,7 @@ fn plugin_services_exposes_manifest_metadata_without_loading_native_code() {
 }
 
 #[test]
-fn disabled_plugin_with_missing_library_does_not_break_local_operations() {
+fn disabled_plugin_with_unloadable_library_does_not_break_local_operations() {
     for command in ["list", "services", "check", "publish"] {
         let mut args = vec!["plugin", command, "--root", "test-plugins", "--json"];
         if command == "publish" {
@@ -3127,7 +3157,7 @@ fn disabled_plugin_cannot_be_invoked_by_id_or_interface() {
 }
 
 #[test]
-fn plugin_execution_rejects_missing_native_library_without_success_output() {
+fn plugin_execution_rejects_unloadable_native_library_without_success_output() {
     for operation in [
         vec!["check"],
         vec!["invoke", "test.discovery", "test.named/v1", "run"],
@@ -3153,7 +3183,7 @@ fn plugin_execution_rejects_missing_native_library_without_success_output() {
                 stderr.starts_with("error: plugin error: failed to load native library"),
                 "{args:?}: {stderr}"
             );
-            assert!(stderr.contains("deliberately-absent.dylib"), "{stderr}");
+            assert!(stderr.contains(DISCOVERY_FIXTURE_LIBRARY), "{stderr}");
             assert!(!stderr.contains("panicked"), "{stderr}");
         }
     }

@@ -67,6 +67,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import runpy
 import select
 import signal
 import struct
@@ -630,24 +631,15 @@ def run_restart(command, env, work, steps, probe, timeout, exit_code=0, daemon=N
 
 
 def install_fake_provider(plugins, library):
-    """Install the fake provider into a discovery root as BMUX's packager lays out a
-    backend: its declaration and a receipt naming the library, linked rather than
-    copied so the admitted file is the one loaded. A missing library stays missing."""
-    declaration = (Path(__file__).resolve().parent.parent
-                   / "plugins/fake-provider-plugin/bcode-plugin.toml").read_bytes()
-    library_digest = (hashlib.sha256(library.read_bytes()).hexdigest()
-                      if library.is_file() else "0" * 64)
-    declaration_digest = hashlib.sha256(declaration).hexdigest()
-    artifact = plugins / "bcode.fake-provider" / "backend" / f"{library_digest}-{declaration_digest}"
-    artifact.mkdir(parents=True)
-    (artifact / "plugin.toml").write_bytes(declaration)
-    if library.is_file():
-        (artifact / library.name).symlink_to(library)
-    receipt = {"schema_version": 1, "plugin_id": "bcode.fake-provider", "component": "backend",
-               "artifact_id": "continuous-pty", "sha256": library_digest,
-               "declaration_sha256": declaration_digest, "library": library.name,
-               "declaration": "plugin.toml", "shared_descriptor": {}}
-    (artifact / "artifact.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    """Install the admitted fake-provider library into a discovery root through BMUX's
+    packager (`install`), which publishes it with the declaration it embeds and the
+    receipt Bcode's discovery reads. A missing library (the offline self-test) installs
+    nothing: such a run never loads the provider."""
+    if not library.is_file():
+        return
+    root = Path(__file__).resolve().parent.parent
+    packager = runpy.run_path(str(root / "scripts/package-plugin.py"))["shared_packager"]()
+    runpy.run_path(str(packager))["install"](library, plugins, "backend", "continuous-pty")
 
 
 def isolated_fixture(work, library, model, fixture="fake"):

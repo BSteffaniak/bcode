@@ -280,7 +280,11 @@ impl SharedNative {
         let entered = reactor.enter();
         // SAFETY: Product native loading is explicitly trusted, as with the prior loader.
         let artifact = unsafe { bmux_plugin::NativePluginLoader::load_definition_artifact(path) }
-            .map_err(|_| error(&manifest.id, "shared_native_load"));
+            .map_err(|failure| PluginLoadError::NativeLibraryLoad {
+                plugin_id: manifest.id.clone(),
+                path: path.to_path_buf(),
+                details: failure.to_string(),
+            });
         drop(entered);
         let artifact = artifact?;
         if artifact.metadata().plugin_id != manifest.id {

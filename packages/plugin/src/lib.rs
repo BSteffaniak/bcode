@@ -6,7 +6,6 @@
 mod diagnostics;
 mod event_credit;
 pub mod harness;
-mod installed;
 pub mod interaction_controller;
 mod invocation_callbacks;
 mod json_service;
@@ -38,7 +37,7 @@ pub use bcode_plugin_sdk::{ServiceError, ServiceResponse};
 pub use bcode_provider_auth_models::{
     AuthContractError, AuthMethodContribution, AuthProviderContribution,
 };
-pub use installed::ARTIFACT_RECEIPT_FILE;
+pub use bmux_plugin::ARTIFACT_RECEIPT_FILE;
 pub use json_service::{JsonServiceCall, JsonServiceSchemas};
 pub use preload::{check_manifest_before_load, check_registered_plugin_before_load};
 pub use presentation::{PluginPresentationDeclaration, PluginToolPresentationMetadata};
@@ -1873,8 +1872,14 @@ pub enum PluginLoadError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     /// An installed artifact under a discovery root is malformed or ambiguous.
-    #[error("invalid installed plugin artifact {path}: {message}")]
-    InstalledArtifact { path: PathBuf, message: String },
+    #[error("invalid installed plugin artifact: {0}")]
+    InstalledArtifact(#[from] bmux_plugin::InstalledArtifactError),
+    /// An installed artifact's declaration is not a Bcode plugin manifest.
+    #[error("invalid installed plugin declaration {path}: {source}")]
+    InstalledDeclaration {
+        path: PathBuf,
+        source: Box<toml::de::Error>,
+    },
     #[error("failed to parse manifest {path}: {source}")]
     ManifestParse {
         path: PathBuf,
@@ -1903,6 +1908,16 @@ pub enum PluginLoadError {
     },
     #[error("plugin '{plugin_id}' secret resolution failed: {message}")]
     SecretResolution { plugin_id: String, message: String },
+    /// The native library could not be loaded as a plugin artifact.
+    #[error("failed to load native library {path}: plugin '{plugin_id}': {details}")]
+    NativeLibraryLoad {
+        /// Plugin whose library failed to load.
+        plugin_id: String,
+        /// Resolved library path.
+        path: PathBuf,
+        /// The loader's reason.
+        details: String,
+    },
     /// The resolved native library file does not exist.
     #[error(
         "failed to load native library {path}: plugin '{plugin_id}' library file does not exist"
@@ -2078,7 +2093,8 @@ pub fn discover_plugins() -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
 }
 
 /// Discover the backend artifacts BMUX's packager installed in each root
-/// (`<root>/<plugin id>/backend/<digests>/`, see [`ARTIFACT_RECEIPT_FILE`]).
+/// (`<root>/<plugin id>/backend/<digests>/`, see [`ARTIFACT_RECEIPT_FILE`]), read by
+/// BMUX's [`bmux_plugin::discover_installed_components`].
 ///
 /// # Errors
 ///
@@ -2089,7 +2105,23 @@ pub fn discover_plugins_in_roots(
 ) -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
     let mut plugins = Vec::new();
     for root in roots {
-        installed::discover_installed_plugins(root, &mut plugins)?;
+        let installed = bmux_plugin::discover_installed_components(
+            root,
+            bmux_plugin_sdk::definition::ComponentRole::Backend,
+        )?;
+        for artifact in installed.into_values() {
+            let manifest = toml::from_str(&artifact.declaration).map_err(|source| {
+                PluginLoadError::InstalledDeclaration {
+                    path: artifact.declaration_path.clone(),
+                    source: Box::new(source),
+                }
+            })?;
+            plugins.push(RegisteredPlugin {
+                manifest_path: artifact.declaration_path,
+                manifest,
+                library_path: Some(artifact.library_path),
+            });
+        }
     }
     Ok(plugins)
 }

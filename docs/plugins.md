@@ -51,7 +51,7 @@ $XDG_CONFIG_HOME/bcode/plugins
 <directory-containing-bcode>/plugins
 ```
 
-A discovery root holds plugins as BMUX's packager installs them (`package-plugin.py --install-root`, `scripts/install-bundled-plugins.py` or `scripts/stage-plugin.py`): `<plugin id>/backend/<library digest>-<declaration digest>/` with the library, the `plugin.toml` declaration it embeds, and the `artifact.json` receipt naming the library. A plugin crate's `bcode-plugin.toml` is its source declaration, not an installed plugin.
+A discovery root holds plugins as BMUX's packager installs them (`package-plugin.py --install-root`, `scripts/install-bundled-plugins.py` or `scripts/stage-plugin.py`): `<plugin id>/backend/<library digest>-<declaration digest>/` with the library, the `plugin.toml` declaration it embeds, and the `artifact.json` receipt naming the library. Bcode reads it with BMUX's `bmux_plugin::discover_installed_components`, which also checks the receipt's recorded descriptor against the declaration and refuses a missing or linked library. A plugin crate's `bcode-plugin.toml` is its source declaration, not an installed plugin.
 
 Inspect available plugins and services with:
 
