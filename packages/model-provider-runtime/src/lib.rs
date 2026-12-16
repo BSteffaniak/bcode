@@ -2189,7 +2189,6 @@ pub fn run_turn_in_process(
         transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
     };
     let response = invoke(context);
-    drop(sink);
     if let Some(error) = response.error {
         return Err(format!("{}: {}", error.code, error.message));
     }
