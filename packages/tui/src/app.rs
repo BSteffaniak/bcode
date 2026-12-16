@@ -1178,32 +1178,70 @@ impl BmuxApp {
 
     /// Open the child monitor with keyboard focus, retaining its loaded state.
     pub const fn open_child_panel(&mut self) {
-        self.child_panel = ChildPanelPresentation::Monitor;
-    }
-
-    /// Toggle monitor visibility with explicitly requested keyboard focus.
-    pub const fn toggle_child_panel(&mut self) {
-        self.child_panel = if self.child_panel_focused() {
-            ChildPanelPresentation::Hidden
-        } else {
-            ChildPanelPresentation::Monitor
+        self.child_panel = ChildPanelPresentation::Monitor {
+            pinned: self.monitor_pinned(),
+            searching: false,
         };
     }
 
-    /// Release monitor keys without hiding its live overview.
+    /// Refocus a visible panel, or explicitly close a focused one.
+    pub const fn toggle_child_panel(&mut self) {
+        if self.child_panel_focused() {
+            self.child_panel = ChildPanelPresentation::Hidden;
+        } else {
+            self.open_child_panel();
+        }
+    }
+
+    /// Return to the composer, leaving only a pinned overview visible.
     pub const fn release_child_panel_focus(&mut self) {
-        if self.child_panel_open() {
-            self.child_panel = ChildPanelPresentation::Composer;
+        self.child_panel = if self.monitor_pinned() {
+            ChildPanelPresentation::Pinned
+        } else {
+            ChildPanelPresentation::Hidden
+        };
+    }
+
+    /// Whether the monitor remains visible while the composer owns input.
+    #[must_use]
+    pub const fn monitor_pinned(&self) -> bool {
+        matches!(
+            self.child_panel,
+            ChildPanelPresentation::Pinned | ChildPanelPresentation::Monitor { pinned: true, .. }
+        )
+    }
+
+    /// Whether monitor input edits the filter rather than navigating.
+    #[must_use]
+    pub const fn monitor_searching(&self) -> bool {
+        matches!(
+            self.child_panel,
+            ChildPanelPresentation::Monitor {
+                searching: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) const fn monitor_toggle_pin(&mut self) {
+        if let ChildPanelPresentation::Monitor { pinned, .. } = &mut self.child_panel {
+            *pinned = !*pinned;
+        }
+    }
+
+    pub(crate) const fn monitor_set_searching(&mut self, active: bool) {
+        if let ChildPanelPresentation::Monitor { searching, .. } = &mut self.child_panel {
+            *searching = active;
         }
     }
 
     /// Whether explicit monitor navigation owns keys.
     #[must_use]
     pub const fn child_panel_focused(&self) -> bool {
-        matches!(self.child_panel, ChildPanelPresentation::Monitor)
+        matches!(self.child_panel, ChildPanelPresentation::Monitor { .. })
     }
 
-    /// Whether the local monitor accepts explicit navigation keys.
+    /// Whether the monitor is visible, including a pinned overview.
     #[must_use]
     pub const fn child_panel_open(&self) -> bool {
         !matches!(self.child_panel, ChildPanelPresentation::Hidden)
@@ -1473,6 +1511,8 @@ impl BmuxApp {
             }
         }
         MonitorContext {
+            pinned: self.monitor_pinned(),
+            searching: self.monitor_searching(),
             current_session: self.session_id,
             descendant_badges: badges,
             waiting: self.attention.sessions(),
@@ -1671,19 +1711,40 @@ impl BmuxApp {
     }
 
     fn child_panel_focus_hint(&self) -> String {
-        if self.child_panel_focused() {
+        let hint = |action| self.shortcut_hint("monitor", action);
+        if self.monitor_searching() {
             format!(
-                "MONITOR FOCUS · {} select {} open {} expand {} parent {} more · {} composer",
-                self.shortcut_hint("monitor", "tui.control.down"),
-                self.shortcut_hint("monitor", "tui.control.submit"),
-                self.shortcut_hint("monitor", "tui.control.right"),
-                self.shortcut_hint("monitor", "tui.control.left"),
-                self.shortcut_hint("monitor", "tui.monitor.nextPage"),
-                self.shortcut_hint("monitor", "tui.control.cancel")
+                "SEARCH · {} done · {} composer · /{}",
+                hint("tui.control.submit"),
+                hint("tui.control.cancel"),
+                self.monitor_filter()
+            )
+        } else if self.child_panel_focused() {
+            format!(
+                "MONITOR FOCUS · {} composer · {} {} · {} search · {} tree · {} filter · {} attention · {} refresh · {}–{} groups · {} select {} open {} expand {} parent {} more",
+                hint("tui.control.cancel"),
+                hint("tui.monitor.pin"),
+                if self.monitor_pinned() {
+                    "unpin"
+                } else {
+                    "pin"
+                },
+                hint("tui.monitor.search"),
+                hint("tui.monitor.tree"),
+                hint("tui.monitor.filter"),
+                hint("tui.monitor.nextAttention"),
+                hint("tui.monitor.refresh"),
+                hint("tui.monitor.group1"),
+                hint("tui.monitor.group9"),
+                hint("tui.control.down"),
+                hint("tui.control.submit"),
+                hint("tui.control.right"),
+                hint("tui.control.left"),
+                hint("tui.monitor.nextPage")
             )
         } else {
             format!(
-                "COMPOSER FOCUS · click selects · {} focus",
+                "COMPOSER FOCUS · {} focus · click selects",
                 self.shortcut_hint("chat", "tui.monitor.toggle")
             )
         }
@@ -7116,8 +7177,8 @@ mod tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildPanelPresentation {
     Hidden,
-    Composer,
-    Monitor,
+    Pinned,
+    Monitor { pinned: bool, searching: bool },
 }
 
 #[cfg(test)]

@@ -232,6 +232,10 @@ impl MonitorHit {
 /// Supplemental observation chrome, kept separate for row-constructor compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MonitorContext {
+    /// Remains visible when focus returns to the composer.
+    pub pinned: bool,
+    /// Keyboard and paste input edit the monitor filter.
+    pub searching: bool,
     /// Attached session marked as the current parent/root.
     pub current_session: Option<SessionId>,
     /// Bounded known-descendant badges; never complete subtree totals.

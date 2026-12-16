@@ -678,10 +678,75 @@ fn register_model_actions(
 
     Ok(())
 }
+
+fn register_monitor_keys(
+    registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
+) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
+    use bcode_plugin_sdk::tui::keymap::KeymapAction;
+    for number in 1..=9 {
+        registry.register(KeymapAction {
+            id: format!("tui.monitor.group{number}"),
+            scope: "monitor".into(),
+            description: format!("Toggle monitor group {number}"),
+            defaults: vec![number.to_string()],
+        })?;
+    }
+
+    for (scope, id, description, defaults) in [
+        (
+            "monitor",
+            "tui.monitor.pin",
+            "Pin or unpin monitor",
+            vec!["p"],
+        ),
+        ("monitor", "tui.monitor.search", "Search monitor", vec!["/"]),
+        (
+            "monitor",
+            "tui.monitor.backspace",
+            "Delete search character",
+            vec!["backspace"],
+        ),
+        ("monitor", "tui.monitor.tree", "Toggle tree view", vec!["t"]),
+        (
+            "monitor",
+            "tui.monitor.filter",
+            "Cycle monitor filter",
+            vec!["f"],
+        ),
+        (
+            "monitor",
+            "tui.monitor.nextAttention",
+            "Next session needing attention",
+            vec!["n"],
+        ),
+        (
+            "monitor",
+            "tui.monitor.refresh",
+            "Refresh monitor",
+            vec!["r"],
+        ),
+        (
+            "monitor",
+            "tui.monitor.nextPage",
+            "Load next child page",
+            vec!["alt+n"],
+        ),
+    ] {
+        registry.register(KeymapAction {
+            id: id.into(),
+            scope: scope.into(),
+            description: description.into(),
+            defaults: defaults.into_iter().map(str::to_owned).collect(),
+        })?;
+    }
+    Ok(())
+}
+
 fn register_monitor_actions(
     registry: &mut bcode_plugin_sdk::tui::keymap::KeymapRegistry,
 ) -> Result<(), bcode_plugin_sdk::tui::keymap::KeymapError> {
     use bcode_plugin_sdk::tui::keymap::KeymapAction;
+    register_monitor_keys(registry)?;
     for (scope, id, description, defaults) in [
         ("chat", "tui.session.search", "Session Search Open", vec![]),
         (
@@ -731,12 +796,6 @@ fn register_monitor_actions(
             super::attention::OPEN_INBOX_ACTION,
             "Open the inbox",
             vec!["alt+i"],
-        ),
-        (
-            "monitor",
-            "tui.monitor.nextPage",
-            "Load next child page",
-            vec!["alt+n"],
         ),
     ] {
         registry.register(KeymapAction {

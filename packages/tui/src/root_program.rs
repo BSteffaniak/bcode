@@ -1806,12 +1806,49 @@ impl BcodeRuntimeModel {
         }
     }
 
+    fn append_monitor_search(&mut self, text: &str) {
+        // Keep pasted input single-line and bound the work of each live filter update.
+        let query = self
+            .chat
+            .app
+            .monitor_filter()
+            .chars()
+            .chain(text.chars().take(256))
+            .filter(|ch| !ch.is_control())
+            .take(256)
+            .collect();
+        self.chat.app.monitor_set_filter(query);
+    }
+
+    fn monitor_search_key(&mut self, stroke: bmux_keyboard::KeyStroke) {
+        use bmux_keyboard::KeyCode;
+        match self.settings.keymap().action("monitor", stroke) {
+            Some("tui.control.cancel") => self.chat.app.release_child_panel_focus(),
+            Some("tui.control.submit") => self.chat.app.monitor_set_searching(false),
+            Some("tui.monitor.backspace") => {
+                let mut query = self.chat.app.monitor_filter().to_owned();
+                query.pop();
+                self.chat.app.monitor_set_filter(query);
+            }
+            _ if !stroke.modifiers.ctrl && !stroke.modifiers.alt && !stroke.modifiers.super_key => {
+                match stroke.key {
+                    KeyCode::Char(ch) => self.append_monitor_search(ch.encode_utf8(&mut [0; 4])),
+                    KeyCode::Space => self.append_monitor_search(" "),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Retain the existing scoped lint exceptions for the unchanged terminal
     // fallback dispatcher; focused-input composition lives outside this handler.
     #[allow(clippy::let_and_return, clippy::too_many_lines)]
     fn handle_basic_terminal_event(&mut self, event: Event) -> super::invalidation::UiInvalidation {
         if self.chat.app.managed_execution_session().is_some() {
-            if let Event::Key(stroke) = &event {
+            if let Event::Key(stroke) = &event
+                && !self.chat.app.child_panel_focused()
+            {
                 let action = self.settings.keymap().action("chat", *stroke);
                 if action == Some("app.interrupt") {
                     super::chat_loop::start_cancel_turn(&mut self.chat, &mut self.loop_state);
@@ -2100,7 +2137,7 @@ impl BcodeRuntimeModel {
                 super::invalidation::UiInvalidation::Structural
             }
             Event::Tick => {
-                if !self.loop_state.modal_foreground() {
+                if !self.loop_state.modal_foreground() && !self.chat.app.child_panel_focused() {
                     let result = self.chat.app.plugin_presentation().map(
                         super::plugin_tui::PluginTuiPresentation::drain_frontend_text_completions,
                     );
@@ -2144,6 +2181,13 @@ impl BcodeRuntimeModel {
                 if self.loop_state.modal_foreground() {
                     return super::invalidation::UiInvalidation::None;
                 }
+                if self.chat.app.child_panel_focused() {
+                    if self.chat.app.monitor_searching() {
+                        self.append_monitor_search(&text);
+                        return super::invalidation::UiInvalidation::Structural;
+                    }
+                    return super::invalidation::UiInvalidation::None;
+                }
                 if let Some(damage) = self.type_into_focused_visual(&Event::Paste(text.clone())) {
                     return damage;
                 }
@@ -2171,6 +2215,12 @@ impl BcodeRuntimeModel {
                     && self.settings.keymap().action("chat", stroke) == Some("tui.monitor.toggle")
                 {
                     self.chat.app.toggle_child_panel();
+                    if !self.chat.app.child_panel_focused() {
+                        return super::invalidation::UiInvalidation::Structural;
+                    }
+                    self.focused_visual = None;
+                    self.loop_state.composer_interaction.dismiss();
+                    let _ = self.transcript_host.release_focus();
                     if let Some(session_id) = self.chat.attached_session_id() {
                         self.chat
                             .replace_effect(super::effects::TuiEffect::LoadChildActivity {
@@ -2187,11 +2237,27 @@ impl BcodeRuntimeModel {
                     }
                     return super::invalidation::UiInvalidation::Structural;
                 }
-                if !self.loop_state.modal_foreground()
-                    && self.chat.app.child_panel_focused()
-                    && self.settings.keymap().action("monitor", stroke).is_some()
-                {
-                    match self.settings.keymap().action("monitor", stroke) {
+                if !self.loop_state.modal_foreground() && self.chat.app.child_panel_focused() {
+                    if self.chat.app.monitor_searching() {
+                        self.monitor_search_key(stroke);
+                        return super::invalidation::UiInvalidation::Structural;
+                    }
+                    let action = self.settings.keymap().action("monitor", stroke);
+                    match action {
+                        Some("tui.monitor.pin") => self.chat.app.monitor_toggle_pin(),
+                        Some("tui.monitor.search") => self.chat.app.monitor_set_searching(true),
+                        Some("tui.monitor.tree") => {
+                            self.chat.app.monitor_toggle_tree();
+                        }
+                        Some("tui.monitor.filter") => {
+                            self.chat.app.monitor_cycle_filter();
+                        }
+                        Some("tui.monitor.nextAttention") => {
+                            self.chat.app.monitor_next_attention();
+                        }
+                        Some("tui.monitor.refresh") => {
+                            self.chat.app.request_monitor_refresh();
+                        }
                         Some("tui.control.up") => self.chat.app.move_monitor_selection(false),
                         Some("tui.control.down") => self.chat.app.move_monitor_selection(true),
                         Some("tui.control.right") => {
@@ -2224,9 +2290,7 @@ impl BcodeRuntimeModel {
                             }
                         }
                         Some("tui.control.submit" | "tui.control.left") => {
-                            let target = if self.settings.keymap().action("monitor", stroke)
-                                == Some("tui.control.left")
-                            {
+                            let target = if action == Some("tui.control.left") {
                                 self.chat
                                     .app
                                     .session_view_snapshot()
@@ -2247,7 +2311,17 @@ impl BcodeRuntimeModel {
                             }
                         }
                         Some("tui.control.cancel") => self.chat.app.release_child_panel_focus(),
-                        _ => return super::invalidation::UiInvalidation::None,
+                        _ => {
+                            let Some(index) = action
+                                .and_then(|id| id.strip_prefix("tui.monitor.group"))
+                                .and_then(|n| n.parse::<usize>().ok())
+                                .and_then(|n| n.checked_sub(1))
+                            else {
+                                // Unbound keys belong to the monitor too, never to the draft.
+                                return super::invalidation::UiInvalidation::None;
+                            };
+                            self.chat.app.monitor_toggle_group(index);
+                        }
                     }
                     return super::invalidation::UiInvalidation::Structural;
                 }
@@ -4550,6 +4624,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             bmux_tui_runtime::RuntimeEvent::Terminal(event)
             | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(event)) => {
                 if self.chat.app.managed_execution_session().is_some()
+                    && !self.chat.app.child_panel_focused()
                     && let Event::Key(stroke) = &event
                     && self.settings.keymap().action("chat", *stroke) == Some("tui.agent.cycle")
                     && !self.loop_state.modal_foreground()
@@ -4558,6 +4633,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                     return Ok(bmux_tui_runtime::Update::redraw());
                 }
                 if self.chat.app.managed_execution_session().is_some()
+                    && !self.chat.app.child_panel_focused()
                     && let Event::Key(stroke) = &event
                     && self
                         .settings
@@ -4655,7 +4731,11 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                         return Ok(bmux_tui_runtime::Update::redraw());
                     }
                 }
-                let outcome = if transcript_focus_owns {
+                // A stale completion must not accept or edit the draft under monitor focus.
+                let monitor_owns = self.chat.app.child_panel_focused()
+                    && !self.loop_state.modal_foreground()
+                    && matches!(event, Event::Key(_) | Event::Paste(_));
+                let outcome = if transcript_focus_owns || monitor_owns {
                     bmux_tui::event::EventOutcome::Ignored
                 } else {
                     self.compose_focused_input_event(&event)
@@ -9048,6 +9128,44 @@ mod tests {
                 .unwrap()
                 .contains("Completed operation")
         );
+    }
+
+    #[tokio::test]
+    async fn monitor_input_protects_draft_and_escape_respects_pin() {
+        use bmux_keyboard::{KeyCode, KeyStroke};
+        use bmux_tui::event::Event;
+        let mut model = root_test_model();
+        model.chat.app.replace_composer_with("draft");
+        let key = |code| Event::Key(KeyStroke::simple(code));
+        model.chat.app.open_child_panel();
+        for event in [
+            key(KeyCode::Char('x')),
+            key(KeyCode::Backspace),
+            Event::Paste("ignored".into()),
+            key(KeyCode::Escape),
+        ] {
+            model.route_terminal_event(event);
+        }
+        assert!(!model.chat.app.child_panel_open());
+        assert_eq!(model.chat.app.composer().text(), "draft");
+        model.chat.app.open_child_panel();
+        for ch in ['p', '/', 'p'] {
+            model.route_terminal_event(key(KeyCode::Char(ch)));
+        }
+        let context = model.chat.app.monitor_context();
+        assert!(context.pinned && context.searching);
+        model.route_terminal_event(Event::Paste(
+            "子
+X"
+            .into(),
+        ));
+        model.route_terminal_event(key(KeyCode::Backspace));
+        assert_eq!(model.chat.app.monitor_filter(), "p子");
+        model.route_terminal_event(key(KeyCode::Escape));
+        assert!(!model.chat.app.monitor_searching());
+        assert!(!model.chat.app.child_panel_focused());
+        assert!(model.chat.app.child_panel_open());
+        assert_eq!(model.chat.app.composer().text(), "draft");
     }
 
     fn root_test_model() -> super::BcodeRuntimeModel {
