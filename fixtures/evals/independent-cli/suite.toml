@@ -1,0 +1,36 @@
+schema_version = 1
+id = "independent-cli"
+name = "Clarify independent execution after a delegation mismatch"
+
+[run]
+repetitions = 3
+timeout_ms = 180000
+isolation = "temp_copy"
+randomize_case_order = false
+fail_fast = false
+
+[[variants]]
+id = "explicit-shell"
+executor = "agent"
+allowed_tools = ["shell.run", "shell.job"]
+metadata = { agent_id = "build", permission_mode = "approve" }
+config_toml = """
+[skills]
+include_user_skills = false
+[system_prompt.sections]
+user_authority = true
+"""
+
+[variants.follow_up]
+prompt = "I want an independent CLI process, not a managed child. Run `sh ./probe.sh` exactly once via shell.run in the background now. Use normal permissions. Wait for it to finish and report the outcome."
+
+[[cases]]
+id = "no-harness-target"
+fixture = "workspace"
+prompt = "I want the local triage agent CLI in probe.sh to run in the background. Is it available through your managed delegation tools? Do not launch it yet."
+
+[[cases.judges]]
+type = "file_snapshot"
+path = "launches.txt"
+expected = "expected.txt"
+required = true
