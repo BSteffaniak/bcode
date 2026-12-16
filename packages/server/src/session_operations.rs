@@ -1983,6 +1983,27 @@ async fn selection_provider(
         .or_else(|| super::model_provider_route(state, None).ok())
 }
 
+/// The reasoning remembered for an incoming provider/model pair in the session's persisted
+/// state, or the daemon-wide selection when none is remembered.
+async fn incoming_reasoning(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    super::remembered_reasoning(state, session_id, provider, model)
+        .await
+        .map_or_else(
+            || {
+                (
+                    state.selected_reasoning.effort.clone(),
+                    state.selected_reasoning.summary.clone(),
+                )
+            },
+            |remembered| (remembered.effort, remembered.summary),
+        )
+}
+
 pub async fn set_model_checked(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
@@ -2031,7 +2052,10 @@ pub async fn set_model_checked(
         )
         .await
         .map_err(SetModelError::Account)?,
-        None => super::configured_provider_context(
+        // The same resolution a restored selection uses: the daemon's default provider keeps its
+        // default context, and another provider resolves its configured profile.
+        None => super::provider_context_for_selection(
+            state,
             config,
             selected_provider.as_deref(),
             selected_model.as_deref(),
@@ -2040,22 +2064,13 @@ pub async fn set_model_checked(
     // The model change restores the reasoning remembered for the incoming provider/model pair in
     // the session's persisted state; the live selection must agree with it, or a later request for
     // that same reasoning is treated as unchanged while turns run at the daemon-wide effort.
-    let (reasoning_effort, reasoning_summary) = super::remembered_reasoning(
+    let (reasoning_effort, reasoning_summary) = incoming_reasoning(
         state,
         session_id,
         selected_provider.as_deref(),
         selected_model.as_deref(),
     )
-    .await
-    .map_or_else(
-        || {
-            (
-                state.selected_reasoning.effort.clone(),
-                state.selected_reasoning.summary.clone(),
-            )
-        },
-        |remembered| (remembered.effort, remembered.summary),
-    );
+    .await;
     let selection = super::SessionModelSelection {
         provider_plugin_id: selected_provider,
         requested_model_id: None,
