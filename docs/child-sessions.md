@@ -36,7 +36,7 @@ Press `Esc` to return to the composer without changing your draft. The monitor h
 unless you pin it with `p`. Press `p` again to unpin it.
 
 The default **Activity** view groups sessions by status: **Attention**, **Running**,
-**Queued**, **Failed**, and **Idle / unavailable**. The last two groups start collapsed.
+**Queued**, **Failed**, **Idle**, and **Unavailable**. Only Idle and Unavailable start collapsed.
 Rows show the session title first. Unavailable activity means the monitor lacks a
 reliable observation, not that the session is idle.
 

@@ -1656,35 +1656,54 @@ impl BmuxApp {
     /// Loaded known-descendant activity for monitor chrome, never complete subtree totals.
     #[must_use]
     pub fn monitor_context(&self) -> super::monitor_presentation::MonitorContext {
-        use super::monitor_presentation::{MonitorContext, MonitorDescendantBadge};
+        self.context_for(self.monitor_tree(), true)
+    }
+
+    pub(crate) fn monitor_frame(
+        &self,
+    ) -> (
+        super::monitor_presentation::MonitorPresentation,
+        super::monitor_presentation::MonitorContext,
+    ) {
         let tree = self.monitor_tree();
-        let observations = &tree.observations;
-        let parents: BTreeMap<_, _> = self
-            .child_summaries
-            .iter()
-            .map(|summary| (summary.id, summary.parent_id))
-            .collect();
+        (
+            self.presentation_for(&tree),
+            self.context_for(tree, self.monitor.tree),
+        )
+    }
+
+    fn context_for(
+        &self,
+        tree: monitor::Projection<'_>,
+        descendants: bool,
+    ) -> super::monitor_presentation::MonitorContext {
+        use super::monitor_presentation::{MonitorContext, MonitorDescendantBadge};
         let mut badges: BTreeMap<SessionId, MonitorDescendantBadge> = BTreeMap::new();
-        for (activity, _) in observations.values() {
-            let mut parent = activity.parent_id;
-            let mut visited = BTreeSet::from([activity.session_id]);
-            // Follow only loaded, verified relationship links; cycles and gaps stop traversal.
-            for _ in 0..self.child_summaries.len() {
-                let Some(id) = parent else {
-                    break;
-                };
-                if !visited.insert(id) {
-                    break;
+        if descendants {
+            let parents: BTreeMap<_, _> = self
+                .child_summaries
+                .iter()
+                .map(|s| (s.id, s.parent_id))
+                .collect();
+            for (&child, &parent) in &parents {
+                let active = tree.observations.get(&child).is_some_and(|(activity, _)| {
+                    bcode_session_view::child_activity::has_active_evidence(activity)
+                });
+                let attention = tree.needs_attention(child);
+                if !active && !attention && !tree.observations.contains_key(&child) {
+                    continue;
                 }
-                let Some(next_parent) = parents.get(&id) else {
-                    break;
-                };
-                let badge = badges.entry(id).or_default();
-                badge.active += usize::from(
-                    bcode_session_view::child_activity::has_active_evidence(activity),
-                );
-                badge.attention += usize::from(tree.needs_attention(activity.session_id));
-                parent = *next_parent;
+                let mut next = parent;
+                let mut visited = BTreeSet::from([child]);
+                while let Some(id) = next
+                    && visited.insert(id)
+                    && let Some(&ancestor) = parents.get(&id)
+                {
+                    let badge = badges.entry(id).or_default();
+                    badge.active += usize::from(active);
+                    badge.attention += usize::from(attention);
+                    next = ancestor;
+                }
             }
         }
         MonitorContext {
@@ -1702,8 +1721,14 @@ impl BmuxApp {
     /// Typed bounded terminal presentation, available to acceptance tests.
     #[must_use]
     pub fn monitor_presentation(&self) -> super::monitor_presentation::MonitorPresentation {
+        self.presentation_for(&self.monitor_tree())
+    }
+
+    fn presentation_for(
+        &self,
+        tree: &monitor::Projection<'_>,
+    ) -> super::monitor_presentation::MonitorPresentation {
         use super::monitor_presentation::{MonitorPresentation, MonitorRow};
-        let tree = self.monitor_tree();
         let observations = &tree.observations;
         let now = super::time_format::unix_time_millis(std::time::SystemTime::now());
         let start = tree.start;

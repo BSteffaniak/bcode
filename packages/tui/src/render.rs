@@ -548,9 +548,10 @@ fn paint_child_monitor(
             .hoverable(true)
             .layer(1),
     );
+    let (presentation, context) = app.monitor_frame();
     for hit in super::monitor_presentation::paint_with_context(
-        &app.monitor_presentation(),
-        &app.monitor_context(),
+        &presentation,
+        &context,
         area,
         layout.monitor_focused,
         styles,
