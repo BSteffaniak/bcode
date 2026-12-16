@@ -130,26 +130,62 @@ fn regular_file(file: File) -> io::Result<File> {
     Ok(file)
 }
 
+/// Rounds of exclusive creation and plain opening before a name that keeps
+/// appearing and disappearing between the two is reported missing.
+const IF_MISSING_ATTEMPTS: usize = 64;
+
+/// Opens with `open(flags)`, creating the file when `options` say
+/// [`Creation::IfMissing`].
+///
+/// `O_CREAT` without `O_EXCL` is not used for that: on macOS, threads or
+/// processes creating the same new name at once can fail it with `ENOENT`
+/// (several writers opening a shared lock file for the first time, say).
+/// Exclusive creation and opening the existing file each answer reliably, so
+/// alternate them until one succeeds.
+fn open_creating(
+    options: OpenOptions,
+    open: impl Fn(libc::c_int) -> io::Result<File>,
+) -> io::Result<File> {
+    let flags = file_flags(options);
+    if options.creation != Creation::IfMissing {
+        return open(flags);
+    }
+    let existing = flags & !libc::O_CREAT;
+    for _ in 0..IF_MISSING_ATTEMPTS {
+        match open(flags | libc::O_EXCL) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            result => return result,
+        }
+        match open(existing) {
+            // Removed after the exclusive attempt saw it: create it again.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => return result,
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
 pub fn open_file_at(directory: &File, name: &OsStr, options: OpenOptions) -> io::Result<File> {
-    regular_file(openat(
-        directory.as_raw_fd(),
-        &c_name(name)?,
-        file_flags(options),
-    )?)
+    let name = c_name(name)?;
+    regular_file(open_creating(options, |flags| {
+        openat(directory.as_raw_fd(), &name, flags)
+    })?)
 }
 
 pub fn open_file_path(path: &Path, options: OpenOptions) -> io::Result<File> {
     let path = c_name(path.as_os_str())?;
-    // SAFETY: path is NUL-terminated and the mode is only consulted for creation.
-    let fd = check(unsafe {
-        libc::open(
-            path.as_ptr(),
-            file_flags(options) | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    })?;
-    // SAFETY: open returned a new descriptor owned exclusively by this File.
-    regular_file(unsafe { File::from_raw_fd(fd) })
+    regular_file(open_creating(options, |flags| {
+        // SAFETY: path is NUL-terminated and the mode is only consulted for creation.
+        let fd = check(unsafe {
+            libc::open(
+                path.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        })?;
+        // SAFETY: open returned a new descriptor owned exclusively by this File.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    })?)
 }
 
 pub fn sync_dir_path(path: &Path) -> io::Result<()> {

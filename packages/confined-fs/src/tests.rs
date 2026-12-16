@@ -73,6 +73,33 @@ fn file_creation_modes_round_trip_contents() {
 }
 
 #[test]
+fn concurrent_opens_create_a_missing_file_for_every_caller() {
+    // Several writers opening a shared lock file for the first time: each must get
+    // the one file (macOS fails racing plain `O_CREAT` opens with `NotFound`).
+    for round in 0..200 {
+        let (_temp, dir) = root();
+        let file = format!("shared-{round}.lock");
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    dir.open_file(
+                        name(&file),
+                        OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .creation(Creation::IfMissing),
+                    )
+                    .expect("open or create the shared file");
+                });
+            }
+        });
+        assert!(dir.metadata_at(name(&file)).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn options_without_access_or_with_inconsistent_writes_are_rejected() {
     let (_temp, dir) = root();
     for options in [
