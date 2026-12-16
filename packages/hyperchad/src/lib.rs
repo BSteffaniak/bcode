@@ -1951,6 +1951,23 @@ impl HyperChadAppState {
             .await
     }
 
+    /// Run a `/native` command against the open managed external session.
+    async fn handle_native_command(
+        &self,
+        session_id: Option<SessionId>,
+        text: &str,
+    ) -> hyperchad::template::Containers {
+        let Some(session_id) = session_id else {
+            return error_page("Open a managed external session before using /native");
+        };
+        let message = match self.client.managed_session_command(session_id, text).await {
+            Ok(message) => message,
+            Err(error) => client_error_message(&error),
+        };
+        self.render_session_or_initial(Some(session_id), &message)
+            .await
+    }
+
     async fn handle_submit_message(
         &self,
         request: RouteRequest,
@@ -1974,23 +1991,7 @@ impl HyperChadAppState {
         let session_id = form.session_id.as_deref().and_then(parse_session_id);
         if form.managed_request.is_none() && form.text.split_whitespace().next() == Some("/native")
         {
-            let Some(session_id) = session_id else {
-                return error_page("Open a managed external session before using /native");
-            };
-            return match self
-                .client
-                .managed_session_command(session_id, &form.text)
-                .await
-            {
-                Ok(message) => {
-                    self.render_session_or_initial(Some(session_id), &message)
-                        .await
-                }
-                Err(error) => {
-                    self.render_session_or_initial(Some(session_id), &client_error_message(&error))
-                        .await
-                }
-            };
+            return self.handle_native_command(session_id, &form.text).await;
         }
         if form.text.trim().is_empty() {
             return self
@@ -4919,7 +4920,8 @@ mod tests {
         );
         assert!(rendered.contains("native-question-visible-marker"));
         assert!(rendered.contains("question-4"));
-        assert!(rendered.contains("/native respond"));
+        // The question renders as an answerable notice, not raw `/native respond` usage.
+        assert!(rendered.contains("Type your answer and send it."));
         assert!(view.snapshot().tools.is_empty());
     }
 

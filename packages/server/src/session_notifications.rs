@@ -312,7 +312,7 @@ async fn steer(
 }
 
 /// The latest conversational input of `session_id`, read from a bounded history tail.
-pub(crate) async fn latest_turn_source(
+pub async fn latest_turn_source(
     state: &ServerState,
     session_id: SessionId,
 ) -> Result<Option<TriggerInput>, String> {

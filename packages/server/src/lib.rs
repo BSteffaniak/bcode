@@ -12406,6 +12406,28 @@ async fn prepare_submission_admission(
         .map_err(bcode_session::SessionError::from)
 }
 
+/// A retried submission keeps its recorded target; a new one steers the active turn it was
+/// admitted into, or otherwise owns a turn named after the submission.
+fn submission_target(
+    session_id: SessionId,
+    submission_id: &bcode_session_models::SubmissionId,
+    previous: Option<&bcode_session_models::SubmissionRecord>,
+    steering_turn: Option<bcode_session_models::TurnId>,
+) -> bcode_session_models::SubmissionTarget {
+    if let Some(record) = previous {
+        return record.submission.target.clone();
+    }
+    steering_turn.map_or_else(
+        || bcode_session_models::SubmissionTarget::OwnTurn {
+            turn_id: bcode_session_models::TurnId(format!(
+                "{session_id}-submission-{}",
+                submission_id.0
+            )),
+        },
+        |turn_id| bcode_session_models::SubmissionTarget::Steering { turn_id },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_prompt_submission_inner(
     state: &Arc<ServerState>,
@@ -12468,20 +12490,7 @@ async fn enqueue_prompt_submission_inner(
     {
         return Err(ServerError::SteeringUnavailable);
     }
-    let target = previous.as_ref().map_or_else(
-        || {
-            steering_turn.map_or_else(
-                || bcode_session_models::SubmissionTarget::OwnTurn {
-                    turn_id: bcode_session_models::TurnId(format!(
-                        "{session_id}-submission-{}",
-                        submission_id.0
-                    )),
-                },
-                |turn_id| bcode_session_models::SubmissionTarget::Steering { turn_id },
-            )
-        },
-        |record| record.submission.target.clone(),
-    );
+    let target = submission_target(session_id, &submission_id, previous.as_ref(), steering_turn);
     let record = state
         .sessions
         .accept_submission(
@@ -12540,6 +12549,7 @@ async fn activate_pending_steering_inner(
     context: &RuntimeCommandContext<'_>,
     close_if_empty: bool,
 ) -> Result<bool, bcode_session::SessionError> {
+    const PAGE: usize = 32;
     let lock = turn_admission_lock(state, session_id).await;
     let _guard = lock.lock().await;
     let _activity_change = context.queued_followups.change_guard();
@@ -12550,7 +12560,6 @@ async fn activate_pending_steering_inner(
     if turn.cancel_state.is_cancelled() {
         return Ok(false);
     }
-    const PAGE: usize = 32;
     let mut activated = false;
     let mut after = None;
     loop {
