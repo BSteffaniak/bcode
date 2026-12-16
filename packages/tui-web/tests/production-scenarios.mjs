@@ -199,6 +199,11 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
           clicks++;
           await wait(async () => { await mounted.refresh(); const current = (await snapshot()).interactions.find(value => value.interaction_id === interaction.interaction_id);
             return current?.snapshot?.focused_control_id === 'question-0.custom'; }, 'canonical custom focus');
+          // The surface fences question input while its focus change is in flight, until
+          // it accepts the snapshot that acknowledges it. The wait above can observe the
+          // acknowledgement through the API after the surface's last refresh: refresh
+          // again so typing reaches the acknowledged question.
+          await mounted.refresh();
           const input = document.querySelector('[data-bmux-input]');
           input.value = 'browser custom 日本語 🦀 é';
           input.dispatchEvent(new InputEvent('input', {inputType:'insertText', data:input.value, bubbles:true}));
