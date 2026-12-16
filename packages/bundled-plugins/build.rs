@@ -25,9 +25,10 @@ fn main() {
     );
     for (feature, dependency) in registry_generation::implementation_features(&manifest) {
         // Do not replicate IDs, declarations, lifecycle or transport behavior.
-        // Each implementation owns its one shared definition.
+        // Each implementation owns its one shared definition. One line per plugin keeps the
+        // generated function's length proportional to the bundle, not twice it.
         generated.push_str(&format!(
-            "#[cfg(feature = {feature:?})]\ndefinitions.push({dependency}::plugin_definition());\n"
+            "#[cfg(feature = {feature:?})] definitions.push({dependency}::plugin_definition());\n"
         ));
     }
     generated.push_str("}\n");

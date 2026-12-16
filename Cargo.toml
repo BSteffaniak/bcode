@@ -23,6 +23,8 @@ members = [
     "plugins/feedback-plugin",
     "plugins/usage-plugin",
     "plugins/metrics-plugin",
+    "plugins/inbox-plugin",
+    "plugins/inbox-plugin/models",
     "plugins/read-plugin",
     "plugins/open-plugin",
     "plugins/loop-plugin",
@@ -315,6 +317,8 @@ bcode_graphite_plugin                   = { version = "0.0.1-alpha.0", default-f
 bcode_hello_plugin                      = { version = "0.0.1-alpha.0", default-features = false, path = "examples/hello-plugin" }
 bcode_hyperchad                         = { version = "0.0.1-alpha.0", default-features = false, path = "packages/hyperchad" }
 bcode_hyperchad_ui                      = { version = "0.0.1-alpha.0", default-features = false, path = "packages/hyperchad/ui" }
+bcode_inbox_plugin                      = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/inbox-plugin" }
+bcode_inbox_plugin_models               = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/inbox-plugin/models" }
 bcode_ipc                               = { version = "0.0.1-alpha.0", default-features = false, path = "packages/ipc" }
 bcode_jev_provider_plugin               = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/jev-provider-plugin" }
 bcode_keymap                            = { version = "0.0.1-alpha.0", default-features = false, path = "packages/keymap" }

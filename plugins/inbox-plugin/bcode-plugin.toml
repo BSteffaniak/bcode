@@ -1,0 +1,27 @@
+categories = ["permissions", "workflow"]
+id         = "bcode.inbox"
+name       = "Bcode Inbox"
+version    = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "What is waiting on a person: counts and the first items (`summary`)"
+interface_id = "bcode.inbox/v1"
+name         = "Inbox"
+
+[[services]]
+class                 = "service"
+description           = "The /inbox command"
+interface_id          = "commands/v1"
+invocation_operations = ["invoke"]
+name                  = "Inbox Commands"
+
+[[tui_surfaces]]
+description = "Pending permissions, questions and workflow gates, with actions"
+kind        = "inbox"
+title       = "Inbox"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_inbox_plugin.dylib"
+type        = "native"

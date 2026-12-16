@@ -158,6 +158,8 @@ bcode permission resolve-batch BATCH_ID --deny
 
 Use the matching executable, state root, and configuration context for the serving daemon. Approval resumes pending work; denial refuses it. `approve --remember` is supported only when the request advertises remember capability.
 
+To see every pending request in the daemon (including those of other sessions and of workflow agent steps) together with questions and workflow gates, use the [inbox](inbox.md): `bcode inbox` or `/inbox`.
+
 Permission registration fences list/resolve calls across canonical persistence and pending-map insertion. Canonical append may wake subscribers, but their fetch cannot return until registration completes. Failed persistence never exposes an approvable request. Plugin publication and routed invalidations happen after registration and outside the queue lock; notifications are invalidations, not execution authority. Refresh reconciles resolved dialogs, and fetch failures remain visible rather than silently leaving the UI waiting.
 
 ## Actions

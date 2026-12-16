@@ -1,0 +1,20 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Attention items and the inbox service contract (`bcode.inbox/v1`)"
+edition     = { workspace = true }
+keywords    = ["bcode", "inbox", "permissions"]
+license     = { workspace = true }
+name        = "bcode_inbox_plugin_models"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_session_models = { workspace = true }
+serde                = { workspace = true, features = ["derive", "std"] }
+serde_json           = { workspace = true, features = ["std"] }
+
+[features]
+default          = []
+fail-on-warnings = []

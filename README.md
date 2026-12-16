@@ -94,6 +94,7 @@ Start with the [plugin guide](docs/plugins.md) and the [dynamic plugin example](
 ### Work with Bcode
 
 * [Permissions](docs/permissions.md)
+* [Inbox: permissions, questions and workflow gates waiting on you](docs/inbox.md)
 * [Worktrees](docs/worktrees.md)
 * [Git client (`bcode git`)](docs/git-ui.md)
 * [Skills](docs/skills.md)

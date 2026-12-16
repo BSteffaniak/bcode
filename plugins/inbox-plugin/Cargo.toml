@@ -1,0 +1,49 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Inbox of everything waiting on a person: permissions, questions and workflow gates"
+edition     = { workspace = true }
+keywords    = ["bcode", "inbox", "permissions", "plugin"]
+license     = { workspace = true }
+name        = "bcode_inbox_plugin"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+async-trait                  = { workspace = true }
+bcode_client                 = { workspace = true }
+bcode_command                = { workspace = true }
+bcode_config                 = { workspace = true }
+bcode_inbox_plugin_models    = { workspace = true }
+bcode_ipc                    = { workspace = true }
+bcode_plugin_sdk             = { workspace = true, features = ["tui"] }
+bcode_session_models         = { workspace = true }
+bcode_workflow_plugin_models = { workspace = true }
+bmux_keyboard                = { workspace = true }
+bmux_tui                     = { workspace = true }
+bmux_tui_components = { workspace = true, features = [
+    "empty-state",
+    "key-hint-bar",
+    "table",
+    "text-input",
+    "text-view",
+] }
+clap = { workspace = true, features = ["derive", "std"] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+
+[features]
+# `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
+# component with one of them; workspace builds never select them.
+default          = []
+dynamic-backend  = []
+dynamic-frontend = []
+fail-on-warnings = []

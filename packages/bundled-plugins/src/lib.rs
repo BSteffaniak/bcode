@@ -38,6 +38,8 @@ pub fn tui_registry(plugin_id: &str) -> Option<bcode_plugin_sdk::tui::PluginTuiR
         "bcode.usage" => Some(bcode_usage_plugin::tui::tui_registry()),
         #[cfg(feature = "static-bundled-metrics-plugin")]
         "bcode.metrics" => Some(bcode_metrics_plugin::tui::tui_registry()),
+        #[cfg(feature = "static-bundled-inbox-plugin")]
+        "bcode.inbox" => Some(bcode_inbox_plugin::tui::tui_registry()),
         #[cfg(feature = "static-bundled-model-plugin")]
         "bcode.model" => Some(bcode_model_plugin::model_tui_registry()),
         #[cfg(feature = "static-bundled-vox-plugin")]
@@ -166,6 +168,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(workflow_plugin());
     #[cfg(feature = "static-bundled-metrics-plugin")]
     plugins.push(metrics_plugin());
+    #[cfg(feature = "static-bundled-inbox-plugin")]
+    plugins.push(inbox_plugin());
     #[cfg(feature = "static-bundled-recap-plugin")]
     plugins.push(recap_plugin());
     #[cfg(feature = "static-bundled-vox-plugin")]
@@ -403,6 +407,15 @@ fn metrics_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_metrics_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_metrics_plugin::cli_registration)
+}
+
+#[cfg(feature = "static-bundled-inbox-plugin")]
+fn inbox_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        include_str!("../../../plugins/inbox-plugin/bcode-plugin.toml"),
+        bcode_inbox_plugin::plugin_definition,
+    )
+    .with_cli_registration(bcode_inbox_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-ocr-plugin")]
