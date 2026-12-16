@@ -318,17 +318,19 @@ impl HyperChadAppState {
                 return Err("stale_control");
             }
             if !retry {
-                let committed = controllers
-                    .durable
-                    .get(interaction_id)
-                    .map(crate::durable_summary)
-                    .ok_or("control_state_unavailable")?;
-                drop(controllers);
+                // An identity the observer never saw is stale; one it saw without a committed
+                // controller here is unavailable.
                 let previous = observed
                     .interactions
                     .iter()
                     .find(|item| item.interaction_id == *interaction_id)
                     .ok_or("stale_control")?;
+                let committed = controllers
+                    .durable
+                    .get(interaction_id)
+                    .map(|view| controllers.summary(view))
+                    .ok_or("control_state_unavailable")?;
+                drop(controllers);
                 if previous != &committed {
                     return Err("stale_control");
                 }

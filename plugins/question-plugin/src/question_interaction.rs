@@ -706,6 +706,10 @@ impl PluginInteraction for QuestionInteractionController {
     fn handle_input(&mut self, input: InteractionInput) -> InteractionOutput {
         self.handle_input(input)
     }
+
+    fn restore_snapshot(snapshot: serde_json::Value) -> Option<Self> {
+        Self::from_snapshot(serde_json::from_value(snapshot).ok()?).ok()
+    }
 }
 
 /// Return a stable question option control id.

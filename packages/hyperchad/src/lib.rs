@@ -111,6 +111,9 @@ impl std::fmt::Debug for HyperChadAppState {
 #[derive(Default)]
 struct LocalInteractionControllers {
     durable: BTreeMap<String, DurableInteractionView>,
+    /// This attachment's focus in each pending durable interaction. Focus is presentation, so it
+    /// is applied over the committed view rather than committed with it.
+    attachment_focus: BTreeMap<String, bcode_tool::InteractionControlId>,
     legacy_sessions: BTreeSet<SessionId>,
     durable_queries: BTreeMap<SessionId, DurableInteractionQuery>,
     durable_sessions: BTreeSet<SessionId>,
@@ -974,6 +977,57 @@ fn durable_failure(error: InteractionControllerError) -> ClientError {
 }
 
 impl LocalInteractionControllers {
+    /// The committed view as this attachment presents it, with its focus applied through the
+    /// producer's own controller.
+    fn summary(&self, committed: &DurableInteractionView) -> InteractionViewSummary {
+        let mut summary = durable_summary(committed);
+        let Some(control_id) = self.attachment_focus.get(&committed.binding.exchange_id) else {
+            return summary;
+        };
+        let route = &committed.binding.capability.route;
+        let focused = local_interaction_registry(&route.producer_id)
+            .and_then(|registry| {
+                registry.restore(&route.interaction_kind, committed.snapshot.snapshot.clone())
+            })
+            .and_then(|mut controller| {
+                let output = controller.handle_input(bcode_tool::InteractionInput::Focus {
+                    control_id: control_id.clone(),
+                });
+                (output == bcode_tool::InteractionOutput::Redraw)
+                    .then(|| controller.snapshot_json().ok())
+                    .flatten()
+            });
+        if let Some(snapshot) = focused {
+            summary.snapshot = Some(snapshot);
+        }
+        summary
+    }
+
+    /// Record this attachment's focus input for a pending durable interaction.
+    fn attachment_focus_input(
+        &mut self,
+        interaction_id: &str,
+        input: &bcode_tool::InteractionInput,
+    ) -> Result<(), InteractionControllerError> {
+        let view = self
+            .durable
+            .get(interaction_id)
+            .ok_or(InteractionControllerError::Unavailable)?;
+        if durable_summary(view).resolved {
+            return Err(InteractionControllerError::NotPending);
+        }
+        match input {
+            bcode_tool::InteractionInput::Focus { control_id } => {
+                self.attachment_focus
+                    .insert(interaction_id.to_owned(), control_id.clone());
+            }
+            _ => {
+                self.attachment_focus.remove(interaction_id);
+            }
+        }
+        Ok(())
+    }
+
     fn accept_page(
         &mut self,
         session_id: SessionId,
@@ -995,12 +1049,27 @@ impl LocalInteractionControllers {
             }
         }
         drop(identities);
-        let summaries = page.views.iter().map(durable_summary).collect();
+        let order = page
+            .views
+            .iter()
+            .map(|view| view.binding.exchange_id.clone())
+            .collect::<Vec<_>>();
         // One public page only, not an ever-growing controller inventory.
         self.durable = page
             .views
             .into_iter()
             .map(|view| (view.binding.exchange_id.clone(), view))
+            .collect();
+        let durable = &self.durable;
+        self.attachment_focus.retain(|id, _| {
+            durable
+                .get(id)
+                .is_some_and(|view| !durable_summary(view).resolved)
+        });
+        let summaries = order
+            .iter()
+            .filter_map(|id| self.durable.get(id))
+            .map(|view| self.summary(view))
             .collect();
         self.legacy_sessions.remove(&session_id);
         self.durable_sessions.clear();
@@ -1139,11 +1208,14 @@ impl HyperChadAppState {
             input,
             bcode_tool::InteractionInput::Focus { .. } | bcode_tool::InteractionInput::Blur { .. }
         ) {
-            let controllers = self
+            let mut controllers = self
                 .interaction_controllers
                 .lock()
                 .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?;
             return if controllers.durable_sessions.contains(&session_id) {
+                controllers
+                    .attachment_focus_input(interaction_id, &input)
+                    .map_err(durable_failure)?;
                 Ok(true)
             } else if controllers.legacy_sessions.contains(&session_id) {
                 Ok(false)

@@ -37,6 +37,18 @@ pub trait PluginInteraction: Send + 'static {
 
     /// Handle semantic input from any renderer/client.
     fn handle_input(&mut self, input: InteractionInput) -> InteractionOutput;
+
+    /// Resume from a snapshot this interaction produced, so an attachment can apply its own
+    /// presentation input (such as focus) over a durable view. `None` when unsupported or
+    /// when the snapshot is not valid.
+    #[must_use]
+    fn restore_snapshot(snapshot: Value) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        let _ = snapshot;
+        None
+    }
 }
 
 /// Advertised local adapter route for one opaque exchange schema/version.
@@ -189,6 +201,13 @@ pub trait PluginInteractionControllerFactory: Send + Sync {
         &self,
         request: Value,
     ) -> Result<BoxedPluginInteractionController, PluginInteractionError>;
+
+    /// Resume a controller from a snapshot one of its controllers produced; `None` when the
+    /// factory cannot or the snapshot is not valid.
+    fn restore(&self, snapshot: Value) -> Option<BoxedPluginInteractionController> {
+        let _ = snapshot;
+        None
+    }
 }
 
 /// Registry of renderer-neutral interaction controller factories.
@@ -301,6 +320,14 @@ impl PluginInteractionRegistry {
         }
         Ok(controller)
     }
+
+    /// Resume a registered controller from one of its snapshots; `None` when no single factory
+    /// is registered for `kind`, it cannot restore, or the snapshot is not valid.
+    #[must_use]
+    pub fn restore(&self, kind: &str, snapshot: Value) -> Option<BoxedPluginInteractionController> {
+        let controller = self.factories.get(kind)?.as_ref()?.restore(snapshot)?;
+        (controller.kind() == kind).then_some(controller)
+    }
 }
 
 /// Default factory for typed plugin interactions.
@@ -338,6 +365,11 @@ where
     ) -> Result<BoxedPluginInteractionController, PluginInteractionError> {
         let request = serde_json::from_value::<T::Request>(request)?;
         Ok(Box::new(TypedInteractionController::new(T::new(request))))
+    }
+
+    fn restore(&self, snapshot: Value) -> Option<BoxedPluginInteractionController> {
+        T::restore_snapshot(snapshot)
+            .map(|inner| Box::new(TypedInteractionController::new(inner)) as _)
     }
 }
 
