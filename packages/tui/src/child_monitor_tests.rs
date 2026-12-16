@@ -76,7 +76,7 @@ fn monitor_expands_idle_coordinator_and_preserves_transcript() {
     assert_eq!(descendant.depth, 1);
     assert_eq!(descendant.states, vec![SessionActivityState::Running]);
     assert!(presentation.load_more);
-    assert!(app.child_activity_text().contains("degraded"));
+    assert!(app.child_activity_text().contains("partial"));
     app.move_monitor_selection(true);
     assert_eq!(app.selected_monitor_session(), Some(grandchild.id));
     assert_eq!(app.session_view_snapshot().transcript.items.len(), 0);
@@ -353,7 +353,7 @@ fn unrelated_session_has_no_child_strip_until_monitor_requested() {
     let mut app = BmuxApp::new_with_history(Some(SessionId::new()), &[], &[]);
     assert_eq!(app.child_activity_text(), "");
     app.toggle_child_panel();
-    assert!(app.child_activity_text().contains("unknown"));
+    assert!(app.child_activity_text().contains("no updates yet"));
     app.toggle_child_panel();
     assert_eq!(app.child_activity_text(), "");
     drop(app);
@@ -368,7 +368,7 @@ fn successful_activity_refresh_clears_error_and_counts_observed_grandchildren() 
     app.apply_child_activity(Err(bcode_client::ClientError::Protocol(
         "offline".to_owned(),
     )));
-    assert!(app.child_activity_text().contains("stale/degraded"));
+    assert!(app.child_activity_text().contains("refresh failed"));
     let mut summary = session_summary(coordinator);
     summary.parent_id = Some(root);
     app.apply_monitor_children(
@@ -398,7 +398,7 @@ fn successful_activity_refresh_clears_error_and_counts_observed_grandchildren() 
         observed_at_ms: 1,
         issues: vec![],
     }));
-    assert!(!app.child_activity_text().contains("offline"));
+    assert_eq!(app.child_activity_text(), "children: 1 idle · stale");
     app.apply_monitor_activity(
         coordinator,
         SessionActivityPage {
@@ -422,8 +422,7 @@ fn successful_activity_refresh_clears_error_and_counts_observed_grandchildren() 
     );
     let text = app.child_activity_text();
     drop(app);
-    assert!(text.contains("1 known active observed subtree"));
-    assert!(text.contains("partial"));
+    assert_eq!(text, "children: 1 running · 1 idle · partial · stale");
 }
 
 #[test]
@@ -570,7 +569,7 @@ fn monitor_typed_details_keep_own_counts_separate_from_descendant_activity() {
     assert!(details.age.contains("stale"));
     assert!(app.child_activity_text().contains("partial"));
     app.monitor_observation_failed(coordinator.id, "offline");
-    assert!(app.child_activity_text().contains("stale/degraded"));
+    assert!(app.child_activity_text().contains("refresh failed"));
     let retained = app
         .monitor_presentation()
         .details

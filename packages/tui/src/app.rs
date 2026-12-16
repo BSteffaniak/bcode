@@ -1139,7 +1139,7 @@ impl BmuxApp {
         self.child_watch.navigation
     }
 
-    /// Persistent known-active count, never an inferred subtree total.
+    /// Compact activity for observed children, never an inferred subtree total.
     #[must_use]
     pub fn child_activity_text(&self) -> String {
         let relationship_known = !self.child_summaries.is_empty()
@@ -1158,51 +1158,22 @@ impl BmuxApp {
         if !relationship_known && !self.child_panel_open() {
             return String::new();
         }
-        let mut observed = BTreeMap::new();
-        if let Some(page) = &self.child_activity {
-            for activity in &page.descendants {
-                observed.insert(activity.session_id, activity);
-            }
+        if self.child_activity.is_none() && self.child_pages.is_empty() {
+            return if self.child_activity_error.is_some() {
+                "children: refresh failed".to_owned()
+            } else {
+                format!(
+                    "children: no updates yet · {} monitor",
+                    self.shortcut_hint("chat", "tui.monitor.toggle")
+                )
+            };
         }
-        for page in self.child_pages.values() {
-            observed.insert(page.own.session_id, &page.own);
-            for activity in &page.descendants {
-                observed.insert(activity.session_id, activity);
-            }
-        }
-        if !self.child_pages.is_empty() {
-            let count = observed
-                .values()
-                .filter(|activity| {
-                    bcode_session_view::child_activity::has_active_evidence(activity)
-                })
-                .count();
-            let degraded = self.child_pages.values().any(|page| {
-                page.coverage == bcode_session_models::SessionActivityCoverage::Degraded
-            });
-            return format!(
-                "children: {count} known active observed subtree · {}{}",
-                if degraded {
-                    "partial/degraded"
-                } else {
-                    "partial"
-                },
-                self.child_activity_error
-                    .as_ref()
-                    .map_or(String::new(), |error| format!(" · {error}"))
-            );
-        }
-        self.child_activity_error.clone().unwrap_or_else(|| {
-            self.child_activity.as_ref().map_or_else(
-                || {
-                    format!(
-                        "children: unknown · {} monitor",
-                        self.shortcut_hint("chat", "tui.monitor.toggle")
-                    )
-                },
-                bcode_session_view::child_activity::child_activity_label,
-            )
-        })
+        bcode_session_view::child_activity::child_activity_summary(
+            self.child_activity.as_ref(),
+            self.child_pages.values(),
+            self.child_summaries.iter().map(|summary| summary.id),
+            self.child_activity_error.is_some(),
+        )
     }
 
     /// Open the child monitor with keyboard focus, retaining its loaded state.

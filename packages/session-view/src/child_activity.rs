@@ -21,19 +21,92 @@ pub fn has_active_evidence(activity: &SessionActivity) -> bool {
 /// Compact count describes only the bounded observed page, not an inferred subtree total.
 #[must_use]
 pub fn child_activity_label(page: &SessionActivityPage) -> String {
-    let active = page
-        .descendants
-        .iter()
-        .filter(|activity| has_active_evidence(activity))
-        .count();
-    let coverage = match page.coverage {
-        SessionActivityCoverage::Complete if page.next_after.is_none() => {
-            "direct children observed"
+    child_activity_summary(Some(page), [], std::iter::empty(), false)
+}
+
+/// Summarize the newest observation per child. Loaded branches never establish
+/// full subtree coverage, and retained observations may outlive a failed refresh.
+#[must_use]
+pub fn child_activity_summary<'a>(
+    root: Option<&'a SessionActivityPage>,
+    branches: impl IntoIterator<Item = &'a SessionActivityPage>,
+    mut expected: impl Iterator<Item = bcode_session_models::SessionId>,
+    refresh_failed: bool,
+) -> String {
+    use SessionActivityState as State;
+
+    let mut partial = refresh_failed
+        || root.is_none_or(|page| {
+            page.coverage != SessionActivityCoverage::Complete
+                || page.next_after.is_some()
+                || !page.issues.is_empty()
+        });
+    let mut branches = branches.into_iter().peekable();
+    partial |= branches.peek().is_some();
+    let mut observed =
+        crate::child_attention::newest_observations(root.into_iter().chain(branches));
+    if let Some(page) = root {
+        observed.remove(&page.own.session_id);
+    }
+    partial |= expected.any(|id| !observed.contains_key(&id));
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    let is_stale = |time| time == 0 || time > now_ms || now_ms.saturating_sub(time) / 1000 > 10;
+    let mut stale = root.is_some_and(|page| is_stale(page.observed_at_ms));
+    let mut counts = [0_usize; 6];
+    for (activity, time) in observed.values() {
+        stale |= is_stale(*time);
+        let states = &activity.states;
+        partial |= states.is_empty() || states.contains(&State::Unknown);
+        for (count, present) in counts.iter_mut().zip([
+            states.contains(&State::PermissionWait) || states.contains(&State::InputWait),
+            states.contains(&State::Failed),
+            states.contains(&State::Interrupted),
+            states.contains(&State::Running),
+            states.contains(&State::Queued),
+            states.contains(&State::Idle),
+        ]) {
+            *count += usize::from(present);
         }
-        SessionActivityCoverage::Complete | SessionActivityCoverage::Partial => "partial",
-        SessionActivityCoverage::Degraded => "degraded",
-    };
-    format!("children: {active} known active · {coverage}")
+    }
+    let mut parts = Vec::new();
+    for (count, label) in counts.into_iter().zip([
+        "waiting",
+        "failed",
+        "interrupted",
+        "running",
+        "queued",
+        "idle",
+    ]) {
+        if count > 0 {
+            parts.push(format!("{count} {label}"));
+        }
+    }
+    if parts.is_empty() {
+        parts.push(
+            if partial {
+                "activity unavailable"
+            } else {
+                "none"
+            }
+            .to_owned(),
+        );
+    }
+    if partial {
+        parts.push("partial".to_owned());
+    }
+    if refresh_failed {
+        parts.push("refresh failed".to_owned());
+    }
+    if stale {
+        parts.push("stale".to_owned());
+    }
+    format!("children: {}", parts.join(" · "))
 }
 
 /// Combine a watch's loaded windows without retaining observations from an older
@@ -84,51 +157,51 @@ pub fn combine_activity_windows(
 /// Independent runtime evidence; no assignment acceptance or completion is invented.
 #[must_use]
 pub fn activity_evidence_label(activity: &SessionActivity) -> String {
-    if activity.states.is_empty() {
-        return "unknown".to_owned();
-    }
-    let states = activity
-        .states
-        .iter()
-        .map(|state| match state {
-            SessionActivityState::Running => "running",
-            SessionActivityState::Queued => "queued",
-            SessionActivityState::PermissionWait => "permission wait",
-            SessionActivityState::InputWait => "input wait",
-            SessionActivityState::Idle => "idle (not done)",
-            SessionActivityState::Failed => "failed",
-            SessionActivityState::Interrupted => "interrupted",
-            SessionActivityState::Unknown => "unknown",
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    activity.evidence.as_ref().map_or_else(
-        || states.clone(),
-        |evidence| {
-            let counts = format!(
-                "{} running · {} queued · {} permission · {} input{}",
-                evidence.running,
-                evidence.queued,
-                evidence.permission_waits,
-                evidence.input_waits,
-                if evidence.counts_complete {
-                    ""
-                } else {
-                    " known/partial"
-                }
-            );
-            if evidence.counts_complete
-                || evidence.running > 0
-                || evidence.queued > 0
-                || evidence.permission_waits > 0
-                || evidence.input_waits > 0
-            {
-                format!("{states} · {counts}")
+    use SessionActivityState as State;
+
+    let evidence = activity.evidence.as_ref();
+    let mut parts = Vec::new();
+    for (state, count, label) in [
+        (
+            State::PermissionWait,
+            evidence.map_or(0, |e| e.permission_waits),
+            "permission wait",
+        ),
+        (
+            State::InputWait,
+            evidence.map_or(0, |e| e.input_waits),
+            "input wait",
+        ),
+        (State::Running, evidence.map_or(0, |e| e.running), "running"),
+        (State::Queued, evidence.map_or(0, |e| e.queued), "queued"),
+    ] {
+        if count > 0 {
+            let plural = if count > 1 && matches!(state, State::PermissionWait | State::InputWait) {
+                "s"
             } else {
-                format!("{states} · counts unknown")
-            }
-        },
-    )
+                ""
+            };
+            parts.push(format!("{count} {label}{plural}"));
+        } else if activity.states.contains(&state) {
+            parts.push(label.to_owned());
+        }
+    }
+    for (state, label) in [
+        (State::Failed, "failed"),
+        (State::Interrupted, "interrupted"),
+        (State::Idle, "idle"),
+    ] {
+        if activity.states.contains(&state) {
+            parts.push(label.to_owned());
+        }
+    }
+    if parts.is_empty() {
+        return "activity unavailable".to_owned();
+    }
+    if activity.states.contains(&State::Unknown) || evidence.is_some_and(|e| !e.counts_complete) {
+        parts.push("partial".to_owned());
+    }
+    parts.join(" · ")
 }
 
 #[cfg(test)]

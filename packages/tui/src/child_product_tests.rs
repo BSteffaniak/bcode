@@ -221,9 +221,9 @@ async fn pushed_activity_updates_closed_monitor_attention_and_reset_removes_old_
         let label = model.chat.app.child_activity_text();
         assert!(
             label.contains(if sequence < 2 {
-                "1 known active"
+                "1 waiting"
             } else {
-                "0 known active"
+                "1 failed"
             }),
             "{label}"
         );
@@ -275,13 +275,7 @@ async fn old_watch_scope_cannot_overwrite_new_navigation_even_back_to_same_sessi
         }),
     )
     .expect("old delivery discarded");
-    assert!(
-        !model
-            .chat
-            .app
-            .child_activity_text()
-            .contains("1 known active")
-    );
+    assert!(!model.chat.app.child_activity_text().contains("1 running"));
     drop(model);
 }
 
@@ -358,7 +352,7 @@ async fn expanded_and_collapsed_loaded_branch_receives_push_and_reconnect_resnap
                     .chat
                     .app
                     .child_activity_text()
-                    .contains("disconnected")
+                    .contains("refresh failed")
             );
         }
     }
@@ -367,7 +361,7 @@ async fn expanded_and_collapsed_loaded_branch_receives_push_and_reconnect_resnap
             .chat
             .app
             .child_activity_text()
-            .contains("disconnected")
+            .contains("refresh failed")
     );
     model.chat.app.select_monitor_session(branch);
     assert_eq!(model.chat.app.expand_monitor_selected(), None);
