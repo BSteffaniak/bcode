@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bcode_session_models::{
-    CreateSessionRequest, ModelTurnOutcome, SESSION_DERIVATION_CONTRACT_VERSION,
-    SessionActivityQuery, SessionActivityScope, SessionActivityState, SessionApplication,
-    SessionChildCreateRequest, SessionDerivationLineage, SessionDerivationOperationId,
-    SessionDerivationRequest, SessionDerivationSourcePolicy, SessionDerivationSourceSnapshot,
-    SessionDerivationTerminalOutcome, SessionEventKind, SessionHistoryDirection,
-    SessionHistoryQuery, SessionId, SessionOrigin, SessionSpawnRequest, TurnAdmission,
-    TurnAdmissionMetadata, TurnExecutionOptions, TurnOrigin, TurnStructuredOutputRequest,
+    CreateSessionRequest, ExecutionInteractionRoute, ModelTurnOutcome,
+    SESSION_DERIVATION_CONTRACT_VERSION, SessionActivityQuery, SessionActivityScope,
+    SessionActivityState, SessionApplication, SessionChildCreateRequest, SessionDerivationLineage,
+    SessionDerivationOperationId, SessionDerivationRequest, SessionDerivationSourcePolicy,
+    SessionDerivationSourceSnapshot, SessionDerivationTerminalOutcome, SessionEventKind,
+    SessionHistoryDirection, SessionHistoryQuery, SessionId, SessionOrigin, SessionSpawnRequest,
+    TurnAdmission, TurnAdmissionMetadata, TurnExecutionOptions, TurnOrigin,
+    TurnStructuredOutputRequest,
 };
 use bcode_workflow_ui_models::PersonWait;
 use serde_json::Value;
@@ -101,6 +102,11 @@ pub struct AgentTurnRequest {
     pub execution: AgentExecution,
     /// Admitting the same turn again with this key returns the first admission.
     pub idempotency_key: String,
+    /// The session whose view shows the turn's permission requests and questions besides the
+    /// agent's own session: the session that launched the run. The daemon admits it only for a
+    /// session whose canonical creation declared that destination (see
+    /// [`AgentSessions::spawn_child`]); deciding stays with the agent's session.
+    pub interaction_destination: Option<String>,
 }
 
 /// The finished turn's result.
@@ -136,6 +142,10 @@ pub enum TurnEnd {
 pub trait AgentSessions: Send + Sync {
     /// Create child `child` of `parent` and admit its first turn, or return the turn of an
     /// identical earlier request. Returns the turn's id.
+    ///
+    /// When the request's [`AgentTurnRequest::interaction_destination`] is `parent`, the child's
+    /// canonical creation retains that route, which is what lets later turns in the child route
+    /// their interactions to `parent` as well.
     ///
     /// # Errors
     ///
@@ -298,7 +308,16 @@ fn failure(failure: bcode_session_models::SessionApplicationFailure) -> SessionE
     }
 }
 
-fn admission(request: &AgentTurnRequest) -> TurnAdmissionMetadata {
+fn admission(request: &AgentTurnRequest) -> Result<TurnAdmissionMetadata, SessionError> {
+    let interaction_route = request
+        .interaction_destination
+        .as_deref()
+        .map(parse_session)
+        .transpose()?
+        .map(|destination_session_id| ExecutionInteractionRoute {
+            version: 1,
+            destination_session_id,
+        });
     let execution = TurnExecutionOptions {
         agent_profile: request.execution.profile.clone(),
         model_id: request.execution.model.clone(),
@@ -311,9 +330,10 @@ fn admission(request: &AgentTurnRequest) -> TurnAdmissionMetadata {
                 max_corrections: *max_corrections,
             },
         ),
+        interaction_route,
         ..TurnExecutionOptions::default()
     };
-    TurnAdmissionMetadata {
+    Ok(TurnAdmissionMetadata {
         origin: Some(TurnOrigin {
             producer: AGENT_PRODUCER.to_owned(),
             correlation_id: Some(request.idempotency_key.clone()),
@@ -322,7 +342,7 @@ fn admission(request: &AgentTurnRequest) -> TurnAdmissionMetadata {
         idempotency_key: Some(request.idempotency_key.clone()),
         execution,
         ..TurnAdmissionMetadata::default()
-    }
+    })
 }
 
 fn admitted_turn(admission: TurnAdmission) -> Result<String, SessionError> {
@@ -436,7 +456,7 @@ where
                 },
                 worktree_directory: None,
                 input: request.prompt.clone(),
-                admission: admission(request),
+                admission: admission(request)?,
                 auth_profile: None,
                 managed: None,
                 delegation: None,
@@ -480,7 +500,7 @@ where
             .submit_turn(
                 parse_session(session)?,
                 request.prompt.clone(),
-                admission(request),
+                admission(request)?,
             )
             .await
             .map_err(failure)?;

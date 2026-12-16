@@ -2118,6 +2118,15 @@ impl BmuxApp {
         self.page_config = config;
     }
 
+    /// The display title of `session_id` when this TUI knows it: a child listed by the monitor.
+    #[must_use]
+    pub fn known_session_title(&self, session_id: SessionId) -> Option<String> {
+        self.child_summaries
+            .iter()
+            .find(|summary| summary.id == session_id)
+            .map(|summary| summary.display_title().to_owned())
+    }
+
     /// The inbox watch.
     #[must_use]
     pub const fn attention(&self) -> &super::attention::AttentionWatch {

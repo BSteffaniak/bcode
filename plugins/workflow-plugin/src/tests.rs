@@ -176,6 +176,8 @@ struct FakeState {
     kept_queues: Vec<String>,
     /// Every fork: (source, fork).
     forks: Vec<(Value, String)>,
+    /// Each admitted turn's interaction destination, by idempotency key.
+    routes: BTreeMap<String, Option<String>>,
 }
 
 impl FakeSessions {
@@ -191,6 +193,10 @@ impl FakeSessions {
     fn admit(&self, session: &str, request: &AgentTurnRequest) -> String {
         let mut state = self.state();
         let count = state.turns.len();
+        state
+            .routes
+            .entry(request.idempotency_key.clone())
+            .or_insert_with(|| request.interaction_destination.clone());
         state
             .turns
             .entry(request.idempotency_key.clone())
@@ -688,6 +694,93 @@ async fn a_lost_agent_turn_is_resumed_in_the_same_session() {
             .all(|(session, _, _)| *session == state.created[0])
     );
     assert!(turns[1].2.contains("interrupted"), "{turns:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawned_agent_routes_its_prompts_to_the_launching_session_on_every_turn() {
+    let parent = bcode_session_models::SessionId::new().to_string();
+    let fixture = Fixture::new();
+    fixture
+        .sessions
+        .lose_first_turn
+        .store(true, Ordering::SeqCst);
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    let (_host, _run, done) = review_until(&fixture, Some(parent.clone()), REVIEW, |s| {
+        s.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        done.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        done.error
+    );
+    let state = fixture.sessions.recorded();
+    assert_eq!(state.spawns.len(), 1, "one child of the launching session");
+    assert_eq!(state.spawns[0].0, parent);
+    assert_eq!(state.routes.len(), 2, "the lost turn and its continuation");
+    assert!(
+        state
+            .routes
+            .values()
+            .all(|route| route.as_deref() == Some(parent.as_str())),
+        "{:?}",
+        state.routes
+    );
+
+    // Without a launching session there is nowhere to route to.
+    let fixture = Fixture::new();
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    let (_host, _run, done) =
+        review_until(&fixture, None, REVIEW, |s| s.summary.status.is_terminal()).await;
+    assert_eq!(done.summary.status, RunStatus::Completed);
+    let state = fixture.sessions.recorded();
+    assert_eq!(state.created.len(), 1);
+    assert!(
+        state.routes.values().all(Option::is_none),
+        "{:?}",
+        state.routes
+    );
+
+    // Forks and the shared session are not routed.
+    for definition in [FORKED_REVIEW, SHARED_REVIEW] {
+        let fixture = Fixture::new();
+        fixture.sessions.finish.store(true, Ordering::SeqCst);
+        let (_host, _run, done) = review_until(&fixture, Some(parent.clone()), definition, |s| {
+            s.summary.status.is_terminal()
+        })
+        .await;
+        assert_eq!(done.summary.status, RunStatus::Completed, "{definition}");
+        let state = fixture.sessions.recorded();
+        assert!(!state.routes.is_empty());
+        assert!(
+            state.routes.values().all(Option::is_none),
+            "{:?}",
+            state.routes
+        );
+    }
+}
+
+#[test]
+fn a_child_memoed_before_routing_existed_is_resumed_without_a_route() {
+    let record: bcode_workflow::models::TaskRecord = serde_json::from_value(json!({
+        "run_id": "run-1",
+        "id": 2,
+        "kind": bcode_workflow::steps::AGENT_KIND,
+        "version": 1,
+        "input": {},
+        "state": serde_json::to_value(bcode_workflow::models::TaskState::pending(Value::Null))
+            .expect("state"),
+        "created_at": 0,
+        "revision": 1,
+        "memos": {
+            "session@0": { "id": "child", "parent": "launcher" },
+            "turn@0": "t-0",
+        },
+    }))
+    .expect("record");
+    let session = crate::agent::memoed_session(&record).expect("memoed");
+    assert_eq!(session.interaction_destination, None);
 }
 
 /// A run of `definition` (named `review`) under a fresh daemon, from `session` when given,

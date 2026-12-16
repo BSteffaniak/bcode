@@ -305,3 +305,48 @@ async fn run_inspection_is_bounded() {
         snapshot.diagnostics
     );
 }
+
+#[tokio::test]
+async fn a_workflow_agent_prompt_routed_to_the_launching_session_is_listed_once_as_routed() {
+    let launcher = SessionId::new();
+    let step = SessionId::new();
+    let mut source = FakeSource::new();
+    source.add_session(launcher, None, "Chat");
+    // The agent step's child of the launching session routes its prompts there.
+    source.add_session(step, Some(launcher), "review · implement");
+    source.permissions = vec![routed(
+        permission("p-step", step, "shell", &json!({ "command": "make" })),
+        launcher,
+    )];
+    source.runs = Some(vec![run("run-1", Some(launcher), 1_000, Some(step), &[])]);
+
+    let snapshot = collect(&source, Some(launcher)).await.unwrap();
+
+    assert_eq!(
+        ids(&snapshot),
+        ["perm:p-step"],
+        "one item, not one per path"
+    );
+    let item = &snapshot.items[0];
+    assert_eq!(item.group, AttentionGroup::Mine);
+    assert_eq!(
+        item.relation,
+        Some(AttentionRelation::RoutedToCurrentSession)
+    );
+    assert_eq!(
+        item.session_id,
+        Some(step),
+        "the source stays the agent's session"
+    );
+    assert_eq!(
+        item.workflow
+            .as_ref()
+            .map(|workflow| workflow.run_id.as_str()),
+        Some("run-1")
+    );
+    // Summaries carry the relation, so the TUI can tell the prompt is already on screen.
+    assert_eq!(
+        item.brief().relation,
+        Some(AttentionRelation::RoutedToCurrentSession)
+    );
+}

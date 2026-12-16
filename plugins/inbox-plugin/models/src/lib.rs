@@ -329,6 +329,7 @@ impl AttentionItem {
             id: self.id.clone(),
             kind: self.kind,
             group: self.group,
+            relation: self.relation,
             summary: self.summary.clone(),
             session_id: self.session_id,
             session_name: self.session_name.clone(),
@@ -448,6 +449,10 @@ pub struct AttentionItemBrief {
     pub kind: AttentionKind,
     /// [`AttentionItem::group`].
     pub group: AttentionGroup,
+    /// [`AttentionItem::relation`], relative to [`InboxSummary::viewer_session_id`]. Absent
+    /// from summaries of builds that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<AttentionRelation>,
     /// [`AttentionItem::summary`].
     pub summary: String,
     /// [`AttentionItem::session_id`].

@@ -75,7 +75,8 @@ Each child turn is admitted with a permission mode derived from the retained pol
 Child permission requests and questions are routed to the parent session's view through the
 existing interaction route, so the user sees and answers them there. Delegation never gives the
 parent agent decision authority over its child's prompts: `harness.respond` refuses Bcode
-children.
+children. The daemon authorizes the route from the child's retained delegation intent; see
+[Interaction routing](permissions.md#interaction-routing) for every association it accepts.
 
 ## Cancellation
 

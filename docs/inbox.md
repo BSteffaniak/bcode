@@ -152,7 +152,8 @@ presentation in that terminal: it never changes what is pending or how an item i
   is not saved to the session): the kind and one-line summary, where it comes from (session,
   workflow run and step), and how to act (`/inbox`, or the item's `bcode inbox approve|deny|
   answer|open` command). Several items appearing together share one notice. Items from the
-  session the TUI shows are not noticed, since that session's own UI already shows them. When
+  session the TUI shows are not noticed, since that session's own UI already shows them; nor are
+  requests routed to it (a sub-agent's or a workflow agent step's), which pop up there too. When
   the TUI starts, what is already waiting is summarized in a single notice instead.
 * **Session badges.** The session picker and the child monitor (`ctrl+g`) mark sessions with
   pending items: `! needs you` (or `! 3 need you`; a narrow monitor shows `!`).

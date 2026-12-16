@@ -23,6 +23,7 @@ fn session() -> AgentSession {
         turn: Some("t-1".into()),
         resumes: 0,
         shared: false,
+        interaction_destination: None,
     }
 }
 
@@ -140,6 +141,7 @@ fn memos_are_read_per_attempt() {
             turn: Some("t-0".into()),
             resumes: 0,
             shared: false,
+            interaction_destination: None,
         })
     );
     record.memos.insert("turn@0#1".into(), json!("t-0b"));
@@ -150,6 +152,7 @@ fn memos_are_read_per_attempt() {
             turn: Some("t-0b".into()),
             resumes: 1,
             shared: false,
+            interaction_destination: None,
         })
     );
     record.attempt = 1;

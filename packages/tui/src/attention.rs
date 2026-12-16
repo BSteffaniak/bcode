@@ -20,7 +20,7 @@ use bcode_config::notifications::{
 };
 use bcode_inbox_plugin_models::{
     AttentionAction, AttentionCounts, AttentionGroup, AttentionItemBrief, AttentionKind,
-    INBOX_CONTRACT_VERSION, InboxSummary, MAX_SUMMARY_ITEMS, SummaryRequest,
+    AttentionRelation, INBOX_CONTRACT_VERSION, InboxSummary, MAX_SUMMARY_ITEMS, SummaryRequest,
 };
 use bcode_session_models::SessionId;
 
@@ -214,8 +214,9 @@ impl AttentionWatch {
                 .items
                 .iter()
                 .filter(|item| !self.noticed.contains(&item.id))
-                // The viewed session shows its own requests itself.
-                .filter(|item| viewer.is_none() || item.session_id != viewer)
+                // The viewed session shows its own requests itself, and the requests routed to
+                // it (a sub-agent's or a workflow agent step's) pop up there too.
+                .filter(|item| !shown_by_viewer(item, viewer, summary.viewer_session_id))
                 .collect();
             if self.config.notices && !fresh.is_empty() {
                 update.notices.push(arrival_notice(&fresh, open_hint));
@@ -296,6 +297,19 @@ impl AttentionWatch {
             .filter(|counts| counts.total > 0)
     }
 
+    /// Where the pending permission `permission_id` comes from (its session, workflow run and
+    /// step), when the last summary lists it.
+    #[must_use]
+    pub fn permission_origin(&self, permission_id: &str) -> Option<String> {
+        let id = bcode_inbox_plugin_models::permission_item_id(permission_id);
+        self.summary
+            .as_ref()?
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(origin_text)
+    }
+
     /// Sessions with pending items and how many each has.
     #[must_use]
     pub fn sessions(&self) -> BTreeMap<SessionId, u32> {
@@ -305,6 +319,22 @@ impl AttentionWatch {
             .map(|summary| summary.counts.by_session.clone())
             .unwrap_or_default()
     }
+}
+
+/// Whether the session this TUI shows already presents `item` itself: its own request, or one
+/// routed to it. The summary's relations are relative to `related_to`, the session it was asked
+/// about, so a routed relation counts only while that is still the shown session.
+fn shown_by_viewer(
+    item: &AttentionItemBrief,
+    viewer: Option<SessionId>,
+    related_to: Option<SessionId>,
+) -> bool {
+    let Some(viewer) = viewer else {
+        return false;
+    };
+    item.session_id == Some(viewer)
+        || (related_to == Some(viewer)
+            && item.relation == Some(AttentionRelation::RoutedToCurrentSession))
 }
 
 fn plural(count: u32, one: &str, many: &str) -> String {
@@ -587,6 +617,7 @@ pub mod fixtures {
                 } else {
                     AttentionGroup::Other
                 },
+                relation: None,
                 summary: "shell: cargo test".to_owned(),
                 session_id: Some(session),
                 session_name: None,

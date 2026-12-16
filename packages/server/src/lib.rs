@@ -11757,15 +11757,20 @@ async fn validate_interaction_route(
                 || source.execution.as_ref().is_some_and(|execution| {
                     execution.provenance.parent_session_id == route.destination_session_id
                 }));
-        // A delegated child surfaces its interactions in its canonical parent's view. The
-        // retained creation intent, not the caller, establishes the association.
+        // A spawned child surfaces its interactions in its canonical parent's view only when its
+        // immutable creation declared so: a delegation intent, or an initial-admission route to
+        // that parent retained in the creation request (workflow agent steps). The retained
+        // canonical creation, not the caller, establishes the association, so a route cannot be
+        // attached to a session created without one.
         if !permitted
             && route.version == 1
             && source.parent_id == Some(route.destination_session_id)
         {
-            permitted = native_delegation::delegation_intent(state, session_id)
+            permitted = session_spawning::retained_spawn(state, session_id)
                 .await?
-                .is_some_and(|(parent, _)| parent == route.destination_session_id);
+                .is_some_and(|spawn| {
+                    session_spawning::retained_parent_route(&spawn, route.destination_session_id)
+                });
         }
         if !permitted {
             return Err(

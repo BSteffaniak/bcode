@@ -162,6 +162,28 @@ To see every pending request in the daemon (including those of other sessions an
 
 Permission registration fences list/resolve calls across canonical persistence and pending-map insertion. Canonical append may wake subscribers, but their fetch cannot return until registration completes. Failed persistence never exposes an approvable request. Plugin publication and routed invalidations happen after registration and outside the queue lock; notifications are invalidations, not execution authority. Refresh reconciles resolved dialogs, and fetch failures remain visible rather than silently leaving the UI waiting.
 
+### Interaction routing
+
+A turn may carry an interaction route naming another session whose view should also show its
+permission requests and questions. The route is a notification destination only: a routed request
+is still resolved in its source session, under that session's policy, and the destination's agent
+gets no authority over it. The daemon admits a route only when the destination is one of:
+
+* the session itself;
+* the interactive parent recorded in the session's execution-session provenance;
+* the session's canonical parent, when the session's immutable creation record declares that
+  parent as its interaction destination. Two creations declare it: a native delegation intent
+  ([native delegation](native-delegation.md)), and a composed spawn whose initial admission
+  carried a route to that same parent (how [workflow agent steps](workflows.md#where-an-agents-prompts-appear)
+  spawn their children).
+
+The association is read from canonical state (one creation event), never from the caller's claim:
+a route cannot be attached later to a session created without one, a spawn may declare only its
+own parent (or the child itself), and any other destination or an unknown route version is
+refused before anything is created or admitted. Any client that may spawn a child under a session
+may declare the route for that new child; it cannot redirect the prompts of sessions that already
+exist.
+
 ## Actions
 
 * `allow` — run the tool immediately. No prompt.

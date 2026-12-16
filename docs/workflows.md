@@ -250,6 +250,32 @@ Where it shows:
   and step it belongs to; see [Inbox](inbox.md). The TUI's attention indicator counts that one
   item, so a blocked step is never counted twice.
 
+#### Where an agent's prompts appear
+
+When the run was started from a chat session (`/goal` or `/loop` typed there, or a workflow tool
+call it made), a `fresh` agent step's permission requests and questions pop up in that chat, the
+way a native sub-agent's do. The prompt says where it comes from, e.g. `Permission requested:
+shell.run (from session "build · implement" · workflow run 3f2a… (build) · step implement)`.
+The request also stays listed once in the inbox (as "routed to this session"), and the TUI adds
+no arrival notice for it while that chat is shown, since the prompt is already on screen.
+
+The step spawns its child with an interaction route to the run's session, and every later turn in
+that child (continuations of lost turns) carries the same route. Routing only decides where the
+prompt is shown: approving, denying or answering it still resolves it in the agent's own session,
+and the launching chat's agent gets no authority over it. The daemon admits the route only toward
+the session the child was created under, and only because the child's immutable creation record
+declares it (see [Interaction routing](permissions.md#interaction-routing)).
+
+* `shared` steps run in the launching session itself, so their prompts are already there.
+* `fork` steps are not routed: a fork has no creation record the daemon can cheaply check against
+  the run's session. Their prompts reach a person through the inbox, the TUI's attention
+  indicator and notices, and the blocked-step views above.
+* A run with no launching session (started by a trigger, or from a shell rather than a chat)
+  routes nothing; the inbox and notifications are where its prompts show.
+* Children recorded by builds before routing existed keep running unrouted after an upgrade.
+* Detaching a run from its session does not move prompts of agent children already spawned: they
+  are canonical children of that session and keep routing there.
+
 ### `script` (provided by plugins)
 
 Runs a script: `runtime` (`js` or `lua`) and `entry`, the script's file name beside the

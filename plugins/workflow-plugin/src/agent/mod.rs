@@ -25,6 +25,17 @@
 //! 2. reads the turn's result. While the turn runs, the task parks on a durable sleep and
 //!    polls again when woken, so no phase stays open for the length of an agent turn.
 //!
+//! # Where its prompts appear
+//!
+//! A `fresh` child of the run's session is spawned with an interaction route to that session,
+//! and every later turn in it (resumes) carries the same route. The daemon retains the route in
+//! the child's canonical creation and admits it only toward that creation parent, so the
+//! agent's permission requests and questions show in the launching chat, like a native
+//! sub-agent's, while deciding them stays with the child. `shared` turns run in the launching
+//! session itself. A `fork` has no creation record the daemon can check cheaply against the
+//! run's session, and a top-level `fresh` session has no launching session, so neither is
+//! routed: their prompts reach a person through the inbox and its notifications.
+//!
 //! # Blocked on a person
 //!
 //! When a poll finds the session waiting for a permission decision or for an answer, the
@@ -110,6 +121,9 @@ const TRANSIENT_FAILURES: [&str; 2] = ["provider_unavailable", "idle_timeout"];
 /// Checkpoint field recording what the session waited on a person for at the last poll.
 const WAITING_ON: &str = "waiting_on";
 
+/// Session memo field naming the session the agent's interactions are routed to.
+const ROUTE_FIELD: &str = "route";
+
 /// Memo holding a fork's source.
 const FORK_MEMO: &str = "fork";
 
@@ -153,6 +167,10 @@ pub struct AgentSession {
     pub resumes: u32,
     /// Whether the session is the run's own (`context = "shared"`).
     pub shared: bool,
+    /// The session whose view shows this session's permission requests and questions: the
+    /// run's session, for a child spawned with that route. Every turn admitted in the session
+    /// carries it, so resumes surface there too.
+    pub interaction_destination: Option<String>,
 }
 
 /// The session and turn memoed on a running agent task, keyed per attempt.
@@ -161,6 +179,12 @@ pub fn memoed_session(record: &bcode_workflow::models::TaskRecord) -> Option<Age
     let memo = record.memos.get(&memo_name(SESSION_MEMO, record.attempt))?;
     let session = memo.get("id")?.as_str()?.to_owned();
     let shared = memo.get("shared").and_then(Value::as_bool).unwrap_or(false);
+    // Memos written before routing existed lack it: their children were spawned without a
+    // route, and a route the daemon never retained would be refused.
+    let interaction_destination = memo
+        .get(ROUTE_FIELD)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let turn_memo = |resume: u32| {
         record
             .memos
@@ -177,6 +201,7 @@ pub fn memoed_session(record: &bcode_workflow::models::TaskRecord) -> Option<Age
         turn: turn_memo(resumes),
         resumes,
         shared,
+        interaction_destination,
     })
 }
 
@@ -368,15 +393,21 @@ impl AgentKind {
                     .map_err(|error| session_error(&error).into())
             }
             (AgentContext::Fresh, Some(parent)) => {
+                // The child's prompts appear in the launching session's view as well. The route
+                // is memoed with the child's identity so a repeated spawn presents the identical
+                // request: a child memoed without one is spawned without one.
                 let candidate = json!({
                     "id": bcode_session_models::SessionId::new().to_string(),
                     "parent": parent,
+                    ROUTE_FIELD: parent,
                 });
                 let chosen = runtime.memo(&session_memo, candidate).await?;
                 let child = chosen["id"].as_str().unwrap_or_default().to_owned();
                 let parent = chosen["parent"].as_str().unwrap_or(&parent).to_owned();
+                let mut request = request.clone();
+                request.interaction_destination = chosen[ROUTE_FIELD].as_str().map(str::to_owned);
                 self.sessions
-                    .spawn_child(&parent, &child, request)
+                    .spawn_child(&parent, &child, &request)
                     .await
                     .map_err(|error| session_error(&error).into())
             }
@@ -450,6 +481,7 @@ impl AgentKind {
                 ),
             },
             idempotency_key: key,
+            interaction_destination: None,
         };
         let turn = self.admit_first_turn(runtime, step, &request).await?;
         runtime
@@ -537,6 +569,7 @@ impl AgentKind {
                 runtime.run_id(),
                 runtime.task_id().0
             ),
+            interaction_destination: session.interaction_destination.clone(),
         };
         tracing::info!(
             session = session.session,

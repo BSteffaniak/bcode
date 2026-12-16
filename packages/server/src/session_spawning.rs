@@ -21,6 +21,52 @@ fn failed(stage: SessionSpawnStage, code: &str, message: &str) -> SessionSpawnRe
     }
 }
 
+/// The composed spawn request retained in `session_id`'s canonical creation, when it was
+/// spawned. Reads one creation event; never replays history.
+///
+/// # Errors
+///
+/// * The session's canonical history cannot be read.
+pub async fn retained_spawn(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+) -> Result<Option<SessionSpawnRequest>, bcode_session::SessionError> {
+    let events = state
+        .sessions
+        .session_events_range(session_id, 1, 1, 1)
+        .await?;
+    Ok(events.into_iter().find_map(|event| match event.kind {
+        bcode_session_models::SessionEventKind::ChildSessionCreated {
+            spawning: Some(spawning),
+            ..
+        } if spawning.creation.child_id == session_id => Some(*spawning),
+        _ => None,
+    }))
+}
+
+/// Whether `spawn` declared, at canonical creation, that the child surfaces its interactions in
+/// `destination`, its canonical parent's view.
+///
+/// The declaration is the initial admission's interaction route as retained in the immutable
+/// creation request; delegated children are declared by their delegation intent. A session that
+/// was not spawned this way, or a destination other than its creation parent, is never declared.
+#[must_use]
+pub fn retained_parent_route(
+    spawn: &SessionSpawnRequest,
+    destination: bcode_session_models::SessionId,
+) -> bool {
+    spawn.creation.parent_id == destination
+        && (spawn.delegation.is_some()
+            || spawn
+                .admission
+                .execution
+                .interaction_route
+                .as_ref()
+                .is_some_and(|route| {
+                    route.version == 1 && route.destination_session_id == destination
+                }))
+}
+
 fn resolve_registered_profile_metadata(
     registry: &bcode_plugin::AuthProviderRegistry,
     config: &bcode_config::BcodeConfig,
@@ -328,21 +374,24 @@ async fn spawn_with_runtime(
             "a child cannot be its own parent",
         );
     }
+    // A route to the parent is retained in the child's canonical creation and is the only way a
+    // non-delegated child may later surface its interactions in its parent's view
+    // (`retained_parent_route`). Any other destination, or an unknown route version, is refused.
     if request
         .admission
         .execution
         .interaction_route
         .as_ref()
         .is_some_and(|route| {
-            route.destination_session_id != request.creation.child_id
-                && (request.delegation.is_none()
-                    || route.destination_session_id != request.creation.parent_id)
+            route.version != 1
+                || (route.destination_session_id != request.creation.child_id
+                    && route.destination_session_id != request.creation.parent_id)
         })
     {
         return failed(
             SessionSpawnStage::Preparation,
             "session_spawn_interaction_route_invalid",
-            "child interactions must target the child or, when delegated, its parent",
+            "child interactions must target the child or its parent",
         );
     }
     if request.admission.execution.request_context_id.is_some()
@@ -868,6 +917,128 @@ mod tests {
                 .await
                 .unwrap(),
             before
+        );
+    }
+
+    fn route_to(destination: SessionId) -> bcode_session_models::ExecutionInteractionRoute {
+        bcode_session_models::ExecutionInteractionRoute {
+            version: 1,
+            destination_session_id: destination,
+        }
+    }
+
+    fn routed(destination: SessionId) -> bcode_session_models::TurnExecutionOptions {
+        bcode_session_models::TurnExecutionOptions {
+            interaction_route: Some(route_to(destination)),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_spawned_with_a_parent_route_may_route_later_turns_to_that_parent_only() {
+        let (_root, state, mut request) = fixture().await;
+        let parent = request.creation.parent_id;
+        let child = request.creation.child_id;
+        request.admission.priority = TurnPriority::Interactive;
+        request.admission.execution.interaction_route = Some(route_to(parent));
+        let spawned = Box::pin(spawn(&state, ClientId::new(), request.clone())).await;
+        spawned.validate().unwrap();
+        assert!(spawned.failure.is_none(), "{:?}", spawned.failure);
+        assert!(matches!(
+            spawned.admission,
+            Some(TurnAdmission::Accepted(_) | TurnAdmission::Deferred(_))
+        ));
+        let retained = retained_spawn(&state, child).await.unwrap().unwrap();
+        assert!(retained_parent_route(&retained, parent));
+
+        // Later turns of that child (workflow resumes) may route to the creation parent...
+        crate::validate_interaction_route(&state, child, &routed(parent))
+            .await
+            .unwrap();
+        // ...and nowhere else, even another existing session.
+        let stranger = state
+            .sessions
+            .create_session(None, std::env::current_dir().unwrap())
+            .await
+            .unwrap()
+            .id;
+        assert!(
+            crate::validate_interaction_route(&state, child, &routed(stranger))
+                .await
+                .is_err()
+        );
+        // The parent cannot route its own interactions back into the child's view.
+        assert!(
+            crate::validate_interaction_route(&state, parent, &routed(child))
+                .await
+                .is_err()
+        );
+
+        // A canonical child spawned without the route has no association: being a child is not
+        // enough, and a later caller claim cannot add one.
+        let mut plain = request.clone();
+        plain.creation.child_id = SessionId::new();
+        plain.admission.execution.interaction_route = None;
+        let plain_spawn = Box::pin(spawn(&state, ClientId::new(), plain.clone())).await;
+        assert!(plain_spawn.failure.is_none(), "{:?}", plain_spawn.failure);
+        assert!(
+            crate::validate_interaction_route(&state, plain.creation.child_id, &routed(parent))
+                .await
+                .is_err()
+        );
+        // A session created as a child without a composed spawn has no retained request.
+        let created = state
+            .sessions
+            .create_child_session(SessionChildCreateRequest {
+                child_id: SessionId::new(),
+                parent_id: parent,
+                name: None,
+                working_directory: std::env::current_dir().unwrap(),
+            })
+            .await
+            .unwrap()
+            .id;
+        assert!(
+            crate::validate_interaction_route(&state, created, &routed(parent))
+                .await
+                .is_err()
+        );
+        // Unrelated top-level sessions cannot claim the parent either.
+        assert!(
+            crate::validate_interaction_route(&state, stranger, &routed(parent))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spawn_route_to_another_session_or_an_unknown_version_creates_nothing() {
+        let (_root, state, mut request) = fixture().await;
+        let stranger = state
+            .sessions
+            .create_session(None, std::env::current_dir().unwrap())
+            .await
+            .unwrap()
+            .id;
+        request.admission.execution.interaction_route = Some(route_to(stranger));
+        let result = Box::pin(spawn(&state, ClientId::new(), request.clone())).await;
+        let failure = result.failure.unwrap();
+        assert_eq!(failure.stage, SessionSpawnStage::Preparation);
+        assert_eq!(failure.code, "session_spawn_interaction_route_invalid");
+        let mut future = route_to(request.creation.parent_id);
+        future.version = 2;
+        request.admission.execution.interaction_route = Some(future);
+        let result = Box::pin(spawn(&state, ClientId::new(), request.clone())).await;
+        assert_eq!(
+            result.failure.unwrap().code,
+            "session_spawn_interaction_route_invalid"
+        );
+        assert!(
+            state
+                .sessions
+                .session_summary_non_owning(request.creation.child_id)
+                .await
+                .is_err()
         );
     }
 

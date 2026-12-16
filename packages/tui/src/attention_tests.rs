@@ -5,7 +5,7 @@ use bcode_config::notifications::{
 };
 use bcode_inbox_plugin_models::{
     AttentionAction, AttentionCounts, AttentionGroup, AttentionItemBrief, AttentionKind,
-    INBOX_CONTRACT_VERSION, InboxSummary, WorkflowContext,
+    AttentionRelation, INBOX_CONTRACT_VERSION, InboxSummary, WorkflowContext,
 };
 use bcode_session_models::SessionId;
 
@@ -20,6 +20,7 @@ fn item(id: &str, kind: AttentionKind, group: AttentionGroup) -> AttentionItemBr
         id: id.to_owned(),
         kind,
         group,
+        relation: None,
         summary: format!("shell: cargo test {id}"),
         session_id: Some(session(7)),
         session_name: Some("Refactor".to_owned()),
@@ -159,6 +160,61 @@ fn several_new_items_share_one_notice_and_the_viewed_sessions_own_are_skipped() 
         update.notices
     );
     assert!(!update.notices[0].contains("perm:own"));
+}
+
+#[test]
+fn a_request_routed_to_the_viewed_session_is_not_noticed_again() {
+    let now = Instant::now();
+    let viewer = session(1);
+    let routed_summary = |viewer_session_id| {
+        // A workflow agent step's child asks; its route names the viewed session.
+        let mut routed = permission("perm:routed");
+        routed.session_id = Some(session(9));
+        routed.relation = Some(AttentionRelation::RoutedToCurrentSession);
+        let mut summary = summary(vec![routed]);
+        summary.viewer_session_id = viewer_session_id;
+        summary
+    };
+
+    let mut watch = started(NotificationsConfig::default(), now);
+    let update = watch.apply(now, Some(viewer), None, Ok(routed_summary(Some(viewer))));
+    assert!(
+        update.notices.is_empty(),
+        "the routed prompt pops up in the viewed session: {:?}",
+        update.notices
+    );
+
+    // Relations describe the session the summary was asked about. Once the TUI shows another
+    // session, the same relation no longer means the prompt is on screen.
+    let mut watch = started(NotificationsConfig::default(), now);
+    let update = watch.apply(
+        now,
+        Some(session(2)),
+        None,
+        Ok(routed_summary(Some(viewer))),
+    );
+    assert_eq!(update.notices.len(), 1, "{:?}", update.notices);
+}
+
+#[test]
+fn a_routed_prompt_can_name_the_workflow_step_it_comes_from() {
+    let now = Instant::now();
+    let mut watch = started(NotificationsConfig::default(), now);
+    let mut routed = permission("perm:p-step");
+    routed.session_name = Some("build · implement".to_owned());
+    routed.workflow = Some(WorkflowContext {
+        run_id: "run-0123456789".to_owned(),
+        definition: Some("build".to_owned()),
+        task_id: Some(3),
+        step_key: Some("implement".to_owned()),
+        run_session_id: Some(session(1)),
+    });
+    watch.apply(now, Some(session(1)), None, Ok(summary(vec![routed])));
+    assert_eq!(
+        watch.permission_origin("p-step").as_deref(),
+        Some("session \"build · implement\" · workflow run run-0123 (build) · step implement")
+    );
+    assert_eq!(watch.permission_origin("p-other"), None);
 }
 
 #[test]

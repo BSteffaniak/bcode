@@ -4836,6 +4836,31 @@ fn reconcile_permission_dialog(
     }
 }
 
+/// Where a permission routed to the viewed session comes from, for its prompt: the inbox's
+/// origin (session, workflow run and step) when it lists the request, else the source session's
+/// title when this TUI knows it, else its short id. Presentation only.
+fn routed_permission_origin(
+    chat: &ActiveChat,
+    permission: &bcode_ipc::PermissionSummary,
+) -> String {
+    if let Some(origin) = chat
+        .app
+        .attention()
+        .permission_origin(&permission.permission_id)
+    {
+        return origin;
+    }
+    chat.app
+        .known_session_title(permission.session_id)
+        .map_or_else(
+            || {
+                let id = permission.session_id.to_string();
+                format!("session {}", id.chars().take(8).collect::<String>())
+            },
+            |title| format!("session \"{title}\""),
+        )
+}
+
 fn apply_permission_list_result(
     chat: &mut ActiveChat,
     loop_state: &mut ChatLoopState,
@@ -4843,14 +4868,25 @@ fn apply_permission_list_result(
 ) {
     match result {
         Ok(permissions) => {
+            let viewing = chat.viewing_session_id();
             let active_permissions = permissions
                 .iter()
                 .filter(|permission| {
-                    chat.viewing_session_id()
-                        .is_some_and(|session_id| permission.is_addressed_to(session_id))
+                    viewing.is_some_and(|session_id| permission.is_addressed_to(session_id))
                 })
                 .cloned()
-                .map(permission_summary_view)
+                .map(|permission| {
+                    // A request routed here from another session (a sub-agent or a workflow
+                    // agent step) says where it comes from; deciding it still resolves it in
+                    // that session.
+                    let origin = (Some(permission.session_id) != viewing)
+                        .then(|| routed_permission_origin(chat, &permission));
+                    let mut view = permission_summary_view(permission);
+                    if let Some(origin) = origin {
+                        view.title = view.title.map(|title| format!("{title} (from {origin})"));
+                    }
+                    view
+                })
                 .collect::<Vec<_>>();
             chat.app
                 .set_pending_permission_views(active_permissions.clone());
