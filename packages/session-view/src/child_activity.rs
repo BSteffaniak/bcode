@@ -135,6 +135,9 @@ pub fn combine_activity_windows(
         }
     }
     for window in pages {
+        // Callers supply windows in cursor order, not observation-time order.
+        // A terminal continuation must clear the previous page's cursor.
+        page.next_after = window.next_after;
         if window.observed_at_ms >= page.observed_at_ms {
             page.own = window.own;
             page.observed_at_ms = window.observed_at_ms;

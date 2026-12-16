@@ -819,6 +819,7 @@ impl ChatLoopState {
             std::collections::VecDeque<super::effects::ScheduledEffect>,
         >,
     ) {
+        schedule_monitor_refresh(chat);
         // The catalog stream belongs to the modal, not to the chat session. Closing
         // via any route cancels the keyed effect and drops its client subscription.
         if !self.has_session_picker() {
@@ -3541,23 +3542,41 @@ fn external_connection_notice(applications: &[String]) -> Option<String> {
     ))
 }
 
+fn schedule_monitor_refresh(chat: &mut ActiveChat) {
+    if chat.attached_session_id().is_some() {
+        for effect in chat.app.take_monitor_refresh() {
+            chat.replace_effect(effect);
+        }
+    }
+}
+
 /// Reserve on the original completion before queue admission. Failure leaves the parent
 /// recovery-required; no tokenless dispatch or second correlation ledger is permitted.
 pub fn transfer_frontend_follow_up(
     chat: &mut ActiveChat,
     parent: &mut super::plugin_tui::dynamic::FrontendEffectResponsibility,
-    effect: TuiEffect,
+    mut effect: TuiEffect,
 ) -> bool {
     let Ok(token) = parent.follow_up() else {
         parent.recovery_required();
         return false;
     };
+    chat.app.stamp_child_effect(&mut effect);
     let transfer = super::plugin_tui::dynamic::FrontendEffectTransfer::new(effect, token);
     if let Err(returned) = chat
         .pending_effects
         .try_push_frontend(super::effects::EffectSchedule::Replace, transfer)
     {
         let mut rejected = *returned;
+        match &rejected.effect {
+            TuiEffect::LoadChildActivity { session_id, .. } => {
+                chat.app.finish_child_request(true, *session_id);
+            }
+            TuiEffect::LoadSessionChildren { parent_id, .. } => {
+                chat.app.finish_child_request(false, *parent_id);
+            }
+            _ => {}
+        }
         if rejected.responsibility.not_dispatched().is_err() {
             rejected.responsibility.recovery_required();
         }
@@ -3597,8 +3616,14 @@ pub fn apply_effect_result_with_frontend(
             if !chat.app.accepts_child_result(false, parent_id, generation) {
                 return;
             }
-            if let Ok(page) = &result {
-                chat.app.apply_monitor_children(parent_id, page);
+            chat.app.finish_child_request(false, parent_id);
+            match &result {
+                Ok(page) => chat.app.apply_monitor_children(parent_id, page),
+                Err(error) if loop_state.session_picker.is_none() => {
+                    chat.app
+                        .monitor_observation_failed(parent_id, &error.to_string());
+                }
+                Err(_) => {}
             }
             if let Some(picker) = loop_state.session_picker.as_mut() {
                 match result {
@@ -3617,11 +3642,12 @@ pub fn apply_effect_result_with_frontend(
             if !chat.app.accepts_child_result(true, session_id, generation) {
                 return;
             }
-            if chat.attached_session_id() == Some(session_id) {
-                chat.app.apply_child_activity(result);
-            } else if chat.app.monitor_discovery_frontier().contains(&session_id) {
+            let after = chat.app.finish_child_request(true, session_id);
+            if chat.attached_session_id() == Some(session_id)
+                || chat.app.monitor_discovery_frontier().contains(&session_id)
+            {
                 match result {
-                    Ok(page) => chat.app.apply_monitor_activity(session_id, page),
+                    Ok(page) => chat.app.apply_activity_window(session_id, after, page),
                     Err(error) => chat
                         .app
                         .monitor_observation_failed(session_id, &error.to_string()),
@@ -5330,18 +5356,7 @@ fn apply_root_slash_command_outcome(
         SlashCommandOutcome::Exit => chat.app.request_exit(),
         SlashCommandOutcome::OpenChildMonitor => {
             chat.app.open_child_panel();
-            if let Some(session_id) = chat.attached_session_id() {
-                chat.replace_effect(TuiEffect::LoadChildActivity {
-                    session_id,
-                    after: None,
-                    generation: 0,
-                });
-                chat.replace_effect(TuiEffect::LoadSessionChildren {
-                    parent_id: session_id,
-                    after: None,
-                    generation: 0,
-                });
-            }
+            schedule_monitor_refresh(chat);
         }
         SlashCommandOutcome::SearchSessions => {
             loop_state.open_session_search(chat);

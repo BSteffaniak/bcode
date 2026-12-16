@@ -42,6 +42,8 @@ use super::transcript_resident_window::{TranscriptResidentWindow, TranscriptWind
 
 const THEME_TRANSITION_INVALIDATION_KEY: &str = "theme-transition";
 const ACTIVITY_ANIMATION_INVALIDATION_KEY: &str = "activity-animation";
+const MONITOR_REFRESH_KEY: &str = "child-monitor-refresh";
+const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const THEME_TRANSITION_FRAME: Duration = Duration::from_millis(16);
 const RESIDENT_TRANSCRIPT_MAX_EVENTS: usize = 1_024;
 const RESIDENT_TRANSCRIPT_TARGET_EVENTS: usize = 512;
@@ -214,6 +216,16 @@ struct PendingReasoningEffort {
     generation: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+struct MonitorRefresh {
+    deadline: Option<Instant>,
+    requested: bool,
+    manual: bool,
+    rotation: usize,
+    pending: BTreeMap<(bool, SessionId), Option<SessionId>>,
+    windows: BTreeMap<(SessionId, Option<SessionId>), bcode_session_models::SessionActivityPage>,
+}
+
 #[derive(Debug, Clone)]
 struct ChildWatchPresentation {
     windows: Vec<bcode_session_models::SessionChildQuery>,
@@ -286,6 +298,7 @@ pub const PERMISSION_BYPASS_INDICATOR: &str = "DANGER: PERMISSION BYPASS ACTIVE"
 pub struct BmuxApp {
     child_request_fence: crate::child_request_fence::ChildRequestFence,
     child_watch: ChildWatchPresentation,
+    monitor_refresh: MonitorRefresh,
     child_activity: Option<bcode_session_models::SessionActivityPage>,
     child_activity_error: Option<String>,
     child_panel: ChildPanelPresentation,
@@ -499,6 +512,7 @@ impl BmuxApp {
         Self {
             child_request_fence: crate::child_request_fence::ChildRequestFence::default(),
             child_watch: ChildWatchPresentation::default(),
+            monitor_refresh: MonitorRefresh::default(),
             child_activity: None,
             child_activity_error: None,
             child_panel: ChildPanelPresentation::Hidden,
@@ -840,13 +854,7 @@ impl BmuxApp {
         self.session_view.set_usage_summary(summary.clone());
     }
 
-    /// Apply canonical session metadata from an attach/list response.
-    ///
-    /// Uses `SessionSummary::title()` as the single source of truth for the
-    /// resolved display name (`name` → `explicit_name` → `derived_title`).
-    /// This ensures that bounded first-event discovery on the server side
-    /// (which may populate `explicit_name` or `derived_title`) is reflected
-    /// in the TUI cache without duplicating fallback logic.
+    /// Fence each bounded operation and remember its requested cursor until completion.
     pub(crate) fn stamp_child_effect(&mut self, effect: &mut super::effects::TuiEffect) -> bool {
         match effect {
             super::effects::TuiEffect::LoadSessionChildren {
@@ -855,6 +863,9 @@ impl BmuxApp {
                 after,
                 ..
             } => {
+                self.monitor_refresh
+                    .pending
+                    .insert((false, *parent_id), *after);
                 self.retain_child_watch_window(*parent_id, *after);
                 *generation = self.child_request_fence.begin(false, *parent_id);
                 true
@@ -865,6 +876,9 @@ impl BmuxApp {
                 generation,
             } => {
                 *after = self.monitor_activity_cursor(*session_id);
+                self.monitor_refresh
+                    .pending
+                    .insert((true, *session_id), *after);
                 let target = bcode_session_models::SessionActivityTarget {
                     session_id: *session_id,
                     query: bcode_session_models::SessionActivityQuery {
@@ -885,6 +899,7 @@ impl BmuxApp {
     }
 
     pub(crate) fn invalidate_child_requests(&mut self) {
+        self.monitor_refresh.pending.clear();
         self.child_request_fence = crate::child_request_fence::ChildRequestFence::default();
     }
 
@@ -898,6 +913,185 @@ impl BmuxApp {
             .accepts(activity, session_id, generation)
     }
 
+    /// Coalesce open, refocus and explicit refresh until the next effect drain.
+    pub fn request_monitor_refresh(&mut self) {
+        if self.child_panel_open() {
+            self.monitor_refresh.requested = true;
+            self.monitor_refresh.manual = true;
+            self.monitor_refresh.deadline = Some(Instant::now() + MONITOR_REFRESH_INTERVAL);
+        }
+    }
+
+    /// Consume a single refresh request without replacing slow periodic work.
+    pub(crate) fn take_monitor_refresh(&mut self) -> Vec<super::effects::TuiEffect> {
+        use super::effects::TuiEffect;
+        if !self.child_panel_open() || !std::mem::take(&mut self.monitor_refresh.requested) {
+            return Vec::new();
+        }
+        let Some(root) = self.session_id else {
+            return Vec::new();
+        };
+        // Always revisit the root and selection, plus one rotating branch (including
+        // collapsed coordinators). Never recursively drain a large tree in one update.
+        let manual = std::mem::take(&mut self.monitor_refresh.manual);
+        let mut targets = BTreeSet::from([root]);
+        targets.extend(self.selected_monitor_session());
+        let frontier = self.monitor_discovery_frontier();
+        if !frontier.is_empty() {
+            let index = self.monitor_refresh.rotation % frontier.len();
+            targets.insert(frontier[index]);
+            self.monitor_refresh.rotation = index + 1;
+        }
+        let mut effects = Vec::new();
+        for id in targets {
+            if manual || !self.monitor_refresh.pending.contains_key(&(true, id)) {
+                effects.push(TuiEffect::LoadChildActivity {
+                    session_id: id,
+                    after: None,
+                    generation: 0,
+                });
+            }
+            if manual || !self.monitor_refresh.pending.contains_key(&(false, id)) {
+                effects.push(TuiEffect::LoadSessionChildren {
+                    parent_id: id,
+                    after: self.monitor_frontier_cursor(id),
+                    generation: 0,
+                });
+            }
+        }
+        effects
+    }
+
+    /// Return the requested cursor only after checking the generation fence.
+    pub(crate) fn finish_child_request(
+        &mut self,
+        activity: bool,
+        id: SessionId,
+    ) -> Option<SessionId> {
+        self.monitor_refresh
+            .pending
+            .remove(&(activity, id))
+            .flatten()
+    }
+
+    fn supersede_matching_request(
+        &mut self,
+        activity: bool,
+        id: SessionId,
+        after: Option<SessionId>,
+    ) {
+        if self.monitor_refresh.pending.get(&(activity, id)) == Some(&after) {
+            self.child_request_fence.begin(activity, id);
+            self.finish_child_request(activity, id);
+        }
+    }
+
+    fn accepted_activity(
+        &self,
+        id: SessionId,
+    ) -> Option<&bcode_session_models::SessionActivityPage> {
+        if self.session_id == Some(id) {
+            self.child_activity.as_ref()
+        } else {
+            self.child_pages.get(&id)
+        }
+    }
+
+    /// Retain the latest observation per cursor. A pending or failed watch batch
+    /// must not discard successful siblings, or invalidate a pending one-shot.
+    fn retain_activity_window(
+        &mut self,
+        id: SessionId,
+        after: Option<SessionId>,
+        mut page: bcode_session_models::SessionActivityPage,
+    ) -> bool {
+        use bcode_session_models::SessionActivityCoverage;
+        let key = (id, after);
+        let previous = self
+            .monitor_refresh
+            .windows
+            .get(&key)
+            .or_else(|| self.accepted_activity(id));
+        if page.own.session_id != id
+            || previous.is_some_and(|old| old.observed_at_ms > page.observed_at_ms)
+        {
+            return false;
+        }
+        if page.coverage == SessionActivityCoverage::Degraded && previous.is_some() {
+            self.monitor_observation_failed(id, &page.issues.join("; "));
+            return false;
+        }
+        if page.next_after.is_some() && page.next_after <= after {
+            self.monitor_observation_failed(id, "activity cursor did not advance");
+            return false;
+        }
+        if after.is_some() && page.coverage == SessionActivityCoverage::Complete {
+            page.coverage = SessionActivityCoverage::Partial;
+        }
+        let windows = &mut self.monitor_refresh.windows;
+        // A complete first page supersedes every former continuation.
+        if after.is_none()
+            && page.next_after.is_none()
+            && page.coverage == SessionActivityCoverage::Complete
+        {
+            windows.retain(|(parent, _), old| {
+                *parent != id || old.observed_at_ms > page.observed_at_ms
+            });
+        }
+        // At most two watch scopes' worth of windows, including one-shot pages.
+        if windows.len() >= 32
+            && !windows.contains_key(&key)
+            && let Some(oldest) = windows
+                .iter()
+                .min_by_key(|(_, old)| old.observed_at_ms)
+                .map(|(key, _)| *key)
+        {
+            windows.remove(&oldest);
+        }
+        windows.insert(key, page);
+        true
+    }
+
+    fn publish_activity_windows(&mut self, id: SessionId) {
+        let windows = self
+            .monitor_refresh
+            .windows
+            .iter()
+            .filter(|((parent, _), _)| *parent == id)
+            .map(|(_, page)| page.clone())
+            .collect();
+        if let Some(page) = bcode_session_view::child_activity::combine_activity_windows(windows) {
+            if self.session_id == Some(id) {
+                self.apply_child_activity(Ok(page));
+            } else {
+                self.apply_monitor_activity(id, page);
+            }
+        }
+    }
+
+    /// Merge a generation-checked one-shot with the other accepted windows.
+    pub(crate) fn apply_activity_window(
+        &mut self,
+        id: SessionId,
+        after: Option<SessionId>,
+        page: bcode_session_models::SessionActivityPage,
+    ) {
+        let next = page.next_after;
+        if self.retain_activity_window(id, after, page) {
+            self.publish_activity_windows(id);
+            // After a terminal window, a new one-shot sweep starts at the head.
+            // Previously retained tail windows must not pin its cursor to None.
+            let accepted = if self.session_id == Some(id) {
+                self.child_activity.as_mut()
+            } else {
+                self.child_pages.get_mut(&id)
+            };
+            if let Some(accepted) = accepted {
+                accepted.next_after = next;
+            }
+        }
+    }
+
     /// Apply normalized observations without modifying canonical transcript or focus.
     pub fn apply_child_activity(
         &mut self,
@@ -905,6 +1099,26 @@ impl BmuxApp {
     ) {
         match result {
             Ok(page) => {
+                if Some(page.own.session_id) != self.session_id
+                    || self
+                        .child_activity
+                        .as_ref()
+                        .is_some_and(|old| old.observed_at_ms > page.observed_at_ms)
+                {
+                    return;
+                }
+                let observed: BTreeSet<_> = page
+                    .descendants
+                    .iter()
+                    .map(|child| child.session_id)
+                    .collect();
+                if self.child_activity.as_ref().is_some_and(|old| {
+                    old.descendants
+                        .iter()
+                        .any(|child| !observed.contains(&child.session_id))
+                }) {
+                    self.session_view.invalidate_child_card_activity();
+                }
                 let now_ms = u64::try_from(
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -983,48 +1197,40 @@ impl BmuxApp {
                 Some("children: stale/degraded · invalid watch snapshot bounds".to_owned());
             return;
         }
-        let mut pages: BTreeMap<SessionId, Vec<bcode_session_models::SessionActivityPage>> =
-            BTreeMap::new();
+        let mut changed = BTreeSet::new();
         let mut errors = Vec::new();
-        for (target, result) in scope.activity.iter().zip(snapshot.activity) {
-            self.child_request_fence.begin(true, target.session_id);
-            if self.session_id != Some(target.session_id)
-                && !self
-                    .child_summaries
-                    .iter()
-                    .any(|summary| summary.id == target.session_id)
+        let mut activity: Vec<_> = scope.activity.iter().zip(snapshot.activity).collect();
+        activity.sort_by_key(|(target, _)| target.query.after);
+        for (target, result) in activity {
+            let id = target.session_id;
+            if self.session_id != Some(id)
+                && !self.child_summaries.iter().any(|summary| summary.id == id)
             {
                 continue;
             }
             match result {
-                Ok(mut page) => {
-                    if target.query.after.is_some()
-                        && page.coverage == bcode_session_models::SessionActivityCoverage::Complete
-                    {
-                        page.coverage = bcode_session_models::SessionActivityCoverage::Partial;
+                Ok(page) => {
+                    let next = page.next_after;
+                    // Other batches can re-emit this unchanged window while a newer
+                    // one-shot is in flight. Only fresh evidence may supersede it.
+                    let unchanged =
+                        self.monitor_refresh.windows.get(&(id, target.query.after)) == Some(&page);
+                    if !self.retain_activity_window(id, target.query.after, page) {
+                        continue;
                     }
-                    if let Some(after) = page.next_after {
+                    if !unchanged {
+                        self.supersede_matching_request(true, id, target.query.after);
+                    }
+                    if let Some(after) = next {
                         self.retain_child_activity_continuation(target, after);
                     }
-                    pages.entry(target.session_id).or_default().push(page);
+                    changed.insert(id);
                 }
                 Err(error) => errors.push(error.message),
             }
         }
-        // Complete replacements must not leave an old active/waiting fact behind.
-        self.child_pages.clear();
-        self.child_activity = None;
-        self.session_view.invalidate_child_card_activity();
-        for (id, windows) in pages {
-            if let Some(page) =
-                bcode_session_view::child_activity::combine_activity_windows(windows)
-            {
-                if Some(id) == self.session_id {
-                    self.apply_child_activity(Ok(page));
-                } else {
-                    self.apply_monitor_activity(id, page);
-                }
-            }
+        for id in changed {
+            self.publish_activity_windows(id);
         }
         self.child_watch.relationships.retain(|(parent, after), _| {
             scope
@@ -1032,10 +1238,12 @@ impl BmuxApp {
                 .iter()
                 .any(|query| query.parent_id == *parent && query.after == *after)
         });
-        for (query, result) in scope.children.iter().zip(snapshot.children) {
-            self.child_request_fence.begin(false, query.parent_id);
+        let mut children: Vec<_> = scope.children.iter().zip(snapshot.children).collect();
+        children.sort_by_key(|(query, _)| query.after);
+        for (query, result) in children {
             match result {
                 Ok(page) => {
+                    self.supersede_matching_request(false, query.parent_id, query.after);
                     let ids: Vec<_> = page.children.iter().map(|child| child.id).collect();
                     if page.complete
                         && page.issues.is_empty()
@@ -1057,6 +1265,10 @@ impl BmuxApp {
                             .collect();
                         self.child_summaries
                             .retain(|summary| !removed.contains(&summary.id));
+                        self.child_pages.retain(|id, _| !removed.contains(id));
+                        self.monitor_refresh
+                            .windows
+                            .retain(|(id, _), _| !removed.contains(id));
                     }
                     if self.child_watch.windows.len() < 4
                         && let Some(after) = page.next_after
@@ -1181,15 +1393,16 @@ impl BmuxApp {
     }
 
     /// Open the child monitor with keyboard focus, retaining its loaded state.
-    pub const fn open_child_panel(&mut self) {
+    pub fn open_child_panel(&mut self) {
         self.child_panel = ChildPanelPresentation::Monitor {
             pinned: self.monitor_pinned(),
             searching: false,
         };
+        self.request_monitor_refresh();
     }
 
     /// Refocus a visible panel, or explicitly close a focused one.
-    pub const fn toggle_child_panel(&mut self) {
+    pub fn toggle_child_panel(&mut self) {
         if self.child_panel_focused() {
             self.child_panel = ChildPanelPresentation::Hidden;
         } else {
@@ -1273,7 +1486,9 @@ impl BmuxApp {
                 .iter()
                 .position(|summary| summary.id == child.id)
             {
-                self.child_summaries[index] = child.clone();
+                if self.child_summaries[index].updated_at_ms <= child.updated_at_ms {
+                    self.child_summaries[index].clone_from(child);
+                }
             } else {
                 self.child_summaries.push(child.clone());
             }
@@ -1291,6 +1506,9 @@ impl BmuxApp {
                 .unwrap_or(0);
             let evicted = self.child_summaries.remove(index);
             self.child_pages.remove(&evicted.id);
+            self.monitor_refresh
+                .windows
+                .retain(|(id, _), _| *id != evicted.id);
             self.child_expanded.remove(
                 &bcode_session_view::navigation::SessionNavigationKey::from_summary(&evicted),
             );
@@ -1349,15 +1567,8 @@ impl BmuxApp {
     /// Continue the accepted bounded activity window; a terminal page restarts on the next refresh.
     #[allow(clippy::must_use_candidate)] // Option carries the result-use contract.
     pub fn monitor_activity_cursor(&self, session_id: SessionId) -> Option<SessionId> {
-        if self.session_id == Some(session_id) {
-            self.child_activity
-                .as_ref()
-                .and_then(|page| page.next_after)
-        } else {
-            self.child_pages
-                .get(&session_id)
-                .and_then(|page| page.next_after)
-        }
+        self.accepted_activity(session_id)
+            .and_then(|page| page.next_after)
     }
 
     /// Resume the bounded direct-child frontier after sparse pages.
@@ -1368,7 +1579,6 @@ impl BmuxApp {
 
     /// Surface failed coordinator observations without replacing accepted evidence with idle.
     pub fn monitor_observation_failed(&mut self, session_id: SessionId, error: &str) {
-        self.session_view.invalidate_child_card_activity();
         self.child_activity_error = Some(format!("child {session_id}: stale/degraded · {error}"));
     }
 
@@ -1378,6 +1588,14 @@ impl BmuxApp {
         session_id: SessionId,
         page: bcode_session_models::SessionActivityPage,
     ) {
+        if page.own.session_id != session_id
+            || self
+                .child_pages
+                .get(&session_id)
+                .is_some_and(|old| old.observed_at_ms > page.observed_at_ms)
+        {
+            return;
+        }
         let selected = self.selected_monitor_session();
         self.child_pages.insert(session_id, page);
         if let Some(selected) = selected {
@@ -1401,6 +1619,8 @@ impl BmuxApp {
             .find(|summary| summary.id == session_id)?;
         let key = bcode_session_view::navigation::SessionNavigationKey::from_summary(summary);
         if self.child_expanded.remove(&key) {
+            self.finish_child_request(false, session_id);
+            self.finish_child_request(true, session_id);
             self.child_request_fence.begin(false, session_id);
             self.child_request_fence.begin(true, session_id);
             return None;
@@ -1679,6 +1899,13 @@ impl BmuxApp {
         }
     }
 
+    /// Apply canonical session metadata from an attach/list response.
+    ///
+    /// Uses `SessionSummary::title()` as the single source of truth for the
+    /// resolved display name (`name` → `explicit_name` → `derived_title`).
+    /// This ensures that bounded first-event discovery on the server side
+    /// (which may populate `explicit_name` or `derived_title`) is reflected
+    /// in the TUI cache without duplicating fallback logic.
     pub fn apply_session_summary(&mut self, summary: &bcode_session_models::SessionSummary) {
         if self.session_id != Some(summary.id) {
             self.child_activity = None;
@@ -1686,6 +1913,8 @@ impl BmuxApp {
             self.child_summaries.clear();
             self.child_pages.clear();
             self.child_cursors.clear();
+            self.monitor_refresh = MonitorRefresh::default();
+            self.request_monitor_refresh();
             self.child_watch.windows.clear();
             self.child_watch.activity.clear();
             self.child_watch.navigation = SessionId::new();
@@ -3920,6 +4149,12 @@ impl BmuxApp {
     #[must_use]
     pub fn invalidation_requests(&self, now: Instant) -> Vec<InvalidationRequest> {
         let mut requests = vec![self.cursor.invalidation_request()];
+        if let Some(deadline) = self.monitor_refresh.deadline {
+            requests.push(InvalidationRequest::new(
+                InvalidationKey::new(MONITOR_REFRESH_KEY),
+                deadline,
+            ));
+        }
         if let Some(next_frame_at) = self.theme_transition.next_frame_at {
             requests.push(InvalidationRequest::new(
                 InvalidationKey::new(THEME_TRANSITION_INVALIDATION_KEY),
@@ -3956,7 +4191,11 @@ impl BmuxApp {
     ) -> (UiInvalidation, Vec<TemporalDamage>) {
         let mut damage = BTreeSet::new();
         let invalidation = keys.iter().fold(UiInvalidation::None, |invalidation, key| {
-            if self.cursor.handle_invalidation(key, now) {
+            if key.as_str() == MONITOR_REFRESH_KEY && self.child_panel_open() {
+                self.monitor_refresh.requested = true;
+                self.monitor_refresh.deadline = Some(now + MONITOR_REFRESH_INTERVAL);
+                invalidation
+            } else if self.cursor.handle_invalidation(key, now) {
                 damage.insert(TemporalDamage::Composer);
                 invalidation.merge(UiInvalidation::Paint)
             } else if is_theme_transition_invalidation(key) {
@@ -5570,6 +5809,10 @@ const fn event_affects_transcript_rows(event: &SessionEvent) -> bool {
         | SessionEventKind::TraceEvent { .. } => false,
     }
 }
+
+#[cfg(test)]
+#[path = "monitor_refresh_tests.rs"]
+mod monitor_refresh_tests;
 
 #[cfg(test)]
 mod tests {
