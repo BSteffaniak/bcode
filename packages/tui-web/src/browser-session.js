@@ -660,7 +660,10 @@ export async function mountBrowserSession({
         const json = await readBounded(response, responseLimit, requestController.signal);
         // Inspect only error envelopes; pass original observation/receipt bytes to Rust.
         const envelope = JSON.parse(json);
-        if (envelope.error !== undefined && !envelopes) throw new Error('backend rejected session request');
+        if (envelope.error !== undefined && !envelopes) {
+          // Name the backend's bounded error code; the envelope carries no secrets.
+          throw new Error(`backend rejected session request: ${String(envelope.error).slice(0, 64)}`);
+        }
         return json;
       })(), aborted]);
     } finally {
