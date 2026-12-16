@@ -3242,6 +3242,7 @@ dependencies = [
  "bcode_xray",
  "bmux_plugin",
  "bmux_plugin_runtime",
+ "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "semver",
  "serde",
@@ -3308,6 +3309,7 @@ dependencies = [
  "bmux_keyboard",
  "bmux_plugin",
  "bmux_plugin_runtime",
+ "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "bmux_text_edit",
  "bmux_tui",
@@ -3795,6 +3797,7 @@ dependencies = [
  "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

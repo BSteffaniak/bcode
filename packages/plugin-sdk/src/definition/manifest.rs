@@ -28,6 +28,7 @@ fn project(manifest: &str, contracts: &[super::ProductServiceContract]) -> Resul
     let mut value: toml::Value = toml::from_str(manifest).map_err(|_| ())?;
     let table = value.as_table_mut().ok_or(())?;
     let mut modeled = Vec::new();
+    let mut served = Vec::new();
     if let Some(services) = table.get_mut("services") {
         for service in services.as_array_mut().ok_or(())? {
             let service = service.as_table_mut().ok_or(())?;
@@ -47,6 +48,7 @@ fn project(manifest: &str, contracts: &[super::ProductServiceContract]) -> Resul
                     interface_id: interface_id.to_owned(),
                     contract: contract.contract.to_vec(),
                 });
+                served.push(contract);
             }
             // Existing product class controls Bcode scheduling/authorization.
             // Generic invocation remains a command unless a shared kind is declared.
@@ -75,6 +77,9 @@ fn project(manifest: &str, contracts: &[super::ProductServiceContract]) -> Resul
             toml::Value::try_from(&modeled).map_err(|_| ())?,
         );
     }
+    if let Some(schemas) = service_schemas(&served) {
+        table.insert("service_schemas".to_owned(), schemas);
+    }
     if let Some(subscriptions) = table.get_mut("event_subscriptions") {
         for subscription in subscriptions.as_array_mut().ok_or(())? {
             let subscription = subscription.as_table_mut().ok_or(())?;
@@ -90,6 +95,66 @@ fn project(manifest: &str, contracts: &[super::ProductServiceContract]) -> Resul
     toml::from_str::<bmux_plugin_sdk::definition::PluginDeclarations>(&projected)
         .map_err(|_| ())?;
     Ok(projected)
+}
+
+/// The `service_schemas` a generic JSON caller bridges requests through
+/// (`bmux_plugin_schema::json_bridge::manifest_service`): every served contract's
+/// interface, its declaring package, and the wire definitions they reach.
+///
+/// A contract whose packages do not parse or resolve is left out, so JSON calls to
+/// it are refused for want of a schema; typed callers and plugin loading are unaffected.
+fn service_schemas(served: &[&super::ProductServiceContract]) -> Option<toml::Value> {
+    use bmux_plugin_schema::ir::{Package, PackageSet};
+    let mut set = PackageSet::new();
+    let mut parsed: Vec<&str> = Vec::new();
+    let mut declared = Vec::new();
+    for contract in served {
+        let Ok(packages) = serde_json::from_str::<Vec<Package>>(contract.packages) else {
+            continue;
+        };
+        let Some(owner) = packages.first() else {
+            continue;
+        };
+        declared.push((contract.interface_id.as_str(), owner.id.clone()));
+        // Contracts of one package share their packages; read each set once.
+        if !parsed.contains(&contract.packages) {
+            parsed.push(contract.packages);
+            for package in packages {
+                set.insert(package);
+            }
+        }
+    }
+    let roots: Vec<_> = declared
+        .iter()
+        .filter_map(|(interface_id, owner)| {
+            let package = set.get(owner)?;
+            let iface = package
+                .interfaces
+                .iter()
+                .find(|iface| iface.wire_id() == *interface_id)?;
+            Some((package, iface))
+        })
+        .collect();
+    if roots.is_empty() {
+        return None;
+    }
+    let interfaces = roots
+        .iter()
+        .map(|(package, iface)| {
+            toml::Value::Array(vec![
+                toml::Value::String(iface.wire_id()),
+                toml::Value::String(package.id.clone()),
+            ])
+        })
+        .collect();
+    let packages = bmux_plugin_schema::json_bridge::contract_closure(&set, &roots);
+    let mut schemas = toml::Table::new();
+    schemas.insert("interfaces".to_owned(), toml::Value::Array(interfaces));
+    schemas.insert(
+        "packages".to_owned(),
+        toml::Value::String(serde_json::to_string(&packages).ok()?),
+    );
+    Some(toml::Value::Table(schemas))
 }
 
 #[cfg(test)]
@@ -146,6 +211,62 @@ library = "example.dylib"
     }
 
     #[test]
+    fn served_generated_contracts_declare_schemas_for_json_callers() {
+        use super::super::ProductServiceContract;
+        use std::fmt::Write as _;
+        // model-provider/v1 imports the session-import package, which the
+        // session-import contract declares too: one shared closure serves both.
+        let contracts = [
+            ProductServiceContract::new(
+                bcode_tool::contract::INTERFACE_ID,
+                bcode_tool::contract::SERVICE_CONTRACT,
+                bcode_tool::bpdl::SERVICE_PACKAGES,
+            ),
+            ProductServiceContract::new(
+                bcode_model::contract::INTERFACE_ID,
+                bcode_model::contract::SERVICE_CONTRACT,
+                bcode_model::bpdl::SERVICE_PACKAGES,
+            ),
+            ProductServiceContract::new(
+                bcode_session_import::contract::INTERFACE_ID,
+                bcode_session_import::contract::SERVICE_CONTRACT,
+                bcode_session_import::bpdl::SERVICE_PACKAGES,
+            ),
+        ];
+        let mut manifest = "id = 'bcode.example'\nname = 'Example'\nversion = '1.0.0'\n".to_owned();
+        for contract in &contracts {
+            writeln!(
+                manifest,
+                "[[services]]\ninterface_id = '{}'\nname = 'Generated'",
+                contract.interface_id.as_str()
+            )
+            .unwrap();
+        }
+        manifest.push_str("[runtime]\ntype = 'native'\nlibrary = 'example.dylib'\n");
+        let projected = project(&manifest, &contracts).unwrap();
+        for contract in &contracts {
+            let service = bmux_plugin_schema::json_bridge::manifest_service(
+                &projected,
+                contract.interface_id.as_str(),
+            )
+            .unwrap();
+            assert_eq!(service.contract, contract.contract);
+        }
+        let tools =
+            bmux_plugin_schema::json_bridge::manifest_service(&projected, "tool/v1").unwrap();
+        tools
+            .schema
+            .encode_request("list_tools", &serde_json::Value::Null)
+            .unwrap();
+        assert!(
+            tools
+                .schema
+                .encode_request("list_tools", &serde_json::json!({"unexpected": 1}))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn served_generated_contracts_are_declared_as_routing_evidence() {
         static CONTRACT: [u8; 32] = [7; 32];
         let projected = project(
@@ -156,6 +277,7 @@ library = "example.dylib"
             &[super::super::ProductServiceContract::new(
                 bmux_plugin_sdk::InterfaceId::from_static("example/v1"),
                 &CONTRACT,
+                "[]",
             )],
         )
         .unwrap();

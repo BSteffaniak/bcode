@@ -5328,6 +5328,11 @@ enum PluginCommand {
     },
     /// Invoke a service on a specific plugin.
     ///
+    /// The payload is JSON. A BPDL-generated service is reached through the schema its
+    /// plugin declares: the JSON request (an object of the operation's parameters, or
+    /// none for an operation without them) is encoded as the generated frame and the
+    /// response printed as JSON.
+    ///
     /// A service error is printed in the response envelope and exits with status 1.
     /// Failure does not imply rollback or that retrying is safe.
     Invoke {
@@ -5349,6 +5354,11 @@ enum PluginCommand {
         json: bool,
     },
     /// Call the loaded plugin that provides a service interface.
+    ///
+    /// The payload is JSON. A BPDL-generated service is reached through the schema its
+    /// plugin declares: the JSON request (an object of the operation's parameters, or
+    /// none for an operation without them) is encoded as the generated frame and the
+    /// response printed as JSON.
     ///
     /// A service error is printed in the response envelope and exits with status 1.
     /// Failure does not imply rollback or that retrying is safe.
@@ -11981,7 +11991,7 @@ async fn invoke_plugin_service(
     }
 
     let mut host = load_plugin_service_host(roots)?;
-    let response = host.invoke_service(plugin_id, interface_id, operation, payload);
+    let response = host.invoke_service_with_json(plugin_id, interface_id, operation, payload);
     let deactivation = host.deactivate_all();
     let response = response?;
     deactivation?;
@@ -12007,7 +12017,7 @@ async fn call_plugin_service(
     }
 
     let mut host = load_plugin_service_host(roots)?;
-    let response = host.invoke_service_by_interface(interface_id, operation, payload);
+    let response = host.invoke_service_with_json_by_interface(interface_id, operation, payload);
     let deactivation = host.deactivate_all();
     let response = response?;
     deactivation?;

@@ -169,6 +169,8 @@ pub struct SharedNative {
         >,
     >,
     unused_invocations: Mutex<Vec<bmux_plugin_runtime::InvocationScope>>,
+    // The artifact's embedded declaration as the shared host projected it.
+    declaration: String,
 }
 impl std::fmt::Debug for SharedNative {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -293,6 +295,7 @@ impl SharedNative {
             .manifest_toml
             .as_ref()
             .ok_or_else(|| error(&manifest.id, "embedded_manifest"))?;
+        let declaration = embedded.clone();
         let embedded: PluginManifest =
             toml::from_str(embedded).map_err(|_| error(&manifest.id, "embedded_manifest"))?;
         if embedded != *manifest {
@@ -352,7 +355,13 @@ impl SharedNative {
                 std::num::NonZeroUsize::new(1).expect("control capacity is positive"),
             )),
             unused_invocations: Mutex::new(Vec::new()),
+            declaration,
         })
+    }
+
+    /// The artifact's embedded declaration, as the shared host projected it.
+    pub(super) fn declaration(&self) -> &str {
+        &self.declaration
     }
 
     pub(super) fn role(&self) -> bmux_plugin_sdk::definition::ComponentRole {

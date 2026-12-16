@@ -347,6 +347,37 @@ pub async fn invoke_service(
 ) -> Result<PluginServiceOperationResult, PublicPluginError> {
     require_public_operation(interface_id, &operation)?;
     require_public_service(interface_id)?;
+    // A JSON request to a generated contract crosses as its checked frame, through the
+    // schema the provider declares; its response is read back as JSON.
+    let mut json_call =
+        match state
+            .plugins
+            .prepare_json_call(plugin_id, interface_id, &operation, payload)
+        {
+            Ok(call) => call,
+            Err(refused) => return Ok(project_service_response(refused)),
+        };
+    let payload = json_call.take_payload();
+    invoke_prepared_service(
+        state,
+        plugin_id,
+        interface_id,
+        operation,
+        payload,
+        &json_call,
+    )
+    .await
+}
+
+/// Invoke one admitted public service with the payload `json_call` prepared.
+async fn invoke_prepared_service(
+    state: &ServerState,
+    plugin_id: &str,
+    interface_id: &str,
+    operation: String,
+    payload: Vec<u8>,
+    json_call: &bcode_plugin::JsonServiceCall,
+) -> Result<PluginServiceOperationResult, PublicPluginError> {
     let plugin_id = plugin_id.to_owned();
     let interface_id = interface_id.to_owned();
     let mut payload = payload;
@@ -435,7 +466,7 @@ pub async fn invoke_service(
         ),
     ))
     .await
-    .map(project_service_response)
+    .map(|response| project_service_response(json_call.finish(response)))
     .map_err(|error| normalize_error(&error))?;
     if let Some(revision) = activity_revision.filter(|_| result.error.is_none()) {
         validate_activity_response(&plugin_id, revision, &result.payload)?;

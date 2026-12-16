@@ -8,6 +8,7 @@ mod event_credit;
 pub mod harness;
 pub mod interaction_controller;
 mod invocation_callbacks;
+mod json_service;
 mod preload;
 pub mod presentation;
 mod shared_activation;
@@ -36,6 +37,7 @@ pub use bcode_plugin_sdk::{ServiceError, ServiceResponse};
 pub use bcode_provider_auth_models::{
     AuthContractError, AuthMethodContribution, AuthProviderContribution,
 };
+pub use json_service::{JsonServiceCall, JsonServiceSchemas};
 pub use preload::{check_manifest_before_load, check_registered_plugin_before_load};
 pub use presentation::{PluginPresentationDeclaration, PluginToolPresentationMetadata};
 
@@ -1797,6 +1799,48 @@ impl LoadedPlugin {
         })
     }
 
+    /// The plugin's declaration as the shared host reads it: its manifest with the
+    /// generic projection (service kinds, modeled contracts and their schemas).
+    #[must_use]
+    pub fn declaration_toml(&self) -> Option<&str> {
+        match &self.backend {
+            LoadedPluginBackend::Shared(instance) => Some(instance.declaration()),
+            LoadedPluginBackend::SharedNative(instance) => Some(instance.declaration()),
+            #[cfg(test)]
+            LoadedPluginBackend::Test(_) => None,
+        }
+    }
+
+    /// Invoke a service operation with a JSON request, as a generic caller holds it.
+    ///
+    /// A BPDL-generated service is reached through the schema this plugin declares
+    /// for it: the JSON is encoded as the generated request's checked frame and the
+    /// response decoded back to JSON. A request or response the contract refuses is
+    /// answered as a service error without retrying. Hand-written services, and
+    /// payloads that already are checked frames, are sent unchanged. An empty payload
+    /// calls an operation without parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when FFI invocation fails.
+    pub fn invoke_service_with_json(
+        &self,
+        interface_id: &str,
+        operation: &str,
+        payload: Vec<u8>,
+    ) -> Result<ServiceResponse, PluginLoadError> {
+        let schemas = self
+            .declaration_toml()
+            .and_then(JsonServiceSchemas::from_declaration);
+        let mut call =
+            match JsonServiceCall::prepare(schemas.as_ref(), interface_id, operation, payload) {
+                Ok(call) => call,
+                Err(refused) => return Ok(refused),
+            };
+        let response = self.invoke_service(interface_id, operation, call.take_payload())?;
+        Ok(call.finish(response))
+    }
+
     /// Return true while the dynamic library is retained by this loaded plugin.
     #[must_use]
     pub const fn is_library_retained(&self) -> bool {
@@ -3037,6 +3081,8 @@ impl std::fmt::Debug for SelectedExtensions {
 #[derive(Debug)]
 pub struct PluginExecutorHandle {
     extensions: Option<SelectedExtensions>,
+    // The service schemas the loaded plugin's projected declaration carries.
+    json_schemas: Option<JsonServiceSchemas>,
     manifest: PluginManifest,
     concurrency: PluginConcurrency,
     executor: PluginExecutorKind,
@@ -3077,6 +3123,7 @@ impl PluginExecutorHandle {
         };
         Self {
             extensions: None,
+            json_schemas: None,
             service_admission,
             manifest,
             concurrency,
@@ -4215,6 +4262,27 @@ impl PluginRuntimeHost {
         &self.registry
     }
 
+    /// Prepare a JSON call to a loaded plugin, bridged through the schema it declares
+    /// when it serves `interface_id` as a generated contract
+    /// ([`LoadedPlugin::invoke_service_with_json`]). Send [`JsonServiceCall::payload`]
+    /// and read the response through [`JsonServiceCall::finish`].
+    ///
+    /// # Errors
+    /// The contract refuses the request: the service error to answer with.
+    pub fn prepare_json_call(
+        &self,
+        plugin_id: &str,
+        interface_id: &str,
+        operation: &str,
+        payload: Vec<u8>,
+    ) -> Result<JsonServiceCall, ServiceResponse> {
+        let schemas = self
+            .executors
+            .get(plugin_id)
+            .and_then(|executor| executor.json_schemas.as_ref());
+        JsonServiceCall::prepare(schemas, interface_id, operation, payload)
+    }
+
     /// Bounded action discovery for enabled loaded plugins, including native dynamic plugins.
     /// Cursor identities are exclusive; restart when this runtime generation changes.
     #[must_use]
@@ -5265,6 +5333,9 @@ impl From<PluginHost> for PluginRuntimeHost {
             let concurrency = PluginConcurrency::from(&manifest.concurrency);
             let mut worker = None;
             let extensions = plugin.product_extensions().ok().map(SelectedExtensions);
+            let json_schemas = plugin
+                .declaration_toml()
+                .and_then(JsonServiceSchemas::from_declaration);
             let executor = match concurrency {
                 PluginConcurrency::Exclusive => {
                     let (sender, receiver) = mpsc::channel(32);
@@ -5286,6 +5357,7 @@ impl From<PluginHost> for PluginRuntimeHost {
             let mut handle =
                 PluginExecutorHandle::new(manifest.clone(), concurrency, executor, metrics);
             handle.extensions = extensions;
+            handle.json_schemas = json_schemas;
             *handle.worker.get_mut() = worker;
             let handle = Arc::new(handle);
             let dispatcher = Arc::new(PluginEventDispatcher::new(
@@ -6128,6 +6200,46 @@ impl PluginHost {
         let registry = self.service_registry();
         let plugin_id = registry.unique_provider(interface_id)?;
         self.invoke_service(plugin_id, interface_id, operation, payload)
+    }
+
+    /// Invoke a service operation on a loaded plugin by ID with a JSON request, bridged
+    /// through the plugin's declared schema for a generated service
+    /// ([`LoadedPlugin::invoke_service_with_json`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the plugin is not loaded or FFI invocation fails.
+    pub fn invoke_service_with_json(
+        &self,
+        plugin_id: &str,
+        interface_id: &str,
+        operation: &str,
+        payload: Vec<u8>,
+    ) -> Result<ServiceResponse, PluginLoadError> {
+        let plugin = self
+            .loaded
+            .iter()
+            .find(|plugin| plugin.manifest.id == plugin_id)
+            .ok_or_else(|| PluginLoadError::PluginNotLoaded(plugin_id.to_string()))?;
+        plugin.invoke_service_with_json(interface_id, operation, payload)
+    }
+
+    /// Invoke a service operation by service interface ID with a JSON request
+    /// ([`LoadedPlugin::invoke_service_with_json`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no loaded plugin provides the interface, more than one loaded
+    /// plugin provides the interface, or FFI invocation fails.
+    pub fn invoke_service_with_json_by_interface(
+        &self,
+        interface_id: &str,
+        operation: &str,
+        payload: Vec<u8>,
+    ) -> Result<ServiceResponse, PluginLoadError> {
+        let registry = self.service_registry();
+        let plugin_id = registry.unique_provider(interface_id)?;
+        self.invoke_service_with_json(plugin_id, interface_id, operation, payload)
     }
 
     /// Invoke a service operation on a loaded plugin by ID with JSON payloads.

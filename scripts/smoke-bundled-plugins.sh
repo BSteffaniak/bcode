@@ -50,6 +50,9 @@ read_payload="{\"path\":\"${target_file}\"}"
 "${root}/target/debug/bcode" plugin services | grep "tool/v1" >/dev/null
 "${root}/target/debug/bcode" plugin services | grep "model-provider/v1" >/dev/null
 "${root}/target/debug/bcode" plugin services | grep "bcode.agent-profile/v1" >/dev/null
+# Generated contracts take JSON through the schema their plugin declares.
+"${root}/target/debug/bcode" plugin invoke bcode.openai-compatible model-provider/v1 models '{"request":{}}' | grep '"provider_id":"openai"' >/dev/null
+"${root}/target/debug/bcode" plugin invoke bcode.shell tool/v1 list_tools | grep '"name":"shell.run"' >/dev/null
 "${root}/target/debug/bcode" plugin call bcode.filesystem/v1 write "${write_payload}" | grep '"bytes_written"' >/dev/null
 "${root}/target/debug/bcode" plugin call bcode.filesystem/v1 read "${read_payload}" | grep "hello bundled filesystem" >/dev/null
 

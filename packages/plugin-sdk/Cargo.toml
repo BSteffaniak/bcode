@@ -28,6 +28,7 @@ bmux_ipc = { workspace = true }
 bmux_keyboard = { workspace = true, optional = true }
 bmux_plugin = { workspace = true, optional = true, features = ["tui"] }
 bmux_plugin_runtime = { workspace = true }
+bmux_plugin_schema = { workspace = true }
 bmux_plugin_sdk = { workspace = true }
 bmux_text_edit = { workspace = true, optional = true }
 bmux_tui = { workspace = true, optional = true, features = ["serde"] }

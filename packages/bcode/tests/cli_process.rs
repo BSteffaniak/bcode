@@ -3433,15 +3433,17 @@ fn plugin_service_errors_return_failure_with_response_envelope() {
             assert_eq!(output.status.code(), Some(1), "{stderr}");
             assert!(stderr.contains("unsupported_operation"), "{stderr}");
             assert!(!stderr.contains("panicked"), "{stderr}");
+            // The contract the plugin declares refuses an operation it does not define.
+            let message = "interface `commands/v1` has no operation `unsupported-test-operation`";
             if json {
                 let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
                 assert_eq!(value["error"]["code"], "unsupported_operation");
-                assert_eq!(value["error"]["message"], "unsupported command operation");
+                assert_eq!(value["error"]["message"], message);
                 assert_eq!(value["payload"], serde_json::json!([]));
             } else {
                 assert_eq!(
                     output.stdout,
-                    b"ERROR\tunsupported_operation\tunsupported command operation\n"
+                    format!("ERROR\tunsupported_operation\t{message}\n").as_bytes()
                 );
             }
         }
@@ -3464,7 +3466,7 @@ fn plugin_service_success_preserves_payload_and_zero_exit() {
                 "invoke",
                 "--root",
                 "test-plugins",
-                r#"{"command_id":"metrics.open_dashboard"}"#,
+                r#"{"request":{"command_id":"metrics.open_dashboard"}}"#,
             ]);
             if json {
                 args.push("--json");

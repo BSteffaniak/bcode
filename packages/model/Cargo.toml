@@ -21,6 +21,7 @@ switchy_uuid         = { workspace = true, features = ["serde", "uuid"] }
 
 [build-dependencies]
 bmux_plugin_schema = { workspace = true }
+serde_json         = { workspace = true }
 
 [features]
 default          = []

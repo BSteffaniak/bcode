@@ -58,6 +58,8 @@ pub struct SharedInstance {
     // Signalled whenever an invocation retirement ends, so cleanup can await a
     // concurrent retirement of the same call instead of failing on it.
     retirements: std::sync::Condvar,
+    // The definition's embedded declaration as the shared host projected it.
+    declaration: String,
 }
 impl std::fmt::Debug for SharedInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -121,6 +123,7 @@ impl SharedInstance {
             .manifest_toml
             .as_ref()
             .ok_or_else(|| error(&manifest.id, "embedded_manifest"))?;
+        let declaration = embedded.clone();
         let embedded: PluginManifest =
             toml::from_str(embedded).map_err(|_| error(&manifest.id, "embedded_manifest"))?;
         if embedded != *manifest {
@@ -168,9 +171,14 @@ impl SharedInstance {
             host_sessions: Mutex::new(BTreeMap::new()),
             retained: Mutex::new(None),
             retirements: std::sync::Condvar::new(),
+            declaration,
         });
         *instance.retained.lock().expect("fresh retention") = Some(instance.clone());
         Ok(instance)
+    }
+    /// The definition's embedded declaration, as the shared host projected it.
+    pub(super) fn declaration(&self) -> &str {
+        &self.declaration
     }
     fn reserve(&self, id: &str) -> Result<Reservation<'_>, PluginLoadError> {
         let mut state = self

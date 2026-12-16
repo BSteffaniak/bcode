@@ -22,6 +22,7 @@ bcode_tool                       = { workspace = true }
 bcode_xray                       = { workspace = true }
 bmux_plugin                      = { workspace = true }
 bmux_plugin_runtime              = { workspace = true }
+bmux_plugin_schema               = { workspace = true }
 bmux_plugin_sdk                  = { workspace = true }
 semver                           = { workspace = true, features = ["serde"] }
 serde                            = { workspace = true, features = ["derive", "std"] }

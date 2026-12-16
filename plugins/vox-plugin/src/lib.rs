@@ -86,10 +86,12 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
         .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
             service::contract::vox_actions::INTERFACE_ID,
             service::contract::vox_actions::SERVICE_CONTRACT,
+            service::contract::SERVICE_PACKAGES,
         ))
         .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
             service::contract::vox_status::INTERFACE_ID,
             service::contract::vox_status::SERVICE_CONTRACT,
+            service::contract::SERVICE_PACKAGES,
         ));
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {

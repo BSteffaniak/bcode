@@ -456,23 +456,35 @@ pub struct ProductRegistrations {
     pub service_contracts: Vec<ProductServiceContract>,
 }
 
-/// One BPDL-generated contract a product plugin serves: its wire interface id and
-/// contract identity, the evidence a host needs to route checked frames to it.
+/// One BPDL-generated contract a product plugin serves.
+///
+/// Its wire interface id and contract identity are the evidence a host needs to route
+/// checked frames to it; its lowered packages are the schema its manifest declares for
+/// JSON callers to bridge through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductServiceContract {
     /// Generated wire interface id (`<name>/v<N>`).
     pub interface_id: bmux_plugin_sdk::InterfaceId,
     /// Generated `SERVICE_CONTRACT` identity bytes.
     pub contract: &'static [u8],
+    /// The contract crate's `SERVICE_PACKAGES`: the declaring package's lowered IR
+    /// first, then its imports, as JSON.
+    pub packages: &'static str,
 }
 
 impl ProductServiceContract {
-    /// Declare one served contract from its generated `INTERFACE_ID` and `SERVICE_CONTRACT`.
+    /// Declare one served contract from its generated `INTERFACE_ID` and
+    /// `SERVICE_CONTRACT` and its crate's `SERVICE_PACKAGES`.
     #[must_use]
-    pub const fn new(interface_id: bmux_plugin_sdk::InterfaceId, contract: &'static [u8]) -> Self {
+    pub const fn new(
+        interface_id: bmux_plugin_sdk::InterfaceId,
+        contract: &'static [u8],
+        packages: &'static str,
+    ) -> Self {
         Self {
             interface_id,
             contract,
+            packages,
         }
     }
 }
@@ -493,14 +505,17 @@ impl ProductRegistrations {
         contracts.push(ProductServiceContract::new(
             bcode_model::contract::INTERFACE_ID,
             bcode_model::contract::SERVICE_CONTRACT,
+            bcode_model::bpdl::SERVICE_PACKAGES,
         ));
         contracts.push(ProductServiceContract::new(
             bcode_tool::contract::INTERFACE_ID,
             bcode_tool::contract::SERVICE_CONTRACT,
+            bcode_tool::bpdl::SERVICE_PACKAGES,
         ));
         contracts.push(ProductServiceContract::new(
             bcode_command::contract::INTERFACE_ID,
             bcode_command::contract::SERVICE_CONTRACT,
+            bcode_command::bpdl::SERVICE_PACKAGES,
         ));
         contracts
     }

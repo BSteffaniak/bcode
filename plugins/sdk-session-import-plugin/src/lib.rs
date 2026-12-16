@@ -347,6 +347,7 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         bcode_plugin_sdk::definition::ProductServiceContract::new(
             bcode_session_import::contract::INTERFACE_ID,
             bcode_session_import::contract::SERVICE_CONTRACT,
+            bcode_session_import::bpdl::SERVICE_PACKAGES,
         ),
     )
 }
