@@ -13,6 +13,7 @@ pub mod child_outcome;
 pub mod command_service;
 pub mod composer;
 pub mod definition;
+pub mod dispatch_notification;
 pub mod generation;
 pub mod harness;
 pub mod host_failure;

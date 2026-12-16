@@ -16,6 +16,9 @@ mod auxiliary_generation;
 mod background_jobs;
 mod bcode_cli;
 mod child_outcome_notifications;
+mod delegation_queue;
+#[cfg(test)]
+mod delegation_queue_tests;
 mod external_auth;
 mod native_delegation;
 #[cfg(test)]
@@ -376,6 +379,8 @@ pub struct ServerState {
     harness_configuration_views: harness::configuration_views::ConfigurationViews,
     /// Plugin-owned background jobs this daemon follows for exit notifications.
     background_jobs: background_jobs::BackgroundJobs,
+    /// Daemon memory of the delegation work queue dispatcher (see [`delegation_queue`]).
+    delegation_queues: delegation_queue::Queues,
     // Ephemeral native-login handoff claims, boot-scoped like the auth registry. They are
     // never durable execution/session state and are never cleared by frontend disconnect.
     managed_auth_handoffs: Mutex<BTreeMap<u64, String>>,
@@ -1700,6 +1705,7 @@ impl ServerState {
             harness_configuration_views: harness::configuration_views::ConfigurationViews::default(
             ),
             background_jobs: background_jobs::BackgroundJobs::default(),
+            delegation_queues: delegation_queue::Queues::default(),
             managed_auth_handoffs: Mutex::new(BTreeMap::new()),
             sessions,
             storage_worker: storage_maintenance_worker::StorageMaintenanceWorker::default(),
@@ -2486,6 +2492,12 @@ impl ServerState {
             return Some(format!(
                 "daemon has {} session(s) with pending input it can run; refusing idle-only stop",
                 pending_input.executable
+            ));
+        }
+        let queued_delegations = self.delegation_queues.dispatchable_count();
+        if queued_delegations > 0 {
+            return Some(format!(
+                "daemon has {queued_delegations} session(s) with queued delegation work it can dispatch; refusing idle-only stop"
             ));
         }
         let active_runtime_work = self.runtime_work.active_count().await;
@@ -17684,6 +17696,7 @@ async fn settle_turn_lifecycle(
             completion.outcome,
         ))
         .await;
+        delegation_queue::after_child_settlement(state, session_id);
     }
     finish_registered_runtime_work(
         state,
@@ -35908,6 +35921,7 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
         SessionEventKind::PermissionRequested { .. } => "permission_requested",
         SessionEventKind::PermissionResolved { .. } => "permission_resolved",
         SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
+        SessionEventKind::DelegationQueueChanged { .. } => "delegation_queue_changed",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",

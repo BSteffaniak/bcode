@@ -38,6 +38,10 @@ use bcode_session_models::delegation::{
     SESSION_DELEGATION_INTENT_VERSION, SessionDelegationIntent, SessionDelegationPermissions,
     bounded_single_line,
 };
+use bcode_session_models::delegation_queue::{
+    NATIVE_DELEGATION_DEQUEUE_OPERATION, NATIVE_DELEGATION_DISPATCH_OPERATION,
+    NATIVE_DELEGATION_ENQUEUE_OPERATION, NATIVE_DELEGATION_QUEUE_OPERATION,
+};
 use bcode_session_models::{
     ClientId, ExecutionInteractionRoute, ModelTurnOutcome, SessionActivityQuery,
     SessionActivityScope, SessionActivityState, SessionChildCreateRequest, SessionEventKind,
@@ -227,13 +231,15 @@ impl Drop for DelegationReservationGuard<'_> {
 
 /// A typed operation failure returned to the invoking plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Failure {
-    code: &'static str,
-    message: String,
+pub struct Failure {
+    /// Fixed failure code.
+    pub code: &'static str,
+    /// Host-authored detail.
+    pub message: String,
 }
 
 impl Failure {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -246,7 +252,7 @@ impl Failure {
     /// the caller supplied), never provider, child or external-agent output. They are still
     /// bounded to one line of [`MAX_DELEGATION_DETAIL_BYTES`] here so a plugin may forward them
     /// as a typed detail.
-    fn resolution(self) -> ToolInvocationServiceResolution {
+    pub fn resolution(self) -> ToolInvocationServiceResolution {
         ToolInvocationServiceResolution::Failed {
             code: self.code.into(),
             message: bounded_single_line(&self.message, MAX_DELEGATION_DETAIL_BYTES),
@@ -254,7 +260,7 @@ impl Failure {
     }
 }
 
-fn session_failure(error: &bcode_session::SessionError) -> Failure {
+pub fn session_failure(error: &bcode_session::SessionError) -> Failure {
     match error {
         bcode_session::SessionError::NotFound(_) => {
             Failure::new("native_delegation_not_found", "session not found")
@@ -345,6 +351,22 @@ pub async fn invocation(
         },
         NATIVE_DELEGATION_CONTEXT_OPERATION => match decode(request.payload) {
             Ok(input) => encode(context(state, caller, input).await),
+            Err(failure) => Err(failure),
+        },
+        NATIVE_DELEGATION_ENQUEUE_OPERATION => match decode(request.payload) {
+            Ok(input) => encode(crate::delegation_queue::enqueue(state, caller, input).await),
+            Err(failure) => Err(failure),
+        },
+        NATIVE_DELEGATION_QUEUE_OPERATION => match decode(request.payload) {
+            Ok(input) => encode(crate::delegation_queue::queue(state, caller, input).await),
+            Err(failure) => Err(failure),
+        },
+        NATIVE_DELEGATION_DEQUEUE_OPERATION => match decode(request.payload) {
+            Ok(input) => encode(crate::delegation_queue::dequeue(state, caller, input).await),
+            Err(failure) => Err(failure),
+        },
+        NATIVE_DELEGATION_DISPATCH_OPERATION => match decode(request.payload) {
+            Ok(input) => encode(crate::delegation_queue::dispatch(state, caller, input).await),
             Err(failure) => Err(failure),
         },
         _ => return ToolInvocationServiceResolution::Unsupported,
@@ -449,6 +471,29 @@ async fn delegating_turn(
                 });
             (turn.turn_id.clone(), mode)
         })
+}
+
+/// The calling invocation's turn cancellation state, when that turn is the session's current
+/// turn and may pass bypass to children right now.
+pub async fn bypassing_turn(
+    state: &ServerState,
+    caller: Caller<'_>,
+) -> Option<Arc<TurnCancelState>> {
+    let (_, mode) = delegating_turn(state, caller).await?;
+    if !parent_bypasses(state, caller, Some(mode)) {
+        return None;
+    }
+    let handle = state
+        .session_runtimes
+        .lock()
+        .await
+        .get(&caller.session_id)
+        .cloned()?;
+    let current = handle.current_turn.lock().await;
+    current
+        .as_ref()
+        .filter(|turn| std::ptr::eq(Arc::as_ptr(&turn.cancel_state), caller.cancel_state))
+        .map(|turn| Arc::clone(&turn.cancel_state))
 }
 
 /// Execution options of the calling invocation's turn, when it is the session's current turn.
@@ -619,7 +664,7 @@ fn is_active(states: &[SessionActivityState]) -> bool {
 
 /// Count active direct children of `parent` together with in-flight reservations, stopping once
 /// `bound` is reached.
-async fn active_children(
+pub async fn active_children(
     state: &ServerState,
     parent: SessionId,
     excluding: SessionId,
@@ -711,7 +756,7 @@ fn register_turn_dependent(
 
 /// Composed spawn request for a delegated child; interactions route to the parent.
 fn spawn_request(
-    caller: Caller<'_>,
+    start: &ChildStart<'_>,
     input: NativeDelegateRequest,
     parent: &SessionSummary,
     intent: SessionDelegationIntent,
@@ -725,7 +770,7 @@ fn spawn_request(
         version: 1,
         creation: SessionChildCreateRequest {
             child_id: input.child_id,
-            parent_id: caller.session_id,
+            parent_id: start.parent,
             name: input.title.clone(),
             working_directory: working_directory.clone(),
         },
@@ -734,12 +779,12 @@ fn spawn_request(
         admission: TurnAdmissionMetadata {
             origin: Some(TurnOrigin {
                 producer: TURN_PRODUCER.into(),
-                correlation_id: Some(caller.invocation_id.to_owned()),
+                correlation_id: Some(start.invocation_id.to_owned()),
                 display_label: input.title,
             }),
             priority: TurnPriority::Interactive,
             idempotency_key: Some(input.child_id.to_string()),
-            execution: execution_options(caller.session_id, mode, agent, input.model),
+            execution: execution_options(start.parent, mode, agent, input.model),
             ..TurnAdmissionMetadata::default()
         },
         auth_profile: None,
@@ -833,7 +878,7 @@ const SPAWN_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(100), Duration:
 /// failures so contention between parallel delegations does not orphan a created child.
 async fn spawn_reconciling(
     state: &Arc<ServerState>,
-    caller: Caller<'_>,
+    cancel_state: &TurnCancelState,
     runtime: Option<crate::ClientRuntimeContext>,
     request: SessionSpawnRequest,
 ) -> bcode_session_models::SessionSpawnResult {
@@ -849,7 +894,7 @@ async fn spawn_reconciling(
             return spawned;
         };
         if !RECONCILABLE_SPAWN_FAILURES.contains(&failure.code.as_str())
-            || caller.cancel_state.is_cancelled()
+            || cancel_state.is_cancelled()
         {
             return spawned;
         }
@@ -1013,12 +1058,52 @@ fn spawn_failure(
 async fn delegate(
     state: &Arc<ServerState>,
     caller: Caller<'_>,
+    input: NativeDelegateRequest,
+) -> Result<NativeAdmissionResponse, Failure> {
+    let turn = delegating_turn(state, caller).await;
+    let start = ChildStart {
+        parent: caller.session_id,
+        plugin_id: caller.plugin_id,
+        invocation_id: caller.invocation_id,
+        parent_bypasses: parent_bypasses(state, caller, turn.as_ref().map(|(_, mode)| *mode)),
+        delegating_turn_id: turn.map(|(turn_id, _)| turn_id),
+        cancel_state: caller.cancel_state,
+    };
+    start_child(state, &start, input).await
+}
+
+/// Who starts a delegated child: a `harness.delegate` invocation, or the queue dispatcher on
+/// behalf of the invocation that enqueued the task.
+pub struct ChildStart<'a> {
+    /// The parent session.
+    pub parent: SessionId,
+    /// Plugin recorded as the child's delegating plugin.
+    pub plugin_id: &'a str,
+    /// Delegating invocation recorded in the child's intent.
+    pub invocation_id: &'a str,
+    /// Parent turn recorded as the delegating turn.
+    pub delegating_turn_id: Option<String>,
+    /// Whether the parent may pass bypass to an `inherit` child right now.
+    pub parent_bypasses: bool,
+    /// Stops retrying the spawn once cancelled.
+    pub cancel_state: &'a TurnCancelState,
+}
+
+/// Start a delegated child: limits, credentials, worktree creation and spawn, shared by
+/// `harness.delegate` and the queue dispatcher so both admit children identically.
+///
+/// # Errors
+/// Returns a typed failure for invalid requests, exhausted limits, unavailable credentials,
+/// worktree or spawn failures, and conflicting reuse of a child identity.
+pub async fn start_child(
+    state: &Arc<ServerState>,
+    start: &ChildStart<'_>,
     mut input: NativeDelegateRequest,
 ) -> Result<NativeAdmissionResponse, Failure> {
     input
         .validate()
         .map_err(|message| Failure::new("native_delegation_invalid_request", message))?;
-    if input.child_id == caller.session_id {
+    if input.child_id == start.parent {
         return Err(Failure::new(
             "native_delegation_invalid_request",
             "a session cannot delegate to itself",
@@ -1026,7 +1111,7 @@ async fn delegate(
     }
     let parent = state
         .sessions
-        .session_summary(caller.session_id)
+        .session_summary(start.parent)
         .await
         .map_err(|error| session_failure(&error))?;
     // An identical retry of a recorded delegation reconciles instead of re-checking limits.
@@ -1039,28 +1124,24 @@ async fn delegate(
     } else {
         None
     };
-    let turn = delegating_turn(state, caller).await;
     let intent = SessionDelegationIntent {
         version: SESSION_DELEGATION_INTENT_VERSION,
-        producer_plugin_id: caller.plugin_id.to_owned(),
-        invocation_id: caller.invocation_id.to_owned(),
-        delegating_turn_id: turn.as_ref().map(|(turn_id, _)| turn_id.clone()),
+        producer_plugin_id: start.plugin_id.to_owned(),
+        invocation_id: start.invocation_id.to_owned(),
+        delegating_turn_id: start.delegating_turn_id.clone(),
         permissions: input.permissions,
         cancel_with_turn: input.cancel_with_turn,
         notify_parent: input.notify_parent,
     };
     if let Some((recorded_parent, recorded)) = &existing
-        && (*recorded_parent != caller.session_id || recorded != &intent)
+        && (*recorded_parent != start.parent || recorded != &intent)
     {
         return Err(Failure::new(
             "native_delegation_conflict",
             "the child identity is already used by a different delegation",
         ));
     }
-    let mode = child_permission_mode(
-        input.permissions,
-        parent_bypasses(state, caller, turn.as_ref().map(|(_, mode)| *mode)),
-    );
+    let mode = child_permission_mode(input.permissions, start.parent_bypasses);
     let agent = match &input.agent {
         Some(agent) => Some(crate::resolve_agent_id(state, agent).await.ok_or_else(|| {
             Failure::new(
@@ -1071,13 +1152,19 @@ async fn delegate(
         None => None,
     };
     let explicit_model = input.model.is_some();
-    let selection = crate::session_model_selection(state, caller.session_id).await;
+    let selection = crate::session_model_selection(state, start.parent).await;
     // Resolve the child's credentials before creating anything on disk.
-    let runtime = child_runtime(state, caller.session_id, &selection).await?;
+    let runtime = child_runtime(state, start.parent, &selection).await?;
     let worktree = prepare_child_worktree(state, &parent, &mut input, existing.is_some()).await?;
-    let mut request = spawn_request(caller, input, &parent, intent.clone(), mode, agent);
+    let mut request = spawn_request(start, input, &parent, intent.clone(), mode, agent);
     request.admission.execution.reasoning = child_reasoning(&selection, explicit_model);
-    let spawned = Box::pin(spawn_reconciling(state, caller, runtime, request)).await;
+    let spawned = Box::pin(spawn_reconciling(
+        state,
+        start.cancel_state,
+        runtime,
+        request,
+    ))
+    .await;
     if let Some(failure) = spawned.failure {
         return Err(spawn_failure(&failure, worktree.as_ref()));
     }
@@ -1087,18 +1174,11 @@ async fn delegate(
             "the child could not be verified",
         )
     })?;
-    apply_child_mode(
-        state,
-        caller.session_id,
-        session.id,
-        intent.permissions,
-        mode,
-    )
-    .await;
+    apply_child_mode(state, start.parent, session.id, intent.permissions, mode).await;
     if intent.cancel_with_turn
         && let Some(turn_id) = &intent.delegating_turn_id
     {
-        register_turn_dependent(state, caller.session_id, turn_id, session.id);
+        register_turn_dependent(state, start.parent, turn_id, session.id);
     }
     let reused =
         existing.is_some() || matches!(spawned.admission, Some(TurnAdmission::Existing(_)));

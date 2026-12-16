@@ -145,4 +145,5 @@ pub fn forget(state: &ServerState, session_id: SessionId) {
         modes.remove(&session_id);
     }
     crate::native_delegation::forget(state, session_id);
+    state.delegation_queues.forget(session_id);
 }
