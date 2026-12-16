@@ -71,7 +71,10 @@ guidance = "proactive"   # default: use a page whenever a visual view beats pros
 # guidance = "off"        # add no guidance
 ```
 
-No guidance is added when `[page] inline = false` or the `bcode.page` plugin is disabled.
+No guidance is added when `[page] inline = false`, the `bcode.page` plugin is disabled, or the
+session is a delegated child, whose replies go to its parent agent and not to a person. Managed
+harnesses (Claude Code, Codex, Antigravity) receive the same guidance through
+[`[harness.context]`](managed-external-sessions.md#bcode-context-for-native-agents).
 
 ### Page tools (`bcode.page` plugin)
 

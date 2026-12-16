@@ -175,6 +175,51 @@ A native question is presented as one transcript card listing its options, updat
 with the answer once the answer's delivery is claimed. Typing while an option is focused
 writes a custom answer, and a message sent while a question is open answers it.
 
+## Bcode context for native agents
+
+Native agents keep their own system prompts. Bcode adds a short supplement of Bcode-specific
+instructions, composed by the daemon for each native process. It is not Bcode's native system
+prompt: the harness already brings its base instructions, environment and git facts, tool
+rules and repository instruction files (`AGENTS.md`, `CLAUDE.md`), so those are not repeated.
+
+* **Contents.** A one-paragraph preamble, then the sections `[harness.context]` enables:
+  plugin contributions (`bcode.prompt-contribution/v1`, such as page or feedback guidance),
+  asked with the harness instance and the bridged tools as the offered tools, and the
+  user-authority guidance. Configured `text` comes last. Sections that would pass
+  `max_chars` are left out whole.
+* **Delivery.** The daemon attaches the text to each Open it delivers, new or resumed, as
+  `HarnessOpenRequest::context`. The harness plugin delivers it through the native mechanism:
+
+  | Harness | Mechanism |
+  |---|---|
+  | Claude Code | `--append-system-prompt`, given on every spawn |
+  | Codex | `developerInstructions` on `thread/start` and `thread/resume` |
+  | Antigravity | A `<bcode-instructions>` text block before the first prompt after the session is created or resumed (ACP has no system-prompt field) |
+
+* **Request-only.** The context is attached to the delivered copy of the request, never to the
+  admitted or canonical one. It is not stored with the session, and a retried Open stays an
+  exact retry when configuration changes. Callers cannot supply one: managed-session admission
+  rejects an Open or selected start that carries a context.
+* **When it changes.** The context is composed when a process opens, so configuration and
+  plugin changes reach a running conversation when its native process next starts or
+  resumes.
+* **Audience.** A harness process opened for a parent session's tool call (`harness.delegate`,
+  `harness.continue`) answers that parent's model, so contributors are told
+  `audience = parent_agent` and leave out guidance meant for people, such as pages. A process
+  you open or attach to yourself answers you.
+
+```toml
+[harness.context]
+mode = "append"          # or "off"
+text = ""                # extra instructions, appended last
+max_chars = 16000
+[harness.context.sections]
+plugin_contributions = true
+user_authority = true
+[harness.context.instances.codex]   # per-instance overrides
+mode = "off"
+```
+
 ## Managed host tool bridge
 
 External harnesses can call Bcode's own ordinary tools (for example `ocr.extract` or

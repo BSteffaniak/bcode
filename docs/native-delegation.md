@@ -53,6 +53,12 @@ only the session's own record); the plan agent keeps `harness.result`, `harness.
 `harness.context` and `harness.queue` only, and reads the ledger's summary through
 `harness.context`.
 
+A delegated child's replies return to its parent's model rather than to a person, so plugin
+prompt contributions for the child are asked with `audience = parent_agent` and can leave out
+presentation meant for people. The page plugin, for example, adds no page guidance. The
+audience comes only from the host-retained delegation intent; ordinary children created
+without delegation are read by people and keep `audience = user`.
+
 ## Worktree-backed children
 
 With `worktree_name`, the host creates a worktree of the parent's repository with
