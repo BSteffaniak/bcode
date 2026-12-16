@@ -48,7 +48,11 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
     };
     const invokeNative = async (scope, action) => {
       await snapshot();
-        const native = nativeBinding(scope, action);
+      // Controls carry the surface's observation, which must still be the server's
+      // current one: refresh after this verifier's snapshot so the surface holds and
+      // paints an observation at least as new before the binding fires.
+      await mounted.refresh();
+      const native = nativeBinding(scope, action);
       for (let tap = 0; tap < (native.multi_tap?.taps ?? 1); tap++) {
         for (const stroke of native.chord) {
           key(stroke.key === 'escape' ? 'Escape' : stroke.key === 'enter' ? 'Enter' : stroke.key,
@@ -62,7 +66,7 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
       while (true) {
         const value = await predicate();
         if (value) return value;
-        if (performance.now() > deadline) throw new Error(`${scenario.kind}: timeout ${label}; ${JSON.stringify(observed && {revision: observed.revision, runtime: observed.snapshot.runtime, tools: Object.values(observed.snapshot.tools).map(tool => ({id:tool.tool_call_id,status:tool.status,has_text:tool.result_text !== null})), permissions: observed.snapshot.permissions, snapshot: observed.snapshot}).slice(0,10000)}; errors=${errors}`);
+        if (performance.now() > deadline) throw new Error(`${scenario.kind}: timeout ${label}; ${JSON.stringify(observed && {revision: observed.revision, runtime: observed.snapshot.runtime, tools: Object.values(observed.snapshot.tools).map(tool => ({id:tool.tool_call_id,status:tool.status,has_text:tool.result_text !== null})), permissions: observed.snapshot.permissions, snapshot: observed.snapshot}).slice(0,10000)}; controls=${JSON.stringify(controls.slice(-4)).slice(0,2000)}; errors=${errors}`);
         await pause();
       }
     };
