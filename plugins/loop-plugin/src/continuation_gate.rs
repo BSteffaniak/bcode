@@ -110,6 +110,9 @@ pub struct GateConfig {
     pub coordinator_skills: BTreeSet<String>,
     /// Judges tried in order until one answers; an empty list never continues.
     pub judges: Vec<GateJudgeKind>,
+    /// Producers whose session notifications (such as a delegated child's outcome) start turns
+    /// the gate reviews like the user's own; turns from other producers are skipped.
+    pub notification_producers: BTreeSet<String>,
 }
 
 impl Default for GateConfig {
@@ -133,6 +136,7 @@ impl Default for GateConfig {
                 GateJudgeKind::SessionModel,
                 GateJudgeKind::SelfAudit,
             ],
+            notification_producers: BTreeSet::from(["bcode.harness".to_owned()]),
         }
     }
 }
@@ -381,7 +385,12 @@ fn eligibility<'a>(
         .rev()
         .map_while(|input| own_continuation(input, plugin_id))
         .collect();
-    if chain.is_empty() && trigger.origin.is_some() {
+    // A notification turn continues the user's objective; it is reviewed and starts a new chain.
+    let notified = trigger
+        .origin
+        .as_ref()
+        .is_some_and(|origin| config.notification_producers.contains(&origin.producer));
+    if chain.is_empty() && trigger.origin.is_some() && !notified {
         return Err(Box::new(summary(
             "continuation gate: turn was started by another producer",
         )));

@@ -21,10 +21,13 @@ After every settled turn the host notifies `bcode.settled-turn-observer/v1` obse
    turn used a coordinator tool (`harness.delegate`, `harness.continue`, `harness.wait`,
    `harness.result`) or resolved a coordinator skill (`orchestrate-lanes`). Ordinary chat and
    single-agent turns are skipped, as are child sessions that do not coordinate themselves, and
-   turns started by another producer.
+   turns started by another producer. Turns started by a session notification from a producer
+   in `notification_producers` (by default the harness plugin's delegated-child updates; see
+   [native delegation](native-delegation.md#outcome-notifications)) are reviewed like user turns,
+   since they continue the user's objective.
 4. **Checks the chain.** The gate's own turns carry the origin producer `bcode.loop` and a
    correlation `continuation-gate:<n>:<digest>`. The trailing run of such turns is the current
-   chain; a real user message ends it, so any user message resets the allowance. The gate stops,
+   chain; a real user message or a notification turn ends it, so either resets the allowance. The gate stops,
    with a presentation note, when the chain reached `max_consecutive`, when the last automatic
    turn made no tool calls, or when the same outstanding items are reported twice in a row.
 5. **Asks the configured judges in order** (`judges`, default `judgement`, `session_model`,
@@ -100,6 +103,7 @@ max_consecutive = 5            # automatic continuations in a row; 0 disables
 coordinator_tools = ["harness.delegate", "harness.continue", "harness.wait", "harness.result"]
 coordinator_skills = ["orchestrate-lanes"]
 judges = ["judgement", "session_model", "self_audit"]  # tried in order; [] never continues
+notification_producers = ["bcode.harness"]  # notification turns reviewed like user turns
 ```
 
 Use `judges = ["judgement"]` for the previous behavior (dedicated provider only), or

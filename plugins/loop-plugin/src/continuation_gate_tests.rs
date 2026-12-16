@@ -624,3 +624,34 @@ fn a_judge_reporting_only_confidence_is_held_to_the_threshold() {
     assert!(decide(&coordinator_turn(), &low).follow_up.is_none());
     assert!(decide(&coordinator_turn(), &confident).follow_up.is_some());
 }
+
+#[test]
+fn notification_turns_are_reviewed_but_other_producers_are_not() {
+    let judge = FakeJudge::verdict("continue", 0.9, 0.9);
+    let started_by = |producer: &str| {
+        let mut notified = user(
+            11,
+            "Delegated child update (automatic message from Bcode)",
+            &["harness.result"],
+        );
+        notified.origin = Some(TurnOrigin {
+            producer: producer.into(),
+            correlation_id: Some("child:a:turn:settled".into()),
+            display_label: Some("Delegated child update".into()),
+        });
+        request(
+            vec![
+                user(10, "Finish every lane", &["harness.delegate"]),
+                notified,
+            ],
+            PARTIAL,
+        )
+    };
+    let reviewed = decide(&started_by("bcode.harness"), &judge);
+    let follow_up = reviewed.follow_up.expect("a notification turn is reviewed");
+    assert!(follow_up.correlation_id.starts_with("continuation-gate:1:"));
+    assert!(follow_up.text.contains("Finish every lane"));
+    let skipped = decide(&started_by("some.workflow"), &judge);
+    assert!(skipped.follow_up.is_none());
+    assert!(skipped.summary.unwrap().contains("another producer"));
+}
