@@ -6,6 +6,7 @@
 
 pub mod application;
 
+mod digest_cache;
 #[cfg(test)]
 mod image_retention_tests;
 mod resources;
@@ -868,11 +869,24 @@ pub fn initialize_artifact_bootstrap() -> Result<&'static ArtifactBootstrap, Dae
         path: PathBuf::from("<current_exe>"),
         source,
     })?;
-    let identity_started = std::time::Instant::now();
-    tracing::debug!(target: "bcode_daemon_lifecycle::startup", phase = "bootstrap.current_identity", "artifact bootstrap phase started");
-    let artifact_id = bcode_ipc::ArtifactId::current();
-    tracing::debug!(target: "bcode_daemon_lifecycle::startup", phase = "bootstrap.current_identity", elapsed_us = identity_started.elapsed().as_micros(), "artifact bootstrap phase completed");
-    let bootstrap = ArtifactBootstrap::open_verified(source_path, artifact_id)?;
+    let bootstrap = ArtifactBootstrap::open_verified(source_path, None)?;
+    // Fix the process identity to the retained bytes so nothing hashes the executable
+    // again; an identity resolved earlier from the pathname must name the same bytes.
+    if let Some(digest) = bootstrap.executable_digest.get() {
+        let current =
+            bcode_ipc::ArtifactId::set_current_from_executable_digest(digest).map_err(|_| {
+                DaemonLifecycleError::Io {
+                    path: bootstrap.source_path.clone(),
+                    source: std::io::Error::other("invalid executable digest"),
+                }
+            })?;
+        if current != bootstrap.artifact_id {
+            return Err(DaemonLifecycleError::Io {
+                path: bootstrap.source_path.clone(),
+                source: std::io::Error::other("executable changed during artifact bootstrap"),
+            });
+        }
+    }
     let _ = ARTIFACT_BOOTSTRAP.set(bootstrap);
     Ok(ARTIFACT_BOOTSTRAP
         .get()
@@ -880,42 +894,56 @@ pub fn initialize_artifact_bootstrap() -> Result<&'static ArtifactBootstrap, Dae
 }
 
 impl ArtifactBootstrap {
+    /// Retain the executable at `source_path` and resolve its identity from the
+    /// retained handle: the embedded release identity, or a raw build's digest of
+    /// exactly these bytes (from the digest cache when it holds them). An `expected`
+    /// identity must match.
     fn open_verified(
         source_path: PathBuf,
-        artifact_id: bcode_ipc::ArtifactId,
+        expected: Option<&bcode_ipc::ArtifactId>,
     ) -> Result<Self, DaemonLifecycleError> {
-        let bootstrap = Self::open(source_path, artifact_id)?;
-        let mut source = bootstrap
-            .source
-            .lock()
-            .map_err(|_| DaemonLifecycleError::Io {
-                path: bootstrap.source_path.clone(),
-                source: std::io::Error::other("artifact bootstrap lock poisoned"),
-            })?;
-        let verification_started = std::time::Instant::now();
-        tracing::debug!(target: "bcode_daemon_lifecycle::startup", phase = "bootstrap.retained_identity", "artifact bootstrap phase started");
-        let verification = bcode_ipc::ArtifactId::for_executable_with_digest(&mut *source);
-        tracing::debug!(target: "bcode_daemon_lifecycle::startup", phase = "bootstrap.retained_identity", elapsed_us = verification_started.elapsed().as_micros(), success = verification.is_ok(), "artifact bootstrap phase completed");
-        let (observed, computed_digest) =
-            verification.map_err(|source| DaemonLifecycleError::Io {
-                path: bootstrap.source_path.clone(),
+        let mut source =
+            fs::File::open(&source_path).map_err(|source| DaemonLifecycleError::Io {
+                path: source_path.clone(),
                 source,
             })?;
-        if observed != bootstrap.artifact_id {
+        let executable_digest = OnceLock::new();
+        let artifact_id = if let Some(embedded) = bcode_ipc::ArtifactId::embedded() {
+            embedded
+        } else {
+            let identity_started = std::time::Instant::now();
+            tracing::debug!(target: "bcode_daemon_lifecycle::startup", phase = "bootstrap.retained_identity", "artifact bootstrap phase started");
+            let digest = digest_cache::file_sha256(
+                &mut source,
+                &source_path,
+                &bcode_config::default_state_dir(),
+            )?;
+            tracing::debug!(target: "bcode_daemon_lifecycle::startup", phase = "bootstrap.retained_identity", elapsed_us = identity_started.elapsed().as_micros(), "artifact bootstrap phase completed");
+            let identity =
+                bcode_ipc::ArtifactId::parse(format!("cargo-sha256-{digest}")).map_err(|_| {
+                    DaemonLifecycleError::Io {
+                        path: source_path.clone(),
+                        source: std::io::Error::other("invalid executable digest"),
+                    }
+                })?;
+            let _ = executable_digest.set(digest);
+            identity
+        };
+        if expected.is_some_and(|expected| *expected != artifact_id) {
             return Err(DaemonLifecycleError::Io {
-                path: bootstrap.source_path.clone(),
+                path: source_path,
                 source: std::io::Error::other("executable changed during artifact bootstrap"),
             });
         }
-        // Reuse only the hash computed from this independently verified retained
-        // handle, and only after the expected identity comparison succeeded.
-        if let Some(digest) = computed_digest {
-            let _ = bootstrap.executable_digest.set(digest);
-        }
-        drop(source);
-        Ok(bootstrap)
+        Ok(Self {
+            artifact_id,
+            source_path,
+            source: Mutex::new(source),
+            executable_digest,
+        })
     }
 
+    #[cfg(test)]
     fn open(
         source_path: PathBuf,
         artifact_id: bcode_ipc::ArtifactId,
@@ -930,6 +958,12 @@ impl ArtifactBootstrap {
             source: Mutex::new(source),
             executable_digest: OnceLock::new(),
         })
+    }
+
+    fn remember_digest(&self, state_dir: &Path, digest: &str) {
+        if let Ok(source) = self.source.lock() {
+            digest_cache::remember(&source, state_dir, digest);
+        }
     }
 
     /// Return the exact embedded artifact identity.
@@ -970,17 +1004,17 @@ impl ArtifactBootstrap {
             path: self.source_path.clone(),
             source: std::io::Error::other("artifact bootstrap lock poisoned"),
         })?;
-        source.rewind().map_err(|error| DaemonLifecycleError::Io {
-            path: self.source_path.clone(),
-            source: error,
-        })?;
         // A caller ahead of us may have populated the cache while we waited for the file.
         if let Some(digest) = self.executable_digest.get() {
             return Ok(digest.clone());
         }
         let digest_started = std::time::Instant::now();
         tracing::debug!(target: "bcode_daemon_lifecycle::startup", phase = "bootstrap.executable_digest", "artifact bootstrap phase started");
-        let computed = sha256_reader(&mut *source, &self.source_path);
+        let computed = digest_cache::file_sha256(
+            &mut source,
+            &self.source_path,
+            &bcode_config::default_state_dir(),
+        );
         tracing::debug!(target: "bcode_daemon_lifecycle::startup", phase = "bootstrap.executable_digest", elapsed_us = digest_started.elapsed().as_micros(), success = computed.is_ok(), "artifact bootstrap phase completed");
         let digest = computed?;
         // Publish before releasing the file lock so queued callers do not hash again.
@@ -1089,24 +1123,6 @@ fn try_clone_file_from_handle(source: &fs::File, target: &Path) -> std::io::Resu
     Err(error)
 }
 
-fn sha256_reader(mut reader: impl Read, path: &Path) -> Result<String, DaemonLifecycleError> {
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024].into_boxed_slice();
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|source| DaemonLifecycleError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
 /// Return the immutable cached executable path for one binary digest.
 #[must_use]
 pub fn cached_daemon_executable_path_for_digest(
@@ -1141,7 +1157,7 @@ pub fn executable_sha256(path: &Path) -> Result<String, DaemonLifecycleError> {
         path: path.to_path_buf(),
         source,
     })?;
-    sha256_reader(&mut file, path)
+    digest_cache::file_sha256(&mut file, path, &bcode_config::default_state_dir())
 }
 
 /// Return the current process executable and its byte digest.
@@ -1358,7 +1374,10 @@ pub fn pinned_bcode_executable() -> Result<&'static PinnedBcodeExecutable, Daemo
         let path = current_cached_daemon_executable_path(&state_dir)?;
         let image_use = acquire_image_use(&state_dir, &path)?;
         let path = ensure_current_executable_cached_in_state(&state_dir)?;
-        let digest = initialize_artifact_bootstrap()?.digest()?;
+        let bootstrap = initialize_artifact_bootstrap()?;
+        let digest = bootstrap.digest()?;
+        // The state directory exists now: let later processes skip hashing this executable.
+        bootstrap.remember_digest(&state_dir, &digest);
         let _ = PINNED_EXECUTABLE.set(PinnedBcodeExecutable {
             path,
             digest,
@@ -2861,12 +2880,12 @@ mod tests {
         if identity == replacement_identity {
             // Explicit producer identities do not claim byte-derived identity;
             // their independent executable digest remains computed on demand.
-            let bootstrap = ArtifactBootstrap::open_verified(path, identity).unwrap();
+            let bootstrap = ArtifactBootstrap::open_verified(path, Some(&identity)).unwrap();
             assert!(bootstrap.executable_digest.get().is_none());
             return;
         }
         fs::rename(replacement, &path).unwrap();
-        assert!(ArtifactBootstrap::open_verified(path, identity).is_err());
+        assert!(ArtifactBootstrap::open_verified(path, Some(&identity)).is_err());
     }
 
     #[test]
@@ -2876,7 +2895,7 @@ mod tests {
         let bytes = vec![0x5a; 1024 * 1024];
         fs::write(&path, &bytes).unwrap();
         let identity = bcode_ipc::ArtifactId::for_executable(&mut bytes.as_slice()).unwrap();
-        let bootstrap = ArtifactBootstrap::open_verified(path.clone(), identity).unwrap();
+        let bootstrap = ArtifactBootstrap::open_verified(path.clone(), Some(&identity)).unwrap();
         let expected = executable_sha256(&path).unwrap();
         let mut supplied = bytes.as_slice();
         let (_, computed) =
@@ -2912,14 +2931,14 @@ mod tests {
         fs::write(&path, b"retained bytes").unwrap();
         let identity =
             bcode_ipc::ArtifactId::for_executable(&mut b"retained bytes".as_slice()).unwrap();
-        let bootstrap = ArtifactBootstrap::open_verified(path.clone(), identity.clone()).unwrap();
+        let bootstrap = ArtifactBootstrap::open_verified(path.clone(), Some(&identity)).unwrap();
         assert_eq!(bootstrap.artifact_id(), &identity);
         assert_eq!(
             bootstrap.digest().unwrap(),
             executable_sha256(&path).unwrap()
         );
         let foreign = bcode_ipc::ArtifactId::parse("foreign-bootstrap-identity").unwrap();
-        assert!(ArtifactBootstrap::open_verified(path, foreign).is_err());
+        assert!(ArtifactBootstrap::open_verified(path, Some(&foreign)).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

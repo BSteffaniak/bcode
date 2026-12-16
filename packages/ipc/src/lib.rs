@@ -170,6 +170,9 @@ pub const BUILD_FINGERPRINT: &str = env!("BCODE_BUILD_FINGERPRINT");
 /// Use [`ArtifactId::current`] for routing rather than this label.
 pub const ARTIFACT_ID: &str = env!("BCODE_ARTIFACT_ID");
 
+/// The process's own artifact identity, resolved once ([`ArtifactId::current`]).
+static CURRENT_ARTIFACT_ID: std::sync::OnceLock<ArtifactId> = std::sync::OnceLock::new();
+
 /// Exact produced-artifact identity used for daemon routing.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -210,8 +213,7 @@ impl ArtifactId {
     /// executable must not fall back to a potentially shared build-script label.
     #[must_use]
     pub fn current() -> Self {
-        static CURRENT: std::sync::OnceLock<ArtifactId> = std::sync::OnceLock::new();
-        CURRENT
+        CURRENT_ARTIFACT_ID
             .get_or_init(|| {
                 if env!("BCODE_ARTIFACT_ID_EXPLICIT") == "true" {
                     return Self(ARTIFACT_ID.to_owned());
@@ -222,6 +224,38 @@ impl ArtifactId {
                 Self::for_executable(&mut file).expect("read raw-build executable identity")
             })
             .clone()
+    }
+
+    /// The identity release automation embedded at build time, if any. Raw Cargo
+    /// builds embed none: their identity is their executable's digest.
+    #[must_use]
+    pub fn embedded() -> Option<Self> {
+        (env!("BCODE_ARTIFACT_ID_EXPLICIT") == "true").then(|| Self(ARTIFACT_ID.to_owned()))
+    }
+
+    /// Fix [`Self::current`] for a raw build from the SHA-256 (lowercase hex) of its
+    /// executable bytes, as a caller that already holds that digest (the daemon
+    /// lifecycle's retained, digest-cached executable handle) resolves it, so the
+    /// process never hashes its executable again for its identity.
+    ///
+    /// Returns the current identity: the given one, or the one fixed before.
+    /// Explicit producer identities ignore the digest.
+    ///
+    /// # Errors
+    /// Returns an error for a digest that is not 64 lowercase hexadecimal digits.
+    pub fn set_current_from_executable_digest(digest: &str) -> Result<Self, ArtifactIdParseError> {
+        if env!("BCODE_ARTIFACT_ID_EXPLICIT") == "true" {
+            return Ok(Self::current());
+        }
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(ArtifactIdParseError::InvalidCharacter);
+        }
+        let identity = Self::parse(format!("cargo-sha256-{digest}"))?;
+        Ok(CURRENT_ARTIFACT_ID.get_or_init(|| identity).clone())
     }
 
     /// Resolve identity for a retained executable handle.
