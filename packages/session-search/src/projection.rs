@@ -167,9 +167,6 @@ pub const fn classify_persisted_event(kind: &SessionEventKind) -> PersistedEvent
         | SessionEventKind::PositionedToolCallRequested { .. }
         | SessionEventKind::PermissionRequested { .. }
         | SessionEventKind::PermissionResolved { .. }
-        | SessionEventKind::PageResourcesResolved { .. }
-        | SessionEventKind::DelegationQueueChanged { .. }
-        | SessionEventKind::OutcomeLedgerChanged { .. }
         | SessionEventKind::RuntimeWorkStarted { .. }
         | SessionEventKind::RuntimeWorkFinished { .. }
         | SessionEventKind::RuntimeWorkProgress { .. }
@@ -241,7 +238,10 @@ pub const fn classify_persisted_event(kind: &SessionEventKind) -> PersistedEvent
         | SessionEventKind::ChildSessionCreated { .. }
         | SessionEventKind::SessionChildLinked { .. }
         | SessionEventKind::SessionChildPublished { .. }
-        | SessionEventKind::SessionChildrenReconciled { .. } => {
+        | SessionEventKind::SessionChildrenReconciled { .. }
+        | SessionEventKind::PageResourcesResolved { .. }
+        | SessionEventKind::DelegationQueueChanged { .. }
+        | SessionEventKind::OutcomeLedgerChanged { .. } => {
             PersistedEventClassification::MetadataOnly
         }
         SessionEventKind::InertHistory { .. }
@@ -549,7 +549,10 @@ fn project_non_transcript_event(
         | SessionEventKind::ChildSessionCreated { .. }
         | SessionEventKind::SessionChildLinked { .. }
         | SessionEventKind::SessionChildPublished { .. }
-        | SessionEventKind::SessionChildrenReconciled { .. } => {
+        | SessionEventKind::SessionChildrenReconciled { .. }
+        | SessionEventKind::PageResourcesResolved { .. }
+        | SessionEventKind::DelegationQueueChanged { .. }
+        | SessionEventKind::OutcomeLedgerChanged { .. } => {
             EventProjection::Excluded(ProjectionExclusion::NoSearchableContent)
         }
         SessionEventKind::ExternalSubmissionAccepted { .. }
@@ -563,9 +566,6 @@ fn project_non_transcript_event(
         | SessionEventKind::ContextCompacted { .. }
         | SessionEventKind::PermissionRequested { .. }
         | SessionEventKind::PermissionResolved { .. }
-        | SessionEventKind::PageResourcesResolved { .. }
-        | SessionEventKind::DelegationQueueChanged { .. }
-        | SessionEventKind::OutcomeLedgerChanged { .. }
         | SessionEventKind::RuntimeWorkStarted { .. }
         | SessionEventKind::RuntimeWorkFinished { .. }
         | SessionEventKind::RuntimeWorkProgress { .. }
@@ -2059,6 +2059,34 @@ mod tests {
             locators.push(records[0].locator.clone());
         }
         assert_ne!(locators[0], locators[1]);
+    }
+
+    #[test]
+    fn orchestration_state_events_are_metadata_without_searchable_content() {
+        for kind in [
+            SessionEventKind::DelegationQueueChanged {
+                queue: Box::new(bcode_session_models::delegation_queue::DelegationQueue::new(4)),
+                requests: Vec::new(),
+            },
+            SessionEventKind::OutcomeLedgerChanged {
+                ledger: Box::default(),
+            },
+        ] {
+            let event = event(7, kind);
+            assert_eq!(
+                classify_persisted_event(&event.kind),
+                PersistedEventClassification::MetadataOnly
+            );
+            for policy in [
+                SearchProjectionPolicy::default(),
+                SearchProjectionPolicy::for_content_kinds(&std::collections::BTreeSet::new()),
+            ] {
+                assert_eq!(
+                    project_event(&event, &policy).expect("projection"),
+                    EventProjection::Excluded(ProjectionExclusion::NoSearchableContent)
+                );
+            }
+        }
     }
 
     fn event(sequence: u64, kind: SessionEventKind) -> SessionEvent {
