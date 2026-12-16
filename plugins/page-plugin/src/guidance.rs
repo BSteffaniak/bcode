@@ -10,12 +10,14 @@
 //! * `off`: contribute nothing.
 //!
 //! Nothing is contributed when `[page] inline` is off, since fences then show only their
-//! fallback text. The answer depends only on the request and configuration, so provider prompt
+//! fallback text, or when a delegated child's replies go to its parent agent rather than a
+//! person. The answer depends only on the request and configuration, so provider prompt
 //! caches stay valid.
 
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::prompt_contribution::{
-    OP_CONTRIBUTE, PromptContributionRequest, PromptContributionResponse, PromptSection,
+    OP_CONTRIBUTE, PromptAudience, PromptContributionRequest, PromptContributionResponse,
+    PromptSection,
 };
 
 use crate::{PAGE_CREATE, PluginPageConfig};
@@ -76,7 +78,8 @@ controls real `<button>`, `<input>` and `<select>` elements. `<bc-flow>`, \
 const TOOLS: &str = "Use `page_create` instead of a fence for large or asset-heavy pages, or \
 ones you will patch with `page_update`.";
 
-/// Sections for a turn: one guidance section unless `mode` is off or inline pages are off.
+/// Sections for a turn: one guidance section unless `mode` is off, inline pages are off, or no
+/// person reads the replies.
 #[must_use]
 pub fn prompt_sections(
     request: &PromptContributionRequest,
@@ -85,7 +88,7 @@ pub fn prompt_sections(
 ) -> Vec<PromptSection> {
     let when = match mode {
         GuidanceMode::Off => return Vec::new(),
-        _ if !inline => return Vec::new(),
+        _ if !inline || request.audience != PromptAudience::User => return Vec::new(),
         GuidanceMode::Proactive => PROACTIVE,
         GuidanceMode::OnRequest => ON_REQUEST,
     };
@@ -163,6 +166,24 @@ mod tests {
             prompt_sections(&request(&[]), GuidanceMode::OnRequest, false),
             NONE
         );
+    }
+
+    #[test]
+    fn delegated_children_get_no_page_guidance() {
+        for audience in [PromptAudience::ParentAgent, PromptAudience::Unrecognized] {
+            let request = PromptContributionRequest {
+                audience,
+                ..request(&[PAGE_CREATE])
+            };
+            assert_eq!(
+                prompt_sections(&request, GuidanceMode::Proactive, true),
+                NONE
+            );
+            assert_eq!(
+                prompt_sections(&request, GuidanceMode::OnRequest, true),
+                NONE
+            );
+        }
     }
 
     #[test]
