@@ -27,6 +27,8 @@ pub struct RetryCheckpoint {
 struct RetryRecoveryFlags {
     context_pressure: bool,
     malformed_arguments: bool,
+    #[serde(default)]
+    repetitive_argument_retries: u32,
     max_tokens_continuations: u32,
     finalization: bool,
     corrections: u32,
@@ -283,6 +285,8 @@ pub async fn restore(
     }
     recovery.retried_after_context_pressure = checkpoint.recovery_flags.context_pressure;
     recovery.retried_after_malformed_tool_arguments = checkpoint.recovery_flags.malformed_arguments;
+    recovery.repetitive_tool_argument_retries =
+        checkpoint.recovery_flags.repetitive_argument_retries;
     recovery.max_tokens_continuations = checkpoint.recovery_flags.max_tokens_continuations;
     recovery.structured_output_finalization = checkpoint.recovery_flags.finalization;
     recovery.structured_result_corrections = checkpoint.recovery_flags.corrections;
@@ -292,6 +296,7 @@ pub async fn restore(
         Some(0) => Some(MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION),
         Some(1) => Some(MAX_TOKENS_CONTINUATION_INSTRUCTION),
         Some(2) => Some(MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION),
+        Some(3) => Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION),
         Some(_) => {
             return Err(bcode_session::SessionError::EventSerialization(
                 "retry instruction is unsupported".into(),
@@ -357,6 +362,7 @@ pub async fn schedule(
             recovery_flags: RetryRecoveryFlags {
                 context_pressure: recovery.retried_after_context_pressure,
                 malformed_arguments: recovery.retried_after_malformed_tool_arguments,
+                repetitive_argument_retries: recovery.repetitive_tool_argument_retries,
                 max_tokens_continuations: recovery.max_tokens_continuations,
                 finalization: recovery.structured_output_finalization,
                 corrections: recovery.structured_result_corrections,
@@ -365,6 +371,7 @@ pub async fn schedule(
                     Some(MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION) => Some(0),
                     Some(MAX_TOKENS_CONTINUATION_INSTRUCTION) => Some(1),
                     Some(MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION) => Some(2),
+                    Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION) => Some(3),
                     _ => None,
                 },
             },
@@ -387,6 +394,7 @@ pub fn compaction_checkpoint(
         Some(MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION) => Some(0),
         Some(MAX_TOKENS_CONTINUATION_INSTRUCTION) => Some(1),
         Some(MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION) => Some(2),
+        Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION) => Some(3),
         Some(_) => {
             return Err(bcode_session::SessionError::EventSerialization(
                 "compaction recovery instruction is unsupported".into(),
@@ -411,6 +419,7 @@ pub fn compaction_checkpoint(
         recovery_flags: RetryRecoveryFlags {
             context_pressure: recovery.retried_after_context_pressure,
             malformed_arguments: recovery.retried_after_malformed_tool_arguments,
+            repetitive_argument_retries: recovery.repetitive_tool_argument_retries,
             max_tokens_continuations: recovery.max_tokens_continuations,
             finalization: recovery.structured_output_finalization,
             corrections: recovery.structured_result_corrections,
@@ -1155,5 +1164,27 @@ mod tests {
         );
         assert!(rounds.begin_tool_round().is_ok());
         drop(state);
+    }
+
+    #[test]
+    fn repetition_recovery_survives_checkpoints_and_older_flags_default_off() {
+        let recovery = ModelTurnRecoveryState {
+            repetitive_tool_argument_retries: 1,
+            retry_instruction: Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION),
+            ..ModelTurnRecoveryState::default()
+        };
+        let rounds = ModelTurnRoundState::new(None);
+        let protected = compaction_checkpoint(1, (&recovery, &rounds, 0, 0)).expect("checkpoint");
+        let encoded = serde_json::to_value(&protected).expect("encode");
+        assert_eq!(encoded["recovery_flags"]["repetitive_argument_retries"], 1);
+        assert_eq!(encoded["recovery_flags"]["instruction"], 3);
+
+        let mut older = serde_json::to_value(checkpoint()).expect("encode");
+        older["recovery_flags"]
+            .as_object_mut()
+            .expect("flags")
+            .remove("repetitive_argument_retries");
+        let decoded: RetryCheckpoint = serde_json::from_value(older).expect("decode");
+        assert_eq!(decoded.recovery_flags.repetitive_argument_retries, 0);
     }
 }

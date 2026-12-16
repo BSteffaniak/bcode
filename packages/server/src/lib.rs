@@ -83,6 +83,7 @@ mod server_operations;
 mod services_application;
 mod session_activity;
 mod session_feed_publisher;
+mod tool_argument_repetition;
 use activity_changes::{ActivityChanges, ActivityCounter, ActivityMutex};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -16577,6 +16578,11 @@ async fn handle_compact_session(
 const MODEL_STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 const TOOL_ARGUMENTS_DECODE_FAILED_CODE: &str = "tool_arguments_decode_failed";
 const MODEL_NO_PROGRESS_TIMEOUT_CODE: &str = "model_no_progress_timeout";
+const REPETITIVE_TOOL_ARGUMENTS_CODE: &str = "model_tool_arguments_repetition";
+/// Consecutive corrective retries after repetitive tool arguments before the turn fails.
+const REPETITIVE_TOOL_ARGUMENTS_RETRY_LIMIT: u32 = 1;
+/// Retry instruction after a tool call's streamed arguments degenerated into a repetition loop.
+const REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION: &str = "The previous model turn got stuck repeating the same fragment while emitting a tool call's arguments, so that tool call was discarded and never ran. Reissue the intended tool call without repeating content. If the content is genuinely repetitive or very large, generate it with a short script or split it across smaller calls instead of writing every repetition out.";
 const MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION: &str = "The previous model turn emitted malformed JSON for a tool call, so the tool did not run. Reissue the intended tool call with valid JSON arguments. Do not explain unless the user explicitly asked for an explanation.";
 const MAX_TOKENS_CONTINUATION_INSTRUCTION: &str = "Continue exactly where the previous response stopped. Do not repeat completed content. Finish the pending task, including any required tool calls.";
 /// Continuation instruction for a turn truncated part-way through a tool call.
@@ -16865,6 +16871,7 @@ struct ToolArgumentStreamProgress {
     truncated: bool,
     /// Keep the first bytes of long arguments instead of the latest.
     keep_prefix: bool,
+    repetition: tool_argument_repetition::RepetitionDetector,
 }
 
 #[derive(Debug, Default)]
@@ -16872,6 +16879,8 @@ struct ModelStreamProgress {
     active_tool_calls: BTreeMap<String, ToolArgumentStreamProgress>,
     generations: BTreeMap<String, u64>,
     sensitive_values: Vec<String>,
+    /// Trailing argument window checked for degenerate repetition; zero disables the check.
+    repetition_window_bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -17030,6 +17039,11 @@ impl ModelStreamProgress {
         }
     }
 
+    const fn with_tool_argument_repetition_window(mut self, window_bytes: usize) -> Self {
+        self.repetition_window_bytes = window_bytes;
+        self
+    }
+
     const MAX_TOOL_REQUEST_DRAFT_PREVIEW_BYTES: usize = 128 * 1024;
 
     fn start_tool_call(
@@ -17101,6 +17115,9 @@ impl ModelStreamProgress {
                 pending_checkpoint: false,
                 truncated: false,
                 keep_prefix,
+                repetition: tool_argument_repetition::RepetitionDetector::new(
+                    self.repetition_window_bytes,
+                ),
             },
         );
     }
@@ -17123,6 +17140,7 @@ impl ModelStreamProgress {
             return;
         };
         active.argument_bytes = active.argument_bytes.saturating_add(delta.len());
+        active.repetition.push(delta.as_bytes());
         if active.keep_prefix {
             // The preview keeps the first bytes; once it is full the rest is only counted,
             // and one checkpoint reports the truncation.
@@ -17277,6 +17295,27 @@ impl ModelStreamProgress {
             .collect()
     }
 
+    /// The first streaming tool call whose arguments degenerated into repetition, if any.
+    fn repetitive_tool_call(
+        &self,
+    ) -> Option<(
+        ProviderToolCallProgress,
+        tool_argument_repetition::Repetition,
+    )> {
+        self.active_tool_calls.values().find_map(|active| {
+            active.repetition.detected().map(|repetition| {
+                (
+                    ProviderToolCallProgress {
+                        tool_call_id: active.call_id.clone(),
+                        tool_name: active.name.clone(),
+                        argument_bytes: active.argument_bytes,
+                    },
+                    repetition,
+                )
+            })
+        })
+    }
+
     fn tool_progress_snapshot(&self) -> Option<ProviderToolCallProgress> {
         let active = self.active_tool_calls.values().next()?;
         Some(ProviderToolCallProgress {
@@ -17295,6 +17334,9 @@ fn serialized_tool_argument_len(arguments: &serde_json::Value) -> usize {
 struct ModelTurnRecoveryState {
     retried_after_context_pressure: bool,
     retried_after_malformed_tool_arguments: bool,
+    /// Corrective retries after repetitive tool arguments since the last successful provider
+    /// round; once [`REPETITIVE_TOOL_ARGUMENTS_RETRY_LIMIT`] is reached the turn fails.
+    repetitive_tool_argument_retries: u32,
     max_tokens_continuations: u32,
     consecutive_retry_attempts: u64,
     retry_attempts: BTreeMap<String, u64>,
@@ -17307,6 +17349,7 @@ struct ModelTurnRecoveryState {
 impl ModelTurnRecoveryState {
     fn record_successful_provider_round(&mut self) {
         self.consecutive_retry_attempts = 0;
+        self.repetitive_tool_argument_retries = 0;
         self.retry_attempts.clear();
         self.retry_instruction = None;
     }
@@ -19179,6 +19222,9 @@ async fn maybe_retry_after_provider_error(
     if recover_malformed_arguments(state, session_id, context.turn_id, error, recovery).await {
         return ModelTurnRetry::Continue;
     }
+    if recover_repetitive_arguments(state, session_id, context.turn_id, error, recovery).await {
+        return ModelTurnRetry::Continue;
+    }
 
     if should_retry_after_context_overflow(
         context.compaction_decision,
@@ -19296,6 +19342,43 @@ async fn recover_malformed_arguments(
     )
     .await;
     true
+}
+
+async fn recover_repetitive_arguments(
+    state: &ServerState,
+    session_id: SessionId,
+    turn_id: &str,
+    error: &bcode_model::ProviderError,
+    recovery: &mut ModelTurnRecoveryState,
+) -> bool {
+    if !should_retry_after_repetitive_tool_arguments(
+        error,
+        recovery.repetitive_tool_argument_retries,
+    ) {
+        return false;
+    }
+    recovery.repetitive_tool_argument_retries =
+        recovery.repetitive_tool_argument_retries.saturating_add(1);
+    recovery.retry_instruction = Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION);
+    append_provider_event_trace(
+        state,
+        session_id,
+        turn_id,
+        "recoverable_error_retry",
+        Some(format!(
+            "{}; retrying once with a corrective instruction",
+            error.message
+        )),
+    )
+    .await;
+    true
+}
+
+fn should_retry_after_repetitive_tool_arguments(
+    error: &bcode_model::ProviderError,
+    retries: u32,
+) -> bool {
+    retries < REPETITIVE_TOOL_ARGUMENTS_RETRY_LIMIT && is_repetitive_tool_arguments_error(error)
 }
 
 #[derive(Debug, Clone)]
@@ -20054,6 +20137,7 @@ fn should_defer_visible_provider_error(
 ) -> bool {
     is_context_length_provider_error(error)
         || is_tool_arguments_decode_provider_error(error)
+        || is_repetitive_tool_arguments_error(error)
         || is_model_no_progress_timeout(error)
         || is_overloaded_provider_error(error)
         || selection.is_some_and(|selection| {
@@ -20073,6 +20157,29 @@ fn is_model_no_progress_timeout(error: &bcode_model::ProviderError) -> bool {
     error.code == MODEL_NO_PROGRESS_TIMEOUT_CODE
 }
 
+fn is_repetitive_tool_arguments_error(error: &bcode_model::ProviderError) -> bool {
+    error.code == REPETITIVE_TOOL_ARGUMENTS_CODE
+}
+
+/// Host-detected repetition loop in streamed tool arguments.
+///
+/// Not retryable through generic provider policies: an immediate identical retry tends to
+/// reproduce the loop, so recovery is a single corrective retry with an instruction.
+fn repetitive_tool_arguments_error(message: String) -> bcode_model::ProviderError {
+    bcode_model::ProviderError {
+        code: REPETITIVE_TOOL_ARGUMENTS_CODE.to_string(),
+        category: bcode_model::ProviderErrorCategory::ProviderInternal,
+        message,
+        retryable: false,
+        provider_message: None,
+        failure: None,
+        request_id: None,
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
+        retry: None,
+    }
+}
+
 fn model_no_progress_timeout_error(message: String) -> bcode_model::ProviderError {
     bcode_model::ProviderError {
         code: MODEL_NO_PROGRESS_TIMEOUT_CODE.to_string(),
@@ -20089,7 +20196,7 @@ fn model_no_progress_timeout_error(message: String) -> bcode_model::ProviderErro
 }
 
 fn provider_error_message(error: &bcode_model::ProviderError) -> String {
-    if is_model_no_progress_timeout(error) {
+    if is_model_no_progress_timeout(error) || is_repetitive_tool_arguments_error(error) {
         return error.message.clone();
     }
     format!(
@@ -21041,7 +21148,8 @@ async fn stream_model_turn_events(
         .provider_context;
     let mut stream_progress = ModelStreamProgress::with_sensitive_values(
         provider_request_context_sensitive_values(&provider_context),
-    );
+    )
+    .with_tool_argument_repetition_window(streaming.tool_argument_repetition_window_bytes);
     let round_started_at = Instant::now();
     let mut first_output_recorded = false;
     let mut no_progress_warned = false;
@@ -21187,6 +21295,23 @@ async fn stream_model_turn_events(
                 }
                 if outcome.stop_reason.is_some() || outcome.completion.is_some() {
                     outcome.stream.record_close("provider_event");
+                    break;
+                }
+                if let Some((progress, repetition)) = stream_progress.repetitive_tool_call() {
+                    invocation.cancel.cancel();
+                    let message = format!(
+                        "model repeated the same {}-byte fragment while assembling {} arguments ({} trailing bytes of {} received); discarded the tool call before it ran",
+                        repetition.period_bytes,
+                        progress.tool_name,
+                        repetition.run_bytes,
+                        format_bytes(progress.argument_bytes)
+                    );
+                    outcome.provider_error = Some(repetitive_tool_arguments_error(message.clone()));
+                    outcome.completion = Some(ModelTurnCompletion::with_message(
+                        ModelTurnOutcome::Error,
+                        message,
+                    ));
+                    outcome.stream.record_close("tool_argument_repetition");
                     break;
                 }
             }
@@ -37551,6 +37676,7 @@ mod tests {
     include!("session_operations/submission_tests.rs");
     mod judgement_quality;
     mod provider_retry;
+    mod tool_argument_repetition;
 
     #[tokio::test]
     async fn working_directory_validation_rejects_files_and_missing_paths() {

@@ -4747,6 +4747,10 @@ pub struct StreamingConfig {
     /// Seconds without meaningful provider progress before Bcode times out the turn.
     #[serde(default = "default_streaming_no_progress_timeout_secs")]
     pub no_progress_timeout_secs: u64,
+    /// Trailing bytes of a streamed tool call's arguments that, when they are one short fragment
+    /// repeated back to back, end the provider round as degenerate repetition; 0 disables.
+    #[serde(default = "default_streaming_tool_argument_repetition_window_bytes")]
+    pub tool_argument_repetition_window_bytes: usize,
 }
 
 impl Default for StreamingConfig {
@@ -4754,6 +4758,8 @@ impl Default for StreamingConfig {
         Self {
             no_progress_warning_secs: default_streaming_no_progress_warning_secs(),
             no_progress_timeout_secs: default_streaming_no_progress_timeout_secs(),
+            tool_argument_repetition_window_bytes:
+                default_streaming_tool_argument_repetition_window_bytes(),
         }
     }
 }
@@ -5173,6 +5179,10 @@ const fn default_streaming_no_progress_warning_secs() -> u64 {
 
 const fn default_streaming_no_progress_timeout_secs() -> u64 {
     300
+}
+
+const fn default_streaming_tool_argument_repetition_window_bytes() -> usize {
+    8 * 1024
 }
 
 const fn default_proactive_compaction_threshold_percent() -> u8 {
@@ -9098,6 +9108,12 @@ fn write_model_streaming_toml(output: &mut String, streaming: &StreamingConfig) 
         output,
         "no_progress_timeout_secs = {}",
         streaming.no_progress_timeout_secs
+    )
+    .expect("writing to string should not fail");
+    writeln!(
+        output,
+        "tool_argument_repetition_window_bytes = {}",
+        streaming.tool_argument_repetition_window_bytes
     )
     .expect("writing to string should not fail");
     output.push('\n');
