@@ -32,17 +32,21 @@ pub struct MonitorRow {
 }
 
 impl MonitorRow {
-    /// ASCII-safe bounded tree prefix; BMUX measures this same prefix for chevron hits.
+    /// Bounded tree prefix; BMUX measures this same prefix for chevron hits.
     #[must_use]
     pub fn connector_prefix(&self) -> String {
         let mut prefix = String::new();
-        for continues in &self.ancestor_continuations {
-            prefix.push_str(if *continues { "| " } else { "  " });
+        for continues in self.ancestor_continuations.iter().take(4) {
+            prefix.push_str(if *continues { "│ " } else { "  " });
         }
         if self.depth > 4 {
-            let _ = write!(prefix, "[{}] ", self.depth);
+            let _ = write!(prefix, "…{} ", self.depth);
         }
-        prefix.push_str(if self.last_sibling { "`-" } else { "|-" });
+        prefix.push_str(if self.last_sibling {
+            "└─"
+        } else {
+            "├─"
+        });
         prefix
     }
 }
@@ -75,17 +79,17 @@ pub struct MonitorPresentation {
 /// Theme-adapted semantic status palette for terminal acceptance tests.
 #[derive(Debug, Clone, Copy)]
 pub struct MonitorStatusStyles {
-    /// Running activity (cyan).
+    /// Running activity.
     pub running: bmux_tui::style::Style,
-    /// Queued activity (blue).
+    /// Queued activity.
     pub queued: bmux_tui::style::Style,
-    /// Pending decisions/input (amber).
+    /// Pending decisions/input.
     pub attention: bmux_tui::style::Style,
-    /// Failed work (red).
+    /// Failed work.
     pub failure: bmux_tui::style::Style,
     /// Idle, not completed.
     pub idle: bmux_tui::style::Style,
-    /// Unknown observations (dim).
+    /// Unverified observations.
     pub unknown: bmux_tui::style::Style,
 }
 
@@ -107,7 +111,7 @@ impl MonitorStatusStyles {
     }
 }
 
-/// Resolve theme roles while preserving the monitor's explicit activity colors.
+/// Use the active theme's semantic roles for activity.
 #[must_use]
 pub const fn status_styles(
     text: bmux_tui::style::Style,
@@ -116,14 +120,13 @@ pub const fn status_styles(
     error: bmux_tui::style::Style,
     muted: bmux_tui::style::Style,
 ) -> MonitorStatusStyles {
-    use bmux_tui::style::{Color, Modifier};
     MonitorStatusStyles {
-        running: info.fg(Color::Cyan),
-        queued: info.fg(Color::Blue),
+        running: info,
+        queued: info,
         attention: warning,
         failure: error,
         idle: text,
-        unknown: muted.add_modifier(Modifier::DIM),
+        unknown: muted,
     }
 }
 
@@ -131,14 +134,14 @@ pub const fn status_styles(
 #[must_use]
 pub const fn status_label(state: SessionActivityState) -> (&'static str, &'static str) {
     match state {
-        SessionActivityState::Running => (">", "running"),
-        SessionActivityState::Queued => ("~", "queued"),
-        SessionActivityState::PermissionWait => ("!", "permission"),
-        SessionActivityState::InputWait => ("?", "input"),
-        SessionActivityState::Failed => ("x", "failed"),
-        SessionActivityState::Interrupted => ("!", "interrupted"),
-        SessionActivityState::Idle => ("-", "idle"),
-        SessionActivityState::Unknown => ("?", "unknown"),
+        SessionActivityState::Running => ("●", "Running"),
+        SessionActivityState::Queued => ("◷", "Queued"),
+        SessionActivityState::PermissionWait => ("◆", "Permission"),
+        SessionActivityState::InputWait => ("◇", "Needs input"),
+        SessionActivityState::Failed => ("×", "Failed"),
+        SessionActivityState::Interrupted => ("◼", "Interrupted"),
+        SessionActivityState::Idle => ("○", "Idle"),
+        SessionActivityState::Unknown => ("◌", "Unverified"),
     }
 }
 
@@ -241,12 +244,11 @@ pub struct MonitorContext {
 /// The "needs you" badge of a row with `count` pending inbox items, in its wide or narrow form.
 #[must_use]
 pub fn waiting_badge(count: u32, narrow: bool) -> String {
-    if narrow {
-        "! ".to_owned()
-    } else if count == 1 {
-        "! needs you · ".to_owned()
-    } else {
-        format!("! {count} need you · ")
+    match (count, narrow) {
+        (0, _) => String::new(),
+        (_, true) => "◆".to_owned(),
+        (1, false) => "Needs you".to_owned(),
+        (_, false) => format!("{count} need you"),
     }
 }
 
@@ -491,6 +493,7 @@ fn row_lines(
     context: &MonitorContext,
     width: u16,
     theme: MonitorStyles,
+    tree: bool,
 ) -> Vec<bmux_tui::text::Line> {
     use bmux_tui::prelude::{Line, Span};
     let mut lines = vec![row_line(
@@ -498,21 +501,26 @@ fn row_lines(
         width,
         theme,
         context.waiting.get(&row.session_id).copied(),
+        tree,
     )];
-    if !row.expanded
+    if tree
+        && !row.expanded
         && let Some(badge) = context.descendant_badges.get(&row.session_id)
     {
-        lines.push(Line::from_spans(vec![Span::styled(
-            format!(
-                "  {} active / {} attention · known descendants, partial",
-                badge.active, badge.attention
-            ),
-            if badge.attention > 0 {
-                theme.warning
-            } else {
-                theme.muted
-            },
-        )]));
+        lines.push(
+            Line::from_spans(vec![Span::styled(
+                format!(
+                    "  Descendants · partial · {} active · {} need attention",
+                    badge.active, badge.attention
+                ),
+                if badge.attention > 0 {
+                    theme.warning
+                } else {
+                    theme.muted
+                },
+            )])
+            .truncate(usize::from(width)),
+        );
     }
     lines
 }
@@ -717,66 +725,64 @@ fn row_line(
     width: u16,
     theme: MonitorStyles,
     waiting: Option<u32>,
+    tree: bool,
 ) -> bmux_tui::text::Line {
     use bmux_tui::prelude::{Line, Span};
-    let prefix = row_prefix(row, width);
-    let narrow = width < 48;
-    let badge = waiting.map(|count| waiting_badge(count, narrow));
-    let mut spans = vec![
-        Span::styled(prefix.clone(), theme.muted),
-        Span::styled(if row.expanded { "v " } else { "> " }, theme.focused),
-    ];
-    if let Some(badge) = &badge {
-        spans.push(Span::styled(badge.clone(), theme.warning));
-    }
-    if narrow {
-        // Let BMUX bound arbitrary Unicode. Reserve a visible share for both title
-        // and primary status; the details retain all concurrent observation facts.
-        let badge_width = badge.map_or(0, |badge| Line::from(badge).width());
-        let available =
-            usize::from(width).saturating_sub(Line::from(prefix).width() + 2 + badge_width);
-        let title_width = available / 2;
-        let title = bmux_tui::text_width::truncate_to_display_width(&row.title, title_width);
-        spans.push(Span::styled(title, theme.text));
-        let state = row
-            .states
-            .first()
-            .copied()
-            .unwrap_or(SessionActivityState::Unknown);
-        let (icon, label) = status_label(state);
-        let status = bmux_tui::text_width::truncate_to_display_width(
-            &format!(" {icon} {label}"),
-            available.saturating_sub(title_width),
-        );
+    use bmux_tui::text_width::{display_width, truncate_to_display_width};
+
+    let mut spans = Vec::new();
+    if tree && width > 0 {
+        spans.push(Span::styled(row_prefix(row, width), theme.muted));
         spans.push(Span::styled(
-            status,
-            status_styles(
-                theme.text,
-                theme.info,
-                theme.warning,
-                theme.error,
-                theme.muted,
-            )
-            .for_state(state),
+            if row.expanded { "▾" } else { "▸" },
+            theme.focused,
         ));
-    } else {
-        for state in &row.states {
-            let (icon, label) = status_label(*state);
-            spans.push(Span::styled(
-                format!("{icon} {label} "),
-                status_styles(
-                    theme.text,
-                    theme.info,
-                    theme.warning,
-                    theme.error,
-                    theme.muted,
-                )
-                .for_state(*state),
-            ));
+        if width == 1 {
+            return Line::from_spans(spans);
         }
-        spans.push(Span::styled(format!("· {}", row.title), theme.text));
+        spans.push(Span::styled(" ", theme.muted));
     }
-    Line::from_spans(spans)
+    // Anchor the status column to the panel, not the variable tree depth or badge.
+    let width = usize::from(width);
+    let indent = spans.iter().map(Span::width).sum::<usize>();
+    let status_width = (width / 3).clamp(14, 32).min(width / 2);
+    let left = width.saturating_sub(indent + status_width);
+    let badge = waiting
+        .filter(|&count| count > 0 && left >= 5)
+        .map(|count| waiting_badge(count, left < 24 || count > 999));
+    let badge_width = badge.as_ref().map_or(0, |text| display_width(text) + 1);
+    let title = truncate_to_display_width(&row.title, left.saturating_sub(badge_width + 1));
+    let padding = left.saturating_sub(display_width(&title) + badge_width);
+    spans.push(Span::styled(title, theme.text));
+    spans.push(Span::styled(" ".repeat(padding), theme.muted));
+    if let Some(badge) = badge {
+        spans.push(Span::styled(format!("{badge} "), theme.warning));
+    }
+
+    let styles = status_styles(
+        theme.text,
+        theme.info,
+        theme.warning,
+        theme.error,
+        theme.muted,
+    );
+    let states = if row.states.is_empty() {
+        &[SessionActivityState::Unknown][..]
+    } else {
+        &row.states[..]
+    };
+    for (index, &state) in states.iter().enumerate() {
+        let (icon, label) = status_label(state);
+        let text = if index == 0 {
+            format!("{icon} {label}")
+        } else if status_width < 28 {
+            format!(" {icon}")
+        } else {
+            format!("  {icon} {label}")
+        };
+        spans.push(Span::styled(text, styles.for_state(state)));
+    }
+    Line::from_spans(spans).truncate(width)
 }
 
 fn split_areas(
