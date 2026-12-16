@@ -1,4 +1,6 @@
-# `bcode_model::ProviderError` is generated from the model-provider BPDL contract, which has no
-# field indirection, so the error every provider returns is about 290 bytes. Error paths are cold;
-# the default 128-byte threshold would otherwise demand boxing every provider function's result.
-large-error-threshold = 320
+# `bcode_model::ProviderError` is generated from the model-provider BPDL contract. Its optional
+# failure context and retry hint are `@boxed`, but its strings, diagnostic map and source list
+# cannot be (BPDL refuses boxing what already lives on the heap), so the error every provider
+# returns is 168 bytes. Error paths are cold; the default 128-byte threshold would otherwise
+# demand boxing every provider function's result (clippy flags errors at or above the threshold).
+large-error-threshold = 176

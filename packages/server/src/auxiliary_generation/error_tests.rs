@@ -20,11 +20,11 @@ fn structured_provider_cause_survives_collection_and_response_decoding() {
             code: Some("custody_unavailable".into()),
             message: Some("host denied refresh".into()),
         }],
-        retry: Some(bcode_model::ProviderRetryHint {
+        retry: Some(Box::new(bcode_model::ProviderRetryHint {
             retry_after_ms: Some(1200),
             retry_at_unix: None,
             source: Some("retry-after".into()),
-        }),
+        })),
     };
     let event = bcode_model::ProviderTurnEvent::Error {
         error: error.clone(),

@@ -1498,7 +1498,7 @@ impl ProviderError {
     /// Attach actionable auth/config context.
     #[must_use]
     pub fn with_failure(mut self, failure: ProviderFailureContext) -> Self {
-        self.failure = Some(failure);
+        self.failure = Some(Box::new(failure));
         self
     }
 }
@@ -1556,13 +1556,13 @@ mod tests {
             message: "limited".to_string(),
             retryable: true,
             provider_message: Some("upstream limited".into()),
-            failure: Some(super::ProviderFailureContext {
+            failure: Some(Box::new(super::ProviderFailureContext {
                 provider_id: "provider".to_string(),
                 source_kind: super::ProviderFailureSourceKind::Environment,
                 source: "PROVIDER_API_KEY".to_string(),
                 capability: super::ProviderFailureCapability::Authentication,
                 remediation: "set PROVIDER_API_KEY".to_string(),
-            }),
+            })),
             request_id: Some("req_123".into()),
             diagnostic_context: std::iter::once(("http_status".to_string(), "429".to_string()))
                 .collect(),

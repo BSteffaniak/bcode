@@ -2412,11 +2412,11 @@ mod tests {
                         request_id: None,
                         diagnostic_context: std::collections::BTreeMap::new(),
                         sources: Vec::new(),
-                        retry: Some(bcode_model::ProviderRetryHint {
+                        retry: Some(Box::new(bcode_model::ProviderRetryHint {
                             retry_after_ms: Some(10),
                             retry_at_unix: None,
                             source: Some("header".to_string()),
-                        }),
+                        })),
                     },
                 },
             ])

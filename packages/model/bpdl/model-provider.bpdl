@@ -1422,14 +1422,14 @@ interface model-provider {
         @default retryable: bool,
         @default provider_message: string?,
         /// Structured provider/auth/config failure context when applicable.
-        @default failure: provider-failure-context?,
+        @default @boxed failure: provider-failure-context?,
         /// Provider-assigned request/correlation ID when available.
         @default request_id: string?,
         /// Allowlisted non-secret diagnostic fields such as HTTP status or upstream error type.
         @default diagnostic_context: map<string, string>,
         /// Ordered original error sources, from the provider API toward inner transports.
         @default sources: list<provider-error-source>,
-        @default retry: provider-retry-hint?,
+        @default @boxed retry: provider-retry-hint?,
     }
 
     /// Provider error category.
@@ -1754,7 +1754,7 @@ interface model-provider {
         cancelled,
         /// Private billing data, consumed by the session host rather than frontend/model events.
         original_usage {
-            original: session.original-usage,
+            @secret original: session.original-usage,
         },
     }
 

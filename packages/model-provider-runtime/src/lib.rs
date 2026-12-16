@@ -2659,11 +2659,11 @@ mod recovery_policy_tests {
         assert_eq!(delay(&error, 1), Some(Duration::from_secs(1)));
         assert_eq!(delay(&error, 3), Some(Duration::from_secs(4)));
         assert_eq!(delay(&error, 4), None);
-        error.retry = Some(bcode_model::ProviderRetryHint {
+        error.retry = Some(Box::new(bcode_model::ProviderRetryHint {
             retry_after_ms: Some(60_000),
             retry_at_unix: None,
             ..Default::default()
-        });
+        }));
         assert_eq!(delay(&error, 1), None);
         error.retry = None;
         error.retryable = false;

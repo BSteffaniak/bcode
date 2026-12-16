@@ -274,16 +274,13 @@ pub use storage::{SessionStorageBytes, SessionStorageUsage, StorageMaintenanceSt
 
 /// Provider output types generated from `bpdl/provider-output.bpdl`, shared with the
 /// model-provider contract.
-// BPDL emits `service_contract_for(interface_id)` without using the argument when the package
-// declares no services, as this types-only package does.
 #[allow(
     clippy::all,
     clippy::pedantic,
     clippy::nursery,
     clippy::cargo,
     missing_docs,
-    unreachable_pub,
-    unused_variables
+    unreachable_pub
 )]
 pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/provider_output.rs"));

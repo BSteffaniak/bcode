@@ -1815,7 +1815,7 @@ async fn mantle_status_error(response: reqwest::Response) -> ProviderError {
     };
     let mut error = provider_error("bedrock_mantle_http_error", category, message);
     error.request_id = request_id;
-    error.retry = retry_hint_from_body(&body);
+    error.retry = retry_hint_from_body(&body).map(Box::new);
     error
 }
 
@@ -4952,7 +4952,7 @@ impl BedrockProviderPlugin {
         let failures = validation
             .as_ref()
             .err()
-            .and_then(|error| error.failure.as_ref())
+            .and_then(|error| error.failure.as_deref())
             .cloned()
             .into_iter()
             .collect();
@@ -6524,7 +6524,7 @@ fn bedrock_sdk_error(
             .unwrap_or("Bedrock runtime service request failed"),
     );
     if matches!(category, ProviderErrorCategory::Auth) {
-        normalized.failure = Some(bedrock_failure_context(
+        normalized.failure = Some(Box::new(bedrock_failure_context(
             bcode_model::ProviderFailureSourceKind::ProviderResponse,
             service_error
                 .meta()
@@ -6532,7 +6532,7 @@ fn bedrock_sdk_error(
                 .unwrap_or("aws_bedrock_runtime_auth"),
             bcode_model::ProviderFailureCapability::ModelInvocation,
             "verify the AWS credential/profile source, region, and Bedrock model access",
-        ));
+        )));
     }
     normalized.request_id = service_error.meta().request_id().map(str::to_string);
     normalized.provider_message.clone_from(&provider_message);
@@ -6543,7 +6543,10 @@ fn bedrock_sdk_error(
     });
     if category == ProviderErrorCategory::RateLimit || category == ProviderErrorCategory::Overloaded
     {
-        normalized.retry = provider_message.as_deref().and_then(retry_hint_from_body);
+        normalized.retry = provider_message
+            .as_deref()
+            .and_then(retry_hint_from_body)
+            .map(Box::new);
     }
     normalized
 }
@@ -6703,7 +6706,7 @@ fn bedrock_dispatch_error(
         category,
         ProviderErrorCategory::Auth | ProviderErrorCategory::Config
     ) {
-        normalized.failure = Some(bedrock_failure_context(
+        normalized.failure = Some(Box::new(bedrock_failure_context(
             bcode_model::ProviderFailureSourceKind::Runtime,
             if credential_chain_failure {
                 "aws_sdk_credential_chain"
@@ -6716,7 +6719,7 @@ fn bedrock_dispatch_error(
             } else {
                 "verify the AWS region, endpoint, credentials, proxy, TLS trust roots, and network policy"
             },
-        ));
+        )));
     }
     normalized
 }
@@ -6913,12 +6916,12 @@ fn bedrock_runtime_transport_error(kind: &str, category: ProviderErrorCategory) 
         category,
         ProviderErrorCategory::Auth | ProviderErrorCategory::Config
     ) {
-        normalized.failure = Some(bedrock_failure_context(
+        normalized.failure = Some(Box::new(bedrock_failure_context(
             bcode_model::ProviderFailureSourceKind::Runtime,
             "aws_sdk_credential_and_region_chain",
             bcode_model::ProviderFailureCapability::ModelInvocation,
             "verify the AWS credential/profile source, region, and Bedrock model access",
-        ));
+        )));
     }
     normalized
 }
@@ -6998,12 +7001,12 @@ where
                 message: provider_message,
             });
             if matches!(category, ProviderErrorCategory::Auth) {
-                normalized.failure = Some(bedrock_failure_context(
+                normalized.failure = Some(Box::new(bedrock_failure_context(
                     bcode_model::ProviderFailureSourceKind::ProviderResponse,
                     metadata.code().unwrap_or("aws_bedrock_control_auth"),
                     bcode_model::ProviderFailureCapability::ModelDiscovery,
                     "verify the AWS credential/profile source, region, and Bedrock model access",
-                ));
+                )));
             }
             normalized
         }
@@ -7044,12 +7047,12 @@ fn bedrock_transport_error(kind: &str, category: ProviderErrorCategory) -> Provi
         category,
         ProviderErrorCategory::Auth | ProviderErrorCategory::Config
     ) {
-        normalized.failure = Some(bedrock_failure_context(
+        normalized.failure = Some(Box::new(bedrock_failure_context(
             bcode_model::ProviderFailureSourceKind::Runtime,
             "aws_sdk_credential_and_region_chain",
             bcode_model::ProviderFailureCapability::ModelDiscovery,
             "verify the AWS credential/profile source, region, and Bedrock model access",
-        ));
+        )));
     }
     normalized
 }

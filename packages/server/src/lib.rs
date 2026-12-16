@@ -44123,10 +44123,10 @@ library = "test"
             request_id: None,
             diagnostic_context: BTreeMap::new(),
             sources: Vec::new(),
-            retry: Some(bcode_model::ProviderRetryHint {
+            retry: Some(Box::new(bcode_model::ProviderRetryHint {
                 retry_after_ms: Some(2345),
                 ..Default::default()
-            }),
+            })),
         };
         for output in [
             None,
@@ -49031,11 +49031,11 @@ library = "test"
             request_id: None,
             diagnostic_context: BTreeMap::new(),
             sources: Vec::new(),
-            retry: Some(bcode_model::ProviderRetryHint {
+            retry: Some(Box::new(bcode_model::ProviderRetryHint {
                 retry_after_ms: Some(60_000),
                 retry_at_unix: None,
                 source: Some("header".to_string()),
-            }),
+            })),
         };
         let policy = ProviderRetryPolicy {
             id: "custom.unsupported-content-type".to_string(),
@@ -49065,11 +49065,11 @@ library = "test"
             request_id: None,
             diagnostic_context: BTreeMap::new(),
             sources: Vec::new(),
-            retry: Some(bcode_model::ProviderRetryHint {
+            retry: Some(Box::new(bcode_model::ProviderRetryHint {
                 retry_after_ms: Some(60_000),
                 retry_at_unix: None,
                 source: Some("header".to_string()),
-            }),
+            })),
         };
         let config = bcode_config::ModelRetryConfig {
             max_overload_retries: Some(5),
@@ -49091,7 +49091,7 @@ library = "test"
             },
         ] {
             let mut error = error.clone();
-            error.retry = Some(retry);
+            error.retry = Some(Box::new(retry));
             for (attempt, seconds) in [(1, 1), (2, 2), (3, 4), (4, 8), (5, 10), (u64::MAX, 10)] {
                 assert_eq!(
                     overload_retry_delay(&config, &error, attempt),

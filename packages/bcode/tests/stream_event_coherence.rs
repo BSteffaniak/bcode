@@ -51,11 +51,11 @@ impl EventProvider {
                             code: Some("upstream_failure".to_string()),
                             message: Some("raw safe detail".to_string()),
                         }],
-                        retry: Some(ProviderRetryHint {
+                        retry: Some(Box::new(ProviderRetryHint {
                             retry_after_ms: Some(100),
                             retry_at_unix: None,
                             source: Some("retry-after".to_string()),
-                        }),
+                        })),
                     },
                 },
             ]),

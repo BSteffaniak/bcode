@@ -4334,11 +4334,11 @@ async fn verify_model_inner(
                 settings.auth_diagnostics.detail
             ),
         );
-        error.failure = Some(openai_failure_context(
+        error.failure = Some(Box::new(openai_failure_context(
             &settings,
             bcode_model::ProviderFailureCapability::ModelVerification,
             "run `bcode auth login openai`/`bcode auth login xai` or configure the documented API-key environment variable",
-        ));
+        )));
         return Err(error);
     }
     let client = model_stream_client(settings.request_timeout).map_err(|error| {
@@ -4843,11 +4843,11 @@ async fn stream_chat_completion_attempt(
                 settings.auth_diagnostics.source, settings.auth_diagnostics.detail,
             ),
         );
-        error.failure = Some(openai_failure_context(
+        error.failure = Some(Box::new(openai_failure_context(
             &settings,
             bcode_model::ProviderFailureCapability::ModelInvocation,
             "run `bcode auth login openai`/`bcode auth login xai` or configure the documented API-key environment variable",
-        ));
+        )));
         return Err(annotate_request_resolution(error, &settings, request));
     }
     validate_openai_request(&settings, request)?;
@@ -5816,7 +5816,7 @@ fn responses_failed_error(event: &serde_json::Value) -> ProviderError {
     if error.category == ProviderErrorCategory::RateLimit
         || error.category == ProviderErrorCategory::Overloaded
     {
-        error.retry = retry_hint_from_json_value(event);
+        error.retry = retry_hint_from_json_value(event).map(Box::new);
     }
     error
 }
@@ -8267,7 +8267,7 @@ fn validation_failures(
     refresh_error: Option<&ProviderError>,
 ) -> Vec<bcode_model::ProviderFailureContext> {
     if let Some(error) = refresh_error
-        && let Some(failure) = error.failure.as_ref()
+        && let Some(failure) = error.failure.as_deref()
     {
         return vec![failure.clone()];
     }
@@ -9005,11 +9005,11 @@ impl OpenAiCompatibleProviderPlugin {
                         ProviderErrorCategory::Auth,
                         "saved ChatGPT/Codex access token is expired or expiring soon and no refresh token is saved; run `bcode auth login openai --method chatgpt` again",
                     );
-                    error.failure = Some(openai_failure_context(
+                    error.failure = Some(Box::new(openai_failure_context(
                         settings,
                         bcode_model::ProviderFailureCapability::TokenRefresh,
                         "run `bcode auth login openai --method chatgpt` again to replace the expired credential",
-                    ));
+                    )));
                     return Err(error);
                 }
                 let mut error = provider_error(
@@ -9017,11 +9017,11 @@ impl OpenAiCompatibleProviderPlugin {
                     ProviderErrorCategory::Auth,
                     "saved ChatGPT/Codex credentials require refresh through an invocation with durable host credential custody",
                 );
-                error.failure = Some(openai_failure_context(
+                error.failure = Some(Box::new(openai_failure_context(
                     settings,
                     bcode_model::ProviderFailureCapability::TokenRefresh,
                     "refresh this auth profile through a custody-capable provider invocation; reconnect if refresh is unavailable",
-                ));
+                )));
                 Err(error)
             }
         }
@@ -9393,7 +9393,7 @@ fn refresh_error_from_response(status: u16, headers: &HeaderMap, body: &str) -> 
         category,
         ProviderErrorCategory::RateLimit | ProviderErrorCategory::Overloaded
     ) {
-        error.retry = retry_hint_from_response(Some(headers), "");
+        error.retry = retry_hint_from_response(Some(headers), "").map(Box::new);
     }
     error
 }
@@ -9973,12 +9973,12 @@ fn error_from_status_and_headers(
     let availability = model_availability::classify(status, &code, &message);
     let mut error = provider_error(code.clone(), category, message);
     if matches!(category, ProviderErrorCategory::Auth) {
-        error.failure = Some(openai_failure_context_for_source(
+        error.failure = Some(Box::new(openai_failure_context_for_source(
             bcode_model::ProviderFailureCapability::Authentication,
             bcode_model::ProviderFailureSourceKind::ProviderResponse,
             format!("http_status:{status}"),
             "verify the selected auth profile or API-key source, then authenticate again",
-        ));
+        )));
     }
     error.provider_message.clone_from(&provider_detail);
     error.request_id = headers.and_then(openai_request_id);
@@ -10001,7 +10001,7 @@ fn error_from_status_and_headers(
     });
     if category == ProviderErrorCategory::RateLimit || category == ProviderErrorCategory::Overloaded
     {
-        error.retry = retry_hint_from_response(headers, body);
+        error.retry = retry_hint_from_response(headers, body).map(Box::new);
     }
     error
 }
