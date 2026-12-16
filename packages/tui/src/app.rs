@@ -3696,14 +3696,18 @@ impl BmuxApp {
             }
             SessionEventKind::SubmissionAccepted { submission } => {
                 self.pending_submissions.remove_id(&submission.id);
-                self.set_status(match submission.requested_placement {
-                    bcode_session_models::SubmissionPlacement::Steer => {
-                        "Steering pending".to_owned()
-                    }
-                    bcode_session_models::SubmissionPlacement::FollowUp => {
-                        "Follow-up pending".to_owned()
-                    }
-                });
+                // A producer's submission (a host notification, an observer follow-up) is not
+                // the user's prompt; the transcript attributes it, the status line stays theirs.
+                if bcode_session_view::attributed_producer(&submission.admission).is_none() {
+                    self.set_status(match submission.requested_placement {
+                        bcode_session_models::SubmissionPlacement::Steer => {
+                            "Steering pending".to_owned()
+                        }
+                        bcode_session_models::SubmissionPlacement::FollowUp => {
+                            "Follow-up pending".to_owned()
+                        }
+                    });
+                }
             }
             SessionEventKind::SubmissionCancelled { .. } if application.live_activity() => {
                 self.set_status("Submission cancelled before activation".to_owned());
@@ -3711,20 +3715,27 @@ impl BmuxApp {
             SessionEventKind::SubmissionActivated {
                 submission_id,
                 text,
+                admission,
                 ..
             } => {
                 self.pending_submissions.remove_id(submission_id);
-                self.input_history
-                    .push_committed(event.sequence, event.timestamp_ms, text);
-                if application.live_activity() {
-                    self.set_status("Submission activated".to_owned());
+                // Only the user's own prompts enter the composer's input history and status.
+                if bcode_session_view::attributed_producer(admission).is_none() {
+                    self.input_history
+                        .push_committed(event.sequence, event.timestamp_ms, text);
+                    if application.live_activity() {
+                        self.set_status("Submission activated".to_owned());
+                    }
                 }
             }
-            SessionEventKind::UserMessage { text, .. } => {
+            SessionEventKind::UserMessage {
+                text, admission, ..
+            } => {
                 self.apply_committed_user_message(
                     event.sequence,
                     text,
                     event.timestamp_ms,
+                    bcode_session_view::attributed_producer(admission).is_none(),
                     application,
                 );
             }
@@ -4160,16 +4171,21 @@ impl BmuxApp {
             .is_some()
     }
 
+    /// Apply a committed user message; only the user's own (`user_authored`) messages enter the
+    /// composer's input history.
     fn apply_committed_user_message(
         &mut self,
         sequence: u64,
         text: &str,
         timestamp_ms: u64,
+        user_authored: bool,
         application: SessionEventApplication,
     ) {
         let text = self.committed_user_message_text(sequence, text);
-        self.input_history
-            .push_committed(sequence, timestamp_ms, &text);
+        if user_authored {
+            self.input_history
+                .push_committed(sequence, timestamp_ms, &text);
+        }
         self.remove_pending_submission(&text);
         if application.live_activity() {
             self.set_activity(ActivityState::PreparingModelRequest);

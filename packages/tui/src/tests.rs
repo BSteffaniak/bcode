@@ -1728,6 +1728,81 @@ fn input_history_updates_status_and_restores_draft() {
 }
 
 #[test]
+fn producer_submissions_stay_out_of_input_history_and_status() {
+    use bcode_session_models::{
+        PromptSubmission, SubmissionId, SubmissionPlacement, SubmissionTarget,
+        TurnAdmissionMetadata, TurnId, TurnOrigin,
+    };
+    let session_id = SessionId::new();
+    let steer = |id: &str, origin: Option<TurnOrigin>| PromptSubmission {
+        execution_descriptor: None,
+        id: SubmissionId(id.to_owned()),
+        client_id: bcode_session_models::ClientId::new(),
+        text: format!("{id} text"),
+        admission: TurnAdmissionMetadata {
+            origin,
+            ..TurnAdmissionMetadata::default()
+        },
+        requested_placement: SubmissionPlacement::Steer,
+        target: SubmissionTarget::Steering {
+            turn_id: TurnId("turn".to_owned()),
+        },
+    };
+    let lifecycle = |sequence: u64, submission: &PromptSubmission| {
+        [
+            event(
+                session_id,
+                sequence,
+                SessionEventKind::SubmissionAccepted {
+                    submission: submission.clone(),
+                },
+            ),
+            event(
+                session_id,
+                sequence + 1,
+                SessionEventKind::SubmissionActivated {
+                    submission_id: submission.id.clone(),
+                    turn_id: TurnId("turn".to_owned()),
+                    client_id: submission.client_id,
+                    text: submission.text.clone(),
+                    admission: submission.admission.clone(),
+                },
+            ),
+        ]
+    };
+    let own = steer("own", None);
+    let notification = steer(
+        "notification:1",
+        Some(TurnOrigin {
+            producer: "bcode.harness".to_owned(),
+            correlation_id: Some("queue:1".to_owned()),
+            display_label: Some("Work queue update".to_owned()),
+        }),
+    );
+    let mut app = BmuxApp::new_with_history(Some(session_id), &[], &[]);
+    let [accepted, activated] = lifecycle(1, &own);
+    app.absorb_session_event(&accepted);
+    assert_eq!(app.status(), "Steering pending");
+    app.absorb_session_event(&activated);
+    assert_eq!(app.status(), "Submission activated");
+
+    let [accepted, activated] = lifecycle(3, &notification);
+    app.absorb_session_event(&accepted);
+    assert_eq!(
+        app.status(),
+        "Submission activated",
+        "status stays the user's"
+    );
+    app.absorb_session_event(&activated);
+    assert_eq!(app.status(), "Submission activated");
+
+    assert!(app.previous_input_history());
+    assert_eq!(app.composer().text(), "own text");
+    assert_eq!(app.status(), "input history 1/1");
+    drop(app);
+}
+
+#[test]
 fn input_history_empty_and_not_browsing_update_status() {
     let mut app = BmuxApp::new_with_history(None, &[], &[]);
 
