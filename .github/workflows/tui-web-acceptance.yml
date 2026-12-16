@@ -55,6 +55,14 @@ jobs:
         run: BCODE_E2E_BUNDLE="$RUNNER_TEMP/accepted-browser/bcode-browser-bundle" nix develop --command cargo test --locked -p xtask browser_distribution_rejects_tamper_and_accepts_exact_rollback -- --ignored --exact tests::browser_distribution_rejects_tamper_and_accepts_exact_rollback
       - name: Validate loader tamper and mixed-protocol rejection
         run: nix develop --command cargo test --locked -p bcode_hyperchad --features renderer-html-actix --lib html_actix::tui_assets::tests
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor
+      # (kernel.apparmor_restrict_unprivileged_userns=1) except for binaries
+      # with a profile granting them. Chrome's sandbox needs them and the
+      # setup-chrome binary has no such profile, so Chrome exits at launch.
+      # Lift the restriction on this disposable runner rather than run Chrome
+      # with --no-sandbox, so the acceptance keeps Chrome's real sandbox.
+      - name: Allow Chrome's user-namespace sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Production Actix, real WASM, isolated fake provider and durable restart
         env:
           BCODE_E2E_CHROMIUM: ${{ steps.chrome.outputs.chrome-path }}

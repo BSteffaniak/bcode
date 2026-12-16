@@ -187,6 +187,19 @@ def browser_dom(command, url, evidence_dir=None, on_checkpoint=None):
             if evidence_dir is not None:
                 evidence_dir.mkdir(parents=True, exist_ok=True)
 
+            def chromium_exit():
+                # Chromium reports launch failures (a missing sandbox, say) only on
+                # stderr: keep its tail with the error and the evidence.
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                errors.seek(0)
+                tail = errors.read()[-8192:].decode(errors="replace")
+                if evidence_dir is not None:
+                    (evidence_dir / 'chromium-stderr.txt').write_text(tail)
+                return f"exit status {process.returncode}; stderr tail:\n{tail}"
+
             def call(method, params, session=None):
                 nonlocal sequence
                 sequence += 1
@@ -200,7 +213,7 @@ def browser_dom(command, url, evidence_dir=None, on_checkpoint=None):
                             continue
                         data = os.read(response_read, 65536)
                         if not data:
-                            raise RuntimeError("Chromium CDP pipe closed")
+                            raise RuntimeError(f"Chromium CDP pipe closed; {chromium_exit()}")
                         pending.extend(data)
                         continue
                     raw, _, rest = pending.partition(b"\0")
