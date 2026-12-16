@@ -215,11 +215,18 @@ pub async fn notify(
         child_summary.latest_result = Some(bounded_single_line(result, MAX_RESULT_PREVIEW_BYTES));
         child_summary.latest_result_truncated = true;
     }
+    // A child whose turn ended no longer occupies a lane, even before its runtime is idle.
+    let excluding = if outcome == ChildOutcome::WaitingOnUser {
+        parent
+    } else {
+        child
+    };
     let request = ComposeRequest {
         parent_session_id: parent,
         child_turn_id: turn_id.to_owned(),
         outcome,
         child: child_summary,
+        lanes: super::outcome_ledger::lane_facts(state, parent, excluding).await,
     };
     let response: ComposeResponse = state
         .plugins

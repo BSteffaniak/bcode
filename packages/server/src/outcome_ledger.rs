@@ -11,15 +11,16 @@
 //! means for continuing a turn is decided by settled-turn reviewers (the continuation gate),
 //! which receive [`review_summary`] when they ask for orchestration context.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use bcode_plugin_sdk::settled_turn::OrchestrationReview;
+use bcode_session_models::delegation::{MAX_LANE_FACT_ITEMS, NativeLaneFacts};
 use bcode_session_models::delegation_queue::DelegationTaskState;
 use bcode_session_models::outcome_ledger::{
-    LedgerItem, MAX_LEDGER_CHILDREN, MAX_LEDGER_EVIDENCE, MAX_LEDGER_ITEMS, NativeLedgerChange,
-    NativeLedgerItemView, NativeLedgerRequest, NativeLedgerResponse, NativeLedgerSkipped,
-    NativeLedgerTaskLink, OutcomeLedger, OutcomeState,
+    LedgerItem, LedgerSummaryItem, MAX_LEDGER_CHILDREN, MAX_LEDGER_EVIDENCE, MAX_LEDGER_ITEMS,
+    NativeLedgerChange, NativeLedgerItemView, NativeLedgerRequest, NativeLedgerResponse,
+    NativeLedgerSkipped, NativeLedgerTaskLink, OutcomeLedger, OutcomeState,
 };
 use bcode_session_models::{SessionEventKind, SessionId};
 
@@ -328,6 +329,72 @@ async fn view(
         skipped: Vec::new(),
         delegated_worker: false,
     }
+}
+
+/// Most active children counted for lane facts.
+const LANE_CHILDREN_BOUND: u32 = 64;
+
+/// Bounded lane facts of `session` for refill cues in wait answers and notifications: active
+/// children (not counting `excluding`, a child whose turn just ended), queued tasks, and the
+/// actionable ledger items that no active child or open task covers. `None` when the session
+/// keeps neither a queue nor a ledger, or when any part cannot be read.
+pub async fn lane_facts(
+    state: &ServerState,
+    session: SessionId,
+    excluding: SessionId,
+) -> Option<NativeLaneFacts> {
+    let ledger = load(state, session).await.ok()?;
+    let queue = crate::delegation_queue::load(state, session).await.ok()?;
+    if ledger.is_none() && queue.is_none() {
+        return None;
+    }
+    let active =
+        native_delegation::active_child_ids(state, session, excluding, LANE_CHILDREN_BOUND)
+            .await
+            .ok()?;
+    let tasks = queue
+        .as_ref()
+        .map_or(&[][..], |queue| queue.tasks.as_slice());
+    // Items a running lane or an open task works on.
+    let covered: BTreeSet<&str> = tasks
+        .iter()
+        .filter(|task| {
+            task.state.is_open()
+                || (task.state == DelegationTaskState::Started && active.contains(&task.task_id))
+        })
+        .flat_map(|task| task.ledger_refs.iter().map(String::as_str))
+        .collect();
+    let actionable = ledger
+        .iter()
+        .flat_map(|ledger| ledger.items.iter())
+        .filter(|item| item.state.is_actionable())
+        .collect::<Vec<_>>();
+    let uncovered = actionable
+        .iter()
+        .filter(|item| {
+            !covered.contains(item.id.as_str())
+                && !item.children.iter().any(|child| active.contains(child))
+        })
+        .collect::<Vec<_>>();
+    let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
+    Some(NativeLaneFacts {
+        running_children: count(active.len()),
+        queued_tasks: count(
+            tasks
+                .iter()
+                .filter(|task| task.state == DelegationTaskState::Queued)
+                .count(),
+        ),
+        queue_paused: queue.as_ref().is_some_and(|queue| queue.paused),
+        target_concurrency: queue.as_ref().map(|queue| queue.target_concurrency),
+        actionable: count(actionable.len()),
+        uncovered: count(uncovered.len()),
+        uncovered_items: uncovered
+            .iter()
+            .take(MAX_LANE_FACT_ITEMS)
+            .map(|item| LedgerSummaryItem::from(**item))
+            .collect(),
+    })
 }
 
 /// Bounded orchestration state for a settled-turn review: the ledger summary, queued tasks

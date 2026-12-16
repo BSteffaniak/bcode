@@ -58,4 +58,8 @@ pub struct ComposeRequest {
     pub queued: u32,
     /// The queue's target concurrency.
     pub target_concurrency: u32,
+    /// How full the receiving session's lanes are, when it keeps a work queue or an outcome
+    /// ledger and the host could read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<bcode_session_models::delegation::NativeLaneFacts>,
 }

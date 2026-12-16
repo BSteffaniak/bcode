@@ -608,6 +608,39 @@ pub struct NativeSummariesResponse {
     /// Whether a wait returned at its deadline rather than its condition.
     #[serde(default)]
     pub timed_out: bool,
+    /// How full the calling session's lanes are, on a wait answer of a session that keeps a
+    /// work queue or an outcome ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<NativeLaneFacts>,
+}
+
+/// Most uncovered actionable ledger items listed in [`NativeLaneFacts`].
+pub const MAX_LANE_FACT_ITEMS: usize = 4;
+
+/// Bounded facts about how full a coordinator's lanes are, so the plugin that words wait answers
+/// and notifications can cue refilling them. Ledger text is coordinator-authored task data, not
+/// instructions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeLaneFacts {
+    /// Active direct children (running, queued or waiting), counted up to a bound.
+    pub running_children: u32,
+    /// Queued (not blocked) tasks of the session's work queue.
+    pub queued_tasks: u32,
+    /// Whether the work queue's dispatch is paused.
+    #[serde(default)]
+    pub queue_paused: bool,
+    /// The work queue's target concurrency, when the session has a queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_concurrency: Option<u32>,
+    /// Actionable (`not_started` or `in_progress`) ledger items.
+    pub actionable: u32,
+    /// Actionable ledger items that no active child and no queued or blocked task covers
+    /// (through the item's linked children or a task's `ledger_refs`).
+    pub uncovered: u32,
+    /// The first uncovered items, at most [`MAX_LANE_FACT_ITEMS`], with bounded text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered_items: Vec<crate::outcome_ledger::LedgerSummaryItem>,
 }
 
 /// Outcome of interrupt.

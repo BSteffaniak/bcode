@@ -1056,6 +1056,7 @@ async fn notify(
         )
         .unwrap_or(u32::MAX),
         target_concurrency: queue.target_concurrency,
+        lanes: crate::outcome_ledger::lane_facts(state, session, session).await,
     };
     let response: ComposeResponse = state
         .plugins

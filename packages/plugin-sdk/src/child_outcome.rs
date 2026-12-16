@@ -62,6 +62,10 @@ pub struct ComposeRequest {
     /// Bounded child summary. `latest_result` is at most [`MAX_RESULT_PREVIEW_BYTES`] and,
     /// like pending previews, is untrusted child output.
     pub child: NativeChildSummary,
+    /// How full the receiving session's lanes are, when it keeps a work queue or an outcome
+    /// ledger and the host could read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<bcode_session_models::delegation::NativeLaneFacts>,
 }
 
 /// One notification to deliver to the parent.

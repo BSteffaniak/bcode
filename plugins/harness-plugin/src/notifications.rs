@@ -96,6 +96,9 @@ pub fn compose(request: &ComposeRequest) -> ComposeResponse {
             bounded_single_line(result, RESULT_PREVIEW_BYTES)
         ));
     }
+    if let Some(refill) = request.lanes.as_ref().and_then(crate::native::refill_cue) {
+        lines.push(refill);
+    }
     lines.push(
         match request.outcome {
             ChildOutcome::Settled => {
@@ -150,7 +153,7 @@ pub fn compose_dispatch(
     if let Some(title) = &task.title {
         label = format!("{label} \"{}\"", bounded_single_line(title, TITLE_BYTES));
     }
-    let lines = match request.event {
+    let mut lines = match request.event {
         DispatchEvent::Started => vec![
             format!(
                 "Work queue update (automatic message from Bcode, not from the user): queued {label} started as child {}.",
@@ -186,6 +189,9 @@ pub fn compose_dispatch(
             "Dispatch retries when a child settles or the queue changes. Free space if you can do so safely (remove worktrees whose work is integrated, or unneeded build outputs), then call harness.dispatch (for example paused false) to retry now; harness.context reports free space. You are not notified again while space stays low.".to_owned(),
         ],
     };
+    if let Some(refill) = request.lanes.as_ref().and_then(crate::native::refill_cue) {
+        lines.push(refill);
+    }
     let mut text = lines.join("\n");
     if text.len() > MAX_NOTIFICATION_TEXT_BYTES {
         text = bounded_single_line(&text, MAX_NOTIFICATION_TEXT_BYTES);
@@ -221,6 +227,7 @@ mod tests {
                 pending: Vec::new(),
                 issue: None,
             },
+            lanes: None,
         }
     }
 
@@ -267,6 +274,7 @@ mod tests {
             },
             queued: 3,
             target_concurrency: 2,
+            lanes: None,
         }
     }
 
@@ -295,6 +303,78 @@ mod tests {
         assert!(text.contains("stays queued"));
         assert!(text.contains("Reason: only 1.0 GiB free"));
         assert!(text.contains("harness.dispatch"));
+    }
+
+    #[test]
+    fn draining_lanes_cue_queueing_uncovered_ledger_items() {
+        use bcode_session_models::delegation::NativeLaneFacts;
+        use bcode_session_models::outcome_ledger::{LedgerSummaryItem, OutcomeState};
+        let lanes = NativeLaneFacts {
+            running_children: 1,
+            queued_tasks: 0,
+            queue_paused: false,
+            target_concurrency: Some(6),
+            actionable: 3,
+            uncovered: 2,
+            uncovered_items: vec![
+                LedgerSummaryItem {
+                    id: "docs".into(),
+                    text: "Document the \"login\" flow".into(),
+                    state: OutcomeState::NotStarted,
+                    reason: None,
+                },
+                LedgerSummaryItem {
+                    id: "e2e".into(),
+                    text: "End-to-end tests".into(),
+                    state: OutcomeState::InProgress,
+                    reason: None,
+                },
+            ],
+        };
+        let mut settled = request(ChildOutcome::Settled, Some("done".into()));
+        settled.lanes = Some(lanes.clone());
+        let text = compose(&settled).notification.unwrap().text;
+        assert!(text.contains("Lanes are draining"), "{text}");
+        assert!(text.contains("docs (not_started): \"Document the 'login' flow\""));
+        assert!(text.contains("e2e (in_progress)"));
+        assert!(text.contains("harness.enqueue"));
+        let mut blocked = dispatch(
+            bcode_plugin_sdk::dispatch_notification::DispatchEvent::Blocked,
+            Some("dependency failed"),
+        );
+        blocked.lanes = Some(lanes.clone());
+        assert!(
+            compose_dispatch(&blocked)
+                .notification
+                .unwrap()
+                .text
+                .contains("Lanes are draining")
+        );
+        // Queued work or full lanes need no cue.
+        for busy in [
+            NativeLaneFacts {
+                queued_tasks: 2,
+                ..lanes.clone()
+            },
+            NativeLaneFacts {
+                running_children: 6,
+                ..lanes.clone()
+            },
+            NativeLaneFacts {
+                uncovered: 0,
+                uncovered_items: Vec::new(),
+                ..lanes
+            },
+        ] {
+            settled.lanes = Some(busy);
+            assert!(
+                !compose(&settled)
+                    .notification
+                    .unwrap()
+                    .text
+                    .contains("Lanes are draining")
+            );
+        }
     }
 
     #[test]

@@ -351,3 +351,77 @@ async fn delegated_workers_are_told_the_ledger_belongs_to_their_coordinator() {
     );
     drop(fixture);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lane_facts_name_actionable_items_no_lane_or_queued_task_covers() {
+    use bcode_session_models::delegation::{
+        NATIVE_DELEGATION_WAIT_OPERATION, NativeSummariesResponse,
+    };
+    use bcode_session_models::delegation_queue::NATIVE_DELEGATION_DEQUEUE_OPERATION;
+    let fixture = Fixture::new().await;
+    let coordinator = fixture.coordinator().await;
+    // A session with neither a queue nor a ledger has no lane facts.
+    assert_eq!(
+        outcome_ledger::lane_facts(&fixture.state, coordinator, coordinator).await,
+        None
+    );
+    ledger(
+        &fixture,
+        coordinator,
+        serde_json::json!([
+            {"action":"add","id":"outcome-a","text":"Parser"},
+            {"action":"add","id":"outcome-b","text":"Docs","state":"in_progress"},
+            {"action":"add","id":"outcome-c","text":"Bench"},
+            {"action":"add","id":"outcome-d","text":"Shipped"},
+            {"action":"update","id":"outcome-d","state":"delivered","evidence":["released"]},
+        ]),
+    )
+    .await;
+    fixture
+        .dispatch(
+            coordinator,
+            serde_json::json!({"paused": true, "target_concurrency": 4, "limits": limits()}),
+        )
+        .await;
+    // The queued task names outcome-a in its ledger_refs, so outcome-a is covered.
+    fixture
+        .enqueue(coordinator, vec![task("echo-all a", "a", 0, &[])])
+        .await;
+    let facts = outcome_ledger::lane_facts(&fixture.state, coordinator, coordinator)
+        .await
+        .expect("lane facts");
+    assert_eq!(facts.queued_tasks, 1);
+    assert!(facts.queue_paused);
+    assert_eq!(facts.target_concurrency, Some(4));
+    assert_eq!(facts.actionable, 3);
+    let ids = |facts: &bcode_session_models::delegation::NativeLaneFacts| {
+        facts
+            .uncovered_items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&facts), ["outcome-b", "outcome-c"]);
+
+    // With the queue drained, a wait answer reports every actionable item as uncovered.
+    let _: serde_json::Value = fixture
+        .call(
+            coordinator,
+            NATIVE_DELEGATION_DEQUEUE_OPERATION,
+            serde_json::json!({"tasks": ["a"], "action": "cancel"}),
+        )
+        .await;
+    let child = fixture.delegate(coordinator, "lane", "echo-all lane").await;
+    let waited: NativeSummariesResponse = fixture
+        .call(
+            coordinator,
+            NATIVE_DELEGATION_WAIT_OPERATION,
+            serde_json::json!({"session_ids": [child], "until": "all", "timeout_ms": 60_000}),
+        )
+        .await;
+    let lanes = waited.lanes.expect("wait answers carry lane facts");
+    assert_eq!(lanes.queued_tasks, 0);
+    assert_eq!(lanes.uncovered, 3);
+    assert_eq!(ids(&lanes), ["outcome-a", "outcome-b", "outcome-c"]);
+    drop(fixture);
+}

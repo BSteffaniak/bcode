@@ -681,11 +681,24 @@ pub async fn active_children(
     excluding: SessionId,
     bound: u32,
 ) -> Result<u32, Failure> {
+    active_child_ids(state, parent, excluding, bound)
+        .await
+        .map(|active| u32::try_from(active.len()).unwrap_or(u32::MAX))
+}
+
+/// Active direct children of `parent` together with in-flight reservations, stopping once
+/// `bound` are found.
+pub async fn active_child_ids(
+    state: &ServerState,
+    parent: SessionId,
+    excluding: SessionId,
+    bound: u32,
+) -> Result<BTreeSet<SessionId>, Failure> {
     let mut active = state.delegation_reservations.reserved_for(parent);
     active.remove(&excluding);
     let bound_usize = usize::try_from(bound).unwrap_or(usize::MAX);
     if active.len() >= bound_usize {
-        return Ok(u32::try_from(active.len()).unwrap_or(u32::MAX));
+        return Ok(active);
     }
     let mut after = None;
     for _ in 0..MAX_CHILD_PAGES {
@@ -707,7 +720,7 @@ pub async fn active_children(
         {
             active.insert(child.session_id);
             if active.len() >= bound_usize {
-                return Ok(u32::try_from(active.len()).unwrap_or(u32::MAX));
+                return Ok(active);
             }
         }
         if page.next_after.is_none() {
@@ -715,7 +728,7 @@ pub async fn active_children(
         }
         after = page.next_after;
     }
-    Ok(u32::try_from(active.len()).unwrap_or(u32::MAX))
+    Ok(active)
 }
 
 async fn enforce_limits<'a>(
@@ -1345,6 +1358,7 @@ async fn result(
     Ok(NativeSummariesResponse {
         children: summaries,
         timed_out: false,
+        lanes: None,
     })
 }
 
@@ -1543,19 +1557,16 @@ async fn wait(
     loop {
         let (summaries, observations) =
             observe_targets(state, caller.session_id, &mut targets).await;
-        if wait_satisfied(input.until, &summaries) {
+        let satisfied = wait_satisfied(input.until, &summaries);
+        if satisfied || Instant::now() >= deadline {
             record_observations(state, caller.session_id, observations).await;
+            let lanes =
+                crate::outcome_ledger::lane_facts(state, caller.session_id, caller.session_id)
+                    .await;
             return Ok(NativeSummariesResponse {
                 children: summaries,
-                timed_out: false,
-            });
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            record_observations(state, caller.session_id, observations).await;
-            return Ok(NativeSummariesResponse {
-                children: summaries,
-                timed_out: true,
+                timed_out: !satisfied,
+                lanes,
             });
         }
         // Queue changes are not activity changes; a waited task is rechecked sooner.
@@ -1567,7 +1578,7 @@ async fn wait(
         } else {
             WAIT_POLL
         };
-        let pause = (deadline - now).min(poll);
+        let pause = deadline.saturating_duration_since(Instant::now()).min(poll);
         tokio::select! {
             () = caller.cancel_state.cancelled() => {
                 return Err(Failure::new("native_delegation_cancelled", "the wait was cancelled"));

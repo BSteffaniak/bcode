@@ -380,6 +380,12 @@ event and at most four 64-event pages of its history tail. They never replay a c
 `latest_result` is the latest assistant text of the child's latest turn (8 KiB at most) and is
 untrusted child output. `settled` means idle, not accepted.
 
+A `harness.wait` answer of a session that keeps a work queue or an outcome ledger also carries
+`lanes`: active children, queued tasks and the actionable ledger items no active child or open
+task covers (see [orchestration runtime](orchestration-runtime.md#3-work-queue-and-dispatch)).
+The harness plugin turns it into a refill cue in `pipeline` when lanes are draining; child-outcome
+and dispatcher notifications receive the same facts and cue.
+
 `harness.wait` renders all requested children within one output budget (12 KiB), well inside the
 host's projection of a tool result into model context, so no child is cut from the middle. Every
 child keeps its `session_id`, `title`, `status`, `failure` and pending prompts (compacted when

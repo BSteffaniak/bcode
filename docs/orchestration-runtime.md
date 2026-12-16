@@ -176,6 +176,26 @@ retried. Dispatcher notifications come from the harness plugin, which
 `notification_producers` already lists, so the continuation gate reviews the
 turns they start without a configuration change.
 
+**Refill cue.** When a queue drains, lanes fall idle while the ledger may
+still list actionable work. The host attaches bounded lane facts to
+`harness.wait` answers, child-outcome notification requests and dispatcher
+notification requests of a session that keeps a queue or a ledger
+(`NativeLaneFacts`): active children, queued tasks, pause state, target
+concurrency, the actionable ledger count, and the actionable items that no
+active child (through the item's linked children) and no queued or blocked
+task (through its `ledger_refs`) covers, at most four, with bounded
+single-line text. The harness plugin words the cue: when fewer children run
+than the target (the default target without a queue), nothing is queued and
+some actionable items are uncovered, the wait answer's `pipeline` hint and the
+notification say so, name up to three such items (each at most 120 bytes,
+quoted as the coordinator's own record) and cue splitting them into queued
+tasks with `harness.enqueue`. The host only gathers facts; wording and the
+threshold are the plugin's. `lanes` is an optional field of the `v1` notifier
+requests, omitted for sessions without a queue or ledger; a notifier built
+against an older SDK, whose requests deny unknown fields, fails requests that
+carry it, so those notifications are not delivered (as with the gate's
+`orchestration` field); the bundled notifier is built with the host.
+
 Queued tasks whose dispatch is not paused count as daemon work for idle
 shutdown; blocked tasks and paused queues do not. Coordinators that do not use
 the queue delegate exactly as before. See
