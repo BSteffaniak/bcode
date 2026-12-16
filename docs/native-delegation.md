@@ -23,6 +23,7 @@ default; external coding agents remain available as configured targets of the sa
 | `harness.queue` | This session's queue: each task's state and the target concurrency. |
 | `harness.dequeue` | Cancel or reprioritize queued or blocked tasks. |
 | `harness.dispatch` | Set the target concurrency, or pause and resume dispatch. |
+| `harness.ledger` | Record the user's requested outcomes and keep their states current (see [outcome ledger](#outcome-ledger)). |
 
 `harness.delegate` targets a Bcode child when `instance_id` is `"bcode"`, or when it is omitted
 and no default external instance is configured. Bcode-child-only options:
@@ -46,9 +47,11 @@ provider keeps the parent's credential context.
 
 `harness.continue`, `harness.result` and `harness.interrupt` try the native interface first and
 fall back to the external managed-session path for external children. `harness.wait`,
-`harness.context` and the queue tools apply to Bcode children only. The build agent receives all
-of these tools; the plan agent keeps `harness.result`, `harness.wait`, `harness.context` and
-`harness.queue` only.
+`harness.context`, the queue tools and `harness.ledger` apply to Bcode children only. The build
+agent receives all of these tools (`harness.ledger` without a permission prompt, since it changes
+only the session's own record); the plan agent keeps `harness.result`, `harness.wait`,
+`harness.context` and `harness.queue` only, and reads the ledger's summary through
+`harness.context`.
 
 ## Worktree-backed children
 
@@ -223,7 +226,9 @@ A coordinator may queue tasks instead of, or in addition to, delegating them dir
   enqueue order;
 * `depends_on`: keys of tasks already queued or earlier in the same call whose children must
   settle first (so dependencies cannot form cycles);
-* `ledger_refs`: opaque references to outcome ledger items, stored with the task.
+* `ledger_refs`: references to [outcome ledger](#outcome-ledger) items (item ids), stored with
+  the task. They are not checked against the ledger, so tasks may be queued before their items
+  are recorded.
 
 A task's identity (`task_id`) is the child session it starts, derived from the enqueuing
 invocation, the task's position and its prompt, so an identical retry finds its tasks already
@@ -275,6 +280,35 @@ paused keep the daemon from stopping for idleness; blocked tasks and paused queu
 
 Coordinators that never queue are unaffected: no queue state is written, and a child settlement
 only checks, once per parent, that the parent has no queue.
+
+## Outcome ledger
+
+`harness.ledger` keeps the session's record of the outcomes the user asked for. Called without
+changes it reads the ledger; otherwise it applies `changes` in order, all or none:
+
+* `add` (`id`, `text`, optional `state`): record an outcome. `id` is short, stable and unique in
+  the ledger; an identical retry changes nothing, other text under an existing id conflicts.
+* `update` (`id`; `state`, `evidence`, `text`): `blocked` requires a `reason` and leaving it drops
+  the reason; evidence entries are appended and the oldest beyond the bound are dropped.
+* `link` (`id`; `tasks`, `children`): `tasks` (queue task IDs or keys) adds the item to each
+  task's `ledger_refs`, reporting tasks it could not link as `skipped`; `children` must be
+  delegated children of the session.
+* `remove` (`id`): drop an item recorded by mistake.
+
+States are `not_started`, `in_progress`, `delivered` (with evidence of how it was verified) and
+`blocked` (with the reason). The host stores and summarizes; it never changes a state itself.
+Each item is shown with its evidence, linked children and the queue tasks whose `ledger_refs` name
+it. `harness.queue` adds the state and text of the items its listed tasks reference
+(`ledger_items`); `harness.context` adds the ledger's counts and its open items (`ledger`).
+
+The ledger is durable session state: canonical `outcome_ledger_changed` events, each holding the
+whole bounded ledger, read as the latest such event (storage feature `outcome_ledger`, `compat`).
+The [continuation gate](continuation-gate.md#outcome-ledger) receives a bounded summary and
+continues a coordinator that ends its turn with actionable items while nothing runs or is queued.
+
+**Bounds.** At most 64 items of 512 bytes, 4 evidence entries of 256 bytes per item, a 256-byte
+reason, 16 linked children per item, and 32 changes per call. Sessions that never record outcomes
+write no ledger state.
 
 ## Results
 

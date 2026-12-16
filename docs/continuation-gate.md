@@ -17,6 +17,11 @@ After every settled turn the host notifies `bcode.settled-turn-observer/v1` obse
    a full history replay): up to 16 recent inputs with each one's origin, tool-call count, tool
    names and resolved skills; the last 8 KiB of the turn's final assistant text after its last
    tool call; whether the session has a parent; and whether newer input is already waiting.
+   The gate also asks for orchestration context: a bounded summary of the session's
+   [outcome ledger](native-delegation.md#outcome-ledger) (counts per state, up to eight
+   actionable and eight blocked items with reasons, delivered items lacking evidence), its queued
+   tasks and whether dispatch is paused, and its running children. The host omits it when any
+   part cannot be read.
 3. **Checks scope.** With the default `scope = "coordinators"` a session qualifies when a recent
    turn used a coordinator tool (`harness.delegate`, `harness.continue`, `harness.wait`,
    `harness.result`) or resolved a coordinator skill (`orchestrate-lanes`). Ordinary chat and
@@ -32,13 +37,16 @@ After every settled turn the host notifies `bcode.settled-turn-observer/v1` obse
    chain; a real user message or a notification turn ends it, so either resets the allowance. The gate stops,
    with a presentation note, when the chain reached `max_consecutive`, when the last automatic
    turn made no tool calls, or when the same outstanding items are reported twice in a row.
-5. **Asks the configured judges in order** (`judges`, default `judgement`, `session_model`,
+   A session whose ledger records outcomes also counts as a coordinator.
+5. **Consults the outcome ledger** (see [below](#outcome-ledger)). When it settles the question
+   no judge is asked.
+6. **Asks the configured judges in order** (`judges`, default `judgement`, `session_model`,
    `self_audit`) until one answers:
    * `judgement`: a dedicated judgement provider such as Jev, selected centrally.
    * `session_model`: the session's own conversational model, asked once for strict structured
      output through request-only auxiliary inference. Nothing is added to the conversation; the
      request's usage is recorded like other auxiliary requests.
-   * `self_audit`: no model call (see step 7).
+   * `self_audit`: no model call (see step 8).
 
    A model judge receives the recent user objectives (newest last), the final response, and up
    to eight outstanding-work candidates taken from the response's lists (sections such as
@@ -48,7 +56,7 @@ After every settled turn the host notifies `bcode.settled-turn-observer/v1` obse
    evidence and never to narrow the objective; partial completion or a handed-back plan means
    work remains. A judge that is unavailable, busy, failing or returns an invalid answer is
    skipped; the first valid answer decides, including `complete`.
-6. **Continues only on a confident `continue`.** The verdict must reach probability 0.5 when at
+7. **Continues only on a confident `continue`.** The verdict must reach probability 0.5 when at
    least one item was confirmed (item probability at least 0.6), or 0.7 without one. The gate
    then asks the host to admit a follow-up turn listing the confirmed items and quoting the
    user's latest request:
@@ -65,7 +73,7 @@ After every settled turn the host notifies `bcode.settled-turn-observer/v1` obse
    (Automatic continuation 1 of at most 5.)
    ```
 
-7. **Falls back to a self-audit.** When no model judge answered and `self_audit` is configured,
+8. **Falls back to a self-audit.** When no model judge answered and `self_audit` is configured,
    the gate admits a follow-up that quotes the user's latest request and any unfinished items the
    final response listed, and asks the coordinator to check every requested outcome (including
    follow-on work such as "after that, continue with the rest") against delivered evidence. It
@@ -76,6 +84,45 @@ After every settled turn the host notifies `bcode.settled-turn-observer/v1` obse
 
 `complete`, `needs_user` and `blocked` leave the turn ended. Without `self_audit`, missing,
 ambiguous, busy, failed or disabled judgement never continues.
+
+## Outcome ledger
+
+The ledger is the coordinator's own structured record of the requested outcomes, so the gate
+prefers it to reading the final response. "In flight" means a child of the session is running,
+queued or waiting, or the work queue holds queued tasks and dispatch is not paused: either will
+wake the coordinator with a notification.
+
+| Ledger | Work in flight | Decision |
+| --- | --- | --- |
+| Actionable items (`not_started`, `in_progress`) | No | Continue without a judge. |
+| Every item `delivered` with evidence | No | Leave the turn ended without a judge. |
+| Empty or absent | Any | Judges, as above. |
+| Anything else: work in flight, blocked items, delivered items without evidence | | Judges, as above. |
+
+The deterministic continuation is attributed like any gate turn (correlation
+`continuation-gate:<n>:ledger-<digest>`) and names the actionable items, with blocked items for
+context:
+
+```text
+Continuation gate (automatic message from Bcode, not from the user): your last turn ended while
+your outcome ledger still lists actionable outcomes, and no child is running and no queued task is
+waiting to start, so nothing else will resume this work.
+Actionable outcomes:
+- login (in_progress): Users can log in
+...
+Continue executing these outcomes now: delegate or enqueue the work, or do it yourself. Keep the
+ledger current with harness.ledger as you go: ... (Automatic continuation 1 of at most 5.)
+```
+
+It is subject to the chain checks of step 4: it counts toward `max_consecutive`, a continuation
+that made no tool calls ends the chain, and the same actionable items (by id and state) after a
+continuation stop it, while delivering an item or moving one to `in_progress` is progress.
+
+Stopping without a judge when everything is delivered with evidence is deliberate: "delivered
+with evidence" is the standard a judge applies, and the evidence records how the coordinator
+verified each outcome. A ledger that claims delivery without evidence, or lists blocked items,
+still goes to the judges. A coordinator that marks outcomes delivered prematurely is not caught
+by the ledger rule; the evidence it attached is visible in history and in `harness.ledger`.
 
 ## Authority and attribution
 
@@ -138,13 +185,19 @@ interface `bcode.settled-turn-host/v1` with `HostRequest::Review` in their
 `ObserverResponse::Application`. The host then invokes the observer's `review` operation with a
 `ReviewRequest` (facts plus `TurnReviewContext`) and a bridge that offers only optional
 judgement, and authorizes the bounded `ReviewResponse`: an audit `summary`, a presentation `note`
-and a `follow_up` turn. Types and bounds live in `bcode_plugin_sdk::settled_turn`.
+and a `follow_up` turn. A review request with `orchestration: true` also receives
+`TurnReviewContext::orchestration` (`OrchestrationReview`); requests that omit it are unchanged,
+so observers that do not ask never see the field. Types and bounds live in
+`bcode_plugin_sdk::settled_turn` and `bcode_session_models::outcome_ledger`.
 
 ## Limits
 
 * Fake-provider tests prove the plumbing and the gate's decisions on scripted judgement answers,
   not that a live judgement model (or the session's own model) classifies real turns well.
-* Child session status is not part of the review context; the judge sees only what the
-  coordinator's final response says about its children.
+* Child session status reaches the gate only as the running-children count; the judge sees only
+  what the coordinator's final response says about its children.
+* The gate's review request names `orchestration`, which a host older than the ledger rejects as
+  an unknown field, leaving every turn ended. The bundled gate always runs on its own host; a
+  host that gathers no orchestration context (none was readable) is reviewed as without a ledger.
 * Context comes from the model-visible window: after compaction, objectives older than the
   compaction summary are not available.

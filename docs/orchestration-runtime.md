@@ -168,15 +168,25 @@ the queue delegate exactly as before. See
 ## 4. Outcome ledger
 
 `harness.ledger` records the user's requested outcomes for the session: add,
-update state (`not_started`, `in_progress`, `delivered`, `blocked`), attach
-evidence, and link queue tasks or children. The ledger is durable session
-state with bounded item text and counts.
+update state (`not_started`, `in_progress`, `delivered`, `blocked` with a
+reason), attach bounded evidence, and link queue tasks (adding the item to each
+task's `ledger_refs`) or delegated children. The ledger is durable session
+state with bounded item text and counts: canonical `outcome_ledger_changed`
+events, each holding the whole ledger, read as the latest such event (storage
+feature `outcome_ledger`, `compat`). `harness.queue` shows the items its tasks
+reference and `harness.context` the ledger's counts and open items. See
+[native delegation](native-delegation.md#outcome-ledger).
 
-The continuation gate receives a bounded ledger summary in its review context:
-counts per state, actionable items, queued tasks, and running children. When
-actionable items remain and nothing is running or queued, the gate continues
-the turn without needing a judge; a judge is consulted only when the ledger is
-empty or inconclusive.
+The continuation gate asks the host for orchestration context and receives a
+bounded summary: counts per state, actionable and blocked items, queued tasks
+(and whether dispatch is paused), and running children. The host only gathers
+it; the policy is the loop plugin's. When actionable items remain and nothing
+is running or queued, the gate continues the turn without consulting a judge,
+naming the items, within the usual chain limits. When every item is delivered
+with evidence and nothing runs, it leaves the turn ended without a judge. A
+judge is consulted only when the ledger is empty or inconclusive (work in
+flight, blocked items, delivered items without evidence). See
+[continuation gate](continuation-gate.md#outcome-ledger).
 
 ## 5. Resource budgets
 
