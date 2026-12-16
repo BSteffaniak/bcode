@@ -16,13 +16,17 @@ bcode_model_catalog_models = { workspace = true }
 bcode_page_models          = { workspace = true }
 bcode_skill_models         = { workspace = true }
 bcode_tool_models          = { workspace = true }
-bmux_ipc                   = { workspace = true }
-bmux_plugin_sdk            = { workspace = true }
 serde                      = { workspace = true, features = ["derive", "std"] }
 serde_json                 = { workspace = true, features = ["std"] }
 switchy_uuid               = { workspace = true, features = ["serde", "uuid"] }
 thiserror                  = { workspace = true }
 uuid                       = { workspace = true, features = ["serde", "std", "v4"] }
+
+# The generated service bindings; a browser (wasm32) build generates the data
+# types alone (see build.rs).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bmux_ipc        = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
 
 [build-dependencies]
 bmux_plugin_schema = { workspace = true }

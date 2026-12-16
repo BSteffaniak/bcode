@@ -6,11 +6,19 @@ fn main() {
     let source = std::fs::read_to_string(schema_path).expect("read tool contract");
     let schema = bmux_plugin_schema::compile(&source).expect("compile tool contract");
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    std::fs::write(
-        output.join("tool.rs"),
-        with_service_packages(bmux_plugin_schema::codegen_rust::emit(&schema), [&schema]),
-    )
-    .expect("write generated tool contract");
+    // A browser build reads and writes tool values but never hosts or calls
+    // tool services, so it gets the contract's data types without the plugin
+    // SDK (which needs a native runtime).
+    let generated = if browser_target() {
+        bmux_plugin_schema::codegen_rust::emit_types(&schema, &Default::default())
+    } else {
+        with_service_packages(bmux_plugin_schema::codegen_rust::emit(&schema), [&schema])
+    };
+    std::fs::write(output.join("tool.rs"), generated).expect("write generated tool contract");
+}
+
+fn browser_target() -> bool {
+    std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "wasm32")
 }
 
 /// Append `SERVICE_PACKAGES` to the generated module: the contract's lowered BPDL
