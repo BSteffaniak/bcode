@@ -169,6 +169,11 @@ pub type AuthRegistrationCallback = extern "C" fn(*const u8, usize, *mut c_void)
 /// ABI-safe callback used by plugins to emit incremental service events.
 pub type ServiceEventCallback = extern "C" fn(*const u8, usize, *mut c_void);
 
+/// Whether an invocation's consumer holds credit for its next event: `Pending` (waking the
+/// context later) while its window is full, an error once the stream ended.
+pub type EventReadiness =
+    Arc<dyn Fn(&mut std::task::Context<'_>) -> std::task::Poll<Result<(), String>> + Send + Sync>;
+
 /// ABI-safe callback used by plugins for one bounded invocation request/reply operation.
 pub type ServiceBridgeCallback =
     extern "C" fn(*const u8, usize, *mut u8, usize, *mut usize, *mut c_void) -> i32;
@@ -521,14 +526,43 @@ impl AuthRegistrar {
 }
 
 /// Cloneable event emitter scoped to one service invocation.
-#[derive(Debug, Clone, Default)]
+///
+/// Events flow under the consumer's credit window: [`Self::try_emit`] waits (parking the
+/// calling thread) until the consumer holds credit for the next event, so a slow consumer
+/// suspends the producer instead of queueing without a bound, and nothing is dropped.
+#[derive(Clone, Default)]
 pub struct ServiceEventEmitter {
     callback: Option<ServiceEventCallback>,
     user_data: usize,
+    readiness: Option<EventReadiness>,
     shared: Option<(
         bmux_plugin_sdk::PluginInvocationId,
         bmux_plugin_sdk::ServiceEventSinkHandle,
     )>,
+}
+
+impl std::fmt::Debug for ServiceEventEmitter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServiceEventEmitter")
+            .field("callback", &self.callback.is_some())
+            .field("credit", &self.readiness.is_some())
+            .field("shared", &self.shared)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Wakes a thread parked waiting for event credit.
+struct ParkedThread(std::thread::Thread);
+
+impl std::task::Wake for ParkedThread {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
 }
 
 impl ServiceEventEmitter {
@@ -538,11 +572,21 @@ impl ServiceEventEmitter {
         Self {
             callback,
             user_data: user_data as usize,
+            readiness: None,
             shared: None,
         }
     }
 
+    /// Bound a callback emitter by its consumer's credit window.
+    #[must_use]
+    pub fn with_readiness(mut self, readiness: EventReadiness) -> Self {
+        self.readiness = Some(readiness);
+        self
+    }
+
     /// Retain an invocation-scoped event sink without pointer-backed identity.
+    ///
+    /// The sink's own readiness is the credit window.
     #[must_use]
     pub fn from_shared(
         invocation: bmux_plugin_sdk::PluginInvocationId,
@@ -560,6 +604,37 @@ impl ServiceEventEmitter {
         self.callback.is_some() || self.shared.is_some()
     }
 
+    /// Whether the consumer holds credit for the next event.
+    ///
+    /// # Errors
+    /// Returns an error once the stream ended (a consumer that finished or went away).
+    pub fn poll_ready(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), String>> {
+        if let Some((_, sink)) = &self.shared {
+            return sink
+                .poll_ready(cx)
+                .map_err(|_| "invocation event stream ended".to_owned());
+        }
+        self.readiness
+            .as_ref()
+            .map_or(std::task::Poll::Ready(Ok(())), |ready| ready(cx))
+    }
+
+    /// Park the calling thread until the consumer holds credit for the next event.
+    fn wait_ready(&self) -> Result<(), String> {
+        let waker = std::task::Waker::from(Arc::new(ParkedThread(std::thread::current())));
+        let mut cx = std::task::Context::from_waker(&waker);
+        loop {
+            match self.poll_ready(&mut cx) {
+                std::task::Poll::Ready(result) => return result,
+                // A spurious unpark only polls again.
+                std::task::Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
     /// Emit an incremental service event payload.
     ///
     /// This is the low-level escape hatch for advanced service event schemas. Tool execution
@@ -571,11 +646,25 @@ impl ServiceEventEmitter {
         let _ = self.try_emit(payload);
     }
 
-    /// Emit once, surfacing rejection by the shared invocation sink.
+    /// Emit once the consumer holds credit, surfacing rejection by the invocation sink.
+    ///
+    /// # Errors
+    /// Returns an error when unavailable, when the stream ended while waiting, or when the
+    /// shared host rejects the event.
+    pub fn try_emit(&self, payload: &[u8]) -> Result<(), String> {
+        if !self.is_available() {
+            return Err("invocation event sink is unavailable".to_owned());
+        }
+        self.wait_ready()?;
+        self.emit_now(payload)
+    }
+
+    /// Deliver one event without waiting for credit: the hand-off of an adapter whose caller
+    /// already waited (see [`Self::poll_ready`]).
     ///
     /// # Errors
     /// Returns an error when unavailable or when the shared host rejects the event.
-    pub fn try_emit(&self, payload: &[u8]) -> Result<(), String> {
+    pub fn emit_now(&self, payload: &[u8]) -> Result<(), String> {
         if let Some((invocation_id, sink)) = &self.shared {
             return sink
                 .emit_event(bmux_plugin_sdk::ServiceEvent {
@@ -2824,6 +2913,71 @@ pub mod prelude {
 
 #[cfg(test)]
 mod tests {
+
+    /// The window `emitter_waits_for_credit_and_stops_when_the_stream_ends` controls.
+    #[derive(Default)]
+    struct TestWindow {
+        state: std::sync::Mutex<(bool, bool, Option<std::task::Waker>)>,
+    }
+
+    impl TestWindow {
+        fn set(&self, ready: bool, closed: bool) {
+            let waker = {
+                let mut state = self.state.lock().unwrap();
+                state.0 = ready;
+                state.1 = closed;
+                state.2.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+
+    extern "C" fn count_event(_: *const u8, _: usize, user_data: *mut c_void) {
+        // SAFETY: the test keeps the counter alive for every emit.
+        unsafe { &*user_data.cast::<std::sync::atomic::AtomicUsize>() }
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn emitter_waits_for_credit_and_stops_when_the_stream_ends() {
+        let window = Arc::new(TestWindow::default());
+        let readiness: super::EventReadiness = {
+            let window = Arc::clone(&window);
+            Arc::new(move |cx| {
+                let mut state = window.state.lock().unwrap();
+                if state.1 {
+                    std::task::Poll::Ready(Err("closed".to_owned()))
+                } else if state.0 {
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    state.2 = Some(cx.waker().clone());
+                    std::task::Poll::Pending
+                }
+            })
+        };
+        let delivered = std::sync::atomic::AtomicUsize::new(0);
+        let emitter = ServiceEventEmitter::new(
+            Some(count_event),
+            std::ptr::from_ref(&delivered).cast_mut().cast(),
+        )
+        .with_readiness(readiness);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| emitter.try_emit(b"first"));
+            // The emit parks while the window is full.
+            while window.state.lock().unwrap().2.is_none() {
+                std::thread::yield_now();
+            }
+            assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 0);
+            window.set(true, false);
+            assert_eq!(waiting.join().unwrap(), Ok(()));
+        });
+        assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
+        window.set(false, true);
+        assert!(emitter.try_emit(b"second").is_err());
+        assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
     use super::{
         PresentationUpdateError, PrimaryPresentationPublisher, SERVICE_BRIDGE_STATUS_OK,
         ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation,

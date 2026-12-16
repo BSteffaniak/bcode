@@ -4,6 +4,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod diagnostics;
+mod event_credit;
 pub mod harness;
 pub mod interaction_controller;
 mod invocation_callbacks;
@@ -189,6 +190,17 @@ struct ServiceBridgeCallbackState<'a> {
         bcode_plugin_sdk::ServiceCancellation,
     ) -> Result<ServiceBridgeResponse, String>,
     cancellation: bcode_plugin_sdk::ServiceCancellation,
+}
+
+/// Bound an invocation's emitter by its consumer's credit window, when it has one.
+fn credited(
+    emitter: bcode_plugin_sdk::ServiceEventEmitter,
+    credit: Option<bcode_plugin_sdk::EventReadiness>,
+) -> bcode_plugin_sdk::ServiceEventEmitter {
+    match credit {
+        Some(readiness) => emitter.with_readiness(readiness),
+        None => emitter,
+    }
 }
 
 extern "C" fn service_event_callback(
@@ -1574,12 +1586,14 @@ impl LoadedPlugin {
         ) -> Result<ServiceBridgeResponse, String>,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) -> Result<ServiceResponse, PluginLoadError> {
+        // The caller's closure handles each event as it is emitted: no credit window.
         self.invoke_service_with_config(
             &self.config,
             None,
             interface_id,
             operation,
             payload,
+            None,
             on_event,
             on_bridge,
             cancellation,
@@ -1594,6 +1608,7 @@ impl LoadedPlugin {
         interface_id: impl Into<String>,
         operation: impl Into<String>,
         payload: Vec<u8>,
+        credit: Option<bcode_plugin_sdk::EventReadiness>,
         mut on_event: impl FnMut(Vec<u8>),
         mut on_bridge: impl FnMut(
             ServiceBridgeRequest,
@@ -1627,6 +1642,7 @@ impl LoadedPlugin {
         self.invoke_shared_service(
             context,
             credentials,
+            credit,
             &mut on_event,
             &mut on_bridge,
             cancellation,
@@ -1637,6 +1653,7 @@ impl LoadedPlugin {
         &self,
         mut context: NativeServiceContext,
         credentials: Option<SensitiveCredentialResolver>,
+        credit: Option<bcode_plugin_sdk::EventReadiness>,
         on_event: &mut dyn FnMut(Vec<u8>),
         on_bridge: &mut dyn FnMut(
             ServiceBridgeRequest,
@@ -1656,9 +1673,12 @@ impl LoadedPlugin {
                     cancellation: cancellation.clone(),
                 };
                 let bridge = CallbackRegistration::new(&mut bridge_state);
-                context.events = bcode_plugin_sdk::ServiceEventEmitter::new(
-                    Some(service_event_callback),
-                    events.user_data(),
+                context.events = credited(
+                    bcode_plugin_sdk::ServiceEventEmitter::new(
+                        Some(service_event_callback),
+                        events.user_data(),
+                    ),
+                    credit,
                 );
                 context.bridge = bcode_plugin_sdk::ServiceBridge::new(
                     Some(native_product_bridge_callback),
@@ -1685,9 +1705,12 @@ impl LoadedPlugin {
                         cancellation: cancellation.clone(),
                     };
                     let bridge = CallbackRegistration::scoped(&mut bridge_state, invocation);
-                    context.events = bcode_plugin_sdk::ServiceEventEmitter::new(
-                        Some(service_event_callback),
-                        events.user_data(),
+                    context.events = credited(
+                        bcode_plugin_sdk::ServiceEventEmitter::new(
+                            Some(service_event_callback),
+                            events.user_data(),
+                        ),
+                        credit,
                     );
                     context.bridge = bcode_plugin_sdk::ServiceBridge::new(
                         Some(service_bridge_callback),
@@ -1704,7 +1727,7 @@ impl LoadedPlugin {
             }
             #[cfg(test)]
             LoadedPluginBackend::Test(backend) => {
-                let _ = (credentials, on_bridge, cancellation);
+                let _ = (credentials, credit, on_bridge, cancellation);
                 Ok(backend.invoke(context, on_event))
             }
         }
@@ -2706,7 +2729,7 @@ struct PluginInvocation {
     cancellation: PluginInvocationCancelHandle,
     bridge: Option<PluginInvocationBridge>,
     response: oneshot::Sender<Result<ServiceResponse, PluginLoadError>>,
-    event_sender: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    event_sender: Option<event_credit::EventSender>,
     resource_permit: Option<Arc<PluginResourcePermit>>,
 }
 
@@ -2775,7 +2798,7 @@ pub struct StreamingServiceInvocation {
     pending_response: Option<Result<ServiceResponse, PluginLoadError>>,
     response_taken: bool,
     completed: bool,
-    events: mpsc::UnboundedReceiver<Vec<u8>>,
+    events: event_credit::EventReceiver,
     pub cancel: PluginInvocationCancelHandle,
     resource_permit: Option<Arc<PluginResourcePermit>>,
 }
@@ -3103,9 +3126,9 @@ impl PluginExecutorHandle {
         cancel: PluginInvocationCancelHandle,
         bridge: Option<PluginInvocationBridge>,
         response: oneshot::Sender<Result<ServiceResponse, PluginLoadError>>,
-        event_sender: mpsc::UnboundedSender<Vec<u8>>,
+        event_sender: event_credit::EventSender,
         response_receiver: oneshot::Receiver<Result<ServiceResponse, PluginLoadError>>,
-        event_receiver: mpsc::UnboundedReceiver<Vec<u8>>,
+        event_receiver: event_credit::EventReceiver,
         resource_permit: Arc<PluginResourcePermit>,
     ) -> Result<StreamingServiceInvocation, PluginLoadError> {
         // Startup can be abandoned while waiting for executor admission. Keep cancellation
@@ -3202,7 +3225,7 @@ impl PluginExecutorHandle {
         payload: Vec<u8>,
         class: PluginInvocationClass,
         scope: PluginInvocationScope,
-        event_sender: Option<mpsc::UnboundedSender<Vec<u8>>>,
+        event_sender: Option<event_credit::EventSender>,
         bridge: Option<PluginInvocationBridge>,
         resource_permit: Arc<PluginResourcePermit>,
         config: Option<ResolvedPluginConfig>,
@@ -4645,7 +4668,7 @@ impl PluginRuntimeHost {
             .and_then(|policy| policy.class)
             .unwrap_or_else(|| classify_invocation(&interface_id, &operation));
         let (response, response_receiver) = oneshot::channel();
-        let (event_sender, event_receiver) = mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = event_credit::event_channel();
         let invocation_id = next_plugin_invocation_id();
         let cancel = PluginInvocationCancelHandle {
             id: invocation_id,
@@ -5438,6 +5461,10 @@ fn execute_plugin_service_invocation(
             invocation.interface_id,
             invocation.operation,
             invocation.payload,
+            invocation
+                .event_sender
+                .as_ref()
+                .map(event_credit::EventSender::readiness),
             |event| {
                 if let Some(sender) = &invocation.event_sender {
                     let accepted = sender.send(event).is_ok();
@@ -8326,7 +8353,7 @@ library = "libexample_plugin.dylib"
             Arc::new(PluginExecutorMetrics::default()),
         );
         let (response, response_receiver) = oneshot::channel();
-        let (events, event_receiver) = mpsc::unbounded_channel();
+        let (events, event_receiver) = event_credit::event_channel();
         let invocation = handle
             .start_service_with_events_scoped(
                 "test".into(),
@@ -8368,7 +8395,7 @@ library = "libexample_plugin.dylib"
             );
             let executor_permit = Arc::clone(&permit);
             let (response_tx, response) = oneshot::channel();
-            let (events_tx, events) = mpsc::unbounded_channel();
+            let (events_tx, events) = event_credit::event_channel();
             drop(events_tx);
             let mut invocation = StreamingServiceInvocation {
                 response,
@@ -8636,6 +8663,105 @@ library = "libexample_plugin.dylib"
         .await
         .expect("abandonment cancels before plugin's five-second timeout");
         drop(runtime);
+    }
+
+    fn hello_runtime() -> PluginRuntimeHost {
+        let bundled = [StaticBundledPlugin::from_definition(
+            include_str!("../../../examples/hello-plugin/bcode-plugin.toml"),
+            bcode_hello_plugin::plugin_definition,
+        )];
+        PluginRuntimeHost::load_discovered_with_static_bundled_and_config(
+            &PluginSelection::all_enabled(),
+            Vec::new(),
+            &bundled,
+            bundled_test_configs(&bundled),
+        )
+        .expect("static runtime")
+    }
+
+    /// A flood larger than the credit window reaches a draining consumer whole and in order:
+    /// the producer waits for credit instead of queueing past the window or dropping events.
+    #[tokio::test]
+    async fn streamed_events_flow_through_the_credit_window_in_order() {
+        let runtime = hello_runtime();
+        let mut invocation = runtime
+            .invoke_service_with_events(
+                "example.hello",
+                "example-hello/v1",
+                "emit-flood",
+                Vec::new(),
+            )
+            .await
+            .expect("start flood");
+        let mut next = 0_u32;
+        let response = loop {
+            match tokio::time::timeout(Duration::from_secs(10), invocation.next_event())
+                .await
+                .expect("flood progresses")
+                .expect("flood stream")
+            {
+                StreamingServiceInvocationEvent::Event(payload) => {
+                    assert_eq!(payload, next.to_le_bytes());
+                    next += 1;
+                    // Drain slower than the producer so it reaches the window bound.
+                    if next.is_multiple_of(64) {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                StreamingServiceInvocationEvent::Response(response) => {
+                    break response.expect("flood response");
+                }
+            }
+        };
+        assert_eq!(next, bcode_hello_plugin::EMIT_FLOOD_EVENTS);
+        assert_eq!(
+            response.payload,
+            bcode_hello_plugin::EMIT_FLOOD_EVENTS
+                .to_string()
+                .into_bytes()
+        );
+    }
+
+    /// A consumer that goes away without reading closes the window: the producer parked on it
+    /// sees its emit refused and finishes, instead of waiting for credit that never returns.
+    #[tokio::test]
+    async fn dropping_an_unread_stream_releases_a_producer_waiting_for_credit() {
+        let runtime = hello_runtime();
+        let invocation = runtime
+            .invoke_service_with_events(
+                "example.hello",
+                "example-hello/v1",
+                "emit-flood",
+                Vec::new(),
+            )
+            .await
+            .expect("start flood");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime
+                .executor_statuses()
+                .iter()
+                .all(|status| status.running == 0)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("flood starts");
+        drop(invocation);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if runtime
+                    .executor_statuses()
+                    .iter()
+                    .all(|status| status.running == 0 && status.queued == 0)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the parked producer finishes once its consumer is gone");
     }
 
     #[tokio::test]
@@ -9060,7 +9186,7 @@ library = "libexample_plugin.dylib"
             .expect("runtime builds");
         runtime.block_on(async {
             let (response_tx, response) = oneshot::channel();
-            let (events_tx, events) = mpsc::unbounded_channel();
+            let (events_tx, events) = event_credit::event_channel();
             events_tx.send(b"committed-prefix".to_vec()).expect("event");
             response_tx
                 .send(Ok(ServiceResponse::text("complete")))
@@ -9107,7 +9233,7 @@ library = "libexample_plugin.dylib"
         };
         for valid in [true, false] {
             let (response_tx, response) = oneshot::channel();
-            let (_events_tx, events) = mpsc::unbounded_channel();
+            let (_events_tx, events) = event_credit::event_channel();
             let mut invocation = StreamingServiceInvocation {
                 response,
                 pending_response: None,
@@ -9144,7 +9270,7 @@ library = "libexample_plugin.dylib"
     #[tokio::test]
     async fn cancellation_waits_for_active_tool_response_after_signal() {
         let (response_tx, response) = oneshot::channel();
-        let (events_tx, events) = mpsc::unbounded_channel();
+        let (events_tx, events) = event_credit::event_channel();
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
         let mut invocation = StreamingServiceInvocation {
             response,
@@ -9194,7 +9320,7 @@ library = "libexample_plugin.dylib"
     #[tokio::test]
     async fn cancellation_settlement_preserves_response_and_discards_events() {
         let (response_tx, response) = oneshot::channel();
-        let (events_tx, events) = mpsc::unbounded_channel();
+        let (events_tx, events) = event_credit::event_channel();
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
         let mut invocation = StreamingServiceInvocation {
             response,
@@ -9236,7 +9362,7 @@ library = "libexample_plugin.dylib"
     async fn cancellation_settlement_reports_unknown_for_lost_or_unsettled_work() {
         for lost in [false, true] {
             let (response_tx, response) = oneshot::channel();
-            let (_events_tx, events) = mpsc::unbounded_channel();
+            let (_events_tx, events) = event_credit::event_channel();
             let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
             let mut invocation = StreamingServiceInvocation {
                 response,
@@ -9270,7 +9396,7 @@ library = "libexample_plugin.dylib"
     #[tokio::test]
     async fn streaming_final_response_rejects_late_events_and_repolls() {
         let (response_tx, response) = oneshot::channel();
-        let (events_tx, events) = mpsc::unbounded_channel();
+        let (events_tx, events) = event_credit::event_channel();
         let mut invocation = StreamingServiceInvocation {
             response,
             pending_response: None,
@@ -9357,7 +9483,7 @@ library = "libexample_plugin.dylib"
     #[tokio::test]
     async fn pending_stream_observes_response_loss_without_an_event_wakeup() {
         let (response_tx, response) = oneshot::channel();
-        let (events_tx, events) = mpsc::unbounded_channel();
+        let (events_tx, events) = event_credit::event_channel();
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
         let mut invocation = StreamingServiceInvocation {
             response,
@@ -9398,7 +9524,7 @@ library = "libexample_plugin.dylib"
     async fn lost_streaming_response_is_terminal_and_cancels_work() {
         for retain_events in [false, true] {
             let (response_tx, response) = oneshot::channel();
-            let (events_tx, events) = mpsc::unbounded_channel();
+            let (events_tx, events) = event_credit::event_channel();
             let events_tx = retain_events.then_some(events_tx);
             let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
             let mut invocation = StreamingServiceInvocation {
@@ -9446,7 +9572,7 @@ library = "libexample_plugin.dylib"
     #[tokio::test]
     async fn cancelled_final_response_wait_can_resume() {
         let (response_tx, response) = oneshot::channel();
-        let (events_tx, events) = mpsc::unbounded_channel();
+        let (events_tx, events) = event_credit::event_channel();
         drop(events_tx);
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
         let mut invocation = StreamingServiceInvocation {
@@ -9491,7 +9617,7 @@ library = "libexample_plugin.dylib"
             .expect("runtime builds");
         runtime.block_on(async {
             let (response_tx, response) = oneshot::channel();
-            let (events_tx, events) = mpsc::unbounded_channel();
+            let (events_tx, events) = event_credit::event_channel();
             response_tx
                 .send(Ok(ServiceResponse::error("missing_auth", "login required")))
                 .expect("response");
@@ -10573,7 +10699,7 @@ library = "libexample_plugin.dylib"
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
         };
         let (response, receiver) = oneshot::channel();
-        let (events, event_receiver) = mpsc::unbounded_channel();
+        let (events, event_receiver) = event_credit::event_channel();
         let mut start = Box::pin(
             executor.start_service_with_events_scoped(
                 "test".into(),

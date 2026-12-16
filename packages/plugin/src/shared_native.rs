@@ -1022,11 +1022,24 @@ impl SharedNative {
         Ok(())
     }
 }
+/// The host's end of a dynamic library's event stream: the guest asks `emit_ready` (answered
+/// from the consumer's credit window) before each frame, so a frame arriving here already holds
+/// credit and is handed off without waiting.
 struct ProductEvents(bcode_plugin_sdk::ServiceEventEmitter);
 impl bmux_plugin_sdk::ServiceEventSink for ProductEvents {
+    fn poll_ready(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<bmux_plugin_sdk::Result<()>> {
+        self.0
+            .poll_ready(cx)
+            .map_err(|details| bmux_plugin_sdk::PluginError::ServiceProtocol { details })
+    }
+
     fn emit_event(&self, event: bmux_plugin_sdk::ServiceEvent) -> bmux_plugin_sdk::Result<()> {
-        self.0.emit(&event.payload);
-        Ok(())
+        self.0
+            .emit_now(&event.payload)
+            .map_err(|details| bmux_plugin_sdk::PluginError::ServiceProtocol { details })
     }
 }
 

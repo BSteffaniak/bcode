@@ -205,8 +205,11 @@ migrated. New provider implementations should emit structured reasoning activiti
 
 `run_turn` serves one turn inside a single streaming call (`emits provider-turn-event` in the
 BPDL). The provider pushes each event as it produces it and returns `RunTurnResponse` when the turn
-reaches its terminal state; the turn's state lives only as long as the call. An emit that fails
-means the stream ended (cancellation, or a consumer that went away), so the provider stops the turn.
+reaches its terminal state; the turn's state lives only as long as the call. Events flow at the
+consumer's pace: emitting an event waits for the consumer's credit (a window of 256 events or
+1 MiB), so a slow consumer suspends the provider instead of queueing without a bound, and no event
+is dropped. An emit that fails means the stream ended (cancellation, or a consumer that went
+away), so the provider stops the turn.
 
 The event protocol is ordered:
 

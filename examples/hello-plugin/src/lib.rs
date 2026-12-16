@@ -9,6 +9,9 @@ mod frontend;
 
 use bcode_plugin_sdk::prelude::*;
 
+/// Events the `emit-flood` operation emits.
+pub const EMIT_FLOOD_EVENTS: u32 = 1024;
+
 /// Example plugin used by smoke tests.
 #[derive(Default)]
 pub struct HelloPlugin {
@@ -134,6 +137,14 @@ impl RustPlugin for HelloPlugin {
             "emit-event" => {
                 context.events.emit(b"hello-event");
                 ServiceResponse::text("event-emitted")
+            }
+            "emit-flood" => {
+                // More events than a consumer's credit window holds: each emit waits for credit,
+                // and the first refused emit (the stream ended) stops the flood.
+                let emitted = (0..EMIT_FLOOD_EVENTS)
+                    .take_while(|index| context.events.try_emit(&index.to_le_bytes()).is_ok())
+                    .count();
+                ServiceResponse::text(emitted.to_string())
             }
             "bridge-all" => bridge_responses(&context, "hello-invocation"),
             "wait-cancelled" => {
