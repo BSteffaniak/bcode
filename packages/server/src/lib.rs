@@ -21,6 +21,9 @@ mod delegation_queue;
 mod delegation_queue_tests;
 mod external_auth;
 mod native_delegation;
+mod outcome_ledger;
+#[cfg(test)]
+mod outcome_ledger_tests;
 #[cfg(test)]
 use bcode_plugin_config::{
     redact_plugin_config_value, resolve_invocation_secrets,
@@ -381,6 +384,8 @@ pub struct ServerState {
     background_jobs: background_jobs::BackgroundJobs,
     /// Daemon memory of the delegation work queue dispatcher (see [`delegation_queue`]).
     delegation_queues: delegation_queue::Queues,
+    /// Per-session serialization of outcome ledger changes (see [`outcome_ledger`]).
+    outcome_ledgers: outcome_ledger::Ledgers,
     // Ephemeral native-login handoff claims, boot-scoped like the auth registry. They are
     // never durable execution/session state and are never cleared by frontend disconnect.
     managed_auth_handoffs: Mutex<BTreeMap<u64, String>>,
@@ -1706,6 +1711,7 @@ impl ServerState {
             ),
             background_jobs: background_jobs::BackgroundJobs::default(),
             delegation_queues: delegation_queue::Queues::default(),
+            outcome_ledgers: outcome_ledger::Ledgers::default(),
             managed_auth_handoffs: Mutex::new(BTreeMap::new()),
             sessions,
             storage_worker: storage_maintenance_worker::StorageMaintenanceWorker::default(),
@@ -35932,13 +35938,13 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
         SessionEventKind::PermissionResolved { .. } => "permission_resolved",
         SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
         SessionEventKind::DelegationQueueChanged { .. } => "delegation_queue_changed",
+        SessionEventKind::OutcomeLedgerChanged { .. } => "outcome_ledger_changed",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
         SessionEventKind::AgentChanged { .. } => "agent_changed",
         SessionEventKind::ModelTurnStarted { .. } => "model_turn_started",
         SessionEventKind::ModelFeatureFidelityNegotiated { .. } => {
-        SessionEventKind::OutcomeLedgerChanged { .. } => "outcome_ledger_changed",
             "model_feature_fidelity_negotiated"
         }
         SessionEventKind::ModelTurnFinished { .. } => "model_turn_finished",

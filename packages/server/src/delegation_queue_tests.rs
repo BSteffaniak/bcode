@@ -58,15 +58,15 @@ impl bcode_plugin_sdk::RustPlugin for FakeNotifier {
     }
 }
 
-struct Fixture {
+pub struct Fixture {
     root: tempfile::TempDir,
-    state: Arc<ServerState>,
-    root_session: SessionId,
+    pub state: Arc<ServerState>,
+    pub root_session: SessionId,
     cancel_state: TurnCancelState,
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    pub async fn new() -> Self {
         Self::at(tempfile::tempdir().expect("session root")).await
     }
 
@@ -140,7 +140,7 @@ impl Fixture {
         .await
     }
 
-    async fn call<T: serde::de::DeserializeOwned>(
+    pub async fn call<T: serde::de::DeserializeOwned>(
         &self,
         caller: SessionId,
         operation: &str,
@@ -154,7 +154,7 @@ impl Fixture {
         }
     }
 
-    async fn failure(
+    pub async fn failure(
         &self,
         caller: SessionId,
         operation: &str,
@@ -167,7 +167,12 @@ impl Fixture {
     }
 
     /// Delegate directly from `parent` and return the child.
-    async fn delegate(&self, parent: SessionId, invocation_id: &str, prompt: &str) -> SessionId {
+    pub async fn delegate(
+        &self,
+        parent: SessionId,
+        invocation_id: &str,
+        prompt: &str,
+    ) -> SessionId {
         let request = request(prompt);
         let child_id = request.child_id;
         match self
@@ -187,7 +192,7 @@ impl Fixture {
         child_id
     }
 
-    async fn wait_all(&self, parent: SessionId, children: &[SessionId]) {
+    pub async fn wait_all(&self, parent: SessionId, children: &[SessionId]) {
         let waited: NativeSummariesResponse = self
             .call(
                 parent,
@@ -204,7 +209,7 @@ impl Fixture {
 
     /// A coordinator that ran one real turn as a delegated child of the root session, so
     /// notifications have a turn whose context they can reuse.
-    async fn coordinator(&self) -> SessionId {
+    pub async fn coordinator(&self) -> SessionId {
         let child = self
             .delegate(self.root_session, "coordinator", "echo-all plan")
             .await;
@@ -212,7 +217,7 @@ impl Fixture {
         child
     }
 
-    async fn enqueue(
+    pub async fn enqueue(
         &self,
         parent: SessionId,
         tasks: Vec<NativeEnqueueTask>,
@@ -225,12 +230,16 @@ impl Fixture {
         .await
     }
 
-    async fn dispatch(&self, parent: SessionId, payload: serde_json::Value) -> NativeQueueResponse {
+    pub async fn dispatch(
+        &self,
+        parent: SessionId,
+        payload: serde_json::Value,
+    ) -> NativeQueueResponse {
         self.call(parent, NATIVE_DELEGATION_DISPATCH_OPERATION, payload)
             .await
     }
 
-    async fn queue(&self, parent: SessionId) -> NativeQueueResponse {
+    pub async fn queue(&self, parent: SessionId) -> NativeQueueResponse {
         self.call(
             parent,
             NATIVE_DELEGATION_QUEUE_OPERATION,
@@ -240,7 +249,7 @@ impl Fixture {
     }
 }
 
-fn request(prompt: &str) -> NativeDelegateRequest {
+pub fn request(prompt: &str) -> NativeDelegateRequest {
     NativeDelegateRequest {
         child_id: SessionId::new(),
         title: Some("lane".into()),
@@ -257,7 +266,7 @@ fn request(prompt: &str) -> NativeDelegateRequest {
     }
 }
 
-fn task(prompt: &str, key: &str, priority: i32, depends_on: &[&str]) -> NativeEnqueueTask {
+pub fn task(prompt: &str, key: &str, priority: i32, depends_on: &[&str]) -> NativeEnqueueTask {
     NativeEnqueueTask {
         request: request(prompt),
         key: Some(key.into()),
@@ -284,7 +293,7 @@ async fn set_slow_fake_turns(state: &ServerState, session_id: SessionId, delay_m
     );
 }
 
-fn state_of(queue: &NativeQueueResponse, key: &str) -> DelegationTaskState {
+pub fn state_of(queue: &NativeQueueResponse, key: &str) -> DelegationTaskState {
     queue
         .tasks
         .iter()
@@ -293,7 +302,7 @@ fn state_of(queue: &NativeQueueResponse, key: &str) -> DelegationTaskState {
         .state
 }
 
-fn task_id(queue: &NativeQueueResponse, key: &str) -> SessionId {
+pub fn task_id(queue: &NativeQueueResponse, key: &str) -> SessionId {
     queue
         .tasks
         .iter()
@@ -320,7 +329,7 @@ async fn dispatch_notifications(state: &ServerState, session_id: SessionId) -> V
     keys
 }
 
-async fn wait_for<F, Fut>(what: &str, mut condition: F)
+pub async fn wait_for<F, Fut>(what: &str, mut condition: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -332,7 +341,7 @@ where
     }
 }
 
-fn limits() -> NativeDelegationLimits {
+pub fn limits() -> NativeDelegationLimits {
     NativeDelegationLimits::default()
 }
 

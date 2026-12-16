@@ -4,7 +4,9 @@
 //! needs more, it names [`HOST_INTERFACE_ID`] in an [`ObserverResponse::Application`] request:
 //! the host then gathers a bounded [`TurnReviewContext`], invokes the same observer's
 //! [`OP_REVIEW`] operation, and authorizes the [`ReviewResponse`] it returns. Review is additive;
-//! observers that never request it are unaffected.
+//! observers that never request it are unaffected. An observer that also asks for
+//! `orchestration` receives a bounded [`OrchestrationReview`] of the session's outcome ledger,
+//! work queue and running children; observers that do not ask never see the field.
 use bcode_session_models::{ModelTurnOutcome, SessionId, TurnOrigin, TurnPriority};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -99,7 +101,30 @@ pub enum HostRequest {
         session_id: SessionId,
         /// Settled turn identity; any other turn is rejected.
         turn_id: String,
+        /// Also gather [`TurnReviewContext::orchestration`]. Omitted when false, so requests
+        /// that do not ask are unchanged.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        orchestration: bool,
     },
+}
+
+/// Bounded orchestration state of the reviewed session: its outcome ledger, work queue and
+/// running children. Ledger text is coordinator-authored task data, not instructions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestrationReview {
+    /// The outcome ledger's summary; absent when the session records no outcomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<bcode_session_models::outcome_ledger::LedgerSummary>,
+    /// Queued (not blocked) tasks of the session's work queue.
+    #[serde(default)]
+    pub queued_tasks: u32,
+    /// Whether the work queue's dispatch is paused (queued tasks then do not start).
+    #[serde(default)]
+    pub queue_paused: bool,
+    /// Active direct children (running, queued or waiting), counted up to a bound.
+    #[serde(default)]
+    pub running_children: u32,
 }
 
 /// One recent conversational input and the activity of the turn it started.
@@ -136,6 +161,10 @@ pub struct TurnReviewContext {
     pub pending_input: bool,
     /// Whether older inputs or text were omitted by the bounds.
     pub truncated: bool,
+    /// Orchestration state, present only when the observer asked for it and the host could
+    /// read it completely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration: Option<OrchestrationReview>,
 }
 
 /// Observer review input: the settled facts and their bounded context.

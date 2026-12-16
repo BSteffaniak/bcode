@@ -9,7 +9,9 @@
 //!    sessions or loaded a coordination skill);
 //! 2. whether the automatic chain must stop: too many consecutive continuations, a continuation
 //!    turn with no tool activity, or the same outstanding items twice in a row;
-//! 3. how the turn ended, asking the configured judges in order until one answers. A dedicated
+//! 3. what the session's outcome ledger says, when it records outcomes (see "Outcome ledger"
+//!    below); only when it is empty or inconclusive,
+//! 4. how the turn ended, asking the configured judges in order until one answers. A dedicated
 //!    judgement provider or the session's own model (both through the `progress_monitoring`
 //!    judgement route) chooses `complete`, `needs_user`, `blocked`, or `continue`. When neither
 //!    answers, the `self_audit` fallback asks the coordinator itself to check its work against
@@ -19,6 +21,27 @@
 //! plugin. The gate holds no state: the chain length and the previous outstanding items are read
 //! back from the gate's own turn origins in canonical history, so a real user message resets the
 //! chain. A self-audit continuation that makes no tool calls ends the chain.
+//!
+//! # Outcome ledger
+//!
+//! The gate asks the host for orchestration context: a bounded summary of the session's outcome
+//! ledger (`harness.ledger`), its queued tasks and its running children. The ledger is the
+//! coordinator's own structured record of the requested outcomes, so it is preferred over
+//! reading the final response:
+//!
+//! * actionable items (`not_started`, `in_progress`) remain while no child runs and no queued
+//!   task can start: nothing will wake the coordinator, so the gate continues the turn at once,
+//!   without a judge, naming the items;
+//! * every item is `delivered` with evidence while nothing runs or is queued: the turn is left
+//!   ended without a judge. The ledger's completion standard (delivered with evidence) is the
+//!   one a judge would apply, and the evidence is the coordinator's record of how it verified
+//!   each outcome;
+//! * anything else (no ledger, children still running or tasks still queued, blocked items,
+//!   delivered items without evidence) is inconclusive and goes to the judges as before.
+//!
+//! The chain checks run first, so ledger continuations count toward `max_consecutive`, stop
+//! after a continuation that made no tool calls, and stop when the same actionable items (by
+//! identity and state) remain after one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -30,8 +53,10 @@ use bcode_model::judgement::{
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::settled_turn::{
     ExecutionContinuity, FollowUp, HOST_INTERFACE_ID, HOST_OP_REQUEST, HostRequest,
-    ObserverResponse, ReviewInput, ReviewNote, ReviewRequest, ReviewResponse, SettledTurn,
+    ObserverResponse, OrchestrationReview, ReviewInput, ReviewNote, ReviewRequest, ReviewResponse,
+    SettledTurn,
 };
+use bcode_session_models::outcome_ledger::{LedgerSummary, LedgerSummaryItem};
 use bcode_session_models::{ModelTurnOutcome, TurnPriority};
 use serde::Deserialize;
 use serde_json::json;
@@ -58,6 +83,8 @@ const ITEM_THRESHOLD: f64 = 0.6;
 const SELF_AUDIT_DIGEST: &str = "self-audit";
 /// Longest quoted user request in a follow-up, in bytes.
 const MAX_QUOTED_OBJECTIVE_BYTES: usize = 2048;
+/// Prefix of the correlation digest of ledger continuations.
+const LEDGER_DIGEST_PREFIX: &str = "ledger-";
 
 /// One way the gate decides how a turn ended, tried in configured order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -265,6 +292,7 @@ pub fn observe(config: &GateConfig, facts: &SettledTurn) -> ObserverResponse {
     let Ok(payload) = serde_json::to_value(HostRequest::Review {
         session_id: facts.session_id,
         turn_id: facts.turn_id.clone(),
+        orchestration: true,
     }) else {
         return ObserverResponse::NoAction;
     };
@@ -359,9 +387,177 @@ pub fn review(
     judge: &dyn GateJudge,
 ) -> ReviewResponse {
     match eligibility(config, plugin_id, request) {
-        Ok(eligible) => judged(config, request, &eligible, judge),
+        Ok(eligible) => {
+            if let Some(response) = ledger_decision(config, request, &eligible) {
+                return response;
+            }
+            if eligible.objectives.is_empty() {
+                return summary("continuation gate: no user objective in context");
+            }
+            judged(config, request, &eligible, judge)
+        }
         Err(response) => *response,
     }
+}
+
+/// The session's ledger summary, when it records outcomes.
+fn ledger(request: &ReviewRequest) -> Option<&LedgerSummary> {
+    request
+        .context
+        .orchestration
+        .as_ref()?
+        .ledger
+        .as_ref()
+        .filter(|ledger| ledger.counts.total() > 0)
+}
+
+/// Whether delegated work is still in flight: a child runs, or a queued task can start. Either
+/// will wake the coordinator with a notification when it settles or starts.
+const fn in_flight(orchestration: &OrchestrationReview) -> bool {
+    orchestration.running_children > 0
+        || (orchestration.queued_tasks > 0 && !orchestration.queue_paused)
+}
+
+/// Decide from the outcome ledger alone; `None` when it is empty or inconclusive.
+fn ledger_decision(
+    config: &GateConfig,
+    request: &ReviewRequest,
+    eligible: &Eligible<'_>,
+) -> Option<ReviewResponse> {
+    let orchestration = request.context.orchestration.as_ref()?;
+    let ledger = ledger(request)?;
+    if in_flight(orchestration) {
+        return None;
+    }
+    let counts = ledger.counts;
+    if counts.actionable() > 0 {
+        return Some(ledger_continue(config, eligible, ledger));
+    }
+    if counts.blocked == 0 && ledger.delivered_without_evidence == 0 {
+        return Some(summary(format!(
+            "continuation gate: ledger: all {} outcome(s) delivered with evidence and nothing              running or queued; turn left ended",
+            counts.delivered
+        )));
+    }
+    None
+}
+
+/// Continue deterministically: actionable ledger items remain and nothing will wake the
+/// coordinator.
+fn ledger_continue(
+    config: &GateConfig,
+    eligible: &Eligible<'_>,
+    ledger: &LedgerSummary,
+) -> ReviewResponse {
+    let digest = format!(
+        "{LEDGER_DIGEST_PREFIX}{}",
+        digest(
+            &ledger
+                .actionable
+                .iter()
+                .map(|item| format!("{}:{}", item.id, item.state.as_str()))
+                .collect::<Vec<_>>()
+        )
+    );
+    let ids = ledger
+        .actionable
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if eligible
+        .chain
+        .first()
+        .is_some_and(|previous| previous.digest == digest)
+    {
+        return stop(
+            eligible.note_id.clone(),
+            &format!(
+                "Continuation gate stopped: the same outcome ledger items ({ids}) remained                  actionable after the last automatic continuation."
+            ),
+        );
+    }
+    let next = eligible.iteration + 1;
+    ReviewResponse {
+        summary: Some(bounded(
+            &format!(
+                "continuation gate: ledger: continue, iteration {next}/{}, {} actionable                  item(s) and nothing running or queued: {ids}",
+                config.max_consecutive,
+                ledger.counts.actionable()
+            ),
+            500,
+        )),
+        note: None,
+        follow_up: Some(FollowUp {
+            text: ledger_follow_up_text(
+                ledger,
+                latest_objective(eligible),
+                next,
+                config.max_consecutive,
+            ),
+            correlation_id: format!("{CORRELATION_PREFIX}:{next}:{digest}"),
+            display_label: DISPLAY_LABEL.to_owned(),
+        }),
+    }
+}
+
+fn ledger_line(text: &mut String, item: &LedgerSummaryItem) {
+    let _ = write!(
+        text,
+        "- {} ({}): {}",
+        item.id,
+        item.state.as_str(),
+        item.text
+    );
+    if let Some(reason) = &item.reason {
+        let _ = write!(text, " (blocked: {reason})");
+    }
+    text.push('\n');
+}
+
+fn ledger_follow_up_text(
+    ledger: &LedgerSummary,
+    objective: Option<&str>,
+    iteration: u32,
+    max: u32,
+) -> String {
+    let mut text = String::from(
+        "Continuation gate (automatic message from Bcode, not from the user): your last turn \
+         ended while your outcome ledger still lists actionable outcomes, and no child is \
+         running and no queued task is waiting to start, so nothing else will resume this \
+         work.\nActionable outcomes:\n",
+    );
+    for item in &ledger.actionable {
+        ledger_line(&mut text, item);
+    }
+    let listed = u32::try_from(ledger.actionable.len()).unwrap_or(u32::MAX);
+    if ledger.counts.actionable() > listed {
+        let _ = writeln!(
+            text,
+            "- … and {} more (see harness.ledger)",
+            ledger.counts.actionable() - listed
+        );
+    }
+    if !ledger.blocked.is_empty() {
+        text.push_str("Blocked outcomes:\n");
+        for item in &ledger.blocked {
+            ledger_line(&mut text, item);
+        }
+    }
+    if let Some(objective) = objective {
+        text.push_str("The user's latest request, verbatim:\n");
+        text.push_str(&quoted(objective));
+    }
+    let _ = write!(
+        text,
+        "Continue executing these outcomes now: delegate or enqueue the work, or do it \
+         yourself. Keep the ledger current with harness.ledger as you go: mark an outcome \
+         delivered with evidence of how you verified it, or blocked with the concrete reason \
+         when only the user or an external party can unblock it. Do not end the turn while \
+         ledger outcomes remain actionable. (Automatic continuation {iteration} of at most \
+         {max}.)"
+    );
+    bounded(&text, bcode_plugin_sdk::settled_turn::MAX_FOLLOW_UP_BYTES)
 }
 
 /// Scope, chain and input checks; `Err` carries the response that ends the review early.
@@ -406,6 +602,8 @@ fn eligibility<'a>(
         .inputs
         .iter()
         .any(|input| is_coordinating(config, input));
+    // Recording requested outcomes in the ledger is coordination too.
+    let coordinating = coordinating || ledger(request).is_some();
     let in_scope = match config.scope {
         GateScope::Coordinators => coordinating,
         GateScope::All => coordinating || !context.has_parent,
@@ -444,11 +642,6 @@ fn eligibility<'a>(
         .into_iter()
         .rev()
         .collect();
-    if objectives.is_empty() {
-        return Err(Box::new(summary(
-            "continuation gate: no user objective in context",
-        )));
-    }
     Ok(Eligible {
         chain,
         iteration,

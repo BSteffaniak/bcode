@@ -221,7 +221,10 @@ fn invalid(message: impl Into<String>) -> Failure {
 
 /// The session's current queue: the latest queue event, with each open task's request
 /// sequence resolved.
-async fn load(state: &ServerState, session: SessionId) -> Result<Option<DelegationQueue>, Failure> {
+pub async fn load(
+    state: &ServerState,
+    session: SessionId,
+) -> Result<Option<DelegationQueue>, Failure> {
     let event = state
         .sessions
         .latest_event_of_type(session, QUEUE_EVENT)
@@ -1061,6 +1064,58 @@ pub async fn recheck(state: &Arc<ServerState>, session: SessionId) {
         report(state, session, &queue, task, event).await;
     }
     trigger(state, session);
+}
+
+/// Add ledger item `item` to the `ledger_refs` of the tasks `references` name (identities or
+/// keys). Returns the references that were not linked, with why.
+pub async fn link_ledger_item(
+    state: &ServerState,
+    session: SessionId,
+    item: &str,
+    references: &[String],
+) -> Result<Vec<(String, String)>, Failure> {
+    let lock = state.delegation_queues.lock_for(session);
+    let held = lock.lock().await;
+    let Some(mut queue) = load(state, session).await? else {
+        return Ok(references
+            .iter()
+            .map(|reference| {
+                (
+                    reference.clone(),
+                    "this session has no work queue".to_owned(),
+                )
+            })
+            .collect());
+    };
+    let mut skipped = Vec::new();
+    let mut changed = false;
+    for reference in references {
+        let Some(index) = find(&queue, reference) else {
+            skipped.push((
+                reference.clone(),
+                "no task of this queue has this identity or key".to_owned(),
+            ));
+            continue;
+        };
+        let refs = &mut queue.tasks[index].ledger_refs;
+        if refs.iter().any(|existing| existing == item) {
+            continue;
+        }
+        if refs.len() >= bcode_session_models::delegation_queue::MAX_QUEUE_LEDGER_REFS {
+            skipped.push((
+                reference.clone(),
+                "the task already references the most ledger items it may".to_owned(),
+            ));
+            continue;
+        }
+        refs.push(item.to_owned());
+        changed = true;
+    }
+    if changed {
+        persist(state, session, &mut queue, Vec::new()).await?;
+    }
+    drop(held);
+    Ok(skipped)
 }
 
 /// Startup recheck of every session marked as holding dispatchable work, including sessions a

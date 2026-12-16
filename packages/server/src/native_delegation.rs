@@ -369,6 +369,12 @@ pub async fn invocation(
             Ok(input) => encode(crate::delegation_queue::dispatch(state, caller, input).await),
             Err(failure) => Err(failure),
         },
+        bcode_session_models::outcome_ledger::NATIVE_DELEGATION_LEDGER_OPERATION => {
+            match decode(request.payload) {
+                Ok(input) => encode(crate::outcome_ledger::ledger(state, caller, input).await),
+                Err(failure) => Err(failure),
+            }
+        }
         _ => return ToolInvocationServiceResolution::Unsupported,
     };
     match outcome {

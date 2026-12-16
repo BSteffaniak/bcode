@@ -334,6 +334,7 @@ async fn review(
     let HostRequest::Review {
         session_id,
         turn_id,
+        orchestration,
     } = serde_json::from_value(payload).map_err(|_| "invalid settled review request")?;
     // Session authority comes from this host-created dispatch, never from the response.
     if session_id != facts.session_id || turn_id != facts.turn_id {
@@ -343,9 +344,13 @@ async fn review(
     if interrupted() || input_waiting(state, session_id).await {
         return Ok(Some("review skipped: newer input or cancellation".into()));
     }
-    let Some(gathered) = review_context(state, facts).await else {
+    let Some(mut gathered) = review_context(state, facts).await else {
         return Ok(Some("review skipped: turn context unavailable".into()));
     };
+    if orchestration {
+        gathered.context.orchestration =
+            crate::outcome_ledger::review_summary(state, session_id).await;
+    }
     if gathered.context.pending_input {
         return Ok(Some("review skipped: newer input".into()));
     }
@@ -547,6 +552,7 @@ fn summarize_context(
             has_parent,
             pending_input,
             truncated,
+            orchestration: None,
         },
         trigger: trigger?,
     })
@@ -1338,6 +1344,7 @@ mod tests {
                     payload: serde_json::to_value(HostRequest::Review {
                         session_id: facts.session_id,
                         turn_id: target,
+                        orchestration: false,
                     })
                     .unwrap(),
                 },

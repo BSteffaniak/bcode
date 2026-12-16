@@ -6,9 +6,10 @@ use bcode_model::judgement::{
     OptionalResponse, OptionalRoute, Response,
 };
 use bcode_plugin_sdk::settled_turn::{
-    ExecutionContinuity, HOST_INTERFACE_ID, HostRequest, ObserverResponse, ReviewInput,
-    ReviewRequest, ReviewResponse, SettledTurn, TurnReviewContext,
+    ExecutionContinuity, HOST_INTERFACE_ID, HostRequest, ObserverResponse, OrchestrationReview,
+    ReviewInput, ReviewRequest, ReviewResponse, SettledTurn, TurnReviewContext,
 };
+use bcode_session_models::outcome_ledger::{LedgerItem, OutcomeLedger, OutcomeState};
 use bcode_session_models::{ModelTurnOutcome, SessionId, TurnOrigin, TurnPriority};
 
 use super::{
@@ -149,8 +150,39 @@ fn request(inputs: Vec<ReviewInput>, final_response: &str) -> ReviewRequest {
             has_parent: false,
             pending_input: false,
             truncated: false,
+            orchestration: None,
         },
     }
+}
+
+fn ledger_item(id: &str, state: OutcomeState, evidence: &[&str]) -> LedgerItem {
+    LedgerItem {
+        id: id.into(),
+        text: format!("Outcome {id}"),
+        state,
+        reason: (state == OutcomeState::Blocked).then(|| "needs credentials".into()),
+        evidence: evidence.iter().map(|entry| (*entry).to_owned()).collect(),
+        children: Vec::new(),
+        order: 0,
+    }
+}
+
+/// `turn` with orchestration context: a ledger of `items`, and work in flight.
+fn with_ledger(
+    mut turn: ReviewRequest,
+    items: Vec<LedgerItem>,
+    running_children: u32,
+    queued_tasks: u32,
+) -> ReviewRequest {
+    let mut ledger = OutcomeLedger::new();
+    ledger.items = items;
+    turn.context.orchestration = Some(OrchestrationReview {
+        ledger: (!ledger.items.is_empty()).then(|| ledger.summary()),
+        queued_tasks,
+        queue_paused: false,
+        running_children,
+    });
+    turn
 }
 
 fn coordinator_turn() -> ReviewRequest {
@@ -346,7 +378,10 @@ fn cancelled_failed_recovered_and_background_turns_request_no_review() {
     };
     assert_eq!(request.interface_id, HOST_INTERFACE_ID);
     let host: HostRequest = serde_json::from_value(request.payload).unwrap();
-    assert!(matches!(host, HostRequest::Review { turn_id, .. } if turn_id == "turn"));
+    assert!(matches!(
+        host,
+        HostRequest::Review { turn_id, orchestration: true, .. } if turn_id == "turn"
+    ));
     for excluded in [
         SettledTurn {
             cancellation_requested: true,
@@ -660,4 +695,238 @@ fn notification_turns_are_reviewed_but_other_producers_are_not() {
     let skipped = decide(&started_by("some.workflow"), &judge);
     assert!(skipped.follow_up.is_none());
     assert!(skipped.summary.unwrap().contains("another producer"));
+}
+
+#[test]
+fn actionable_ledger_items_with_nothing_running_continue_without_a_judge() {
+    let judge = FakeJudge::verdict("complete", 0.99, 0.0);
+    let turn = with_ledger(
+        coordinator_turn(),
+        vec![
+            ledger_item("login", OutcomeState::InProgress, &[]),
+            ledger_item("docs", OutcomeState::NotStarted, &[]),
+            ledger_item("deploy", OutcomeState::Blocked, &[]),
+            ledger_item("tests", OutcomeState::Delivered, &["cargo test passed"]),
+        ],
+        0,
+        0,
+    );
+    let response = decide(&turn, &judge);
+    assert_eq!(judge.calls(), 0, "the ledger decides without a judge");
+    let summary = response.summary.unwrap();
+    assert!(summary.contains("ledger: continue"), "{summary}");
+    assert!(summary.contains("login, docs"), "{summary}");
+    let follow_up = response
+        .follow_up
+        .expect("actionable items continue the turn");
+    assert!(follow_up.text.starts_with("Continuation gate"));
+    assert!(
+        follow_up
+            .text
+            .contains("- login (in_progress): Outcome login")
+    );
+    assert!(
+        follow_up
+            .text
+            .contains("- docs (not_started): Outcome docs")
+    );
+    assert!(
+        follow_up
+            .text
+            .contains("deploy (blocked): Outcome deploy (blocked: needs credentials)")
+    );
+    assert!(follow_up.text.contains("harness.ledger"));
+    assert!(!follow_up.text.contains("- tests"));
+    assert!(
+        follow_up
+            .correlation_id
+            .starts_with("continuation-gate:1:ledger-")
+    );
+}
+
+#[test]
+fn ledger_sessions_are_coordinators_even_without_coordinator_tools() {
+    let judge = FakeJudge::verdict("complete", 0.99, 0.0);
+    let turn = with_ledger(
+        request(
+            vec![user(10, "Ship the feature", &["filesystem.read"])],
+            "Done for now.",
+        ),
+        vec![ledger_item("feature", OutcomeState::NotStarted, &[])],
+        0,
+        0,
+    );
+    assert!(decide(&turn, &judge).follow_up.is_some());
+}
+
+#[test]
+fn running_children_or_queued_tasks_make_the_ledger_inconclusive() {
+    for (running, queued) in [(1, 0), (0, 2)] {
+        let judge = FakeJudge::verdict("complete", 0.95, 0.0);
+        let turn = with_ledger(
+            coordinator_turn(),
+            vec![ledger_item("login", OutcomeState::InProgress, &[])],
+            running,
+            queued,
+        );
+        let response = decide(&turn, &judge);
+        assert_eq!(judge.calls(), 1, "work in flight defers to the judge");
+        assert!(response.follow_up.is_none());
+    }
+    // A paused queue's tasks do not start, so they are not in flight.
+    let judge = FakeJudge::verdict("complete", 0.95, 0.0);
+    let mut turn = with_ledger(
+        coordinator_turn(),
+        vec![ledger_item("login", OutcomeState::InProgress, &[])],
+        0,
+        3,
+    );
+    turn.context.orchestration.as_mut().unwrap().queue_paused = true;
+    assert!(decide(&turn, &judge).follow_up.is_some());
+    assert_eq!(judge.calls(), 0);
+}
+
+#[test]
+fn empty_or_absent_ledgers_defer_to_the_judge() {
+    for turn in [
+        coordinator_turn(),
+        with_ledger(coordinator_turn(), Vec::new(), 0, 0),
+    ] {
+        let judge = FakeJudge::verdict("continue", 0.9, 0.9);
+        let response = decide(&turn, &judge);
+        assert_eq!(judge.calls(), 1);
+        assert!(
+            !response
+                .follow_up
+                .unwrap()
+                .correlation_id
+                .contains("ledger-")
+        );
+    }
+}
+
+#[test]
+fn a_ledger_delivered_with_evidence_ends_the_turn_without_a_judge() {
+    let judge = FakeJudge::verdict("continue", 0.99, 0.99);
+    let turn = with_ledger(
+        coordinator_turn(),
+        vec![
+            ledger_item("login", OutcomeState::Delivered, &["login e2e passed"]),
+            ledger_item("docs", OutcomeState::Delivered, &["docs/login.md written"]),
+        ],
+        0,
+        0,
+    );
+    let response = decide(&turn, &judge);
+    assert_eq!(judge.calls(), 0);
+    assert!(response.follow_up.is_none());
+    assert!(
+        response
+            .summary
+            .unwrap()
+            .contains("delivered with evidence")
+    );
+    // Delivered without evidence, or blocked items, are inconclusive: the judge decides.
+    for items in [
+        vec![ledger_item("login", OutcomeState::Delivered, &[])],
+        vec![
+            ledger_item("login", OutcomeState::Delivered, &["passed"]),
+            ledger_item("deploy", OutcomeState::Blocked, &[]),
+        ],
+    ] {
+        let judge = FakeJudge::verdict("complete", 0.95, 0.0);
+        let response = decide(&with_ledger(coordinator_turn(), items, 0, 0), &judge);
+        assert_eq!(judge.calls(), 1);
+        assert!(response.follow_up.is_none());
+    }
+}
+
+#[test]
+fn ledger_continuations_respect_the_chain_limits() {
+    let judge = FakeJudge::verdict("complete", 0.99, 0.0);
+    let items = || vec![ledger_item("login", OutcomeState::InProgress, &[])];
+    let first = decide(&with_ledger(coordinator_turn(), items(), 0, 0), &judge)
+        .follow_up
+        .unwrap();
+    let digest = first
+        .correlation_id
+        .splitn(3, ':')
+        .nth(2)
+        .unwrap()
+        .to_owned();
+    let objective = user(10, "Finish every lane", &["harness.delegate"]);
+    // The iteration cap stops the chain.
+    let config = GateConfig {
+        max_consecutive: 2,
+        ..GateConfig::default()
+    };
+    let capped = with_ledger(
+        request(
+            vec![
+                objective.clone(),
+                gate_turn(11, 1, "ledger-a", 3),
+                gate_turn(12, 2, "ledger-b", 3),
+            ],
+            "Still working.",
+        ),
+        items(),
+        0,
+        0,
+    );
+    let response = review(&config, PLUGIN, &capped, &judge);
+    assert!(response.follow_up.is_none());
+    assert!(response.note.unwrap().text.contains("max_consecutive = 2"));
+    // A continuation without tool calls stops it.
+    let idle = with_ledger(
+        request(
+            vec![objective.clone(), gate_turn(11, 1, &digest, 0)],
+            "Nothing to do.",
+        ),
+        items(),
+        0,
+        0,
+    );
+    assert!(decide(&idle, &judge).follow_up.is_none());
+    // The same actionable items after a continuation stop it; progress does not.
+    let repeated = with_ledger(
+        request(
+            vec![objective.clone(), gate_turn(11, 1, &digest, 4)],
+            "Working.",
+        ),
+        items(),
+        0,
+        0,
+    );
+    let response = decide(&repeated, &judge);
+    assert!(response.follow_up.is_none());
+    assert!(response.note.unwrap().text.contains("login"));
+    let progressed = with_ledger(
+        request(vec![objective, gate_turn(11, 1, &digest, 4)], "Working."),
+        vec![
+            ledger_item("login", OutcomeState::Delivered, &["ok"]),
+            ledger_item("docs", OutcomeState::NotStarted, &[]),
+        ],
+        0,
+        0,
+    );
+    let follow_up = decide(&progressed, &judge).follow_up.unwrap();
+    assert!(
+        follow_up
+            .correlation_id
+            .starts_with("continuation-gate:2:ledger-")
+    );
+    assert_eq!(judge.calls(), 0);
+}
+
+#[test]
+fn review_contexts_without_orchestration_still_decode() {
+    // A host that does not gather orchestration context omits the field.
+    let mut value = serde_json::to_value(coordinator_turn()).unwrap();
+    assert!(value["context"].get("orchestration").is_none());
+    value["context"]
+        .as_object_mut()
+        .unwrap()
+        .remove("orchestration");
+    let decoded: ReviewRequest = serde_json::from_value(value).unwrap();
+    assert!(decoded.context.orchestration.is_none());
 }
