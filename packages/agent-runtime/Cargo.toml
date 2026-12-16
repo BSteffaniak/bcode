@@ -19,15 +19,15 @@ bcode_xray = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-switchy = { workspace = true, features = [
-    "async-macros",
-    "async-time",
-    "async-tokio",
-    "time-std",
-] }
+switchy = { workspace = true, features = ["async-macros", "async-time", "time-std"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
+
+# Hosts drive the runtime on Tokio. A packaged plugin dylib linking it gets BMUX's
+# injected Switchy backend instead; enabling Tokio there would override it.
+[target.'cfg(not(bmux_plugin_dylib))'.dependencies]
+switchy = { workspace = true, features = ["async-tokio"] }
 
 [dev-dependencies]
 bcode_agent_profile = { workspace = true }
