@@ -23726,6 +23726,12 @@ fn provider_context_for_selection(
     configured_provider_context(config, Some(provider_plugin_id), model_id)
 }
 
+/// Resolve the provider context `config` gives a provider/model selection.
+///
+/// The configuration's own default selection is the context for its provider: the
+/// `[model]` settings, request values and authentication apply to every model of that
+/// provider, as the daemon's default context does for its own. Another provider resolves
+/// its best matching profile (exact model first), or no context.
 fn configured_provider_context(
     config: &bcode_config::BcodeConfig,
     provider_plugin_id: Option<&str>,
@@ -23734,6 +23740,21 @@ fn configured_provider_context(
     let Some(provider_plugin_id) = provider_plugin_id else {
         return bcode_model::ProviderRequestContext::default();
     };
+    // The caller's verified configuration alone, never this daemon's environment.
+    let default_selection = config.resolved_model_selection_with_environment(
+        &bcode_config::ConfigEnvironmentSnapshot::new(
+            std::collections::BTreeMap::new(),
+            std::path::PathBuf::from("."),
+        ),
+    );
+    if default_selection.provider_plugin_id.as_deref() == Some(provider_plugin_id) {
+        return bcode_provider_auth::resolve_provider_request_context(
+            bcode_provider_auth::ProviderRequestContextResolution {
+                config,
+                selection: default_selection,
+            },
+        );
+    }
     let mut profiles = config
         .model
         .profiles

@@ -290,6 +290,26 @@ fn fixture_state(
 }
 
 #[test]
+fn model_changes_within_the_default_provider_keep_its_configured_context() {
+    let mut config = bcode_config::BcodeConfig::default();
+    config.model.provider_plugin_id = Some(PROVIDER.into());
+    config.model.model_id = Some("default-model".into());
+    config
+        .model
+        .settings
+        .insert("base_url".into(), "https://example.invalid/v1".into());
+    // No profile names the provider: the [model] context is the only one configured.
+    let same = crate::configured_provider_context(&config, Some(PROVIDER), Some("other-model"));
+    assert_eq!(
+        same.settings.get("base_url").map(String::as_str),
+        Some("https://example.invalid/v1")
+    );
+    let other =
+        crate::configured_provider_context(&config, Some("bcode.other-provider"), Some("model"));
+    assert!(other.settings.is_empty());
+}
+
+#[test]
 fn oversized_account_sources_fail_explicitly_without_enumerating_candidates() {
     let config = bcode_config::BcodeConfig::default();
     let mut runtime = bcode_config::RuntimeAuthSubscriptions::default();
