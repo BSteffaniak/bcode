@@ -70,6 +70,9 @@ enum SkillCommand {
     },
     /// List loaded skills.
     List {
+        /// Show prompt eligibility and exclusions before ranking and byte limits.
+        #[arg(long)]
+        visibility: bool,
         /// Emit JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -131,7 +134,7 @@ async fn run(command: &SkillCommand) -> Result<(), CliError> {
     let store = SettingsStore::default();
     match command {
         SkillCommand::Check { json, strict } => check_skills(*json, *strict)?,
-        SkillCommand::List { json } => list_skills(*json)?,
+        SkillCommand::List { json, visibility } => list_skills(*json, *visibility)?,
         SkillCommand::Describe { skill_id, json } => describe_skill(skill_id, *json)?,
         SkillCommand::Active { session_id, json } => active_skills(*session_id, *json).await?,
         SkillCommand::Activate {
@@ -186,9 +189,10 @@ async fn run(command: &SkillCommand) -> Result<(), CliError> {
     Ok(())
 }
 
-fn skill_registry_from_config() -> Result<SkillRegistry, CliError> {
-    let config = bcode_config::load_config()?;
-    let roots = skill_source_roots_from_config(&config);
+fn skill_registry_from_config(
+    config: &bcode_config::BcodeConfig,
+) -> Result<SkillRegistry, CliError> {
+    let roots = skill_source_roots_from_config(config);
     let options = SkillRegistryOptions {
         max_skill_file_bytes: config.skills.max_skill_file_bytes.get(),
         max_context_bytes: config
@@ -201,8 +205,55 @@ fn skill_registry_from_config() -> Result<SkillRegistry, CliError> {
     Ok(SkillRegistry::discover(&roots, options)?)
 }
 
-fn list_skills(json: bool) -> Result<(), CliError> {
-    let list = skill_registry_from_config()?.list();
+#[derive(Serialize)]
+struct Visibility<'a> {
+    id: &'a str,
+    source: &'a str,
+    eligible: bool,
+    reasons: Vec<&'static str>,
+}
+
+fn list_skills(json: bool, visibility: bool) -> Result<(), CliError> {
+    let config = bcode_config::load_config()?;
+    let list = skill_registry_from_config(&config)?.list();
+    if visibility {
+        let options = bcode_skill::SkillPromptCatalogOptions {
+            sources: config.skills.prompt.sources.clone(),
+            ..Default::default()
+        };
+        let rows = list
+            .skills
+            .iter()
+            .map(|skill| {
+                let mut reasons = options.exclusion_reasons(skill).collect::<Vec<_>>();
+                if config.skills.prompt.catalog == bcode_config::SkillPromptCatalogMode::Off {
+                    reasons.push("catalog-off");
+                }
+                Visibility {
+                    id: skill.id.as_str(),
+                    source: &skill.source.label,
+                    eligible: reasons.is_empty(),
+                    reasons,
+                }
+            })
+            .collect::<Vec<_>>();
+        if json {
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        } else if rows.is_empty() {
+            println!("no skills loaded");
+        } else {
+            for row in rows {
+                let status = if row.eligible { "eligible" } else { "hidden" };
+                println!(
+                    "{}\t{status}\t{}\t{}",
+                    row.id,
+                    row.source,
+                    row.reasons.join(", ")
+                );
+            }
+        }
+        return Ok(());
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&list)?);
         return Ok(());
@@ -224,7 +275,7 @@ fn list_skills(json: bool) -> Result<(), CliError> {
 }
 
 fn describe_skill(skill_id: &str, json: bool) -> Result<(), CliError> {
-    let registry = skill_registry_from_config()?;
+    let registry = skill_registry_from_config(&bcode_config::load_config()?)?;
     let manifest = registry.describe(&skill_id.parse()?)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&manifest)?);
@@ -371,7 +422,8 @@ fn check_skills(json: bool, strict: bool) -> Result<(), CliError> {
     };
     let registry = SkillRegistry::discover(&roots, options)?;
     let list = registry.list();
-    let diagnostics = list.diagnostics;
+    let mut diagnostics = list.diagnostics;
+    diagnostics.extend(registry.allowlist_diagnostics(&config.skills.prompt));
     let report = SkillCheckReport {
         roots: roots
             .iter()

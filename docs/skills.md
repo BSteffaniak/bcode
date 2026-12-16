@@ -120,6 +120,8 @@ ids = [] # Or exact IDs, e.g. ["code-review"]
 
 The default (`advertise = "all"`) preserves existing visibility. This applies to the winning discovery source, including symlinked user-config roots, not to user-state, repository, or explicitly configured roots. Listing an ID never overrides `disable-model-invocation` or enables a disabled skill.
 
+Use `bcode skill list --visibility` (optionally `--json`) to see each loaded skill's prompt eligibility before ranking and byte limits. A hidden skill can have several reasons: `frontmatter`, `not-allowlisted`, or `catalog-off`. `bcode skill check` warns about allowlisted IDs that are missing, disabled, shadowed by another source, or blocked by frontmatter or catalog mode. An empty allowlist is valid.
+
 ### Skill catalog prompt configuration
 
 Bcode injects a compact skill catalog into dynamic system context by default. This catalog contains metadata only; full skill bodies are loaded only when a skill is invoked or explicitly read.

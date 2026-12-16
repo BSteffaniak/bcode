@@ -209,12 +209,26 @@ impl SkillPromptCatalogOptions {
     /// Whether a registry winner is eligible for ranking and prompt inclusion.
     #[must_use]
     pub fn advertises(&self, skill: &SkillSummary) -> bool {
-        !skill.disable_model_invocation
-            && (skill.source.kind != SkillSourceKind::User
-                || skill.source.label != USER_CONFIG_SOURCE
-                || self.sources.user_config.advertise == bcode_config::SkillAdvertiseMode::All
-                || self.sources.user_config.ids.contains(skill.id.as_str()))
+        self.exclusion_reasons(skill).next().is_none()
     }
+
+    /// Policy exclusions before ranking, catalog mode and byte limits.
+    pub fn exclusion_reasons(&self, skill: &SkillSummary) -> impl Iterator<Item = &'static str> {
+        let policy = &self.sources.user_config;
+        let excluded = is_user_config(skill)
+            && policy.advertise == bcode_config::SkillAdvertiseMode::Allowlist
+            && !policy.ids.contains(skill.id.as_str());
+        [
+            skill.disable_model_invocation.then_some("frontmatter"),
+            excluded.then_some("not-allowlisted"),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+fn is_user_config(skill: &SkillSummary) -> bool {
+    skill.source.kind == SkillSourceKind::User && skill.source.label == USER_CONFIG_SOURCE
 }
 
 /// Format a compact XML-style skill catalog for model prompt injection.
@@ -399,10 +413,11 @@ impl SkillRegistry {
             )
             .into());
         }
-        parse_skill_file(
+        parse_skill_file_with_fallback(
             &entry.path,
             &entry.summary.source,
             self.options.max_skill_file_bytes,
+            Some(entry.summary.id.as_str()),
         )
     }
 
@@ -532,6 +547,42 @@ impl SkillRegistry {
                 Some(&skill_file),
             )),
         }
+    }
+
+    /// Explain ineffective user-config allowlist entries for this registry.
+    #[must_use]
+    pub fn allowlist_diagnostics(
+        &self,
+        prompt: &bcode_config::SkillPromptConfig,
+    ) -> Vec<SkillDiagnostic> {
+        let policy = &prompt.sources.user_config;
+        if policy.advertise != bcode_config::SkillAdvertiseMode::Allowlist {
+            return Vec::new();
+        }
+        policy
+            .ids
+            .iter()
+            .filter_map(|id| {
+                let key = SkillId::new(id.clone());
+                let reason = match self.summary(&key) {
+                    _ if self.options.disabled_ids.contains(&key) => "disabled",
+                    None => "not discovered",
+                    Some(skill) if !is_user_config(skill) => "winning source is not user-config",
+                    Some(skill) if skill.disable_model_invocation => {
+                        "disable-model-invocation in frontmatter"
+                    }
+                    Some(_) if prompt.catalog == bcode_config::SkillPromptCatalogMode::Off => {
+                        "catalog off"
+                    }
+                    Some(_) => return None,
+                };
+                Some(diagnostic(
+                    SkillDiagnosticSeverity::Warning,
+                    format!("user-config allowlist entry {id:?}: {reason}"),
+                    None,
+                ))
+            })
+            .collect()
     }
 
     /// Insert a plugin-provided skill summary.
@@ -1519,6 +1570,11 @@ mod tests {
         assert!(format_skill_catalog_for_prompt(&list, &options).contains("<id>manual</id>"));
         options.sources =
             toml::from_str("[user_config]\nadvertise = 'allowlist'\nids = []").unwrap();
+        let hidden = registry.summary(&SkillId::new("hidden")).unwrap();
+        assert_eq!(
+            options.exclusion_reasons(hidden).collect::<Vec<_>>(),
+            ["frontmatter", "not-allowlisted"]
+        );
         let output = format_skill_catalog_for_prompt(&list, &options);
         assert!(!output.contains("manual"));
         assert!(output.contains("<id>duplicate</id>"));
@@ -1536,6 +1592,40 @@ mod tests {
         let output = format_skill_catalog_for_prompt(&list, &options);
         assert!(output.contains("<id>manual</id>"));
         assert!(!output.contains("hidden"));
+        options
+            .sources
+            .user_config
+            .ids
+            .extend(["duplicate".into(), "unknown".into()]);
+        let prompt = bcode_config::SkillPromptConfig {
+            sources: options.sources,
+            ..Default::default()
+        };
+        let warnings = registry.allowlist_diagnostics(&prompt);
+        assert_eq!(warnings.len(), 3);
+        assert!(warnings[0].message.contains("winning source"));
+        assert!(warnings[1].message.contains("frontmatter"));
+        assert!(warnings[2].message.contains("not discovered"));
+    }
+
+    #[test]
+    fn describe_preserves_directory_id() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("lanes");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "---\nname: Lanes\n---\nInstructions").unwrap();
+        let registry = SkillRegistry::discover(
+            &[SkillSourceRoot::new(
+                root.path().to_owned(),
+                SkillSourceKind::User,
+                USER_CONFIG_SOURCE,
+                30,
+            )],
+            SkillRegistryOptions::default(),
+        )
+        .unwrap();
+        let id = SkillId::new("lanes");
+        assert_eq!(registry.describe(&id).unwrap().summary.id, id);
     }
 
     #[test]
