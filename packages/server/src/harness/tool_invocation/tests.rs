@@ -1006,21 +1006,28 @@ async fn covered_fixture_with_agents() -> Fixture {
     (root, state, ManagedCaller::Client(client), call)
 }
 
+/// Every catalog tool name, following `next` across pages as harness bridges do.
 async fn catalog_tool_names(bridge: &mut ManagedToolBridge) -> BTreeSet<String> {
-    let outcome = bridge
-        .handle(request(ManagedToolOperation::Catalog {
-            after: None,
-            limit: 64,
-        }))
-        .await
-        .unwrap();
-    let ManagedToolOutcome::Catalog { tools, .. } = outcome else {
-        panic!("expected catalog outcome, got {outcome:?}");
-    };
-    tools
-        .into_iter()
-        .filter_map(|value| value.get("name")?.as_str().map(ToOwned::to_owned))
-        .collect()
+    let mut names = BTreeSet::new();
+    let mut after = None;
+    loop {
+        let outcome = bridge
+            .handle(request(ManagedToolOperation::Catalog { after, limit: 64 }))
+            .await
+            .unwrap();
+        let ManagedToolOutcome::Catalog { tools, next } = outcome else {
+            panic!("expected catalog outcome, got {outcome:?}");
+        };
+        names.extend(
+            tools
+                .into_iter()
+                .filter_map(|value| value.get("name")?.as_str().map(ToOwned::to_owned)),
+        );
+        if next.is_none() {
+            return names;
+        }
+        after = next;
+    }
 }
 
 fn clone_call(call: &ManagedSessionCall) -> ManagedSessionCall {
