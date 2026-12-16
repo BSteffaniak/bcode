@@ -1,5 +1,7 @@
 //! TUI app state.
 
+mod monitor;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -288,6 +290,7 @@ pub struct BmuxApp {
     child_activity_error: Option<String>,
     child_panel: ChildPanelPresentation,
     child_panel_selected: usize,
+    monitor: monitor::MonitorState,
     child_summaries: Vec<bcode_session_models::SessionSummary>,
     child_expanded: BTreeSet<bcode_session_view::navigation::SessionNavigationKey>,
     child_pages: BTreeMap<SessionId, bcode_session_models::SessionActivityPage>,
@@ -500,6 +503,7 @@ impl BmuxApp {
             child_activity_error: None,
             child_panel: ChildPanelPresentation::Hidden,
             child_panel_selected: 0,
+            monitor: monitor::MonitorState::default(),
             child_summaries: Vec::new(),
             child_expanded: BTreeSet::new(),
             child_pages: BTreeMap::new(),
@@ -1388,36 +1392,6 @@ impl BmuxApp {
             .retain(|id, _| self.child_summaries.iter().any(|summary| summary.id == *id));
     }
 
-    fn monitor_tree(&self) -> bcode_session_view::navigation::SessionTreeProjection {
-        bcode_session_view::navigation::project_session_tree(
-            &self.child_summaries,
-            &self.child_expanded,
-            None,
-            self.child_summaries.len(),
-        )
-    }
-
-    /// Selected child identity for ordinary application-boundary opening.
-    #[must_use]
-    pub fn selected_monitor_session(&self) -> Option<SessionId> {
-        let tree = self.monitor_tree();
-        tree.rows
-            .get(self.child_panel_selected)
-            .map(|row| self.child_summaries[row.source_index].id)
-    }
-
-    /// Move within loaded semantic rows; preview paging follows selection.
-    pub fn move_monitor_selection(&mut self, down: bool) {
-        let count = self.monitor_tree().rows.len();
-        self.child_panel_selected = if down {
-            self.child_panel_selected
-                .saturating_add(1)
-                .min(count.saturating_sub(1))
-        } else {
-            self.child_panel_selected.saturating_sub(1)
-        };
-    }
-
     /// Expand selected coordinator and request only its direct-child frontier.
     pub fn expand_monitor_selected(&mut self) -> Option<SessionId> {
         let session_id = self.selected_monitor_session()?;
@@ -1438,7 +1412,11 @@ impl BmuxApp {
     /// Selected branch continuation, or the attached root's continuation.
     #[must_use]
     pub fn monitor_next_page(&self) -> Option<(SessionId, SessionId)> {
-        let parent_id = self.selected_monitor_session().or(self.session_id)?;
+        self.monitor_continuation(self.selected_monitor_session())
+    }
+
+    fn monitor_continuation(&self, selected: Option<SessionId>) -> Option<(SessionId, SessionId)> {
+        let parent_id = selected.or(self.session_id)?;
         self.child_cursors
             .get(&parent_id)
             .copied()
@@ -1455,32 +1433,12 @@ impl BmuxApp {
             })
     }
 
-    /// Return the focused selection row within the bounded visible preview.
-    #[must_use]
-    pub fn monitor_selected_preview_row(&self) -> usize {
-        self.child_panel_selected.min(4).saturating_add(1)
-    }
-
-    /// Select a loaded row by stable identity without opening its session.
-    pub fn select_monitor_session(&mut self, session_id: SessionId) {
-        if let Some(index) = self
-            .monitor_tree()
-            .rows
-            .iter()
-            .position(|row| self.child_summaries[row.source_index].id == session_id)
-        {
-            self.child_panel_selected = index;
-            self.open_child_panel();
-        }
-    }
-
     /// Loaded known-descendant activity for monitor chrome, never complete subtree totals.
     #[must_use]
     pub fn monitor_context(&self) -> super::monitor_presentation::MonitorContext {
         use super::monitor_presentation::{MonitorContext, MonitorDescendantBadge};
-        let observations = bcode_session_view::child_attention::newest_observations(
-            self.child_activity.iter().chain(self.child_pages.values()),
-        );
+        let tree = self.monitor_tree();
+        let observations = &tree.observations;
         let parents: BTreeMap<_, _> = self
             .child_summaries
             .iter()
@@ -1505,8 +1463,7 @@ impl BmuxApp {
                 badge.active += usize::from(
                     bcode_session_view::child_activity::has_active_evidence(activity),
                 );
-                badge.attention +=
-                    usize::from(bcode_session_view::child_attention::attention_rank(activity) <= 1);
+                badge.attention += usize::from(tree.needs_attention(activity.session_id));
                 parent = *next_parent;
             }
         }
@@ -1515,7 +1472,10 @@ impl BmuxApp {
             searching: self.monitor_searching(),
             current_session: self.session_id,
             descendant_badges: badges,
-            waiting: self.attention.sessions(),
+            groups: tree.groups(),
+            tree: self.monitor.tree,
+            filter: self.monitor_filter().to_owned(),
+            waiting: tree.waiting,
         }
     }
 
@@ -1524,17 +1484,15 @@ impl BmuxApp {
     pub fn monitor_presentation(&self) -> super::monitor_presentation::MonitorPresentation {
         use super::monitor_presentation::{MonitorPresentation, MonitorRow};
         let tree = self.monitor_tree();
-        let observations = bcode_session_view::child_attention::newest_observations(
-            self.child_activity.iter().chain(self.child_pages.values()),
-        );
+        let observations = &tree.observations;
         let now = super::time_format::unix_time_millis(std::time::SystemTime::now());
-        let start = self.child_panel_selected.saturating_sub(4);
+        let start = tree.start;
         let rows: Vec<_> = tree
             .rows
             .iter()
             .enumerate()
             .skip(start)
-            .take(8)
+            .take(monitor::PREVIEW)
             .map(|(index, row)| {
                 let summary = &self.child_summaries[row.source_index];
                 let observation = observations.get(&summary.id);
@@ -1571,45 +1529,29 @@ impl BmuxApp {
                     evidence: observation.and_then(|(activity, _)| activity.evidence.clone()),
                     age: observation.map_or_else(
                         || "unobserved".to_owned(),
-                        |(_, observed)| {
-                            bcode_session_view::child_attention::observation_age_label(
-                                *observed, now,
-                            )
-                        },
+                        |(_, observed)| monitor::age_label(*observed, now),
                     ),
                 }
             })
             .collect();
-        let selected = self
-            .child_panel_selected
+        let selected = tree
+            .selected
             .checked_sub(start)
             .filter(|index| *index < rows.len());
+        let selected_id = selected.map(|index| rows[index].session_id);
         MonitorPresentation {
             parent_title: self.session_title().unwrap_or("Session").to_owned(),
-            overview: self.child_activity.as_ref().map_or_else(
-                || "Attention unknown · descendants unscanned".to_owned(),
-                |root| {
-                    bcode_session_view::child_attention::overview_label(
-                        root,
-                        self.child_activity.iter().chain(self.child_pages.values()),
-                    )
-                },
-            ),
+            overview: tree.overview(self.session_id),
             freshness: self.child_activity.as_ref().map_or_else(
                 || "unobserved".to_owned(),
-                |page| {
-                    bcode_session_view::child_attention::observation_age_label(
-                        page.observed_at_ms,
-                        now,
-                    )
-                },
+                |page| monitor::age_label(page.observed_at_ms, now),
             ),
             details: selected.and_then(|index| rows.get(index)).cloned(),
             selected,
             rows,
             coverage: self.child_activity.as_ref().map(|page| page.coverage),
             error: self.child_activity_error.clone(),
-            load_more: self.monitor_next_page().is_some(),
+            load_more: self.monitor_continuation(selected_id).is_some(),
             footer: self.child_panel_focus_hint(),
         }
     }
@@ -1620,21 +1562,11 @@ impl BmuxApp {
         if !self.child_panel_open() {
             return Vec::new();
         }
-        let overview = self.child_activity.as_ref().map_or_else(
-            || "Attention unknown · descendants unscanned".to_owned(),
-            |root| {
-                bcode_session_view::child_attention::overview_label(
-                    root,
-                    self.child_activity.iter().chain(self.child_pages.values()),
-                )
-            },
-        );
-        let mut rows = vec![format!("{overview} · {}", self.child_panel_focus_hint())];
         let tree = self.monitor_tree();
-        let start = self.child_panel_selected.saturating_sub(4);
-        let observations = bcode_session_view::child_attention::newest_observations(
-            self.child_activity.iter().chain(self.child_pages.values()),
-        );
+        let overview = tree.overview(self.session_id);
+        let mut rows = vec![format!("{overview} · {}", self.child_panel_focus_hint())];
+        let start = tree.start;
+        let observations = &tree.observations;
         let now_ms = u64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1642,10 +1574,16 @@ impl BmuxApp {
                 .as_millis(),
         )
         .unwrap_or(u64::MAX);
-        for (index, row) in tree.rows.iter().enumerate().skip(start).take(8) {
+        for (index, row) in tree
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(monitor::PREVIEW)
+        {
             let summary = &self.child_summaries[row.source_index];
             let evidence = observations.get(&summary.id).map_or_else(
-                || "unknown · unscanned".to_owned(),
+                || "Activity unavailable · unscanned".to_owned(),
                 |(activity, observed)| {
                     let operation = activity
                         .evidence
@@ -1662,16 +1600,14 @@ impl BmuxApp {
                     });
                     format!(
                         "{}{}{} · {}",
-                        bcode_session_view::child_activity::activity_evidence_label(activity),
+                        monitor::evidence_label(activity),
                         operation,
                         if nested > 0 {
                             format!(" · {nested} known active descendants")
                         } else {
                             String::new()
                         },
-                        bcode_session_view::child_attention::observation_age_label(
-                            *observed, now_ms
-                        )
+                        monitor::age_label(*observed, now_ms)
                     )
                 },
             );
@@ -1682,22 +1618,15 @@ impl BmuxApp {
             };
             rows.push(format!(
                 "{}{depth}{} · {evidence}",
-                if index == self.child_panel_selected {
-                    "› "
-                } else {
-                    "  "
-                },
+                if index == tree.selected { "› " } else { "  " },
                 summary.display_title()
             ));
         }
         if let Some(page) = &self.child_activity {
             rows.push(format!(
                 "own: {} · {} · descendants partial · acceptance unavailable",
-                bcode_session_view::child_activity::activity_evidence_label(&page.own),
-                bcode_session_view::child_attention::observation_age_label(
-                    page.observed_at_ms,
-                    now_ms
-                )
+                monitor::evidence_label(&page.own),
+                monitor::age_label(page.observed_at_ms, now_ms)
             ));
             rows.extend(page.issues.iter().take(2).cloned());
         }

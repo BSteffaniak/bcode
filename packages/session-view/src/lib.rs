@@ -21,6 +21,7 @@ pub mod external_projection;
 mod external_reducer;
 #[cfg(feature = "client")]
 pub mod follow;
+pub mod monitor;
 pub mod navigation;
 pub mod pages;
 pub mod presentation;

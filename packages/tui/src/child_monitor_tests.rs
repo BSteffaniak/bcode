@@ -1,4 +1,6 @@
 //! Behavioral monitor regressions.
+#[path = "monitor_projection_tests.rs"]
+mod projection;
 use super::*;
 use bcode_session_models::{
     SessionActivity, SessionActivityCoverage, SessionActivityPage, SessionActivityState,
@@ -17,6 +19,7 @@ fn monitor_expands_idle_coordinator_and_preserves_transcript() {
     grandchild.name = Some("running grandchild".to_owned());
     grandchild.explicit_name.clone_from(&grandchild.name);
     let mut app = BmuxApp::new_with_history(Some(root), &[], &[]);
+    app.monitor_toggle_tree();
     app.apply_monitor_children(
         root,
         &SessionChildPage {
@@ -167,6 +170,7 @@ fn canonical_child_relationship_is_projected_once_without_parent_transcript_copy
 fn monitor_cache_evicts_and_reload_has_no_total_descendant_limit() {
     let root = SessionId::new();
     let mut app = BmuxApp::new_with_history(Some(root), &[], &[]);
+    app.monitor_toggle_tree();
     let mut first = None;
     for _ in 0..6 {
         let children: Vec<_> = (0..64)
@@ -433,6 +437,7 @@ fn monitor_refresh_updates_attention_without_retargeting_selection() {
     let mut second = session_summary(SessionId::new());
     second.parent_id = Some(root);
     let mut app = BmuxApp::new_with_history(Some(root), &[], &[]);
+    app.monitor_toggle_tree();
     let mut children = SessionChildPage {
         children: vec![first.clone(), second.clone()],
         next_after: None,
@@ -516,6 +521,7 @@ fn monitor_typed_details_keep_own_counts_separate_from_descendant_activity() {
     coordinator.parent_id = Some(root);
     let grandchild = SessionId::new();
     let mut app = BmuxApp::new_with_history(Some(root), &[], &[]);
+    app.monitor_toggle_tree();
     app.apply_monitor_children(
         root,
         &SessionChildPage {
@@ -765,6 +771,7 @@ fn monitor_rows_with_pending_inbox_items_carry_a_needs_you_badge() {
     child.name = Some("blocked worker".to_owned());
     child.explicit_name.clone_from(&child.name);
     let mut app = BmuxApp::new_with_history(Some(root), &[], &[]);
+    app.monitor_toggle_tree();
     app.apply_monitor_children(
         root,
         &SessionChildPage {

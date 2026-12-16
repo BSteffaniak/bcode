@@ -551,6 +551,7 @@ async fn monitor_mouse_row_selects_and_chevron_expands_without_opening_session()
             issues: vec![],
         },
     );
+    model.chat.app.monitor_toggle_tree();
     model.chat.app.open_child_panel();
     let area = bmux_tui::geometry::Rect::new(0, 0, 80, 24);
     let mut buffer = bmux_tui::buffer::Buffer::empty(area);

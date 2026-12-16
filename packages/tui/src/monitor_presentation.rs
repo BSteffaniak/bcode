@@ -254,6 +254,12 @@ pub struct MonitorContext {
     pub pinned: bool,
     /// Keyboard and paste input edit the monitor filter.
     pub searching: bool,
+    /// Preview row offsets before which to insert headers, including collapsed groups.
+    pub groups: Vec<(usize, String)>,
+    /// Show relationship connectors and expansion controls instead of activity groups.
+    pub tree: bool,
+    /// Current local filter; empty includes all loaded sessions.
+    pub filter: String,
     /// Attached session marked as the current parent/root.
     pub current_session: Option<SessionId>,
     /// Bounded known-descendant badges; never complete subtree totals.
@@ -634,7 +640,7 @@ fn session_window(
             }
             entries.push(SelectableListItem::multiline(
                 format!("child-monitor:{}", row.session_id),
-                row_lines(row, context, width, theme),
+                row_lines(row, context, width, theme, context.tree),
             ));
         }
     }
