@@ -31,6 +31,8 @@ and no default external instance is configured. Bcode-child-only options:
 * `permissions`: `inherit` (default), `agent_profile` or `always_ask`. See below.
 * `cancel_with_turn` (default `false`): whether interrupting the delegating turn interrupts the
   child.
+* `notify_parent` (default `true`): whether this session receives
+  [outcome notifications](#outcome-notifications) for the child.
 
 Children run on the parent's provider, model and credential context unless `model` overrides the
 model. That context comes from a client attached to the parent when one is; a parent with no
@@ -171,6 +173,38 @@ runtime, an automatic resubmission would add an unobserved user turn to the chil
 credential problem rarely clears within a short backoff. Spawning itself still retries
 reconcilable creation and admission failures with the identical request.
 
+## Outcome notifications
+
+When a delegated child's turn settles, fails, is interrupted, or starts waiting on the user, the
+parent receives a [session notification](orchestration-runtime.md#1-session-notifications), so a
+coordinator learns about finished lanes while it integrates or reviews instead of only inside
+`harness.wait`. `harness.wait` keeps its contract; a child that a wait returns is also reported
+by a notification.
+
+* **Detection and authority are host-owned.** After a child's settlement is persisted, and when
+  a child's turn registers a permission request or question routed to the parent, the host reads
+  the child's retained delegation intent and its canonical parent link; both must name the same
+  parent, and the intent must not opt out. Notifications go to that parent only. Nothing in a
+  plugin's answer names a target session.
+* **Wording is plugin-owned.** The host asks the plugin that delegated the child (the intent's
+  producer) to compose the message through `bcode.child-outcome-notifier/v1`
+  (`bcode_plugin_sdk::child_outcome`), passing the outcome and a bounded child summary whose
+  latest result is cut to 1 KiB. The plugin may decline. The harness plugin writes a short update
+  framed as an automatic message from Bcode: child ID and title, the failure or the pending
+  request when there is one, a single-line preview of at most 600 bytes of the latest result
+  (marked as untrusted child output), and a pointer to `harness.result`. Disabling the plugin
+  disables its notifications.
+* **Once per outcome.** The idempotency key is the child, its turn and the outcome, so a
+  recovered or handed-off settlement is not reported twice. Waiting on the user is reported once
+  per child turn, at its first routed request. A settled child that already has more input
+  pending is not reported; its next turn is.
+* **Opt-out.** `notify_parent: false` is retained in the delegation intent. Only the opt-out is
+  stored, and a child that records one requires the read-incompatible storage feature
+  `delegation_notify_opt_out`, because earlier builds reject the field.
+
+The settled-turn observer contract does not carry these: an interrupted turn's observers are
+cancelled before they may request application work, and waiting on the user is not a settlement.
+
 ## Results
 
 Summaries are bounded and non-mutating. They read observed activity, the child's first canonical
@@ -198,6 +232,8 @@ publish no directory.
 ## Persistence
 
 Event schema 60 and writer epoch 29 retain the delegation intent in
-`child_session_created.spawning.delegation` and admit the `always_ask` turn permission mode.
+`child_session_created.spawning.delegation` and admit the `always_ask` turn permission mode. An
+intent's `notify_parent: false` uses the `delegation_notify_opt_out` storage feature; intents
+without the field mean `true` and need no feature.
 Historical classification and upgrades are owned by session migration; see
 [session persistence](session-persistence-architecture.md).

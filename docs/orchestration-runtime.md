@@ -37,7 +37,11 @@ Delivery:
   the execution context of the session's latest turn.
 * A steering notification whose target turn ended before activation is
   re-accepted as a follow-up instead of remaining blocked as
-  `steering_target_unavailable`.
+  `steering_target_unavailable`: when the turn ends without being cancelled, and
+  when queue discovery finds it after the turn is gone (for example after a
+  daemon restart). Notification steering for a cancelled turn is cancelled with
+  it, like user steering; whoever cancelled the turn decides what runs next.
+  User steering keeps its existing behavior.
 * Notifications are user-role messages framed as automatic messages from
   Bcode, attributed by `TurnOrigin` to the producer. They never use the system
   role, which providers hoist into the cached system prefix.
@@ -50,11 +54,15 @@ Delivery:
 Producers:
 
 * **Child outcomes.** When a delegated child's turn settles, fails, is
-  interrupted, or starts waiting on the user, the harness plugin's settled-turn
-  observer may ask the host to notify the parent. The host verifies the
-  durable delegation link and delivers to the parent, never to an arbitrary
-  session named in the payload. Children created with `notify_parent: false`
-  are not reported.
+  interrupted, or starts waiting on the user, the host verifies the durable
+  delegation link and asks the plugin that delegated the child to word a
+  notification (`bcode.child-outcome-notifier/v1`); the plugin may decline. The
+  host delivers it to the verified parent, never to a session named by a
+  plugin. Children created with `notify_parent: false` are not reported.
+  Detection is host-side rather than a settled-turn observer because an
+  interrupted turn's observers are cancelled before they may request
+  application work, and waiting on the user is not a settlement. See
+  [native delegation](native-delegation.md#outcome-notifications).
 * **Background commands** (section 2).
 * **Dispatcher events** (section 3).
 
