@@ -517,6 +517,9 @@ fn rendered_text(buffer: &Buffer) -> String {
 #[path = "child_monitor_tests.rs"]
 mod child_monitor_tests;
 
+#[path = "monitor_stress_tests.rs"]
+mod monitor_stress_tests;
+
 fn session_summary(session_id: SessionId) -> SessionSummary {
     SessionSummary {
         origin: None,
