@@ -13,6 +13,7 @@
 mod band;
 mod geometry;
 mod ids;
+pub mod plugin;
 mod settings;
 mod tier;
 mod view_state;
