@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bcode_atlas_models::{DataTier, DetailBand};
+use bcode_atlas_models::{DataTier, DetailBand, NodeId};
 use bcode_session_models::{
     ProjectionWindowAnchor, ProjectionWindowDirection, ProjectionWindowLimits,
     ProjectionWindowRequest, ProjectionWindowTarget, SessionActivityQuery, SessionActivityScope,
@@ -267,6 +267,9 @@ enum Retry {
 }
 
 /// Turns tier plans into bounded subscriptions and requests.
+/// Sessions glanced again, at most, after one catalog change without a delta.
+const MAX_REVALIDATED_SESSIONS: usize = 512;
+
 #[derive(Debug)]
 pub struct Coordinator {
     config: CoordinatorConfig,
@@ -283,6 +286,11 @@ pub struct Coordinator {
     milestones_in_flight: BTreeMap<SessionId, usize>,
     glance_in_flight: BTreeSet<SessionId>,
     glance_read_at: BTreeMap<SessionId, u64>,
+    /// The revision of a catalog change that arrived without a delta, until the planned
+    /// sessions are queued to be glanced again.
+    revalidate_pending: Option<u64>,
+    /// Planned sessions still to glance again after a change without a delta.
+    revalidate: BTreeSet<SessionId>,
     retry_at: BTreeMap<(Retry, Option<SessionId>), u64>,
     now_ms: u64,
 }
@@ -306,6 +314,8 @@ impl Coordinator {
             milestones_in_flight: BTreeMap::new(),
             glance_in_flight: BTreeSet::new(),
             glance_read_at: BTreeMap::new(),
+            revalidate_pending: None,
+            revalidate: BTreeSet::new(),
             retry_at: BTreeMap::new(),
             now_ms: 0,
         }
@@ -688,6 +698,28 @@ impl Coordinator {
         };
         let now = self.now_ms;
         let refresh = self.config.glance_refresh_ms;
+        if self.revalidate_pending.take().is_some() {
+            // The re-read first page cannot tell whether a session on a later page left the
+            // catalog: glance every planned session (visible or granted more than the
+            // catalog) again, whatever its tier, and absent ones are removed.
+            let planned = plan.nodes.keys().filter_map(NodeId::session_id);
+            for id in planned {
+                if self.revalidate.len() >= MAX_REVALIDATED_SESSIONS {
+                    break;
+                }
+                self.revalidate.insert(id);
+            }
+        }
+        let revalidated: Vec<SessionId> = self
+            .revalidate
+            .iter()
+            .copied()
+            .filter(|id| !self.glance_in_flight.contains(id))
+            .filter(|id| self.ready(Retry::Glance, Some(*id)))
+            .collect();
+        for id in &revalidated {
+            self.revalidate.remove(id);
+        }
         let due: Vec<SessionId> = plan
             .nodes
             .iter()
@@ -702,6 +734,8 @@ impl Coordinator {
                     .get(id)
                     .is_none_or(|at| now.saturating_sub(*at) >= refresh)
             })
+            .filter(|id| !revalidated.contains(id))
+            .chain(revalidated.iter().copied())
             .collect();
         for chunk in due.chunks(batch.max(1)) {
             self.glance_in_flight.extend(chunk.iter().copied());
@@ -745,6 +779,9 @@ impl Coordinator {
             }
             Completion::CatalogChange(result) => {
                 if let Ok(change) = result {
+                    if change.changed.is_none() && self.capabilities.glance_batch.is_some() {
+                        self.revalidate_pending = Some(change.revision);
+                    }
                     step.updates.push(WorldUpdate::CatalogChanged {
                         revision: change.revision,
                         changed: change.changed,
@@ -1100,6 +1137,75 @@ mod tests {
             step.commands
         );
         assert!(step.commands.contains(&Command::NextCatalogChange));
+    }
+
+    #[test]
+    fn a_change_without_a_delta_glances_every_planned_session_again() {
+        let mut coordinator = Coordinator::new(
+            CoordinatorConfig::new(SessionDiscoveryScope::AllWorkingDirectories),
+            SourceCapabilities {
+                glance_batch: Some(2),
+                ..SourceCapabilities::CURRENT_DAEMON
+            },
+        );
+        // Drawn sessions on later catalog pages, at tiers that are never glanced otherwise.
+        let plan = plan_with(
+            &[
+                (1, DataTier::Catalog),
+                (2, DataTier::Catalog),
+                (3, DataTier::Catalog),
+            ],
+            &[],
+        );
+        let glanced = |commands: &[Command]| -> Vec<SessionId> {
+            commands
+                .iter()
+                .filter_map(|command| match command {
+                    Command::GlanceBatch { sessions } => Some(sessions.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+        let graph = WorldGraph::default();
+        assert_eq!(
+            glanced(&coordinator.reconcile(&plan, &graph, false, 0)),
+            Vec::<SessionId>::new()
+        );
+        let _ = coordinator.complete(
+            Completion::CatalogChange(Ok(CatalogChange {
+                revision: 4,
+                changed: None,
+                removed: Vec::new(),
+            })),
+            1,
+        );
+        let commands = coordinator.reconcile(&plan, &graph, false, 2);
+        let mut sessions = glanced(&commands);
+        sessions.sort();
+        assert_eq!(sessions, vec![id(1), id(2), id(3)]);
+        // Batches stay within the source's limit, and a revalidation is done once.
+        assert!(commands.iter().all(|command| match command {
+            Command::GlanceBatch { sessions } => sessions.len() <= 2,
+            _ => true,
+        }));
+        assert_eq!(
+            glanced(&coordinator.reconcile(&plan, &graph, false, 3)),
+            Vec::<SessionId>::new()
+        );
+        // A change with a delta names what changed: nothing is glanced again.
+        let _ = coordinator.complete(
+            Completion::CatalogChange(Ok(CatalogChange {
+                revision: 5,
+                changed: Some(vec![id(9)]),
+                removed: Vec::new(),
+            })),
+            4,
+        );
+        assert_eq!(
+            glanced(&coordinator.reconcile(&plan, &graph, false, 5)),
+            Vec::<SessionId>::new()
+        );
     }
 
     #[test]
