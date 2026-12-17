@@ -69,12 +69,12 @@ fn activity_groups_keep_concurrent_facts_and_collapsed_counts() {
     assert_eq!(
         context.groups,
         vec![
-            (0, "v Attention (1)".to_owned()),
-            (1, "v Running (2)".to_owned()),
-            (3, "v Queued (1)".to_owned()),
-            (4, "v Failed / interrupted (2)".to_owned()),
-            (6, "> Idle (1)".to_owned()),
-            (6, "> Unavailable (1)".to_owned()),
+            (0, "v 1 Attention (1)".to_owned()),
+            (1, "v 2 Running (2)".to_owned()),
+            (3, "v 3 Queued (1)".to_owned()),
+            (4, "v 4 Failed / interrupted (2)".to_owned()),
+            (6, "> 5 Idle (1)".to_owned()),
+            (6, "> 6 Unavailable (1)".to_owned()),
         ]
     );
     let view = app.monitor_presentation();
@@ -110,7 +110,7 @@ fn scrolling_reorders_by_identity_and_filters_without_losing_the_anchor() {
     assert_eq!(app.selected_monitor_session(), Some(selected));
     assert_eq!(
         app.monitor_context().groups,
-        [(0, "v Running (18)".to_owned())]
+        [(0, "v 1 Running (18)".to_owned())]
     );
     assert_eq!(
         app.monitor_presentation().details.unwrap().session_id,
@@ -169,4 +169,86 @@ fn attention_reveals_loaded_work_below_a_collapsed_tree_branch() {
     app.monitor_next_attention();
     assert_eq!(app.selected_monitor_session(), Some(id));
     assert_eq!(app.monitor_presentation().details.unwrap().depth, 1);
+}
+
+#[test]
+fn clipped_activity_headings_keep_shortcuts_and_hits_across_preview_scroll() {
+    use crate::monitor_presentation::{MonitorAction, MonitorStyles, paint_with_context};
+    use bmux_tui::paint::PaintCx;
+
+    let mut states = vec![vec![Running]; 18];
+    states.extend([vec![InputWait], vec![Idle], vec![Unknown]]);
+    let (mut app, page) = fixture(&states);
+    let theme = render::TuiTheme::for_app(&app);
+    let styles = MonitorStyles {
+        text: theme.text,
+        muted: theme.muted,
+        border: theme.border,
+        focused: theme.focused,
+        raised: theme.raised,
+        selection: theme.selection,
+        info: theme.info,
+        warning: theme.warning,
+        error: theme.error,
+    };
+    for height in [6, 12, 6] {
+        let area = Rect::new(0, 0, 22, height);
+        let mut buffer = Buffer::empty(area);
+        let hits = paint_with_context(
+            &app.monitor_presentation(),
+            &app.monitor_context(),
+            area,
+            true,
+            styles,
+            &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+        );
+        let selected = app.selected_monitor_session().unwrap();
+        assert!(
+            hits.iter()
+                .any(|hit| hit.action == MonitorAction::Select(selected))
+        );
+        for (index, label) in [(2, "> 3 Idle"), (3, "> 4 Unavailable")] {
+            let hit = hits
+                .iter()
+                .find(|hit| hit.action == MonitorAction::Group(index))
+                .unwrap();
+            let line = buffer.row_symbols(hit.rect.y).unwrap();
+            assert!(line.contains(label), "{line}");
+        }
+        for _ in 0..6 {
+            app.move_monitor_selection(true);
+        }
+    }
+    app.monitor_toggle_group(3);
+    assert!(
+        app.monitor_presentation()
+            .rows
+            .iter()
+            .any(|row| row.session_id == page.descendants[20].session_id)
+    );
+    app.monitor_toggle_group(2);
+    assert!(
+        app.monitor_presentation()
+            .rows
+            .iter()
+            .any(|row| row.session_id == page.descendants[19].session_id)
+    );
+}
+
+#[test]
+fn all_collapsed_groups_can_reveal_a_session_without_a_cursor() {
+    let (mut app, page) = fixture(&[vec![Idle], vec![Unknown]]);
+    assert_eq!(app.selected_monitor_session(), None);
+    app.monitor_toggle_group(1);
+    assert_eq!(
+        app.selected_monitor_session(),
+        Some(page.descendants[1].session_id)
+    );
+    app.monitor_toggle_group(1);
+    assert_eq!(app.selected_monitor_session(), None);
+    app.monitor_toggle_group(0);
+    assert_eq!(
+        app.selected_monitor_session(),
+        Some(page.descendants[0].session_id)
+    );
 }

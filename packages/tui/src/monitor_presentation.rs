@@ -533,8 +533,11 @@ fn prepare_items(
         return (Vec::new(), None);
     }
     let filter = context.searching || !context.filter.is_empty();
-    let show_more = presentation.load_more && height >= 4;
-    let footer = height >= 3 && !presentation.footer.is_empty();
+    // Keep disclosures and one selected session ahead of optional chrome.
+    let minimum = context.groups.len() + usize::from(!presentation.rows.is_empty());
+    let extra = height.saturating_sub(minimum + usize::from(filter));
+    let show_more = presentation.load_more && height >= 4 && extra > 0;
+    let footer = height >= 3 && !presentation.footer.is_empty() && extra > usize::from(show_more);
     let mut budget = height - usize::from(show_more) - usize::from(footer);
     let mut items = Vec::new();
     if filter && (budget > 1 || context.searching) {
@@ -555,8 +558,9 @@ fn prepare_items(
         ));
         budget -= 1;
     }
-    let overview = budget >= 5 || (presentation.error.is_some() && budget >= 3);
-    let root = budget >= 7;
+    let overview =
+        budget > minimum && (budget >= 5 || (presentation.error.is_some() && budget >= 3));
+    let root = budget >= 7 && budget > minimum + usize::from(overview);
     items.extend(context_items(presentation, context, root, overview, theme));
     budget -= usize::from(root) + usize::from(overview);
     let mut details = Vec::new();
@@ -564,7 +568,7 @@ fn prepare_items(
         && budget >= 8
         && let Some(row) = &presentation.details
     {
-        let mut available = (budget / 2).min(5);
+        let mut available = (budget / 2).min(5).min(budget.saturating_sub(minimum));
         for mut item in detail_items(row, context, theme) {
             if available == 0 {
                 break;
@@ -601,7 +605,9 @@ fn prepare_items(
     (items, selected)
 }
 
-fn session_window(
+// Activity rows are single-line. Reserve headings independently of the row
+// window: collapsed groups have no session the cursor could scroll to.
+fn activity_window(
     presentation: &MonitorPresentation,
     context: &MonitorContext,
     width: u16,
@@ -613,36 +619,91 @@ fn session_window(
 ) {
     use bmux_tui::prelude::{Line, Modifier, Span};
     use bmux_tui_components::selectable_list::SelectableListItem;
-    if budget == 0 {
-        return (Vec::new(), None);
+    let rows = &presentation.rows;
+    let anchor = presentation.selected.unwrap_or(0);
+    let mut headings: Vec<_> = context.groups.iter().enumerate().collect();
+    let slots = budget.saturating_sub(usize::from(!rows.is_empty()));
+    if headings.len() > slots {
+        let active = context
+            .groups
+            .iter()
+            .rposition(|(before, _)| *before <= anchor);
+        headings.sort_by_key(|(ordinal, (before, label))| {
+            (
+                !label.starts_with('>'),
+                Some(*ordinal) != active,
+                before.abs_diff(anchor),
+            )
+        });
+        headings.truncate(slots);
+        headings.sort_by_key(|(ordinal, _)| *ordinal);
     }
-    let mut groups = context.groups.iter().enumerate().peekable();
-    let mut entries = Vec::new();
+    let count = (budget - headings.len()).min(rows.len());
+    let start = anchor.saturating_sub(count / 2).min(rows.len() - count);
+    let end = start + count;
+    let mut items = Vec::new();
     let mut selected = None;
-    // A run of collapsed groups shares one insertion index, possibly after
-    // the last session. Use the original ordinal, never the painted position.
-    for index in 0..=presentation.rows.len() {
-        while let Some(&(ordinal, (before, label))) = groups.peek()
-            && *before == index
+    let mut headings = headings.into_iter().peekable();
+    for index in start..=end {
+        while let Some(&(ordinal, (before, label))) = headings.peek()
+            && (*before <= index || index == end)
         {
-            entries.push(SelectableListItem::rich(
+            items.push(SelectableListItem::rich(
                 format!("monitor-group:{ordinal}"),
                 Line::from_spans(vec![Span::styled(
                     label.clone(),
                     theme.info.add_modifier(Modifier::BOLD),
-                )]),
+                )])
+                .truncate(usize::from(width)),
             ));
-            groups.next();
+            headings.next();
         }
-        if let Some(row) = presentation.rows.get(index) {
+        if let Some(row) = rows[..end].get(index) {
             if Some(index) == presentation.selected {
-                selected = Some(entries.len());
+                selected = Some(items.len());
             }
-            entries.push(SelectableListItem::multiline(
+            items.push(SelectableListItem::rich(
                 format!("child-monitor:{}", row.session_id),
-                row_lines(row, context, width, theme, context.tree),
+                row_line(
+                    row,
+                    width,
+                    theme,
+                    context.waiting.get(&row.session_id).copied(),
+                    false,
+                ),
             ));
         }
+    }
+    (items, selected)
+}
+
+fn session_window(
+    presentation: &MonitorPresentation,
+    context: &MonitorContext,
+    width: u16,
+    budget: usize,
+    theme: MonitorStyles,
+) -> (
+    Vec<bmux_tui_components::selectable_list::SelectableListItem>,
+    Option<usize>,
+) {
+    use bmux_tui::prelude::{Line, Span};
+    use bmux_tui_components::selectable_list::SelectableListItem;
+    if budget == 0 {
+        return (Vec::new(), None);
+    }
+    if !context.groups.is_empty() {
+        return activity_window(presentation, context, width, budget, theme);
+    }
+    let mut entries = Vec::new();
+    let selected = presentation
+        .selected
+        .filter(|&i| i < presentation.rows.len());
+    for row in &presentation.rows {
+        entries.push(SelectableListItem::multiline(
+            format!("child-monitor:{}", row.session_id),
+            row_lines(row, context, width, theme, context.tree),
+        ));
     }
     if entries.is_empty() {
         let message = if context.filter.is_empty() {
@@ -675,19 +736,7 @@ fn session_window(
             break;
         }
     }
-    // Keep the active section reachable when the window starts mid-group.
     let mut visible = Vec::new();
-    if start < anchor
-        && !entries[start].id.starts_with("monitor-group:")
-        && let Some(group) = entries[..start]
-            .iter()
-            .rposition(|item| item.id.starts_with("monitor-group:"))
-        && !entries[start..anchor]
-            .iter()
-            .any(|item| item.id.starts_with("monitor-group:"))
-    {
-        entries.swap(start, group);
-    }
     let mut remaining = budget;
     for mut entry in entries.drain(start..end) {
         entry.lines.truncate(remaining);

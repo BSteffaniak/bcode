@@ -77,7 +77,11 @@ impl Projection<'_> {
     pub(super) fn groups(&self) -> Vec<(usize, String)> {
         self.headers
             .iter()
-            .map(|(_, index, label, _)| (*index, label.clone()))
+            // Clamp insertion points, not the group list: shortcuts must not
+            // change when an earlier session scrolls out of the preview.
+            .map(|(_, index, label, _)| {
+                (index.saturating_sub(self.start).min(PREVIEW), label.clone())
+            })
             .collect()
     }
 }
@@ -137,16 +141,22 @@ impl BmuxApp {
             } else {
                 &self.monitor.filtered_collapsed
             };
-            for (group, mut indices) in groups {
+            for (ordinal, (group, mut indices)) in groups.into_iter().enumerate() {
                 let hidden = collapsed.contains(&group)
                     && !indices
                         .iter()
                         .any(|&i| Some(self.child_summaries[i].id) == self.monitor.anchor);
                 let marker = if hidden { ">" } else { "v" };
+                let number = ordinal + 1;
+                let shortcut = if self.effective_keymap.actions().next().is_none() {
+                    number.to_string()
+                } else {
+                    self.shortcut_hint("monitor", &format!("tui.monitor.group{number}"))
+                };
                 headers.push((
                     group,
                     rows.len(),
-                    format!("{marker} {} ({})", group.label(), indices.len()),
+                    format!("{marker} {shortcut} {} ({})", group.label(), indices.len()),
                     hidden,
                 ));
                 if !hidden {
@@ -174,7 +184,6 @@ impl BmuxApp {
 
     fn position_monitor_preview(&self, view: &mut Projection<'_>) {
         let rows = &view.rows;
-        let headers = &view.headers;
         let selected = rows
             .iter()
             .position(|r| Some(self.child_summaries[r.source_index].id) == self.monitor.anchor)
@@ -182,25 +191,8 @@ impl BmuxApp {
         let start = selected
             .saturating_sub(PREVIEW / 2)
             .min(rows.len().saturating_sub(PREVIEW));
-        let end = (start + PREVIEW).min(rows.len());
-        // Repeat the heading for a group spanning the top of the preview. A collapsed
-        // trailing group has no row, so its offset may equal the preview length.
-        let headers: Vec<_> = headers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (group, offset, label, hidden))| {
-                let next = headers.get(i + 1).map_or(rows.len(), |h| h.1);
-                let visible = if *hidden {
-                    (start..=end).contains(offset)
-                } else {
-                    *offset < end && next > start
-                };
-                visible.then(|| (*group, offset.saturating_sub(start), label.clone(), *hidden))
-            })
-            .collect();
         view.start = start;
         view.selected = selected;
-        view.headers = headers;
     }
 
     /// Selected loaded identity, never a heading or a filtered-out row.
@@ -278,17 +270,20 @@ impl BmuxApp {
         self.child_panel_selected = 0;
     }
 
-    /// Toggle the ordinal header in the current preview, not a row index.
+    /// Toggle the ordinal header in the filtered projection, not a row index.
     pub fn monitor_toggle_group(&mut self, index: usize) {
         let view = self.monitor_tree();
-        let Some(&(group, _, _, hidden)) = view.headers.get(index) else {
+        let Some(&(group, offset, _, hidden)) = view.headers.get(index) else {
             return;
         };
         let selected = view
             .rows
             .get(view.selected)
             .map(|row| self.child_summaries[row.source_index].id);
-        self.child_panel_selected = view.selected;
+        // Bring a newly disclosed section into the preview when it would
+        // otherwise open entirely off screen.
+        let reveal = hidden && !(view.start..view.start + PREVIEW).contains(&offset);
+        self.child_panel_selected = if reveal { offset } else { view.selected };
         let collapsed = if self.monitor.filter.trim().is_empty() {
             &mut self.monitor.collapsed
         } else {
@@ -300,7 +295,8 @@ impl BmuxApp {
             collapsed.insert(group);
         }
         self.monitor.anchor = None;
-        if let Some(id) = selected
+        if !reveal
+            && let Some(id) = selected
             && self
                 .monitor_tree()
                 .rows
