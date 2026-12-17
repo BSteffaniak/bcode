@@ -614,7 +614,10 @@ The band renderers live in `bands/` and are reached through one dispatch point,
   render path (`visuals::Visuals`, `Host::render_visual`). The answer is validated and
   cached per node and revision (payload, adapter, width and theme); a stale answer stays
   drawn while the next renders, a failure falls back to the generic presentation until the
-  payload changes, and at most 4 renders run and 256 nodes stay cached.
+  payload changes, and at most 4 renders run and 256 nodes stay cached. The producing
+  plugin serves that interface as an ordinary daemon service (a `[[services]]` entry). The
+  worktree plugin's worktree nodes are the bundled example: their `worktree-node-card`
+  adapter shows the branch and commit, the worktree's role and where it lives.
 
 ### Inline child slots
 

@@ -33,6 +33,10 @@ const WORKTREE_REQUEST_SCHEMA: &str = "bcode.worktree.request";
 const WORKTREE_LIST_SCHEMA: &str = "bcode.worktree.list";
 const WORKTREE_CREATE_SCHEMA: &str = "bcode.worktree.create_result";
 const WORKTREE_REMOVE_SCHEMA: &str = "bcode.worktree.remove_result";
+/// Atlas worktree node visual payloads.
+const WORKTREE_NODE_SCHEMA: &str = "bcode.worktree.node";
+/// The `[[visual_adapters]]` entry that renders worktree nodes on the Atlas plane.
+const WORKTREE_NODE_ADAPTER: &str = "worktree-node-card";
 
 /// worktree plugin.
 ///
@@ -84,6 +88,9 @@ impl ConcurrentRustPlugin for WorktreePlugin {
             }
             _ if atlas::is_atlas_request(&context.request) => {
                 atlas::invoke_atlas_service(&self.atlas, &context)
+            }
+            _ if atlas::is_visual_request(&context.request) => {
+                atlas::invoke_visual_service(&context.request)
             }
             _ => ServiceResponse::error(
                 "unsupported_interface",

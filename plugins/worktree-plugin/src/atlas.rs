@@ -19,16 +19,21 @@ use std::path::{Component, Path, PathBuf};
 use bcode_atlas_models::plugin::{
     ATLAS_PLUGIN_CONTRACT_VERSION, ATLAS_PLUGIN_INTERFACE_ID, AtlasBadge, AtlasContributions,
     DecorateRequest, DecorateResponse, ListNodesRequest, MAX_NODE_PAGE, NodeKindDeclaration,
-    NodePage, NodeParent, NodePresentation, NodeScope, OP_DECORATE, OP_DESCRIBE, OP_LIST_NODES,
-    PanelDecoration, PluginNode, ViewPreset,
+    NodePage, NodeParent, NodePresentation, NodeScope, NodeVisualDeclaration, OP_DECORATE,
+    OP_DESCRIBE, OP_LIST_NODES, PanelDecoration, PluginNode, ViewPreset,
 };
 use bcode_atlas_models::{GroupingStrategy, ViewSettings};
-use bcode_plugin_models::tui_visual::{SerializedTuiStyleRole, SerializedTuiToolPresentation};
+use bcode_plugin_models::tui_visual::{
+    OP_RENDER_TUI_VISUAL, RenderTuiVisualRequest, RenderTuiVisualResponse, SerializedTuiRow,
+    SerializedTuiSpan, SerializedTuiStyleRole, SerializedTuiToolPresentation,
+    TUI_VISUAL_ADAPTER_CONTRACT_VERSION, TUI_VISUAL_ADAPTER_INTERFACE_ID,
+};
 use bcode_plugin_sdk::notifications::OP_WATCH_NOTIFICATIONS;
 use bcode_plugin_sdk::prelude::*;
 use bcode_worktree_models::WorktreeInfo;
 
 use crate::atlas_watch::AtlasWatch;
+use crate::{WORKTREE_NODE_ADAPTER, WORKTREE_NODE_SCHEMA};
 
 /// Repositories listed per request; further scope directories are ignored.
 const MAX_REPOSITORIES: usize = 16;
@@ -78,6 +83,93 @@ pub fn invoke_atlas_service(watch: &AtlasWatch, context: &NativeServiceContext) 
     })
 }
 
+/// Whether `request` targets the plugin's serialized visual adapter
+/// (`bcode.tui-visual-adapter/v1`), which renders worktree node cards for Atlas.
+pub fn is_visual_request(request: &ServiceRequest) -> bool {
+    request.interface_id == TUI_VISUAL_ADAPTER_INTERFACE_ID
+}
+
+/// Render one worktree node card (`render` of `bcode.tui-visual-adapter/v1`).
+pub fn invoke_visual_service(request: &ServiceRequest) -> ServiceResponse {
+    if request.operation != OP_RENDER_TUI_VISUAL {
+        return ServiceResponse::error(
+            "unsupported_operation",
+            "unsupported worktree visual operation",
+        );
+    }
+    let render = match request.payload_json::<RenderTuiVisualRequest>() {
+        Ok(render) => render,
+        Err(error) => return invalid(&error),
+    };
+    if render.adapter_id != WORKTREE_NODE_ADAPTER
+        || render.schema != WORKTREE_NODE_SCHEMA
+        || render.schema_version != 1
+    {
+        return ServiceResponse::error("unsupported_visual", "unsupported worktree visual");
+    }
+    let response = RenderTuiVisualResponse {
+        version: TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
+        render_mode: "transcript_block".to_owned(),
+        title: None,
+        timeout_ms: None,
+        rows: node_card(&render.payload),
+        anchors: Vec::new(),
+    };
+    ServiceResponse::json(&response).unwrap_or_else(|_| {
+        ServiceResponse::error("encode_failed", "worktree visual response failed to encode")
+    })
+}
+
+fn span(text: impl Into<String>, role: SerializedTuiStyleRole) -> SerializedTuiSpan {
+    SerializedTuiSpan {
+        text: text.into(),
+        role: Some(role),
+        ..SerializedTuiSpan::default()
+    }
+}
+
+/// A worktree node's card: branch (or detached HEAD) and commit, its role in the repository,
+/// and where it lives relative to the repository root. Styles are semantic roles; the
+/// renderer owns their presentation and wraps or clips the rows.
+fn node_card(payload: &serde_json::Value) -> Vec<SerializedTuiRow> {
+    let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
+    let row = |spans: Vec<SerializedTuiSpan>| SerializedTuiRow { spans };
+    let detail = |label: &str, value: String| {
+        row(vec![
+            span(format!("{label:<6}"), SerializedTuiStyleRole::Muted),
+            span(value, SerializedTuiStyleRole::Text),
+        ])
+    };
+    let mut rows = vec![row(vec![
+        span("⎇ ", SerializedTuiStyleRole::Accent),
+        span(
+            text("branch").unwrap_or("detached HEAD"),
+            SerializedTuiStyleRole::Accent,
+        ),
+    ])];
+    if let Some(commit) = text("commit") {
+        rows.push(detail("head", commit.to_owned()));
+    }
+    let role = if payload.get("main").and_then(serde_json::Value::as_bool) == Some(true) {
+        "main checkout".to_owned()
+    } else if let Some(name) = text("managed") {
+        format!("Bcode worktree \"{name}\"")
+    } else {
+        "linked worktree".to_owned()
+    };
+    rows.push(detail("role", role));
+    if let Some(place) = text("relative_path")
+        .map(|relative| format!("./{relative}"))
+        .or_else(|| text("path").map(str::to_owned))
+    {
+        rows.push(detail("path", place));
+    }
+    if let Some(repository) = text("repository") {
+        rows.push(detail("repo", repository.to_owned()));
+    }
+    rows
+}
+
 fn invalid(error: &serde_json::Error) -> ServiceResponse {
     ServiceResponse::error("invalid_request", error.to_string())
 }
@@ -88,7 +180,11 @@ fn contributions() -> AtlasContributions {
             kind: WORKTREE_KIND.to_owned(),
             label: "Worktree".to_owned(),
             description: Some("A Git worktree of a repository on the plane".to_owned()),
-            visual: None,
+            visual: Some(NodeVisualDeclaration {
+                schema: WORKTREE_NODE_SCHEMA.to_owned(),
+                schema_version: 1,
+                adapter: Some(WORKTREE_NODE_ADAPTER.to_owned()),
+            }),
         }],
         groupers: Vec::new(),
         view_presets: vec![ViewPreset {
@@ -129,10 +225,14 @@ fn worktree_nodes(
         let Some((root, worktrees)) = list(directory) else {
             continue;
         };
-        if !repositories.insert(root) {
+        if !repositories.insert(root.clone()) {
             continue;
         }
-        nodes.extend(worktrees.iter().map(worktree_node));
+        nodes.extend(
+            worktrees
+                .iter()
+                .map(|worktree| worktree_node(&root, worktree)),
+        );
     }
     nodes.sort_by(|left, right| left.key.cmp(&right.key));
     nodes.dedup_by(|left, right| left.key == right.key);
@@ -140,7 +240,7 @@ fn worktree_nodes(
     nodes
 }
 
-fn worktree_node(worktree: &WorktreeInfo) -> PluginNode {
+fn worktree_node(root: &Path, worktree: &WorktreeInfo) -> PluginNode {
     let name = worktree.path.file_name().map_or_else(
         || display(&worktree.path),
         |name| name.to_string_lossy().into_owned(),
@@ -177,8 +277,29 @@ fn worktree_node(worktree: &WorktreeInfo) -> PluginNode {
             },
         },
         activation: None,
-        visual: None,
+        visual: Some(node_visual(root, worktree)),
     }
+}
+
+/// The payload of a worktree node's card (`bcode.worktree.node` v1): what the generic
+/// presentation cannot lay out, namely its role in the repository and where it lives.
+pub fn node_visual(root: &Path, worktree: &WorktreeInfo) -> serde_json::Value {
+    let managed = managed_worktree(&worktree.path).map(|(_, name)| name);
+    let relative = worktree
+        .path
+        .strip_prefix(root)
+        .ok()
+        .filter(|relative| !relative.as_os_str().is_empty())
+        .map(display);
+    serde_json::json!({
+        "branch": worktree.branch,
+        "commit": worktree.commit,
+        "main": worktree.is_main,
+        "managed": managed,
+        "path": display(&worktree.path),
+        "relative_path": relative,
+        "repository": display(root),
+    })
 }
 
 fn display(path: &Path) -> String {
@@ -216,6 +337,10 @@ fn revision(nodes: &[PluginNode]) -> u64 {
         node.key.hash(&mut hasher);
         node.presentation.title.hash(&mut hasher);
         node.presentation.body.summary.hash(&mut hasher);
+        node.visual
+            .as_ref()
+            .map(ToString::to_string)
+            .hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -339,6 +464,89 @@ mod tests {
             spike.presentation.status.as_ref().unwrap().label,
             "detached"
         );
+    }
+
+    #[test]
+    fn worktree_nodes_carry_a_card_for_their_declared_adapter() {
+        let described = contributions();
+        let declared = described.node_kinds[0].visual.as_ref().unwrap();
+        assert_eq!(declared.adapter.as_deref(), Some(WORKTREE_NODE_ADAPTER));
+        let nodes = worktree_nodes(&scope(&["/repo"]), fake_list);
+        let auth = nodes
+            .iter()
+            .find(|node| node.key.ends_with("auth"))
+            .unwrap();
+        let visual = auth.visual.as_ref().unwrap();
+        assert_eq!(visual["managed"], "auth");
+        assert_eq!(visual["relative_path"], ".bcode/worktrees/auth");
+        assert_eq!(visual["repository"], "/repo");
+        let main = nodes
+            .iter()
+            .find(|node| node.key == "worktree:/repo")
+            .unwrap();
+        assert_eq!(main.visual.as_ref().unwrap()["main"], true);
+        assert!(main.visual.as_ref().unwrap()["relative_path"].is_null());
+    }
+
+    fn card_text(rows: &[SerializedTuiRow]) -> String {
+        rows.iter()
+            .map(|row| {
+                row.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn render(payload: serde_json::Value, adapter: &str) -> ServiceResponse {
+        let request = RenderTuiVisualRequest {
+            version: TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
+            adapter_id: adapter.to_owned(),
+            invocation_id: "atlas".to_owned(),
+            schema: WORKTREE_NODE_SCHEMA.to_owned(),
+            schema_version: 1,
+            payload,
+            context: serde_json::from_value(serde_json::json!({
+                "width": 60,
+                "diff_layout": "unified",
+                "working_directory": null
+            }))
+            .unwrap(),
+        };
+        invoke_visual_service(&ServiceRequest {
+            interface_id: TUI_VISUAL_ADAPTER_INTERFACE_ID.to_owned(),
+            operation: OP_RENDER_TUI_VISUAL.to_owned(),
+            payload: serde_json::to_vec(&request).unwrap(),
+        })
+    }
+
+    #[test]
+    fn the_visual_service_renders_node_cards_a_renderer_accepts() {
+        let nodes = worktree_nodes(&scope(&["/repo"]), fake_list);
+        let card = |suffix: &str| {
+            let node = nodes
+                .iter()
+                .find(|node| node.key.ends_with(suffix))
+                .unwrap();
+            let response = render(node.visual.clone().unwrap(), WORKTREE_NODE_ADAPTER);
+            assert!(response.error.is_none(), "{:?}", response.error);
+            let decoded: RenderTuiVisualResponse =
+                serde_json::from_slice(&response.payload).unwrap();
+            decoded.validate().unwrap();
+            card_text(&decoded.rows)
+        };
+        let auth = card("auth");
+        assert!(auth.starts_with("⎇ feature/auth"), "{auth}");
+        assert!(auth.contains("abc1234"), "{auth}");
+        assert!(auth.contains("Bcode worktree \"auth\""), "{auth}");
+        assert!(auth.contains("./.bcode/worktrees/auth"), "{auth}");
+        assert!(card("worktree:/repo").contains("main checkout"));
+        let spike = card("spike");
+        assert!(spike.starts_with("⎇ detached HEAD"), "{spike}");
+        // Another adapter or operation is refused.
+        assert!(render(serde_json::json!({}), "other").error.is_some());
     }
 
     #[test]

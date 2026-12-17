@@ -19,6 +19,11 @@ description  = "Worktree nodes, a Worktrees view preset and worktree badges for 
 interface_id = "bcode.atlas/v1"
 name         = "Worktree Atlas Contributions"
 
+[[services]]
+description  = "Worktree node cards for the Atlas plane"
+interface_id = "bcode.tui-visual-adapter/v1"
+name         = "Worktree Node Cards"
+
 [[tui_surfaces]]
 description = "Plugin-owned worktree attach UI"
 kind        = "command.work-tree.attach"
@@ -67,6 +72,16 @@ surfaces           = ["tui"]
 [[visual_adapters]]
 artifact_schema    = "bcode.worktree.remove_result"
 id                 = "worktree-remove-result-card"
+max_schema_version = 1
+min_schema_version = 1
+priority           = 100
+producer_default   = true
+render_mode        = "transcript_block"
+surfaces           = ["tui"]
+
+[[visual_adapters]]
+artifact_schema    = "bcode.worktree.node"
+id                 = "worktree-node-card"
 max_schema_version = 1
 min_schema_version = 1
 priority           = 100
