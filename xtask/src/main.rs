@@ -817,7 +817,7 @@ fn set_tesseract_alias_features(
     features: &mut toml_edit::Table,
     prefix: &str,
     policy: &TesseractSyncPolicy,
-    dynamic_dependency: &str,
+    dynamic_dependencies: &[&str],
 ) {
     set_feature(features, prefix, &[format!("{prefix}-default")]);
     set_feature(
@@ -838,11 +838,10 @@ fn set_tesseract_alias_features(
             .map(|version| feature_name(prefix, version)),
     );
     set_feature(features, &format!("{prefix}-all"), &all);
-    let dynamic: Vec<String> = if dynamic_dependency.is_empty() {
-        Vec::new()
-    } else {
-        vec![dynamic_dependency.to_owned()]
-    };
+    let dynamic: Vec<String> = dynamic_dependencies
+        .iter()
+        .map(|&dependency| dependency.to_owned())
+        .collect();
     set_feature(features, &format!("{prefix}-dynamic"), &dynamic);
 }
 
@@ -891,7 +890,7 @@ fn sync_tesseract_sys_features(
 ) -> Result<()> {
     let mut document = load_cargo_toml(path)?;
     let features = features_table(&mut document)?;
-    set_tesseract_alias_features(features, "bundled-tesseract", policy, "");
+    set_tesseract_alias_features(features, "bundled-tesseract", policy, &[]);
     set_feature(
         features,
         "bundled-tesseract-build",
@@ -922,7 +921,11 @@ fn sync_tesseract_ocr_features(
         features,
         "bundled-tesseract",
         policy,
-        "bcode_tesseract_sys/bundled-tesseract-dynamic",
+        // A dynamic runtime is resolved from the bcode artifact's resources.
+        &[
+            "artifact-resources",
+            "bcode_tesseract_sys/bundled-tesseract-dynamic",
+        ],
     );
     for version in &policy.versions {
         let feature = feature_name("bundled-tesseract", version);
@@ -946,7 +949,7 @@ fn sync_ocr_plugin_features(
         features,
         "bundled-tesseract",
         policy,
-        "bcode_tesseract_ocr?/bundled-tesseract-dynamic",
+        &["bcode_tesseract_ocr?/bundled-tesseract-dynamic"],
     );
     for version in &policy.versions {
         let feature = feature_name("bundled-tesseract", version);
@@ -973,7 +976,7 @@ fn sync_bundled_plugins_features(
         features,
         "bundled-ocr-tesseract",
         policy,
-        "bcode_ocr_plugin?/bundled-tesseract-dynamic",
+        &["bcode_ocr_plugin?/bundled-tesseract-dynamic"],
     );
     for version in &policy.versions {
         set_feature(
@@ -998,7 +1001,7 @@ fn sync_bcode_features(path: &Path, policy: &TesseractSyncPolicy, options: &Opti
         features,
         "bundled-ocr-tesseract",
         policy,
-        "bcode_bundled_plugins?/bundled-ocr-tesseract-dynamic",
+        &["bcode_bundled_plugins?/bundled-ocr-tesseract-dynamic"],
     );
     for version in &policy.versions {
         let feature = feature_name("bundled-ocr-tesseract", version);
