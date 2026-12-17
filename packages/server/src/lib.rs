@@ -2111,6 +2111,7 @@ impl ServerState {
                 observations.drain_with(32, |event| observe_substantive_stage(self, event));
                 if !self.sessions.session_is_owned(session_id).await {
                     observations.reclaim_idle(session_id);
+                    drop(observations);
                     self.activity_changes.for_session(session_id).notify();
                 }
             }

@@ -2407,12 +2407,11 @@ async fn observe_activity(
         .get(&session_id)
         .cloned();
     let mut states = Vec::new();
-    if let Some(runtime) = &runtime {
-        if runtime.phase.lock().await.has_active_work()
-            || runtime.current_turn.lock().await.is_some()
-        {
-            states.push(Status::Running);
-        }
+    if let Some(runtime) = &runtime
+        && (runtime.phase.lock().await.has_active_work()
+            || runtime.current_turn.lock().await.is_some())
+    {
+        states.push(Status::Running);
     }
     let (running_work, work_complete) = state
         .runtime_work

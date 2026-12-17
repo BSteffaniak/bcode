@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // 64-entry reorder window and the live sets independent of payload size.
 type ActivityId = [u8; 32];
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivityFact {
     Created,
     Permission(ActivityId, bool),

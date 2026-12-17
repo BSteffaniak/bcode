@@ -159,11 +159,10 @@ async fn resident_idle_scheduler_cannot_keep_a_released_turn_running() {
     assert_eq!(compact.running, 0);
     assert_eq!(compact.observed_event_sequence, Some(1));
     assert!(compact.counts_complete);
-    assert_eq!(
-        observe_activity(&state, &summary, &mut issues).await.states,
-        vec![SessionActivityState::Idle]
-    );
-    assert!(issues.is_empty());
+    let released = observe_activity(&state, &summary, &mut issues).await;
+    drop(state);
+    assert_eq!(released.states, vec![SessionActivityState::Idle]);
+    assert_eq!(issues, Vec::<String>::new());
 }
 
 async fn owned_terminal_fixture(
@@ -465,7 +464,7 @@ async fn staged_child_prefix_supports_owned_running_then_idle_without_a_schedule
         .unwrap();
     let idle = observe_activity(&state, &child, &mut issues).await;
     assert_eq!(idle.states, vec![SessionActivityState::Idle]);
-    assert!(issues.is_empty());
+    assert_eq!(issues, Vec::<String>::new());
     assert!(state.session_runtimes.lock().await.is_empty());
     drop(ownership);
     drop(state);
