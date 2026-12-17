@@ -95,3 +95,30 @@ async fn blank_and_cancel_never_submit() {
     assert!(!model.loop_state.modal_foreground());
     assert_eq!(model.chat.app.composer().text(), "parent draft");
 }
+
+#[tokio::test]
+async fn follow_up_owns_escape_over_a_new_parent_permission() {
+    let mut model = model_with_children();
+    model.loop_state.permission_dialog = Some(
+        crate::permission_dialog::PermissionDialogState::new(super::sample_batch_permission()),
+    );
+    model.route_terminal_event(Event::Paste("child note".into()));
+    model.route_terminal_event(key(KeyCode::Enter));
+    assert!(paint(&mut model, 100).contains("confirm send as user"));
+    model.route_terminal_event(Event::Resize(bmux_tui::geometry::Size::new(12, 4)));
+    model.route_terminal_event(key(KeyCode::Enter));
+    assert!(model.take_child_follow_up_command().is_none());
+    model.route_terminal_event(key(KeyCode::Escape));
+    model.route_terminal_event(key(KeyCode::Escape));
+    assert!(model.loop_state.child_follow_up.is_none());
+    assert!(
+        model
+            .loop_state
+            .permission_dialog
+            .as_ref()
+            .unwrap()
+            .pending_decline()
+            .is_none()
+    );
+    assert_eq!(model.chat.app.composer().text(), "parent draft");
+}

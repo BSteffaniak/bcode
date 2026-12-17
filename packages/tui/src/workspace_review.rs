@@ -12,6 +12,7 @@ use bmux_tui_components::modal_frame::ModalFrameComponent;
 use std::fmt::Write as _;
 use uuid::Uuid;
 
+use super::foreground::ConfirmationPresentation as Presentation;
 use super::invalidation::UiInvalidation;
 use super::keymap::{BmuxAction, BmuxKeyMap, BmuxScope};
 use super::render::TuiTheme;
@@ -27,12 +28,6 @@ pub(super) struct Review {
     id: Uuid,
     target: Target,
     phase: Phase,
-}
-
-enum Presentation {
-    Hidden,
-    Painted,
-    Committed,
 }
 
 enum Phase {
@@ -93,11 +88,9 @@ fn inspect(
 }
 
 impl Review {
-    pub(super) fn commit(&mut self) {
-        if let Phase::Inspect { presentation, .. } = &mut self.phase
-            && matches!(presentation, Presentation::Painted)
-        {
-            *presentation = Presentation::Committed;
+    pub(super) const fn commit(&mut self, foreground: bool) {
+        if let Phase::Inspect { presentation, .. } = &mut self.phase {
+            presentation.commit(foreground);
         }
     }
 
@@ -145,9 +138,7 @@ impl Review {
         keys: &BmuxKeyMap,
     ) {
         if frame.area().width == 0 || frame.area().height == 0 {
-            if let Phase::Inspect { presentation, .. } = &mut self.phase {
-                *presentation = Presentation::Hidden;
-            }
+            self.commit(false);
             return;
         }
         let modal = bcode_tui_components::permission::permission_modal(theme.modal_theme())
@@ -226,8 +217,24 @@ impl Review {
 
 impl BcodeRuntimeModel {
     fn review_target(&self) -> Option<Target> {
-        let viewer = self.chat.attached_session_id()?;
-        let child = self.chat.app.selected_monitor_session()?;
+        let super::session_flow::ChatSessionAttachment::Attached { session_id: viewer } =
+            self.chat.attachment
+        else {
+            return None;
+        };
+        let app = &self.chat.app;
+        if app.session_id() != Some(viewer) || !app.child_panel_focused() {
+            return None;
+        }
+        let row = app.selected_monitor_summary()?;
+        if row
+            .location
+            .as_ref()
+            .is_some_and(|location| !location.primary || location.ambiguous)
+        {
+            return None;
+        }
+        let child = row.id;
         (child != viewer).then_some(Target { viewer, child })
     }
 
@@ -425,7 +432,7 @@ mod tests {
             };
             for (w, h) in [(0, 0), (8, 3)] {
                 paint(&mut review, w, h);
-                review.commit();
+                review.commit(true);
                 assert!(review.choose(action).is_none());
             }
             let text = paint(&mut review, 120, 36);
@@ -435,7 +442,7 @@ mod tests {
                     && text.contains("协调"),
                 "{text}"
             );
-            review.commit();
+            review.commit(true);
             assert!(review.choose(BmuxAction::SelectConfirm).is_none());
             assert!(review.choose(action).is_none());
             assert!(review.choose(BmuxAction::SelectConfirm).is_none());
@@ -449,7 +456,11 @@ mod tests {
                 "{text}"
             );
             assert!(review.choose(BmuxAction::SelectConfirm).is_none());
-            review.commit();
+            review.commit(true);
+            review.commit(false);
+            assert!(review.choose(BmuxAction::SelectConfirm).is_none());
+            paint(&mut review, 120, 36);
+            review.commit(true);
             let decision = review.choose(BmuxAction::SelectConfirm).unwrap();
             assert_eq!(decision.session_id, child);
             assert_eq!(decision.expected, vec![request.identity]);
@@ -461,6 +472,35 @@ mod tests {
             );
             assert!(review.choose(BmuxAction::SelectConfirm).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn review_requires_a_live_viewer_and_unambiguous_local_selection() {
+        let viewer = SessionId::new();
+        let child = SessionId::new();
+        let mut model = crate::root_program::review_test_model(viewer, &[]);
+        let mut row = crate::tests::session_summary(child);
+        row.parent_id = Some(viewer);
+        let mut page = bcode_session_models::SessionChildPage {
+            children: vec![row],
+            next_after: None,
+            complete: true,
+            issues: vec![],
+        };
+        model.chat.app.apply_monitor_children(viewer, &page);
+        assert!(model.review_target().is_none());
+        model.chat.app.open_child_panel();
+        assert_eq!(model.review_target().unwrap().child, child);
+        model.chat.mark_stream_detached(viewer);
+        assert!(model.review_target().is_none());
+        model.chat.mark_attached(viewer);
+        page.children[0].location = Some(bcode_session_models::SessionLocationSummary {
+            primary: true,
+            ambiguous: true,
+            ..Default::default()
+        });
+        model.chat.app.apply_monitor_children(viewer, &page);
+        assert!(model.review_target().is_none());
     }
 
     #[tokio::test]

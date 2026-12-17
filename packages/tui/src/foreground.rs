@@ -5,6 +5,23 @@ use bmux_tui::frame::Frame;
 use bmux_tui::geometry::{Point, Rect};
 use bmux_tui::paint::{LocalRect, PaintCx};
 
+/// A confirmation becomes actionable only after the terminal flush succeeds.
+pub(super) enum ConfirmationPresentation {
+    Hidden,
+    Painted,
+    Committed,
+}
+
+impl ConfirmationPresentation {
+    pub(super) const fn commit(&mut self, foreground: bool) {
+        if !foreground {
+            *self = Self::Hidden;
+        } else if matches!(self, Self::Painted) {
+            *self = Self::Committed;
+        }
+    }
+}
+
 /// The single foreground receiving modal input and contributing interaction metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Foreground {

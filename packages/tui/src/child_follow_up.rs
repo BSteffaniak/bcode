@@ -15,6 +15,7 @@ use bmux_tui_components::modal_frame::{
 use bmux_tui_components::text_input::{TextInputComponent, TextInputControl, TextInputState};
 use bmux_tui_runtime::{Command, CommandKey};
 
+use crate::foreground::ConfirmationPresentation as Presentation;
 use crate::keymap::BmuxKeyMap;
 use crate::root_program::{BcodeRuntimeMessage, BcodeRuntimeModel};
 use crate::session_flow::ChatSessionAttachment;
@@ -91,7 +92,7 @@ pub(crate) struct Dialog {
     target: Target,
     input: TextInputState,
     phase: Phase,
-    review_visible: bool,
+    presentation: Presentation,
 }
 
 impl BcodeRuntimeModel {
@@ -129,7 +130,7 @@ impl BcodeRuntimeModel {
             target,
             input: text_input_flow::empty_state(),
             phase: Phase::Editing,
-            review_visible: false,
+            presentation: Presentation::Hidden,
         });
     }
 
@@ -197,6 +198,10 @@ impl BcodeRuntimeModel {
 }
 
 impl Dialog {
+    pub(super) const fn commit(&mut self, foreground: bool) {
+        self.presentation.commit(foreground);
+    }
+
     fn handle(&mut self, event: &Event, keymap: &BmuxKeyMap) -> bool {
         let policy = text_input_flow::single_line_policy();
         match event {
@@ -209,9 +214,11 @@ impl Dialog {
                 Some("tui.control.submit") => match self.phase {
                     Phase::Editing if !self.input.buffer().text().trim().is_empty() => {
                         self.phase = Phase::Review;
-                        self.review_visible = false;
+                        self.presentation = Presentation::Hidden;
                     }
-                    Phase::Review if self.review_visible => self.phase = Phase::Confirmed,
+                    Phase::Review if matches!(self.presentation, Presentation::Committed) => {
+                        self.phase = Phase::Confirmed
+                    }
                     _ => (),
                 },
                 _ if self.phase == Phase::Editing => {
@@ -230,7 +237,7 @@ impl Dialog {
             Event::Mouse(mouse) if self.phase == Phase::Editing => {
                 let _ = TextInputControl::new(&policy).handle_mouse(&mut self.input, *mouse);
             }
-            Event::Resize(_) => self.review_visible = false,
+            Event::Resize(_) => self.presentation = Presentation::Hidden,
             _ => (),
         }
         false
@@ -264,7 +271,7 @@ impl Dialog {
             Phase::Confirmed | Phase::Sending(_) => "Sending follow-up…".to_owned(),
             Phase::Failed(message) => format!("{message}   {cancel} close"),
         });
-        self.review_visible = false;
+        self.presentation = Presentation::Hidden;
         let policy = text_input_flow::single_line_policy();
         if content.height < 3 || usize::from(content.width) < destination.width().max(hint.width())
         {
@@ -275,7 +282,9 @@ impl Dialog {
             );
             return;
         }
-        self.review_visible = self.phase == Phase::Review;
+        if self.phase == Phase::Review {
+            self.presentation = Presentation::Painted;
+        }
         let row = |y| LocalRect::terminal(Rect::new(content.x, y, content.width, 1));
         frame.write_line(row(content.y), &destination);
         frame.write_line(row(content.bottom() - 1), &hint);

@@ -2174,6 +2174,15 @@ impl BcodeRuntimeModel {
     // fallback dispatcher; focused-input composition lives outside this handler.
     #[allow(clippy::let_and_return, clippy::too_many_lines)]
     fn handle_basic_terminal_event(&mut self, event: Event) -> super::invalidation::UiInvalidation {
+        if self.loop_state.foreground() == Some(super::foreground::Foreground::ChildFollowUp) {
+            self.handle_child_follow_up(&event);
+            return super::invalidation::UiInvalidation::Structural;
+        }
+        if matches!(event, Event::Resize(_))
+            && let Some(review) = &mut self.loop_state.workspace_review
+        {
+            review.commit(false);
+        }
         // Keep review input out of managed interrupts, the draft and any native
         // permission dialog that arrived behind this modal.
         if self.loop_state.workspace_review.is_some()
@@ -2374,10 +2383,6 @@ impl BcodeRuntimeModel {
                     );
                 }
             }
-            return super::invalidation::UiInvalidation::Structural;
-        }
-        if self.loop_state.foreground() == Some(super::foreground::Foreground::ChildFollowUp) {
-            self.handle_child_follow_up(&event);
             return super::invalidation::UiInvalidation::Structural;
         }
         if self.loop_state.has_working_directory_dialog() {
@@ -3658,6 +3663,7 @@ impl BcodeRuntimeModel {
 
     fn handle_session_changed(&mut self) {
         self.loop_state.child_follow_up = None;
+        self.loop_state.workspace_review = None;
         self.canonical_interaction = None;
         self.composer_field.reset();
         self.reset_shell_selection();
@@ -4270,8 +4276,12 @@ fn commit_root_presentation<W: std::io::Write>(
     terminal: &bmux_tui::terminal::Terminal<&mut W>,
     layout: Option<super::render::FrameLayout>,
 ) {
+    let foreground = program.loop_state.foreground();
+    if let Some(dialog) = &mut program.loop_state.child_follow_up {
+        dialog.commit(foreground == Some(super::foreground::Foreground::ChildFollowUp));
+    }
     if let Some(review) = &mut program.loop_state.workspace_review {
-        review.commit();
+        review.commit(foreground == Some(super::foreground::Foreground::Permission));
     }
     // A tiny layout may omit the monitor entirely. Modal backdrops intentionally
     // hide background hits, so reconcile focus only on a committed chat frame.
