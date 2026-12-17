@@ -1676,6 +1676,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_atlas_models"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_session_models",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bcode_auth_broker_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [

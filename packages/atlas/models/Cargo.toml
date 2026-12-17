@@ -1,0 +1,22 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Portable node, frame, detail-band and view-state models for the Bcode Atlas session plane"
+edition     = { workspace = true }
+keywords    = ["atlas", "bcode", "models", "session"]
+license     = { workspace = true }
+name        = "bcode_atlas_models"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_session_models = { workspace = true }
+serde                = { workspace = true, features = ["derive", "std"] }
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }
+
+[features]
+default          = []
+fail-on-warnings = []
