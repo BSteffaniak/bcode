@@ -161,7 +161,8 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// Version 72 adds bounded changed-session deltas to catalog update events.
 /// Version 73 adds bounded one-level subtree probe batches.
 /// Version 74 adds multiplexed session subscription connections with negotiated budgets.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 74;
+/// Version 75 adds newest-first milestone pages.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 75;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -621,6 +622,7 @@ mod milestone_wire_tests {
                 query: bcode_session_models::SessionMilestoneQuery {
                     after_sequence: Some(42),
                     limit: 2,
+                    newest_first: false,
                 },
             },
             Request::GenerateSessionMilestone { session_id },
@@ -4022,7 +4024,7 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 74);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 75);
         assert_ne!(ProtocolVersion(69), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(66), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(65), ProtocolVersion::current());

@@ -941,7 +941,8 @@ impl SessionDb {
         rollback?;
         Ok(context)
     }
-    /// List a bounded publication-ordered page, without generation plugin dependencies.
+    /// List a bounded publication-ordered page, oldest or newest first, without generation
+    /// plugin dependencies.
     /// # Errors
     /// Rejects invalid page sizes and malformed or inaccessible current storage.
     pub async fn milestones(
@@ -956,10 +957,21 @@ impl SessionDb {
             .db
             .select("session_milestones")
             .columns(&["published_seq", "timestamp_ms", "milestone_json"])
-            .sort("published_seq", SortDirection::Asc)
+            .sort(
+                "published_seq",
+                if query.newest_first {
+                    SortDirection::Desc
+                } else {
+                    SortDirection::Asc
+                },
+            )
             .limit(query.limit + 1);
-        if let Some(after) = query.after_sequence {
-            select = select.where_gt("published_seq", seq_to_value(after));
+        if let Some(cursor) = query.after_sequence {
+            select = if query.newest_first {
+                select.where_lt("published_seq", seq_to_value(cursor))
+            } else {
+                select.where_gt("published_seq", seq_to_value(cursor))
+            };
         }
         let rows = select.execute(&**self.db).await?;
         let milestones = rows

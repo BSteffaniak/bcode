@@ -119,10 +119,15 @@ pub struct SessionMilestoneEvaluationCompletion {
 /// Bounded publication-ordered query (maximum 200 entries).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMilestoneQuery {
-    /// Exclusive publication sequence cursor.
+    /// Exclusive publication sequence cursor: entries after it in ascending order, or before
+    /// it when `newest_first` is set.
     pub after_sequence: Option<u64>,
     /// Requested page size, from 1 through 200.
     pub limit: usize,
+    /// Return the latest milestones first, in descending publication order. The page's
+    /// `next_after_sequence` then continues toward older entries.
+    #[serde(default)]
+    pub newest_first: bool,
 }
 /// One milestone and its canonical publication sequence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,7 +142,7 @@ pub struct SessionMilestoneEntry {
 /// Bounded milestone page, independent of generation plugin availability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMilestonePage {
-    /// Entries in ascending publication sequence order.
+    /// Entries in publication sequence order: ascending, or descending for a newest-first query.
     pub milestones: Vec<SessionMilestoneEntry>,
     /// Exclusive cursor when another page may exist.
     pub next_after_sequence: Option<u64>,

@@ -233,7 +233,8 @@ async fn assert_completed_publication_queries(manager: &SessionManager, id: Sess
                 id,
                 SessionMilestoneQuery {
                     after_sequence: None,
-                    limit: 1
+                    limit: 1,
+                    newest_first: false,
                 }
             )
             .await

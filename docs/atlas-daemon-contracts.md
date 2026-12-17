@@ -235,3 +235,17 @@ tier's limits is rejected with `session_subscription_invalid_window`.
   subscribe again. Execution is unaffected by any subscription ending.
 * `follow_session_view_subscribed` resubscribes with backoff after a window observation ends,
   and reports `Disconnected` when the first subscription is rejected or the connection is lost.
+
+## Latest milestones
+
+`SessionMilestoneQuery` gains `newest_first: bool` (default `false`). A newest-first query
+returns up to `limit` (at most 200) milestones in descending publication order, so an outline
+can read the latest N without paging through older entries. `after_sequence` is then an
+exclusive upper cursor, and the page's `next_after_sequence` continues toward older entries.
+The read is the same bounded indexed projection query as ascending pages.
+
+```rust
+BcodeClient::session_milestones(&self, session_id, SessionMilestoneQuery {
+    after_sequence: None, limit: n, newest_first: true,
+})
+```

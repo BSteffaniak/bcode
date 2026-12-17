@@ -4031,6 +4031,7 @@ impl TuiEffect {
                         bcode_session_models::SessionMilestoneQuery {
                             after_sequence: request.after_sequence,
                             limit: 200,
+                            newest_first: false,
                         },
                     )
                     .await,

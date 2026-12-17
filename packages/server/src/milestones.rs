@@ -490,6 +490,7 @@ pub async fn handle(
                     bcode_session_models::SessionMilestoneQuery {
                         after_sequence: None,
                         limit: 20,
+                        newest_first: false,
                     },
                 )
                 .await
@@ -914,6 +915,7 @@ mod tests {
                 bcode_session_models::SessionMilestoneQuery {
                     after_sequence: None,
                     limit: 20,
+                    newest_first: false,
                 },
             )
             .await
@@ -969,6 +971,7 @@ mod tests {
                 bcode_session_models::SessionMilestoneQuery {
                     after_sequence: None,
                     limit: 20,
+                    newest_first: false,
                 },
             )
             .await
@@ -1113,7 +1116,8 @@ mod tests {
                     session_id,
                     bcode_session_models::SessionMilestoneQuery {
                         after_sequence: None,
-                        limit: 20
+                        limit: 20,
+                        newest_first: false,
                     }
                 )
                 .await

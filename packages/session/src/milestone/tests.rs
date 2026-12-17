@@ -640,6 +640,7 @@ async fn assert_publication_projections(
         .milestones(SessionMilestoneQuery {
             after_sequence: None,
             limit: 1,
+            newest_first: false,
         })
         .await
         .unwrap();
@@ -649,11 +650,32 @@ async fn assert_publication_projections(
     assert_eq!(
         db.milestones(SessionMilestoneQuery {
             after_sequence: Some(published_sequence),
-            limit: 1
+            limit: 1,
+            newest_first: false,
         })
         .await
         .unwrap()
         .milestones,
+        [] as [bcode_session_models::SessionMilestoneEntry; 0]
+    );
+    // Newest-first pages read backwards from an exclusive upper cursor.
+    let newest = |after_sequence| {
+        db.milestones(SessionMilestoneQuery {
+            after_sequence,
+            limit: 1,
+            newest_first: true,
+        })
+    };
+    assert_eq!(newest(None).await.unwrap().milestones, page.milestones);
+    assert_eq!(
+        newest(Some(published_sequence + 1))
+            .await
+            .unwrap()
+            .milestones,
+        page.milestones
+    );
+    assert_eq!(
+        newest(Some(published_sequence)).await.unwrap().milestones,
         [] as [bcode_session_models::SessionMilestoneEntry; 0]
     );
     assert!(
@@ -723,7 +745,8 @@ async fn assert_reopened_publication(
         reopened
             .milestones(SessionMilestoneQuery {
                 after_sequence: None,
-                limit: 10
+                limit: 10,
+                newest_first: false,
             })
             .await
             .unwrap(),

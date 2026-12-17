@@ -5709,6 +5709,7 @@ async fn handle_session_command(command: Box<SessionCommand>) -> Result<(), CliE
                             bcode_session_models::SessionMilestoneQuery {
                                 after_sequence: *after_sequence,
                                 limit: *limit as usize,
+                                newest_first: false,
                             },
                         )
                         .await?;

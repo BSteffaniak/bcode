@@ -649,6 +649,7 @@ impl Coordinator {
             query: SessionMilestoneQuery {
                 after_sequence: after,
                 limit,
+                newest_first: false,
             },
         }
     }
