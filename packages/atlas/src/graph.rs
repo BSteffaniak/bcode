@@ -90,6 +90,9 @@ pub struct SessionNode {
     pub spawn_anchor: Option<u64>,
     /// Whether a catalog change reported this summary stale.
     pub stale: bool,
+    /// Why the session's state could not be read, when the source reported it damaged or
+    /// unreadable. Renderers show it rather than a load that never finishes.
+    pub issue: Option<String>,
     last_touched: u64,
 }
 
@@ -104,6 +107,7 @@ impl SessionNode {
             children: ChildListing::default(),
             spawn_anchor: None,
             stale: false,
+            issue: None,
             last_touched: tick,
         }
     }
@@ -211,6 +215,9 @@ pub enum WorldUpdate {
     Glances(Vec<SessionGlance>),
     /// Subtree probes arrived.
     Probes(Vec<SubtreeProbe>),
+    /// Sessions whose state could not be read (damaged or unreadable), with why. A later
+    /// glance of the session clears it.
+    Unavailable(Vec<(SessionId, String)>),
     /// A milestone page arrived.
     Outline {
         /// Session.
@@ -234,7 +241,11 @@ impl WorldUpdate {
             | Self::ChildSpawned { .. }
             | Self::Known(_) => true,
             Self::CatalogChanged { removed, .. } => !removed.is_empty(),
-            Self::Activity(_) | Self::Glances(_) | Self::Probes(_) | Self::Outline { .. } => false,
+            Self::Activity(_)
+            | Self::Glances(_)
+            | Self::Probes(_)
+            | Self::Unavailable(_)
+            | Self::Outline { .. } => false,
         }
     }
 }
@@ -499,7 +510,17 @@ impl WorldGraph {
             }
             WorldUpdate::Glances(glances) => {
                 for glance in glances {
-                    self.observe(glance.session_id, |node| node.glance = Some(glance));
+                    self.observe(glance.session_id, |node| {
+                        node.glance = Some(glance);
+                        node.issue = None;
+                    });
+                }
+            }
+            WorldUpdate::Unavailable(sessions) => {
+                for (id, reason) in sessions {
+                    if let Some(node) = self.sessions.get_mut(&id) {
+                        node.issue = Some(reason);
+                    }
                 }
             }
             WorldUpdate::Probes(probes) => {

@@ -200,6 +200,7 @@ impl SessionPanel {
         self.transcript.retain(&resident);
         let count = snapshot.transcript.items.len();
         self.snapshot = Some(snapshot);
+        self.failed = None;
         if self.answer.as_ref().is_some_and(|(id, _)| {
             !matches!(self.pending(), Some(Pending::Interaction(i)) if i.interaction_id == *id)
         }) {

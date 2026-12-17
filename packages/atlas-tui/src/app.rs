@@ -287,9 +287,18 @@ impl Board<'_> {
                     || SessionData::empty(*id, wanted),
                     |session| SessionData::from_node(session, wanted),
                 );
-                let view = self.panel(node).and_then(|panel| panel.snapshot.as_deref());
+                let panel = self.panel(node);
+                let view = panel.and_then(|panel| panel.snapshot.as_deref());
+                // A window that failed to attach is not loading: it shows why instead.
+                let failed = panel
+                    .filter(|panel| panel.snapshot.is_none())
+                    .and_then(|panel| panel.failed.as_deref());
                 let session = session
-                    .with_view(Cached::of(view, wanted >= DataTier::Window))
+                    .with_view(Cached::of(
+                        view,
+                        wanted >= DataTier::Window && failed.is_none(),
+                    ))
+                    .with_issue(failed)
                     .with_decorations(self.decorations.get(id).map_or(&[][..], Vec::as_slice))
                     .with_children(self.children.get(id).map_or(&[][..], Vec::as_slice));
                 Some(BandData::session(session, self.theme, self.motion))

@@ -21,7 +21,8 @@ use bcode_session_models::{
 };
 
 use crate::source::{
-    AtlasDataSource, CatalogChange, SessionGlance, SourceCapabilities, SourceError, SubtreeProbe,
+    AtlasDataSource, CatalogChange, GlanceBatch, SessionGlance, SourceCapabilities, SourceError,
+    SubtreeProbe,
 };
 
 /// A window follow opened on the fake source.
@@ -86,6 +87,7 @@ struct State {
     stats: FakeStats,
     wakers: Vec<Waker>,
     failing: BTreeSet<&'static str>,
+    damaged: BTreeMap<SessionId, String>,
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -131,6 +133,27 @@ impl FakeDataSource {
     pub fn upsert(&self, summary: SessionSummary) {
         self.change(|state| {
             state.sessions.insert(summary.id, summary);
+        });
+    }
+
+    /// Remove a session, as deleting it does.
+    pub fn remove(&self, session: SessionId) {
+        self.change(|state| {
+            state.sessions.remove(&session);
+            state.activity.remove(&session);
+            state.milestones.remove(&session);
+        });
+    }
+
+    /// Report a session's state as damaged (`Some(reason)`) or readable again (`None`).
+    pub fn set_damaged(&self, session: SessionId, reason: Option<&str>) {
+        self.change(|state| match reason {
+            Some(reason) => {
+                state.damaged.insert(session, reason.to_owned());
+            }
+            None => {
+                state.damaged.remove(&session);
+            }
         });
     }
 
@@ -587,21 +610,26 @@ impl AtlasDataSource for FakeDataSource {
     fn glance_batch(
         &self,
         sessions: Vec<SessionId>,
-    ) -> impl Future<Output = Result<Vec<SessionGlance>, SourceError>> + Send {
+    ) -> impl Future<Output = Result<GlanceBatch, SourceError>> + Send {
         let mut state = lock(&self.state);
         let result = match Self::capabilities_of(&state).glance_batch {
             Some(max) if sessions.len() <= max => {
-                let glances = sessions
-                    .iter()
-                    .filter(|id| state.sessions.contains_key(id))
-                    .map(|id| SessionGlance {
-                        session_id: *id,
-                        states: state.activity.get(id).cloned().unwrap_or_default(),
-                        ..SessionGlance::default()
-                    })
-                    .collect();
+                let mut batch = GlanceBatch::default();
+                for id in &sessions {
+                    if !state.sessions.contains_key(id) {
+                        batch.missing.push(*id);
+                    } else if let Some(reason) = state.damaged.get(id) {
+                        batch.unavailable.push((*id, reason.clone()));
+                    } else {
+                        batch.glances.push(SessionGlance {
+                            session_id: *id,
+                            states: state.activity.get(id).cloned().unwrap_or_default(),
+                            ..SessionGlance::default()
+                        });
+                    }
+                }
                 state.stats.glance_batches += 1;
-                Ok(glances)
+                Ok(batch)
             }
             Some(_) => Err(SourceError::failed("glance_capacity", "batch too large")),
             None => Err(SourceError::unsupported("glance_batch")),

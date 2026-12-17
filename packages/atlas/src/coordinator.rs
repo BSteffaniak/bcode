@@ -24,7 +24,7 @@ use bcode_session_models::{
 
 use crate::graph::{WorldGraph, WorldUpdate};
 use crate::planner::{ResidencyBudgets, TierPlan};
-use crate::source::{CatalogChange, SessionGlance, SourceCapabilities, SourceError, SubtreeProbe};
+use crate::source::{CatalogChange, GlanceBatch, SourceCapabilities, SourceError, SubtreeProbe};
 
 /// Identity of one activity watch the coordinator manages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -150,7 +150,7 @@ pub enum Completion {
         /// Requested sessions.
         sessions: Vec<SessionId>,
         /// The glances or failure.
-        result: Result<Vec<SessionGlance>, SourceError>,
+        result: Result<GlanceBatch, SourceError>,
     },
     /// Subtree probes were read.
     Probes {
@@ -853,11 +853,23 @@ impl Coordinator {
                     self.glance_in_flight.remove(id);
                 }
                 match result {
-                    Ok(glances) => {
+                    Ok(batch) => {
                         for id in &sessions {
                             self.glance_read_at.insert(*id, now_ms);
                         }
-                        step.updates.push(WorldUpdate::Glances(glances));
+                        step.updates.push(WorldUpdate::Glances(batch.glances));
+                        // An absent session left the catalog; a damaged one is shown as such.
+                        if !batch.missing.is_empty() {
+                            step.updates.push(WorldUpdate::CatalogChanged {
+                                revision: 0,
+                                changed: Some(Vec::new()),
+                                removed: batch.missing,
+                            });
+                        }
+                        if !batch.unavailable.is_empty() {
+                            step.updates
+                                .push(WorldUpdate::Unavailable(batch.unavailable));
+                        }
                     }
                     Err(_) => {
                         for id in sessions {
@@ -1049,6 +1061,84 @@ mod tests {
                 .filter(|c| matches!(c, Command::OpenWindow { .. }))
                 .count(),
             8
+        );
+    }
+
+    #[test]
+    fn a_change_without_a_delta_refreshes_the_catalog() {
+        let mut coordinator = coordinator();
+        let graph = WorldGraph::default();
+        let _ = coordinator.reconcile(&TierPlan::default(), &graph, false, 0);
+        let _ = coordinator.complete(
+            Completion::CatalogPage {
+                first: true,
+                result: Err(SourceError::failed("test", "first page lost")),
+            },
+            1,
+        );
+        let step = coordinator.complete(
+            Completion::CatalogChange(Ok(CatalogChange {
+                revision: 9,
+                changed: None,
+                removed: Vec::new(),
+            })),
+            2,
+        );
+        assert!(matches!(
+            step.updates.as_slice(),
+            [WorldUpdate::CatalogChanged {
+                revision: 9,
+                changed: None,
+                ..
+            }]
+        ));
+        assert!(
+            step.commands
+                .iter()
+                .any(|command| matches!(command, Command::ListCatalog { cursor: None, .. })),
+            "the visible pages are read again: {:?}",
+            step.commands
+        );
+        assert!(step.commands.contains(&Command::NextCatalogChange));
+    }
+
+    #[test]
+    fn absent_and_damaged_glances_remove_and_flag_sessions() {
+        let mut coordinator = coordinator();
+        let step = coordinator.complete(
+            Completion::Glances {
+                sessions: vec![id(1), id(2), id(3)],
+                result: Ok(GlanceBatch {
+                    glances: vec![crate::source::SessionGlance {
+                        session_id: id(1),
+                        ..crate::source::SessionGlance::default()
+                    }],
+                    missing: vec![id(2)],
+                    unavailable: vec![(id(3), "event log damaged".to_owned())],
+                }),
+            },
+            5,
+        );
+        let mut graph = WorldGraph::default();
+        for n in 1..=3 {
+            graph.apply(WorldUpdate::Known(Box::new(crate::graph::tests::summary(
+                id(n),
+                None,
+                1,
+            ))));
+        }
+        for update in step.updates {
+            graph.apply(update);
+        }
+        assert!(
+            graph
+                .session(id(1))
+                .is_some_and(|node| node.glance.is_some())
+        );
+        assert!(graph.session(id(2)).is_none(), "an absent session left");
+        assert_eq!(
+            graph.session(id(3)).and_then(|node| node.issue.as_deref()),
+            Some("event log damaged")
         );
     }
 }

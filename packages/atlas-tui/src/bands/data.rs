@@ -150,6 +150,9 @@ pub struct SessionData<'a> {
     pub decorations: &'a [(&'a str, &'a PanelDecoration)],
     /// Children drawn inline at `Condensed`.
     pub children: &'a [ChildRef<'a>],
+    /// Why the session's state could not be read (damaged, unreadable, or its window failed
+    /// to attach), shown instead of a load that never finishes.
+    pub issue: Option<&'a str>,
 }
 
 impl<'a> SessionData<'a> {
@@ -167,6 +170,7 @@ impl<'a> SessionData<'a> {
             view: Cached::of(None, wanted >= DataTier::Window),
             decorations: &[],
             children: &[],
+            issue: None,
         }
     }
 
@@ -197,7 +201,18 @@ impl<'a> SessionData<'a> {
             view: Cached::of(None, wanted >= DataTier::Window),
             decorations: &[],
             children: &[],
+            issue: node.issue.as_deref(),
         }
+    }
+
+    /// This data with `issue` reported (see [`Self::issue`]); a reported issue replaces an
+    /// earlier one.
+    #[must_use]
+    pub const fn with_issue(mut self, issue: Option<&'a str>) -> Self {
+        if issue.is_some() {
+            self.issue = issue;
+        }
+        self
     }
 
     /// This data with a followed window's snapshot.

@@ -129,6 +129,10 @@ fn status_row(session: &SessionData<'_>, data: &BandData<'_>) -> LineRow {
         spans.push(dot());
         spans.push(Span::styled(plain_inline(operation), theme.text));
     }
+    if let Some(issue) = session.issue {
+        spans.push(dot());
+        spans.push(Span::styled(format!("⚠ {issue}"), theme.tool_failed));
+    }
     LineRow::new(Line::from_spans(spans))
 }
 

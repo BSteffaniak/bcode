@@ -128,6 +128,17 @@ pub struct CatalogChange {
     pub removed: Vec<SessionId>,
 }
 
+/// What one glance batch read.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GlanceBatch {
+    /// Glances read.
+    pub glances: Vec<SessionGlance>,
+    /// Sessions the source reported absent: they left the catalog.
+    pub missing: Vec<SessionId>,
+    /// Sessions whose glance could not be read (damaged or unreadable state), with why.
+    pub unavailable: Vec<(SessionId, String)>,
+}
+
 /// Card-band data for one session.
 ///
 /// Filled by a glance batch where the source offers one. Without it, Atlas derives the
@@ -267,7 +278,7 @@ pub trait AtlasDataSource: Send + Sync + 'static {
     fn glance_batch(
         &self,
         sessions: Vec<SessionId>,
-    ) -> impl Future<Output = Result<Vec<SessionGlance>, SourceError>> + Send {
+    ) -> impl Future<Output = Result<GlanceBatch, SourceError>> + Send {
         let _ = sessions;
         std::future::ready(Err(SourceError::unsupported("glance_batch")))
     }

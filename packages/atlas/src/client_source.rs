@@ -20,9 +20,12 @@ use bcode_session_models::{
 };
 
 use crate::source::{
-    AtlasDataSource, BudgetRequest, CatalogChange, SessionGlance, SourceCapabilities, SourceError,
-    SubtreeProbe,
+    AtlasDataSource, BudgetRequest, CatalogChange, GlanceBatch, SessionGlance, SourceCapabilities,
+    SourceError, SubtreeProbe,
 };
+
+/// The daemon's failure code for a session that does not exist.
+const SESSION_NOT_FOUND: &str = "session_not_found";
 
 fn client_error(error: &ClientError) -> SourceError {
     SourceError::failed("client", error.to_string())
@@ -215,23 +218,26 @@ impl AtlasDataSource for ClientDataSource {
         (watch, result)
     }
 
-    async fn glance_batch(
-        &self,
-        sessions: Vec<SessionId>,
-    ) -> Result<Vec<SessionGlance>, SourceError> {
+    async fn glance_batch(&self, sessions: Vec<SessionId>) -> Result<GlanceBatch, SourceError> {
         let batch = self
             .client
             .session_glance(sessions)
             .await
             .map_err(|error| client_error(&error))?;
         let observed_at_ms = batch.observed_at_ms;
-        // Failed entries are omitted so the caller keeps its best cached tier for them.
-        Ok(batch
-            .entries
-            .into_iter()
-            .filter_map(|entry| entry.glance.ok())
-            .map(|glance| glance_from_daemon(glance, observed_at_ms))
-            .collect())
+        // One bad entry never fails the batch: an absent session left the catalog, and any
+        // other failure (damaged or unreadable state) is surfaced with the daemon's message.
+        let mut out = GlanceBatch::default();
+        for entry in batch.entries {
+            match entry.glance {
+                Ok(glance) => out.glances.push(glance_from_daemon(glance, observed_at_ms)),
+                Err(failure) if failure.code == SESSION_NOT_FOUND => {
+                    out.missing.push(entry.session_id);
+                }
+                Err(failure) => out.unavailable.push((entry.session_id, failure.message)),
+            }
+        }
+        Ok(out)
     }
 
     async fn probe_subtrees(
