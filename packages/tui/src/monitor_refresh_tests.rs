@@ -38,6 +38,7 @@ fn visible_monitor_coalesces_requests_and_skips_busy_periodic_reads() {
         assert!(app.stamp_child_effect(&mut request));
     }
     assert!(app.take_monitor_refresh().is_empty());
+    app.monitor_toggle_pin();
     app.release_child_panel_focus();
     let key = InvalidationKey::new(MONITOR_REFRESH_KEY);
     let due = app.monitor_refresh.deadline.unwrap();
@@ -81,7 +82,12 @@ fn watch_errors_and_older_replacements_keep_the_accepted_observation() {
             },
         );
         assert_eq!(app.child_activity.as_ref(), Some(&accepted));
-        assert!(app.child_activity_text().contains("offline"));
+        assert!(
+            app.monitor_presentation()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("offline"))
+        );
     }
     let mut reset = page(root, SessionId::new(), 30);
     reset.descendants.clear();

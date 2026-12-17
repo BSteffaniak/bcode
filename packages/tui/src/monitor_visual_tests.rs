@@ -145,9 +145,9 @@ fn monitor_visual_resize_round_trip() {
                 .rect;
             let line = buffer.row_symbols(row.y).unwrap();
             assert!(line.contains(TITLE), "{line}");
-            assert!(line.contains("running"), "{line}");
+            assert!(line.contains("Running"), "{line}");
             if width == 132 {
-                for label in ["idle", "queued", "failed", "unknown", "input"] {
+                for label in ["Idle", "Queued", "Failed", "Unverified", "input"] {
                     assert!(text.contains(label), "missing {label}");
                 }
                 assert!(text.matches(TITLE).count() >= 2, "tree and details");

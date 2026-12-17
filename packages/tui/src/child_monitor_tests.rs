@@ -645,7 +645,7 @@ fn monitor_painted_panel_preserves_status_color_and_visible_chevron_geometry() {
                         ))
                         .unwrap()
                         .symbol,
-                    ">"
+                    "▸"
                 );
                 let status = crate::monitor_presentation::status_styles(
                     theme.text,
@@ -784,7 +784,7 @@ fn monitor_rows_with_pending_inbox_items_carry_a_needs_you_badge() {
     app.toggle_child_panel();
     let before = render_rows(&mut app, 100);
     assert!(before.contains("blocked worker"), "{before}");
-    assert!(!before.contains("needs you"), "{before}");
+    assert!(!before.contains("Needs you"), "{before}");
 
     assert!(app.absorb_inbox_summary(Ok(crate::attention::fixtures::summary_for(child.id, true))));
     let wide = render_rows(&mut app, 100);
@@ -792,17 +792,17 @@ fn monitor_rows_with_pending_inbox_items_carry_a_needs_you_badge() {
         .lines()
         .find(|line| line.contains("blocked worker"))
         .expect("child row");
-    assert!(row.contains("! needs you"), "{row}");
+    assert!(row.contains("Needs you"), "{row}");
 
     let narrow = render_rows(&mut app, 40);
     let row = narrow
         .lines()
-        .find(|line| line.contains("> ! "))
+        .find(|line| line.contains("◆"))
         .unwrap_or_else(|| panic!("narrow badge: {narrow}"));
     assert!(row.contains("blo"), "the title keeps its share: {row}");
 
     // An unavailable inbox removes the badge.
     assert!(app.absorb_inbox_summary(Err("inbox disabled".to_owned())));
-    assert!(!render_rows(&mut app, 100).contains("needs you"));
+    assert!(!render_rows(&mut app, 100).contains("Needs you"));
     drop(app);
 }

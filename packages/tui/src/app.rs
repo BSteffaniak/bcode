@@ -1404,10 +1404,17 @@ impl BmuxApp {
     /// Refocus a visible panel, or explicitly close a focused one.
     pub fn toggle_child_panel(&mut self) {
         if self.child_panel_focused() {
+            self.stop_monitor_refresh();
             self.child_panel = ChildPanelPresentation::Hidden;
         } else {
             self.open_child_panel();
         }
+    }
+
+    const fn stop_monitor_refresh(&mut self) {
+        self.monitor_refresh.requested = false;
+        self.monitor_refresh.manual = false;
+        self.monitor_refresh.deadline = None;
     }
 
     /// Return to the composer, leaving only a pinned overview visible.
@@ -1415,6 +1422,7 @@ impl BmuxApp {
         self.child_panel = if self.monitor_pinned() {
             ChildPanelPresentation::Pinned
         } else {
+            self.stop_monitor_refresh();
             ChildPanelPresentation::Hidden
         };
     }
@@ -1685,14 +1693,24 @@ impl BmuxApp {
                 .iter()
                 .map(|s| (s.id, s.parent_id))
                 .collect();
-            for (&child, &parent) in &parents {
+            let sources = tree
+                .observations
+                .iter()
+                .map(|(&id, (activity, _))| (id, activity.parent_id))
+                .chain(
+                    parents
+                        .iter()
+                        .filter(|(id, _)| {
+                            !tree.observations.contains_key(id) && tree.waiting.contains_key(id)
+                        })
+                        .map(|(&id, &parent)| (id, parent)),
+                );
+            for (child, parent) in sources {
                 let active = tree.observations.get(&child).is_some_and(|(activity, _)| {
                     bcode_session_view::child_activity::has_active_evidence(activity)
                 });
                 let attention = tree.needs_attention(child);
-                if !active && !attention && !tree.observations.contains_key(&child) {
-                    continue;
-                }
+
                 let mut next = parent;
                 let mut visited = BTreeSet::from([child]);
                 while let Some(id) = next

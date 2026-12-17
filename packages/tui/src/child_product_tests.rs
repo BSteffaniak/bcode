@@ -464,6 +464,7 @@ async fn monitor_panel_wheel_navigates_and_outside_press_consumes_the_gesture() 
             issues: vec![],
         },
     );
+    model.chat.app.monitor_toggle_tree();
     model.chat.app.open_child_panel();
     let area = Rect::new(0, 0, 80, 24);
     let mut buffer = bmux_tui::buffer::Buffer::empty(area);
