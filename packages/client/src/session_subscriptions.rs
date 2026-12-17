@@ -18,7 +18,7 @@ use bcode_session_models::{
     SessionSubscriptionPayload, SessionSubscriptionTarget,
 };
 use bcode_session_view_models::SessionViewSnapshot;
-use tokio::io::{ReadHalf, WriteHalf};
+use switchy_async::io::{ReadHalf, WriteHalf};
 use tokio::sync::{Notify, oneshot};
 
 use crate::{BcodeClient, ClientError, LocalIpcStream};
@@ -452,7 +452,7 @@ impl BcodeClient {
             return Err(ClientError::UnexpectedResponse);
         };
         let next_request = connection.next_request_id;
-        let (reader, writer) = tokio::io::split(connection.stream);
+        let (reader, writer) = switchy_async::io::split(connection.stream);
         let shared = Arc::new(Shared {
             writer: tokio::sync::Mutex::new(Some(writer)),
             pending: Mutex::default(),
