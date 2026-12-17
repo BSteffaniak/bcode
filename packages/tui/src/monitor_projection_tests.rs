@@ -138,7 +138,7 @@ fn scrolling_reorders_by_identity_and_filters_without_losing_the_anchor() {
     assert_eq!(app.selected_monitor_session(), Some(selected));
     app.monitor_toggle_tree();
     assert!(app.monitor_context().tree);
-    assert!(app.monitor_context().groups.is_empty());
+    assert_eq!(app.monitor_context().groups, []);
     assert_eq!(app.selected_monitor_session(), Some(selected));
 }
 
@@ -158,7 +158,7 @@ fn attention_reveals_loaded_work_below_a_collapsed_tree_branch() {
             issues: vec![],
         },
     );
-    assert!(app.monitor_presentation().rows.is_empty());
+    assert_eq!(app.monitor_presentation().rows, []);
     assert!(app.absorb_inbox_summary(Ok(crate::attention::fixtures::summary_for(id, true))));
     assert_eq!(app.selected_monitor_session(), Some(id));
     app.monitor_toggle_tree();

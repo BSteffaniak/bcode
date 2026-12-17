@@ -60,6 +60,7 @@ fn visible_monitor_coalesces_requests_and_skips_busy_periodic_reads() {
     app.handle_invalidations(&[key], due);
     assert!(app.monitor_refresh.deadline.is_none());
     assert!(app.take_monitor_refresh().is_empty());
+    drop(app);
 }
 
 #[test]
@@ -111,4 +112,5 @@ fn terminal_continuation_keeps_previous_observations_and_restarts_paging() {
     let combined = app.child_activity.as_ref().unwrap();
     assert_eq!(combined.descendants.len(), 2);
     assert_eq!(combined.coverage, SessionActivityCoverage::Partial);
+    drop(app);
 }

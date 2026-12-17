@@ -518,6 +518,7 @@ async fn monitor_panel_wheel_navigates_and_outside_press_consumes_the_gesture() 
             ))
             .is_none()
     );
+    drop(model);
 }
 
 #[tokio::test]
@@ -728,4 +729,5 @@ async fn monitor_journey_pin_refocus_title_search_tree_and_reopen() {
     assert!(model.chat.app.child_panel_focused());
     assert!(screen(&mut model).contains("Pine build"));
     assert_eq!(model.chat.app.composer().text(), "draft 子text");
+    drop(model);
 }

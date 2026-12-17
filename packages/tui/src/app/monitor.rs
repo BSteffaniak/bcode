@@ -107,13 +107,13 @@ impl BmuxApp {
                 if required != group {
                     continue;
                 }
-            } else if !filter.is_empty()
-                && !(group.label().to_lowercase().contains(&filter)
-                    || summary.display_title().to_lowercase().contains(&filter)
-                    || summary.id.to_string().contains(&filter)
-                    || activity
-                        .and_then(|a| a.evidence.as_ref()?.current_operation.as_deref())
-                        .is_some_and(|op| op.to_lowercase().contains(&filter)))
+            } else if !(filter.is_empty()
+                || group.label().to_lowercase().contains(&filter)
+                || summary.display_title().to_lowercase().contains(&filter)
+                || summary.id.to_string().contains(&filter)
+                || activity
+                    .and_then(|a| a.evidence.as_ref()?.current_operation.as_deref())
+                    .is_some_and(|op| op.to_lowercase().contains(&filter)))
             {
                 continue;
             }

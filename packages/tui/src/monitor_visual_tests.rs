@@ -125,7 +125,7 @@ fn monitor_visual_resize_round_trip() {
                 assert_eq!(hit.rect.intersection(area), hit.rect);
             }
             if area.is_empty() {
-                assert!(hits.is_empty());
+                assert_eq!(hits, []);
                 continue;
             }
             assert!(!text.contains('�'));

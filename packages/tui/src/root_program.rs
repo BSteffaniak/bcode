@@ -9299,6 +9299,7 @@ mod tests {
                 .is_some()
         );
         assert!(model.chat.app.child_panel_focused());
+        drop(model);
     }
 
     #[tokio::test]
@@ -9338,6 +9339,7 @@ mod tests {
         assert!(model.route_monitor_mouse(press).is_none());
         assert!(!model.chat.app.child_panel_focused());
         assert!(model.monitor_press.is_none());
+        drop(model);
     }
 
     #[tokio::test]
@@ -9363,6 +9365,7 @@ mod tests {
                 )))
                 .unwrap();
             assert_eq!(model.chat.app.composer().text(), "draft");
+            drop(model);
         }
     }
 
@@ -9402,6 +9405,7 @@ X"
         assert!(!model.chat.app.child_panel_focused());
         assert!(model.chat.app.child_panel_open());
         assert_eq!(model.chat.app.composer().text(), "draft");
+        drop(model);
     }
 
     fn root_test_model() -> super::BcodeRuntimeModel {

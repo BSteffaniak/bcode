@@ -152,4 +152,5 @@ fn rapid_priority_changes_keep_selection_through_filter_tree_and_reopen() {
     assert_selected(&app, target);
     app.monitor_toggle_tree();
     assert_selected(&app, target);
+    drop(app);
 }
