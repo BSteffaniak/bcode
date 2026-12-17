@@ -581,6 +581,15 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
+    /// `value` as the current type writes it. Generated harness contracts write an absent
+    /// optional as null and an empty list as `[]`, which historical sources omit, so a source
+    /// compares with its normalization once both are in the current representation.
+    fn as_written<T: serde::de::DeserializeOwned + serde::Serialize>(
+        value: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::to_value(serde_json::from_value::<T>(value).unwrap()).unwrap()
+    }
+
     const SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
 
     #[derive(Debug, Deserialize)]
@@ -2186,7 +2195,10 @@ mod tests {
             );
             assert!(!normalized.retired_known);
             let converted = serde_json::to_value(normalized.event).unwrap();
-            assert_eq!(converted["kind"], source["kind"]);
+            assert_eq!(
+                converted["kind"],
+                as_written::<SessionEventKind>(source["kind"].clone())
+            );
             assert_eq!(converted["sequence"], source["sequence"]);
             assert_eq!(converted["timestamp_ms"], source["timestamp_ms"]);
             assert_eq!(converted["session_id"], source["session_id"]);
@@ -2819,7 +2831,9 @@ mod tests {
                     expected["inventory_commitments"] = serde_json::json!([]);
                     assert_eq!(
                         serde_json::to_value(operation).unwrap(),
-                        expected,
+                        as_written::<
+                            bcode_session_models::external_harness::ExternalHarnessOperation,
+                        >(expected),
                         "all source evidence and identities survive preparation"
                     );
                     operation.validate().unwrap();
@@ -3022,7 +3036,10 @@ mod tests {
                     payload["kind"]["external_harness_operation"]["operation"]["inventory_commitments"] =
                         serde_json::json!([]);
                 }
-                assert_eq!(serde_json::to_value(normalized.event).unwrap(), payload);
+                assert_eq!(
+                    serde_json::to_value(normalized.event).unwrap(),
+                    as_written::<SessionEvent>(payload.clone())
+                );
                 assert!(!normalized.retired_known);
                 assert!(normalized.historical_source.is_none());
             }
@@ -3147,14 +3164,17 @@ mod tests {
         current_payload["schema_version"] = crate::CURRENT_EVENT_SCHEMA.into();
         assert_eq!(
             serde_json::to_value(&current.event).unwrap(),
-            current_payload
+            as_written::<SessionEvent>(current_payload.clone())
         );
         for writer in [18, 19, 20] {
             let migrated = normalize_canonical_row_for_writer_epoch(&row, writer).unwrap();
             let mut expected = current_payload.clone();
             expected["kind"]["external_harness_operation"]["operation"]["inventory_commitments"] =
                 serde_json::json!([]);
-            assert_eq!(serde_json::to_value(migrated.event).unwrap(), expected);
+            assert_eq!(
+                serde_json::to_value(migrated.event).unwrap(),
+                as_written::<SessionEvent>(expected)
+            );
             assert_eq!(
                 migrated.historical_source.as_deref(),
                 Some("55:external_harness_operation")
