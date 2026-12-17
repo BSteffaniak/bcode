@@ -346,8 +346,8 @@ impl PlaneItems for Board<'_> {
             // size it passes. Larger, it reflows, which keeps its text legible.
             let natural = self.world.natural(&entry.node);
             return Some(content.readable(ScreenSize::new(
-                (natural.width * THUMBNAIL_BELOW - 2.0).max(1.0),
-                (natural.height * THUMBNAIL_BELOW - 2.0).max(1.0),
+                natural.width.mul_add(THUMBNAIL_BELOW, -2.0).max(1.0),
+                natural.height.mul_add(THUMBNAIL_BELOW, -2.0).max(1.0),
             )));
         }
         Some(content)
@@ -1242,7 +1242,7 @@ impl<H: Host> Atlas<H> {
         }
         // Slots hold still while the camera moves, so a flight's target does not move under it
         // as the parent reflows at each size it passes through.
-        if self.plane.is_animating() {
+        if self.plane.is_animating() || self.snap.animating() {
             return;
         }
         let Some(painted) = self.painted.as_ref() else {

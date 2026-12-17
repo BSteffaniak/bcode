@@ -401,7 +401,12 @@ fn candidates<'a>(input: &PlannerInput<'a>) -> Vec<Candidate<'a>> {
             .unwrap_or(DataTier::Catalog);
         if !node.id.is_session() {
             wanted = DataTier::Catalog;
-        } else if wanted == DataTier::Live && input.selected != Some(&node.id) {
+        } else if input.selected == Some(&node.id) {
+            // The selected session takes the keyboard at any zoom (its composer, status and
+            // dock are drawn in the floating strip when its band draws none), so it is followed
+            // live whatever its band.
+            wanted = DataTier::Live;
+        } else if wanted == DataTier::Live {
             wanted = DataTier::Window;
         }
         candidates.push(Candidate {
@@ -642,6 +647,21 @@ mod tests {
         let planned = plan(&input);
         assert_eq!(planned.granted(&session(1)), DataTier::Window);
         assert_eq!(planned.granted(&session(2)), DataTier::Live);
+    }
+
+    #[test]
+    fn the_selected_node_goes_live_even_when_drawn_small() {
+        let bands = BandThresholds::default();
+        let nodes = [
+            node(1, Rect::new(0.0, 0.0, 120.0, 40.0)),
+            node(2, Rect::new(130.0, 0.0, 120.0, 40.0)),
+        ];
+        let mut input = input(&nodes, &bands, camera(0.0, 0.0, 3_000.0, 500.0, 0.05));
+        let selected = session(2);
+        input.selected = Some(&selected);
+        let planned = plan(&input);
+        assert_eq!(planned.granted(&session(2)), DataTier::Live);
+        assert!(planned.granted(&session(1)) < DataTier::Window);
     }
 
     #[test]

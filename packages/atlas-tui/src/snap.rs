@@ -102,6 +102,12 @@ impl Snap {
         self.morphs.get(&frame).map_or(bounds, |morph| morph.to)
     }
 
+    /// Whether any panel is still on its way to where its morph ends.
+    #[must_use]
+    pub fn animating(&self) -> bool {
+        self.morphs.values().any(|morph| morph.start.is_some())
+    }
+
     /// Whether `frame`'s panel is drawn away from its natural extent.
     #[must_use]
     pub fn morphing(&self, frame: FrameId) -> bool {
