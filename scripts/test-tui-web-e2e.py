@@ -142,22 +142,48 @@ def security_checks(backend, args, identity):
             "foreign read/write/artifact denied and exact listener/embed origins admitted", "body and content-type limits"]
 
 
-def stop_browser_group(process):
-    """Stop only our new-session Chromium group before removing its profile."""
+def wait_for_browser_group(process, timeout):
+    """Whether every process of our new-session Chromium group exited within `timeout`."""
+    deadline = time.monotonic() + timeout
+    while True:
+        process.poll()
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def signal_browser_group(process, signum):
     try:
-        os.killpg(process.pid, signal.SIGTERM)
+        os.killpg(process.pid, signum)
     except ProcessLookupError:
         pass
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        pass
-    # The parent may exit before descendants finish writing the profile. Kill
-    # the entire owned group even when wait() already reaped the parent.
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+
+
+def stop_browser_group(process, close_over_cdp=None):
+    """Close only our new-session Chromium group, letting it exit normally if it will.
+
+    Chromium on macOS runs from a copy of its app bundle (about 1.5 GB, under the
+    per-user code_sign_clone directory) that it removes only when it exits normally,
+    so a killed browser leaks a copy. Ask it to close over CDP, then SIGTERM it, and
+    SIGKILL only a group still running after both; wait for the whole group, not
+    just the parent, before the caller removes the profile.
+    """
+    if close_over_cdp is not None and process.poll() is None:
+        try:
+            close_over_cdp()
+        except OSError:
+            pass
+        if wait_for_browser_group(process, 30):
+            process.wait(timeout=10)
+            return
+    signal_browser_group(process, signal.SIGTERM)
+    if not wait_for_browser_group(process, 30):
+        signal_browser_group(process, signal.SIGKILL)
+        wait_for_browser_group(process, 10)
     process.wait(timeout=10)
 
 
@@ -199,6 +225,11 @@ def browser_dom(command, url, evidence_dir=None, on_checkpoint=None):
                 if evidence_dir is not None:
                     (evidence_dir / 'chromium-stderr.txt').write_text(tail)
                 return f"exit status {process.returncode}; stderr tail:\n{tail}"
+
+            def close_over_cdp():
+                # No reply is awaited: the browser closes the pipe as it exits.
+                message = {"id": sequence + 1, "method": "Browser.close", "params": {}}
+                os.write(command_write, json.dumps(message).encode() + b"\0")
 
             def call(method, params, session=None):
                 nonlocal sequence
@@ -306,7 +337,7 @@ def browser_dom(command, url, evidence_dir=None, on_checkpoint=None):
                         json.dumps(submission_network, sort_keys=True))
                 initiating_error = sys.exception()
                 try:
-                    stop_browser_group(process)
+                    stop_browser_group(process, close_over_cdp)
                 except Exception as cleanup_error:
                     if initiating_error is None:
                         raise
@@ -447,6 +478,9 @@ def self_test(bundle):
 
 def main():
     import sys
+    # A terminated harness still runs its teardown, closing the browser it started.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda received, _frame: sys.exit(128 + received))
     if sys.argv[1:2] == ["--self-test"]:
         parser = argparse.ArgumentParser(description="Validate a real built distribution")
         parser.add_argument("--self-test", action="store_true")

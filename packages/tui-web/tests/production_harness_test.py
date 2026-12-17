@@ -57,30 +57,55 @@ class ResponseBounds(unittest.TestCase):
 
 
 class BrowserCleanup(unittest.TestCase):
-    def test_exited_parent_still_stops_owned_descendants(self):
-        process = mock.Mock(pid=12345)
-        process.wait.return_value = 0
-        with mock.patch.object(RUNNER.os, 'killpg') as kill:
-            RUNNER.stop_browser_group(process)
-        self.assertEqual(kill.call_args_list, [
-            mock.call(12345, RUNNER.signal.SIGTERM),
-            mock.call(12345, RUNNER.signal.SIGKILL),
-        ])
-        self.assertEqual(process.wait.call_count, 2)
+    """Teardown lets Chromium exit normally (it then removes its macOS code-sign clone)
+    and escalates only for a group still running."""
 
-    def test_parent_timeout_escalates_and_reaps(self):
+    def group(self, alive_until=None):
+        """A killpg stand-in: the group answers signal 0 until `alive_until` was sent."""
+        sent = []
+
+        def killpg(pid, signum):
+            sent.append(signum)
+            if signum == 0 and (alive_until is None or alive_until in sent):
+                raise ProcessLookupError
+        return sent, killpg
+
+    def stop(self, killpg, close=None):
         process = mock.Mock(pid=12345)
-        process.wait.side_effect = [RUNNER.subprocess.TimeoutExpired('chromium', 10), 0]
-        with mock.patch.object(RUNNER.os, 'killpg') as kill:
-            RUNNER.stop_browser_group(process)
-        self.assertEqual(kill.call_args_list[-1], mock.call(12345, RUNNER.signal.SIGKILL))
-        self.assertEqual(process.wait.call_count, 2)
+        process.poll.return_value = None
+        clock = iter(range(0, 10_000, 5))
+        with mock.patch.object(RUNNER.os, 'killpg', side_effect=killpg), \
+                mock.patch.object(RUNNER.time, 'monotonic', side_effect=lambda: next(clock)), \
+                mock.patch.object(RUNNER.time, 'sleep'):
+            RUNNER.stop_browser_group(process, close)
+        return process
+
+    def test_cdp_close_lets_the_browser_exit_without_signals(self):
+        sent, killpg = self.group()
+        close = mock.Mock()
+        process = self.stop(killpg, close)
+        close.assert_called_once()
+        self.assertEqual(sent, [0])
+        process.wait.assert_called_once()
+
+    def test_group_exiting_on_sigterm_is_not_killed(self):
+        sent, killpg = self.group(alive_until=RUNNER.signal.SIGTERM)
+        self.stop(killpg, mock.Mock())
+        self.assertIn(RUNNER.signal.SIGTERM, sent)
+        self.assertNotIn(RUNNER.signal.SIGKILL, sent)
+
+    def test_unresponsive_group_escalates_to_sigkill_and_is_reaped(self):
+        sent, killpg = self.group(alive_until=RUNNER.signal.SIGKILL)
+        process = self.stop(killpg, mock.Mock(side_effect=BrokenPipeError))
+        signals = [signum for signum in sent if signum != 0]
+        self.assertEqual(signals, [RUNNER.signal.SIGTERM, RUNNER.signal.SIGKILL])
+        process.wait.assert_called_once()
 
     def test_missing_group_is_already_stopped(self):
-        process = mock.Mock(pid=12345)
-        with mock.patch.object(RUNNER.os, 'killpg', side_effect=ProcessLookupError):
-            RUNNER.stop_browser_group(process)
-        self.assertEqual(process.wait.call_count, 2)
+        sent, killpg = self.group()
+        process = self.stop(killpg)
+        self.assertEqual(sent, [RUNNER.signal.SIGTERM, 0])
+        process.wait.assert_called_once()
 
     def test_cleanup_failure_is_not_success(self):
         process = mock.Mock(pid=12345)
