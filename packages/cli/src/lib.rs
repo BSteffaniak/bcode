@@ -335,14 +335,14 @@ pub fn record_runtime_ready() {
 }
 
 fn record_early_startup(times: [Instant; 6]) {
-    let [entry, cli, tracing, bootstrap, arguments, config] = times;
+    let [entry, cli, bootstrap, tracing, arguments, config] = times;
     let runtime = RUNTIME_READY.get().copied().unwrap_or(cli);
     for (name, start, end) in [
         ("process.runtime_build", entry, runtime),
         ("process.build_and_plugin_metadata", runtime, cli),
-        ("cli.tracing", cli, tracing),
-        ("cli.artifact_bootstrap", tracing, bootstrap),
-        ("cli.plugin_commands_and_arguments", bootstrap, arguments),
+        ("cli.artifact_bootstrap", cli, bootstrap),
+        ("cli.tracing", bootstrap, tracing),
+        ("cli.plugin_commands_and_arguments", tracing, arguments),
         ("cli.config_and_diagnostics", arguments, config),
     ] {
         bcode_metrics::startup::completed_interval(name, start, end);
@@ -388,14 +388,17 @@ pub async fn run_with_selected_cli(
 ) -> Result<(), CliError> {
     let cli_started = Instant::now();
     let process_started = PROCESS_ENTRY.get().copied().unwrap_or(cli_started);
+    // Retain the executable and fix its identity first: the daemon log path that tracing
+    // opens names the artifact, and a raw build's identity resolved any earlier would hash
+    // the whole executable without the bootstrap's digest reuse.
+    initialize_process_executables()?;
+    let bootstrap_ready = Instant::now();
     init_tracing();
     let tracing_ready = Instant::now();
     BUILD_INFO
         .set(artifact_build_info.clone())
         .expect("Bcode CLI build information initialized more than once");
     bcode_tui::initialize_build_info(artifact_build_info);
-    initialize_process_executables()?;
-    let bootstrap_ready = Instant::now();
     initialize_cli_plugin_registry(static_plugins)?;
     // Parse only host config-selection globals before composing plugin grammar.
     // This performs no plugin invocation, state resolution or daemon operation.
@@ -447,8 +450,8 @@ pub async fn run_with_selected_cli(
     record_early_startup([
         process_started,
         cli_started,
-        tracing_ready,
         bootstrap_ready,
+        tracing_ready,
         arguments_ready,
         Instant::now(),
     ]);
