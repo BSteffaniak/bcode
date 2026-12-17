@@ -2205,6 +2205,7 @@ async fn terminal_claim_probe() {
                 E::IdentityUnavailable => "error:target_identity_unavailable",
                 E::Unavailable => "error:target_unavailable",
                 E::Incompatible => "error:target_incompatible",
+                E::ProtocolMismatch { .. } => "error:target_protocol_mismatch",
             });
         })
         .unwrap();

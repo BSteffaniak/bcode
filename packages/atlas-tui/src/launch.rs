@@ -140,7 +140,7 @@ pub async fn connect(
     match verified(executable).await {
         Ok(installed) => return Ok(installed.into_client()),
         Err(InstalledBcodeError::NotRunning) => {}
-        Err(error) => return Err(LaunchError::Daemon(error.to_string())),
+        Err(error) => return Err(daemon_error(&error)),
     }
     start_daemon(executable, state_root).await?;
     let deadline = tokio::time::Instant::now() + START_TIMEOUT;
@@ -150,8 +150,24 @@ pub async fn connect(
             Err(InstalledBcodeError::NotRunning) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(START_POLL).await;
             }
-            Err(error) => return Err(LaunchError::Daemon(error.to_string())),
+            Err(error) => return Err(daemon_error(&error)),
         }
+    }
+}
+
+/// The launch error for a daemon that cannot be reached: a Bcode of another IPC protocol is
+/// named as such, with how to pick a matching one.
+fn daemon_error(error: &InstalledBcodeError) -> LaunchError {
+    match error {
+        InstalledBcodeError::ProtocolMismatch {
+            executable,
+            daemon,
+            client,
+        } => LaunchError::Daemon(format!(
+            "the Bcode at {} speaks IPC v{daemon}; this Atlas needs v{client}. Update Bcode, or pass --bcode <path> (or set BCODE_BIN) to a matching build",
+            executable.display()
+        )),
+        error => LaunchError::Daemon(error.to_string()),
     }
 }
 
@@ -229,6 +245,22 @@ pub async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bcode_of_another_protocol_is_named_with_the_fix() {
+        let error = daemon_error(&InstalledBcodeError::ProtocolMismatch {
+            executable: PathBuf::from("/usr/bin/bcode"),
+            daemon: 69,
+            client: 72,
+        });
+        let message = error.to_string();
+        assert!(
+            message.contains("/usr/bin/bcode speaks IPC v69"),
+            "{message}"
+        );
+        assert!(message.contains("needs v72"), "{message}");
+        assert!(message.contains("--bcode"), "{message}");
+    }
 
     #[test]
     fn arguments_match_bcodes_state_options() {

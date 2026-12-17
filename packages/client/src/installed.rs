@@ -46,6 +46,19 @@ pub enum InstalledBcodeError {
     /// The installed Bcode has no running daemon, and starting one was not allowed.
     #[error("Bcode is not running; start bcode and try again")]
     NotRunning,
+    /// The Bcode executable speaks another IPC protocol version than this app, so its daemon
+    /// can never be reached; nothing was started.
+    #[error(
+        "Bcode at {executable} speaks IPC v{daemon}; this app needs v{client}. Update Bcode or choose a Bcode build that matches this app"
+    )]
+    ProtocolMismatch {
+        /// The executable.
+        executable: PathBuf,
+        /// The protocol version its daemons speak.
+        daemon: u16,
+        /// The protocol version this app speaks.
+        client: u16,
+    },
     /// The installed Bcode's daemon could not be started.
     #[error("Bcode could not be started: {0}")]
     StartFailed(#[from] InstalledDaemonStartError),
@@ -196,9 +209,18 @@ async fn verified_target(
     executable: &Path,
     start: InstalledDaemonStart,
 ) -> Result<DaemonTarget, InstalledBcodeError> {
-    let unverified = |error| InstalledBcodeError::Unverified {
-        executable: executable.to_path_buf(),
-        error,
+    let unverified = |error| match error {
+        DaemonTargetError::ProtocolMismatch { daemon, client } => {
+            InstalledBcodeError::ProtocolMismatch {
+                executable: executable.to_path_buf(),
+                daemon,
+                client,
+            }
+        }
+        error => InstalledBcodeError::Unverified {
+            executable: executable.to_path_buf(),
+            error,
+        },
     };
     let digest = bcode_daemon_lifecycle::executable_sha256(executable)
         .map_err(|_| unverified(DaemonTargetError::InvalidSelection))?;

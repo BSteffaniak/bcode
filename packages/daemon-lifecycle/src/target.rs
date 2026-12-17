@@ -27,6 +27,15 @@ pub enum DaemonTargetError {
         "serving daemon identity, state or storage compatibility does not match the explicit target"
     )]
     Incompatible,
+    /// The selected executable runs its daemons under another IPC protocol version than this
+    /// client speaks, so no daemon it starts can ever be reached.
+    #[error("the selected Bcode speaks IPC v{daemon}; this client needs v{client}")]
+    ProtocolMismatch {
+        /// The protocol version the selected executable's daemons register under.
+        daemon: u16,
+        /// The protocol version this client speaks.
+        client: u16,
+    },
 }
 
 /// Verified running daemon artifact and state/configuration scope.
@@ -87,6 +96,12 @@ impl DaemonTarget {
             != expected_sha256
         {
             return Err(DaemonTargetError::IdentityUnavailable);
+        }
+        if let Some(daemon) = foreign_protocol(location.root(), &artifact) {
+            return Err(DaemonTargetError::ProtocolMismatch {
+                daemon,
+                client: bcode_ipc::CURRENT_PROTOCOL_VERSION,
+            });
         }
         let namespace = bcode_ipc::daemon_namespace_for(&artifact);
         let scope = bcode_config::runtime_scope_id(location.root(), &config_directory);
@@ -228,6 +243,38 @@ impl DaemonTarget {
     }
 }
 
+/// The IPC protocol version under which daemons of `artifact` registered in `state_dir`, when
+/// that is never this client's: a daemon's registry entries are named
+/// `ipc-v{protocol}-{artifact}-…`, and one artifact (one build) always speaks one protocol.
+/// `None` when no entry names the artifact, or one names it under this client's protocol.
+fn foreign_protocol(state_dir: &std::path::Path, artifact: &ArtifactId) -> Option<u16> {
+    let infix = format!("-{artifact}-");
+    let mut foreign = None;
+    for entry in std::fs::read_dir(state_dir.join("daemons"))
+        .ok()?
+        .take(4096)
+    {
+        let name = entry.ok()?.file_name();
+        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix("ipc-v")) else {
+            continue;
+        };
+        let Some((version, tail)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(version) = version.parse::<u16>() else {
+            continue;
+        };
+        if !format!("-{tail}").starts_with(&infix) {
+            continue;
+        }
+        if version == bcode_ipc::CURRENT_PROTOCOL_VERSION {
+            return None;
+        }
+        foreign = Some(version);
+    }
+    foreign
+}
+
 async fn probe_artifact(executable: &std::path::Path) -> Result<ArtifactId, DaemonTargetError> {
     let mut child = tokio::process::Command::new(executable)
         .arg("artifact-id")
@@ -311,6 +358,38 @@ mod tests {
             started_at_unix_ms: 0,
         };
         (directory, target, status)
+    }
+
+    #[test]
+    fn an_artifact_registered_under_another_protocol_is_a_protocol_mismatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let daemons = directory.path().join("daemons");
+        std::fs::create_dir(&daemons).unwrap();
+        let artifact = ArtifactId::parse("cargo-sha256-old").unwrap();
+        let old = bcode_ipc::CURRENT_PROTOCOL_VERSION - 3;
+        assert_eq!(foreign_protocol(directory.path(), &artifact), None);
+        // Another artifact's entries say nothing about this one.
+        std::fs::write(
+            daemons.join(format!("ipc-v{old}-cargo-sha256-older-scope.json")),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(foreign_protocol(directory.path(), &artifact), None);
+        std::fs::write(
+            daemons.join(format!("ipc-v{old}-cargo-sha256-old-scope.lock")),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(foreign_protocol(directory.path(), &artifact), Some(old));
+        std::fs::write(
+            daemons.join(format!(
+                "ipc-v{}-cargo-sha256-old-scope.lock",
+                bcode_ipc::CURRENT_PROTOCOL_VERSION
+            )),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(foreign_protocol(directory.path(), &artifact), None);
     }
 
     #[test]
