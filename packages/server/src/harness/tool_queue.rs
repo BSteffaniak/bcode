@@ -144,10 +144,12 @@ impl ToolQueueHost {
         // The inert SDK server is installed at native launch; issue authority only on a
         // fresh authorized Submit, after ordinary Open canonically publishes its target.
         let Some(caller) = grant_caller(caller, call) else {
+            tracing::debug!(target: "bcode_server::harness", category = "no_grant_authority", "managed tool queue not installed");
             return Ok(None);
         };
         let caller = &caller;
         if !queue_eligible(state, caller, call) {
+            tracing::debug!(target: "bcode_server::harness", category = "not_eligible", "managed tool queue not installed");
             return Ok(None);
         }
         let plugin = &call.harness.instance.plugin_id;

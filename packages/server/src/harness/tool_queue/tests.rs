@@ -1322,3 +1322,67 @@ async fn parent_tool_calls_opening_children_advertise_bridged_tools() {
     assert_eq!(own.len(), 0);
     drop(state);
 }
+
+#[tokio::test]
+async fn a_parent_tool_call_submitting_to_its_child_installs_the_childs_tool_grant() {
+    let (_root, state, parent, child, instance, target) = Box::pin(delegated_queue_fixture()).await;
+    let _registration = crate::ActivePluginInvocationRegistration::register(
+        Arc::clone(&state.active_plugin_invocations),
+        Arc::clone(&state.active_artifacts),
+        parent,
+        "delegate-call",
+        crate::ActivePluginInvocation {
+            producer_plugin_id: "test.bypass-queue".into(),
+            inputs: tokio::sync::mpsc::channel(1).0,
+        },
+        None,
+    )
+    .unwrap();
+    let submit = ManagedSessionCall {
+        session_id: Some(child),
+        parent_session_id: None,
+        assistance_destination_session_id: None,
+        harness: HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "delegated-first-turn".into(),
+            instance,
+            kind: HarnessRequestKind::Submit {
+                target,
+                submission: HarnessSubmission {
+                    submission_id: "delegated-first-turn".into(),
+                    attempt_id: "delegated-first-turn-attempt".into(),
+                    session_id: child.to_string(),
+                    generation: 1,
+                    text: "delegated work".into(),
+                    placement: HarnessPlacement::NextTurn,
+                },
+            },
+        },
+    };
+    let resolution = crate::harness_dispatch::invocation(
+        &state,
+        ManagedCaller::Invocation {
+            session_id: parent,
+            plugin_id: "test.bypass-queue".into(),
+            invocation_id: "delegate-call".into(),
+        },
+        bcode_tool::ToolInvocationServiceRequest {
+            request_id: "delegated-first-turn".into(),
+            invocation_id: "delegate-call".into(),
+            route_id: None,
+            interface_id: bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID.into(),
+            operation: "followup".into(),
+            payload: serde_json::to_value(&submit).unwrap(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            resolution,
+            bcode_tool::ToolInvocationServiceResolution::Responded { .. }
+        ),
+        "{resolution:?}"
+    );
+    assert!(state.has_live_tool_queue(child));
+    drop(state);
+}
