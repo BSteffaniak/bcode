@@ -35,7 +35,6 @@ use bcode_ipc::{BUILD_FINGERPRINT, CURRENT_PROTOCOL_VERSION, IpcEndpoint, daemon
 use bcode_plugin_sdk::artifact_resources::BCODE_ARTIFACT_RESOURCES_ENV;
 use bcode_plugin_sdk::path::display_from_current_dir;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::fs;
 use std::io::{Read, Seek as _, Write as _};
 #[cfg(unix)]
@@ -1037,7 +1036,9 @@ impl ArtifactBootstrap {
         })
     }
 
-    fn copy_to(&self, target: &Path) -> Result<String, DaemonLifecycleError> {
+    /// Copy the retained bytes to `target` and synchronize it. The copy is not hashed:
+    /// publication verifies the image it actually published.
+    fn copy_to(&self, target: &Path) -> Result<(), DaemonLifecycleError> {
         let mut source = self.source.lock().map_err(|_| DaemonLifecycleError::Io {
             path: self.source_path.clone(),
             source: std::io::Error::other("artifact bootstrap lock poisoned"),
@@ -1050,36 +1051,18 @@ impl ArtifactBootstrap {
             path: target.to_path_buf(),
             source,
         })?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0_u8; 1024 * 1024].into_boxed_slice();
-        loop {
-            let read = source
-                .read(&mut buffer)
-                .map_err(|source| DaemonLifecycleError::Io {
-                    path: self.source_path.clone(),
-                    source,
-                })?;
-            if read == 0 {
-                break;
-            }
-            output
-                .write_all(&buffer[..read])
-                .map_err(|source| DaemonLifecycleError::Io {
-                    path: target.to_path_buf(),
-                    source,
-                })?;
-            hasher.update(&buffer[..read]);
-        }
+        // Kernel-side where the platform offers it (`copy_file_range` on Linux).
+        std::io::copy(&mut *source, &mut output).map_err(|source| DaemonLifecycleError::Io {
+            path: target.to_path_buf(),
+            source,
+        })?;
         drop(source);
         output
             .sync_all()
             .map_err(|source| DaemonLifecycleError::Io {
                 path: target.to_path_buf(),
                 source,
-            })?;
-        let digest = hex::encode(hasher.finalize());
-        let _ = self.executable_digest.set(digest.clone());
-        Ok(digest)
+            })
     }
 }
 
@@ -1416,11 +1399,13 @@ pub fn ensure_current_executable_cached() -> Result<PathBuf, DaemonLifecycleErro
     Ok(pinned_bcode_executable()?.path().to_path_buf())
 }
 
-fn materialize_verified_daemon_image(
+/// Write the retained executable's bytes to `temp` (a copy-on-write clone where the file
+/// system supports one, else a copy), synchronized and executable. Returns whether it cloned.
+fn materialize_daemon_image_bytes(
     bootstrap: &ArtifactBootstrap,
     source: &Path,
     temp: &Path,
-) -> Result<(String, bool), DaemonLifecycleError> {
+) -> Result<bool, DaemonLifecycleError> {
     #[cfg(not(unix))]
     let _ = source;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1432,9 +1417,8 @@ fn materialize_verified_daemon_image(
         cloned,
         "daemon image clone attempted"
     );
-    let verify_started_at = std::time::Instant::now();
-    let digest = if cloned {
-        let digest = executable_sha256(temp)?;
+    let started_at = std::time::Instant::now();
+    if cloned {
         fs::OpenOptions::new()
             .read(true)
             .open(temp)
@@ -1443,20 +1427,46 @@ fn materialize_verified_daemon_image(
                 path: temp.to_path_buf(),
                 source,
             })?;
-        let _ = bootstrap.executable_digest.set(digest.clone());
-        digest
     } else {
-        bootstrap.copy_to(temp)?
-    };
-    tracing::debug!(
-        target: "bcode_daemon_lifecycle::startup",
-        elapsed_ms = verify_started_at.elapsed().as_millis(),
-        cloned,
-        "daemon image bytes verified and synchronized"
-    );
+        bootstrap.copy_to(temp)?;
+    }
     #[cfg(unix)]
     preserve_executable_permissions(source, temp)?;
-    Ok((digest, cloned))
+    tracing::debug!(
+        target: "bcode_daemon_lifecycle::startup",
+        elapsed_ms = started_at.elapsed().as_millis(),
+        cloned,
+        "daemon image bytes written and synchronized"
+    );
+    Ok(cloned)
+}
+
+/// Hash the image published at `target` and require the executable's digest, removing it
+/// otherwise. Hashing the published file itself (rather than the bytes on their way to it)
+/// leaves its digest reusable, so neither this process's pin nor the spawned daemon's own
+/// start-up hashes it again.
+fn verify_published_daemon_image(
+    target: &Path,
+    expected: &str,
+) -> Result<(), DaemonLifecycleError> {
+    let verified_at = std::time::Instant::now();
+    let digest = executable_sha256(target);
+    tracing::debug!(
+        target: "bcode_daemon_lifecycle::startup",
+        elapsed_ms = verified_at.elapsed().as_millis(),
+        "daemon image bytes verified"
+    );
+    if digest? == expected {
+        return Ok(());
+    }
+    let _ = fs::remove_file(target);
+    Err(DaemonLifecycleError::Io {
+        path: target.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "published daemon image does not match the running executable",
+        ),
+    })
 }
 
 fn ensure_current_executable_cached_in_state(
@@ -1478,7 +1488,8 @@ fn ensure_current_executable_cached_in_state(
     })?;
     let temp = temp_parent.join(format!(".bcode.tmp-{}", std::process::id()));
     let materialize_started_at = std::time::Instant::now();
-    let (digest, cloned) = materialize_verified_daemon_image(bootstrap, &source, &temp)?;
+    let digest = bootstrap.digest()?;
+    let cloned = materialize_daemon_image_bytes(bootstrap, &source, &temp)?;
     let target = cached_daemon_executable_path_for_digest(state_dir, &digest);
     if target == source {
         let _ = fs::remove_file(&temp);
@@ -1512,6 +1523,8 @@ fn ensure_current_executable_cached_in_state(
     }
     match fs::rename(&temp, &target) {
         Ok(()) => {
+            // Metadata makes an image usable, so it follows verification of these bytes.
+            verify_published_daemon_image(&target, &digest)?;
             write_daemon_image_metadata(&target, &digest)?;
             tracing::debug!(
                 target: "bcode_daemon_lifecycle::startup",
@@ -2952,9 +2965,8 @@ mod tests {
         fs::rename(&replacement, &source).unwrap();
         assert!(!bootstrap.source_path_still_current());
         let copied = root.join("copied");
-        let copied_digest = bootstrap.copy_to(&copied).unwrap();
+        bootstrap.copy_to(&copied).unwrap();
 
-        assert_eq!(copied_digest, original_digest);
         assert_eq!(executable_sha256(&copied).unwrap(), original_digest);
         assert_ne!(executable_sha256(&source).unwrap(), original_digest);
         fs::remove_dir_all(root).unwrap();
@@ -3001,7 +3013,7 @@ mod tests {
             unix_time_millis().unwrap()
         ));
         let other = b"another executable with the same artifact identity";
-        let digest = hex::encode(Sha256::digest(other));
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(other));
         let path = cached_daemon_executable_path_for_digest(&state_dir, &digest);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, other).unwrap();
