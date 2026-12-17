@@ -490,6 +490,7 @@ mod tests {
         model.chat.app.apply_monitor_children(viewer, &page);
         assert!(model.review_target().is_none());
         model.chat.app.open_child_panel();
+        model.chat.app.monitor_toggle_tree();
         assert_eq!(model.review_target().unwrap().child, child);
         model.chat.mark_stream_detached(viewer);
         assert!(model.review_target().is_none());

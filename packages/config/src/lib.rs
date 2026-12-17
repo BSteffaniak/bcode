@@ -12016,6 +12016,9 @@ enabled = false
 
     #[test]
     fn sidebar_state_is_optional_and_preserves_siblings() {
+        use super::{
+            SavedTuiSidebar, load_tui_sidebar_from, load_tui_state_from, set_tui_sidebar_at,
+        };
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("tui.toml");
         assert_eq!(load_tui_sidebar_from(&path).unwrap(), None);
