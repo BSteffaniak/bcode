@@ -7003,21 +7003,26 @@ mod tests {
                 event(None)
             );
 
-            // Positional BMUX has no field names or lengths. Pin the pre-fingerprint
-            // bytes (including the original model_changed tag) when nothing was added.
-            let mut positional = bmux_codec::to_positional_vec(&(
+            // Positional BMUX has no field names or lengths, so every declared field keeps
+            // its position (the original model_changed tag included): a skipped `None` is
+            // the positional `None` byte, and the frame round-trips.
+            let positional = bmux_codec::to_positional_vec(&(
                 9_u32,
                 "provider",
                 "model",
                 ModelSelectionSource::UserExplicit,
+                None::<String>,
+                account.clone(),
+                None::<String>,
             ))
             .unwrap();
-            if account.is_some() {
-                positional.extend(bmux_codec::to_positional_vec(&account).unwrap());
-            }
             assert_eq!(
                 bmux_codec::to_positional_vec(&event(None)).unwrap(),
                 positional
+            );
+            assert_eq!(
+                bmux_codec::from_positional_bytes::<SessionEventKind>(&positional).unwrap(),
+                event(None)
             );
 
             // A present fingerprint must not shift into an absent binding or account.

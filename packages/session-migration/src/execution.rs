@@ -581,9 +581,11 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
-    /// `value` as the current type writes it. Generated harness contracts write an absent
-    /// optional as null and an empty list as `[]`, which historical sources omit, so a source
-    /// compares with its normalization once both are in the current representation.
+    /// `value` as the current type writes it. A source spells some values differently from
+    /// the generated harness contracts: they omit an unset optional (an older writer's source
+    /// has `null`), write an empty list as `[]` and a defaulted field in full (a historical
+    /// source omits both). A source compares with its normalization once both are in the
+    /// current representation.
     fn as_written<T: serde::de::DeserializeOwned + serde::Serialize>(
         value: serde_json::Value,
     ) -> serde_json::Value {
@@ -2195,10 +2197,7 @@ mod tests {
             );
             assert!(!normalized.retired_known);
             let converted = serde_json::to_value(normalized.event).unwrap();
-            assert_eq!(
-                converted["kind"],
-                as_written::<SessionEventKind>(source["kind"].clone())
-            );
+            assert_eq!(converted["kind"], source["kind"]);
             assert_eq!(converted["sequence"], source["sequence"]);
             assert_eq!(converted["timestamp_ms"], source["timestamp_ms"]);
             assert_eq!(converted["session_id"], source["session_id"]);

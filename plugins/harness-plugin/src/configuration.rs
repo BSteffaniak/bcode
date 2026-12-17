@@ -416,10 +416,13 @@ pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
 fn contains_unknown_fields(input: &serde_json::Value, typed: &serde_json::Value) -> bool {
     match (input, typed) {
         (serde_json::Value::Object(input), serde_json::Value::Object(typed)) => {
+            // The typed value leaves an unset optional off the wire, so a `null` the
+            // input spells out for it has no typed counterpart and carries nothing.
             input.iter().any(|(key, value)| {
-                typed
-                    .get(key)
-                    .is_none_or(|known| contains_unknown_fields(value, known))
+                typed.get(key).map_or_else(
+                    || !value.is_null(),
+                    |known| contains_unknown_fields(value, known),
+                )
             })
         }
         (serde_json::Value::Array(input), serde_json::Value::Array(typed)) => {

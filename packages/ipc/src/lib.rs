@@ -1603,13 +1603,27 @@ mod catalog_contract_tests {
                 count,
                 ..warning.clone()
             };
-            let expected = serde_json::json!({"code": "partial", "message": "Some entries unavailable", "count": count});
+            // An unset count is left off the wire.
+            let mut expected =
+                serde_json::json!({"code": "partial", "message": "Some entries unavailable"});
+            if let Some(count) = count {
+                expected["count"] = count.into();
+            }
             assert_eq!(serde_json::to_value(&warning).unwrap(), expected);
             assert_eq!(
                 serde_json::from_value::<super::SessionImportWarning>(expected).unwrap(),
                 warning
             );
         }
+        // An older writer's explicit null still reads as unset.
+        assert_eq!(
+            serde_json::from_value::<super::SessionImportWarning>(serde_json::json!(
+                {"code": "partial", "message": "Some entries unavailable", "count": null}
+            ))
+            .unwrap()
+            .count,
+            None
+        );
     }
 
     #[test]

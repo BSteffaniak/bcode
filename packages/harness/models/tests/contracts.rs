@@ -538,13 +538,12 @@ fn page_transferring_nothing_may_omit_retention_after_an_acknowledged_predecesso
 }
 
 #[test]
-fn open_context_is_optional_bounded_and_null_on_the_wire_when_unset() {
+fn open_context_is_optional_bounded_and_absent_from_the_wire_when_unset() {
     let mut open = assistance_open();
     open.parent_assistance = None;
     assert!(open.validate().is_ok());
-    // BPDL serializes an absent optional as null rather than omitting it.
     let wire = serde_json::to_value(&open).unwrap();
-    assert!(wire["context"].is_null());
+    assert!(wire.get("context").is_none());
     assert_eq!(
         serde_json::from_value::<HarnessOpenRequest>(wire).unwrap(),
         open
