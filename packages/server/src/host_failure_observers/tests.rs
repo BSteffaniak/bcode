@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-const OBSERVER_MANIFEST: &str = "id='test.failure-observer'\nname='Failure observer'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.host-failure-observer/v1'\nname='Observer'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const OBSERVER_MANIFEST: &str = "id='test.failure-observer'\nname='Failure observer'\nversion='0.0.1'\n[[services]]\ninterface_id='host-failure-observer/v1'\nname='Observer'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 const TOOLS_MANIFEST: &str = "id='test.fixture-tools'\nname='Fixture tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v1'\nname='Tools'\n[concurrency]\ntype='concurrent'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 const PANIC_MANIFEST: &str = "id='test.panicking-tools'\nname='Panicking tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v1'\nname='Tools'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 const BROKEN_MANIFEST: &str = "id='test.broken-tools'\nname='Broken tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v1'\nname='Tools'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
@@ -24,10 +24,12 @@ static OBSERVED: Mutex<Vec<HostFailure>> = Mutex::new(Vec::new());
 struct Observer;
 impl RustPlugin for Observer {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if let Ok(failure) = context.request.payload_json::<HostFailure>() {
-            OBSERVED.lock().unwrap().push(failure);
+        type Endpoint = bcode_plugin_sdk::host_failure::contract::client::ObserveEndpoint;
+        if let Ok(request) = bcode_plugin_sdk::decode_endpoint_request::<Endpoint>(&context.request)
+        {
+            OBSERVED.lock().unwrap().push(request.failure);
         }
-        ServiceResponse::empty()
+        bcode_plugin_sdk::endpoint_response::<Endpoint>(&())
     }
 }
 
@@ -283,16 +285,16 @@ async fn model_tool_batch_reports_each_failure_kind_once_to_observers() {
     let observed = observed_matching(3, for_session).await;
     let by_kind = observed
         .iter()
-        .map(|failure| (failure.kind, failure))
+        .map(|failure| (failure.kind.as_str(), failure))
         .collect::<BTreeMap<_, _>>();
     assert_eq!(by_kind.len(), 3, "{observed:#?}");
-    let unknown = by_kind[&HostFailureKind::UnknownTool];
+    let unknown = by_kind[HostFailureKind::UnknownTool.as_str()];
     assert_eq!(unknown.tool_name.as_deref(), Some("fixture.missing"));
-    let rejected = by_kind[&HostFailureKind::ArgumentsRejected];
+    let rejected = by_kind[HostFailureKind::ArgumentsRejected.as_str()];
     assert_eq!(rejected.tool_name.as_deref(), Some("fixture.strict"));
     assert_eq!(rejected.plugin_id.as_deref(), Some("test.fixture-tools"));
     assert_eq!(rejected.failure_class.as_deref(), Some("schema_violation"));
-    let panicked = by_kind[&HostFailureKind::InvocationFailed];
+    let panicked = by_kind[HostFailureKind::InvocationFailed.as_str()];
     assert_eq!(panicked.tool_name.as_deref(), Some("fixture.panic"));
     assert_eq!(panicked.plugin_id.as_deref(), Some("test.panicking-tools"));
     assert_eq!(panicked.failure_class.as_deref(), Some("panic"));

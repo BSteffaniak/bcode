@@ -255,18 +255,16 @@ impl FeedbackPlugin {
     /// File a host-observed failure as a detector report, unless detectors are off. Never an
     /// error for the host: failures are logged.
     fn observe_failure(&mut self, context: &NativeServiceContext) -> ServiceResponse {
-        let ok = || ServiceResponse::json(&()).unwrap_or_else(|_| ServiceResponse::ok(Vec::new()));
-        if context.request.operation != bcode_plugin_sdk::host_failure::OP_OBSERVE
-            || policy::switched_off(context, bcode_feedback_models::DETECTORS_CONFIG_KEY)
+        type Endpoint = bcode_plugin_sdk::host_failure::contract::client::ObserveEndpoint;
+        let ok = || bcode_plugin_sdk::endpoint_response::<Endpoint>(&());
+        let failure = match bcode_plugin_sdk::decode_endpoint_request::<Endpoint>(&context.request)
         {
+            Ok(request) => request.failure,
+            Err(response) => return response,
+        };
+        if policy::switched_off(context, bcode_feedback_models::DETECTORS_CONFIG_KEY) {
             return ok();
         }
-        let Ok(failure) = context
-            .request
-            .payload_json::<bcode_plugin_sdk::host_failure::HostFailure>()
-        else {
-            return ok();
-        };
         let policy = match policy::report_policy(context) {
             Ok(policy) => policy,
             Err(error) => {
@@ -350,7 +348,11 @@ impl RustPlugin for FeedbackPlugin {
                 None => self.invoke_store(&context.request),
             },
             _ if tool_service::is_tool_request(&context.request) => tools::invoke(self, &context),
-            bcode_plugin_sdk::host_failure::INTERFACE_ID => self.observe_failure(&context),
+            _ if context.request.interface_id
+                == bcode_plugin_sdk::host_failure::contract::INTERFACE_ID.as_str() =>
+            {
+                self.observe_failure(&context)
+            }
             bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => prompt_contribution(&context),
             _ => ServiceResponse::error("unsupported_interface", "unsupported feedback interface"),
         }

@@ -1,0 +1,47 @@
+/// Best-effort notification of host-observed tool and plugin failures. The
+/// host reports normalized facts about failures it observes while routing
+/// model tool calls and discovering plugin tools; observers decide on their
+/// own what, if anything, to record. Delivery is fire-and-forget,
+/// deduplicated, rate-limited and not durable: an absent notification never
+/// means an absent failure, and the host ignores the observer's answer.
+plugin bcode.host_failure version 1;
+
+capability HOST_FAILURE_OBSERVER = bcode.host_failure.observer;
+
+/// Observe host failures.
+@capability(HOST_FAILURE_OBSERVER)
+@interface-version(1)
+interface host-failure-observer {
+    /// What failed.
+    enum host-failure-kind {
+        /// The model called a tool that is unknown or not offered to the turn.
+        unknown_tool,
+        /// The tool owner rejected the call's arguments.
+        arguments_rejected,
+        /// The tool's preparation or invocation failed in the host or plugin runtime, as
+        /// distinct from a tool reporting an ordinary error result.
+        invocation_failed,
+        /// A plugin could not contribute its tools.
+        plugin_unavailable,
+    }
+
+    /// One normalized failure fact. Text fields are bounded identifiers or summaries,
+    /// never raw provider or tool output.
+    @strict
+    record host-failure {
+        /// Session in which the failure occurred, when one applies.
+        session_id: string?,
+        kind: host-failure-kind,
+        /// Tool name involved, a bounded identifier (`MAX_IDENTIFIER_BYTES`).
+        tool_name: string?,
+        /// Plugin involved, when known.
+        plugin_id: string?,
+        /// Short stable code such as `panic`, `internal`, `preparation` or `timeout`.
+        failure_class: string?,
+        /// Description built from codes and class names, at most `MAX_SUMMARY_BYTES`.
+        summary: string?,
+    }
+
+    /// Accept one failure fact. The host ignores the outcome.
+    command observe(failure: host-failure) -> unit;
+}

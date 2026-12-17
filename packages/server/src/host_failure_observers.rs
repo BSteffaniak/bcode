@@ -5,8 +5,9 @@
 //! background task delivers each fact to every provider of the observer interface with a
 //! short timeout, ignoring responses and failures.
 use bcode_plugin::{PluginInvocationScope, PluginRuntimeHost, PluginServiceCallError};
+use bcode_plugin_sdk::host_failure::contract::client::{ObserveEndpoint, ObserveRequest};
 use bcode_plugin_sdk::host_failure::{
-    HostFailure, HostFailureKind, INTERFACE_ID, OP_OBSERVE, bounded_identifier, bounded_summary,
+    HostFailure, HostFailureKind, bounded_identifier, bounded_summary, contract,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -28,7 +29,7 @@ const OBSERVER_TIMEOUT: Duration = Duration::from_secs(2);
 
 type FactKey = (
     Option<String>,
-    HostFailureKind,
+    &'static str,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -85,11 +86,17 @@ impl Admission {
 /// session first observed it.
 fn fact_key(failure: &HostFailure) -> FactKey {
     if failure.kind == HostFailureKind::PluginUnavailable {
-        return (None, failure.kind, None, failure.plugin_id.clone(), None);
+        return (
+            None,
+            failure.kind.as_str(),
+            None,
+            failure.plugin_id.clone(),
+            None,
+        );
     }
     (
         failure.session_id.clone(),
-        failure.kind,
+        failure.kind.as_str(),
         failure.tool_name.clone(),
         failure.plugin_id.clone(),
         failure.failure_class.clone(),
@@ -119,7 +126,7 @@ impl HostFailureObservers {
         let providers = plugins
             .registry()
             .service_registry()
-            .providers_for(INTERFACE_ID)
+            .providers_for(contract::INTERFACE_ID.as_str())
             .map(|providers| providers.iter().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
         if providers.is_empty() {
@@ -178,7 +185,9 @@ fn normalized(failure: &HostFailure) -> HostFailure {
 
 async fn deliver(mut receiver: mpsc::Receiver<Delivery>) {
     while let Some(delivery) = receiver.recv().await {
-        let Ok(payload) = serde_json::to_vec(&delivery.failure) else {
+        let Ok(request) = bcode_plugin_sdk::endpoint_request::<ObserveEndpoint>(&ObserveRequest {
+            failure: delivery.failure.clone(),
+        }) else {
             continue;
         };
         let scope = delivery.failure.session_id.clone().map_or_else(
@@ -190,9 +199,9 @@ async fn deliver(mut receiver: mpsc::Receiver<Delivery>) {
                 .plugins
                 .invoke_service_scoped_with_timeout(
                     provider,
-                    INTERFACE_ID,
-                    OP_OBSERVE,
-                    payload.clone(),
+                    request.interface_id.clone(),
+                    request.operation.clone(),
+                    request.payload.clone(),
                     scope.clone(),
                     OBSERVER_TIMEOUT,
                 )

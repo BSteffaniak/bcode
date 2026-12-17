@@ -517,6 +517,11 @@ impl ProductRegistrations {
             bcode_command::contract::SERVICE_CONTRACT,
             bcode_command::bpdl::SERVICE_PACKAGES,
         ));
+        contracts.push(ProductServiceContract::new(
+            crate::host_failure::contract::INTERFACE_ID,
+            crate::host_failure::contract::SERVICE_CONTRACT,
+            crate::host_failure::bpdl::SERVICE_PACKAGES,
+        ));
         for (interface_id, contract) in [
             (
                 bcode_harness_models::contract::INTERFACE_ID,

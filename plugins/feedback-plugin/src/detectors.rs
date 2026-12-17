@@ -1,6 +1,6 @@
 //! Detectors: failures the host observes without the model, filed as reports.
 //!
-//! The host notifies `bcode.host-failure-observer/v1` providers of failures it sees while
+//! The host notifies `host-failure-observer/v1` providers of failures it sees while
 //! routing tool calls and discovering plugins. Each becomes a detector report with an exact
 //! fingerprint, so repeats attach to one item without a model:
 //!
@@ -74,7 +74,6 @@ pub fn report_for(failure: &HostFailure) -> Option<ReportFeedbackRequest> {
                 format!("The plugin {plugin} failed to contribute its tools to sessions."),
             )
         }
-        HostFailureKind::Unknown => return None,
     };
     Some(ReportFeedbackRequest {
         report: AgentReport {
@@ -197,10 +196,6 @@ mod tests {
             ))
             .as_deref(),
             Some("plugin_load_failed:bcode.page")
-        );
-        assert_eq!(
-            fingerprint(&failure(HostFailureKind::Unknown, Some("x"), None)),
-            None
         );
         assert_eq!(
             fingerprint(&failure(HostFailureKind::UnknownTool, None, None)),

@@ -18,7 +18,7 @@ name         = "Feedback Tools"
 [[services]]
 class        = "control"
 description  = "Files host-observed tool and plugin failures as detector reports"
-interface_id = "bcode.host-failure-observer/v1"
+interface_id = "host-failure-observer/v1"
 name         = "Feedback Detectors"
 
 [[services]]

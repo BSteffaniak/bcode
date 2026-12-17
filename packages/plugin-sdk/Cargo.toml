@@ -48,6 +48,10 @@ zeroize = { workspace = true }
 [target.'cfg(not(bmux_plugin_dylib))'.dependencies]
 switchy = { workspace = true, features = ["async-tokio"] }
 
+[build-dependencies]
+bmux_plugin_schema = { workspace = true }
+serde_json         = { workspace = true }
+
 [dev-dependencies]
 bcode_plugin_sdk = { path = ".", features = ["tui"] }
 tempfile         = { workspace = true }
