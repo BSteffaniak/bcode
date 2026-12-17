@@ -669,6 +669,29 @@ pub struct OptionalOperationObservation {
     /// This does not establish producer omissions or downstream application.
     #[serde(default)]
     pub decision: Option<DecisionProjection>,
+    /// Secret-safe, bounded explanation of why no advice was produced, such as a normalized
+    /// provider error. Absent on success, when the cause is unknown, and in older observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+/// Maximum retained bytes of [`OptionalOperationObservation::failure`].
+pub const MAX_OBSERVATION_FAILURE_BYTES: usize = 512;
+
+impl OptionalOperationObservation {
+    /// Record why this operation produced no advice, truncated on a character boundary to
+    /// [`MAX_OBSERVATION_FAILURE_BYTES`]. Callers pass an already secret-safe diagnostic.
+    pub fn set_failure(&mut self, failure: impl Into<String>) {
+        let mut failure = failure.into();
+        if failure.len() > MAX_OBSERVATION_FAILURE_BYTES {
+            let mut end = MAX_OBSERVATION_FAILURE_BYTES;
+            while !failure.is_char_boundary(end) {
+                end -= 1;
+            }
+            failure.truncate(end);
+        }
+        self.failure = (!failure.trim().is_empty()).then_some(failure);
+    }
 }
 
 /// Compatibility version of the independently evolving content-free projection.
@@ -803,6 +826,7 @@ impl Default for OptionalOperationObservation {
             verification_cost_usd: None,
             transport_attempts: None,
             decision: None,
+            failure: None,
         }
     }
 }
@@ -1176,6 +1200,31 @@ fn valid_confidence(value: Option<f64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observation_failure_is_bounded_optional_and_compatible() {
+        let mut observation = OptionalOperationObservation::default();
+        let encoded = serde_json::to_value(&observation).unwrap();
+        assert!(
+            encoded.get("failure").is_none(),
+            "absent failure is omitted"
+        );
+        let mut legacy = encoded;
+        legacy.as_object_mut().unwrap().remove("decision");
+        let decoded: OptionalOperationObservation = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.failure, None);
+
+        observation.set_failure("é".repeat(MAX_OBSERVATION_FAILURE_BYTES));
+        let failure = observation.failure.clone().unwrap();
+        assert!(failure.len() <= MAX_OBSERVATION_FAILURE_BYTES);
+        assert!(failure.chars().all(|c| c == 'é'));
+        let round_trip: OptionalOperationObservation =
+            serde_json::from_value(serde_json::to_value(&observation).unwrap()).unwrap();
+        assert_eq!(round_trip.failure, Some(failure));
+
+        observation.set_failure("  ");
+        assert_eq!(observation.failure, None);
+    }
 
     #[test]
     fn optional_response_legacy_compatibility_and_unknown_measurements() {

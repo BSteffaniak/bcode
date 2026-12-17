@@ -45,6 +45,17 @@ they do not accept a client-supplied prompt or arbitrary model override. The hos
 source evidence and applies configured admission limits before auxiliary no-tools inference.
 Generation instructions and source prompts are request-only, not durable session events.
 
+The configured profile is used whenever it works. When it cannot serve the session — the profile
+does not resolve, or the provider definitively classifies its model as unsupported on the attempted
+serving surface or denied to the attempted account (for example a model a subscription account
+cannot use) — the same request is retried once, within the original deadline, with the session's
+own execution binding: the provider, model and account its turns use. Transport, authentication,
+quota and output failures do not fall back, and an identical binding is not retried. Each fallback
+is recorded as an `auxiliary-generation`/`model_fallback` trace event, an
+`auxiliary_generation.model_fallback_total` metric and a log line; it is not shown in the
+conversation. The accepted milestone records the model that actually generated it. When the
+fallback also fails, the reported failure carries both causes.
+
 The first evaluation is due after `first_turns` settled conversational turns **or** after a
 settled turn reaches `subsequent_tokens` eligible normalized context tokens. Later evaluations
 use `subsequent_turns` or `subsequent_tokens`; all automatic retries respect the minimum interval.

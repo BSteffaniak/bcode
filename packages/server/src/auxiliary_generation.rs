@@ -3,6 +3,9 @@
 mod error;
 use error::GenerationError;
 
+#[cfg(test)]
+mod fallback_tests;
+
 use super::model_request_target::ResolvedModelRequestTarget;
 use super::{
     ModelRequestAttempt, ModelRequestTargetInput, ServerState, append_model_usage_event,
@@ -43,6 +46,7 @@ pub async fn generate(
         Box::pin(generate_inner(state, input, cancellation)).await,
     )
     .await
+    .map_err(|failure| failure.diagnostic)
 }
 
 /// One bounded tool-free request against a model target the caller already resolved, such as
@@ -86,13 +90,22 @@ pub async fn generate_resolved(
         Box::pin(run(state, request, cancellation)).await,
     )
     .await
+    .map_err(|failure| failure.summary)
+}
+
+/// A traced auxiliary failure in its two secret-safe presentations.
+struct TracedFailure {
+    /// Structured normalized diagnostic.
+    diagnostic: String,
+    /// Short normalized explanation.
+    summary: String,
 }
 
 async fn traced(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
     result: Result<AuxiliaryGenerationResult, GenerationError>,
-) -> Result<AuxiliaryGenerationResult, String> {
+) -> Result<AuxiliaryGenerationResult, TracedFailure> {
     match result {
         Ok(result) => Ok(result),
         Err(error) => {
@@ -105,7 +118,10 @@ async fn traced(
                 Some(diagnostic.clone()),
             )
             .await;
-            Err(diagnostic)
+            Err(TracedFailure {
+                diagnostic,
+                summary: error.summary(),
+            })
         }
     }
 }
@@ -119,23 +135,144 @@ async fn generate_inner(
     if cancellation.is_cancelled() {
         return Err("auxiliary generation cancelled".into());
     }
-    let (provider, target) = Box::pin(resolve_target(state, &input)).await?;
+    let started = tokio::time::Instant::now();
+    let resolved_request = |provider_plugin_id: String,
+                            target: ResolvedModelRequestTarget,
+                            timeout_ms: u64| ResolvedRequest {
+        session_id: input.session_id,
+        provider_plugin_id,
+        target,
+        system_prompt: input.system_prompt.clone(),
+        prompt: input.prompt.clone(),
+        structured_output: None,
+        max_input_tokens: input.max_input_tokens,
+        max_output_tokens: input.max_output_tokens,
+        timeout_ms,
+    };
+    // The configured profile wins whenever it works. Only an unusable model (resolution failure
+    // or a provider's model-unavailable classification) falls back to the session's own binding.
+    let (error, configured) = match Box::pin(resolve_target(state, &input)).await {
+        Ok((provider, target)) => {
+            let identity = BindingIdentity::of(&provider, &target);
+            match Box::pin(run(
+                state,
+                resolved_request(provider, target, input.timeout_ms),
+                cancellation.clone(),
+            ))
+            .await
+            {
+                Err(error) if error.model_unusable() => (error, Some(identity)),
+                result => return result,
+            }
+        }
+        Err(error) => (GenerationError::from(error), None),
+    };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let remaining_ms = input.timeout_ms.saturating_sub(elapsed_ms);
+    if cancellation.is_cancelled() || remaining_ms == 0 {
+        return Err(error);
+    }
+    let Some((provider, target, _)) =
+        tokio::time::timeout(Duration::from_millis(remaining_ms), async {
+            Box::pin(resolve_session_target(state, input.session_id)).await
+        })
+        .await
+        .ok()
+        .flatten()
+    else {
+        return Err(error);
+    };
+    let fallback = BindingIdentity::of(&provider, &target);
+    if configured.as_ref() == Some(&fallback) {
+        return Err(error);
+    }
+    record_fallback(
+        state,
+        input.session_id,
+        &input.model_profile,
+        configured.as_ref(),
+        &fallback,
+        &error,
+    )
+    .await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let remaining_ms = input.timeout_ms.saturating_sub(elapsed_ms).max(1);
     Box::pin(run(
         state,
-        ResolvedRequest {
-            session_id: input.session_id,
-            provider_plugin_id: provider,
-            target,
-            system_prompt: input.system_prompt,
-            prompt: input.prompt,
-            structured_output: None,
-            max_input_tokens: input.max_input_tokens,
-            max_output_tokens: input.max_output_tokens,
-            timeout_ms: input.timeout_ms,
-        },
+        resolved_request(provider, target, remaining_ms),
         cancellation,
     ))
     .await
+    .map_err(|fallback_error| error.secondary(fallback_error))
+}
+
+/// Exact provider, model and account a request is bound to; equal bindings fail identically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BindingIdentity {
+    provider_plugin_id: String,
+    model_id: String,
+    auth_profile: Option<String>,
+}
+
+impl BindingIdentity {
+    fn of(provider: &str, target: &ResolvedModelRequestTarget) -> Self {
+        Self {
+            provider_plugin_id: provider.to_owned(),
+            model_id: target.model_id.clone(),
+            auth_profile: target.provider_context.auth_profile.clone(),
+        }
+    }
+}
+
+/// Make a fallback from a configured auxiliary model to the session's binding observable to
+/// operators (trace, metric and log) without surfacing it as user-facing content.
+async fn record_fallback(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+    model_profile: &str,
+    configured: Option<&BindingIdentity>,
+    fallback: &BindingIdentity,
+    cause: &GenerationError,
+) {
+    let reason = if configured.is_some() {
+        "model_unusable"
+    } else {
+        "resolution_failed"
+    };
+    let detail = serde_json::json!({
+        "model_profile": model_profile,
+        "reason": reason,
+        "configured_provider": configured.map(|binding| &binding.provider_plugin_id),
+        "configured_model": configured.map(|binding| &binding.model_id),
+        "fallback_provider": fallback.provider_plugin_id,
+        "fallback_model": fallback.model_id,
+        "cause": cause.summary(),
+    });
+    tracing::info!(
+        session_id = %session_id,
+        model_profile,
+        reason,
+        configured_model = configured.map_or("", |binding| binding.model_id.as_str()),
+        fallback_model = fallback.model_id.as_str(),
+        "auxiliary model unusable; falling back to the session's model"
+    );
+    let mut labels = bcode_metrics::MetricLabels::new();
+    labels.insert("reason".to_owned(), reason.to_owned());
+    labels.insert(
+        "fallback_provider".to_owned(),
+        fallback.provider_plugin_id.clone(),
+    );
+    state
+        .metrics
+        .add_counter_with_labels("auxiliary_generation.model_fallback_total", 1, labels);
+    super::append_provider_event_trace(
+        state,
+        session_id,
+        "auxiliary-generation",
+        "model_fallback",
+        Some(detail.to_string()),
+    )
+    .await;
 }
 
 async fn run(
@@ -184,6 +321,15 @@ async fn run(
     } else {
         Ok(())
     };
+    // The provider's normalized availability classification, not its error text, decides
+    // whether the model itself is unusable for this binding.
+    let inference = inference.map_err(|error| {
+        if collected.model_unusable(&request.model_id) {
+            GenerationError::ModelUnusable(Box::new(error))
+        } else {
+            error
+        }
+    });
     match (inference, usage_result) {
         (Err(primary), Err(secondary)) => return Err(primary.secondary(secondary)),
         (Err(error), _) | (_, Err(error)) => return Err(error),
@@ -236,6 +382,67 @@ async fn resolve_target(
         ))
     })?;
     Ok((provider, target))
+}
+
+/// Resolve the session's current conversational selection exactly as compaction does, and
+/// whether its provider guarantees strict JSON schema output.
+///
+/// This is the same execution binding the session's turns use, including an account-bound
+/// selection materialized with the configuration the session's turn verified.
+pub async fn resolve_session_target(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+) -> Option<(String, ResolvedModelRequestTarget, bool)> {
+    let selection =
+        super::session_model_selection_with_runtime_context(state, session_id, None).await;
+    let mut target = Box::pin(resolve_model_request_target(
+        state,
+        ModelRequestTargetInput {
+            session_id: Some(session_id),
+            provider_plugin_id: selection.provider_plugin_id.as_deref(),
+            selected_model_id: selection.model_id.as_deref(),
+            provider_context: &selection.provider_context,
+            native_default: selection.native_default,
+        },
+    ))
+    .await
+    .ok()?;
+    let provider = target
+        .provider_plugin_id
+        .clone()
+        .or_else(|| selection.provider_plugin_id.clone())?;
+    let negotiation = super::resolve_model_feature_negotiation(
+        state,
+        Some(&provider),
+        &target.model_id,
+        &target.provider_context,
+    )
+    .await;
+    let strict = negotiation.is_some_and(|facts| {
+        matches!(
+            facts.provider.feature_support.negotiate(
+                &facts.model.feature_support,
+                bcode_model::RequestedModelFeature::StructuredOutput(
+                    bcode_model::StructuredOutputMode::StrictJsonSchema,
+                ),
+            ),
+            bcode_model::NegotiatedFeatureSupport::Guaranteed { .. }
+        )
+    });
+    // Auxiliary work usually runs after the turn settled, with no client attached. An
+    // account-bound selection is materialized for dispatch with the configuration the session's
+    // turn verified, as compaction does; without it the request would reach the provider with no
+    // credentials. Routing and negotiation above stay credential-free, as they are for turns.
+    super::provider_accounts::materialize_for_session(
+        state,
+        session_id,
+        Some(&provider),
+        &target.model_id,
+        &mut target.provider_context,
+    )
+    .await
+    .ok()?;
+    Some((provider, target, strict))
 }
 
 fn prepare_request(input: &ResolvedRequest) -> ModelTurnRequest {
@@ -470,11 +677,29 @@ fn check_cancel(
 struct Collected {
     text: String,
     usage: Option<bcode_model::TokenUsage>,
+    availability: Option<bcode_model::ModelCheckStatus>,
+    availability_model: Option<String>,
 }
 
 impl Collected {
+    /// Whether the provider definitively classified `model_id` as unsupported on the attempted
+    /// serving surface or denied to the attempted account.
+    fn model_unusable(&self, model_id: &str) -> bool {
+        matches!(
+            self.availability,
+            Some(
+                bcode_model::ModelCheckStatus::Unsupported
+                    | bcode_model::ModelCheckStatus::AccountDenied
+            )
+        ) && self.availability_model.as_deref() == Some(model_id)
+    }
+
     fn apply(&mut self, event: ProviderTurnEvent) -> Result<bool, GenerationError> {
         match event {
+            ProviderTurnEvent::ModelAvailability { observation } => {
+                self.availability = Some(observation.status);
+                self.availability_model = Some(observation.model_id);
+            }
             ProviderTurnEvent::TextDelta { text }
             | ProviderTurnEvent::Output {
                 event: bcode_model::ProviderOutputEvent::TextDelta { text },

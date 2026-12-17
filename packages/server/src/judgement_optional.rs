@@ -436,18 +436,35 @@ impl OptionalJudgementAccess {
             }
             // Ambiguous accounts/providers fail closed instead of guessing an account preference.
             if candidates.len() != 1 {
+                observation.set_failure(if candidates.is_empty() {
+                    "no configured judgement provider offers a suitable model"
+                } else {
+                    "several judgement providers or accounts qualify; set judgement.selection"
+                });
                 return None;
             }
             candidates.pop()?
         };
         input.request.model_id = selection.model_id.clone();
-        if !self
+        let verified = self
             .verify_inner(state, config, &selection, observation)
-            .await?
-            .ok()?
-            .is_ready()
-        {
-            return None;
+            .await;
+        match verified {
+            Some(Ok(result)) if result.is_ready() => {}
+            Some(Ok(_)) => {
+                observation.set_failure("the judgement model is not ready for this account");
+                return None;
+            }
+            Some(Err(error)) => {
+                observation.set_failure(error);
+                return None;
+            }
+            None => {
+                observation.set_failure(
+                    "the judgement model is not available for this provider or account",
+                );
+                return None;
+            }
         }
         observation.outcome = OptionalOperationOutcome::InferenceFailed;
         let result = super::invoke_judgement_model_with_config_observed(
@@ -459,6 +476,7 @@ impl OptionalJudgementAccess {
             observation,
         )
         .await
+        .map_err(|error| observation.set_failure(error))
         .ok();
         if result.is_none()
             && let Ok(mut cache) = self.cache.lock()

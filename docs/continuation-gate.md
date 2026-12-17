@@ -85,7 +85,9 @@ After every settled turn the host notifies `bcode.settled-turn-observer/v1` obse
    continues anything still actionable; if everything is delivered or only a blocker or a user
    decision remains, it says so without calling tools, and that tool-free turn ends the chain.
    Self-audit continuations are exempt from the repeated-items stop. A genuinely finished
-   coordinator therefore costs at most one short extra turn.
+   coordinator therefore costs at most one short extra turn. The follow-up and the observer
+   summary name why each judge gave no answer, including the host's secret-safe cause (for
+   example the provider's normalized error code and message) when one is known.
 
 `complete`, `needs_user` and `blocked` leave the turn ended. Without `self_audit`, missing,
 ambiguous, busy, failed or disabled judgement never continues.

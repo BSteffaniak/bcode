@@ -15,6 +15,9 @@ use std::time::Duration;
 const PROVIDER: &str = "bcode.fake-provider";
 const PROVIDER_MANIFEST: &str = "id='bcode.fake-provider'\nname='Session judgement fixture'\nversion='0.0.1'\n[[services]]\ninterface_id='model-provider/v1'\nname='Fixture model provider'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
+/// Script that makes the fixture reject the auxiliary request instead of answering.
+const PROVIDER_REJECTION: &str = "<provider rejection>";
+
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SCRIPT: Mutex<String> = Mutex::new(String::new());
 static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -55,6 +58,28 @@ impl bcode_plugin_sdk::RustPlugin for FixtureProvider {
             Ordering::SeqCst,
         );
         let text = SCRIPT.lock().unwrap().clone();
+        if text == PROVIDER_REJECTION {
+            let event = ProviderTurnEvent::Error {
+                error: bcode_model::ProviderError {
+                    code: "http_400".into(),
+                    category: bcode_model::ProviderErrorCategory::InvalidRequest,
+                    message: "The model is not supported with this account.".into(),
+                    retryable: false,
+                    provider_message: Some("raw provider body".into()),
+                    failure: None,
+                    request_id: None,
+                    diagnostic_context: BTreeMap::new(),
+                    sources: Vec::new(),
+                    retry: None,
+                },
+            };
+            bcode_plugin_sdk::model_provider_service::TurnEvents::new(&context.events)
+                .emit(&event)
+                .unwrap();
+            return bcode_plugin_sdk::endpoint_response::<RunTurnEndpoint>(
+                &bcode_model::RunTurnResponse { stop_reason: None },
+            );
+        }
         for event in [
             ProviderTurnEvent::Usage {
                 usage: bcode_model::TokenUsage {
@@ -304,6 +329,36 @@ async fn malformed_or_invalid_session_model_answers_fail_closed() {
         assert_eq!(observation.inference_invocations, 1);
         assert_eq!(observation.inference_usage, None);
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        drop(fixture);
+    }
+    drop(guard);
+}
+
+#[tokio::test]
+async fn session_model_failures_explain_why_no_advice_was_given() {
+    let guard = TEST_LOCK.lock().await;
+    for (script, expected) in [
+        (PROVIDER_REJECTION, "http_400: The model is not supported"),
+        (
+            "I think the turn should continue.",
+            "not the requested JSON object",
+        ),
+    ] {
+        let fixture = fixture(script).await;
+        let result = review_bridge_judge(
+            &fixture,
+            &request(OptionalRoute::SessionModel, Feature::ProgressMonitoring),
+        )
+        .await;
+        assert_eq!(result.response, None, "{script}");
+        let observation = result.observation.unwrap();
+        assert_eq!(
+            observation.outcome,
+            OptionalOperationOutcome::InferenceFailed
+        );
+        let failure = observation.failure.expect("failure explained");
+        assert!(failure.contains(expected), "{script}: {failure}");
+        assert!(!failure.contains("raw provider body"), "{failure}");
         drop(fixture);
     }
     drop(guard);

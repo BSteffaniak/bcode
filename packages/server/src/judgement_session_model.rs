@@ -19,8 +19,8 @@ use bcode_plugin_sdk::ServiceCancellation;
 use bcode_session_models::SessionId;
 use serde_json::{Map, Value, json};
 
+use super::ServerState;
 use super::auxiliary_generation::{self, ResolvedRequest};
-use super::{ModelRequestTargetInput, ServerState, resolve_model_request_target};
 
 /// Generation deadline, kept under the settled-turn review's overall deadline.
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(35);
@@ -85,12 +85,16 @@ async fn evaluate(
     if cancellation.is_cancelled() {
         return None;
     }
-    let (provider, target, strict) = tokio::time::timeout(
+    let Some((provider, target, strict)) = tokio::time::timeout(
         RESOLUTION_TIMEOUT,
         resolve_session_target(state, session_id),
     )
     .await
-    .ok()??;
+    .ok()
+    .flatten() else {
+        observation.set_failure("the session's model and account could not be resolved");
+        return None;
+    };
     request.model_id.clone_from(&target.model_id);
     observation.effective_provider = Some(provider.clone());
     observation.effective_model = Some(target.model_id.clone());
@@ -121,11 +125,15 @@ async fn evaluate(
         cancellation.clone(),
     )
     .await;
-    let Ok(generated) = generated else {
-        if !cancellation.is_cancelled() && generation_started.elapsed() >= GENERATION_TIMEOUT {
-            observation.outcome = OptionalOperationOutcome::TimedOut;
+    let generated = match generated {
+        Ok(generated) => generated,
+        Err(failure) => {
+            if !cancellation.is_cancelled() && generation_started.elapsed() >= GENERATION_TIMEOUT {
+                observation.outcome = OptionalOperationOutcome::TimedOut;
+            }
+            observation.set_failure(failure);
+            return None;
         }
-        return None;
     };
     let usage = generated
         .usage
@@ -135,7 +143,10 @@ async fn evaluate(
             input_tokens: u64::from(usage.input_tokens.unwrap_or(0)),
             output_tokens: u64::from(usage.output_tokens.unwrap_or(0)),
         });
-    let response = parse_response(&request, &generated.text, usage)?;
+    let Some(response) = parse_response(&request, &generated.text, usage) else {
+        observation.set_failure("the model's answer was not the requested JSON object");
+        return None;
+    };
     let model = judgement::Model {
         model_id: request.model_id.clone(),
         question_kinds: BTreeSet::from([
@@ -144,73 +155,16 @@ async fn evaluate(
             QuestionKind::YesNo,
         ]),
     };
-    judgement::validate_response(&request, &model, &response).ok()?;
+    if let Err(error) = judgement::validate_response(&request, &model, &response) {
+        observation.set_failure(format!("the model's answer was invalid: {error}"));
+        return None;
+    }
     observation.inference_usage.clone_from(&response.usage);
     observation.outcome = OptionalOperationOutcome::Advice;
     Some(response)
 }
 
-/// Resolve the session's current conversational selection exactly as compaction does, and
-/// whether its provider guarantees strict JSON schema output.
-pub async fn resolve_session_target(
-    state: &ServerState,
-    session_id: SessionId,
-) -> Option<(
-    String,
-    super::model_request_target::ResolvedModelRequestTarget,
-    bool,
-)> {
-    let selection =
-        super::session_model_selection_with_runtime_context(state, session_id, None).await;
-    let mut target = Box::pin(resolve_model_request_target(
-        state,
-        ModelRequestTargetInput {
-            session_id: Some(session_id),
-            provider_plugin_id: selection.provider_plugin_id.as_deref(),
-            selected_model_id: selection.model_id.as_deref(),
-            provider_context: &selection.provider_context,
-            native_default: selection.native_default,
-        },
-    ))
-    .await
-    .ok()?;
-    let provider = target
-        .provider_plugin_id
-        .clone()
-        .or_else(|| selection.provider_plugin_id.clone())?;
-    let negotiation = super::resolve_model_feature_negotiation(
-        state,
-        Some(&provider),
-        &target.model_id,
-        &target.provider_context,
-    )
-    .await;
-    let strict = negotiation.is_some_and(|facts| {
-        matches!(
-            facts.provider.feature_support.negotiate(
-                &facts.model.feature_support,
-                bcode_model::RequestedModelFeature::StructuredOutput(
-                    bcode_model::StructuredOutputMode::StrictJsonSchema,
-                ),
-            ),
-            bcode_model::NegotiatedFeatureSupport::Guaranteed { .. }
-        )
-    });
-    // The judge runs after the turn settled, usually with no client attached. An account-bound
-    // selection is materialized for dispatch with the configuration the session's turn
-    // verified, as compaction does; without it the request would reach the provider with no
-    // credentials. Routing and negotiation above stay credential-free, as they are for turns.
-    super::provider_accounts::materialize_for_session(
-        state,
-        session_id,
-        Some(&provider),
-        &target.model_id,
-        &mut target.provider_context,
-    )
-    .await
-    .ok()?;
-    Some((provider, target, strict))
-}
+pub use super::auxiliary_generation::resolve_session_target;
 
 /// One required, closed object property per question ID.
 fn answer_schema(request: &judgement::Request) -> Value {

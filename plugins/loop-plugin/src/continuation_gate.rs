@@ -88,6 +88,8 @@ const ITEM_THRESHOLD: f64 = 0.6;
 const SELF_AUDIT_DIGEST: &str = "self-audit";
 /// Longest quoted user request in a follow-up, in bytes.
 const MAX_QUOTED_OBJECTIVE_BYTES: usize = 2048;
+/// Longest explanation of why one judge gave no answer, in bytes.
+const MAX_REASON_BYTES: usize = 300;
 /// Prefix of the correlation digest of ledger continuations.
 const LEDGER_DIGEST_PREFIX: &str = "ledger-";
 
@@ -741,7 +743,7 @@ fn ask(
     } = judge
         .judge(&request)
         .ok_or_else(|| "judgement service unavailable".to_owned())?;
-    let answers = answers.ok_or_else(|| unavailable_reason(observation.as_ref()).to_owned())?;
+    let answers = answers.ok_or_else(|| unavailable_reason(observation.as_ref()))?;
     let (verdict, probability) =
         verdict(&answers).ok_or_else(|| "judgement answer invalid".to_owned())?;
     Ok(Decision {
@@ -850,6 +852,7 @@ fn self_audit(
         follow_up: Some(FollowUp {
             text: self_audit_text(
                 candidates,
+                skipped,
                 latest_objective(eligible),
                 next,
                 config.max_consecutive,
@@ -880,7 +883,20 @@ fn quoted(objective: &str) -> String {
     quote
 }
 
-fn unavailable_reason(observation: Option<&OptionalOperationObservation>) -> &'static str {
+/// Why a judge gave no answer: the normalized outcome, then the host's secret-safe cause.
+fn unavailable_reason(observation: Option<&OptionalOperationObservation>) -> String {
+    let outcome = outcome_reason(observation);
+    observation
+        .and_then(|observation| observation.failure.as_deref())
+        .map(str::trim)
+        .filter(|failure| !failure.is_empty())
+        .map_or_else(
+            || outcome.to_owned(),
+            |failure| bounded(&format!("{outcome} ({failure})"), MAX_REASON_BYTES),
+        )
+}
+
+fn outcome_reason(observation: Option<&OptionalOperationObservation>) -> &'static str {
     observation.map_or("unavailable", |observation| match observation.outcome {
         OptionalOperationOutcome::Disabled => "progress_monitoring judgement is off",
         OptionalOperationOutcome::Unavailable => "no eligible judgement credential",
@@ -1131,6 +1147,7 @@ fn follow_up_text(items: &[String], objective: Option<&str>, iteration: u32, max
 
 fn self_audit_text(
     candidates: &[String],
+    skipped: &[String],
     objective: Option<&str>,
     iteration: u32,
     max: u32,
@@ -1140,6 +1157,11 @@ fn self_audit_text(
          ended. No judgement model was available to check whether requested work remains, so \
          check it yourself before stopping.\n",
     );
+    if !skipped.is_empty() {
+        text.push_str("Automatic review was unavailable: ");
+        text.push_str(&skipped.join("; "));
+        text.push_str(".\n");
+    }
     if let Some(objective) = objective {
         text.push_str("The user's latest request, verbatim:\n");
         text.push_str(&quoted(objective));

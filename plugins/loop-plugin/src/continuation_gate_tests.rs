@@ -331,6 +331,38 @@ fn self_audit_continues_when_no_judge_answers() {
 }
 
 #[test]
+fn self_audit_explains_why_each_judge_gave_no_answer() {
+    let judge = FakeJudge {
+        answer: Some(OptionalResponse {
+            response: None,
+            observation: Some(OptionalOperationObservation {
+                outcome: OptionalOperationOutcome::InferenceFailed,
+                failure: Some("http_400: The model is not supported with this account.".into()),
+                ..OptionalOperationObservation::default()
+            }),
+        }),
+        calls: RefCell::new(Vec::new()),
+    };
+    let response = decide(&coordinator_turn(), &judge);
+    let summary = response.summary.unwrap();
+    assert!(
+        summary.contains(
+            "session_model: judgement failed (http_400: The model is not supported with this \
+             account.)"
+        ),
+        "{summary}"
+    );
+    let follow_up = response.follow_up.expect("self-audit submits a follow-up");
+    assert!(
+        follow_up
+            .text
+            .contains("Automatic review was unavailable: judgement: judgement failed (http_400"),
+        "{}",
+        follow_up.text
+    );
+}
+
+#[test]
 fn self_audit_chains_end_on_a_turn_without_tool_calls_not_on_repeated_items() {
     let unavailable = FakeJudge::unavailable(OptionalOperationOutcome::Unavailable);
     let confirmed = request(

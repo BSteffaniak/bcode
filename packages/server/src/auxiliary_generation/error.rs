@@ -40,6 +40,10 @@ pub(super) enum GenerationError {
         primary: Box<Self>,
         secondary: Box<Self>,
     },
+    /// The provider classified the selected model as unusable for the attempted serving
+    /// surface or account; presentation is that of the underlying cause.
+    #[error("{0}")]
+    ModelUnusable(Box<Self>),
 }
 
 impl From<String> for GenerationError {
@@ -70,10 +74,42 @@ impl GenerationError {
             Self::Secondary { primary, secondary } => {
                 json!({"primary": primary.diagnostic(), "secondary": secondary.diagnostic()})
             }
+            Self::ModelUnusable(cause) => cause.diagnostic(),
             _ => json!({"kind": "host", "message": self.to_string()}),
         };
         sanitize(&mut value);
         value
+    }
+
+    /// Short secret-safe explanation for operators and degraded-path messages: the provider's
+    /// normalized code and message, never provider-native response text.
+    pub(super) fn summary(&self) -> String {
+        let text = match self {
+            Self::Provider(error) => format!("{}: {}", error.code, error.message),
+            Self::Secondary { primary, secondary } => {
+                format!(
+                    "{}; additionally: {}",
+                    primary.summary(),
+                    secondary.summary()
+                )
+            }
+            Self::ModelUnusable(cause) => cause.summary(),
+            _ => self.to_string(),
+        };
+        bcode_model_provider_runtime::sanitize_provider_diagnostic(&text)
+    }
+
+    /// Whether the selected model itself is unusable for this provider binding, so another
+    /// model may still serve the request. Transport, auth, quota and output failures are not.
+    pub(super) fn model_unusable(&self) -> bool {
+        match self {
+            Self::ModelUnusable(_) => true,
+            Self::Provider(error) => {
+                error.category == bcode_model::ProviderErrorCategory::ModelNotFound
+            }
+            Self::Secondary { primary, .. } => primary.model_unusable(),
+            _ => false,
+        }
     }
 
     pub(super) fn secondary(self, error: Self) -> Self {

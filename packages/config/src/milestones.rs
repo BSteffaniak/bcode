@@ -90,7 +90,8 @@ impl crate::ConfigDocSchema for MilestonesConfig {
             crate::config_field(
                 "model_profile",
                 "string",
-                "Required explicit centrally resolved model profile.",
+                "Required explicit centrally resolved model profile. When its model cannot serve the \
+                 session, generation falls back to the session's own model.",
             ),
             crate::config_field(
                 "first_turns",
