@@ -1,0 +1,56 @@
+area 0,0 60x20
+[text]
+  0|⠋ running                                                   |
+  1|────────────────────────────────────────────────────────────|
+  2|› Fix the flaky test in the scheduler                       |
+  3|● Looking at it.                                            |
+  4|  The race is in `tick`.                                    |
+  5|  I will add a barrier.                                     |
+  6|  Then rerun. …                                             |
+  7|⏺ 3 tool calls (shell ×2, read)                             |
+  8|● Spawning a reviewer.                                      |
+  9|┃ ⠋ Reviewer                                                |
+ 10|  ⠋ running · reading diff                                  |
+ 11|                                                            |
+ 12|⏺ shell cargo test -p sched  running                        |
+ 13|                                                            |
+ 14|                                                            |
+ 15|                                                            |
+ 16|                                                            |
+ 17|                                                            |
+ 18|                                                            |
+ 19|                                                            |
+[styles]
+ s0 fg=yellow
+ s1 plain
+ s2 fg=bright-black
+ s3 fg=cyan mod=bold
+ s4 fg=magenta mod=bold
+ s5 fg=green
+ s6 fg=blue
+[style-runs]
+  0 s0*9 s1*51
+  1 s2*60
+  2 s3*2 s1*58
+  3 s4*2 s1*58
+  4 s1*60
+  5 s1*60
+  6 s1*60
+  7 s5*2 s6*12 s2*17 s1*29
+  8 s4*2 s1*58
+  9 s0*4 s1*56
+ 10 s1*2 s0*9 s1*49
+ 11 s1*60
+ 12 s0*2 s6*5 s1*1 s2*19 s1*1 s0*8 s1*24
+ 13 s1*60
+ 14 s1*60
+ 15 s1*60
+ 16 s1*60
+ 17 s1*60
+ 18 s1*60
+ 19 s1*60
+[frame]
+ cursor=none
+ focus-scope=none
+ images-declared=false
+ clock=none

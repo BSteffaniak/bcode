@@ -1,0 +1,20 @@
+area 0,0 44x4
+[text]
+  0|⠋ running · Edit src/main.rs                |
+  1|opus · 12.3k tokens · $0.42 · 2 children    |
+  2|↳ All tests pass                            |
+  3|                                            |
+[styles]
+ s0 fg=yellow
+ s1 plain
+ s2 fg=bright-black
+[style-runs]
+  0 s0*9 s1*35
+  1 s2*40 s1*4
+  2 s2*2 s1*42
+  3 s1*44
+[frame]
+ cursor=none
+ focus-scope=none
+ images-declared=false
+ clock=none

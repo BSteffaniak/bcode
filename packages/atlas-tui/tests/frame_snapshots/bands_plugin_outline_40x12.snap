@@ -1,0 +1,38 @@
+area 0,0 40x12
+[text]
+  0|● dirty                                 |
+  1|[3 ahead]                               |
+  2|Worktree of bcode                       |
+  3|/repo/.bcode/worktrees/feature-x        |
+  4|────────────────────────────────────────|
+  5|Changed files                           |
+  6|file1.rs                                |
+  7|file2.rs                                |
+  8|file3.rs                                |
+  9|… 2 more                                |
+ 10|                                        |
+ 11|                                        |
+[styles]
+ s0 fg=yellow mod=bold
+ s1 plain
+ s2 fg=blue
+ s3 fg=bright-black
+ s4 fg=green
+[style-runs]
+  0 s0*7 s1*33
+  1 s2*9 s1*31
+  2 s1*40
+  3 s3*32 s1*8
+  4 s3*40
+  5 s3*13 s1*27
+  6 s4*8 s1*32
+  7 s4*8 s1*32
+  8 s4*8 s1*32
+  9 s3*8 s1*32
+ 10 s1*40
+ 11 s1*40
+[frame]
+ cursor=none
+ focus-scope=none
+ images-declared=false
+ clock=none
