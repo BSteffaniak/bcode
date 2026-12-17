@@ -1,18 +1,31 @@
-//! SHA-256 digests of executables, cached by file identity.
+//! SHA-256 digests of executables, reused for exactly the bytes they were computed from.
 //!
-//! A raw Cargo build identifies itself by the SHA-256 of its executable, and daemon
-//! images are verified by theirs. Debug executables approach a gigabyte, so hashing
-//! one on every process start dominated startup. Each digest is cached in the state
-//! directory under the file's device and inode, together with its size and its
-//! modification and status-change times in nanoseconds. Any write to the file, or
-//! a replacement at the same path, changes one of those, so a cached digest is used
-//! only for the exact bytes it was computed from. Anything else (a mismatch, an
-//! unreadable or unwritable cache, a platform without these fields) hashes the file.
-//! The cache never decides anything a hash would not: it can only skip work.
+//! A raw Cargo build identifies itself by the SHA-256 of its executable, daemon images
+//! are verified by theirs, and installed-Bcode clients verify the executable they attach
+//! through. Debug executables reach several gigabytes, so hashing one dominated every
+//! launch. A digest is therefore reused, in this process and (through a cache in the
+//! state directory) in later ones, keyed by the file's device and inode together with
+//! its size and its modification and status-change times in nanoseconds.
+//!
+//! Reuse is safe because a key is only ever recorded for a file that had *settled*: its
+//! last change predates the moment it was observed by more than the timestamp
+//! granularity of its file system (100 ms where timestamps carry sub-second precision,
+//! two seconds where they do not). Any later write, truncation, permission change or
+//! rename stamps a status-change time at or after that observation, which the owner of
+//! the file cannot set back, and replacing the file at its path names another inode.
+//! So a recorded key cannot describe different bytes unless the system clock moves
+//! backwards. The key is taken before hashing and must be unchanged afterwards, so bytes
+//! that change while they are hashed are never recorded. Anything else (an unsettled
+//! file, a mismatch, an unreadable, malformed or older-format entry, a platform without
+//! these fields) hashes the file. The cache never decides anything a hash would not: it
+//! can only skip work.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek as _};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest as _, Sha256};
 
@@ -24,8 +37,29 @@ const CACHE_DIR: &str = "executable-digests";
 /// Entries beyond this are pruned, oldest first, when a digest is recorded.
 const MAX_ENTRIES: usize = 128;
 
+/// Digests this process remembers; more are dropped, oldest key first.
+const MEMO_LIMIT: usize = 64;
+
+/// Format of a cache entry. Entries of other formats (including the earlier one, which
+/// did not require settled files) are ignored.
+const ENTRY_SCHEMA: u32 = 2;
+
+/// How long after its last change a file with sub-second timestamps has settled.
+const FINE_SETTLE: Duration = Duration::from_millis(100);
+
+/// How long after its last change a file with whole-second timestamps has settled.
+const COARSE_SETTLE: Duration = Duration::from_secs(2);
+
+/// Files at least this large wait (at most [`FINE_SETTLE`]) to settle rather than
+/// being hashed without a reusable key: hashing them costs far more than the wait.
+const SETTLE_WAIT_MIN_LEN: u64 = 256 * 1024 * 1024;
+
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
 /// The identity of a file's current bytes, as the file system reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 struct FileKey {
     dev: u64,
     ino: u64,
@@ -34,8 +68,36 @@ struct FileKey {
     ctime_ns: i128,
 }
 
+impl FileKey {
+    /// The margin past the file's last change after which any further change is
+    /// guaranteed to stamp a later time.
+    const fn settle_margin(&self) -> Duration {
+        if self.mtime_ns % NANOS_PER_SECOND == 0 && self.ctime_ns % NANOS_PER_SECOND == 0 {
+            COARSE_SETTLE
+        } else {
+            FINE_SETTLE
+        }
+    }
+
+    /// How long until the file settles, measured from `observed_ns` (wall-clock
+    /// nanoseconds); zero when it already has.
+    fn unsettled_for(&self, observed_ns: i128) -> Duration {
+        let margin = i128::try_from(self.settle_margin().as_nanos()).unwrap_or(i128::MAX);
+        let settles_at = self.mtime_ns.max(self.ctime_ns).saturating_add(margin);
+        let remaining = settles_at.saturating_sub(observed_ns);
+        if remaining < 0 {
+            Duration::ZERO
+        } else {
+            // A remainder exactly zero has not settled yet: wait a nanosecond more.
+            Duration::from_nanos(u64::try_from(remaining).unwrap_or(u64::MAX).max(1))
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Entry {
+    #[serde(default)]
+    schema: u32,
     key: FileKey,
     sha256: String,
 }
@@ -48,8 +110,10 @@ fn file_key(metadata: &fs::Metadata) -> Option<FileKey> {
         dev: metadata.dev(),
         ino: metadata.ino(),
         len: metadata.len(),
-        mtime_ns: i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec()),
-        ctime_ns: i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec()),
+        mtime_ns: i128::from(metadata.mtime()) * NANOS_PER_SECOND
+            + i128::from(metadata.mtime_nsec()),
+        ctime_ns: i128::from(metadata.ctime()) * NANOS_PER_SECOND
+            + i128::from(metadata.ctime_nsec()),
     })
 }
 
@@ -58,19 +122,60 @@ const fn file_key(_metadata: &fs::Metadata) -> Option<FileKey> {
     None
 }
 
+/// Wall-clock nanoseconds since the Unix epoch, or `None` before it.
+fn now_ns() -> Option<i128> {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i128::try_from(elapsed.as_nanos()).ok())
+}
+
+/// The file's key, when it has settled as of now. A large file that will settle within
+/// [`FINE_SETTLE`] is waited for, since hashing it takes far longer than that.
+fn settled_key(file: &fs::File) -> Option<FileKey> {
+    let key = file.metadata().ok().as_ref().and_then(file_key)?;
+    let wait = key.unsettled_for(now_ns()?);
+    if wait.is_zero() {
+        return Some(key);
+    }
+    if key.len < SETTLE_WAIT_MIN_LEN || wait > FINE_SETTLE {
+        return None;
+    }
+    std::thread::sleep(wait);
+    let key = file.metadata().ok().as_ref().and_then(file_key)?;
+    key.unsettled_for(now_ns()?).is_zero().then_some(key)
+}
+
+static MEMO: Mutex<BTreeMap<FileKey, String>> = Mutex::new(BTreeMap::new());
+
+fn memoized(key: &FileKey) -> Option<String> {
+    MEMO.lock().ok()?.get(key).cloned()
+}
+
+fn memoize(key: FileKey, sha256: &str) {
+    if let Ok(mut memo) = MEMO.lock() {
+        memo.insert(key, sha256.to_owned());
+        while memo.len() > MEMO_LIMIT {
+            memo.pop_first();
+        }
+    }
+}
+
 fn entry_path(cache: &Path, key: &FileKey) -> PathBuf {
     cache.join(format!("{}-{}.json", key.dev, key.ino))
 }
 
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn cached(cache: &Path, key: &FileKey) -> Option<String> {
     let entry: Entry = serde_json::from_slice(&fs::read(entry_path(cache, key)).ok()?).ok()?;
-    (entry.key == *key
-        && entry.sha256.len() == 64
-        && entry
-            .sha256
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
-    .then_some(entry.sha256)
+    (entry.schema == ENTRY_SCHEMA && entry.key == *key && is_sha256_hex(&entry.sha256))
+        .then_some(entry.sha256)
 }
 
 /// Record a digest; failures leave the cache as it was. The state directory is never
@@ -88,6 +193,7 @@ fn record(cache: &Path, key: &FileKey, sha256: &str) {
         let path = entry_path(cache, key);
         let staged = path.with_extension(format!("{}.tmp", std::process::id()));
         let entry = Entry {
+            schema: ENTRY_SCHEMA,
             key: *key,
             sha256: sha256.to_owned(),
         };
@@ -119,7 +225,20 @@ fn prune(cache: &Path) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Full digests computed on this thread, for tests that bound hashing work.
+#[cfg(test)]
+pub fn computed_on_this_thread() -> usize {
+    COMPUTED.with(std::cell::Cell::get)
+}
+
 fn sha256_from_start(file: &mut fs::File, path: &Path) -> Result<String, DaemonLifecycleError> {
+    #[cfg(test)]
+    COMPUTED.with(|computed| computed.set(computed.get() + 1));
     let io = |source| DaemonLifecycleError::Io {
         path: path.to_path_buf(),
         source,
@@ -137,16 +256,19 @@ fn sha256_from_start(file: &mut fs::File, path: &Path) -> Result<String, DaemonL
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Record `sha256`, already computed from `file`'s current bytes, under `state_dir`
-/// (once that directory exists), so later processes reuse it.
+/// Record `sha256` under `state_dir` (once that directory exists) for later processes,
+/// when this process verified it for `file`'s current, settled bytes.
 pub fn remember(file: &fs::File, state_dir: &Path, sha256: &str) {
-    if let Some(key) = file.metadata().ok().as_ref().and_then(file_key) {
+    let Some(key) = file.metadata().ok().as_ref().and_then(file_key) else {
+        return;
+    };
+    if memoized(&key).as_deref() == Some(sha256) {
         record(&state_dir.join(CACHE_DIR), &key, sha256);
     }
 }
 
-/// The lowercase SHA-256 of all of `file`'s bytes (read from its start), reusing the
-/// digest cached under `state_dir` for exactly these bytes.
+/// The lowercase SHA-256 of all of `file`'s bytes (read from its start), reusing a
+/// digest this process or the cache under `state_dir` holds for exactly these bytes.
 ///
 /// # Errors
 ///
@@ -157,14 +279,34 @@ pub fn file_sha256(
     state_dir: &Path,
 ) -> Result<String, DaemonLifecycleError> {
     let cache = state_dir.join(CACHE_DIR);
-    let before = file.metadata().ok().as_ref().and_then(file_key);
-    if let Some(digest) = before.as_ref().and_then(|key| cached(&cache, key)) {
-        return Ok(digest);
+    let before = settled_key(file);
+    if let Some(key) = &before {
+        if let Some(digest) = memoized(key) {
+            tracing::trace!(target: "bcode_daemon_lifecycle::startup", phase = "executable_digest", source = "process", "executable digest reused");
+            return Ok(digest);
+        }
+        if let Some(digest) = cached(&cache, key) {
+            memoize(*key, &digest);
+            tracing::debug!(target: "bcode_daemon_lifecycle::startup", phase = "executable_digest", source = "cache", "executable digest reused");
+            return Ok(digest);
+        }
     }
+    let started = Instant::now();
     let digest = sha256_from_start(file, path)?;
-    // Record only bytes that did not change while they were hashed.
+    // Reuse only bytes that had settled and did not change while they were hashed.
     let after = file.metadata().ok().as_ref().and_then(file_key);
-    if let Some(key) = before.filter(|key| Some(*key) == after) {
+    let reusable = before.filter(|key| Some(*key) == after);
+    tracing::debug!(
+        target: "bcode_daemon_lifecycle::startup",
+        phase = "executable_digest",
+        source = "computed",
+        bytes = after.map_or(0, |key| key.len),
+        elapsed_us = started.elapsed().as_micros(),
+        reusable = reusable.is_some(),
+        "executable digest computed"
+    );
+    if let Some(key) = reusable {
+        memoize(key, &digest);
         record(&cache, &key, &digest);
     }
     Ok(digest)
@@ -172,11 +314,16 @@ pub fn file_sha256(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{CACHE_DIR, file_sha256};
+    use super::{CACHE_DIR, computed_on_this_thread, file_sha256};
     use std::io::Write as _;
 
     fn digest(path: &std::path::Path, state: &std::path::Path) -> String {
         file_sha256(&mut std::fs::File::open(path).unwrap(), path, state).unwrap()
+    }
+
+    /// Let a just-written file settle, so its digest may be reused.
+    fn settle() {
+        std::thread::sleep(super::COARSE_SETTLE + std::time::Duration::from_millis(50));
     }
 
     #[test]
@@ -186,13 +333,16 @@ mod tests {
         std::fs::create_dir(&state).unwrap();
         let path = root.path().join("executable");
         std::fs::write(&path, b"first").unwrap();
+        settle();
         let first = digest(&path, &state);
         assert_eq!(
             first,
             "a7937b64b8caa58f03721bb6bacf5c78cb235febe0e70b1b84cd99541461a08e"
         );
         assert_eq!(std::fs::read_dir(state.join(CACHE_DIR)).unwrap().count(), 1);
+        let computed = computed_on_this_thread();
         assert_eq!(digest(&path, &state), first, "cached digest is reused");
+        assert_eq!(computed_on_this_thread(), computed, "and not recomputed");
 
         // An in-place write changes the modification and status-change times.
         std::fs::OpenOptions::new()
@@ -207,6 +357,51 @@ mod tests {
         let replacement = root.path().join("replacement");
         std::fs::write(&replacement, b"first").unwrap();
         std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(digest(&path, &state), first);
+    }
+
+    #[test]
+    fn a_recently_changed_file_is_hashed_every_time() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let path = root.path().join("executable");
+        std::fs::write(&path, b"first").unwrap();
+        let computed = computed_on_this_thread();
+        let first = digest(&path, &state);
+        // Rewritten within its timestamp granularity, the same key could name other bytes.
+        std::fs::write(&path, b"other").unwrap();
+        assert_ne!(digest(&path, &state), first);
+        assert_eq!(computed_on_this_thread(), computed + 2);
+        assert!(
+            !state.join(CACHE_DIR).exists(),
+            "nothing unsettled is recorded"
+        );
+    }
+
+    #[test]
+    fn entries_of_another_format_are_not_trusted() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let path = root.path().join("executable");
+        std::fs::write(&path, b"first").unwrap();
+        settle();
+        let first = digest(&path, &state);
+        let entry = std::fs::read_dir(state.join(CACHE_DIR))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&entry).unwrap()).unwrap();
+        value["sha256"] = serde_json::Value::String("0".repeat(64));
+        // A forged entry of the current format is what the cache would believe; one of an
+        // older format (which did not require settled files) is not.
+        value.as_object_mut().unwrap().remove("schema");
+        std::fs::write(&entry, serde_json::to_vec(&value).unwrap()).unwrap();
+        super::MEMO.lock().unwrap().clear();
         assert_eq!(digest(&path, &state), first);
     }
 
