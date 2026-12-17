@@ -256,6 +256,7 @@ pub struct BcodeRuntimeModel {
     pub settings: TuiRuntimeSettings,
     /// Draft autosave generation and deadline state.
     pub draft_autosave: DraftAutosave,
+    sidebar_writer: Option<crate::sidebar_state::SidebarWriter>,
     /// Current top-level navigation/screen state.
     pub screen: BcodeRuntimeScreen,
     /// Previously active root screen retained while temporary native-session navigation runs.
@@ -1198,6 +1199,7 @@ impl BcodeRuntimeModel {
             settings.selection().clear_delay_ms,
         );
         Self {
+            sidebar_writer: None,
             transcript_host: Box::default(),
             page_tick_scheduled: None,
             page_bridge: PageBridgePoll::Off,
@@ -3859,7 +3861,11 @@ impl BcodeRuntimeModel {
         (invalidation, Vec::new())
     }
 
-    async fn settle_plugin_operations(&mut self) -> Result<(), TuiError> {
+    async fn settle_owned_operations(&mut self) -> Result<(), TuiError> {
+        if let Some(writer) = self.sidebar_writer.take() {
+            writer.observe(&self.chat.app);
+            writer.finish().await;
+        }
         for (plugin_id, action) in Box::pin(self.loop_state.settle_root_plugin_effects()).await? {
             // Shutdown observes completions, but must not dispatch new navigation/commands.
             if let bcode_plugin_sdk::tui::PluginTuiAction::Close { outcome } = action {
@@ -5462,6 +5468,9 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
         self.invalidation = self.invalidation.merge(transcript_invalidation);
         let route_invalidation = self.synchronize_screen();
         self.invalidation = self.invalidation.merge(route_invalidation);
+        if let Some(writer) = &self.sidebar_writer {
+            writer.observe(&self.chat.app);
+        }
         self.draft_autosave.observe(&self.chat, Instant::now());
         if let Some(publisher) = &mut self.resurrection {
             publisher.observe(self.chat.attachment);
@@ -5589,7 +5598,7 @@ async fn finish_runtime_result<P>(
 ) -> Result<BcodeRuntimeModel, TuiError> {
     match outcome {
         Ok(mut output) => {
-            let settlement = Box::pin(output.program.settle_plugin_operations()).await;
+            let settlement = Box::pin(output.program.settle_owned_operations()).await;
             let model = finish_runtime(output);
             settlement.map(|()| model)
         }
@@ -5606,7 +5615,7 @@ async fn finish_runtime_result<P>(
             },
         ) => {
             record_runtime_stats(&mut output.program, &output.stats);
-            let settlement = Box::pin(output.program.settle_plugin_operations()).await;
+            let settlement = Box::pin(output.program.settle_owned_operations()).await;
             output.program.shutdown_owned_work();
             Err(runtime_finalization_error(
                 error,
@@ -5675,11 +5684,12 @@ impl std::error::Error for RuntimeFinalizationError {
 #[allow(dead_code)]
 pub fn runtime<'a, 'b, W: std::io::Write>(
     terminal: &'a mut bmux_tui::terminal::Terminal<&'b mut W>,
-    model: BcodeRuntimeModel,
+    mut model: BcodeRuntimeModel,
 ) -> (
     bmux_tui_runtime::Runtime<BcodeRuntimeModel, BcodeRuntimePresenter<'a, 'b, W>>,
     bmux_tui_runtime::RuntimeHandle<BcodeRuntimeMessage>,
 ) {
+    model.sidebar_writer = Some(crate::sidebar_state::SidebarWriter::start(&model.chat.app));
     let config = model.settings.bmux_runtime_config();
     let (runtime, handle) =
         bmux_tui_runtime::Runtime::new(model, bcode_runtime_presenter(terminal), config);

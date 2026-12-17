@@ -7994,6 +7994,58 @@ fn load_tui_state_from(path: &Path) -> Result<TuiState, ConfigError> {
     })
 }
 
+/// Interactive sidebar preference, independent of temporary focus and viewport size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SavedTuiSidebar {
+    /// Keep the sidebar visible while typing.
+    pub visible: bool,
+    /// Requested columns; zero selects automatic sizing.
+    pub width: u16,
+}
+
+/// Read sidebar choices without making malformed optional fields invalidate other state.
+///
+/// # Errors
+/// Returns an error if the state file cannot be read or parsed.
+pub fn load_tui_sidebar_from(path: &Path) -> Result<Option<SavedTuiSidebar>, ConfigError> {
+    let state = load_tui_state_from(path)?;
+    let Some(table) = state.extra.get("sidebar").and_then(toml::Value::as_table) else {
+        return Ok(None);
+    };
+    Ok(Some(SavedTuiSidebar {
+        visible: table
+            .get("visible")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or_default(),
+        width: table
+            .get("width")
+            .and_then(toml::Value::as_integer)
+            .and_then(|value| u16::try_from(value).ok())
+            .unwrap_or_default(),
+    }))
+}
+
+/// Save sidebar choices in interactive user state, preserving unrelated entries.
+///
+/// # Errors
+/// Returns an error if the existing state cannot be read, parsed or atomically updated.
+pub fn set_tui_sidebar_at(path: &Path, sidebar: SavedTuiSidebar) -> Result<PathBuf, ConfigError> {
+    update_tui_state(path, |state| {
+        let mut table = match state.extra.remove("sidebar") {
+            Some(toml::Value::Table(table)) => table,
+            _ => toml::Table::new(),
+        };
+        table.insert("visible".to_owned(), toml::Value::Boolean(sidebar.visible));
+        table.insert(
+            "width".to_owned(),
+            toml::Value::Integer(i64::from(sidebar.width)),
+        );
+        state
+            .extra
+            .insert("sidebar".to_owned(), toml::Value::Table(table));
+    })
+}
+
 /// Load the globally selected interactive TUI theme.
 ///
 /// # Errors
@@ -11960,6 +12012,43 @@ enabled = false
         );
         restore_env(BCODE_CONFIG_ENV, previous_config);
         restore_env("BCODE_TUI_STATE", previous_state);
+    }
+
+    #[test]
+    fn sidebar_state_is_optional_and_preserves_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("tui.toml");
+        assert_eq!(load_tui_sidebar_from(&path).unwrap(), None);
+        assert!(!path.exists());
+        for width in ["-1", "65536", "'wide'"] {
+            std::fs::write(
+                &path,
+                format!(
+                    "[theme]\nname='nord'\n[sidebar]\nfuture=42\nvisible='yes'\nwidth={width}\n"
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                load_tui_sidebar_from(&path).unwrap(),
+                Some(SavedTuiSidebar::default())
+            );
+        }
+        for sidebar in [
+            SavedTuiSidebar {
+                visible: true,
+                width: 42,
+            },
+            SavedTuiSidebar::default(),
+        ] {
+            set_tui_sidebar_at(&path, sidebar).unwrap();
+            assert_eq!(load_tui_sidebar_from(&path).unwrap(), Some(sidebar));
+            let state = load_tui_state_from(&path).unwrap();
+            assert_eq!(state.theme.name.as_deref(), Some("nord"));
+            assert_eq!(state.extra["sidebar"]["future"].as_integer(), Some(42));
+        }
+        std::fs::write(&path, "[broken").unwrap();
+        assert!(set_tui_sidebar_at(&path, SavedTuiSidebar::default()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[broken");
     }
 
     #[test]

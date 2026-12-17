@@ -104,6 +104,7 @@ pub(crate) mod setup_board;
 mod setup_connection_form;
 mod setup_device_login;
 mod setup_settings_form;
+mod sidebar_state;
 pub(crate) mod skill_flow;
 pub(crate) mod skill_picker;
 pub(crate) mod skill_picker_render;

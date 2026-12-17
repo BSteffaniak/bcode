@@ -182,8 +182,9 @@ pub struct PreparedPresentation {
     appearance: SavedAppearance,
 }
 
-/// Theme, profile and per-theme contrast chosen interactively and saved in user state.
+/// Interactive appearance and sidebar choices loaded once during startup.
 struct SavedAppearance {
+    sidebar: Option<bcode_config::SavedTuiSidebar>,
     theme: Result<Option<String>, String>,
     profile: Result<Option<String>, String>,
     contrast: Result<
@@ -195,6 +196,11 @@ struct SavedAppearance {
 impl SavedAppearance {
     fn load() -> Self {
         Self {
+            sidebar: bcode_config::load_tui_sidebar_from(&bcode_config::default_tui_state_path())
+                .unwrap_or_else(|_| {
+                    tracing::warn!("could not read sidebar preference; using startup defaults");
+                    None
+                }),
             theme: bcode_config::load_tui_theme_selection().map_err(|error| error.to_string()),
             profile: bcode_config::load_tui_profile_selection().map_err(|error| error.to_string()),
             contrast: bcode_config::load_tui_contrast_overrides()
@@ -519,6 +525,9 @@ fn apply_initial_config(
     bcode_config::PresentationStreamingConfig,
     Option<bcode_config::StreamingPresentationOverride>,
 ) {
+    if let Some(sidebar) = appearance.sidebar {
+        chat.app.restore_sidebar(sidebar.visible, sidebar.width);
+    }
     let Ok(config) = config else {
         chat.start_effect(TuiEffect::LoadConfig);
         return (bcode_config::PresentationStreamingConfig::default(), None);
@@ -2189,13 +2198,29 @@ mod saved_appearance_tests {
     }
 
     #[tokio::test]
+    async fn startup_restores_sidebar_visibility_and_requested_width() {
+        for (visible, width) in [(true, 48), (false, 42), (true, 0)] {
+            let chat = start(SavedAppearance {
+                sidebar: Some(bcode_config::SavedTuiSidebar { visible, width }),
+                theme: Ok(None),
+                profile: Ok(None),
+                contrast: Ok(std::collections::BTreeMap::new()),
+            });
+            assert_eq!(chat.app.monitor_pinned(), visible);
+            assert_eq!(chat.app.sidebar_width(), width);
+        }
+    }
+
+    #[tokio::test]
     async fn startup_applies_the_saved_theme_and_profile() {
         let configured = start(SavedAppearance {
+            sidebar: None,
             theme: Ok(None),
             profile: Ok(None),
             contrast: Ok(std::collections::BTreeMap::new()),
         });
         let chat = start(SavedAppearance {
+            sidebar: None,
             theme: Ok(Some("bcode-light".to_owned())),
             profile: Ok(Some("zen".to_owned())),
             contrast: Ok(std::collections::BTreeMap::new()),
@@ -2211,11 +2236,13 @@ mod saved_appearance_tests {
     #[tokio::test]
     async fn startup_applies_contrast_saved_for_the_presented_theme() {
         let exact = start(SavedAppearance {
+            sidebar: None,
             theme: Ok(Some("bcode-light".to_owned())),
             profile: Ok(None),
             contrast: Ok(std::collections::BTreeMap::new()),
         });
         let raised = start(SavedAppearance {
+            sidebar: None,
             theme: Ok(Some("bcode-light".to_owned())),
             profile: Ok(None),
             contrast: Ok(std::collections::BTreeMap::from([(
@@ -2245,11 +2272,13 @@ mod saved_appearance_tests {
     #[tokio::test]
     async fn startup_keeps_the_configured_theme_when_the_saved_one_is_unavailable() {
         let configured = start(SavedAppearance {
+            sidebar: None,
             theme: Ok(None),
             profile: Ok(None),
             contrast: Ok(std::collections::BTreeMap::new()),
         });
         let chat = start(SavedAppearance {
+            sidebar: None,
             theme: Ok(Some("no-such-theme".to_owned())),
             profile: Ok(None),
             contrast: Ok(std::collections::BTreeMap::new()),
@@ -2282,6 +2311,7 @@ mod saved_appearance_tests {
             let chat = start_with(
                 config.clone(),
                 SavedAppearance {
+                    sidebar: None,
                     theme: Ok(theme.map(str::to_owned)),
                     profile: Ok(profile.map(str::to_owned)),
                     contrast: Ok(std::collections::BTreeMap::new()),
