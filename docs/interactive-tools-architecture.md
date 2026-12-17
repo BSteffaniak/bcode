@@ -118,9 +118,11 @@ lifecycle.
   exports and commits it like semantic input, before acknowledging. A response the producer
   refuses, or one that cannot be recorded, is rejected and the wait stays pending. A producer
   without `respond` cannot be answered raw.
-* Any other ending of a live durable wait (turn cancellation, consumer loss, host failure)
-  commits the producer's cancellation from the original invocation, which a cancelled owning
-  turn may still record; an answer never commits after cancellation.
+* Any other ending of a live durable wait (turn cancellation, a cancelled exchange, consumer
+  loss, host failure) commits the producer's `cancel` operation from the original invocation:
+  a `Cancelled` resolution and the result the invocation reports for a cancelled exchange. It is
+  distinct from a person's dismissal, which is an answer. A cancelled owning turn may still
+  record this cancellation; an answer never commits after cancellation.
 * The session view ends an exchange that is still unresolved when its own invocation ends
   (completed, failed or cancelled), since nothing can answer it any more. It shows a derived
   `invocation_ended` failure, or cancellation; a resolution recorded earlier always stays.

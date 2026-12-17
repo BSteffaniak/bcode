@@ -93,7 +93,11 @@ fn restore_question(
     }
     let mut controller =
         QuestionInteractionController::restore_durable_answers(request, &checkpoint.answers)?;
-    if let Some(terminal) = &checkpoint.terminal {
+    if checkpoint.terminal == Some(InteractionOutput::Cancelled) {
+        if controller.cancel_invocation() != InteractionOutput::Cancelled {
+            return Err(());
+        }
+    } else if let Some(terminal) = &checkpoint.terminal {
         let input = match terminal {
             InteractionOutput::Submitted { payload } => {
                 match serde_json::from_value::<super::QuestionResolutionPayload>(payload.clone())
@@ -231,9 +235,36 @@ pub fn durable_transition(
     durable_transition_inner(request).map_err(|()| QuestionControllerError)
 }
 
-/// The question outcome a terminal checkpoint completes with.
-fn terminal_outcome(payload: QuestionCheckpointV1) -> Result<super::QuestionToolOutcome, ()> {
+/// The tool response a terminal checkpoint completes with: the same one the original
+/// invocation produces for that exchange resolution.
+fn terminal_response(
+    invocation_id: &str,
+    payload: QuestionCheckpointV1,
+) -> Result<bcode_tool::ToolInvocationResponse, ()> {
     restore_question(&payload)?;
+    if payload.terminal == Some(InteractionOutput::Cancelled) {
+        return Ok(exchange_cancelled_response());
+    }
+    let outcome = terminal_outcome(payload)?;
+    durable_question_response(invocation_id, &outcome)
+}
+
+/// What the original invocation reports for a cancelled exchange: an error result, not
+/// a question outcome, since nobody answered or dismissed the question.
+pub(super) const EXCHANGE_CANCELLED: &str = "question exchange cancelled";
+
+fn exchange_cancelled_response() -> bcode_tool::ToolInvocationResponse {
+    bcode_tool::ToolInvocationResponse {
+        output: EXCHANGE_CANCELLED.to_owned(),
+        is_error: true,
+        content: Vec::new(),
+        full_output: None,
+        result: None,
+    }
+}
+
+/// The question outcome a submitted terminal checkpoint completes with.
+fn terminal_outcome(payload: QuestionCheckpointV1) -> Result<super::QuestionToolOutcome, ()> {
     let InteractionOutput::Submitted { payload: result } = payload.terminal.ok_or(())? else {
         return Err(());
     };
@@ -246,6 +277,20 @@ fn terminal_outcome(payload: QuestionCheckpointV1) -> Result<super::QuestionTool
         }
         super::QuestionResolutionPayload::Unanswered => Err(()),
     }
+}
+
+/// End a pending form because its original invocation was cancelled.
+fn cancel_question(
+    checkpoint: ProducerInteractionCheckpoint,
+) -> Result<InteractionControllerTransition, ()> {
+    let checkpoint: QuestionCheckpointV1 =
+        serde_json::from_value(checkpoint.payload).map_err(|_| ())?;
+    if checkpoint.terminal.is_some() {
+        return Err(());
+    }
+    let mut controller = restore_question(&checkpoint)?;
+    let output = controller.cancel_invocation();
+    question_transition(controller, output)
 }
 
 fn durable_transition_inner(
@@ -317,13 +362,9 @@ fn durable_transition_inner(
             validate_binding(&binding)?;
             let payload: QuestionCheckpointV1 =
                 serde_json::from_value(checkpoint.payload).map_err(|_| ())?;
-            let outcome = terminal_outcome(payload)?;
             DurableInteractionResponse::Completed(DurableInvocationCompletion {
-                response: serde_json::to_value(durable_question_response(
-                    &binding.invocation_id,
-                    &outcome,
-                )?)
-                .map_err(|_| ())?,
+                response: serde_json::to_value(terminal_response(&binding.invocation_id, payload)?)
+                    .map_err(|_| ())?,
                 binding,
                 completion_id,
             })
@@ -338,6 +379,14 @@ fn durable_transition_inner(
             let checkpoint: QuestionCheckpointV1 =
                 serde_json::from_value(checkpoint.payload).map_err(|_| ())?;
             DurableInteractionResponse::Restored(respond_question(&checkpoint, payload)?)
+        }
+        DurableInteractionRequest::Cancel {
+            binding,
+            checkpoint,
+            ..
+        } => {
+            validate_binding(&binding)?;
+            DurableInteractionResponse::Restored(cancel_question(checkpoint)?)
         }
     };
     validate_durable_size(&response).map_err(|_| ())?;
@@ -389,6 +438,7 @@ pub fn invoke_durable(context: &NativeServiceContext) -> ServiceResponse {
         DurableInteractionRequest::Restore { .. } => "restore",
         DurableInteractionRequest::Complete { .. } => "complete",
         DurableInteractionRequest::Respond { .. } => "respond",
+        DurableInteractionRequest::Cancel { .. } => "cancel",
     };
     if context.request.operation != operation {
         return invalid();
@@ -681,6 +731,61 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn invocation_cancellation_is_not_a_dismissal() {
+        let pending = export(open());
+        let DurableInteractionResponse::Restored(cancelled) =
+            durable_transition(DurableInteractionRequest::Cancel {
+                version: 1,
+                binding: durable_binding(),
+                checkpoint: pending,
+            })
+            .unwrap()
+        else {
+            panic!("cancel");
+        };
+        assert_eq!(cancelled.output, InteractionOutput::Cancelled);
+        let terminal = export(cancelled);
+        assert_eq!(
+            restore(terminal.clone()).output,
+            InteractionOutput::Cancelled
+        );
+        // Completion reports what the original invocation reports for a cancelled
+        // exchange: an error, never a dismissed question outcome.
+        let DurableInteractionResponse::Completed(completion) =
+            durable_transition(DurableInteractionRequest::Complete {
+                version: 1,
+                binding: durable_binding(),
+                checkpoint: terminal.clone(),
+                completion_id: "host:cancel-live:v1".into(),
+            })
+            .unwrap()
+        else {
+            panic!("complete");
+        };
+        let response: bcode_tool::ToolInvocationResponse =
+            serde_json::from_value(completion.response).unwrap();
+        assert!(response.is_error);
+        assert_eq!(response.output, EXCHANGE_CANCELLED);
+        assert!(response.result.is_none());
+        // A terminal checkpoint cannot be cancelled again.
+        assert!(
+            durable_transition(DurableInteractionRequest::Cancel {
+                version: 1,
+                binding: durable_binding(),
+                checkpoint: terminal,
+            })
+            .is_err()
+        );
+        // A person's dismissal is still an answer, distinct from cancellation.
+        assert_eq!(
+            apply(open().state, InteractionInput::Cancel).output,
+            InteractionOutput::Submitted {
+                payload: json!({"status": "dismissed"})
+            }
+        );
     }
 
     #[test]

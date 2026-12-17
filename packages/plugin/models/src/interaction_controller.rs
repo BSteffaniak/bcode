@@ -466,6 +466,21 @@ pub enum DurableInteractionRequest {
         /// Producer-schema response payload, as a raw exchange consumer supplied it.
         payload: Value,
     },
+    /// End a nonterminal checkpoint because its original invocation was cancelled.
+    ///
+    /// This is the host's cancellation (a cancelled turn, a cancelled exchange), not a
+    /// person's dismissal: the producer returns a `Restored` transition whose output is
+    /// `InteractionOutput::Cancelled`, and completes it exactly as the original invocation
+    /// would have handled a cancelled exchange. Producers that predate this operation
+    /// reject it.
+    Cancel {
+        /// Protocol version.
+        version: u32,
+        /// Expected original identity.
+        binding: DurableInteractionBinding,
+        /// Canonical nonterminal checkpoint being cancelled.
+        checkpoint: ProducerInteractionCheckpoint,
+    },
 }
 
 /// Producer responses. A host must commit before acknowledging or publishing them.
@@ -640,6 +655,11 @@ impl DurableInteractionRequest {
                 binding,
                 checkpoint,
                 ..
+            }
+            | Self::Cancel {
+                version,
+                binding,
+                checkpoint,
             } => {
                 binding.validate()?;
                 if binding != &checkpoint.binding {

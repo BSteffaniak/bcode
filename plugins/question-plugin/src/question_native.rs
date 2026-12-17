@@ -205,7 +205,9 @@ fn question_outcome_from_exchange(
         {
             Ok(unanswered_outcome(request))
         }
-        ToolExchangeResolution::Cancelled => Err("question exchange cancelled".to_string()),
+        ToolExchangeResolution::Cancelled => {
+            Err(question_controller::EXCHANGE_CANCELLED.to_string())
+        }
         ToolExchangeResolution::TimedOut => Err("question exchange timed out".to_string()),
         ToolExchangeResolution::NoCompatibleConsumer => {
             Err("required question has no compatible consumer".to_string())

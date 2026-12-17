@@ -64480,6 +64480,17 @@ library = "libbcode_shell_plugin.dylib"
             1,
             "the cancelled question must reach one canonical terminal resolution"
         );
+        // Cancellation is recorded as such, not as a person dismissing the question.
+        assert!(history.iter().any(|event| matches!(
+            &event.kind,
+            SessionEventKind::ToolExchangeResolved { event }
+                if event.resolution == ToolExchangeResolution::Cancelled
+        )));
+        assert!(history.iter().any(|event| matches!(
+            &event.kind,
+            SessionEventKind::ToolInvocationResultRecorded { record }
+                if record.is_error && record.model_output == "question exchange cancelled"
+        )));
         let view = session_view_of(&history);
         assert!(view.snapshot().active_exchanges.is_empty());
         assert!(

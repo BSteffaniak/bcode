@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use bcode_plugin::interaction_controller::{
-    complete_durable_controller, export_durable_controller, respond_durable_controller,
-    restore_durable_controller, validate_controller_size,
+    cancel_durable_controller, complete_durable_controller, export_durable_controller,
+    respond_durable_controller, restore_durable_controller, validate_controller_size,
 };
 use bcode_plugin::{PluginInvocationScope, PluginRuntimeHost};
 use bcode_plugin_models::interaction_controller::{
@@ -1114,18 +1114,9 @@ pub async fn resolve_live_wait(
             Some(payload) => Box::pin(controller.respond(&binding, payload))
                 .await
                 .map(drop),
-            None => Box::pin(controller.input(&DurableInteractionInput {
-                version: DURABLE_INTERACTION_VERSION,
-                binding: binding.clone(),
-                operation:
-                    bcode_plugin_models::interaction_controller::DurableInteractionOperation {
-                        operation_id: LIVE_CANCEL_OPERATION.into(),
-                        expected_revision: record.receipt.revision,
-                    },
-                input: bcode_plugin_models::interaction_controller::InteractionInput::Cancel,
-            }))
-            .await
-            .map(drop),
+            None => Box::pin(controller.cancel_invocation(&binding))
+                .await
+                .map(drop),
         };
         drop(controller);
         match attempt {
@@ -1912,12 +1903,6 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         {
             return Err(InteractionControllerError::InvalidContract);
         }
-        // Live cancellation is host-chosen; any other input under its identity is refused.
-        if input.operation.operation_id == LIVE_CANCEL_OPERATION
-            && input.input != bcode_plugin_models::interaction_controller::InteractionInput::Cancel
-        {
-            return Err(InteractionControllerError::InvalidContract);
-        }
         self.committed_transition(source, &input.operation.operation_id, export, payload)
             .await
     }
@@ -1977,7 +1962,14 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         input: &DurableInteractionInput,
     ) -> Result<DurableInteractionReceipt, InteractionControllerError> {
         input.validate()?;
-        if input.operation.operation_id == OPEN_OPERATION {
+        // Host-originated identities are never consumer input.
+        if input.operation.operation_id == OPEN_OPERATION
+            || input.operation.operation_id == LIVE_CANCEL_OPERATION
+            || input
+                .operation
+                .operation_id
+                .starts_with(RESPOND_OPERATION_PREFIX)
+        {
             return Err(InteractionControllerError::Conflict);
         }
         let source = self.source(&input.binding).await?;
@@ -2071,8 +2063,34 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         binding: &DurableInteractionBinding,
         payload: &Value,
     ) -> Result<RetainedOperation, InteractionControllerError> {
-        let source = self.source(binding).await?;
         let operation_id = format!("{RESPOND_OPERATION_PREFIX}{}", digest(payload)?);
+        self.host_terminal(binding, Some(payload), operation_id)
+            .await
+    }
+
+    /// Commit the producer's cancellation of a wait whose original invocation was
+    /// cancelled. This records a `Cancelled` resolution, never a dismissal answer.
+    ///
+    /// # Errors
+    /// Rejects terminal or stale waits, producers without cancellation support,
+    /// conflicting commits and unavailable storage.
+    pub async fn cancel_invocation(
+        &self,
+        binding: &DurableInteractionBinding,
+    ) -> Result<RetainedOperation, InteractionControllerError> {
+        self.host_terminal(binding, None, LIVE_CANCEL_OPERATION.to_owned())
+            .await
+    }
+
+    /// One host-originated terminal transition: a producer-validated raw response, or
+    /// (without a payload) the producer's cancellation.
+    async fn host_terminal(
+        &self,
+        binding: &DurableInteractionBinding,
+        payload: Option<&Value>,
+        operation_id: String,
+    ) -> Result<RetainedOperation, InteractionControllerError> {
+        let source = self.source(binding).await?;
         if let Some(operation) = self
             .store
             .operation(self.session_id, &source.key(), &operation_id)
@@ -2095,15 +2113,29 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         {
             return Err(InteractionControllerError::InvalidContract);
         }
-        let transition = respond_durable_controller(
-            self.plugins,
-            &source.binding,
-            &previous.checkpoint,
-            payload,
-            self.scope.clone(),
-            self.cancellation,
-        )
-        .await?;
+        let transition = match payload {
+            Some(payload) => {
+                respond_durable_controller(
+                    self.plugins,
+                    &source.binding,
+                    &previous.checkpoint,
+                    payload,
+                    self.scope.clone(),
+                    self.cancellation,
+                )
+                .await?
+            }
+            None => {
+                cancel_durable_controller(
+                    self.plugins,
+                    &source.binding,
+                    &previous.checkpoint,
+                    self.scope.clone(),
+                    self.cancellation,
+                )
+                .await?
+            }
+        };
         let revision = record
             .receipt
             .revision

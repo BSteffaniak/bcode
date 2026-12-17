@@ -545,6 +545,19 @@ impl QuestionInteractionController {
         self.handle_input(input)
     }
 
+    /// Close the form because its original invocation was cancelled. Unlike a person's
+    /// dismissal (`InteractionInput::Cancel`), this is not an answer: the output is
+    /// `Cancelled`. A closed form is left as it is.
+    #[cfg(any(feature = "native", feature = "presentation"))]
+    pub(super) const fn cancel_invocation(&mut self) -> InteractionOutput {
+        if self.closed {
+            return InteractionOutput::None;
+        }
+        self.closed = true;
+        self.revision = self.revision.saturating_add(1);
+        InteractionOutput::Cancelled
+    }
+
     /// Apply one producer-owned semantic transition.
     pub fn handle_input(&mut self, input: InteractionInput) -> InteractionOutput {
         if self.closed {

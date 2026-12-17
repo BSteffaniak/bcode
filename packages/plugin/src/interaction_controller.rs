@@ -520,6 +520,50 @@ pub async fn respond_durable_controller(
     Ok(transition)
 }
 
+/// Pure producer cancellation of a nonterminal checkpoint whose original invocation
+/// was cancelled.
+///
+/// Returns the producer's `Cancelled` terminal transition; the caller exports and
+/// commits it. No registry mutation, tool dispatch or canonical append.
+///
+/// # Errors
+/// Rejects terminal checkpoints, incompatible producers, producers without this operation,
+/// transitions whose output is not `Cancelled`, unavailable services and cancellation.
+pub async fn cancel_durable_controller(
+    plugins: &PluginRuntimeHost,
+    binding: &DurableInteractionBinding,
+    checkpoint: &ProducerInteractionCheckpoint,
+    scope: PluginInvocationScope,
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+) -> Result<InteractionControllerTransition, InteractionControllerError> {
+    let request = DurableInteractionRequest::Cancel {
+        version: DURABLE_INTERACTION_VERSION,
+        binding: binding.clone(),
+        checkpoint: checkpoint.clone(),
+    };
+    request.validate()?;
+    let restored =
+        restore_durable_controller(plugins, binding, checkpoint, scope.clone(), cancellation)
+            .await?;
+    if terminal(&restored.output) {
+        return Err(InteractionControllerError::NotPending);
+    }
+    let response = invoke_durable(
+        plugins,
+        &binding.capability.route.producer_id,
+        "cancel",
+        &request,
+        scope,
+        cancellation,
+    )
+    .await?;
+    let transition = validate_restore_response(binding, response)?;
+    if transition.output != InteractionOutput::Cancelled {
+        return Err(InteractionControllerError::InvalidContract);
+    }
+    Ok(transition)
+}
+
 struct ControllerEntry {
     owner: String,
     session_id: String,
