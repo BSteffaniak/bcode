@@ -56,7 +56,7 @@ State-root-owned, and therefore **not** affected by `sessions_root`:
 ```text
 <state-root>/
   daemons/                 daemon registry records and startup locks
-  daemon-images/           cached daemon executables
+  daemon-images/           cached daemon executables (live ones plus the 3 most recently used)
   logs/                    daemon logs
   settings.db              interactive settings
   permissions.toml         runtime permission state

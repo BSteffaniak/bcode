@@ -7,8 +7,10 @@
 pub mod application;
 
 mod digest_cache;
+mod image_collection;
 #[cfg(test)]
 mod image_retention_tests;
+pub use image_collection::RETAINED_UNUSED_DAEMON_IMAGES;
 mod resources;
 mod target;
 pub use target::{DaemonTarget, DaemonTargetError};
@@ -1610,7 +1612,23 @@ fn acquire_image_use(
             path: image.to_path_buf(),
             source,
         })?;
+    // The lease's modification time is the image's last use, which orders unused images
+    // for retention. Failing to record it only makes the image look older.
+    let _ = file.set_modified(SystemTime::now());
     Ok(Some(file))
+}
+
+fn image_lease_path(state_dir: &Path, image: &Path) -> Result<PathBuf, DaemonLifecycleError> {
+    let relative = image
+        .strip_prefix(state_dir.join("daemon-images"))
+        .map_err(|_| DaemonLifecycleError::Io {
+            path: image.to_path_buf(),
+            source: std::io::Error::other("image is outside the selected state cache"),
+        })?;
+    Ok(state_dir
+        .join("daemon-image-leases")
+        .join(relative)
+        .with_extension("lock"))
 }
 
 fn open_image_lease(
@@ -1618,17 +1636,9 @@ fn open_image_lease(
     image: &Path,
     create: bool,
 ) -> Result<fs::File, DaemonLifecycleError> {
-    let relative = image
-        .strip_prefix(state_dir.join("daemon-images"))
-        .map_err(|_| DaemonLifecycleError::Io {
-            path: image.to_path_buf(),
-            source: std::io::Error::other("image is outside the selected state cache"),
-        })?;
-    // Never unlink lease files: replacing their inode would split the lock domain.
-    let path = state_dir
-        .join("daemon-image-leases")
-        .join(relative)
-        .with_extension("lock");
+    // Only collection unlinks a lease file, while holding it and the global image lock
+    // exclusively: replacing the inode of a lease anyone can open would split its lock domain.
+    let path = image_lease_path(state_dir, image)?;
     if create {
         fs::create_dir_all(path.parent().expect("image lease parent")).map_err(|source| {
             DaemonLifecycleError::Io {
@@ -1670,8 +1680,15 @@ fn open_image_lease(
     Ok(file)
 }
 
+/// Shared hold on the global image lock, taken to publish images and acquire their leases.
+///
+/// Releasing it collects unused images. Collection skips while any guard is held, so every
+/// holder collects after its own release: of overlapping holders, the last to release finds
+/// the lock free (or a concurrent collector holding it), so every publication is followed by
+/// a collection without relying on timing.
 struct DaemonImageUseGuard {
     file: fs::File,
+    state_dir: PathBuf,
 }
 
 impl DaemonImageUseGuard {
@@ -1682,13 +1699,22 @@ impl DaemonImageUseGuard {
                 path: daemon_image_cleanup_lock_path(state_dir),
                 source,
             })?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            state_dir: state_dir.to_path_buf(),
+        })
     }
 }
 
 impl Drop for DaemonImageUseGuard {
     fn drop(&mut self) {
         let _ = self.file.unlock();
+        if let Err(error) = cleanup_stale_daemon_images_retaining_artifacts(
+            &self.state_dir,
+            &registered_retained_artifact_ids(),
+        ) {
+            tracing::debug!(%error, "daemon image collection failed");
+        }
     }
 }
 
@@ -1789,7 +1815,10 @@ fn retained_daemon_image_paths(
     Ok((retained, ambiguous_record_evidence))
 }
 
-/// Remove cached daemon images that are not referenced by daemon records or the current build.
+/// Remove cached daemon images no live process uses, beyond the
+/// [`RETAINED_UNUSED_DAEMON_IMAGES`] most recently used ones.
+///
+/// Images referenced by daemon records or the current build are kept as well.
 ///
 /// Cleanup fails closed when any registry record is malformed or has an unknown schema because
 /// that record may contain image-retention evidence this build cannot safely interpret.
@@ -1801,7 +1830,7 @@ pub fn cleanup_stale_daemon_images(state_dir: &Path) -> Result<usize, DaemonLife
     cleanup_stale_daemon_images_retaining_artifacts(state_dir, &std::collections::BTreeSet::new())
 }
 
-/// Remove cached daemon images, preserving images for artifacts callers still require.
+/// [`cleanup_stale_daemon_images`], preserving images for artifacts callers still require.
 ///
 /// `retained_artifact_ids` names artifact identities that must keep their cached images even
 /// without a live daemon record. Execution authority for durable work is fenced to an exact
@@ -1819,6 +1848,24 @@ pub fn cleanup_stale_daemon_images_retaining_artifacts(
     state_dir: &Path,
     retained_artifact_ids: &std::collections::BTreeSet<String>,
 ) -> Result<usize, DaemonLifecycleError> {
+    collect_stale_daemon_images(
+        state_dir,
+        retained_artifact_ids,
+        RETAINED_UNUSED_DAEMON_IMAGES,
+    )
+}
+
+/// Collect every unused image, keeping no recently used ones: isolates liveness in tests.
+#[cfg(test)]
+fn collect_all_unused_daemon_images(state_dir: &Path) -> Result<usize, DaemonLifecycleError> {
+    collect_stale_daemon_images(state_dir, &std::collections::BTreeSet::new(), 0)
+}
+
+fn collect_stale_daemon_images(
+    state_dir: &Path,
+    retained_artifact_ids: &std::collections::BTreeSet<String>,
+    retain_unused: usize,
+) -> Result<usize, DaemonLifecycleError> {
     let Some(_cleanup_lock) = try_acquire_daemon_image_cleanup_lock(state_dir)? else {
         return Ok(0);
     };
@@ -1827,82 +1874,12 @@ pub fn cleanup_stale_daemon_images_retaining_artifacts(
         return Ok(0);
     }
     retained.insert(current_cached_daemon_executable_path(state_dir)?);
-    remove_unused_daemon_images(state_dir, &retained, retained_artifact_ids)
-}
-
-// Caller holds the exclusive image-cleanup lock and supplies domain retention evidence.
-fn remove_unused_daemon_images(
-    state_dir: &Path,
-    retained: &std::collections::BTreeSet<PathBuf>,
-    retained_artifact_ids: &std::collections::BTreeSet<String>,
-) -> Result<usize, DaemonLifecycleError> {
-    let root = state_dir.join("daemon-images");
-    let namespace_entries = match fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(source) => return Err(DaemonLifecycleError::Io { path: root, source }),
-    };
-    let mut removed = 0;
-    for namespace_entry in namespace_entries.flatten() {
-        if !namespace_entry
-            .file_type()
-            .is_ok_and(|file_type| file_type.is_dir())
-        {
-            continue;
-        }
-        // The namespace directory name is the artifact identity that owns these images. Durable
-        // work fenced to this artifact keeps every image under it, because recovery requires
-        // launching a daemon of exactly this identity.
-        if namespace_entry
-            .file_name()
-            .to_str()
-            .is_some_and(|artifact_id| retained_artifact_ids.contains(artifact_id))
-        {
-            continue;
-        }
-        let Ok(image_entries) = fs::read_dir(namespace_entry.path()) else {
-            continue;
-        };
-        for image_entry in image_entries.flatten() {
-            let path = image_entry.path();
-            let candidate = if image_entry
-                .file_type()
-                .is_ok_and(|file_type| file_type.is_dir())
-            {
-                path.join(if cfg!(windows) { "bcode.exe" } else { "bcode" })
-            } else {
-                path.clone()
-            };
-            if retained.contains(&candidate) {
-                continue;
-            }
-            // Missing leases identify pre-lease images; do not guess that they are unused.
-            // Errors and contention preserve the image. Hold the exclusive lock through removal.
-            let Ok(lease) = open_image_lease(state_dir, &candidate, false) else {
-                continue;
-            };
-            if lease.try_lock().is_err() {
-                continue;
-            }
-            if image_entry
-                .file_type()
-                .is_ok_and(|file_type| file_type.is_dir())
-            {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            }
-            .map_err(|source| DaemonLifecycleError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            removed += 1;
-        }
-        if fs::read_dir(namespace_entry.path()).is_ok_and(|mut entries| entries.next().is_none()) {
-            let _ = fs::remove_dir(namespace_entry.path());
-        }
-    }
-    Ok(removed)
+    image_collection::collect_daemon_images(
+        state_dir,
+        &retained,
+        retained_artifact_ids,
+        retain_unused,
+    )
 }
 
 /// Return Unix time in milliseconds.
@@ -2196,11 +2173,17 @@ mod tests {
         write_test_image(&stale_image);
         let use_guard = DaemonImageUseGuard::acquire(&state_dir).expect("image use guard");
 
-        assert_eq!(cleanup_stale_daemon_images(&state_dir).expect("cleanup"), 0);
+        assert_eq!(
+            collect_all_unused_daemon_images(&state_dir).expect("cleanup"),
+            0
+        );
         assert!(stale_image.exists());
 
         drop(use_guard);
-        assert_eq!(cleanup_stale_daemon_images(&state_dir).expect("cleanup"), 1);
+        assert_eq!(
+            collect_all_unused_daemon_images(&state_dir).expect("cleanup"),
+            1
+        );
         assert!(!stale_image.exists());
         fs::remove_dir_all(state_dir).expect("state cleanup");
     }
@@ -2219,8 +2202,7 @@ mod tests {
 
         let retained = std::collections::BTreeSet::from(["artifact-with-work".to_owned()]);
         assert_eq!(
-            cleanup_stale_daemon_images_retaining_artifacts(&state_dir, &retained)
-                .expect("cleanup"),
+            collect_stale_daemon_images(&state_dir, &retained, 0).expect("cleanup"),
             1
         );
         // Deleting this image would strand the fenced work permanently.
@@ -2237,11 +2219,7 @@ mod tests {
 
         // Once the work no longer requires the artifact, its image becomes collectable.
         assert_eq!(
-            cleanup_stale_daemon_images_retaining_artifacts(
-                &state_dir,
-                &std::collections::BTreeSet::new()
-            )
-            .expect("cleanup"),
+            collect_all_unused_daemon_images(&state_dir).expect("cleanup"),
             1
         );
         assert!(!fenced_image.exists());
@@ -2277,12 +2255,18 @@ mod tests {
         };
         let record_path = write_record(&state_dir, &record).expect("record");
 
-        assert_eq!(cleanup_stale_daemon_images(&state_dir).expect("cleanup"), 1);
+        assert_eq!(
+            collect_all_unused_daemon_images(&state_dir).expect("cleanup"),
+            1
+        );
         assert!(retained_image.exists());
         assert!(!stale_image.exists());
 
         remove_record_path(&record_path).expect("remove record");
-        assert_eq!(cleanup_stale_daemon_images(&state_dir).expect("cleanup"), 1);
+        assert_eq!(
+            collect_all_unused_daemon_images(&state_dir).expect("cleanup"),
+            1
+        );
         assert!(!retained_image.exists());
         fs::remove_dir_all(state_dir).expect("state cleanup");
     }
@@ -2312,7 +2296,10 @@ mod tests {
             fs::create_dir_all(&registry).expect("registry");
             fs::write(registry.join("ambiguous.json"), contents).expect("ambiguous record");
 
-            assert_eq!(cleanup_stale_daemon_images(&state_dir).expect("cleanup"), 0);
+            assert_eq!(
+                collect_all_unused_daemon_images(&state_dir).expect("cleanup"),
+                0
+            );
             assert!(stale_image.exists());
             fs::remove_dir_all(state_dir).expect("state cleanup");
         }

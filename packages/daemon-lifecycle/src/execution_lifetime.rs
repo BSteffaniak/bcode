@@ -125,10 +125,11 @@ impl ExecutionMaintenance {
         let images = self.root.join("daemon-images");
         match fs::symlink_metadata(&images) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                super::remove_unused_daemon_images(
+                super::image_collection::collect_daemon_images(
                     &self.root,
                     &std::collections::BTreeSet::new(),
                     &std::collections::BTreeSet::new(),
+                    0,
                 )
                 .map(|_| ())
                 .map_err(|error| io::Error::other(error.to_string()))
