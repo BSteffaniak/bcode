@@ -202,6 +202,9 @@ pub enum WorldUpdate {
         /// Canonical parent event sequence of the spawn, for inline placement.
         anchor: Option<u64>,
     },
+    /// One session's summary was read directly (for example the session a renderer opened),
+    /// outside catalog and child paging; it leaves their progress alone.
+    Known(Box<SessionSummary>),
     /// An activity observation arrived.
     Activity(SessionActivityPage),
     /// Glances arrived.
@@ -450,6 +453,7 @@ impl WorldGraph {
                     parent.children.loaded = false;
                 }
             }
+            WorldUpdate::Known(summary) => self.upsert(*summary),
             WorldUpdate::Activity(page) => {
                 let observed = page.observed_at_ms;
                 for activity in std::iter::once(page.own).chain(page.descendants) {
