@@ -431,6 +431,7 @@ pub struct ChatLoopState {
     >,
     typed_input_task: Option<tokio::task::JoinHandle<()>>,
     daemon_connection: DaemonConnectionMonitor,
+    pub(super) workspace_review: Option<super::workspace_review::Review>,
     pub(super) permission_dialog: Option<PermissionDialogState>,
     /// Stepping sessions into and out of permission bypass during this launch.
     pub(super) bypass: super::permission_bypass::BypassLaunchState,
@@ -544,6 +545,7 @@ impl ChatLoopState {
             typed_input: None,
             typed_input_task: None,
             daemon_connection: DaemonConnectionMonitor::default(),
+            workspace_review: None,
             permission_dialog: None,
             bypass: super::permission_bypass::BypassLaunchState::default(),
             permission_dock: None,
@@ -2503,7 +2505,10 @@ impl ChatLoopState {
                 Foreground::WorkingDirectory,
             ),
             (self.worktree_create_dialog.is_some(), Foreground::Worktree),
-            (self.permission_dialog.is_some(), Foreground::Permission),
+            (
+                self.workspace_review.is_some() || self.permission_dialog.is_some(),
+                Foreground::Permission,
+            ),
             (self.streaming_configurator.is_some(), Foreground::Streaming),
             (self.timeline_dialog.is_some(), Foreground::Timeline),
             (self.thinking_dialog.is_some(), Foreground::Thinking),
@@ -6798,7 +6803,11 @@ fn paint_foreground(
     }
     paint_foreground_configurator(chat, loop_state, frame, &effective);
     paint_foreground_pickers(chat, loop_state, frame, foreground, &effective);
-    if let Some(dialog) = &loop_state.permission_dialog
+    if let Some(review) = &mut loop_state.workspace_review
+        && foreground == Some(super::foreground::Foreground::Permission)
+    {
+        review.paint(frame, theme, &effective);
+    } else if let Some(dialog) = &loop_state.permission_dialog
         && foreground == Some(super::foreground::Foreground::Permission)
     {
         if let Some(dock) = loop_state.permission_dock {
@@ -6872,7 +6881,8 @@ fn docked_permission_dialog(
 ) -> Option<permission_dialog_render::DockedDialog> {
     let theme = render::TuiTheme::for_app(&chat.app);
     let dialogs = chat.app.presented_theme().unit_chrome.dialogs;
-    if dialogs.placement != bcode_tui_theme::chrome::DialogPlacement::Docked
+    if loop_state.workspace_review.is_some()
+        || dialogs.placement != bcode_tui_theme::chrome::DialogPlacement::Docked
         || loop_state.foreground() != Some(super::foreground::Foreground::Permission)
     {
         return None;

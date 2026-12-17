@@ -134,6 +134,7 @@ mod transcript_scenarios;
 pub(crate) mod transcript_v2_host;
 pub(crate) mod working_directory_dialog;
 pub(crate) mod working_directory_dialog_render;
+mod workspace_review;
 pub(crate) mod wt_create_dialog;
 pub(crate) mod wt_create_dialog_render;
 

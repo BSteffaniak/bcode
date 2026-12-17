@@ -57,6 +57,8 @@ pub enum BcodeRuntimeMessage {
     },
     /// Completed V2 transcript Markdown image or Mermaid worker request.
     TranscriptV2Visual(Box<super::transcript_v2_host::visuals::VisualCompletion>),
+    /// Scoped permission observation or conditional completion for a child review.
+    WorkspaceReview(Box<super::workspace_review::Completion>),
     /// A page open request finished; the text reports through the status row.
     PageOpened(String),
     /// A live page job (input, ticks) finished.
@@ -128,6 +130,7 @@ impl BcodeRuntimeMessage {
             | Self::EffectCompleted(_)
             | Self::ModelSwitcher { .. }
             | Self::TranscriptV2Visual(_)
+            | Self::WorkspaceReview(_)
             | Self::PageOpened(_)
             | Self::TranscriptV2PageLive(_)
             | Self::TranscriptV2PageTick
@@ -2100,6 +2103,19 @@ impl BcodeRuntimeModel {
     // fallback dispatcher; focused-input composition lives outside this handler.
     #[allow(clippy::let_and_return, clippy::too_many_lines)]
     fn handle_basic_terminal_event(&mut self, event: Event) -> super::invalidation::UiInvalidation {
+        // Keep review input out of managed interrupts, the draft and any native
+        // permission dialog that arrived behind this modal.
+        if self.loop_state.workspace_review.is_some()
+            && self.loop_state.foreground() == Some(super::foreground::Foreground::Permission)
+        {
+            match &event {
+                Event::Key(stroke) => return self.workspace_review_key(*stroke),
+                Event::Mouse(_) | Event::Paste(_) => {
+                    return super::invalidation::UiInvalidation::None;
+                }
+                _ => {}
+            }
+        }
         if self.chat.app.managed_execution_session().is_some() {
             if let Event::Key(stroke) = &event
                 && !self.chat.app.child_panel_focused()
@@ -4188,6 +4204,9 @@ fn commit_root_presentation<W: std::io::Write>(
     terminal: &bmux_tui::terminal::Terminal<&mut W>,
     layout: Option<super::render::FrameLayout>,
 ) {
+    if let Some(review) = &mut program.loop_state.workspace_review {
+        review.commit();
+    }
     // A tiny layout may omit the monitor entirely. Modal backdrops intentionally
     // hide background hits, so reconcile focus only on a committed chat frame.
     if program.chat.app.child_panel_focused()
@@ -4900,6 +4919,13 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(event))
                 if self.loop_state.foreground()
                     == Some(super::foreground::Foreground::ChildFollowUp) =>
+            { self.route_terminal_event(event) }
+            bmux_tui_runtime::RuntimeEvent::Terminal(event)
+            | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(event))
+                if self.loop_state.workspace_review.is_some()
+                    && self.loop_state.foreground()
+                        == Some(super::foreground::Foreground::Permission)
+                    && matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) =>
             {
                 self.route_terminal_event(event)
             }
@@ -5374,6 +5400,9 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             )) if super::transcript_v2_host::ingest::owns_effect_result(&result) => {
                 self.apply_transcript_effect_result(*result)
             }
+            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::WorkspaceReview(
+                result,
+            )) => self.finish_workspace_review(*result),
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::PageOpened(notice)) => {
                 self.chat.app.set_status(notice);
                 super::invalidation::UiInvalidation::Structural
@@ -5877,6 +5906,9 @@ pub enum BcodeRuntimeScreen {
     /// Session-owned plugin interaction surface.
     InteractiveSurface,
 }
+
+#[cfg(test)]
+pub(crate) use tests::root_test_model_with_history as review_test_model;
 
 #[cfg(test)]
 #[path = "child_product_tests.rs"]
@@ -10225,7 +10257,7 @@ X"
         }
     }
 
-    pub(super) fn root_test_model_with_history(
+    pub(crate) fn root_test_model_with_history(
         session_id: bcode_session_models::SessionId,
         history: &[bcode_session_models::SessionEvent],
     ) -> super::BcodeRuntimeModel {
