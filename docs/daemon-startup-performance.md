@@ -69,6 +69,73 @@ The harness now explicitly isolates the session root and config directory and
 removes inherited endpoint and inline-config overrides. Earlier runs with those
 overrides inherited must not be used as isolated measurements.
 
+## Installed-Bcode client launch
+
+Frontends built separately from Bcode (`bcode-atlas`, `bcode-review`, the feedback CLI)
+attach through `BcodeClient::for_installed_bcode` / `for_bcode_executable`, which run
+`DaemonTarget::verify`: hash the selected executable, ask it for its identity with
+`bcode artifact-id`, check its bytes again, select the daemon record and verify the live
+`Hello`. Every later connection rechecks the executable's bytes and the live status.
+
+Measured 2026-12-17 on Linux (ext4, load average 12-25) with a 4.8 GB debug `bcode`
+(`--features distribution`) and debug `bcode-atlas`, isolated state, `strace -f` for
+process and socket timings and `BCODE_STARTUP_TRACE=1` lifecycle traces:
+
+| Launch | Before | After |
+| --- | ---: | ---: |
+| Daemon running | failed after 15.2 s: three `artifact-id` probes, each killed at its 5 s deadline while hashing 4.8 GB | 130 ms to verified `Hello` (64 ms probe, no hashing); first frame 3.1-3.3 s, of which ~3 s is the daemon creating the new session |
+| No daemon, fresh state | failed after 20.4 s (client hash 5.1 s, then three timed-out probes) | 37 s at load 25: one source hash, one copy, one image hash; daemon bootstrap reuses the image digest (0.4 ms) |
+| `server start`, image published | 7.3 s | about 1 s (daemon start-up only) |
+
+Root causes:
+
+* The `artifact-id` probe resolved a raw build's identity by hashing its whole executable,
+  with no reuse, on every verification. Debug executables are gigabytes, so the probe
+  missed its 5 s deadline under load and Atlas's three identity attempts all failed.
+* The executable digest cache could not help the probe: the probe resolved its state
+  directory without the caller's `--state-root`, and failed verifications were retried
+  from scratch.
+* Every verification and every pooled connection rehashed through the cache (a stat and a
+  file read each) and probed again; Atlas's start poll repeated the whole verification.
+* First publication hashed the image twice (while copying, then when pinning it), because
+  the image's status-change time moves on rename, and the daemon hashed it a third time.
+
+Design:
+
+* **Digest reuse** (`bcode_daemon_lifecycle` `digest_cache`). A digest is reused, from a
+  per-process memo and from `<state>/executable-digests/`, only for the same device, inode,
+  size, and nanosecond modification and status-change times, and only when the file had
+  *settled*: its last change precedes the observation taken before hashing by more than
+  the file system's timestamp granularity (100 ms with sub-second timestamps, 2 s
+  otherwise). Any later write, truncation, `chmod` or rename stamps a status-change time
+  after that observation, and owners cannot set status-change times back, so a recorded
+  key cannot describe different bytes unless the system clock moves backwards. Keys must
+  be identical before and after hashing, so bytes that change mid-hash are never recorded.
+  Unsettled files, mismatches, unreadable or malformed entries, and entries of an older
+  format (which did not require settled files) are hashed. Files of 256 MiB or more that
+  will settle within 100 ms wait for it rather than being hashed without a reusable key.
+  The cache can only skip a hash; it never accepts anything a hash would reject.
+* **Probe reuse.** `bcode artifact-id` resolves identity through the lifecycle bootstrap,
+  so it reuses the digest of its own exact bytes. `DaemonTarget::verify` runs the probe
+  with `BCODE_STATE_DIR` set to the location being verified, the directory where it has
+  just verified the digest, and remembers the answer per SHA-256 for the rest of the
+  process: an executable's identity is a function of its bytes (an embedded producer ID,
+  or a raw build's own digest). The bytes are still verified before every use, and the
+  live handshake must still report the same artifact and digest.
+* **Publication.** The image is copied (kernel-side where available) without hashing,
+  renamed into place, and then hashed once as published, before metadata makes it usable.
+  That digest is reusable, so neither the pin nor the daemon's own bootstrap hashes it
+  again. Existing valid images are reused without copying.
+* Atlas starts the daemon with the state root in the environment as well as `--state-root`,
+  because the CLI's executable bootstrap runs before it parses arguments.
+
+Regression coverage counts work rather than time: a lifecycle test verifies and uses an
+explicit target three times, then requires exactly one identity probe and one executable
+hash in the process, and a fresh hash (but no new probe) after the file changes.
+
+Unaddressed here: a new session on a debug daemon takes about 3 s in `create_session`,
+which is server-side work and not part of attaching.
+
 ## Environment
 
 * Host: macOS Darwin 25.5.0, Apple arm64.
@@ -108,7 +175,7 @@ The measured optimizations preserve the architecture boundaries:
 * readiness validates artifact, protocol, build, writer epoch, and event schema without runtime executable hashing;
 * cached-image discovery verifies content-addressed metadata and cached bytes without first hashing the source artifact;
 * SHA-256 uses the crate's AArch64 acceleration where available;
-* first materialization attempts a retained-handle copy-on-write clone on supported macOS/Linux filesystems, verifies and synchronizes the clone, and falls back to fused stream copy plus hashing;
+* first materialization attempts a retained-handle copy-on-write clone on supported macOS/Linux filesystems, synchronizes the clone, and falls back to a plain copy; the image is then hashed once as published, before its metadata is written (see [Installed-Bcode client launch](#installed-bcode-client-launch));
 * successful `Hello` remains full readiness—no partial-ready protocol is justified.
 
 ## Current session-search release measurements (2026-08-03)

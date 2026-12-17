@@ -150,7 +150,9 @@ protocol version, exact artifact ID, and the identity of the resolved **runtime 
 `(state root, config directory)` — so daemons serving different scopes coexist without sharing
 endpoints, registries, or coordination state. Endpoint discovery is O(1) after process identity
 initialization. Production builds embed an explicit unique identity; raw Cargo builds without an
-explicit identity hash their final executable once per process and cache a `cargo-sha256-` identity.
+explicit identity hash their final executable at most once per process and cache a `cargo-sha256-` identity;
+the lifecycle digest cache lets later processes reuse a digest for exactly the same settled bytes
+(see [Daemon startup performance](daemon-startup-performance.md#installed-bcode-client-launch)).
 This avoids dependency build-script label reuse after final-target-only relinks; unreadable bytes
 fail closed. Raw-build signing or stripping changes identity, whereas explicit production IDs
 remain stable through those operations. `Hello` advertises the intended artifact ID and runtime scope identity, and both
@@ -211,7 +213,7 @@ Daemon images are stored under an artifact-scoped directory and a SHA-256 subdir
 
 Bootstrap captures an open read handle before CLI setup. Cold copy and digest operations rewind and read that retained handle rather than reopening the diagnostic pathname. On Unix this keeps the original inode readable after rename or replacement; on Windows the open handle retains the exact opened file and replacement follows native sharing rules. The source pathname is never trusted as later artifact authority.
 
-Materialization occurs only on the cold start path while lifecycle owns the artifact startup lock. On supported macOS and Linux filesystems, lifecycle first attempts a copy-on-write clone from the retained exact-artifact file descriptor; unsupported filesystems fall back to a fused stream copy and SHA-256 pass. Both paths verify SHA-256, preserve executable permissions, synchronize the temporary image, atomically rename it, and then publish matching metadata. Existing images are reused only when both bytes and metadata validate. A corrupt image or metadata pair is removed and rebuilt once while the startup lock is held.
+Materialization occurs only on the cold start path while lifecycle owns the artifact startup lock. On supported macOS and Linux filesystems, lifecycle first attempts a copy-on-write clone from the retained exact-artifact file descriptor; unsupported filesystems fall back to a plain copy. Both paths preserve executable permissions, synchronize the temporary image, atomically rename it, verify the SHA-256 of the published file against the executable digest (removing it on mismatch), and only then publish matching metadata. Hashing the published file leaves its digest reusable by the pin and by the spawned daemon's bootstrap. Existing images are reused only when both bytes and metadata validate. A corrupt image or metadata pair is removed and rebuilt once while the startup lock is held.
 
 Digest and metadata are retained for diagnostics and conservative process verification. Cleanup retains images referenced by daemon records and the current image. Clients pin their exact executable after selecting the state location, including when connecting to an existing daemon; the pin holds a shared per-image file lock until process exit. Daemons use the same pin. Lease files live under `daemon-image-leases`, outside removable image directories. Each acquisition refreshes the lease's modification time, which records the image's last use. The kernel releases locks on normal exit or crash.
 
@@ -324,7 +326,7 @@ Records without the process's exact artifact identity are never contacted, inclu
 
 ## Performance boundary
 
-The first verified connection hashes the retained bootstrap executable; subsequent identity checks reuse that process-pinned digest. Launches verify the immutable image, and foreign registry targets are rejected before transport access. Historical startup performance budgets must be remeasured for these stronger integrity checks.
+The first verified connection hashes the retained bootstrap executable unless the digest cache holds that digest for exactly these settled bytes; subsequent identity checks reuse that process-pinned digest. Explicit targets (`DaemonTarget`) probe an executable's identity once per process and digest; every use still verifies its bytes and the live handshake. Launches verify the immutable image, and foreign registry targets are rejected before transport access. Historical startup performance budgets must be remeasured for these stronger integrity checks.
 
 ## Packaged helpers
 

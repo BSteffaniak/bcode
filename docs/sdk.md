@@ -169,7 +169,8 @@ Bcode's development checkout configuration is portable.
 `DaemonTarget::verify(executable, expected_sha256, location, config_directory).await`,
 then `BcodeClient::for_daemon(target, &config, absolute_working_directory)`. The
 lifecycle domain verifies the absolute executable's bytes before and after its bounded
-`artifact-id` probe, selects one exact running daemon in the state/configuration scope,
+`artifact-id` probe (run once per process and executable digest; later verifications
+reuse the answer for the same verified bytes), selects one exact running daemon in the state/configuration scope,
 and verifies live artifact, executable hash, namespace, protocol and storage contracts.
 The client uses those selected handshake facts on every connection, including retained
 controller/observation connections, and rechecks executable bytes and live status.
