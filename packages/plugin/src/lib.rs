@@ -2642,6 +2642,7 @@ impl Default for PluginResourceLimiter {
 struct PluginExecutorMetrics {
     registry: Mutex<bcode_metrics::MetricsRegistry>,
     running: AtomicUsize,
+    watching: AtomicUsize,
     queued: AtomicUsize,
     queued_control: AtomicUsize,
     queued_query: AtomicUsize,
@@ -2673,6 +2674,7 @@ impl PluginExecutorMetrics {
             plugin_id,
             concurrency,
             running: self.running.load(Ordering::Relaxed),
+            watching: self.watching.load(Ordering::Relaxed),
             queued: self.queued.load(Ordering::Relaxed),
             queued_control: self.queued_control.load(Ordering::Relaxed),
             queued_query: self.queued_query.load(Ordering::Relaxed),
@@ -5591,22 +5593,49 @@ fn spawn_plugin_event_dispatcher(
 
 struct RunningPluginInvocation<'a> {
     metrics: &'a PluginExecutorMetrics,
+    /// A passive notification watch: counted as `watching`, never as running work.
+    passive: bool,
     succeeded: bool,
 }
 
 impl<'a> RunningPluginInvocation<'a> {
     fn new(metrics: &'a PluginExecutorMetrics) -> Self {
-        metrics.running.fetch_add(1, Ordering::Relaxed);
+        Self::counted(metrics, false)
+    }
+
+    /// An invocation of `operation`; the notification watch operation is passive.
+    fn service(metrics: &'a PluginExecutorMetrics, operation: &str) -> Self {
+        Self::counted(
+            metrics,
+            operation == bcode_plugin_models::notification::OP_WATCH_NOTIFICATIONS,
+        )
+    }
+
+    fn counted(metrics: &'a PluginExecutorMetrics, passive: bool) -> Self {
+        metrics.counter(passive).fetch_add(1, Ordering::Relaxed);
         Self {
             metrics,
+            passive,
             succeeded: false,
+        }
+    }
+}
+
+impl PluginExecutorMetrics {
+    const fn counter(&self, passive: bool) -> &AtomicUsize {
+        if passive {
+            &self.watching
+        } else {
+            &self.running
         }
     }
 }
 
 impl Drop for RunningPluginInvocation<'_> {
     fn drop(&mut self) {
-        self.metrics.running.fetch_sub(1, Ordering::Relaxed);
+        self.metrics
+            .counter(self.passive)
+            .fetch_sub(1, Ordering::Relaxed);
         if self.succeeded {
             self.metrics.completed.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -5626,7 +5655,7 @@ fn execute_plugin_service_invocation(
             invocation_id: invocation.id,
         });
     }
-    let mut running = RunningPluginInvocation::new(metrics);
+    let mut running = RunningPluginInvocation::service(metrics, &invocation.operation);
     let started_at = Instant::now();
     tracing::debug!(
         target: "bcode_plugin::runtime",

@@ -40,7 +40,12 @@ pub enum PluginConcurrency {
 pub struct PluginExecutorStatus {
     pub plugin_id: String,
     pub concurrency: PluginConcurrency,
+    /// Invocations doing work. Passive notification watches are not counted here.
     pub running: usize,
+    /// Open passive notification watches (`bcode.watch_notifications`). They wait for changes
+    /// on behalf of subscribers and are not work: they never keep a daemon from idling.
+    #[serde(default)]
+    pub watching: usize,
     pub queued: usize,
     pub queued_control: usize,
     pub queued_query: usize,
