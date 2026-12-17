@@ -297,7 +297,8 @@ fn prepare_simple(
     invocation: &crate::delegation::SimpleInvocation,
 ) -> Result<ToolPolicyPreparation, String> {
     use crate::delegation::SimpleInvocation as S;
-    let config = &context.config.config;
+    // Declared instances plus agents registered through Setup.
+    let config = &crate::configuration::with_local_instances(context);
     let native = crate::native::settings(config)?;
     let scope = crate::delegation::InvocationScope::from_host_context(&request.host_context)?;
     let native_target = match invocation {
@@ -361,40 +362,38 @@ fn prepare_simple(
 }
 
 pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
+    // Declared instances plus agents registered through Setup, as the host's views see them.
+    let config = crate::configuration::with_local_instances(context);
     tool_service::serve(
         &context.request,
         || {
             Ok(ToolList::with_runtime_stable_discovery(
-                definitions(&context.config.config),
+                definitions(&config),
                 |_| bcode_tool::ToolDiscoveryPolicy::new(true),
             ))
         },
         |preparation| {
-            prepare_tool(
-                &preparation,
-                definitions(&context.config.config),
-                |request, _| {
-                    if let Some(invocation) = crate::delegation::SimpleInvocation::parse(
-                        &request.invocation.tool_name,
-                        &request.invocation.arguments,
-                    )? {
-                        return prepare_simple(context, request, &invocation);
-                    }
-                    let op = operation(&request.invocation.tool_name)?;
-                    let payload = payload(op, &request.invocation.arguments)?;
-                    let route_id = route(request, op)?;
-                    let read_only = op == "inspect";
-                    Ok(ToolPolicyPreparation::new(
-                        !read_only,
-                        if read_only {
-                            ToolPolicyOperation::ReadOnly
-                        } else {
-                            ToolPolicyOperation::Mutating
-                        },
-                    )
-                    .with_descriptor(json!({"operation":op,"payload":payload,"route_id":route_id})))
-                },
-            )
+            prepare_tool(&preparation, definitions(&config), |request, _| {
+                if let Some(invocation) = crate::delegation::SimpleInvocation::parse(
+                    &request.invocation.tool_name,
+                    &request.invocation.arguments,
+                )? {
+                    return prepare_simple(context, request, &invocation);
+                }
+                let op = operation(&request.invocation.tool_name)?;
+                let payload = payload(op, &request.invocation.arguments)?;
+                let route_id = route(request, op)?;
+                let read_only = op == "inspect";
+                Ok(ToolPolicyPreparation::new(
+                    !read_only,
+                    if read_only {
+                        ToolPolicyOperation::ReadOnly
+                    } else {
+                        ToolPolicyOperation::Mutating
+                    },
+                )
+                .with_descriptor(json!({"operation":op,"payload":payload,"route_id":route_id})))
+            })
         },
         |invocation| invoke_prepared(context, invocation),
     )

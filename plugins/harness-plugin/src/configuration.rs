@@ -9,6 +9,7 @@
 //! returned instance through the managed application boundary before any execution or auth effect.
 
 mod registrations;
+pub(crate) use registrations::with_local_instances;
 
 use std::collections::BTreeMap;
 

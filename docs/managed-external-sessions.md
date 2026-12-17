@@ -749,6 +749,9 @@ field-by-field across different installations. Differing local registrations are
 shadowed. Explicit plugin disables cannot be overridden by local registrations. A local entry
 may be promoted into declarative configuration using the same ID without creating duplicate
 execution choices. Adding an installation does not change the startup model default.
+The harness plugin's own tools (`harness.delegate` and its description of the available agents)
+use the same merge, so an agent added through Setup is a delegation target too; the host still
+refuses a child whose adapter plugin is not loaded.
 
 Registration uses a reviewed, freshly re-prepared native candidate and an optimistic state
 revision. Atomic replacement under a filesystem lock prevents lost updates; unsupported or

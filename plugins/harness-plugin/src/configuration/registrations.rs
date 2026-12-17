@@ -173,6 +173,41 @@ fn resolve(
         shadowed,
     })
 }
+/// This plugin's configuration with its local native registrations merged in as instances,
+/// exactly as `registrations_resolve` merges them for the host's effective views: a declared
+/// instance wins as a whole, and nothing is added when the plugin's configuration is disabled.
+/// When the registration state cannot be read, the declared configuration is returned
+/// unchanged, so a damaged registration file never hides declared instances.
+///
+/// Whether a registered instance's adapter plugin is loaded is the host's decision: opening
+/// a child on an unavailable adapter is refused at admission.
+pub fn with_local_instances(context: &NativeServiceContext) -> serde_json::Value {
+    let declared = &context.config.config;
+    let merged = (|| {
+        let snapshot = load(root(context, false)?.as_ref())?;
+        if snapshot.registrations.is_empty() {
+            return Ok(None);
+        }
+        let adapter_configurations = snapshot
+            .registrations
+            .values()
+            .map(|entry| (entry.instance.plugin_id.clone(), serde_json::json!({})))
+            .collect();
+        let mut resolved = resolve(
+            declared,
+            RegistrationResolveRequest {
+                adapter_configurations,
+            },
+            snapshot,
+        )?;
+        Ok::<_, ServiceResponse>(resolved.configurations.remove(crate::PLUGIN_ID))
+    })();
+    match merged {
+        Ok(Some(config)) => config,
+        Ok(None) | Err(_) => declared.clone(),
+    }
+}
+
 pub(super) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
     let result = (|| match context.request.operation.as_str() {
         "registrations_snapshot" => {
@@ -351,5 +386,43 @@ mod tests {
         let dir = Dir::open(temp.path()).unwrap();
         assert_eq!(load(Some(&dir)).unwrap().revision, stored.revision);
         assert!(temp.path().join(FILE).is_file());
+    }
+    #[test]
+    fn harness_tools_see_registered_instances_but_declarations_win() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut context =
+            super::super::tests::context(json!({}), "registrations_commit", &json!({}));
+        context.config.durable_state_root = Some(temp.path().to_path_buf());
+        // Without registrations the declared configuration is used unchanged.
+        assert_eq!(with_local_instances(&context), json!({}));
+        context.request.payload = serde_json::to_vec(&RegistrationCommit {
+            expected_revision: load(None).unwrap().revision,
+            registration: entry(),
+        })
+        .unwrap();
+        assert!(invoke(&context).error.is_none());
+
+        let merged = with_local_instances(&context);
+        let catalog = crate::configuration::catalog_value(&merged).unwrap();
+        assert_eq!(catalog.instances["claude"], entry().instance);
+
+        // A declared instance with the same id wins as a whole.
+        let mut declared_instance = entry().instance;
+        declared_instance.executable = "/declared/claude".into();
+        context.config.config = json!({"enabled": true, "instances": {"claude": {
+            "enabled": true, "instance": declared_instance}}});
+        let catalog = crate::configuration::catalog_value(&with_local_instances(&context)).unwrap();
+        assert_eq!(catalog.instances["claude"], declared_instance);
+
+        // A disabled harness configuration gains nothing from local state.
+        context.config.config = json!({"enabled": false});
+        let disabled = with_local_instances(&context);
+        assert_eq!(disabled["enabled"], false);
+        assert!(disabled["instances"].get("claude").is_none());
+
+        // Unreadable registration state never hides declared instances.
+        std::fs::write(temp.path().join(FILE), "{").unwrap();
+        context.config.config = json!({"enabled": true});
+        assert_eq!(with_local_instances(&context), json!({"enabled": true}));
     }
 }
