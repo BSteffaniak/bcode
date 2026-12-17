@@ -550,7 +550,9 @@ async fn confirmed_grant_journey(
         Arc::clone(state),
         caller.clone(),
         copy,
-        admitted_ceiling(state, caller, submit).await.unwrap(),
+        admitted_ceiling(state, caller, submit, false)
+            .await
+            .unwrap(),
         Arc::clone(&cancellation),
     )
     .await
@@ -1230,6 +1232,40 @@ async fn delegated_queue_fixture() -> (
     (root, state, parent, child, instance, target)
 }
 
+/// Make `session`'s current Bcode turn one admitted with `mode`, as a delegating parent's.
+async fn install_parent_turn(state: &ServerState, session: SessionId, mode: TurnPermissionMode) {
+    let (followup_commands, _) = tokio::sync::mpsc::channel(1);
+    let (steering_commands, _) = tokio::sync::mpsc::channel(1);
+    let (cancel_commands, _) = tokio::sync::mpsc::channel(1);
+    state.session_runtimes.lock().await.insert(
+        session,
+        crate::SessionRuntimeHandle {
+            followup_commands,
+            steering_commands,
+            cancel_commands,
+            queued_followups: Arc::new(crate::activity_changes::ActivityCounter::new(0)),
+            queued_steering: Arc::new(crate::activity_changes::ActivityCounter::new(0)),
+            phase: Arc::new(crate::activity_changes::ActivityMutex::new(
+                crate::SessionRuntimePhase::ProviderActive,
+            )),
+            current_turn: Arc::new(tokio::sync::Mutex::new(Some(crate::RuntimeCurrentTurn {
+                interaction_route: None,
+                kind: crate::RuntimeOperationKind::ModelTurn,
+                client_id: bcode_session_models::ClientId::new(),
+                turn_id: "parent-turn".into(),
+                cancel_state: Arc::new(TurnCancelState::default()),
+                model: None,
+                agent_profile: Some("build".into()),
+                execution: Some(TurnExecutionOptions {
+                    permission_mode: mode,
+                    ..TurnExecutionOptions::default()
+                }),
+                selection: None,
+            }))),
+        },
+    );
+}
+
 #[tokio::test]
 async fn parent_tool_calls_give_children_inherited_tool_grants_that_outlive_the_call() {
     let (root, state, parent, child, instance, target) = Box::pin(delegated_queue_fixture()).await;
@@ -1280,8 +1316,17 @@ async fn parent_tool_calls_give_children_inherited_tool_grants_that_outlive_the_
         (format!("parent:{parent}"), TurnPermissionMode::Enforce)
     );
 
-    // A parent in bypass hands its children bypass at their next submission.
+    // A session stepped into bypass mid-turn does not widen that turn: its child stays enforced.
     crate::permission_mode::set(&state, parent, TurnPermissionMode::Bypass).await;
+    install_parent_turn(&state, parent, TurnPermissionMode::Enforce).await;
+    host.install(&state, &invocation(parent), &submit_call("sub-2a"))
+        .await
+        .unwrap()
+        .expect("enforced grant installed");
+    assert_eq!(live(&host).1, TurnPermissionMode::Enforce);
+
+    // A delegating turn admitted in bypass hands its children bypass at their next submission.
+    install_parent_turn(&state, parent, TurnPermissionMode::Bypass).await;
     host.install(&state, &invocation(parent), &submit_call("sub-2"))
         .await
         .unwrap()

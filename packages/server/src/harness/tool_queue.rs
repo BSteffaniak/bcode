@@ -132,6 +132,51 @@ impl ToolQueueHost {
         }
     }
 
+    /// Whether `parent`'s delegating turn may pass bypass to a child, exactly as for a native
+    /// delegated child: the turn was admitted in bypass, its bypass has not been revoked, and
+    /// the parent session is in bypass now. A managed parent's turn is its live tool grant; a
+    /// Bcode parent's is its current turn.
+    async fn parent_turn_bypasses(&self, state: &ServerState, parent: SessionId) -> bool {
+        if crate::permission_mode::current(state, parent) != TurnPermissionMode::Bypass {
+            return false;
+        }
+        let managed = self.live.lock().await.get(&parent).map(|entry| {
+            entry.admitted_permission_mode == TurnPermissionMode::Bypass
+                && !entry.cancellation.bypass_revoked()
+        });
+        if let Some(bypasses) = managed {
+            return bypasses;
+        }
+        state
+            .session_current_turn(parent)
+            .await
+            .is_some_and(|turn| {
+                turn.execution.as_ref().is_some_and(|execution| {
+                    execution.permission_mode == TurnPermissionMode::Bypass
+                }) && !turn.cancel_state.bypass_revoked()
+            })
+    }
+
+    /// The principal a grant is bound to and the ceiling it runs under; `None` when the caller
+    /// cannot hold a grant.
+    async fn grant_terms(
+        &self,
+        state: &ServerState,
+        caller: &ManagedCaller,
+        call: &ManagedSessionCall,
+    ) -> Result<Option<(String, TurnExecutionOptions)>, ManagedHarnessError> {
+        let (principal, parent_bypasses) = match caller {
+            ManagedCaller::Client(client) => (format!("client:{client}"), false),
+            ManagedCaller::ParentDelegation { parent } => (
+                format!("parent:{parent}"),
+                self.parent_turn_bypasses(state, *parent).await,
+            ),
+            ManagedCaller::Invocation { .. } => return Ok(None),
+        };
+        let ceiling = admitted_ceiling(state, caller, call, parent_bypasses).await?;
+        Ok(Some((principal, ceiling)))
+    }
+
     /// Called only after normal admission and canonical retained-result exclusion.
     pub async fn install(
         &self,
@@ -159,12 +204,9 @@ impl ToolQueueHost {
             .await
             .map_err(|_| ManagedHarnessError::Storage)?
             .ok_or(ManagedHarnessError::StaleOwner)?;
-        let principal = match caller {
-            ManagedCaller::Client(client) => format!("client:{client}"),
-            ManagedCaller::ParentDelegation { parent } => format!("parent:{parent}"),
-            ManagedCaller::Invocation { .. } => return Ok(None),
+        let Some((principal, ceiling)) = self.grant_terms(state, caller, call).await? else {
+            return Ok(None);
         };
-        let ceiling = admitted_ceiling(state, caller, call).await?;
         let mut live = self.live.lock().await;
         if let Some(existing) = live.get(&session) {
             if existing.principal == principal
@@ -361,6 +403,7 @@ async fn admitted_ceiling(
     state: &ServerState,
     caller: &ManagedCaller,
     call: &ManagedSessionCall,
+    parent_bypasses: bool,
 ) -> Result<TurnExecutionOptions, ManagedHarnessError> {
     let session = super::admission::target(call)?;
     let mut options = TurnExecutionOptions::default();
@@ -373,8 +416,13 @@ async fn admitted_ceiling(
         ManagedCaller::ParentDelegation { parent } => {
             // The child inherits the parent's mode, as a native delegated child does, and its
             // approvals surface in the parent's view.
-            options.permission_mode =
-                crate::native_delegation::inherit_permission_mode(state, *parent, session).await;
+            options.permission_mode = crate::native_delegation::inherit_permission_mode(
+                state,
+                *parent,
+                session,
+                parent_bypasses,
+            )
+            .await;
             options.interaction_route = Some(bcode_session_models::ExecutionInteractionRoute {
                 version: 1,
                 destination_session_id: *parent,

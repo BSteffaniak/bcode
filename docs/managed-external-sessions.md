@@ -287,9 +287,11 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
   Every tool call re-admits it against the child's immutable canonical parent and the parent's
   workspace. A session's tool call addressing that same session is not delegation and gets no
   grant.
-  * The child inherits the parent's mode, as a native delegated child does: bypass while the
-    parent bypasses, enforce otherwise. It is linked to the parent, so stepping the parent out
-    of bypass steps the child out too.
+  * The child inherits the parent's mode, as a native delegated child does: bypass only when
+    the parent's delegating turn (a managed parent's tool grant, or a Bcode parent's current
+    turn) was admitted in bypass, has not been stepped out, and the parent session is in bypass;
+    enforce otherwise. It is linked to the parent, so stepping the parent out of bypass steps
+    the child out too.
   * Approvals for the child's bridged tools surface in the parent's view (the grant carries the
     parent's interaction route, used when the child has no Bcode turn of its own).
   * A client that attaches to the child and submits replaces the grant with its own.
