@@ -575,7 +575,13 @@ fn run_cli_with_stdio(
     run_cli_at_root(root.path(), arguments, stdout, stdin)
 }
 
+/// The CLI, isolated in `root`, ready to time: the executable has run once before.
 fn isolated_cli(root: &std::path::Path) -> Command {
+    warm_cli_executable();
+    cli_in(root)
+}
+
+fn cli_in(root: &std::path::Path) -> Command {
     let executable = std::path::Path::new(env!("CARGO_BIN_EXE_bcode"));
     let mut command = Command::new(executable);
     command
@@ -768,15 +774,62 @@ fn graph_cli_json(root: &std::path::Path, arguments: &[&str]) -> serde_json::Val
     serde_json::from_slice(&output.stdout).expect("one complete JSON result")
 }
 
-/// Execute the CLI once, before any daemon startup is timed. The first execution of
-/// a freshly linked debug executable waits while the operating system inspects it
-/// (about 20 s on macOS for a 950 MB image), which is not daemon startup and must not
-/// count against its deadline.
+/// Execute the CLI once, before any of its runs is timed.
+///
+/// The first execution of a freshly linked (or copied) debug executable waits while
+/// the operating system inspects it: about 20 s on macOS for the 950 MB image, past
+/// 30 s on a loaded machine, printing nothing. That is not the CLI's work and must not
+/// count against a CLI call's or a daemon startup's deadline, so the first test to
+/// reach the CLI runs `--version`, untimed, and every other test waits for it, also
+/// untimed, before timing anything.
+///
+/// Nextest runs each test in its own process, so the warm-up is shared through a lock
+/// file beside the executable, which records the identity of the file it warmed;
+/// a relink or copy changes that identity and warms again.
 fn warm_cli_executable() {
     static WARM: std::sync::Once = std::sync::Once::new();
     WARM.call_once(|| {
-        let output = run_cli(&["--version"]);
+        use std::io::{Seek as _, Write as _};
+        let executable = std::path::Path::new(env!("CARGO_BIN_EXE_bcode"));
+        let metadata = std::fs::metadata(executable).expect("CLI executable");
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+        #[cfg(not(unix))]
+        let inode = 0_u64;
+        let identity = format!(
+            "{inode} {} {:?}",
+            metadata.len(),
+            metadata.modified().expect("executable modification time")
+        );
+        let mut lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(
+                executable
+                    .parent()
+                    .expect("executable directory")
+                    .join("cli-process-tests-warm.lock"),
+            )
+            .expect("warm-up lock file");
+        // Held until `lock` drops: one process warms, the others wait for it.
+        lock.lock().expect("warm-up lock");
+        let mut warmed = String::new();
+        lock.read_to_string(&mut warmed).expect("read warm-up lock");
+        if warmed == identity {
+            return;
+        }
+        let root = tempfile::tempdir().expect("warm-up directory");
+        let output = cli_in(root.path())
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .expect("CLI subprocess");
         assert!(output.status.success(), "{output:?}");
+        lock.set_len(0).expect("truncate warm-up lock");
+        lock.rewind().expect("rewind warm-up lock");
+        lock.write_all(identity.as_bytes()).expect("record warm-up");
     });
 }
 
@@ -796,7 +849,6 @@ fn start_graph_test_daemon_with_setup(
     )
     .unwrap();
     setup(&plugins);
-    warm_cli_executable();
     eprintln!("graph fixture phase: daemon_spawn_begin");
     let log = std::fs::File::create(root.path().join("daemon.log")).unwrap();
     let mut daemon = ForegroundDaemon(
@@ -3248,7 +3300,6 @@ fn plugin_command_consumes_live_worktree_append_effect() {
         "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.worktree\", \"bcode.default-agents\"]\n",
     )
     .unwrap();
-    warm_cli_executable();
     let mut daemon = ForegroundDaemon(
         isolated_cli(root.path())
             .args(["server", "run"])
