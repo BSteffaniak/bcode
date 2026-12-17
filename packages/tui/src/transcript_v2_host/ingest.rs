@@ -10,7 +10,6 @@ use std::time::Instant;
 use bcode_session_models::SessionId;
 use bcode_tui_transcript::engine::{HostRequest, TranscriptEngine};
 use bcode_tui_transcript::navigation::NavIntent;
-use bcode_tui_transcript::viewport::ViewportGeometry;
 
 use super::TranscriptV2Host;
 use super::data::live_input;
@@ -41,11 +40,16 @@ impl TranscriptV2Host {
         }
         if let Some(previous) = self.session {
             let position = self.reading_position();
-            self.data.save_position(previous, position);
+            self.data.save_position(previous, position, &self.engine);
         }
         self.session = session;
         self.pending_requests.clear();
         self.last_frame = None;
+        self.committed_frame = None;
+        self.prepared = None;
+        self.pointer = super::input::PointerState::default();
+        self.scrollbar_drag = false;
+        self.regions = super::paint::Regions::default();
         self.data.reset();
         self.render.engine_reset();
         // The new engine has no local rows; the next sync sends them again. Submissions
@@ -54,11 +58,12 @@ impl TranscriptV2Host {
         self.handoffs.clear();
         let engine = &mut self.engine;
         // The new engine starts at the full region width; a gutter scrollbar narrows it again.
-        let geometry = ViewportGeometry::new(engine.region().width, engine.geometry().height);
+        let geometry = engine.region();
         *engine = TranscriptEngine::new(geometry, engine.motion())
             .with_render_config(engine.render_config().clone())
             .with_structure_config(engine.structure().config().clone())
             .with_scrollbar(engine.scrollbar());
+        let _ = engine.set_latest_bar_enabled(true, at);
         // The new engine's `SessionView` presents live text like the one it replaces (D13).
         let _empty = self.engine.set_streaming_policy(self.streaming, at);
         self.invalidated = true;
@@ -69,8 +74,14 @@ impl TranscriptV2Host {
         self.absorb(update);
         if let Some(sequence) = self.data.take_opening_anchor(session) {
             let _ = self.jump_to_sequence(sequence, at);
-        } else if let Some(position) = self.data.saved_position(session).cloned() {
-            let _ = self.navigate(NavIntent::RestorePosition { position }, at);
+        } else if let Some(position) = self.data.saved_position(session) {
+            if !matches!(
+                position,
+                bcode_tui_transcript::navigation::ReadingPosition::Latest
+            ) {
+                let _ = self.navigate(NavIntent::RestorePosition { position }, at);
+            }
+            self.data.await_restore(self.engine.window().generation);
         }
     }
 
@@ -167,6 +178,13 @@ impl TranscriptV2Host {
                 false
             }
         };
+        if changed
+            && matches!(loaded, HistoryLoaded::Window(_))
+            && let Some(selection) = self.data.restored_selection(load.session_id, &self.engine)
+        {
+            let update = self.engine.set_selection(Some(selection), false);
+            self.absorb(update);
+        }
         changed |= self.release_held_inputs(at);
         changed
     }
@@ -614,6 +632,85 @@ mod tests {
         following.sync_session(None, at);
         following.sync_session(Some(session), at);
         assert_eq!(requested_around(&following), None);
+    }
+
+    fn reopen(host: &mut TranscriptV2Host, session: SessionId, at: Instant) -> HistoryLoad {
+        host.sync_session(Some(SessionId::new()), at);
+        assert_eq!(host.selected_text(), None);
+        host.sync_session(Some(session), at);
+        let effects = host.drain_effects();
+        let [TuiEffect::LoadTranscriptV2History { load }] = effects.as_slice() else {
+            panic!("one replacement window");
+        };
+        *load
+    }
+
+    fn select_answer(host: &mut TranscriptV2Host, gesture: bool) {
+        use bcode_tui_transcript::selection::{
+            SelectionKey, TranscriptSelection, TranscriptSelectionEndpoint,
+        };
+        let unit = host
+            .engine()
+            .units()
+            .unit_for_sequence(2)
+            .expect("answer")
+            .clone();
+        let key = SelectionKey::new(unit, 0);
+        let selection = TranscriptSelection::new(
+            TranscriptSelectionEndpoint::new(key.clone(), 6),
+            TranscriptSelectionEndpoint::new(key, 0),
+        );
+        let _ = host.engine.set_selection(Some(selection), gesture);
+        assert_eq!(host.selected_text().as_deref(), Some("answer"));
+    }
+
+    #[test]
+    fn interrupted_restore_keeps_reader_and_selection_until_the_right_window_arrives() {
+        let at = Instant::now();
+        let session = SessionId::new();
+        let mut host = detached(session, at);
+        let saved = host.reading_position().expect("reading");
+        select_answer(&mut host, false);
+        let stale = reopen(&mut host, session, at);
+        let current = reopen(&mut host, session, at);
+        assert!(!host.apply_effect_result(tail_result(stale, conversation(session, 40)), at));
+        assert_eq!(host.selected_text(), None);
+        host.sync_geometry(bmux_tui::geometry::Rect::new(18, 0, 42, 20), at);
+        assert!(host.apply_effect_result(tail_result(current, conversation(session, 40)), at));
+        assert_eq!(host.reading_position(), Some(saved));
+        assert_eq!(host.selected_text().as_deref(), Some("answer"));
+        assert!(!host.engine().selection_gesture_active());
+        assert!(!host.take_selection_events().completed);
+    }
+
+    #[test]
+    fn following_reopens_at_new_tail_and_only_restores_unchanged_completed_selections() {
+        let at = Instant::now();
+        let session = SessionId::new();
+        let (mut host, load) = attached(session, at);
+        assert!(host.apply_effect_result(tail_result(load, conversation(session, 4)), at));
+        select_answer(&mut host, false);
+        let load = reopen(&mut host, session, at);
+        assert!(host.apply_effect_result(tail_result(load, conversation(session, 20)), at));
+        assert_eq!(host.engine().window().last_sequence, Some(20));
+        assert_eq!(
+            host.engine().nav().mode,
+            bcode_tui_transcript::navigation::NavMode::Following
+        );
+        assert_eq!(host.selected_text().as_deref(), Some("answer"));
+        let load = reopen(&mut host, session, at);
+        let mut changed = conversation(session, 20);
+        changed[1].kind = SessionEventKind::AssistantMessage {
+            text: "edited 2".to_owned(),
+        };
+        assert!(host.apply_effect_result(tail_result(load, changed), at));
+        assert_eq!(host.engine().selection(), None);
+        let load = reopen(&mut host, session, at);
+        assert!(host.apply_effect_result(tail_result(load, conversation(session, 20)), at));
+        select_answer(&mut host, true);
+        let load = reopen(&mut host, session, at);
+        assert!(host.apply_effect_result(tail_result(load, conversation(session, 20)), at));
+        assert_eq!(host.engine().selection(), None);
     }
 
     /// A session opened at a search hit shows that sequence once it attaches.

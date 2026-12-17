@@ -2907,7 +2907,7 @@ impl BcodeRuntimeModel {
             config.clear_delay_ms,
         );
         if self.selection_session != session {
-            self.clear_transcript_selection();
+            self.reset_shell_selection();
             self.committed_selection = bmux_tui::selection::SelectionScene::new();
             self.selection_session = session;
         }
@@ -2934,8 +2934,14 @@ impl BcodeRuntimeModel {
     }
 
     fn clear_transcript_selection(&mut self) {
-        self.cancel_selection_clear();
         let _ = self.transcript_host.clear_selection();
+        self.reset_shell_selection();
+    }
+
+    // On a session change the host still owns the outgoing logical selection until
+    // sync_session saves it. Only the shell's copy state and timer expire immediately.
+    fn reset_shell_selection(&mut self) {
+        self.cancel_selection_clear();
         self.invalidation = self
             .invalidation
             .merge(super::invalidation::UiInvalidation::Paint);
@@ -3459,7 +3465,7 @@ impl BcodeRuntimeModel {
     fn handle_session_changed(&mut self) {
         self.canonical_interaction = None;
         self.composer_field.reset();
-        self.clear_transcript_selection();
+        self.reset_shell_selection();
         self.selection_session = self.chat.app.session_id();
         self.committed_selection = bmux_tui::selection::SelectionScene::new();
         self.loop_state
@@ -4416,14 +4422,13 @@ impl BcodeRuntimeModel {
         for effect in host.drain_effects() {
             self.chat.replace_effect(effect);
         }
-        // A selection the engine dropped (its unit left the window) is no longer copyable.
-        let selection_lost =
-            self.selected_plain_text.is_some() && host.engine().selection().is_none();
+        // A restored selection updates copy state without synthesizing a release/auto-copy.
+        let selection_changed = !host.engine().selection_gesture_active()
+            && self.selected_plain_text.is_some() != host.engine().selection().is_some();
         // The transcript stays invalidated until a frame paints it (regional damage, F5).
         let damage = host.take_damage();
-        if selection_lost {
-            self.selected_plain_text = None;
-            self.chat.app.set_transcript_selection_pinned(false);
+        if selection_changed {
+            self.refresh_selected_plain_text();
         }
         if self.loop_state.foreground_owns_canvas() {
             // The transcript and status row are hidden: the transcript stays invalidated and

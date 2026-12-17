@@ -19,7 +19,8 @@
 //! between the daemon read and the result is never lost or applied to the window being
 //! replaced. Durable events the replacement already contains are dropped by the engine (SD1).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use bcode_ipc::Event as BcodeEvent;
@@ -29,6 +30,7 @@ use bcode_tui_transcript::engine::{HostRequest, TranscriptEngine};
 use bcode_tui_transcript::navigation::{
     NavIntent, NavMode, Placement, ReadingAnchor, ReadingPosition,
 };
+use bcode_tui_transcript::selection::{ResidentOrder, SelectionKey, TranscriptSelection};
 use bcode_tui_transcript::units::{BoundaryEdge, UnitKey};
 use bcode_tui_transcript::window::{LIVE_BUFFER_EVENTS, LiveInput, WindowMode};
 
@@ -65,10 +67,65 @@ pub struct HostData {
     failures: BTreeMap<HistoryLane, u32>,
     /// Reading positions of sessions left while reading (T21), kept across engine resets and
     /// bounded by [`MAX_SAVED_POSITIONS`].
-    saved_positions: BTreeMap<SessionId, ReadingPosition>,
+    saved_positions: VecDeque<(SessionId, ReadingPosition, Option<SavedSelection>)>,
+    /// Only the accepted replacement for this generation may reinstate a selection.
+    restoring: Option<u64>,
     /// Canonical sequence an in-flight session open asked to show (a search hit), applied when
     /// that session attaches.
     opening_anchor: Option<(SessionId, u64)>,
+}
+
+/// Logical endpoints only, never the selected text, layouts or a live drag.
+#[derive(Debug)]
+struct SavedSelection {
+    selection: TranscriptSelection,
+    fingerprint: u64,
+}
+
+impl SavedSelection {
+    fn capture(engine: &TranscriptEngine) -> Option<Self> {
+        let selection = engine.selection()?;
+        if engine.selection_gesture_active() || selection.is_collapsed() {
+            return None;
+        }
+        Some(Self {
+            selection: selection.clone(),
+            fingerprint: Self::fingerprint(engine, selection)?,
+        })
+    }
+
+    // Reject missing parts, invalid UTF-8 offsets and changed source, including intervening
+    // units. Growth past the selection and changes to visual wrapping are harmless.
+    fn fingerprint(engine: &TranscriptEngine, selection: &TranscriptSelection) -> Option<u64> {
+        let index = engine.viewport().index();
+        let order = ResidentOrder::new(&index);
+        let (start, end) = selection.ordered(&order)?;
+        for endpoint in [start, end] {
+            let layout = engine.layouts().current(&endpoint.key.unit)?;
+            let part = layout
+                .geometry
+                .selectable
+                .get(usize::try_from(endpoint.key.part).ok()?)?;
+            part.text.get(..endpoint.source_offset)?;
+        }
+        let first = index.index_of(&start.key.unit)?;
+        let last = index.index_of(&end.key.unit)?;
+        let mut hash = DefaultHasher::new();
+        let mut nonempty = false;
+        for unit in engine.units().keys().get(first..=last)? {
+            let layout = engine.layouts().current(unit)?;
+            for (part, text) in layout.geometry.selectable.iter().enumerate() {
+                let key = SelectionKey::new(unit.clone(), u32::try_from(part).ok()?);
+                if let Some(range) = selection.range_in(&key, text.text.len(), &order) {
+                    let source = text.text.get(range)?;
+                    nonempty |= !source.is_empty();
+                    key.hash(&mut hash);
+                    source.hash(&mut hash);
+                }
+            }
+        }
+        nonempty.then(|| hash.finish())
+    }
 }
 
 /// Sessions whose reading position is remembered.
@@ -90,6 +147,7 @@ pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
 impl HostData {
     /// Forget held inputs and start a new attach epoch (engine reset on a session change).
     pub fn reset(&mut self) {
+        self.restoring = None;
         self.held.clear();
         self.held_overflowed = false;
         self.retries.clear();
@@ -114,28 +172,61 @@ impl HostData {
         self.content_generation = self.content_generation.wrapping_add(1);
     }
 
-    /// Remember `position` for `session`, or forget it when the reader follows the latest
-    /// content. The oldest-keyed entry goes first when the bound is reached.
-    pub fn save_position(&mut self, session: SessionId, position: Option<ReadingPosition>) {
-        match position {
-            Some(position) => {
-                if !self.saved_positions.contains_key(&session)
-                    && self.saved_positions.len() >= MAX_SAVED_POSITIONS
-                {
-                    let _evicted = self.saved_positions.pop_first();
-                }
-                self.saved_positions.insert(session, position);
-            }
-            None => {
-                self.saved_positions.remove(&session);
-            }
+    /// An interrupted restore has not shown the reader a new position yet. Keep the last
+    /// one, rather than overwriting it with the empty engine's default follow mode.
+    pub fn save_position(
+        &mut self,
+        session: SessionId,
+        position: Option<ReadingPosition>,
+        engine: &TranscriptEngine,
+    ) {
+        if self.restoring == Some(engine.window().generation) {
+            return;
         }
+        self.saved_positions.retain(|(id, ..)| *id != session);
+        let selection = SavedSelection::capture(engine);
+        if position.is_none() && selection.is_none() {
+            return;
+        }
+        if self.saved_positions.len() >= MAX_SAVED_POSITIONS {
+            let _ = self.saved_positions.pop_front();
+        }
+        self.saved_positions.push_back((
+            session,
+            position.unwrap_or(ReadingPosition::Latest),
+            selection,
+        ));
     }
 
-    /// The reading position remembered for `session`.
-    #[must_use]
-    pub fn saved_position(&self, session: SessionId) -> Option<&ReadingPosition> {
-        self.saved_positions.get(&session)
+    /// Begin restoring the saved session; the selection waits for the replacement window.
+    pub fn saved_position(&self, session: SessionId) -> Option<ReadingPosition> {
+        self.saved_positions
+            .iter()
+            .find(|(id, ..)| *id == session)
+            .map(|(_, position, _)| position.clone())
+    }
+
+    /// Bind the restore to the window actually issued (tail or around).
+    pub const fn await_restore(&mut self, generation: u64) {
+        self.restoring = Some(generation);
+    }
+
+    /// Consume the bookmark once, without reviving a gesture or replacing a newer selection.
+    pub fn restored_selection(
+        &mut self,
+        session: SessionId,
+        engine: &TranscriptEngine,
+    ) -> Option<TranscriptSelection> {
+        if self.restoring.take()? != engine.window().generation || engine.selection().is_some() {
+            return None;
+        }
+        let (_, _, saved) = self
+            .saved_positions
+            .iter_mut()
+            .find(|(id, ..)| *id == session)?;
+        let saved = saved.take()?;
+        (SavedSelection::fingerprint(engine, &saved.selection)? == saved.fingerprint)
+            .then_some(saved.selection)
     }
 
     /// Record the sequence an in-flight open of `session` asked to show.
@@ -447,6 +538,28 @@ mod tests {
                 admission: bcode_session_models::TurnAdmissionMetadata::default(),
             },
         )
+    }
+
+    #[test]
+    fn bookmark_capacity_evicts_the_least_recently_left_reader() {
+        use bcode_tui_transcript::navigation::ReadingPosition;
+        let mut data = super::HostData::default();
+        let engine = TranscriptEngine::new(ViewportGeometry::new(40, 10), MotionConfig::INSTANT);
+        let sessions = (0..super::MAX_SAVED_POSITIONS)
+            .map(|_| SessionId::new())
+            .collect::<Vec<_>>();
+        for session in &sessions {
+            data.save_position(*session, Some(ReadingPosition::Latest), &engine);
+        }
+        data.save_position(sessions[0], Some(ReadingPosition::Latest), &engine);
+        data.save_position(SessionId::new(), Some(ReadingPosition::Latest), &engine);
+        assert_eq!(
+            data.saved_position(sessions[0]),
+            Some(ReadingPosition::Latest)
+        );
+        assert_eq!(data.saved_position(sessions[1]), None);
+        data.save_position(sessions[0], None, &engine);
+        assert_eq!(data.saved_position(sessions[0]), None);
     }
 
     #[test]

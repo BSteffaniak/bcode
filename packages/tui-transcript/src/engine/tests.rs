@@ -657,8 +657,7 @@ fn x4_theme_change_remeasures_every_unit_and_unchanged_config_measures_nothing()
     );
 }
 
-#[test]
-fn c24_source_backed_anchors_survive_a_width_change() {
+fn wrapped_answer() -> Harness {
     use crate::layout::producers::common::{SourceText, TextSource};
     use crate::layout::producers::{ProducedItem, UnitView};
     use bmux_tui::composition::TextBlock;
@@ -707,7 +706,18 @@ fn c24_source_backed_anchors_survive_a_width_change() {
         MotionConfig::INSTANT,
         Box::new(producer),
     );
-    let mut harness = Harness::attach_with(engine, events, 3);
+    Harness::attach_with(engine, events, 3)
+}
+
+#[test]
+fn c24_source_backed_anchors_survive_a_width_change() {
+    let mut harness = wrapped_answer();
+    let at = harness.at();
+    let _ = harness.engine.set_latest_bar_enabled(true, at);
+    let _ = harness.engine.set_streaming_policy(
+        bcode_session_view_models::StreamingPresentationPolicy::immediate(),
+        at,
+    );
     let _ = harness.present();
     harness.scroll(-4);
     let before = harness.present();
@@ -731,6 +741,9 @@ fn c24_source_backed_anchors_survive_a_width_change() {
         harness.engine.nav().mode
     );
 
+    let reading = harness.engine.nav().mode.clone();
+    let bar = harness.engine.latest_bar();
+    assert!(bar.visible);
     let at = harness.at();
     let _ = harness
         .engine
@@ -742,6 +755,51 @@ fn c24_source_backed_anchors_survive_a_width_change() {
         after[0].split_whitespace().any(|top| top == word),
         "top row {:?} keeps {word:?} (before {before:?})",
         after[0]
+    );
+    assert_eq!(
+        harness.engine.latest_bar(),
+        bar,
+        "opening the sidebar is not activity"
+    );
+    harness.advance(Duration::from_millis(100));
+    let later = harness.at();
+    let live = LiveInput::Stream(Box::new(bcode_session_models::SessionLiveEvent {
+        session_id: harness.events[2].session_id,
+        kind: bcode_session_models::SessionLiveEventKind::AssistantTextDelta {
+            turn_id: "turn-2".to_owned(),
+            segment_id: "segment-1".to_owned(),
+            segment_order: 0,
+            text: "streaming reply".to_owned(),
+        },
+    }));
+    let _ = harness.engine.apply_live(live, later);
+    let active = harness.engine.latest_bar();
+    assert_eq!(active.activity_at, Some(later));
+    let _ = harness
+        .engine
+        .resize(ViewportGeometry::new(WIDTH, HEIGHT), later);
+    let expanded = harness.present();
+    assert_eq!(
+        expanded[0], before[0],
+        "closing the sidebar restores the same source row"
+    );
+    assert_eq!(harness.engine.nav().mode, reading);
+    assert_eq!(
+        harness.engine.latest_bar(),
+        active,
+        "reflow must not regenerate activity"
+    );
+    let _ = harness.engine.intent(NavIntent::JumpToLatest, later);
+    let _ = harness
+        .engine
+        .resize(ViewportGeometry::new(WIDTH / 2, HEIGHT), later);
+    assert_eq!(harness.engine.nav().mode, NavMode::Following);
+    assert!(!harness.engine.latest_bar().visible);
+    assert!(
+        harness
+            .present()
+            .iter()
+            .any(|row| row.contains("streaming reply"))
     );
 }
 
