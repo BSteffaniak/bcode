@@ -413,7 +413,7 @@ fn chat_columns(app: &BmuxApp, area: Rect) -> Split {
 
 /// A narrower frame uses the switcher instead of a pinned column.
 #[must_use]
-pub(crate) const fn sidebar_fits(area: Rect) -> bool {
+pub const fn sidebar_fits(area: Rect) -> bool {
     area.width >= 90
 }
 
@@ -593,13 +593,13 @@ fn paint_child_monitor(
         area.height -= height;
         let preview = Rect::new(area.x, area.y + area.height, area.width, height);
         frame.fill(LocalRect::terminal(preview), " ", styles.raised);
-        let content = preview.inset(bmux_tui::geometry::Insets::new(0, 1, 0, 1));
+        let text_area = preview.inset(bmux_tui::geometry::Insets::new(0, 1, 0, 1));
         let component = TextBlock::new(text).style(styles.raised.patch(theme.text));
-        let node = component.layout(Constraints::tight(content.size()), &mut LayoutCx::new());
+        let node = component.layout(Constraints::tight(text_area.size()), &mut LayoutCx::new());
         frame.with_child(
-            i32::from(content.x),
-            i64::from(content.y),
-            LocalRect::new(0, 0, content.width, content.height),
+            i32::from(text_area.x),
+            i64::from(text_area.y),
+            LocalRect::new(0, 0, text_area.width, text_area.height),
             |cx| component.paint(&node, cx),
         );
     }
@@ -677,10 +677,11 @@ pub fn render_prepared_damage_with(
     if intersects(layout.header) {
         render_header_damage(app, layout.header, frame, &theme);
     }
+    let canvas = app.presented_theme().canvas;
     let strip = layout.workspace_strip();
     if !strip.is_empty() && intersects(strip) {
         let row = LocalRect::terminal(strip);
-        frame.fill(row, " ", app.presented_theme().canvas);
+        frame.fill(row, " ", canvas);
         if let Some(content) = app.workspace_strip_layout(strip.width) {
             frame.write_line(row, &content.line);
             frame.push_hit(HitRegion::new("workspace-strip", strip).role(HitRole::Action));
@@ -704,19 +705,11 @@ pub fn render_prepared_damage_with(
         }
     }
     if intersects(layout.composer) {
-        frame.fill(
-            LocalRect::terminal(layout.composer),
-            " ",
-            app.presented_theme().canvas,
-        );
+        frame.fill(LocalRect::terminal(layout.composer), " ", canvas);
         render_composer(app, layout.composer, frame, &theme);
     }
     if intersects(layout.status) {
-        frame.fill(
-            LocalRect::terminal(layout.status),
-            " ",
-            app.presented_theme().canvas,
-        );
+        frame.fill(LocalRect::terminal(layout.status), " ", canvas);
         render_status(
             app,
             layout.status,
@@ -726,11 +719,7 @@ pub fn render_prepared_damage_with(
         );
     }
     if !layout.activity.is_empty() && intersects(layout.activity) {
-        frame.fill(
-            LocalRect::terminal(layout.activity),
-            " ",
-            app.presented_theme().canvas,
-        );
+        frame.fill(LocalRect::terminal(layout.activity), " ", canvas);
         let line = activity_line(app, &theme, std::time::Instant::now());
         frame.write_line(LocalRect::terminal(layout.activity), &line);
     }

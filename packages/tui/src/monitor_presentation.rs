@@ -260,6 +260,10 @@ impl MonitorHit {
 
 /// Supplemental observation chrome, kept separate for row-constructor compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Placement, pin preference, details, filter focus and tree display vary independently"
+)]
 pub struct MonitorContext {
     /// Actual placement; a preferred sidebar may temporarily use an overlay.
     pub overlay: bool,
@@ -307,6 +311,7 @@ pub struct MonitorDescendantBadge {
 }
 
 /// Paint a standalone tree overlay and return its visible row/chevron/action geometry.
+///
 /// Use [`paint_with_context`] for the borderless sidebar.
 /// Empty/tiny rectangles degrade through BMUX without invisible hit targets.
 #[must_use]
@@ -389,7 +394,7 @@ pub fn paint_with_context(
         return Vec::new();
     }
     let mut hits = Vec::new();
-    let content = if inner.height > 1 {
+    let body = if inner.height > 1 {
         let header = Rect::new(inner.x, inner.y, inner.width, 1);
         if let Some(close) = paint_header(header, context, focused, theme, frame) {
             hits.push(close);
@@ -399,7 +404,7 @@ pub fn paint_with_context(
         inner
     };
     let (tree_area, detail_area) =
-        split_areas(content, context.expanded && presentation.details.is_some());
+        split_areas(body, context.expanded && presentation.details.is_some());
     if let Some(detail_area) = detail_area
         && let Some(row) = &presentation.details
     {
@@ -982,9 +987,9 @@ fn row_line(
         bmux_tui::text_width::truncate_to_display_width(&row.title, available),
         theme.text,
     ));
-    let content = Line::from_spans(spans);
+    let title_line = Line::from_spans(spans);
     if available < 6 {
-        return content.truncate(usize::from(width));
+        return title_line.truncate(usize::from(width));
     }
     let mut badges = Vec::new();
     if let Some(&count) = context
@@ -1026,7 +1031,7 @@ fn row_line(
     }
     let trailing = Line::from_spans(badges).truncate(available / 2);
     bmux_tui::text::place_trailing(
-        &content,
+        &title_line,
         &trailing,
         usize::from(width),
         TrailingPlacement::new(TrailingAlign::Right).keep_visible(true),

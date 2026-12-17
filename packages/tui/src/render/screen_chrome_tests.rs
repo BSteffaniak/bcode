@@ -427,6 +427,8 @@ fn workspace_strip_abuts_composer_for_either_status_placement() {
         let chat = Rect::new(2, 3, 72, 24);
         let normal = chat_rows(&app, chat, false);
         let rows = chat_rows(&app, chat, true);
+        let tiny = chat_rows(&app, Rect::new(0, 0, 72, 1), true);
+        drop(app);
         assert!(normal.workspace_strip.is_empty());
         assert_eq!(
             rows.workspace_strip,
@@ -435,11 +437,7 @@ fn workspace_strip_abuts_composer_for_either_status_placement() {
         assert!(rows.workspace_strip.intersection(rows.status).is_empty());
         assert_eq!(rows.composer, normal.composer);
         assert_eq!(rows.body.height + 1, normal.body.height);
-        assert!(
-            chat_rows(&app, Rect::new(0, 0, 72, 1), true)
-                .workspace_strip
-                .is_empty()
-        );
+        assert!(tiny.workspace_strip.is_empty());
     }
 }
 

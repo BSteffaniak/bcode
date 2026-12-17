@@ -306,7 +306,11 @@ fn monitor_visual_resize_round_trip() {
 #[test]
 fn compact_monitor_keeps_titles_and_routes_only_visible_controls() {
     let (mut presentation, mut context) = fixture();
-    let app = BmuxApp::new_with_history(context.current_session, &[], &[]);
+    let palette = styles(&BmuxApp::new_with_history(
+        context.current_session,
+        &[],
+        &[],
+    ));
     let selected = presentation.rows[1].session_id;
     presentation.rows[1].depth = 900;
     presentation.rows[1].ancestor_continuations = vec![true; 4];
@@ -333,7 +337,7 @@ fn compact_monitor_keeps_titles_and_routes_only_visible_controls() {
                 &context,
                 area,
                 focused,
-                styles(&app),
+                palette,
                 &mut PaintCx::new(&mut Frame::new(&mut buffer)),
             );
             let text = rendered_text(&buffer);
@@ -387,7 +391,11 @@ fn compact_monitor_keeps_titles_and_routes_only_visible_controls() {
 #[test]
 fn tiny_sidebar_never_registers_an_invisible_close() {
     let (presentation, context) = fixture();
-    let app = BmuxApp::new_with_history(context.current_session, &[], &[]);
+    let palette = styles(&BmuxApp::new_with_history(
+        context.current_session,
+        &[],
+        &[],
+    ));
     for width in 1..=8 {
         for height in 1..=4 {
             let area = Rect::new(0, 0, width, height);
@@ -397,7 +405,7 @@ fn tiny_sidebar_never_registers_an_invisible_close() {
                 &context,
                 area,
                 true,
-                styles(&app),
+                palette,
                 &mut PaintCx::new(&mut Frame::new(&mut buffer)),
             );
             let close = hits.iter().find(|hit| hit.action == MonitorAction::Close);
