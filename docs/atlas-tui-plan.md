@@ -1,0 +1,341 @@
+# Atlas: a zoomable session plane TUI
+
+Status: proposed plan. Working name "Atlas" (crate and binary names below are
+proposals and can change before the first crate lands).
+
+Atlas is a new terminal frontend for Bcode, built from scratch and not derived
+from the current TUI. The whole interface is one infinitely zoomable plane built
+on the BMUX `plane` component. When you are zoomed in on a session, it reads
+like a conventional coding-agent chat: a transcript with a composer. Zoom out,
+and the same session becomes a panel among its subagents, its sibling sessions,
+its project, and every other session in the catalog. You can zoom manually or
+click to fly to anything, recursively, and everything stays live.
+
+## Product decisions
+
+These were decided up front and act as acceptance criteria for the plan.
+
+| Topic | Decision |
+| --- | --- |
+| Child placement | By default, children are nested **inside** the parent panel, inline in its transcript where they were spawned. The placement policy is a view setting; the alternatives are a side gallery and an external graph with connectors. |
+| Panels | Every session panel can be dragged and resized. |
+| Snap | Selecting a panel flies the camera to it. The panel **morphs to fill** the viewport, and its content ends at native 1:1 cells. Terminal resizes keep it filling the screen. |
+| World scope | Zooming all the way out shows **every session in the catalog**, grouped into zones. The grouping (project, worktree, date and so on) is a view setting. |
+| Arrangement | Layout is automatic and stays stable as the data grows. A panel you drag is pinned, and pins persist per view. |
+| Mid-zoom content | Generic items use the plane's automatic detail ladder. Transcripts and other content where it matters use purpose-built renderers for each zoom band. |
+| Input focus | Typing goes to the **selected panel's composer** at any zoom. Plane navigation uses modifier chords. |
+| Rollout | A **separate binary** that attaches to the same daemon. The current TUI is untouched. |
+| Scope | The plan may add BMUX plane capabilities upstream and new daemon/IPC contracts where the current ones fall short. |
+
+## Constraints inherited from the codebase
+
+* **BMUX plane today** (locked revision `a8c243ca8`, `bmux_tui_components::plane`):
+  * Camera, animated `focus`/`frame`/`reveal`, and zoom-around-point.
+  * A spatial index and an overview.
+  * Connectors, zones and clusters.
+  * `ArrangedPlane` with stable incremental arrangement (`arrange_with`), plus `ItemTransitions` and `PlaneAnchor`.
+  * Live items embedding any `Component`, with input routed through `LiveInput`.
+  * A detail ladder of `Live → Reflowed → Thumbnail → Label → Point`. Each level can be overridden per item through `ItemContent::summary` and `ItemContent::thumbnail`.
+  * The plane is driven by a caller clock, and its arithmetic is deterministic.
+  * **The plane has one flat camera and no nested or recursive world support.**
+* **Session data** (Bcode at `168e6f30d`):
+  * Children are ordinary sessions linked by `parent_id`. Child enumeration (`query_child_sessions`) is paged, covers direct children only, and is non-recursive by design.
+  * Spawns appear live on the parent's event stream: `ChildSessionCreated`, `SessionChildLinked` and `SessionChildPublished`.
+  * The catalog is cursor-paged. Catalog invalidation carries only a revision number.
+  * Activity watches cover up to 16 targets and 8 direct-child windows each, with up to 64 watches per client. They push bounded `Initial`/`Changed`/`Reset` replacements.
+  * Projection-window follows exist (`watch_session_projection_window` reduced into `SessionView`). Each one opens an IPC connection. Server-projected observations are capped at 8 per client and 64 per daemon.
+  * Low-detail content already exists:
+    * `SessionSummary.title()`
+    * `SessionActivityEvidence.current_operation`
+    * `SessionRuntimeViewState` (model, tokens, cost, outcome)
+    * `NativeChildSummary.latest_result`
+    * session milestones (header, description, anchor sequence)
+  * Input goes through the renderer-neutral `SessionViewAction`.
+* **Invariants that shape the design:**
+  * Shared layers stay renderer-neutral.
+  * The TUI owns terminal behaviour.
+  * Interactive presentation choices (pins, view settings) persist to user state, never to declarative configuration.
+  * Normal interactive paths stay bounded, but bounded access must not impose a fixed limit on graph size or recursion depth.
+  * Renderers consume `SessionView` semantics and never raw event logs.
+
+So "everything is live" has to be implemented as **tiered liveness**. Only what
+is legible on screen gets full live data, and everything else gets live
+summaries.
+
+## Architecture overview
+
+```
+daemon ──(catalog pages, activity watches, glance batches, projection windows)──▶
+  atlas (renderer-neutral)
+    world graph ─ frames ─ layout policy ─ residency planner ─ view settings
+  atlas-tui (BMUX boundary)
+    frame-stack camera ─ plane adapter ─ band renderers ─ input router ─ runtime loop
+```
+
+### Crates
+
+The crates land only when each milestone needs them.
+
+* `packages/atlas/models/`: portable leaf types.
+  * `NodeId`: a session, a zone, or a plugin-contributed node.
+  * `FrameId` and `FrameTransform`: a scale plus a translation.
+  * `DetailBand`.
+  * `ViewSettings`: grouping, child placement policy, filters, band thresholds, snap behaviour.
+  * `PinnedPlacement`.
+  * `AtlasViewState`: the persisted per-view state.
+  * No BMUX or terminal types.
+* `packages/atlas/`: renderer-neutral logic.
+  * The world graph, built from catalog, child and activity data.
+  * Grouping strategies.
+  * Layout policy: a stable auto-arrangement plus pins.
+  * The residency planner.
+  * The data-source coordinator, which talks to `bcode_client` behind a trait so tests can use fakes.
+  * Pure and deterministic. It works in abstract world units, so `tui-web` or another frontend could reuse it later.
+* `packages/atlas-tui/`: the BMUX boundary and the `bcode-atlas` binary.
+  * Frame-stack camera and plane adapter.
+  * Band renderers and the composer.
+  * Input routing and keymap.
+  * Runtime loop and timers.
+
+Child sessions, groupers and extra node kinds are exposed through plugin
+extension points (milestone M6). Atlas itself owns only the plumbing and the
+session panel.
+
+## Core design
+
+### 1. Recursive worlds through a frame stack
+
+A single global coordinate space cannot support unbounded recursion.
+Suppose each nesting level shrinks by 4–8×. Ten levels deep, positions need
+around 1e-9 relative precision, and `ZoomLimits` would have to span absurd
+ranges. Atlas instead uses **relative frames**, the classic zoomable-UI
+technique.
+
+* Each session panel owns a **local frame**: panel-local cells, where 1 unit is 1 cell at zoom 1.
+* A nested child's frame is placed inside its parent's frame by a `FrameTransform`: the child's slot rect in parent cells, divided by the child's natural size.
+* The camera is always expressed in one **anchor frame**. The plane being painted is a **window of frames**: the anchor, up to *k* ancestors above it (flattened through their transforms), and descendants below it down to the depth where they become sub-cell `Point`s. Everything is flattened into one `PlaneIndex` per frame of the render loop. The window is bounded, so paint and index work stay bounded at any depth.
+* **Re-rooting.**
+  * Inward: once the camera's on-screen scale of a child frame passes a threshold (for example, the child is wider than the viewport), the anchor moves into the child. The camera and its animation *target* are both mapped through the inverse transform, so nothing visibly changes.
+  * Outward: the reverse happens when the anchor frame shrinks below a threshold.
+  * Hysteresis prevents thrashing at the boundary.
+* **BMUX work (upstream).** This is generic, so it belongs in BMUX, not Bcode:
+  * A `rebase(transform)` on `PlaneState` that maps the drawn camera, the target and any in-flight drag or zoom anchor together.
+  * A test that the log-zoom easing path is equivariant under uniform scale plus translation, so a rebase mid-animation leaves the motion unchanged.
+  * An optional `FrameStack` helper that owns anchor selection and hysteresis over caller-supplied frame transforms.
+
+  Bcode supplies the frames and BMUX supplies the mechanics.
+
+### 2. Snap: fly, morph, lock
+
+Selecting a panel (click, Enter, or keyboard navigation followed by Enter) runs one interpolated motion with three parts.
+
+1. **Lift.** The panel's drawn rect detaches from the flow as an overlay, so its parent's transcript does not reflow during the animation. Its slot keeps reserving the original size.
+2. **Morph and fly together.** The overlay's world rect eases from the slot rect toward a viewport-aspect rect centred on the slot. At the same time, the camera eases toward the zoom at which that rect maps exactly onto the viewport in the panel's own frame. Re-rooting happens mid-flight as needed. Both motions are driven by the same caller clock (`ItemTransitions` handles the rect, `PlaneState::focus` the camera), so they arrive together.
+3. **Lock.** Once the camera arrives, the plane enters a **snapped** state on that panel.
+   * The panel's content is painted at `Live`, at true 1:1 cells, and its composer has focus.
+   * On terminal resize, the locked rect is re-derived from the new viewport size, and the camera is re-placed exactly. Because the lock is exact, no animation runs.
+   * Any manual pan or zoom releases the lock smoothly: the overlay eases back into its slot as you zoom out.
+   * Manual zoom-in on a panel can *magnetically* snap when it gets within a threshold of the fill zoom. This is a view setting and can be disabled.
+
+Manual zoom is always available and goes through exactly the same path, so a
+click is just an animated version of what you could do by hand.
+
+Zooming out of a snapped child naturally reveals its parent's transcript
+around it. **Esc / zoom-to-parent** snaps the parent, recursively.
+
+### 3. Child placement policies
+
+The placement policy decides where each child's frame sits inside its parent.
+
+* **Inline at spawn** (default). The parent's transcript layout reserves a slot for each child card at the transcript item that spawned it.
+  * The slot's height is the card's resizable size.
+  * The slot's position comes from the transcript layout's source mapping, the same measured rows used for painting and hits.
+  * A camera flight targets a slot's current rect. During the flight, the parent's scroll is anchored so the target does not move.
+* **Side gallery.** Children are arranged in a region of the parent panel, independent of transcript scroll. The transcript shows a chip that links to each child.
+* **External graph.** Children are sibling nodes outside the parent, laid out with `ArrangedPlane` and connected by connectors. Nesting turns into a graph, and recursion still works because each node is still a frame.
+
+Pins and resizes are stored per view, keyed by `NodeId` and the placement
+policy. Under the default policy, resizing a nested child changes the height of
+its reserved slot in the parent.
+
+### 4. Detail bands
+
+Generic nodes use the plane's own ladder. Session panels use bands chosen from
+the panel's on-screen size in cells. The thresholds are configurable and have
+hysteresis.
+
+| Band | Shown | Data required |
+| --- | --- | --- |
+| `Point` | a sub-cell dot coloured by activity state | catalog row |
+| `Label` | title plus a status glyph or spinner | catalog row plus activity |
+| `Card` | title, status, current operation, model, tokens and cost, child count, last result | glance (activity evidence plus runtime state) |
+| `Outline` | the card plus milestones and the last 1–3 message previews | milestones page plus a tiny tail window |
+| `Condensed` | a readable transcript: collapsed tool calls, truncated messages, nested child cards at `Card` or below | projection-window follow |
+| `Live` | the full transcript and composer, interactive | projection-window follow plus composer state |
+
+Each band is a dedicated renderer, implemented as the panel's `ItemContent`
+body or summary painter. While zooming, a band is drawn with the plane's
+thumbnail resampling of the band above it when that band's picture is already
+cached. This gives a continuous zoom feel between band switches. Bands never
+re-measure text independently; they compose BMUX text and layout primitives
+according to `docs/tui-rendering.md`.
+
+### 5. Residency planner: load on demand that feels preloaded
+
+The planner is pure: it takes inputs and produces a plan. Its inputs are:
+
+* the camera's drawn **and target** state
+* the camera's velocity
+* the flattened index
+* the budgets
+
+Its output is a desired data tier for each node: `catalog`, `activity`,
+`glance`, `outline`, `window`, or `live`.
+
+* **Target-aware prefetch.** When a flight starts, the planner computes the set of nodes visible from the *target* camera, along with their bands, and starts loading their tiers immediately. A flight lasts a few hundred milliseconds, which is usually enough for the data to arrive before the panel becomes legible. Wheel zoom uses a predicted target the same way.
+* **Hysteresis and LRU.** Tiers are downgraded lazily. A recently viewed panel keeps its window warm, within budget.
+* **Budgets.** Explicit caps keep interactive paths bounded:
+  * concurrent windows (≤ the daemon budget)
+  * activity targets
+  * glance batch size
+  * resident transcript items
+  * picture cache bytes
+
+  When the planner is over budget, the nearest and largest nodes win, and the rest fall back to their best cached tier. Nothing flickers to empty.
+* **Placeholders.** A panel that has not loaded draws its best cached lower tier, scaled, never a blank. Data arriving mid-zoom crossfades in through `ItemTransitions`.
+* **Children are loaded lazily, page by page.** A panel's children are queried only when its band can show them. Deep trees are discovered one level at a time as you zoom.
+
+### 6. Live updates
+
+* **Catalog:** a watch keyed on its revision triggers a re-query of only the visible group pages.
+* **Activity:** activity watches are sharded across the visible and near-visible sessions.
+* **Windows:** projection-window follows run for `Condensed`/`Live` panels.
+* **Spawns:** the parent's event stream reports child spawns, which insert a new slot that eases in with `ItemTransitions`. `PlaneAnchor` keeps the selected panel steady on screen.
+
+### 7. Input
+
+* Typing, editing and Enter go to the **selected** panel's composer at any zoom. At bands where the composer is not drawn, a floating composer strip anchored to the selection appears.
+* Plane navigation uses modifier chords, all rebindable through `keymap`:
+  * Alt+arrows: spatially navigate the selection (`PlaneState::neighbor`)
+  * Alt+Enter: snap
+  * Esc: zoom to parent
+  * Alt+-/=: zoom
+  * Alt+0: fit all
+  * `/`: jump to a session by search
+* Mouse:
+  * Click selects. Double-click (or a single click, as a view setting) snaps.
+  * Wheel over a `Live`/`Condensed` panel scrolls its transcript, and the wheel zooms everywhere else.
+  * Ctrl+wheel always zooms.
+  * Dragging a title bar moves a panel. Dragging an edge resizes it.
+  * Dragging the background pans.
+  * Live panels get input through `LiveInput`. The plane controller handles everything else.
+* Actions go through `SessionViewAction`, so permissions and questions are answerable from any panel that shows them. This includes a `Card`-band badge for a pending permission request.
+
+### 8. View settings and persistence
+
+`ViewSettings` covers:
+
+* grouping and zone nesting
+* child placement policy
+* filters (finished, failed, origin, age)
+* band thresholds
+* snap magnetism
+* overview and zoom-slider visibility
+* theme
+
+Named views ("All projects", "This project tree", "Failures") hold a
+`ViewSettings` plus their pins and sizes. All of this is user state written
+through the existing state-location mechanisms, never to declarative
+configuration (per the invariant). Defaults may come from declarative
+configuration.
+
+## Daemon and IPC work
+
+Every new contract is bounded, paged and non-mutating, as the
+session-persistence invariants require.
+
+1. **Multiplexed session subscriptions.** One connection carries many
+   subscriptions: window follows, activity and child events. This replaces
+   the current connection per watched session. Budgets are negotiated per
+   client and are separate for `live`, `window` and `activity`. Limits are
+   reported by capability, not hard-coded in Atlas.
+2. **Glance batch.** One bounded request returns card-band data for up to N
+   sessions:
+   * title and activity state
+   * current operation
+   * model, tokens and cost
+   * last-result preview
+   * child count
+   * pending-interaction count
+
+   A matching watch variant pushes changes.
+3. **Catalog deltas.** Catalog watch events carry changed ids alongside the
+   revision, so Atlas refreshes only affected nodes. The revision-only fallback
+   stays.
+4. **Bounded subtree probe.** Child counts, aggregate status and
+   "has-descendants" are returned per child page, so a collapsed panel can show
+   rolled-up state without recursion. Recursion remains client-driven, one
+   level at a time.
+
+Atlas runs against the current APIs first (milestones M1–M4) and switches to
+these contracts as they land in M5.
+
+## BMUX upstream work
+
+All of this is generic and is developed with `scripts/bmux-dev.sh`:
+
+* `PlaneState::rebase`, plus a motion-equivariance test, and an optional `FrameStack`. See core design §1.
+* A camera **lock**: follow a world rect exactly across viewport resizes.
+* A **visible-from-camera** query against an arbitrary camera (for example, the target) without mutating state, for prefetch.
+* **Item lift and morph.** Check whether `ItemTransitions` plus paint order already covers an overlay rect that does not affect arrangement. If not, add it.
+* Per-item resize handles in `PlaneEditor`. It currently supports move and connect.
+
+## Plugin extension points (M6)
+
+Plugins contribute display data only (per the invariants):
+
+* **Node providers:** extra node kinds on the plane, such as workflow runs, reviews and worktrees, with renderer-neutral band presentations and optional TUI adapters.
+* **Groupers:** additional zone strategies.
+* **Panel decorations:** badges and status for session panels.
+* **View presets.**
+
+The session panel itself stays in Atlas.
+
+## Milestones
+
+* **M0: BMUX spikes.**
+  * Build a throwaway example in a BMUX checkout: nested frames 12 levels deep, with re-rooting during flights, snap and morph, and lock across resizes.
+  * Land `rebase`, lock and visible-from-camera upstream.
+  * Exit: the example zooms through 12 levels without jitter or precision drift, and frame-snapshot tests pass.
+* **M1: `atlas` models and core with fakes.**
+  * The world graph, frames, the inline and gallery placement policies, and the residency planner, built against a fake data source.
+  * Exit: deterministic tests for planner budgets, hysteresis, target-aware prefetch and re-root math.
+* **M2: `bcode-atlas` with one snapped session.**
+  * The binary attaches to the daemon and shows the `Live` band (transcript renderer and composer) of one session, fully usable for chat, permissions and questions.
+  * Exit: daily-driveable for a single session.
+* **M3: zoom and recursion.**
+  * All six bands, inline child slots, click-to-fly, snap, morph, lock, Esc to the parent, and lazy child loading.
+  * Exit: a parent with nested grandchildren can be navigated live while agents run.
+* **M4: whole catalog.**
+  * Zones and grouping, named views, pins and resizes persisted to user state, the overview, and search-to-fly.
+* **M5: daemon contracts.**
+  * Multiplexed subscriptions, glance batches, catalog deltas and the subtree probe. Atlas switches over to them, and its budgets are raised.
+* **M6: plugin extension points**, plus the side-gallery and external-graph placement policies.
+* **M7: hardening.**
+  * Performance budgets for paint, index and picture cache with many sessions.
+  * The full rendering test matrix from `AGENTS.md`: zero and tiny widths, CJK, emoji, combining marks, resize during a flight, and agreement between clipping, hits and selection at every band.
+  * Decide whether Atlas becomes the default.
+
+## Testing strategy
+
+* Everything is driven by a caller clock, so flights, re-roots, morphs and data arrival can be replayed deterministically in frame-snapshot tests.
+* The planner and layout are pure functions with property tests: budgets are never exceeded, every visible node always has a drawable tier, and pins survive relayout.
+* Precision tests: round-trip 20 nested levels through re-root, and check that the camera stays steady to the cell.
+* Integration tests against the fake provider plugin and a real daemon: spawn children while a flight is in progress, resize while snapped, and simulate a daemon restart mid-follow.
+
+## Open risks
+
+* **Inline slots inside a scrolling transcript.** A child's position depends on the parent's scroll and width. Mitigations: anchor the scroll during flights, lift on snap, and use the gallery policy as a fallback.
+* **Wheel conflict.** Over live panels the wheel can mean either scroll or zoom. The planned split (wheel scrolls inside, Ctrl+wheel always zooms) needs real-use validation.
+* **Terminal mouse fidelity.** Some terminals do not report modifiers on wheel events. Keyboard zoom chords must therefore be first-class.
+* **Daemon budgets before M5.** Until the multiplexed contracts land, very large visible sets degrade to activity and glance tiers sooner.
