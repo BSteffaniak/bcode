@@ -54,16 +54,46 @@ retain normal user chronology and scope; independent earlier constraints remain 
 accepted scope remains explicitly legacy attributed recollection, never promoted to exact user text.
 No normal read replays canonical history to reconstruct older user records.
 
+#### User records stored by reference
+
+Verbatim protected records may occupy at most half of the carried summary storage bound; the rest
+stays available to derived continuation. Every user message, including automatic host or plugin
+notifications delivered as user turns, is a protected record, so in a long session the records alone
+eventually exceed any fixed bound. When they do, the host stores records by reference instead of
+copying them: a reference names a span of canonical user sequences (`sequence` through
+`through_sequence`), the number of user records it covers and their exact byte count. The canonical
+event log holds their exact text; nothing is clipped or rewritten. Order of selection:
+
+1. an earlier exact duplicate of a later verbatim message (its text stays in view);
+2. the oldest record, keeping the founding (first) request and the newest message;
+3. the founding request;
+4. the newest message, only when it alone exceeds the bound (also while its fragments still arrive).
+
+Adjacent complete references merge into one span, so references stay bounded by the verbatim
+records around them. Selection is deterministic, so checkpoint verification reproduces it from
+canonical source. The synthesis request that moves records to a reference still shows their exact
+text, and a host note names them so the continuation carries their still-applicable requirements,
+restrictions and open requests. Model-context projection renders each span as assistant recollection
+naming its sequences, never as user text and without reading canonical history.
+
+A summary containing a reference uses format `bcode.compaction.protected.v2` (identical to v1 plus
+the optional `reference` on a record); a summary without one stays v1. Events carrying a v2 summary
+record the `write_incompat` storage feature `compaction_user_references`: older builds project such
+a summary as opaque recollection and cannot continue its compaction chain.
+
 The host validates exact offsets, coverage, source/manifest identities and retained legacy scope
-on resume. New checkpoints contain `protected_contract: 1`; older executors reject this unknown
-field. Packing has a distinct compatibility identity. Operation lookup retains its frozen namespace
+on resume. New checkpoints contain `protected_contract: 2` (records beyond the verbatim bound are
+stored by reference); `protected_contract: 1` checkpoints resume under their verbatim-only contract
+and may not contain references. Older executors reject unknown contract values. Packing has a
+distinct compatibility identity. Operation lookup retains its frozen namespace
 so a changed prompt cannot hide exhausted or unresolved work. Incompatible retained operations
 continue through the existing fenced recovery path, not an allowance reset. Old scope-edit response
 contracts below remain compatibility handling, not the new synthesis path.
 
 Protection has a real capacity cost: user records are never shortened or clipped. Generated
 continuation can be consolidated, but the complete projected request must still fit the selected
-capacity and required reclaim. If protected content cannot fit, no marker is published and the
+capacity and required reclaim. If protected content cannot fit even after storing records by
+reference (only legacy attributed scope remains verbatim), no marker is published and the
 `compaction_protected_capacity` error preserves the boundary when even the protected-context sizing floor cannot fit. Compaction is not unlimited archival compression.
 
 Operation diagnostics use `compaction_diagnostic_v1`, exposed by bounded `session compaction-status`

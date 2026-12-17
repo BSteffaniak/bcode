@@ -2806,7 +2806,11 @@ async fn prepare_synthesis(
     // Established v2 scope is retained by the host; continuation is synthesized, never clipped.
     // Legacy free text cannot acquire canonical user provenance merely by being carried.
     let mut evidence = if checkpoint.is_none() {
-        protected::initial(transcript, synthesis_policy.carry_chars)?
+        protected::initial(
+            transcript,
+            synthesis_policy.carry_chars,
+            Some(protected::verbatim_budget(synthesis_policy.carry_chars)),
+        )?
     } else {
         checkpoint::initial_evidence_with_policy(
             transcript,
@@ -2958,7 +2962,17 @@ async fn synthesize_chunk(
     } else {
         replacement_summary_prompt(&prompt)
     };
-    protected::append(&mut evidence, chunk)?;
+    // Operations that predate user references keep their original verbatim-only contract.
+    let verbatim_budget = checkpoint
+        .as_ref()
+        .is_none_or(|(checkpoint, _)| checkpoint.user_references())
+        .then(|| protected::verbatim_budget(synthesis_policy.carry_chars));
+    let prior = evidence.clone();
+    protected::append(&mut evidence, chunk, verbatim_budget)?;
+    if let Some(note) = protected::reference_note(&prior, &evidence, chunk) {
+        prompt = protected::prompt(&prior, chunk, synthesis_policy, &note)
+            .map_err(|reason| CompactionError::Provider(reason.guidance()))?;
+    }
     if evidence.protected_users.is_some() {
         let mut floor = evidence.clone();
         floor.continuation.clear();
@@ -3412,7 +3426,16 @@ async fn synthesis_chunks_inner(
         let prior = seed
             .map(checkpoint::UpgradeSeed::evidence)
             .cloned()
-            .map_or_else(|| protected::initial(transcript, limits.carry_chars), Ok)?;
+            .map_or_else(
+                || {
+                    protected::initial(
+                        transcript,
+                        limits.carry_chars,
+                        Some(protected::verbatim_budget(limits.carry_chars)),
+                    )
+                },
+                Ok,
+            )?;
         let prompt = synthesis_prompt(
             &prior,
             &full_source,
@@ -3466,7 +3489,7 @@ fn synthesis_prompt(
     policy: synthesis::SynthesisPolicy,
 ) -> Result<String, synthesis::Rejection> {
     if prior.protected_users.is_some() {
-        protected::prompt(prior, chunk, policy)
+        protected::prompt(prior, chunk, policy, "")
     } else {
         synthesis::section_update_prompt(prior, chunk, users, reconcilable, policy)
     }

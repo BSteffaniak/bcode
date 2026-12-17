@@ -67,6 +67,7 @@ pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
     OUTCOME_LEDGER,
     SUBMISSION_STEERING_REDIRECT,
     SUBMISSION_STEERING_REFUSAL,
+    COMPACTION_USER_REFERENCES,
 ];
 
 /// Permission requests owned by something other than a tool call
@@ -141,6 +142,32 @@ pub const SUBMISSION_STEERING_REFUSAL: StorageFeature = StorageFeature {
     class: StorageFeatureClass::Compat,
 };
 
+/// Summary format of a protected context compaction that keeps some earlier user records as
+/// references to their canonical event sequences instead of verbatim copies.
+pub const COMPACTION_USER_REFERENCES_FORMAT: &str = "bcode.compaction.protected.v2";
+
+/// Context compaction summaries in [`COMPACTION_USER_REFERENCES_FORMAT`].
+///
+/// Builds that do not know the format cannot restore the protected user records from such a
+/// summary: they project it as opaque recollection and cannot continue its compaction chain, so
+/// they may read the session but not write it.
+pub const COMPACTION_USER_REFERENCES: StorageFeature = StorageFeature {
+    id: "compaction_user_references",
+    class: StorageFeatureClass::WriteIncompat,
+};
+
+/// Whether a context compaction summary uses [`COMPACTION_USER_REFERENCES_FORMAT`].
+#[must_use]
+pub fn compaction_summary_uses_user_references(summary: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Format<'a> {
+        #[serde(borrow)]
+        format: std::borrow::Cow<'a, str>,
+    }
+    serde_json::from_str::<Format<'_>>(summary)
+        .is_ok_and(|value| value.format == COMPACTION_USER_REFERENCES_FORMAT)
+}
+
 /// Whether this build implements the feature with this identifier.
 #[must_use]
 pub fn is_known_storage_feature(id: &str) -> bool {
@@ -186,6 +213,16 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
                 features.push(SUBMISSION_STEERING_REFUSAL);
             }
             features
+        }
+        crate::SessionEventKind::ContextCompacted { summary, .. }
+            if compaction_summary_uses_user_references(summary) =>
+        {
+            vec![COMPACTION_USER_REFERENCES]
+        }
+        crate::SessionEventKind::ProviderContextCompacted { snapshot, .. }
+            if compaction_summary_uses_user_references(&snapshot.portable_summary) =>
+        {
+            vec![COMPACTION_USER_REFERENCES]
         }
         crate::SessionEventKind::SubmissionRecoveryAuthorized { descriptor, .. }
             if descriptor.account_reference.is_some() =>
@@ -423,6 +460,36 @@ mod tests {
             vec![DELEGATION_NOTIFY_OPT_OUT]
         );
         assert!(is_known_storage_feature(DELEGATION_NOTIFY_OPT_OUT.id));
+    }
+
+    #[test]
+    fn only_compaction_summaries_with_user_references_require_their_feature() {
+        let compacted = |summary: &str| crate::SessionEventKind::ContextCompacted {
+            summary: summary.into(),
+            compacted_through_sequence: 9,
+        };
+        let referenced = serde_json::json!({
+            "format": COMPACTION_USER_REFERENCES_FORMAT,
+            "protected_users": [],
+            "current_scope": [],
+            "continuation": "facts",
+        })
+        .to_string();
+        assert_eq!(
+            event_storage_features(&compacted(&referenced)),
+            vec![COMPACTION_USER_REFERENCES]
+        );
+        for summary in [
+            r#"{"format":"bcode.compaction.protected.v1","protected_users":[],"current_scope":[],"continuation":"facts"}"#,
+            "free text mentioning bcode.compaction.protected.v2",
+        ] {
+            assert_eq!(event_storage_features(&compacted(summary)), Vec::new());
+        }
+        assert_eq!(
+            COMPACTION_USER_REFERENCES.class,
+            StorageFeatureClass::WriteIncompat
+        );
+        assert!(is_known_storage_feature(COMPACTION_USER_REFERENCES.id));
     }
 
     #[test]

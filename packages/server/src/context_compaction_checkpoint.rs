@@ -14,6 +14,10 @@ pub(super) use recovery_read::{RECOVERY_MAX_EVENTS, recovery_events};
 const CHECKPOINT_FORMAT: &str = "bcode.local-compaction.v1";
 const MAX_PAYLOAD: usize = bcode_session_models::MAX_COMPACTION_CHECKPOINT_PAYLOAD_BYTES;
 const CAPACITY_POLICY_FORMAT: &str = "bcode.compaction.capacity-policy.v1";
+/// Protected checkpoints whose user records are kept verbatim regardless of size.
+const PROTECTED_VERBATIM_CONTRACT: u16 = 1;
+/// Protected checkpoints that store records beyond the verbatim budget by reference.
+const PROTECTED_REFERENCES_CONTRACT: u16 = 2;
 
 /// Exact validation bounds, not a replacement for semantic request estimation.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -259,7 +263,7 @@ impl LocalCheckpoint {
         let checkpoint = Self {
             checkpoint_sequence: 0,
             format: CHECKPOINT_FORMAT.into(),
-            protected_contract: Some(1),
+            protected_contract: Some(PROTECTED_REFERENCES_CONTRACT),
             packing_policy: legacy_packing_policy(),
             synthesis_policy: Some(CheckpointPolicy::from_policy(policy)?),
             upgrade: None,
@@ -274,7 +278,11 @@ impl LocalCheckpoint {
             manifest: chunks.iter().map(digest).collect::<Result<_, _>>()?,
             next_chunk: 0,
             requests: vec![0; chunks.len()],
-            evidence: super::protected::initial(transcript, policy.carry_chars)?,
+            evidence: super::protected::initial(
+                transcript,
+                policy.carry_chars,
+                Some(super::protected::verbatim_budget(policy.carry_chars)),
+            )?,
             unfinished: BTreeSet::new(),
             user_sequences: prior_scope_sequences(transcript.previous_summary.as_deref()),
         };
@@ -602,7 +610,11 @@ impl LocalCheckpoint {
                     || !checkpoint.user_sequences.contains(&scope.source_sequence)
             })
             || !super::protected::valid(&checkpoint.evidence)
-            || checkpoint.protected_contract.is_some_and(|version| version != 1)
+            || checkpoint.protected_contract.is_some_and(|version| {
+                version != PROTECTED_VERBATIM_CONTRACT && version != PROTECTED_REFERENCES_CONTRACT
+            })
+            || (checkpoint.protected_contract != Some(PROTECTED_REFERENCES_CONTRACT)
+                && checkpoint.evidence.format == super::protected::REFERENCED_FORMAT)
             || (checkpoint.protected_contract.is_some() != checkpoint.evidence.protected_users.is_some())
             || encode_compaction_evidence(&checkpoint.evidence)?
                 .chars()
@@ -656,11 +668,13 @@ impl LocalCheckpoint {
                 .as_ref()
                 .ok_or_else(invalid_checkpoint)?
                 .max_carry_chars;
-            let mut expected = super::protected::initial(transcript, max)?;
+            let budget = self.verbatim_budget(max);
+            let mut expected = super::protected::initial(transcript, max, budget)?;
             for chunk in chunks.iter().take(self.next_chunk) {
-                super::protected::append(&mut expected, chunk)?;
+                super::protected::append(&mut expected, chunk, budget)?;
             }
             if expected.protected_users != self.evidence.protected_users
+                || expected.format != self.evidence.format
                 || digest(&expected.current_scope)? != digest(&self.evidence.current_scope)?
             {
                 return Err(invalid_checkpoint());
@@ -692,7 +706,11 @@ impl LocalCheckpoint {
                             (Some(seed), _) => seed.evidence.clone(),
                             (None, Some(policy)) => {
                                 if self.protected_contract.is_some() {
-                                    super::protected::initial(transcript, policy.max_carry_chars)?
+                                    super::protected::initial(
+                                        transcript,
+                                        policy.max_carry_chars,
+                                        self.verbatim_budget(policy.max_carry_chars),
+                                    )?
                                 } else {
                                     initial_evidence_with_policy(
                                         transcript,
@@ -1292,6 +1310,17 @@ impl LocalCheckpoint {
             self.next_chunk = self.manifest.len();
         }
         self.upgrade = Some(seed);
+    }
+
+    /// Whether this operation stores protected user records beyond the verbatim budget by
+    /// reference. Operations started under the verbatim-only contract keep it when resumed.
+    pub(super) fn user_references(&self) -> bool {
+        self.protected_contract == Some(PROTECTED_REFERENCES_CONTRACT)
+    }
+
+    fn verbatim_budget(&self, carry_chars: usize) -> Option<usize> {
+        self.user_references()
+            .then(|| super::protected::verbatim_budget(carry_chars))
     }
 
     pub(super) fn restore(&self) -> (CompactionEvidence, BTreeSet<u64>, BTreeSet<u64>) {
@@ -3198,11 +3227,14 @@ mod tests {
                 .unwrap();
         checkpoint.verify(&plan, &transcript, &chunks).unwrap();
         let mut future = serde_json::to_value(&checkpoint).unwrap();
-        future["protected_contract"] = serde_json::json!(2);
+        future["protected_contract"] = serde_json::json!(3);
         assert!(LocalCheckpoint::decode(&future.to_string()).is_err());
+        let budget = Some(super::super::protected::verbatim_budget(
+            capacity_policy().carry_chars,
+        ));
         let mut candidate = checkpoint.evidence.clone();
         for chunk in &chunks {
-            super::super::protected::append(&mut candidate, chunk).unwrap();
+            super::super::protected::append(&mut candidate, chunk, budget).unwrap();
         }
         candidate.continuation = "facts".into();
         checkpoint.reserve_slot(0).unwrap();
@@ -3213,6 +3245,109 @@ mod tests {
             .text
             .push_str(" forged");
         assert!(checkpoint.verify(&plan, &transcript, &chunks).is_err());
+    }
+
+    #[test]
+    fn protected_checkpoint_reproduces_user_references_from_canonical_source() {
+        let session = SessionId::new();
+        // Far more user text than the verbatim share of the carry bound.
+        let history = (1..=60)
+            .map(|sequence| {
+                user(
+                    session,
+                    sequence,
+                    &format!(
+                        "request {sequence}: {}",
+                        "keep this requirement ".repeat(30)
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        let plan = frozen_plan(&history, 2000, 59).unwrap();
+        let transcript = compaction_transcript_from_plan(&plan);
+        let chunks = compaction_evidence_input(&transcript, None).unwrap();
+        let policy = capacity_policy();
+        let budget = Some(super::super::protected::verbatim_budget(policy.carry_chars));
+        let mut checkpoint =
+            LocalCheckpoint::create_with_policy(&plan, &transcript, &chunks, policy).unwrap();
+        assert!(checkpoint.user_references());
+        let mut candidate = checkpoint.evidence.clone();
+        for (index, chunk) in chunks.iter().enumerate() {
+            super::super::protected::append(&mut candidate, chunk, budget).unwrap();
+            candidate.continuation = "facts".into();
+            checkpoint.reserve_slot(index).unwrap();
+            let users = super::super::protected::sequences(&candidate);
+            checkpoint.accept(&candidate, &users, &BTreeSet::new());
+            checkpoint.verify(&plan, &transcript, &chunks).unwrap();
+            LocalCheckpoint::decode(&checkpoint.encode().unwrap()).unwrap();
+        }
+        assert_eq!(
+            checkpoint.evidence.format,
+            super::super::protected::REFERENCED_FORMAT
+        );
+        let records = checkpoint.evidence.protected_users.clone().unwrap();
+        let referenced: u64 = records
+            .iter()
+            .filter_map(|record| record.reference.as_ref())
+            .map(|reference| reference.records)
+            .sum();
+        let verbatim = records
+            .iter()
+            .filter(|record| record.reference.is_none())
+            .count();
+        assert_eq!(referenced + u64::try_from(verbatim).unwrap(), 59);
+        assert!(referenced > 0);
+
+        // A reference that does not match canonical source is rejected.
+        let mut forged = checkpoint.evidence.clone();
+        let reference = forged
+            .protected_users
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|record| record.reference.as_mut())
+            .unwrap();
+        reference.bytes += 1;
+        let mut tampered = LocalCheckpoint::decode(&checkpoint.encode().unwrap()).unwrap();
+        tampered.evidence = forged;
+        assert!(tampered.verify(&plan, &transcript, &chunks).is_err());
+
+        // A verbatim-only operation cannot carry references.
+        let mut verbatim_contract = serde_json::to_value(&checkpoint).unwrap();
+        verbatim_contract["protected_contract"] = serde_json::json!(1);
+        assert!(LocalCheckpoint::decode(&verbatim_contract.to_string()).is_err());
+    }
+
+    #[test]
+    fn verbatim_contract_checkpoints_resume_without_references() {
+        let (_, plan, transcript, chunks) = fixture(&"Do not modify files. ".repeat(800));
+        let mut checkpoint =
+            LocalCheckpoint::create_with_policy(&plan, &transcript, &chunks, capacity_policy())
+                .unwrap();
+        checkpoint.protected_contract = Some(PROTECTED_VERBATIM_CONTRACT);
+        assert!(!checkpoint.user_references());
+        let mut candidate = checkpoint.evidence.clone();
+        let mut unfinished = BTreeSet::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            super::super::protected::append(&mut candidate, chunk, None).unwrap();
+            candidate.continuation = "facts".into();
+            checkpoint.reserve_slot(index).unwrap();
+            update_unfinished_sources(&mut unfinished, chunk);
+            let users = super::super::protected::sequences(&candidate)
+                .union(&unfinished)
+                .copied()
+                .collect();
+            checkpoint.accept(&candidate, &users, &unfinished);
+            checkpoint.verify(&plan, &transcript, &chunks).unwrap();
+        }
+        assert_eq!(candidate.format, super::super::protected::FORMAT);
+        assert!(
+            candidate
+                .protected_users
+                .iter()
+                .flatten()
+                .all(|record| record.reference.is_none())
+        );
     }
 
     #[test]

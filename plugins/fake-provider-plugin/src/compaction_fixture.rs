@@ -15,6 +15,14 @@ const PROGRESSIVE_MARKER_BYTES: usize = 16_384;
 const PREFIX_FACT: &str = "BCODE_FIXTURE_FACT ";
 const FORMAT: &str = "bcode.compaction.scope.v2";
 
+/// Host-protected carry formats: verbatim user records, optionally with references.
+pub fn is_protected_format(format: &str) -> bool {
+    matches!(
+        format,
+        "bcode.compaction.protected.v1" | "bcode.compaction.protected.v2"
+    )
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct FixtureState {
@@ -152,7 +160,7 @@ pub fn consolidate_progressive_prompt(prompt: &str) -> Result<String, String> {
         .next()
         .ok_or("missing complete consolidation carry")?;
     let evidence: Evidence = serde_json::from_str(carry).map_err(|error| error.to_string())?;
-    if evidence.format != FORMAT && evidence.format != "bcode.compaction.protected.v1" {
+    if evidence.format != FORMAT && !is_protected_format(&evidence.format) {
         return Err("unsupported consolidation envelope".into());
     }
     let prior: serde_json::Value =
@@ -269,7 +277,7 @@ fn synthesize_inner(prompt: &str, progressive: bool) -> Result<String, String> {
         .and_then(|(_, rest)| rest.split_once("\n\nSource fragments (JSON lines):\n"))
         .ok_or("fixture compaction prompt missing attributed fragments")?;
     let mut evidence: Evidence = serde_json::from_str(prior).map_err(|error| error.to_string())?;
-    if evidence.format != FORMAT && evidence.format != "bcode.compaction.protected.v1" {
+    if evidence.format != FORMAT && !is_protected_format(&evidence.format) {
         return Err("unsupported fixture evidence format".into());
     }
     let (mut state, background_base) = restore_fixture_state(&evidence, progressive)?;

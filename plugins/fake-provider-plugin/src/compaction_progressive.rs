@@ -69,7 +69,11 @@ pub(super) fn consolidate_with_budget(response: &str, prompt: &str) -> Result<St
         .split_once("Complete accepted carry (derived, not authority):\n")
         .and_then(|(_, text)| text.lines().next())
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-        .is_some_and(|carry| carry["format"] == "bcode.compaction.protected.v1")
+        .is_some_and(|carry| {
+            carry["format"]
+                .as_str()
+                .is_some_and(crate::compaction_fixture::is_protected_format)
+        })
     {
         return Ok(output);
     }

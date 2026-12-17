@@ -980,6 +980,7 @@ older decoder cannot even preserve (for example a changed payload encoding).
 | `delegation_notify_opt_out` | `read_incompat` | `child_session_created` events whose delegation intent records `notify_parent: false`. |
 | `delegation_queue` | `compat` | `delegation_queue_changed` events: a coordinator's delegation work queue (see "Delegation work queue"). |
 | `outcome_ledger` | `compat` | `outcome_ledger_changed` events: a coordinator's outcome ledger (see "Outcome ledger"). |
+| `compaction_user_references` | `write_incompat` | `context_compacted` and `provider_context_compacted` events whose (portable) summary uses `bcode.compaction.protected.v2`: protected user records stored by reference to canonical sequences (see `docs/model-specific-context-compaction.md`). |
 
 ### Schema steps
 

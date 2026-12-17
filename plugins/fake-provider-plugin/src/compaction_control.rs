@@ -254,11 +254,11 @@ impl Control {
             "omit-scope-repair" | "paraphrase-scope-repair"
                 if !self.correction && self.carried_scope.is_some() =>
             {
-                if self
-                    .carried_scope
-                    .as_ref()
-                    .is_some_and(|prior| prior["format"] == "bcode.compaction.protected.v1")
-                {
+                if self.carried_scope.as_ref().is_some_and(|prior| {
+                    prior["format"]
+                        .as_str()
+                        .is_some_and(crate::compaction_fixture::is_protected_format)
+                }) {
                     let mut value: Value = serde_json::from_str(&text?)
                         .map_err(|error| fake_structured_output_error(&error))?;
                     // New responses cannot mutate protected state. Inject an explicit forbidden

@@ -259,7 +259,7 @@ async fn compaction_diagnostics_capture_wire_budget_and_consolidation_rejections
     )
     .await
     .unwrap();
-    let evidence = protected::initial(&transcript, 1_000_000).unwrap();
+    let evidence = protected::initial(&transcript, 1_000_000, None).unwrap();
     run(async {
         start(&state, id, "consolidation-test").await.unwrap();
         assert!(
