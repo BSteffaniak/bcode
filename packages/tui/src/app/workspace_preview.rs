@@ -17,16 +17,18 @@ const ITEMS: usize = 16;
 const EVENTS: usize = 128;
 const OUTPUT_BYTES: usize = 1024;
 
+/// Identifies a child preview and its starting cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PeekRequest {
+pub struct PeekRequest {
     root: SessionId,
     child: SessionNavigationKey,
     nonce: SessionId,
     since: Option<u64>,
 }
 
+/// Projected preview text and the resulting cursor.
 #[derive(Debug, Clone)]
-pub(crate) struct Preview {
+pub struct Preview {
     end: Option<u64>,
     text: String,
 }

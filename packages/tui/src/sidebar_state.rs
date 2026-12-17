@@ -8,7 +8,7 @@ use tokio::sync::watch;
 
 use crate::app::BmuxApp;
 
-fn snapshot(app: &BmuxApp) -> SavedTuiSidebar {
+const fn snapshot(app: &BmuxApp) -> SavedTuiSidebar {
     SavedTuiSidebar {
         visible: app.monitor_pinned(),
         width: app.sidebar_width(),
@@ -16,7 +16,7 @@ fn snapshot(app: &BmuxApp) -> SavedTuiSidebar {
 }
 
 /// One pending value and at most one blocking write, even during a long drag.
-pub(crate) struct SidebarWriter {
+pub struct SidebarWriter {
     latest: watch::Sender<SavedTuiSidebar>,
     worker: tokio::task::JoinHandle<()>,
 }
@@ -87,6 +87,7 @@ mod tests {
         writer.observe(&app);
         app.restore_sidebar(initial.visible, initial.width);
         writer.observe(&app);
+        drop(app);
         writer.finish().await;
         assert!(!path.exists());
     }
@@ -104,6 +105,7 @@ mod tests {
             assert!(!path.exists());
         }
         writer.observe(&app);
+        drop(app);
         writer.finish().await;
         assert_eq!(
             bcode_config::load_tui_sidebar_from(&path).unwrap(),

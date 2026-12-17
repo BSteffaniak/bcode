@@ -412,19 +412,21 @@ pub fn prepare_switch_session(
         anchor_sequence,
     };
     chat.opening_session_progress = None;
-    let previous_app = std::mem::replace(
-        &mut chat.app,
-        BmuxApp::new_with_history(Some(next_session_id), &[], &[]),
-    );
-    chat.app.take_cross_session_state_from(&previous_app);
-    // Reopening the session that is already attached is an in-process reconstruction, so its
-    // process-local notices must survive this intermediate app as well as the final one.
-    chat.app
-        .take_same_session_transcript_state_from(&previous_app);
-    chat.app
-        .take_same_session_reasoning_state_from(&previous_app);
-    chat.agents.refresh_app_agent_metadata(&mut chat.app);
-    chat.app.stage_open(previous_app, attachment);
+    {
+        let previous_app = std::mem::replace(
+            &mut chat.app,
+            BmuxApp::new_with_history(Some(next_session_id), &[], &[]),
+        );
+        chat.app.take_cross_session_state_from(&previous_app);
+        // Reopening the session that is already attached is an in-process reconstruction, so its
+        // process-local notices must survive this intermediate app as well as the final one.
+        chat.app
+            .take_same_session_transcript_state_from(&previous_app);
+        chat.app
+            .take_same_session_reasoning_state_from(&previous_app);
+        chat.agents.refresh_app_agent_metadata(&mut chat.app);
+        chat.app.stage_open(previous_app, attachment);
+    }
     chat.app.set_status("Opening session…".to_owned());
 }
 
@@ -604,9 +606,12 @@ pub fn switch_to_draft_session(chat: &mut ActiveChat) {
     chat.attachment = ChatSessionAttachment::Draft;
     chat.opening_session_progress = None;
     let current_agent_id = chat.app.current_agent_id().to_owned();
-    let previous_app = std::mem::replace(&mut chat.app, BmuxApp::new_with_history(None, &[], &[]));
-    chat.app.take_cross_session_state_from(&previous_app);
-    chat.app.commit_navigation(previous_app, attachment);
+    {
+        let previous_app =
+            std::mem::replace(&mut chat.app, BmuxApp::new_with_history(None, &[], &[]));
+        chat.app.take_cross_session_state_from(&previous_app);
+        chat.app.commit_navigation(previous_app, attachment);
+    }
     chat.app.clear_pending_reasoning_effort_for_session_change();
     chat.agents
         .apply_agent_to_app(&mut chat.app, current_agent_id);

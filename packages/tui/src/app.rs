@@ -1,9 +1,10 @@
 //! TUI app state.
 
 mod monitor;
-mod workspace_strip;
-pub(crate) mod workspace_preview;
 mod workspace;
+/// Read-only previews of child sessions.
+pub mod workspace_preview;
+mod workspace_strip;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

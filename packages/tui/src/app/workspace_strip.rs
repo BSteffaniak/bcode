@@ -34,7 +34,8 @@ struct ActivityCounts {
     stale: bool,
 }
 
-pub(crate) struct WorkspaceStrip {
+/// Workspace labels and their visible hit ranges.
+pub struct WorkspaceStrip {
     pub(crate) line: Line,
     pub(crate) attention: Range<usize>,
     pub(crate) previous: Range<usize>,
@@ -208,5 +209,6 @@ mod tests {
             assert!(line.width() <= width.min(32));
             assert!(line.plain_text().ends_with('…'));
         }
+        drop(app);
     }
 }

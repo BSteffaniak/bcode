@@ -193,20 +193,23 @@ mod tests {
     #[test]
     fn bounded_navigation_evicts_the_oldest_editor_and_title() {
         let first = SessionId::new();
-        let mut current = BmuxApp::new_with_history(Some(first), &[], &[]);
-        current.replace_composer_with("evict me");
-        for _ in 0..=CAPACITY {
-            let session_id = current.session_id().unwrap();
-            let mut next = BmuxApp::new_with_history(Some(SessionId::new()), &[], &[]);
-            next.commit_navigation(current, ChatSessionAttachment::Attached { session_id });
-            current = next;
-        }
-        assert_eq!(current.workspace.recent.len(), CAPACITY);
-        assert_eq!(current.workspace.trail.len(), CAPACITY);
-        assert!(!current.workspace.trail.iter().any(|(id, _)| *id == first));
-        let session_id = current.session_id().unwrap();
         let mut opening = BmuxApp::new_with_history(Some(first), &[], &[]);
-        opening.stage_open(current, ChatSessionAttachment::Attached { session_id });
+        {
+            let mut current = BmuxApp::new_with_history(Some(first), &[], &[]);
+            current.replace_composer_with("evict me");
+            for _ in 0..=CAPACITY {
+                let session_id = current.session_id().unwrap();
+                let mut next = BmuxApp::new_with_history(Some(SessionId::new()), &[], &[]);
+                next.commit_navigation(current, ChatSessionAttachment::Attached { session_id });
+                current = next;
+            }
+            assert_eq!(current.workspace.recent.len(), CAPACITY);
+            assert_eq!(current.workspace.trail.len(), CAPACITY);
+            assert!(!current.workspace.trail.iter().any(|(id, _)| *id == first));
+            let session_id = current.session_id().unwrap();
+            opening.stage_open(current, ChatSessionAttachment::Attached { session_id });
+        }
         assert!(opening.composer().is_empty());
+        drop(opening);
     }
 }
