@@ -1,0 +1,597 @@
+//! Behaviour and frame tests of the Atlas plane with one snapped session panel.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use bcode_session_models::{SessionId, ToolExchangeResolution};
+use bcode_session_view::SessionView;
+use bcode_session_view_models::{
+    ChatMessageView, InteractionViewState, InteractionViewSummary, PermissionView,
+    PromptPlacementView, SessionViewAction, SessionViewSnapshot, ToolInvocationView,
+    ToolInvocationViewStatus, ToolTimingView, TranscriptViewItem, TranscriptViewItemId,
+    TranscriptViewItemKind,
+};
+use bmux_keyboard::{KeyCode, KeyStroke, Modifiers};
+use bmux_tui::buffer::Buffer;
+use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+use bmux_tui::frame::Frame;
+use bmux_tui::geometry::{Point, Rect};
+use bmux_tui::hit::HitRegion;
+use bmux_tui::paint::PaintCx;
+use bmux_tui::snapshot::{check_snapshot, frame_snapshot};
+use bmux_tui::style::Modifier;
+use serde_json::json;
+
+use crate::app::{AppMessage, Atlas, Host};
+use crate::feed::{FeedCommand, FeedUpdate};
+use crate::keymap::AtlasKeymap;
+use crate::panel::{Dispatch, Focus, PanelId};
+
+#[derive(Default)]
+struct RecordingHost {
+    dispatched: RefCell<Vec<Dispatch>>,
+    feeds: RefCell<Vec<FeedCommand>>,
+}
+
+impl Host for RecordingHost {
+    fn dispatch(&self, _panel: PanelId, dispatch: Dispatch) {
+        self.dispatched.borrow_mut().push(dispatch);
+    }
+
+    fn feed(&self, _panel: PanelId, command: FeedCommand) {
+        self.feeds.borrow_mut().push(command);
+    }
+}
+
+fn session_id() -> SessionId {
+    "00000000-0000-4000-8000-000000000001"
+        .parse()
+        .expect("session id")
+}
+
+fn snapshot(items: Vec<TranscriptViewItem>) -> SessionViewSnapshot {
+    let mut snapshot = SessionView::new().snapshot().clone();
+    snapshot.transcript.items = items;
+    snapshot
+}
+
+fn item(id: &str, sequence: u64, kind: TranscriptViewItemKind) -> TranscriptViewItem {
+    TranscriptViewItem {
+        id: TranscriptViewItemId::new(id),
+        revision: 1,
+        sequence: Some(sequence),
+        timestamp_ms: None,
+        output_location: None,
+        streaming: false,
+        kind,
+    }
+}
+
+fn user(id: &str, sequence: u64, text: &str) -> TranscriptViewItem {
+    item(
+        id,
+        sequence,
+        TranscriptViewItemKind::UserMessage {
+            message: ChatMessageView::plain(text),
+        },
+    )
+}
+
+fn assistant(id: &str, sequence: u64, text: &str) -> TranscriptViewItem {
+    item(
+        id,
+        sequence,
+        TranscriptViewItemKind::AssistantMessage {
+            message: ChatMessageView::markdown(text),
+        },
+    )
+}
+
+fn tool(id: &str, sequence: u64, command: &str) -> TranscriptViewItem {
+    item(
+        id,
+        sequence,
+        TranscriptViewItemKind::ToolInvocation {
+            tool: Box::new(ToolInvocationView {
+                tool_call_id: id.to_owned(),
+                producer_plugin_id: None,
+                tool_name: Some("shell".to_owned()),
+                arguments_json: Some(json!({ "command": command }).to_string()),
+                working_directory: None,
+                request_draft: None,
+                status: ToolInvocationViewStatus::Finished,
+                result_text: Some(format!("ran {command}\nline two")),
+                is_error: Some(false),
+                result: None,
+                presentation: None,
+                timing: ToolTimingView::default(),
+            }),
+        },
+    )
+}
+
+fn atlas_with(snapshot: SessionViewSnapshot) -> (Atlas<RecordingHost>, PanelId) {
+    let mut atlas = Atlas::new(RecordingHost::default(), AtlasKeymap::default());
+    let panel = atlas.open(session_id());
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::Snapshot(Box::new(snapshot)),
+    });
+    (atlas, panel)
+}
+
+struct Painted {
+    rows: Vec<String>,
+    hits: Vec<HitRegion>,
+    snapshot: String,
+    buffer: Buffer,
+}
+
+fn paint(atlas: &mut Atlas<RecordingHost>, width: u16, height: u16) -> Painted {
+    let area = Rect::new(0, 0, width, height);
+    let mut buffer = Buffer::empty(area);
+    let mut frame = Frame::new(&mut buffer);
+    {
+        let mut cx = PaintCx::new(&mut frame);
+        atlas.render(&mut cx, area);
+    }
+    let hits = frame.hits().regions().to_vec();
+    let snapshot = frame_snapshot(&frame);
+    drop(frame);
+    let rows = (0..height)
+        .map(|y| buffer.row_symbols(y).unwrap_or_default())
+        .collect();
+    Painted {
+        rows,
+        hits,
+        snapshot,
+        buffer,
+    }
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyStroke::simple(code))
+}
+
+fn ctrl(character: char) -> Event {
+    Event::Key(KeyStroke::with_modifiers(
+        KeyCode::Char(character),
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        },
+    ))
+}
+
+fn type_text(atlas: &mut Atlas<RecordingHost>, text: &str) {
+    for character in text.chars() {
+        let _ = atlas.handle_event(&key(KeyCode::Char(character)));
+    }
+}
+
+fn click(atlas: &mut Atlas<RecordingHost>, point: Point) {
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        let _ = atlas.handle_event(&Event::Mouse(MouseEvent::new(kind, point)));
+    }
+}
+
+fn snapshot_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/frame_snapshots")
+        .join(format!("{name}.snap"))
+}
+
+fn conversation() -> SessionViewSnapshot {
+    snapshot(vec![
+        user("u1", 1, "Show me a greeting in Rust"),
+        assistant(
+            "a1",
+            2,
+            "Here is **one**:\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```",
+        ),
+        tool("t1", 3, "cargo run"),
+    ])
+}
+
+#[test]
+fn a_conversation_is_drawn_at_one_to_one_cells() {
+    let (mut atlas, _) = atlas_with(conversation());
+    let painted = paint(&mut atlas, 60, 20);
+    let text = painted.rows.join("\n");
+    assert!(text.contains("› Show me a greeting in Rust"), "{text}");
+    assert!(text.contains("● Here is one:"), "{text}");
+    assert!(text.contains("println!(\"hi\");"), "{text}");
+    assert!(text.contains("⏺ shell cargo run  done"), "{text}");
+    assert!(
+        painted
+            .rows
+            .last()
+            .is_some_and(|row| row.starts_with("› Message")),
+        "the composer is the last row: {text}"
+    );
+    check_snapshot(&snapshot_path("conversation_60x20"), &painted.snapshot);
+}
+
+#[test]
+fn markdown_styles_reach_the_cells() {
+    let (mut atlas, _) = atlas_with(conversation());
+    let painted = paint(&mut atlas, 60, 20);
+    let (y, row) = painted
+        .rows
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row.contains("Here is one"))
+        .expect("assistant row");
+    let x = row
+        .split("one")
+        .next()
+        .map(|prefix| prefix.chars().count())
+        .expect("prefix");
+    let cell = painted
+        .buffer
+        .get(Point::new(
+            u16::try_from(x).expect("x"),
+            u16::try_from(y).expect("y"),
+        ))
+        .expect("cell");
+    assert!(cell.style.modifiers.contains(Modifier::BOLD));
+}
+
+#[test]
+fn tiny_and_zero_viewports_degrade_without_escaping_the_viewport() {
+    let (mut atlas, _) = atlas_with(conversation());
+    for (width, height) in [(0, 0), (1, 1), (2, 3), (3, 1), (5, 4), (0, 10), (10, 0)] {
+        let painted = paint(&mut atlas, width, height);
+        let viewport = Rect::new(0, 0, width, height);
+        for hit in &painted.hits {
+            assert!(
+                hit.area.is_empty() || viewport.intersection(hit.area) == hit.area,
+                "{width}x{height}: {hit:?} escapes the viewport"
+            );
+        }
+    }
+}
+
+#[test]
+fn wide_and_combining_text_wraps_inside_the_panel() {
+    let text = "漢字のテスト 👩‍👩‍👧 e\u{301}clair 漢字漢字漢字漢字漢字";
+    let (mut atlas, _) = atlas_with(snapshot(vec![user("u1", 1, text)]));
+    for width in [6, 9, 13, 40] {
+        let painted = paint(&mut atlas, width, 16);
+        let joined: String = painted.rows.concat();
+        assert!(joined.contains("漢字"), "{width}: {joined}");
+        assert!(joined.contains("👩‍👩‍👧"), "{width}: {joined}");
+        assert!(joined.contains("e\u{301}"), "{width}: {joined}");
+    }
+}
+
+#[test]
+fn a_resize_keeps_the_panel_filling_the_viewport() {
+    let mut items: Vec<_> = (0..30)
+        .map(|index| {
+            user(
+                &format!("u{index}"),
+                index + 1,
+                &format!("message number {index}"),
+            )
+        })
+        .collect();
+    items.push(assistant("last", 100, "the latest answer"));
+    let (mut atlas, panel) = atlas_with(snapshot(items));
+    for (width, height) in [(80, 24), (40, 12), (100, 40), (20, 8)] {
+        let painted = paint(&mut atlas, width, height);
+        let rect = atlas.plane().visible_world();
+        assert!((rect.width() - f64::from(width)).abs() < 1e-9);
+        assert!((rect.height() - f64::from(height)).abs() < 1e-9);
+        let text = painted.rows.join("\n");
+        assert!(
+            text.contains("the latest answer"),
+            "{width}x{height} follows the tail: {text}"
+        );
+        assert!(atlas.panel(panel).expect("panel").transcript.following());
+    }
+}
+
+#[test]
+fn tool_toggles_hit_exactly_where_they_are_painted() {
+    let items: Vec<_> = (0..12)
+        .map(|index| tool(&format!("t{index}"), index + 1, &format!("echo {index}")))
+        .collect();
+    let (mut atlas, panel) = atlas_with(snapshot(items));
+    let painted = paint(&mut atlas, 50, 12);
+    let toggles: Vec<&HitRegion> = painted
+        .hits
+        .iter()
+        .filter(|hit| hit.id.as_str().starts_with("atlas.toggle."))
+        .collect();
+    assert_ne!(toggles.len(), 0);
+    for hit in &toggles {
+        let key = hit.id.as_str().trim_start_matches("atlas.toggle.");
+        // The region covers the painted header row of exactly that tool.
+        let row = &painted.rows[usize::from(hit.area.y)];
+        let index = key.trim_start_matches('t');
+        assert!(row.contains(&format!("echo {index}")), "{key}: {row}");
+        // Clipped regions stay inside the transcript, above the rule, status and composer.
+        assert!(hit.area.bottom() <= 12 - 3, "{hit:?}");
+    }
+    let target = toggles.last().expect("a toggle");
+    let key = target
+        .id
+        .as_str()
+        .trim_start_matches("atlas.toggle.")
+        .to_owned();
+    click(&mut atlas, Point::new(target.area.x + 1, target.area.y));
+    assert!(
+        atlas
+            .panel(panel)
+            .expect("panel")
+            .transcript
+            .toggled
+            .contains(&key)
+    );
+    let expanded = paint(&mut atlas, 50, 12).rows.join("\n");
+    assert!(expanded.contains("line two"), "{expanded}");
+    // A click on the composer row toggles nothing.
+    click(&mut atlas, Point::new(5, 11));
+    assert_eq!(
+        atlas.panel(panel).expect("panel").transcript.toggled.len(),
+        1
+    );
+}
+
+#[test]
+fn enter_sends_and_steers_a_running_turn() {
+    let (mut atlas, panel) = atlas_with(conversation());
+    let _ = paint(&mut atlas, 60, 20);
+    type_text(&mut atlas, "hello");
+    let _ = atlas.handle_event(&key(KeyCode::Enter));
+    let mut running = conversation();
+    running.runtime.active_turn_id = Some("turn-1".to_owned());
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::Snapshot(Box::new(running)),
+    });
+    type_text(&mut atlas, "faster");
+    let _ = atlas.handle_event(&key(KeyCode::Enter));
+    let placements: Vec<_> = atlas
+        .host()
+        .dispatched
+        .borrow()
+        .iter()
+        .map(|dispatch| match &dispatch.action {
+            SessionViewAction::SubmitMessage {
+                text, placement, ..
+            } => (text.clone(), *placement),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        placements,
+        [
+            ("hello".to_owned(), PromptPlacementView::FollowUp),
+            ("faster".to_owned(), PromptPlacementView::Steering),
+        ]
+    );
+    assert_eq!(atlas.panel(panel).expect("panel").composer_text(), "");
+}
+
+#[test]
+fn ctrl_j_adds_a_line_instead_of_sending() {
+    let (mut atlas, panel) = atlas_with(conversation());
+    type_text(&mut atlas, "one");
+    let _ = atlas.handle_event(&ctrl('j'));
+    type_text(&mut atlas, "two");
+    assert_eq!(
+        atlas.panel(panel).expect("panel").composer_text(),
+        "one\ntwo"
+    );
+    assert_eq!(atlas.host().dispatched.borrow().len(), 0);
+}
+
+#[test]
+fn ctrl_c_clears_then_cancels_and_ctrl_d_quits() {
+    let mut running = conversation();
+    running.runtime.active_turn_id = Some("turn-1".to_owned());
+    let (mut atlas, panel) = atlas_with(running);
+    type_text(&mut atlas, "draft");
+    let _ = atlas.handle_event(&ctrl('c'));
+    assert_eq!(atlas.panel(panel).expect("panel").composer_text(), "");
+    assert_eq!(atlas.host().dispatched.borrow().len(), 0);
+    let _ = atlas.handle_event(&ctrl('c'));
+    assert!(matches!(
+        atlas.host().dispatched.borrow()[0].action,
+        SessionViewAction::CancelTurn { .. }
+    ));
+    assert!(atlas.handle_event(&ctrl('d')).quit);
+}
+
+#[test]
+fn a_failed_send_restores_the_draft() {
+    let (mut atlas, panel) = atlas_with(conversation());
+    type_text(&mut atlas, "retry me");
+    let _ = atlas.handle_event(&key(KeyCode::Enter));
+    let _ = atlas.handle_message(AppMessage::Settled {
+        panel,
+        label: "send",
+        error: Some("daemon unavailable".to_owned()),
+    });
+    let state = atlas.panel(panel).expect("panel");
+    assert_eq!(state.composer_text(), "retry me");
+    assert!(
+        state
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("daemon unavailable"))
+    );
+}
+
+fn permission() -> PermissionView {
+    PermissionView {
+        permission_id: "p1".to_owned(),
+        session_id: Some(session_id()),
+        tool_call_id: "t9".to_owned(),
+        tool_name: "shell".to_owned(),
+        producer_plugin_id: None,
+        arguments_json: json!({ "command": "rm -rf build" }).to_string(),
+        batch: None,
+        agent_id: "build".to_owned(),
+        title: Some("Permission requested".to_owned()),
+        policy_source: None,
+        detail: None,
+        resolved: false,
+        approved: None,
+        can_remember: false,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
+        owner: None,
+        settlement: None,
+    }
+}
+
+#[test]
+fn a_pending_permission_takes_the_keyboard_and_is_approved_with_y() {
+    let mut pending = conversation();
+    pending.permissions.push(permission());
+    let (mut atlas, panel) = atlas_with(pending);
+    assert_eq!(atlas.panel(panel).expect("panel").focus, Focus::Dock);
+    let text = paint(&mut atlas, 60, 20).rows.join("\n");
+    assert!(text.contains("Allow shell? rm -rf build"), "{text}");
+    let _ = atlas.handle_event(&key(KeyCode::Char('y')));
+    match &atlas.host().dispatched.borrow()[0].action {
+        SessionViewAction::ResolvePermission {
+            permission_id,
+            approved,
+            ..
+        } => assert_eq!((permission_id.as_str(), *approved), ("p1", true)),
+        other => panic!("unexpected {other:?}"),
+    }
+    // A key the dock does not bind goes to the composer.
+    let _ = atlas.handle_event(&key(KeyCode::Char('x')));
+    assert_eq!(atlas.panel(panel).expect("panel").composer_text(), "x");
+}
+
+#[test]
+fn a_question_is_answered_from_the_dock() {
+    let mut pending = conversation();
+    pending.interactions.push(InteractionViewSummary {
+        interaction_id: "q1".to_owned(),
+        producer_id: Some("bcode.question".to_owned()),
+        exchange_schema: Some(crate::interaction::QUESTION_SCHEMA.to_owned()),
+        exchange_schema_version: Some(1),
+        kind: "bcode.question".to_owned(),
+        tool_call_id: Some("t10".to_owned()),
+        title: Some("Question".to_owned()),
+        required: true,
+        snapshot: Some(json!({
+            "questions": [{
+                "header": null,
+                "question": "Deploy where?",
+                "options": [
+                    {"label": "Staging", "value": "staging"},
+                    {"label": "Production", "value": "prod"}
+                ],
+                "control": "radio",
+                "selection_mode": "single",
+                "custom": true,
+                "custom_mode": "exclusive",
+                "required": true
+            }],
+            "submit_on_choice": false
+        })),
+        state: InteractionViewState::Pending,
+        status_detail: None,
+        resolved: false,
+        resolution: None,
+    });
+    let (mut atlas, _) = atlas_with(pending);
+    let text = paint(&mut atlas, 60, 20).rows.join("\n");
+    assert!(text.contains("Deploy where?"), "{text}");
+    assert!(text.contains("2. Production"), "{text}");
+    let _ = atlas.handle_event(&key(KeyCode::Char('2')));
+    let _ = atlas.handle_event(&key(KeyCode::Enter));
+    let dispatched = atlas.host().dispatched.borrow();
+    let dispatch = &dispatched[0];
+    assert!(
+        dispatch.adapter.is_some(),
+        "the resolution declares an adapter"
+    );
+    match &dispatch.action {
+        SessionViewAction::ResolveExchange {
+            interaction_id,
+            resolution: ToolExchangeResolution::Responded { payload },
+        } => {
+            assert_eq!(interaction_id, "q1");
+            assert_eq!(payload["questions"][0]["selected"], json!(["prod"]));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn nearing_the_top_of_loaded_history_asks_for_one_older_page() {
+    let mut older = snapshot(vec![
+        user("u1", 10, "first resident"),
+        assistant("a1", 11, "reply"),
+    ]);
+    older.transcript.has_older_history = true;
+    let (mut atlas, panel) = atlas_with(older);
+    let _ = paint(&mut atlas, 60, 20);
+    let _ = atlas.request_pages();
+    let _ = atlas.request_pages();
+    assert_eq!(*atlas.host().feeds.borrow(), [FeedCommand::LoadOlder]);
+    assert!(atlas.panel(panel).expect("panel").paging);
+    // A page that brought items, settled while the reader is still near the top: the next
+    // page is asked for.
+    let mut grown = snapshot(vec![
+        user("u0", 5, "older"),
+        user("u1", 10, "first resident"),
+        assistant("a1", 11, "reply"),
+    ]);
+    grown.transcript.has_older_history = true;
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::Snapshot(Box::new(grown)),
+    });
+    let _ = paint(&mut atlas, 60, 20);
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::PageSettled { error: None },
+    });
+    assert_eq!(atlas.host().feeds.borrow().len(), 2);
+    // A page that brought nothing is not asked for again at once.
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::PageSettled { error: None },
+    });
+    let _ = atlas.request_pages();
+    assert_eq!(atlas.host().feeds.borrow().len(), 2);
+    let _ = atlas.handle_event(&key(KeyCode::PageUp));
+    assert_eq!(atlas.host().feeds.borrow().len(), 3);
+    // A failed page is not retried until the reader scrolls up again.
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::PageSettled {
+            error: Some("unavailable".to_owned()),
+        },
+    });
+    let _ = atlas.request_pages();
+    assert_eq!(atlas.host().feeds.borrow().len(), 3);
+    assert!(!atlas.panel(panel).expect("panel").paging);
+    let _ = atlas.handle_event(&key(KeyCode::PageUp));
+    assert_eq!(atlas.host().feeds.borrow().len(), 4);
+}
+
+#[test]
+fn the_panel_is_live_content_of_the_plane() {
+    let (mut atlas, panel) = atlas_with(conversation());
+    let _ = paint(&mut atlas, 60, 20);
+    let painted = atlas.painted().expect("painted");
+    assert_eq!(painted.live.len(), 1);
+    let live = &painted.live[0];
+    assert_eq!(live.id.0, panel.0);
+    assert_eq!(live.clip, Rect::new(0, 0, 60, 20));
+    assert_eq!((live.x, live.y), (0, 0));
+}

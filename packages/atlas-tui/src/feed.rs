@@ -1,0 +1,436 @@
+//! Following one session's semantic view with a pageable resident window.
+//!
+//! A feed attaches to a session's bounded projection window, builds a `SessionView` through the
+//! window operations (so older pages can be spliced in without replaying resident events),
+//! applies live events, and emits each changed snapshot. It runs on the client runtime; the
+//! terminal side only receives snapshots and sends [`FeedCommand`]s.
+//!
+//! Paging and trimming keep the resident window bounded: [`FeedCommand::LoadOlder`] prepends one
+//! page of complete older turns (falling back to a larger latest window when the resident start
+//! is not a turn boundary), and [`FeedCommand::Trim`] evicts whole turns before the newest items
+//! while the reader follows the tail. The tail always stays attached to live delivery, so no
+//! newer page is ever missing.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bcode_client::{BcodeClient, ClientConnection, ClientError};
+use bcode_ipc::Event as BcodeEvent;
+use bcode_session_models::{
+    ProjectionWindowAnchor, ProjectionWindowDirection, ProjectionWindowLimits,
+    ProjectionWindowRequest, ProjectionWindowTarget, SessionId, SessionProjectionKind,
+};
+use bcode_session_view::SessionView;
+use bcode_session_view::follow::{load_pending_interactions, permission_views};
+use bcode_session_view::window_ops::WindowOpError;
+use bcode_session_view_models::{
+    ReasoningPresentationPolicy, SessionConnectionViewStatus, SessionViewSnapshot,
+    TranscriptViewItemKind,
+};
+use tokio::sync::mpsc;
+
+/// Projection items the first attachment asks for.
+pub const INITIAL_ITEMS: usize = 48;
+/// Projection items one older page asks for.
+pub const PAGE_ITEMS: usize = 32;
+/// Most projection items one request may return.
+pub const MAX_WINDOW_ITEMS: usize = 256;
+/// How long one event wait lasts before commands are checked.
+const EVENT_POLL: Duration = Duration::from_millis(100);
+/// First delay between reattachment attempts; it doubles up to [`MAX_RECONNECT_DELAY`].
+const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(100);
+/// Longest delay between reattachment attempts.
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
+
+/// What the terminal side asks of a feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedCommand {
+    /// Prepend one page of older history.
+    LoadOlder,
+    /// Evict whole turns so at most about this many items stay resident.
+    Trim {
+        /// Items to keep at the tail.
+        keep: usize,
+    },
+}
+
+/// What a feed reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedUpdate {
+    /// The current authoritative snapshot.
+    Snapshot(Box<SessionViewSnapshot>),
+    /// The composer draft stored with the session at the first attachment.
+    Draft(String),
+    /// An older page finished loading (successfully or not).
+    PageSettled {
+        /// Why it failed, when it did.
+        error: Option<String>,
+    },
+    /// The first attachment failed; the feed stopped.
+    Failed {
+        /// Human-readable failure.
+        message: String,
+    },
+}
+
+/// Starts the daemon again before real work when it went away (daemons are disposable: an idle
+/// daemon stops even while clients are attached).
+pub type Revive =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Receiver of feed updates. Returns `false` once the receiver is gone, which stops the feed.
+pub type FeedSink = Arc<dyn Fn(FeedUpdate) -> bool + Send + Sync>;
+
+/// The request of a window ending at the latest content with at least `items` items.
+#[must_use]
+pub const fn latest_window(items: usize) -> ProjectionWindowRequest {
+    ProjectionWindowRequest {
+        projection: SessionProjectionKind::Transcript,
+        anchor: ProjectionWindowAnchor::Latest,
+        direction: ProjectionWindowDirection::Backward,
+        target: ProjectionWindowTarget {
+            min_items: Some(items),
+            min_estimated_rows: None,
+            min_bytes: None,
+            width_columns: None,
+        },
+        limits: ProjectionWindowLimits {
+            max_items: if items > MAX_WINDOW_ITEMS {
+                items
+            } else {
+                MAX_WINDOW_ITEMS
+            },
+            max_events_scanned: 4_096,
+            max_bytes: 1024 * 1024,
+        },
+    }
+}
+
+/// The request of one page of items before `sequence`.
+#[must_use]
+pub const fn older_page(sequence: u64) -> ProjectionWindowRequest {
+    ProjectionWindowRequest {
+        projection: SessionProjectionKind::Transcript,
+        anchor: ProjectionWindowAnchor::BeforeSequence(sequence),
+        direction: ProjectionWindowDirection::Backward,
+        target: ProjectionWindowTarget {
+            min_items: Some(PAGE_ITEMS),
+            min_estimated_rows: None,
+            min_bytes: None,
+            width_columns: None,
+        },
+        limits: ProjectionWindowLimits {
+            max_items: PAGE_ITEMS * 2,
+            max_events_scanned: bcode_session_view::window_ops::MAX_PAGE_EVENTS,
+            max_bytes: 512 * 1024,
+        },
+    }
+}
+
+/// Follow `session_id` until `sink` reports it is gone or `commands` closes.
+pub async fn run_feed(
+    client: BcodeClient,
+    session_id: SessionId,
+    mut commands: mpsc::UnboundedReceiver<FeedCommand>,
+    sink: FeedSink,
+) {
+    let mut window_items = INITIAL_ITEMS;
+    let Some((mut connection, mut view)) = Box::pin(first_attach(&client, session_id, &sink)).await
+    else {
+        return;
+    };
+    if !emit(&sink, &view) {
+        return;
+    }
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { return };
+                match command {
+                    FeedCommand::LoadOlder => {
+                        let error = load_older(&client, session_id, &mut view, &mut window_items)
+                            .await
+                            .err();
+                        if !emit(&sink, &view) || !sink(FeedUpdate::PageSettled { error }) {
+                            return;
+                        }
+                    }
+                    FeedCommand::Trim { keep } => {
+                        if trim(&mut view, keep) {
+                            window_items = INITIAL_ITEMS;
+                            if !emit(&sink, &view) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            event = tokio::time::timeout(EVENT_POLL, connection.recv_event_without_reconnect()) => {
+                let resync = match event {
+                    Err(_) => false,
+                    Ok(Ok(BcodeEvent::SessionViewResyncRequired { session_id: required })) => {
+                        required == session_id
+                    }
+                    // A failed connection, or a daemon going away: reattach. A daemon that stopped
+                    // while idle stays stopped until real work (a send) starts it again.
+                    Ok(Ok(BcodeEvent::DaemonShutdown { .. }) | Err(_)) => true,
+                    Ok(Ok(event)) => {
+                        if apply(&mut view, session_id, event) && !emit(&sink, &view) {
+                            return;
+                        }
+                        false
+                    }
+                };
+                if resync {
+                    view.set_connection_status(SessionConnectionViewStatus::Reconnecting);
+                    if !emit(&sink, &view) {
+                        return;
+                    }
+                    let Some((next_connection, next_view)) =
+                        reattach(&client, session_id, window_items, &sink).await
+                    else {
+                        return;
+                    };
+                    connection = next_connection;
+                    view = next_view;
+                    if !emit(&sink, &view) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn emit(sink: &FeedSink, view: &SessionView) -> bool {
+    sink(FeedUpdate::Snapshot(Box::new(view.snapshot().clone())))
+}
+
+/// Apply one daemon event; returns whether the view changed.
+fn apply(view: &mut SessionView, session_id: SessionId, event: BcodeEvent) -> bool {
+    match event {
+        BcodeEvent::Session(event) if event.session_id == session_id => {
+            view.apply_window_event(&event);
+            true
+        }
+        BcodeEvent::RuntimeWork(event) if event.session_id == session_id => {
+            view.apply_event(&event);
+            true
+        }
+        BcodeEvent::SessionLive(event) if event.session_id == session_id => {
+            view.apply_live_event(&event);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Attempts at the first attachment before the feed reports failure: a busy daemon (or one
+/// still starting) can miss one request's deadline.
+const FIRST_ATTACH_ATTEMPTS: u32 = 4;
+
+async fn first_attach(
+    client: &BcodeClient,
+    session_id: SessionId,
+    sink: &FeedSink,
+) -> Option<(ClientConnection, SessionView)> {
+    let mut delay = INITIAL_RECONNECT_DELAY;
+    for attempt in 1..=FIRST_ATTACH_ATTEMPTS {
+        match attach(client, session_id, latest_window(INITIAL_ITEMS), true, sink).await {
+            Ok(attached) => return Some(attached),
+            Err(error) if attempt == FIRST_ATTACH_ATTEMPTS => {
+                sink(FeedUpdate::Failed {
+                    message: error.to_string(),
+                });
+            }
+            Err(_) => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 4).min(MAX_RECONNECT_DELAY);
+            }
+        }
+    }
+    None
+}
+
+async fn reattach(
+    client: &BcodeClient,
+    session_id: SessionId,
+    items: usize,
+    sink: &FeedSink,
+) -> Option<(ClientConnection, SessionView)> {
+    let mut delay = INITIAL_RECONNECT_DELAY;
+    loop {
+        if let Ok(attached) = attach(client, session_id, latest_window(items), false, sink).await {
+            return Some(attached);
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+    }
+}
+
+/// Daemon codes for a session an older Bcode wrote: opening it prepares (migrates) it first.
+const MIGRATION_REQUIRED: [&str; 2] = [
+    "session_migration_required",
+    "session_storage_migration_required",
+];
+
+async fn attach(
+    client: &BcodeClient,
+    session_id: SessionId,
+    request: ProjectionWindowRequest,
+    first: bool,
+    sink: &FeedSink,
+) -> Result<(ClientConnection, SessionView), ClientError> {
+    let mut connection = client.connect("bcode-atlas").await?;
+    let attached = match connection
+        .attach_session_projection_window_with_input_history(session_id, request.clone())
+        .await
+    {
+        Err(ClientError::Server { code, .. }) if MIGRATION_REQUIRED.contains(&code.as_str()) => {
+            connection
+                .prepare_session_open_until_terminal(session_id, |_| {})
+                .await?;
+            connection
+                .attach_session_projection_window_with_input_history(session_id, request)
+                .await?
+        }
+        other => other?,
+    };
+    let mut view = SessionView::new();
+    view.replace_history_window(&attached.history);
+    let runtime = attached.runtime_selection;
+    view.set_session_summary(attached.session);
+    view.set_runtime_selection(
+        runtime.provider_plugin_id,
+        runtime.requested_model_id.or(runtime.model_id),
+        runtime.effective_model_id,
+        runtime.reasoning_effort,
+        runtime.reasoning_summary,
+        None,
+    );
+    view.set_agent_id(runtime.agent_id);
+    view.set_account_reference(runtime.account_reference);
+    view.set_reasoning_presentation_policy(ReasoningPresentationPolicy::All);
+    if let Some(window) = attached.projection_window.as_ref() {
+        view.set_history_window_metadata(
+            window.source_range.map(|range| range.start_sequence),
+            window.source_range.map(|range| range.end_sequence),
+            window.has_older,
+            window.has_newer,
+        );
+    }
+    for record in &attached.submissions {
+        view.apply_submission_record(record);
+    }
+    view.set_pending_permissions(permission_views(
+        client.list_permissions().await.unwrap_or_default(),
+        session_id,
+    ));
+    if let Ok(work) = client.list_runtime_work(session_id).await {
+        view.set_runtime_work_snapshots(&work);
+    }
+    view.set_permission_mode(client.session_permission_mode(session_id).await.ok());
+    if let Ok(interactions) = load_pending_interactions(client, session_id, None).await {
+        view.set_pending_interactions(interactions);
+    }
+    view.set_connection_status(SessionConnectionViewStatus::Attached);
+    if first && let Some(draft) = attached.draft.filter(|draft| !draft.is_empty()) {
+        sink(FeedUpdate::Draft(draft));
+    }
+    Ok((connection, view))
+}
+
+/// Prepend one page of older history, or widen the latest window when the resident start
+/// cannot take a page in isolation.
+async fn load_older(
+    client: &BcodeClient,
+    session_id: SessionId,
+    view: &mut SessionView,
+    window_items: &mut usize,
+) -> Result<(), String> {
+    let transcript = &view.snapshot().transcript;
+    if !transcript.has_older_history {
+        return Ok(());
+    }
+    let has_newer = transcript.has_newer_history;
+    let end = transcript.source_end_sequence;
+    // A page splices in only before a turn start: when the window begins inside a turn, evict
+    // that partial turn first; the page before the first whole turn brings it back complete.
+    let first_turn = transcript.items.iter().find_map(|item| {
+        matches!(item.kind, TranscriptViewItemKind::UserMessage { .. })
+            .then_some(item.sequence)
+            .flatten()
+    });
+    if let (Some(first), Some(turn)) = (view.window_first_sequence(), first_turn)
+        && first < turn
+    {
+        let _ = view.evict_before_sequence(turn);
+    }
+    let start = view
+        .window_first_sequence()
+        .or_else(|| view.snapshot().transcript.source_start_sequence);
+    if let Some(start) = start {
+        let mut page = client
+            .session_projection_history_page(session_id, older_page(start))
+            .await
+            .map_err(|error| error.to_string())?;
+        // Events without a canonical sequence (the session's creation record) never enter a
+        // resident window.
+        page.events.retain(|event| event.sequence != 0);
+        match view.prepend_history_page(&page.events) {
+            Ok(_) => {
+                let first = page
+                    .window
+                    .source_range
+                    .map(|range| range.start_sequence)
+                    .or_else(|| view.window_first_sequence());
+                view.set_history_window_metadata(first, end, page.window.has_older, has_newer);
+                *window_items = window_items.saturating_add(page.window.transcript_items.len());
+                return Ok(());
+            }
+            Err(WindowOpError::UnalignedBoundary) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    // The page cannot be spliced in isolation (the window's first turn began inside it, as a
+    // queued submission does): replace the window with a latest one a page wider. Window sizes
+    // count projection items, not view items.
+    let wider = window_items.saturating_add(PAGE_ITEMS);
+    let page = client
+        .session_projection_history_page(session_id, latest_window(wider))
+        .await
+        .map_err(|error| error.to_string())?;
+    view.replace_history_window(&page.events);
+    view.set_history_window_metadata(
+        page.window.source_range.map(|range| range.start_sequence),
+        page.window.source_range.map(|range| range.end_sequence),
+        page.window.has_older,
+        page.window.has_newer,
+    );
+    *window_items = wider;
+    Ok(())
+}
+
+/// Evict whole turns before the newest `keep` items; returns whether anything was evicted.
+fn trim(view: &mut SessionView, keep: usize) -> bool {
+    let transcript = &view.snapshot().transcript;
+    let count = transcript.items.len();
+    if count <= keep {
+        return false;
+    }
+    let Some(sequence) = transcript.items[count - keep..]
+        .iter()
+        .find_map(|item| item.sequence)
+    else {
+        return false;
+    };
+    let end = transcript.source_end_sequence;
+    let has_newer = transcript.has_newer_history;
+    let changes = view.evict_before_sequence(sequence);
+    if changes.changes.is_empty() {
+        return false;
+    }
+    let first = view.window_first_sequence();
+    view.set_history_window_metadata(first, end, true, has_newer);
+    true
+}

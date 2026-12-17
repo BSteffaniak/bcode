@@ -1704,6 +1704,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_atlas_tui"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_client",
+ "bcode_config",
+ "bcode_daemon_lifecycle",
+ "bcode_ipc",
+ "bcode_keymap",
+ "bcode_plugin_sdk",
+ "bcode_session_models",
+ "bcode_session_view",
+ "bcode_session_view_models",
+ "bmux_keyboard",
+ "bmux_markdown",
+ "bmux_text_edit",
+ "bmux_tui",
+ "bmux_tui_components",
+ "bmux_tui_runtime",
+ "clap",
+ "serde_json",
+ "switchy_async",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "bcode_auth_broker_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [

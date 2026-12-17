@@ -173,6 +173,7 @@ members = [
     "packages/workflow-ui/client",
     "packages/workflow-ui/models",
     "packages/workflow-ui/standalone",
+    "packages/atlas-tui",
     "packages/worktree",
     "packages/worktree/models",
     "packages/router/api/models",

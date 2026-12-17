@@ -1,0 +1,264 @@
+//! Launching Atlas: its command line, the daemon it attaches to, and the session it opens.
+//!
+//! `bcode-atlas` is its own executable, so its artifact identity names no daemon. It attaches to
+//! the daemon of the installed Bcode executable (`--bcode`, else `BCODE_BIN`, else `bcode` on
+//! `PATH`), verified for this process's resolved state location and configuration directory
+//! through the client's installed-Bcode targeting. A missing daemon is started with that
+//! executable's own lifecycle command, given the same explicit state location, so both
+//! processes resolve the same state and the client connects only to a daemon serving it.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use bcode_client::{BcodeClient, InstalledBcodeError, InstalledDaemonStart};
+use bcode_config::{StateLocationGuard, StateLocationSelection};
+use bcode_session_models::SessionId;
+use clap::Parser;
+
+/// Longest wait for a started daemon to answer.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pause between attempts to reach a starting daemon.
+const START_POLL: Duration = Duration::from_millis(150);
+
+/// Atlas: Bcode on a zoomable plane.
+#[derive(Debug, Clone, Parser)]
+#[command(name = "bcode-atlas", version, about)]
+pub struct AtlasArgs {
+    /// Session to open; without one, a new session starts in the current directory.
+    #[arg(value_name = "SESSION")]
+    pub session: Option<String>,
+    /// Run as if started in this directory.
+    #[arg(short = 'C', long = "path", value_name = "DIR")]
+    pub path: Option<PathBuf>,
+    /// The Bcode executable whose daemon Atlas attaches to. Takes precedence over `BCODE_BIN`.
+    #[arg(long, value_name = "PATH")]
+    pub bcode: Option<PathBuf>,
+    /// Use an explicit absolute durable state root.
+    #[arg(
+        long = "state-root",
+        value_name = "DIR",
+        conflicts_with = "state_profile"
+    )]
+    pub state_root: Option<PathBuf>,
+    /// Select a named `[state.profile.<name>]` durable state location.
+    #[arg(long = "state-profile", value_name = "PROFILE")]
+    pub state_profile: Option<String>,
+}
+
+/// Why Atlas could not start.
+#[derive(Debug)]
+pub enum LaunchError {
+    /// Arguments are invalid.
+    Usage(String),
+    /// The daemon could not be reached or started.
+    Daemon(String),
+    /// The session could not be opened or created.
+    Session(String),
+    /// Terminal or runtime I/O failed.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Usage(message) | Self::Daemon(message) | Self::Session(message) => {
+                formatter.write_str(message)
+            }
+            Self::Io(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+impl From<std::io::Error> for LaunchError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// The resolved state location this process uses, kept for its lifetime.
+pub struct StateSelection {
+    /// The explicit root passed on to a daemon Atlas starts, when one was selected.
+    pub root: Option<PathBuf>,
+    _guard: Option<StateLocationGuard>,
+}
+
+/// Resolve `--state-root` / `--state-profile` as Bcode does and make it this process's state
+/// location.
+///
+/// # Errors
+/// * The selected location is relative, undeclared, missing or unwritable.
+pub fn select_state(args: &AtlasArgs) -> Result<StateSelection, LaunchError> {
+    let selection = StateLocationSelection {
+        root: args.state_root.clone(),
+        profile: args.state_profile.clone(),
+    };
+    if selection.is_empty() {
+        return Ok(StateSelection {
+            root: None,
+            _guard: None,
+        });
+    }
+    let config =
+        bcode_config::load_config().map_err(|error| LaunchError::Usage(error.to_string()))?;
+    let resolved = bcode_config::resolve_state_location_set(&config.state, &selection)
+        .map_err(|error| LaunchError::Usage(error.to_string()))?;
+    let root = resolved.primary().root().to_path_buf();
+    let guard = bcode_config::push_process_state_location(resolved.primary());
+    Ok(StateSelection {
+        root: Some(root),
+        _guard: Some(guard),
+    })
+}
+
+/// The Bcode executable Atlas attaches through.
+///
+/// # Errors
+/// * No executable is named and none is on `PATH`.
+pub fn bcode_executable(args: &AtlasArgs) -> Result<PathBuf, LaunchError> {
+    args.bcode
+        .clone()
+        .or_else(bcode_client::installed_bcode_executable)
+        .ok_or_else(|| {
+            LaunchError::Daemon(
+                "no Bcode executable: pass --bcode, set BCODE_BIN, or put bcode on PATH".to_owned(),
+            )
+        })
+}
+
+/// A client of the daemon `executable` serves for this process's state, starting it with
+/// `state_root` when none runs.
+///
+/// # Errors
+/// * The executable or its daemon cannot be verified, or the daemon does not start.
+pub async fn connect(
+    executable: &Path,
+    state_root: Option<&Path>,
+) -> Result<BcodeClient, LaunchError> {
+    match verified(executable).await {
+        Ok(installed) => return Ok(installed.into_client()),
+        Err(InstalledBcodeError::NotRunning) => {}
+        Err(error) => return Err(LaunchError::Daemon(error.to_string())),
+    }
+    start_daemon(executable, state_root).await?;
+    let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+    loop {
+        match verified(executable).await {
+            Ok(installed) => return Ok(installed.into_client()),
+            Err(InstalledBcodeError::NotRunning) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(START_POLL).await;
+            }
+            Err(error) => return Err(LaunchError::Daemon(error.to_string())),
+        }
+    }
+}
+
+/// Attempts at verifying the executable's identity, which a bounded probe of the executable
+/// answers; a large unoptimized build on a busy machine can miss one probe's deadline.
+const IDENTITY_ATTEMPTS: usize = 3;
+
+/// The verified installed Bcode at `executable`, attaching only to a running daemon.
+async fn verified(executable: &Path) -> Result<bcode_client::InstalledBcode, InstalledBcodeError> {
+    let mut attempt = 1;
+    loop {
+        match BcodeClient::for_bcode_executable(executable, InstalledDaemonStart::Never).await {
+            Err(InstalledBcodeError::Unverified {
+                error: bcode_daemon_lifecycle::DaemonTargetError::IdentityUnavailable,
+                ..
+            }) if attempt < IDENTITY_ATTEMPTS => attempt += 1,
+            result => return result,
+        }
+    }
+}
+
+/// Start `executable`'s daemon for `state_root` with its own lifecycle command.
+///
+/// # Errors
+/// * The command cannot run, fails, or does not finish in time.
+pub async fn start_daemon(executable: &Path, state_root: Option<&Path>) -> Result<(), LaunchError> {
+    let mut command = tokio::process::Command::new(executable);
+    if let Some(root) = state_root {
+        command.arg("--state-root").arg(root);
+    }
+    let output = command
+        .args(["server", "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(START_TIMEOUT, output)
+        .await
+        .map_err(|_| LaunchError::Daemon("Bcode did not start in time".to_owned()))?
+        .map_err(|error| {
+            LaunchError::Daemon(format!("could not run {}: {error}", executable.display()))
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let message = String::from_utf8_lossy(&output.stderr);
+    Err(LaunchError::Daemon(format!(
+        "Bcode could not be started: {}",
+        message.trim()
+    )))
+}
+
+/// The session to open: `requested`, else a new one in the current directory.
+///
+/// # Errors
+/// * `requested` is not a session id, or creating a session fails.
+pub async fn session(
+    client: &BcodeClient,
+    requested: Option<&str>,
+) -> Result<SessionId, LaunchError> {
+    if let Some(requested) = requested {
+        return requested
+            .parse::<SessionId>()
+            .map_err(|_| LaunchError::Usage(format!("not a session id: {requested}")));
+    }
+    let cwd = std::env::current_dir()?;
+    client
+        .create_session_in_working_directory(None, cwd)
+        .await
+        .map(|summary| summary.id)
+        .map_err(|error| LaunchError::Session(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_match_bcodes_state_options() {
+        let args = AtlasArgs::try_parse_from([
+            "bcode-atlas",
+            "--state-root",
+            "/tmp/state",
+            "--bcode",
+            "/opt/bcode",
+            "abc",
+        ])
+        .expect("parses");
+        assert_eq!(args.state_root, Some(PathBuf::from("/tmp/state")));
+        assert_eq!(args.session.as_deref(), Some("abc"));
+        assert!(
+            AtlasArgs::try_parse_from([
+                "bcode-atlas",
+                "--state-root",
+                "/a",
+                "--state-profile",
+                "b"
+            ])
+            .is_err(),
+            "a root and a profile conflict, as in bcode"
+        );
+        assert!(
+            AtlasArgs::try_parse_from(["bcode-atlas"])
+                .expect("parses")
+                .session
+                .is_none()
+        );
+    }
+}

@@ -1,0 +1,664 @@
+//! Session panels: the presentation state of one session on the plane, keyed by [`PanelId`].
+//!
+//! A panel holds the latest shared snapshot of its session and Atlas's ephemeral presentation
+//! state (scroll, expansions, composer text, the dock's focus). Canonical state stays with the
+//! session layers: a panel only turns input into [`SessionViewAction`]s and feed commands.
+
+use std::cell::RefCell;
+
+use bcode_plugin_sdk::interaction::PluginInteractionAdapterCapability;
+use bcode_session_models::{SessionId, SubmissionId, TurnExecutionOptions};
+use bcode_session_view_models::{
+    InteractionViewState, InteractionViewSummary, PermissionView, PromptPlacementView,
+    SessionViewAction, SessionViewSnapshot, ToolInvocationViewStatus, TranscriptViewItemKind,
+};
+use bmux_keyboard::KeyStroke;
+use bmux_text_edit::TextEditBuffer;
+use bmux_tui::event::Event;
+use bmux_tui_components::text_input::{
+    TextInputControl, TextInputOutcome, TextInputPolicy, TextInputState,
+};
+
+use crate::bands::live::transcript::TranscriptUi;
+use crate::feed::FeedCommand;
+use crate::interaction::{self, Answer, Prompt};
+use crate::keymap::{Action, AtlasKeymap, DOCK_SCOPE, PANEL_SCOPE};
+
+/// Resident transcript items kept while following the tail; older ones are evicted.
+pub const RESIDENT_ITEMS: usize = 400;
+
+/// Stable identity of a session panel on the plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PanelId(pub u64);
+
+/// Where the keyboard goes inside a panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Focus {
+    /// The composer.
+    #[default]
+    Composer,
+    /// The dock's pending permission or question.
+    Dock,
+}
+
+/// What the dock currently asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pending<'a> {
+    /// A permission request.
+    Permission(&'a PermissionView),
+    /// A question or other interaction.
+    Interaction(&'a InteractionViewSummary),
+}
+
+/// A daemon action a panel asks the client runtime to run.
+#[derive(Debug, Clone)]
+pub struct Dispatch {
+    /// The renderer-neutral action.
+    pub action: SessionViewAction,
+    /// The interaction adapter to declare while running it.
+    pub adapter: Option<PluginInteractionAdapterCapability>,
+    /// What the user asked for, for status and errors.
+    pub label: &'static str,
+}
+
+/// What handling input asks of the host.
+#[derive(Debug, Clone)]
+pub enum Effect {
+    /// Run a daemon action.
+    Dispatch(Box<Dispatch>),
+    /// Command the panel's feed.
+    Feed(FeedCommand),
+    /// Leave Atlas.
+    Quit,
+}
+
+/// The result of one input.
+#[derive(Debug, Default)]
+pub struct Handled {
+    /// The input was consumed.
+    pub consumed: bool,
+    /// The panel must be drawn again.
+    pub redraw: bool,
+    /// Work for the host.
+    pub effects: Vec<Effect>,
+}
+
+impl Handled {
+    const fn redraw() -> Self {
+        Self {
+            consumed: true,
+            redraw: true,
+            effects: Vec::new(),
+        }
+    }
+
+    fn effect(effect: Effect) -> Self {
+        Self {
+            consumed: true,
+            redraw: true,
+            effects: vec![effect],
+        }
+    }
+}
+
+/// One session on the plane.
+#[derive(Debug)]
+pub struct SessionPanel {
+    /// Panel identity.
+    pub id: PanelId,
+    /// The followed session.
+    pub session_id: SessionId,
+    /// The latest snapshot, once the feed delivered one.
+    pub snapshot: Option<Box<SessionViewSnapshot>>,
+    /// Transcript presentation state.
+    pub transcript: TranscriptUi,
+    /// The composer's text and cursor.
+    pub composer: RefCell<TextInputState>,
+    /// The composer's behaviour.
+    pub composer_policy: TextInputPolicy,
+    /// Keyboard focus inside the panel.
+    pub focus: Focus,
+    /// The answer in progress to the pending question, keyed by interaction.
+    pub answer: Option<(String, Answer)>,
+    /// The composer is typing an answer to the pending question.
+    pub typing_answer: bool,
+    /// The latest action error or notice.
+    pub notice: Option<String>,
+    /// An older page is loading.
+    pub paging: bool,
+    /// The last older page failed or brought nothing; no page is asked for again until the
+    /// reader scrolls up.
+    pub paging_failed: bool,
+    /// Resident items when the loading page was asked for.
+    pub paging_baseline: usize,
+    /// Text of the last submission, restored when it fails.
+    pub last_submitted: Option<String>,
+    /// The feed could not attach.
+    pub failed: Option<String>,
+}
+
+impl SessionPanel {
+    /// An empty panel for `session_id`.
+    #[must_use]
+    pub fn new(id: PanelId, session_id: SessionId) -> Self {
+        let mut policy = TextInputPolicy::chat_composer();
+        policy.viewport.max_rows = Some(8);
+        Self {
+            id,
+            session_id,
+            snapshot: None,
+            transcript: TranscriptUi::default(),
+            composer: RefCell::new(TextInputState::new(TextEditBuffer::new())),
+            composer_policy: policy,
+            focus: Focus::Composer,
+            answer: None,
+            typing_answer: false,
+            notice: None,
+            paging: false,
+            paging_failed: false,
+            paging_baseline: 0,
+            last_submitted: None,
+            failed: None,
+        }
+    }
+
+    /// Replace the snapshot; returns feed commands it calls for (trimming while following).
+    pub fn apply_snapshot(&mut self, snapshot: Box<SessionViewSnapshot>) -> Vec<Effect> {
+        let resident: std::collections::BTreeSet<&str> = snapshot
+            .transcript
+            .items
+            .iter()
+            .map(|item| item.id.get())
+            .collect();
+        self.transcript.retain(&resident);
+        let count = snapshot.transcript.items.len();
+        self.snapshot = Some(snapshot);
+        if self.answer.as_ref().is_some_and(|(id, _)| {
+            !matches!(self.pending(), Some(Pending::Interaction(i)) if i.interaction_id == *id)
+        }) {
+            self.answer = None;
+            self.typing_answer = false;
+        }
+        if self.pending().is_none() {
+            self.focus = Focus::Composer;
+        } else if self.composer.borrow().buffer().is_empty() && !self.typing_answer {
+            self.focus = Focus::Dock;
+        }
+        let mut effects = Vec::new();
+        if count > RESIDENT_ITEMS + RESIDENT_ITEMS / 2 && self.transcript.following() {
+            effects.push(Effect::Feed(FeedCommand::Trim {
+                keep: RESIDENT_ITEMS,
+            }));
+        }
+        effects
+    }
+
+    /// The composer text.
+    #[must_use]
+    pub fn composer_text(&self) -> String {
+        self.composer.borrow().buffer().text().to_owned()
+    }
+
+    /// Replace the composer text.
+    pub fn set_composer_text(&mut self, text: &str) {
+        *self.composer.get_mut() = TextInputState::new(TextEditBuffer::from_text(text));
+    }
+
+    /// Whether a turn is running.
+    #[must_use]
+    pub fn turn_running(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.runtime.active_turn_id.is_some())
+    }
+
+    /// Whether any resident tool call is still running.
+    #[must_use]
+    pub fn tools_running(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.transcript.items.iter().any(|item| {
+                matches!(&item.kind, TranscriptViewItemKind::ToolInvocation { tool }
+                    if matches!(tool.status, ToolInvocationViewStatus::Running | ToolInvocationViewStatus::Requested))
+            })
+        })
+    }
+
+    /// The pending permission request or interaction the dock shows: permissions first.
+    #[must_use]
+    pub fn pending(&self) -> Option<Pending<'_>> {
+        let snapshot = self.snapshot.as_ref()?;
+        if let Some(permission) = snapshot
+            .permissions
+            .iter()
+            .find(|permission| !permission.resolved)
+        {
+            return Some(Pending::Permission(permission));
+        }
+        snapshot
+            .interactions
+            .iter()
+            .find(|interaction| {
+                !interaction.resolved
+                    && matches!(
+                        interaction.state,
+                        InteractionViewState::Pending
+                            | InteractionViewState::ValidationError
+                            | InteractionViewState::ActionError
+                    )
+            })
+            .map(Pending::Interaction)
+    }
+
+    /// The prompt of the pending interaction and the answer in progress.
+    pub fn question(&mut self) -> Option<(String, Prompt, &mut Answer)> {
+        let Some(Pending::Interaction(interaction)) = self.pending() else {
+            return None;
+        };
+        let id = interaction.interaction_id.clone();
+        let prompt = Prompt::of(interaction);
+        let questions: &[interaction::Question] = match &prompt {
+            Prompt::Questions(questions) => questions,
+            Prompt::Generic { .. } => &[],
+        };
+        if self
+            .answer
+            .as_ref()
+            .is_none_or(|(answering, _)| *answering != id)
+        {
+            self.answer = None;
+        }
+        let (_, answer) = self
+            .answer
+            .get_or_insert_with(|| (id.clone(), Answer::new(questions)));
+        Some((id, prompt, answer))
+    }
+
+    /// The keymap scope the keyboard is in.
+    #[must_use]
+    pub fn scope(&self) -> &'static str {
+        if self.focus == Focus::Dock && self.pending().is_some() {
+            DOCK_SCOPE
+        } else {
+            PANEL_SCOPE
+        }
+    }
+
+    /// Handle one key or paste.
+    pub fn handle_input(
+        &mut self,
+        event: &Event,
+        keymap: &AtlasKeymap,
+        viewport_rows: u64,
+    ) -> Handled {
+        if let Event::Key(stroke) = event
+            && let Some(action) = keymap.action(self.scope(), *stroke)
+        {
+            return self.run(action, viewport_rows);
+        }
+        if self.scope() == DOCK_SCOPE {
+            return self.dock_key(event);
+        }
+        self.compose(event)
+    }
+
+    fn dock_key(&mut self, event: &Event) -> Handled {
+        let Event::Key(KeyStroke {
+            key: bmux_keyboard::KeyCode::Char(digit @ '1'..='9'),
+            ..
+        }) = event
+        else {
+            // Other keys are not the dock's: they type into the composer.
+            self.focus = Focus::Composer;
+            return self.compose(event);
+        };
+        let index = (*digit as usize) - ('1' as usize);
+        if let Some((_, Prompt::Questions(questions), answer)) = self.question() {
+            answer.choose(&questions, index);
+            return Handled::redraw();
+        }
+        Handled::default()
+    }
+
+    fn compose(&mut self, event: &Event) -> Handled {
+        let control = TextInputControl::new(&self.composer_policy);
+        let outcome = control.handle_event(self.composer.get_mut(), event);
+        match outcome {
+            TextInputOutcome::Ignored => Handled::default(),
+            TextInputOutcome::Submitted => self.submit(),
+            TextInputOutcome::Edited
+            | TextInputOutcome::Redraw
+            | TextInputOutcome::EdgeUp
+            | TextInputOutcome::EdgeDown => Handled::redraw(),
+        }
+    }
+
+    /// Send the composer: an answer to the pending question when typing one, else a message
+    /// (steering the running turn when one runs).
+    pub fn submit(&mut self) -> Handled {
+        let text = self.composer_text();
+        if text.trim().is_empty() {
+            return Handled::redraw();
+        }
+        if self.typing_answer {
+            let Some((id, prompt, answer)) = self.question() else {
+                self.typing_answer = false;
+                return Handled::redraw();
+            };
+            let resolution = match &prompt {
+                Prompt::Questions(questions) => {
+                    let question = answer.question;
+                    answer.custom[question] = Some(text);
+                    interaction::answered(questions, answer)
+                }
+                Prompt::Generic { .. } => interaction::generic_response(&text),
+            };
+            self.set_composer_text("");
+            self.typing_answer = false;
+            return self.resolve_interaction(id, resolution);
+        }
+        let placement = if self.turn_running() {
+            PromptPlacementView::Steering
+        } else {
+            PromptPlacementView::FollowUp
+        };
+        self.set_composer_text("");
+        self.last_submitted = Some(text.clone());
+        self.notice = None;
+        Handled::effect(Effect::Dispatch(Box::new(Dispatch {
+            action: SessionViewAction::SubmitMessage {
+                submission_id: SubmissionId(uuid::Uuid::new_v4().to_string()),
+                session_id: Some(self.session_id),
+                launch_working_directory: None,
+                text,
+                placement,
+                execution: Box::new(TurnExecutionOptions::default()),
+            },
+            adapter: None,
+            label: "send",
+        })))
+    }
+
+    fn resolve_interaction(
+        &mut self,
+        interaction_id: String,
+        resolution: bcode_session_models::ToolExchangeResolution,
+    ) -> Handled {
+        let adapter = match self.pending() {
+            Some(Pending::Interaction(interaction)) => interaction::adapter_for(interaction),
+            _ => None,
+        };
+        self.answer = None;
+        self.focus = Focus::Composer;
+        Handled::effect(Effect::Dispatch(Box::new(Dispatch {
+            action: SessionViewAction::ResolveExchange {
+                interaction_id,
+                resolution,
+            },
+            adapter,
+            label: "answer",
+        })))
+    }
+
+    fn resolve_permission(&self, approved: bool, remember: bool) -> Handled {
+        let Some(Pending::Permission(permission)) = self.pending() else {
+            return Handled::default();
+        };
+        if remember && !permission.can_remember && permission.remember_options.is_empty() {
+            return Handled::default();
+        }
+        Handled::effect(Effect::Dispatch(Box::new(Dispatch {
+            action: SessionViewAction::ResolvePermission {
+                permission_id: permission.permission_id.clone(),
+                approved,
+                remember,
+                remember_scope: if remember {
+                    permission
+                        .remember_options
+                        .first()
+                        .map(|option| option.scope)
+                } else {
+                    None
+                },
+            },
+            adapter: None,
+            label: if approved { "approve" } else { "deny" },
+        })))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run(&mut self, action: Action, viewport_rows: u64) -> Handled {
+        let page = i64::try_from(viewport_rows.saturating_sub(2).max(1)).unwrap_or(i64::MAX);
+        match action {
+            Action::Quit => Handled::effect(Effect::Quit),
+            Action::Interrupt => {
+                if !self.composer.borrow().buffer().is_empty() {
+                    self.set_composer_text("");
+                    self.typing_answer = false;
+                    return Handled::redraw();
+                }
+                if self.turn_running() {
+                    return Handled::effect(Effect::Dispatch(Box::new(Dispatch {
+                        action: SessionViewAction::CancelTurn {
+                            session_id: self.session_id,
+                            clear_queue: false,
+                        },
+                        adapter: None,
+                        label: "cancel",
+                    })));
+                }
+                Handled::default()
+            }
+            Action::Newline => {
+                let policy = self.composer_policy;
+                let state = self.composer.get_mut();
+                state.buffer_mut().insert_newline();
+                state.sync_scroll_to_cursor(&policy);
+                Handled::redraw()
+            }
+            Action::PageUp => {
+                self.paging_failed = false;
+                self.transcript
+                    .list
+                    .get_mut()
+                    .scroll_by(-page, viewport_rows);
+                Handled::redraw()
+            }
+            Action::PageDown => {
+                self.transcript
+                    .list
+                    .get_mut()
+                    .scroll_by(page, viewport_rows);
+                Handled::redraw()
+            }
+            Action::Top => {
+                self.paging_failed = false;
+                self.transcript.list.get_mut().scroll_to_top();
+                Handled::redraw()
+            }
+            Action::Bottom => {
+                self.transcript
+                    .list
+                    .get_mut()
+                    .scroll_to_bottom(viewport_rows);
+                Handled::redraw()
+            }
+            Action::ToggleTools => {
+                self.toggle_tools();
+                Handled::redraw()
+            }
+            Action::SwitchFocus => {
+                if self.pending().is_some() {
+                    self.focus = match self.focus {
+                        Focus::Composer => Focus::Dock,
+                        Focus::Dock => Focus::Composer,
+                    };
+                    self.typing_answer = false;
+                    return Handled::redraw();
+                }
+                Handled::default()
+            }
+            Action::Approve => self.resolve_permission(true, false),
+            Action::ApproveAlways => self.resolve_permission(true, true),
+            Action::Deny => {
+                if matches!(self.pending(), Some(Pending::Permission(_))) {
+                    self.resolve_permission(false, false)
+                } else {
+                    Handled::default()
+                }
+            }
+            Action::ChoicePrevious | Action::ChoiceNext | Action::ChoiceToggle => {
+                if let Some((_, Prompt::Questions(questions), answer)) = self.question() {
+                    let count = questions
+                        .get(answer.question)
+                        .map_or(0, |question| question.choices.len());
+                    match action {
+                        Action::ChoicePrevious => answer.cursor = answer.cursor.saturating_sub(1),
+                        Action::ChoiceNext => {
+                            answer.cursor = (answer.cursor + 1).min(count.saturating_sub(1));
+                        }
+                        _ => {
+                            let cursor = answer.cursor;
+                            answer.choose(&questions, cursor);
+                        }
+                    }
+                    return Handled::redraw();
+                }
+                Handled::default()
+            }
+            Action::Submit => self.submit_answer(),
+            Action::Dismiss => {
+                let Some((id, prompt, _)) = self.question() else {
+                    return Handled::default();
+                };
+                let resolution = match prompt {
+                    Prompt::Questions(_) => interaction::dismissed(),
+                    Prompt::Generic { .. } => {
+                        bcode_session_models::ToolExchangeResolution::Cancelled
+                    }
+                };
+                self.resolve_interaction(id, resolution)
+            }
+            Action::TypeAnswer => {
+                if matches!(self.pending(), Some(Pending::Interaction(_))) {
+                    self.typing_answer = true;
+                    self.focus = Focus::Composer;
+                    return Handled::redraw();
+                }
+                Handled::default()
+            }
+        }
+    }
+
+    fn submit_answer(&mut self) -> Handled {
+        let Some((id, prompt, answer)) = self.question() else {
+            return Handled::default();
+        };
+        match prompt {
+            Prompt::Questions(questions) => {
+                let current = answer.question;
+                if answer.selected[current].is_empty() && answer.custom[current].is_none() {
+                    let cursor = answer.cursor;
+                    answer.choose(&questions, cursor);
+                }
+                if current + 1 < questions.len() {
+                    answer.question += 1;
+                    answer.cursor = 0;
+                    return Handled::redraw();
+                }
+                if !answer.complete() {
+                    return Handled::redraw();
+                }
+                let resolution = interaction::answered(&questions, answer);
+                self.resolve_interaction(id, resolution)
+            }
+            Prompt::Generic { .. } => {
+                self.typing_answer = true;
+                self.focus = Focus::Composer;
+                Handled::redraw()
+            }
+        }
+    }
+
+    fn toggle_tools(&mut self) {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let tools: Vec<String> = snapshot
+            .transcript
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    TranscriptViewItemKind::ToolInvocation { .. }
+                        | TranscriptViewItemKind::ToolRequest { .. }
+                )
+            })
+            .map(|item| item.id.get().to_owned())
+            .collect();
+        let expand = tools
+            .iter()
+            .any(|key| !self.transcript.toggled.contains(key));
+        for key in tools {
+            if self.transcript.toggled.contains(&key) != expand {
+                self.transcript.toggle(&key);
+            }
+        }
+    }
+
+    /// Ask for an older page when the reader nears the top of the loaded history.
+    pub fn wants_older(&mut self) -> Option<Effect> {
+        let has_older = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.transcript.has_older_history);
+        if !has_older || self.paging || self.paging_failed {
+            return None;
+        }
+        let resolved = self.transcript.list.borrow().resolved()?;
+        if resolved.top_offset < resolved.viewport_height {
+            self.paging = true;
+            self.paging_baseline = self
+                .snapshot
+                .as_ref()
+                .map_or(0, |snapshot| snapshot.transcript.items.len());
+            return Some(Effect::Feed(FeedCommand::LoadOlder));
+        }
+        None
+    }
+
+    /// An older page settled.
+    pub fn page_settled(&mut self, error: Option<String>) {
+        self.paging = false;
+        let resident = self
+            .snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.transcript.items.len());
+        // A page that brought nothing would be asked for again at once: stop until the reader
+        // scrolls up.
+        self.paging_failed = error.is_some() || resident <= self.paging_baseline;
+        if let Some(error) = error {
+            self.notice = Some(format!("older history: {error}"));
+        }
+    }
+
+    /// An action finished.
+    pub fn action_settled(&mut self, label: &'static str, error: Option<String>) {
+        match error {
+            Some(error) => {
+                if label == "send"
+                    && let Some(text) = self.last_submitted.take()
+                    && self.composer.borrow().buffer().is_empty()
+                {
+                    self.set_composer_text(&text);
+                }
+                self.notice = Some(format!("{label} failed: {error}"));
+            }
+            None => {
+                if label == "send" {
+                    self.last_submitted = None;
+                }
+            }
+        }
+    }
+}

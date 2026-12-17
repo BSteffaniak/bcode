@@ -1,0 +1,86 @@
+area 0,0 60x20
+[text]
+  0|› Show me a greeting in Rust                               ┃|
+  1|                                                           ┃|
+  2|● Here is one:                                             ┃|
+  3|                                                           ┃|
+  4|  ┌─ rust                                                  ┃|
+  5|  │ fn main() {                                            ┃|
+  6|  │     println!("hi");                                    ┃|
+  7|  │ }                                                      ┃|
+  8|  └─                                                       ┃|
+  9|                                                           ┃|
+ 10|⏺ shell cargo run  done                                    ┃|
+ 11|                                                           ┃|
+ 12|                                                           ┃|
+ 13|                                                           ┃|
+ 14|                                                           ┃|
+ 15|                                                           ┃|
+ 16|                                                           ┃|
+ 17|────────────────────────────────────────────────────────────|
+ 18|● idle                                                      |
+ 19|› Message (Enter sends, Shift+Enter or Ctrl+J adds a line)  |
+[styles]
+ s0 fg=cyan bg=default mod=bold
+ s1 bg=default
+ s2 fg=bright-cyan bg=default
+ s3 plain
+ s4 fg=magenta bg=default mod=bold
+ s5 bg=default mod=bold
+ s6 fg=bright-black bg=default
+ s7 fg=#569cd6 bg=default
+ s8 fg=#d4d4d4 bg=default
+ s9 fg=#dcdcaa bg=default
+ s10 fg=#ce9178 bg=default
+ s11 fg=green bg=default
+ s12 fg=blue bg=default
+[style-runs]
+  0 s0*2 s1*57 s2*1
+  1 s3*59 s2*1
+  2 s4*2 s1*8 s5*3 s1*1 s3*45 s2*1
+  3 s3*59 s2*1
+  4 s3*2 s6*7 s3*50 s2*1
+  5 s3*2 s6*2 s7*2 s8*1 s9*4 s8*4 s3*44 s2*1
+  6 s3*2 s6*2 s8*13 s10*4 s8*2 s3*36 s2*1
+  7 s3*2 s6*2 s8*1 s3*54 s2*1
+  8 s3*2 s6*2 s3*55 s2*1
+  9 s3*59 s2*1
+ 10 s11*2 s12*5 s1*10 s11*6 s1*36 s2*1
+ 11 s3*59 s2*1
+ 12 s3*59 s2*1
+ 13 s3*59 s2*1
+ 14 s3*59 s2*1
+ 15 s3*59 s2*1
+ 16 s3*59 s2*1
+ 17 s6*60
+ 18 s11*2 s6*4 s1*54
+ 19 s0*2 s6*58
+[frame]
+ cursor=2,19 visible
+ focus-scope=none
+ images-declared=false
+ clock=none
+[hits]
+ "atlas.plane.canvas" 0,0 60x20 layer=0 role=drag-handle pointer=Grab flags=vp--e tab=0
+ "atlas.plane.item.1" 0,0 60x20 layer=0 role=action pointer=auto flags=vp--e tab=0
+ "atlas.transcript" 0,0 59x17 layer=0 role=scroll pointer=auto flags=vp-fe tab=0
+ "atlas.transcript.item.u1" 0,0 59x1 layer=0 role=list-item pointer=auto flags=vp--e tab=0
+ "atlas.transcript.item.u1" 0,0 59x1 layer=0 role=action pointer=auto flags=v--fe tab=0
+ "atlas.transcript.item.a1" 0,2 59x7 layer=0 role=list-item pointer=auto flags=vp--e tab=0
+ "atlas.transcript.item.a1" 0,2 59x7 layer=0 role=action pointer=auto flags=v--fe tab=0
+ "atlas.toggle.t1" 0,10 59x1 layer=0 role=action pointer=auto flags=vp--e tab=0
+ "atlas.transcript.item.t1" 0,10 59x1 layer=0 role=list-item pointer=auto flags=vp--e tab=0
+ "atlas.transcript.item.t1" 0,10 59x1 layer=0 role=action pointer=auto flags=v--fe tab=0
+ "atlas.composer" 2,19 58x1 layer=0 role=text-input pointer=auto flags=vphfe tab=0
+[semantics]
+ "atlas.transcript" 0,0 59x17 role="list"
+ "atlas.transcript.item.u1" 0,0 59x1 role="list-item"
+ "atlas.transcript.item.a1" 0,2 59x7 role="list-item"
+ "atlas.transcript.item.t1" 0,10 59x1 role="list-item"
+ "atlas.composer" 2,19 58x1 role="text-input"
+[damage]
+ 0,0 59x1
+ 0,2 59x7
+ 0,10 59x1
+ 0,0 60x17
+ 2,19 58x1
