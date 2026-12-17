@@ -3062,15 +3062,25 @@ fn daemon_log_path() -> PathBuf {
 /// Configuration, state roots, and invocation-time secret resolution come from
 /// [`bcode_plugin_config::resolve_plugin_configs`]; activation authority is granted
 /// when the daemon loads its host (see [`bcode_plugin_config::load_plugin_runtime_host`]).
+///
+/// Each plugin also gets its durable state root, `<state-root>/plugins/<plugin-id>`, the same
+/// root the managed-harness configuration views give it, so a plugin's own services (such as the
+/// harness plugin's tools reading its native registrations) see the state it persisted there.
 fn resolve_plugin_configs(
     config: &bcode_config::BcodeConfig,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
 ) -> std::collections::BTreeMap<String, bcode_plugin::ResolvedPluginConfig> {
-    bcode_plugin_config::resolve_plugin_configs(
+    let mut configs = bcode_plugin_config::resolve_plugin_configs(
         config,
         static_plugins,
         &managed_plugin_state_base(),
-    )
+    );
+    let durable_base = bcode_config::default_state_dir().join("plugins");
+    for (id, resolved) in &mut configs {
+        resolved.durable_state_root =
+            Some(bcode_plugin_config::plugin_state_root(&durable_base, id));
+    }
+    configs
 }
 
 /// Where this daemon's plugins keep state.
@@ -37759,6 +37769,30 @@ mod tests {
             bcode_ipc::decode_request(&received.payload).expect("decode"),
             Request::Ping
         ));
+    }
+
+    #[test]
+    fn plugins_get_the_durable_state_root_the_harness_views_use() {
+        const MANIFEST: &str = "id='test.durable-state'\nname='Durable'\nversion='0.0.1'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+        #[derive(Default)]
+        struct Fixture;
+        impl bcode_plugin_sdk::RustPlugin for Fixture {}
+        let plugin = bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
+            bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<Fixture>(
+                MANIFEST,
+                <Fixture as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+            )
+            .unwrap()
+        });
+        let configs =
+            super::resolve_plugin_configs(&bcode_config::BcodeConfig::default(), &[plugin]);
+        assert_eq!(
+            configs["test.durable-state"].durable_state_root,
+            Some(bcode_plugin_config::plugin_state_root(
+                &bcode_config::default_state_dir().join("plugins"),
+                "test.durable-state",
+            ))
+        );
     }
 
     /// Registration for a shared test definition.
