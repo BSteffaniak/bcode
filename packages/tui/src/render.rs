@@ -1066,7 +1066,7 @@ fn monitor_height(body: Rect, pinned: bool) -> u16 {
     if pinned {
         (body.height / 2).clamp(3, 18)
     } else {
-        body.height.saturating_sub(body.height / 4).min(24)
+        body.height
     }
 }
 

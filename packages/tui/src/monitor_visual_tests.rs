@@ -210,6 +210,10 @@ fn settled_children_scroll_through_the_rendered_monitor() {
             }
             assert!(visible.contains_key(&selected.id));
             assert!(visible.len() > 8, "only {} visible children", visible.len());
+            if visible.len() == children.len() {
+                assert!(!text.contains('┃'), "no scrollbar when all rows fit");
+                continue;
+            }
             let top = painted_thumb(frame.buffer(), panel, u16::try_from(visible.len()).unwrap());
             assert!(
                 previous.is_none_or(|old| old < top),
