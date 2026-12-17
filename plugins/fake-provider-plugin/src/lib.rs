@@ -427,6 +427,21 @@ impl FakeTurn {
         }
         !self.is_cancelled()
     }
+
+    /// Keep the turn open while a regular file exists at `hold`; `false` when cancelled first.
+    fn hold(&self, hold: &std::path::Path) -> bool {
+        loop {
+            if self.is_cancelled() {
+                return false;
+            }
+            // Do not follow a symlink planted at the hold path.
+            if !std::fs::symlink_metadata(hold).is_ok_and(|metadata| metadata.is_file()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn push(&self, event: ProviderTurnEvent) {
         let Ok(mut events) = self.events.lock() else {
             return;
@@ -943,12 +958,10 @@ fn dispatch_fake_turn(dispatch: FakeTurnDispatch<'_>) {
         } else {
             text
         };
-        finish_fake_text_response(
-            &turn,
-            text,
-            fake_request_delay(request),
-            request_input_tokens,
-        );
+        match fake_turn_pacing(request) {
+            Ok(pacing) => finish_fake_text_response(&turn, text, pacing, request_input_tokens),
+            Err(error) => finish_fake_text_response(&turn, Err(error), None, request_input_tokens),
+        }
     }
 }
 
@@ -1222,7 +1235,7 @@ fn wait_for_fake_event_script_gate(turn: &FakeTurn, gate: &str) -> bool {
 fn finish_fake_text_response(
     turn: &FakeTurn,
     text: Result<String, ProviderError>,
-    delay: Option<Duration>,
+    pacing: Option<FakeTurnPacing>,
     request_input_tokens: u64,
 ) {
     let text = match text {
@@ -1235,12 +1248,12 @@ fn finish_fake_text_response(
             return;
         }
     };
-    if let Some(delay) = delay {
+    if let Some(pacing) = pacing {
         turn.spawn_worker(move |turn| {
             FakeTurnWorker {
                 turn,
                 text,
-                delay,
+                pacing,
                 request_input_tokens,
             }
             .run();
@@ -1253,13 +1266,17 @@ fn finish_fake_text_response(
 struct FakeTurnWorker {
     turn: FakeTurn,
     text: String,
-    delay: Duration,
+    pacing: FakeTurnPacing,
     request_input_tokens: u64,
 }
 
 impl FakeTurnWorker {
     fn run(self) {
-        if !self.turn.delay(self.delay) {
+        let proceed = match &self.pacing {
+            FakeTurnPacing::Delay(delay) => self.turn.delay(*delay),
+            FakeTurnPacing::Hold(hold) => self.turn.hold(hold),
+        };
+        if !proceed {
             return;
         }
         if !self.turn.is_cancelled() {
@@ -2545,15 +2562,43 @@ fn fake_tool_delta_delay(request: &ModelTurnRequest) -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
-fn fake_request_delay(request: &ModelTurnRequest) -> Option<Duration> {
-    request
-        .provider_context
-        .settings
+/// How a plain text turn is paced before it finishes.
+enum FakeTurnPacing {
+    /// Finish after this long.
+    Delay(Duration),
+    /// Stay open while a regular file exists at this absolute path, until the turn is cancelled.
+    Hold(std::path::PathBuf),
+}
+
+/// Setting naming a file: text turns stay open while it exists, so a test decides exactly when
+/// they finish by removing it.
+const FAKE_TURN_HOLD_FILE_SETTING: &str = "fake_turn_hold_file";
+/// Optional setting: only turns whose current user text contains this are held.
+const FAKE_TURN_HOLD_MARKER_SETTING: &str = "fake_turn_hold_marker";
+
+/// `fake_turn_hold_file` holds the turn open (only turns naming `fake_turn_hold_marker`, when
+/// set); otherwise `fake_turn_delay_ms` (or the environment delay) delays it.
+fn fake_turn_pacing(request: &ModelTurnRequest) -> Result<Option<FakeTurnPacing>, ProviderError> {
+    let settings = &request.provider_context.settings;
+    let marked = settings
+        .get(FAKE_TURN_HOLD_MARKER_SETTING)
+        .is_none_or(|marker| last_user_text(&request.messages).contains(marker.as_str()));
+    if let Some(hold) = settings.get(FAKE_TURN_HOLD_FILE_SETTING).filter(|_| marked) {
+        let hold = std::path::PathBuf::from(hold);
+        if !hold.is_absolute() {
+            return Err(fake_structured_output_error(&format!(
+                "{FAKE_TURN_HOLD_FILE_SETTING} must be an absolute path"
+            )));
+        }
+        return Ok(Some(FakeTurnPacing::Hold(hold)));
+    }
+    Ok(settings
         .get("fake_turn_delay_ms")
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|millis| *millis > 0)
         .map(Duration::from_millis)
         .or_else(fake_delay)
+        .map(FakeTurnPacing::Delay))
 }
 
 fn fake_delay() -> Option<Duration> {
@@ -3364,6 +3409,31 @@ mod tests {
             })
         ));
         plugin.deactivate_concurrent().expect("idempotent cleanup");
+    }
+
+    #[test]
+    fn held_turn_finishes_only_once_released_or_cancelled() {
+        use super::*;
+        let scratch = tempfile::tempdir().expect("scratch");
+        let hold = scratch.path().join("hold");
+        std::fs::write(&hold, b"").expect("hold");
+        let (finished, done) = std::sync::mpsc::channel();
+        let worker = {
+            let (turn, path) = (FakeTurn::default(), hold.clone());
+            std::thread::spawn(move || finished.send(turn.hold(&path)).expect("report"))
+        };
+        assert!(
+            done.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a held turn stays open while the hold file exists"
+        );
+        std::fs::remove_file(&hold).expect("release");
+        assert!(done.recv().expect("released"));
+        worker.join().expect("worker");
+
+        std::fs::write(&hold, b"").expect("hold again");
+        let cancelled = FakeTurn::default();
+        cancelled.cancel();
+        assert!(!cancelled.hold(&hold));
     }
 
     #[test]

@@ -11,6 +11,8 @@ use bcode_session_models::delegation::{
 
 use bcode_session_models::{SessionChildCreateRequest, SessionSpawnRequest, TurnPermissionMode};
 
+use crate::delegation_queue_tests::HeldFakeTurns;
+
 const PLUGIN: &str = "bcode.harness";
 
 struct Fixture {
@@ -686,23 +688,6 @@ async fn many_parallel_delegations_all_spawn_their_children() {
     assert_eq!(children.len(), PARALLEL);
 }
 
-async fn set_slow_fake_turns(state: &ServerState, session_id: SessionId, delay_ms: u64) {
-    let mut settings = BTreeMap::new();
-    settings.insert("fake_turn_delay_ms".into(), delay_ms.to_string());
-    state.session_model_selections.lock().await.insert(
-        session_id,
-        SessionModelSelection {
-            provider_plugin_id: Some("bcode.fake-provider".into()),
-            model_id: Some("fake-echo".into()),
-            provider_context: bcode_model::ProviderRequestContext {
-                settings,
-                ..bcode_model::ProviderRequestContext::default()
-            },
-            ..SessionModelSelection::default()
-        },
-    );
-}
-
 async fn delegate_with_invocation_id(
     fixture: &Fixture,
     parent_id: SessionId,
@@ -735,7 +720,8 @@ async fn parallel_delegations_respect_max_active_children() {
     const MAX_ACTIVE: u32 = 3;
 
     let fixture = Arc::new(Fixture::new().await);
-    set_slow_fake_turns(&fixture.state, fixture.parent.id, 1_500).await;
+    // Admitted children stay active until released below.
+    let held = HeldFakeTurns::hold(&fixture.state, fixture.parent.id).await;
 
     let barrier = Arc::new(tokio::sync::Barrier::new(PARALLEL));
     let mut tasks = tokio::task::JoinSet::new();
@@ -800,6 +786,7 @@ async fn parallel_delegations_respect_max_active_children() {
     );
 
     // Once the admitted children settle, slots free up and another delegation succeeds.
+    held.release();
     let settled: NativeSummariesResponse = fixture
         .ok(
             fixture.parent.id,
@@ -932,7 +919,8 @@ async fn failed_and_cancelled_delegations_release_reserved_slots() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retrying_existing_child_reconciles_without_double_counting() {
     let fixture = Arc::new(Fixture::new().await);
-    set_slow_fake_turns(&fixture.state, fixture.parent.id, 1_500).await;
+    // Admitted children stay active for the whole test.
+    let held = HeldFakeTurns::hold(&fixture.state, fixture.parent.id).await;
 
     // 1. Persisted active child reconciles on retry under max_active_children = 1, while distinct
     // children are rejected.
@@ -1003,7 +991,7 @@ async fn retrying_existing_child_reconciles_without_double_counting() {
         )
         .await
         .unwrap();
-    set_slow_fake_turns(&fixture.state, fresh_parent.id, 1_500).await;
+    held.also(&fixture.state, fresh_parent.id).await;
 
     let shared_child_id = SessionId::new();
     let barrier = Arc::new(tokio::sync::Barrier::new(2));

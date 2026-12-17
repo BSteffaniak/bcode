@@ -276,21 +276,54 @@ pub fn task(prompt: &str, key: &str, priority: i32, depends_on: &[&str]) -> Nati
     }
 }
 
-async fn set_slow_fake_turns(state: &ServerState, session_id: SessionId, delay_ms: u64) {
-    let mut settings = BTreeMap::new();
-    settings.insert("fake_turn_delay_ms".into(), delay_ms.to_string());
-    state.session_model_selections.lock().await.insert(
-        session_id,
-        SessionModelSelection {
-            provider_plugin_id: Some("bcode.fake-provider".into()),
-            model_id: Some("fake-echo".into()),
-            provider_context: bcode_model::ProviderRequestContext {
-                settings,
-                ..bcode_model::ProviderRequestContext::default()
+/// Keeps delegated work's fake text turns open until released: turns whose prompt names
+/// `echo-all`, in the sessions it holds and their delegated children. Other turns, such as the
+/// parent's notification turns, run as usual.
+///
+/// The fake provider holds a text turn while the hold file exists. Dropping this removes its
+/// scratch directory, so no held turn outlives the test.
+pub struct HeldFakeTurns {
+    scratch: tempfile::TempDir,
+}
+
+impl HeldFakeTurns {
+    /// Hold `session_id`'s turns.
+    pub async fn hold(state: &ServerState, session_id: SessionId) -> Self {
+        let scratch = tempfile::tempdir().expect("hold scratch");
+        std::fs::write(scratch.path().join("hold"), b"").expect("hold file");
+        let held = Self { scratch };
+        held.also(state, session_id).await;
+        held
+    }
+
+    /// Hold `session_id`'s turns too, under the same release.
+    pub async fn also(&self, state: &ServerState, session_id: SessionId) {
+        let hold = self.scratch.path().join("hold");
+        let settings = BTreeMap::from([
+            (
+                "fake_turn_hold_file".to_owned(),
+                hold.to_string_lossy().into_owned(),
+            ),
+            ("fake_turn_hold_marker".to_owned(), "echo-all".to_owned()),
+        ]);
+        state.session_model_selections.lock().await.insert(
+            session_id,
+            SessionModelSelection {
+                provider_plugin_id: Some("bcode.fake-provider".into()),
+                model_id: Some("fake-echo".into()),
+                provider_context: bcode_model::ProviderRequestContext {
+                    settings,
+                    ..bcode_model::ProviderRequestContext::default()
+                },
+                ..SessionModelSelection::default()
             },
-            ..SessionModelSelection::default()
-        },
-    );
+        );
+    }
+
+    /// Let every held turn, and every later one, finish.
+    pub fn release(&self) {
+        std::fs::remove_file(self.scratch.path().join("hold")).expect("release held turns");
+    }
 }
 
 pub fn state_of(queue: &NativeQueueResponse, key: &str) -> DelegationTaskState {
@@ -346,10 +379,11 @@ pub fn limits() -> NativeDelegationLimits {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // One scenario: a held lane, priority order and start reports.
 async fn queued_tasks_start_by_priority_within_the_target_and_report_each_start_once() {
     let fixture = Fixture::new().await;
     let parent = fixture.coordinator().await;
-    set_slow_fake_turns(&fixture.state, parent, 600).await;
+    let held = HeldFakeTurns::hold(&fixture.state, parent).await;
     // Paused while enqueuing, so the start order depends only on priority.
     let paused = fixture
         .dispatch(
@@ -397,7 +431,21 @@ async fn queued_tasks_start_by_priority_within_the_target_and_report_each_start_
             serde_json::json!({"paused": false, "limits": limits()}),
         )
         .await;
-    let mut started_order: Vec<&str> = Vec::new();
+    // While the first child is held, the single lane admits nothing else.
+    wait_for("the highest-priority task starts", || async {
+        state_of(&fixture.queue(parent).await, "high") == DelegationTaskState::Started
+    })
+    .await;
+    wait_for("the dispatch pass settles", || async {
+        !delegation_queue::pass_running(&fixture.state, parent)
+    })
+    .await;
+    let queue = fixture.queue(parent).await;
+    assert_eq!(queue.active_children, 1);
+    assert_eq!(state_of(&queue, "mid"), DelegationTaskState::Queued);
+    assert_eq!(state_of(&queue, "low"), DelegationTaskState::Queued);
+    held.release();
+    let mut started_order: Vec<&str> = vec!["high"];
     let mut peak_active = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while started_order.len() < 3 {
@@ -461,7 +509,8 @@ async fn queued_tasks_start_by_priority_within_the_target_and_report_each_start_
 async fn dependencies_wait_for_settlement_and_block_when_they_fail_or_are_cancelled() {
     let fixture = Fixture::new().await;
     let parent = fixture.coordinator().await;
-    set_slow_fake_turns(&fixture.state, parent, 2_000).await;
+    // The first task's child stays active until it is interrupted.
+    let _held = HeldFakeTurns::hold(&fixture.state, parent).await;
     fixture
         .dispatch(
             parent,
@@ -579,7 +628,7 @@ async fn dependencies_wait_for_settlement_and_block_when_they_fail_or_are_cancel
 async fn exhausted_delegation_limits_keep_tasks_queued_until_a_child_settles() {
     let fixture = Fixture::new().await;
     let parent = fixture.coordinator().await;
-    set_slow_fake_turns(&fixture.state, parent, 1_500).await;
+    let held = HeldFakeTurns::hold(&fixture.state, parent).await;
     // A child delegated directly takes the only slot the tasks' limits allow.
     let direct = fixture.delegate(parent, "direct", "echo-all direct").await;
     let mut limited = task("echo-all limited", "limited", 0, &[]);
@@ -597,6 +646,7 @@ async fn exhausted_delegation_limits_keep_tasks_queued_until_a_child_settles() {
     assert_eq!(fixture.state.delegation_queues.dispatchable_count(), 1);
 
     // The direct child's settlement frees the slot and starts the task.
+    held.release();
     fixture.wait_all(parent, &[direct]).await;
     wait_for("the queued task starts once the slot is free", || async {
         state_of(&fixture.queue(parent).await, "limited") == DelegationTaskState::Started
