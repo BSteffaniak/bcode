@@ -16,6 +16,7 @@ async fn watcher() -> (SessionWatcher, LocalIpcStream, std::path::PathBuf) {
         client_id: None,
         verified_daemon: None,
         pending_events: VecDeque::new(),
+        generation: 0,
         request_timeout: Duration::from_secs(1),
         reconnect_client: None,
         reconnect_name: std::sync::Arc::from(""),

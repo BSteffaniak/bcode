@@ -440,6 +440,7 @@ mod tests {
             pending_events: std::collections::VecDeque::default(),
             request_timeout: std::time::Duration::from_secs(1),
             reconnect_client: None,
+            generation: 0,
             reconnect_name: std::sync::Arc::from(""),
             verified_daemon: None,
             restore_state: crate::ConnectionRestoreState::default(),

@@ -2598,6 +2598,20 @@ pub struct SessionCatalogWatcher {
     connection: ClientConnection,
     last_revision: u64,
     scope: SessionDiscoveryScope,
+    /// Connection lifetime that produced `last_revision`; a replacement daemon restarts
+    /// revisions, so deltas from another lifetime are never trusted.
+    observed_generation: u64,
+}
+
+/// One catalog invalidation with the sessions it changed, when the daemon could name them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCatalogChange {
+    /// Catalog revision after the change.
+    pub revision: u64,
+    /// Distinct sessions changed since the watcher's previous revision. `None` means the
+    /// change could not be attributed or bounded: refresh visible catalog pages instead.
+    /// Named sessions may already be refreshed or removed; re-read them idempotently.
+    pub changed: Option<Vec<SessionId>>,
 }
 
 impl SessionCatalogWatcher {
@@ -2612,7 +2626,44 @@ impl SessionCatalogWatcher {
             .list_sessions_with_scope(self.scope.clone())
             .await?;
         self.last_revision = snapshot.catalog_revision;
+        self.observed_generation = self.connection.generation;
         Ok(snapshot)
+    }
+
+    /// Wait for the next catalog change and report which sessions it changed.
+    ///
+    /// A delta is accepted only when it starts no later than the revision this watcher last
+    /// observed on the same daemon connection. Otherwise, including after reconnecting to a
+    /// replacement daemon, the change reports `changed: None`.
+    ///
+    /// # Errors
+    /// Returns a transport error if the subscription closes.
+    pub async fn next_change(&mut self) -> Result<SessionCatalogChange, ClientError> {
+        loop {
+            let event = self.connection.recv_event().await?;
+            if self.connection.generation != self.observed_generation {
+                // Revisions restart with a replacement daemon.
+                self.observed_generation = self.connection.generation;
+                self.last_revision = 0;
+                if let Event::SessionCatalogUpdated { revision, .. } = event {
+                    self.last_revision = revision;
+                    return Ok(SessionCatalogChange {
+                        revision,
+                        changed: None,
+                    });
+                }
+                continue;
+            }
+            if let Event::SessionCatalogUpdated { revision, delta } = event
+                && revision > self.last_revision
+            {
+                let changed = delta
+                    .filter(|delta| delta.from_revision <= self.last_revision)
+                    .map(|delta| delta.changed);
+                self.last_revision = revision;
+                return Ok(SessionCatalogChange { revision, changed });
+            }
+        }
     }
 
     /// Wait for invalidation without fetching or accumulating catalog rows.
@@ -2621,7 +2672,8 @@ impl SessionCatalogWatcher {
     /// Returns a transport error if the subscription closes.
     pub async fn next_revision(&mut self) -> Result<u64, ClientError> {
         loop {
-            if let Event::SessionCatalogUpdated { revision } = self.connection.recv_event().await?
+            if let Event::SessionCatalogUpdated { revision, .. } =
+                self.connection.recv_event().await?
                 && revision > self.last_revision
             {
                 self.last_revision = revision;
@@ -2638,7 +2690,7 @@ impl SessionCatalogWatcher {
     pub async fn next_snapshot(&mut self) -> Result<SessionList, ClientError> {
         loop {
             match self.connection.recv_event().await? {
-                Event::SessionCatalogUpdated { revision } if revision > self.last_revision => {
+                Event::SessionCatalogUpdated { revision, .. } if revision > self.last_revision => {
                     let snapshot = self
                         .connection
                         .list_sessions_with_scope(self.scope.clone())
@@ -3327,6 +3379,7 @@ impl BcodeClient {
         let mut connection = self.connect("bcode-session-catalog").await?;
         connection.subscribe_catalog_updates().await?;
         Ok(SessionCatalogWatcher {
+            observed_generation: connection.generation,
             connection,
             last_revision: 0,
             scope,
@@ -7223,6 +7276,7 @@ impl BcodeClient {
             client_id: None,
             verified_daemon: None,
             pending_events: VecDeque::new(),
+            generation: 0,
             request_timeout: self.request_timeout,
             reconnect_client: Some(std::sync::Arc::new(self.clone())),
             reconnect_name: std::sync::Arc::from(client_name),
@@ -7337,6 +7391,8 @@ pub struct ClientConnection {
     verified_daemon: Option<bcode_ipc::DaemonStatus>,
     pending_events: VecDeque<Event>,
     request_timeout: Duration,
+    /// Incremented each time this connection is replaced after daemon loss.
+    generation: u64,
     reconnect_client: Option<std::sync::Arc<BcodeClient>>,
     reconnect_name: std::sync::Arc<str>,
     restore_state: ConnectionRestoreState,
@@ -7890,6 +7946,7 @@ impl ClientConnection {
             });
         }
         replacement.pending_events = pending_events;
+        replacement.generation = self.generation.wrapping_add(1);
         *self = replacement;
         Ok(())
     }
@@ -9116,6 +9173,7 @@ mod client_timeout_tests {
             pending_events: std::collections::VecDeque::new(),
             request_timeout: Duration::from_millis(50),
             reconnect_client: None,
+            generation: 0,
             reconnect_name: std::sync::Arc::from(""),
             restore_state: super::ConnectionRestoreState::default(),
             presence: super::presence::Presence::default(),
@@ -9149,7 +9207,10 @@ mod client_timeout_tests {
                 .await
                 .expect("request envelope");
             for revision in [11, 12] {
-                let event = bcode_ipc::Event::SessionCatalogUpdated { revision };
+                let event = bcode_ipc::Event::SessionCatalogUpdated {
+                    revision,
+                    delta: None,
+                };
                 let envelope = bcode_ipc::event_envelope(&event).expect("event envelope");
                 bcode_ipc::send_envelope(&mut stream, &envelope)
                     .await
@@ -9173,6 +9234,7 @@ mod client_timeout_tests {
             pending_events: std::collections::VecDeque::new(),
             request_timeout: Duration::from_secs(1),
             reconnect_client: None,
+            generation: 0,
             reconnect_name: std::sync::Arc::from(""),
             restore_state: super::ConnectionRestoreState::default(),
             presence: super::presence::Presence::default(),
@@ -9185,7 +9247,10 @@ mod client_timeout_tests {
         for expected in [11, 12] {
             assert_eq!(
                 connection.recv_event().await.expect("buffered event"),
-                bcode_ipc::Event::SessionCatalogUpdated { revision: expected }
+                bcode_ipc::Event::SessionCatalogUpdated {
+                    revision: expected,
+                    delta: None
+                }
             );
         }
         server.await.expect("server task");
@@ -9374,6 +9439,7 @@ mod client_timeout_tests {
             pending_events: std::collections::VecDeque::new(),
             request_timeout: Duration::from_secs(5),
             reconnect_client: None,
+            generation: 0,
             reconnect_name: std::sync::Arc::from(""),
             restore_state: super::ConnectionRestoreState::default(),
             presence: super::presence::Presence::default(),
@@ -9438,6 +9504,7 @@ mod client_timeout_tests {
                             &mut stream,
                             &bcode_ipc::event_envelope(&bcode_ipc::Event::SessionCatalogUpdated {
                                 revision: queued,
+                                delta: None,
                             })
                             .unwrap(),
                         )
@@ -9514,6 +9581,7 @@ mod client_timeout_tests {
             pending_events: std::collections::VecDeque::new(),
             request_timeout: Duration::from_millis(10),
             reconnect_client: None,
+            generation: 0,
             reconnect_name: std::sync::Arc::from(""),
             restore_state: super::ConnectionRestoreState::default(),
             presence: super::presence::Presence::default(),

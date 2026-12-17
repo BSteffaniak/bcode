@@ -67,3 +67,38 @@ order. A scope may consist of glances alone.
   it. Streaming deltas do not recompute it.
 * Semantic comparison ignores summary update times and evidence checkpoints, so timestamp-only
   changes do not produce deliveries.
+
+## Catalog deltas
+
+`Event::SessionCatalogUpdated` carries `delta: Option<SessionCatalogDelta>` alongside the
+revision. A delta names the distinct sessions whose catalog rows may have changed after
+`from_revision`, through the event's revision.
+
+```rust
+SessionCatalogWatcher::next_change(&mut self) -> Result<SessionCatalogChange, ClientError>
+pub struct SessionCatalogChange {
+    pub revision: u64,
+    /// `None`: refresh visible catalog pages from the revision alone.
+    pub changed: Option<Vec<SessionId>>,
+}
+```
+
+* **Attribution.** The catalog records which session each revision changed. Native session
+  mutations and removals are attributed to their session. Source loads, invalidations,
+  refreshes and import discovery are not attributable, and any of them in the range
+  suppresses the delta.
+* **Bounds.** The daemon keeps the most recent 1024 revisions. A delta names at most
+  `MAX_SESSION_CATALOG_DELTA_IDS` (64) sessions. A range that reaches past the retained
+  window, contains an unattributable revision, or exceeds the id bound is sent without a
+  delta.
+* **Coalescing.** Revisions coalesce exactly as before. A delta covers every revision since
+  the last event sent to that connection, or since it subscribed, so a coalesced event still
+  names every changed session.
+* **Conservative.** A delta may name sessions the client already refreshed, and a named
+  session may have been removed. Clients re-read named sessions, for example with a glance
+  batch or a catalog page, and treat a missing session as removed.
+* **Client checks.** `next_change` accepts a delta only when `from_revision` is not later than
+  the revision the watcher last observed (from `initial_snapshot` or a previous change), and
+  only within one connection lifetime. After a reconnect to a replacement daemon, whose
+  revisions restart, the first change reports `changed: None`. `next_revision` and
+  `next_snapshot` keep their revision-only behavior.

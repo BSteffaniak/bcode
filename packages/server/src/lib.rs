@@ -31,6 +31,8 @@ use bcode_plugin_config::{
     resolve_invocation_secrets_with_runtime, sanitize_plugin_config_value,
 };
 #[cfg(test)]
+mod catalog_delta_ipc_tests;
+#[cfg(test)]
 mod child_session_ipc_tests;
 mod command_application;
 #[cfg(test)]
@@ -584,13 +586,16 @@ struct ActiveSessionNamespace {
 #[derive(Debug)]
 struct CatalogEventSubscription {
     sink: ClientEventSink,
+    /// Catalog revision when the client subscribed; deltas start here until one is sent.
+    subscribed_revision: u64,
     last_sent_revision: Option<u64>,
 }
 
 impl CatalogEventSubscription {
-    const fn new(sink: ClientEventSink) -> Self {
+    const fn new(sink: ClientEventSink, subscribed_revision: u64) -> Self {
         Self {
             sink,
+            subscribed_revision,
             last_sent_revision: None,
         }
     }
@@ -2615,11 +2620,10 @@ impl ServerState {
     async fn register_catalog_event_client(&self, client_id: ClientId, writer: SharedWriter) {
         self.event_clients.lock().await.insert(
             client_id,
-            CatalogEventSubscription::new(ClientEventSink::new(
-                client_id,
-                writer,
-                self.metrics.clone(),
-            )),
+            CatalogEventSubscription::new(
+                ClientEventSink::new(client_id, writer, self.metrics.clone()),
+                self.session_catalog.revision(),
+            ),
         );
     }
 
@@ -2923,12 +2927,20 @@ impl ServerState {
         }
     }
 
-    async fn catalog_event_sinks(&self) -> Vec<ClientEventSink> {
+    /// Subscribed sinks with the revision each one last observed.
+    async fn catalog_event_sinks(&self) -> Vec<(ClientEventSink, u64)> {
         self.event_clients
             .lock()
             .await
             .values()
-            .map(|subscription| subscription.sink.clone())
+            .map(|subscription| {
+                (
+                    subscription.sink.clone(),
+                    subscription
+                        .last_sent_revision
+                        .unwrap_or(subscription.subscribed_revision),
+                )
+            })
             .collect()
     }
 
@@ -36280,16 +36292,36 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
 }
 
 async fn broadcast_catalog_update(state: &ServerState, revision: u64) {
-    let event = Event::SessionCatalogUpdated { revision };
     let mut disconnected_clients = Vec::new();
     let sinks = state.catalog_event_sinks().await;
-    let mut sends = futures::stream::iter(sinks)
-        .map(|sink| {
-            let event = event.clone();
-            async move {
-                let client_id = sink.client_id();
-                (client_id, sink.send(event).await)
-            }
+    // Clients usually share a baseline, so compute each distinct delta once.
+    let mut deltas = BTreeMap::new();
+    let mut events = Vec::with_capacity(sinks.len());
+    for (sink, from) in sinks {
+        if let std::collections::btree_map::Entry::Vacant(entry) = deltas.entry(from) {
+            entry.insert(
+                state
+                    .session_catalog
+                    .changes_since(from, revision)
+                    .await
+                    .map(|changed| bcode_session_models::SessionCatalogDelta {
+                        from_revision: from,
+                        changed,
+                    }),
+            );
+        }
+        events.push((
+            sink,
+            Event::SessionCatalogUpdated {
+                revision,
+                delta: deltas.get(&from).cloned().flatten(),
+            },
+        ));
+    }
+    let mut sends = futures::stream::iter(events)
+        .map(|(sink, event)| async move {
+            let client_id = sink.client_id();
+            (client_id, sink.send(event).await)
         })
         .buffer_unordered(CATALOG_EVENT_BROADCAST_BATCH_SIZE);
     while let Some((client_id, send_result)) = sends.next().await {

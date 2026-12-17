@@ -158,7 +158,8 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// change event.
 /// Version 70 adds session model revision reads and checked model writes.
 /// Version 71 adds bounded session glance batches and glance scopes on activity watches.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 71;
+/// Version 72 adds bounded changed-session deltas to catalog update events.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 72;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -2776,6 +2777,10 @@ pub enum Event {
     SessionCatalogUpdated {
         #[serde(default)]
         revision: u64,
+        /// Sessions changed since an earlier revision, when attributable and bounded.
+        /// Absent means refresh visible catalog pages from the revision alone.
+        #[serde(default)]
+        delta: Option<bcode_session_models::SessionCatalogDelta>,
     },
     /// An authorized call to a tool this connection registered; answer with
     /// [`Request::ClientToolResult`].
@@ -3943,7 +3948,7 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 71);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 72);
         assert_ne!(ProtocolVersion(69), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(66), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(65), ProtocolVersion::current());

@@ -169,6 +169,23 @@ pub use turn_continuation::*;
 pub mod durable_interaction;
 pub use durable_interaction::*;
 
+/// Maximum distinct session ids carried by one catalog delta.
+pub const MAX_SESSION_CATALOG_DELTA_IDS: usize = 64;
+
+/// Sessions whose catalog rows may have changed between two catalog revisions.
+///
+/// A delta is conservative: it may name sessions the receiver already refreshed, and a named
+/// session may have been removed. When changes cannot be attributed to individual sessions,
+/// or more than [`MAX_SESSION_CATALOG_DELTA_IDS`] sessions changed, no delta is sent and the
+/// receiver refreshes from the revision alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCatalogDelta {
+    /// Exclusive lower revision; the delta covers changes after it, through the event revision.
+    pub from_revision: u64,
+    /// Distinct changed sessions in id order.
+    pub changed: Vec<SessionId>,
+}
+
 /// Bounded non-owning activity and child-window watches.
 pub mod activity_watch;
 pub use activity_watch::*;

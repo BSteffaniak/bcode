@@ -471,7 +471,16 @@ mod tests {
             live_input(session, &BcodeEvent::SessionLive(live)),
             Some(LiveInput::Stream(_))
         ));
-        assert!(live_input(session, &BcodeEvent::SessionCatalogUpdated { revision: 1 }).is_none());
+        assert!(
+            live_input(
+                session,
+                &BcodeEvent::SessionCatalogUpdated {
+                    revision: 1,
+                    delta: None
+                }
+            )
+            .is_none()
+        );
     }
 
     #[test]

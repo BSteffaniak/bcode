@@ -26,9 +26,15 @@ pub struct SessionCatalog {
     discovery_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
+/// Revisions retained for changed-session deltas. Older gaps fall back to revision-only.
+const MAX_CATALOG_CHANGES: usize = 1024;
+
 #[derive(Debug, Default)]
 struct SessionCatalogInner {
     revision: u64,
+    /// Recent revisions and the single session each changed, or `None` when a revision
+    /// cannot be attributed to one session (source loads, invalidation, refresh).
+    changes: std::collections::VecDeque<(u64, Option<SessionId>)>,
     sources: BTreeMap<CatalogSourceKey, SourceCache>,
     import_plans: BTreeMap<PathBuf, Option<Vec<CatalogSourcePlan>>>,
     planning_generation: u64,
@@ -386,6 +392,7 @@ impl SessionCatalog {
     #[allow(clippy::significant_drop_tightening)]
     /// Update a materialized native session cache after a native session mutation.
     pub async fn upsert_native_session(&self, session: SessionSummary) {
+        let session_id = session.id;
         let mut inner = self.inner.lock().await;
         let Some(source) = inner.sources.get_mut(&native_source_key()) else {
             return;
@@ -404,7 +411,7 @@ impl SessionCatalog {
         if upsert_session(sessions, session) {
             source.generation += 1;
             source.updated_at_ms = current_unix_millis();
-            self.bump_revision(&mut inner);
+            self.bump_revision_for(&mut inner, Some(session_id));
         }
     }
 
@@ -431,7 +438,7 @@ impl SessionCatalog {
         if sessions.len() != original_len {
             source.generation += 1;
             source.updated_at_ms = current_unix_millis();
-            self.bump_revision(&mut inner);
+            self.bump_revision_for(&mut inner, Some(session_id));
         }
     }
 
@@ -776,9 +783,43 @@ impl SessionCatalog {
     }
 
     fn bump_revision(&self, inner: &mut SessionCatalogInner) {
+        self.bump_revision_for(inner, None);
+    }
+
+    fn bump_revision_for(&self, inner: &mut SessionCatalogInner, changed: Option<SessionId>) {
         inner.revision = inner.revision.saturating_add(1);
+        inner.changes.push_back((inner.revision, changed));
+        while inner.changes.len() > MAX_CATALOG_CHANGES {
+            inner.changes.pop_front();
+        }
         self.revision_tx.send_replace(inner.revision);
         self.notify.notify_waiters();
+    }
+
+    /// Distinct sessions changed after `from` through `through`, when every revision in that
+    /// range is retained and attributable and at most
+    /// [`bcode_session_models::MAX_SESSION_CATALOG_DELTA_IDS`] sessions changed.
+    pub async fn changes_since(&self, from: u64, through: u64) -> Option<Vec<SessionId>> {
+        if through <= from {
+            return Some(Vec::new());
+        }
+        let inner = self.inner.lock().await;
+        if inner.changes.front()?.0 > from.saturating_add(1) {
+            return None;
+        }
+        let mut changed = BTreeSet::new();
+        for (_, id) in inner
+            .changes
+            .iter()
+            .filter(|(revision, _)| *revision > from && *revision <= through)
+        {
+            changed.insert((*id)?);
+            if changed.len() > bcode_session_models::MAX_SESSION_CATALOG_DELTA_IDS {
+                return None;
+            }
+        }
+        drop(inner);
+        Some(changed.into_iter().collect())
     }
 }
 
@@ -1484,6 +1525,69 @@ fn current_unix_millis() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn deltas_name_attributed_sessions_and_fall_back_when_unattributable_or_unbounded() {
+        use bcode_session_models::{MAX_SESSION_CATALOG_DELTA_IDS, SessionId};
+        let catalog = super::SessionCatalog::default();
+        let session = SessionId::new();
+        let bump = |changed: Option<SessionId>| {
+            let catalog = &catalog;
+            async move {
+                let mut inner = catalog.inner.lock().await;
+                catalog.bump_revision_for(&mut inner, changed);
+            }
+        };
+        let before = catalog.revision();
+        bump(Some(session)).await;
+        bump(Some(session)).await;
+        let after = catalog.revision();
+        assert_eq!(
+            catalog.changes_since(before, after).await,
+            Some(vec![session])
+        );
+        assert_eq!(catalog.changes_since(after, after).await, Some(Vec::new()));
+
+        // An unattributable revision in range suppresses the delta.
+        bump(None).await;
+        assert_eq!(
+            catalog.changes_since(before, catalog.revision()).await,
+            None
+        );
+        let unattributed = catalog.revision();
+
+        // More distinct sessions than one delta may name.
+        for _ in 0..=MAX_SESSION_CATALOG_DELTA_IDS {
+            bump(Some(SessionId::new())).await;
+        }
+        let bounded = catalog
+            .changes_since(unattributed, unattributed + 2)
+            .await
+            .unwrap();
+        assert_eq!(bounded.len(), 2);
+        assert_eq!(
+            catalog
+                .changes_since(unattributed, catalog.revision())
+                .await,
+            None
+        );
+
+        // Revisions older than the retained window fall back to the revision alone.
+        for _ in 0..super::MAX_CATALOG_CHANGES {
+            bump(Some(session)).await;
+        }
+        assert_eq!(
+            catalog
+                .changes_since(unattributed, catalog.revision())
+                .await,
+            None
+        );
+        let recent = catalog.revision() - 1;
+        assert_eq!(
+            catalog.changes_since(recent, catalog.revision()).await,
+            Some(vec![session])
+        );
+    }
+
     #[tokio::test]
     async fn activity_pages_survive_catalog_revision_updates() {
         use bcode_session_models::{SessionCatalogQuery, SessionDiscoveryScope};

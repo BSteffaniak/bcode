@@ -129,6 +129,9 @@ fn foreign_and_global_events_never_escape_session_attachment() {
     ));
     assert!(!event_matches(
         owner,
-        &Event::SessionCatalogUpdated { revision: 42 }
+        &Event::SessionCatalogUpdated {
+            revision: 42,
+            delta: None,
+        }
     ));
 }

@@ -1156,6 +1156,7 @@ mod tests {
                 assert_eq!(envelope.request_id, u64::try_from(index).unwrap() + 1);
                 let event = bcode_ipc::event_envelope(&bcode_ipc::Event::SessionCatalogUpdated {
                     revision: u64::try_from(index).unwrap(),
+                    delta: None,
                 })
                 .unwrap();
                 bcode_ipc::send_envelope(&mut stream, &event).await.unwrap();
@@ -1184,6 +1185,7 @@ mod tests {
             pending_events: std::collections::VecDeque::new(),
             request_timeout: std::time::Duration::from_secs(1),
             reconnect_client: None,
+            generation: 0,
             reconnect_name: std::sync::Arc::from(""),
             restore_state: crate::ConnectionRestoreState::default(),
             presence: crate::presence::Presence::default(),
@@ -1212,7 +1214,10 @@ mod tests {
         for revision in 0..5 {
             assert_eq!(
                 connection.recv_event().await.unwrap(),
-                bcode_ipc::Event::SessionCatalogUpdated { revision }
+                bcode_ipc::Event::SessionCatalogUpdated {
+                    revision,
+                    delta: None
+                }
             );
         }
         drop(connection);
