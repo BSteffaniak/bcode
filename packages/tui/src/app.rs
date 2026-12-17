@@ -1916,6 +1916,7 @@ impl BmuxApp {
             tree: self.monitor.tree,
             filter: self.monitor_filter().to_owned(),
             waiting: tree.waiting,
+            wheel_top: self.monitor.wheel_top,
         }
     }
 

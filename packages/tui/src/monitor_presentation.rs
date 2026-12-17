@@ -282,6 +282,8 @@ pub struct MonitorContext {
     /// Pending inbox items (permissions, questions, workflow gates) by the session they come
     /// from; such rows carry a "needs you" badge.
     pub waiting: std::collections::BTreeMap<SessionId, u32>,
+    /// First list item requested by wheel navigation, independent of selection.
+    pub wheel_top: Option<usize>,
 }
 
 /// The "needs you" badge of a row with `count` pending inbox items, in its wide or narrow form.
@@ -499,9 +501,11 @@ fn paint_lists(
     if !focused {
         state.set_focused(None);
     }
-    // This projection is stateless. Request a centered selection in logical lines;
-    // BMUX clamps at both ends, clips continuations and sizes the thumb from all items.
-    if let Some(index) = selected {
+    // Wheel browsing overrides selection centering. Let BMUX clamp both requests.
+    if let Some(top) = context.wheel_top {
+        state.set_vertical_scroll(items.iter().take(top).map(SelectableListItem::height).sum());
+        list.clamp_state(body, &mut state);
+    } else if let Some(index) = selected {
         let start = items[..index]
             .iter()
             .map(SelectableListItem::height)

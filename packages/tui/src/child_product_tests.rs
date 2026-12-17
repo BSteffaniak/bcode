@@ -486,7 +486,7 @@ async fn monitor_slash_outcome_opens_refocuses_and_refreshes_children() {
 }
 
 #[tokio::test]
-async fn monitor_panel_wheel_navigates_and_outside_press_consumes_the_gesture() {
+async fn monitor_wheel_preserves_selection_and_overlay_consumes_outside_gesture() {
     use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
 
     let root = SessionId::new();
@@ -494,7 +494,7 @@ async fn monitor_panel_wheel_navigates_and_outside_press_consumes_the_gesture() 
     model.chat.app.apply_monitor_children(
         root,
         &bcode_session_models::SessionChildPage {
-            children: (0..3)
+            children: (0..40)
                 .map(|_| child_summary(SessionId::new(), Some(root)))
                 .collect(),
             next_after: None,
@@ -503,8 +503,8 @@ async fn monitor_panel_wheel_navigates_and_outside_press_consumes_the_gesture() 
         },
     );
     model.chat.app.monitor_toggle_tree();
-    model.chat.app.open_child_panel();
-    let area = Rect::new(0, 0, 80, 24);
+    model.chat.app.restore_sidebar(true, 32);
+    let area = Rect::new(0, 0, 120, 24);
     let mut buffer = bmux_tui::buffer::Buffer::empty(area);
     let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
     crate::render::render(
@@ -525,12 +525,36 @@ async fn monitor_panel_wheel_navigates_and_outside_press_consumes_the_gesture() 
         MouseEventKind::ScrollDown,
         inside,
     )));
-    assert_ne!(model.chat.app.selected_monitor_session(), first);
+    assert_eq!(model.chat.app.selected_monitor_session(), first);
+    assert!(!model.chat.app.child_panel_focused());
+    let mut scrolled = bmux_tui::buffer::Buffer::empty(area);
+    let mut next = bmux_tui::frame::Frame::new(&mut scrolled);
+    crate::render::render(
+        &mut model.chat.app,
+        &mut bmux_tui::paint::PaintCx::new(&mut next),
+    );
+    let first_key = format!("child-monitor:{}", first.unwrap());
+    assert!(
+        frame
+            .hits()
+            .regions()
+            .iter()
+            .any(|hit| hit.id.as_str() == first_key)
+    );
+    assert!(
+        !next
+            .hits()
+            .regions()
+            .iter()
+            .any(|hit| hit.id.as_str() == first_key)
+    );
+    model.committed_hits = next.hits().clone();
     model.route_terminal_event(Event::Mouse(MouseEvent::new(
         MouseEventKind::ScrollUp,
         inside,
     )));
     assert_eq!(model.chat.app.selected_monitor_session(), first);
+    model.chat.app.open_child_panel();
     let outside = Point::new(panel.x, panel.bottom());
     for kind in [
         MouseEventKind::Down(MouseButton::Left),
@@ -561,26 +585,14 @@ async fn monitor_panel_wheel_navigates_and_outside_press_consumes_the_gesture() 
 
 #[tokio::test]
 async fn monitor_mouse_row_selects_and_chevron_expands_without_opening_session() {
+    use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
     let root = SessionId::new();
     let child = SessionId::new();
     let mut model = root_test_model_with_history(root, &[]);
     let summary = bcode_session_models::SessionSummary {
-        origin: None,
-        id: child,
-        parent_id: Some(root),
         name: Some("子 👩‍💻 e\u{301}".to_owned()),
         explicit_name: Some("子 👩‍💻 e\u{301}".to_owned()),
-        derived_title: None,
-        automatic_title: None,
-        automatic_title_source_sequence: None,
-        title_source: bcode_session_models::SessionTitleSource::Explicit,
-        client_count: 0,
-        created_at_ms: 1,
-        updated_at_ms: 2,
-        working_directory: "/tmp/bcode-tui-test".into(),
-        import: None,
-        execution: None,
-        location: None,
+        ..child_summary(child, Some(root))
     };
     model.chat.app.apply_monitor_children(
         root,
@@ -639,7 +651,18 @@ async fn monitor_mouse_row_selects_and_chevron_expands_without_opening_session()
     )));
     assert!(model.chat.app.expanded_monitor_sessions().contains(&child));
     assert_eq!(model.chat.opening_session_id(), None);
-    model.route_terminal_event(Event::Key(KeyStroke::simple(KeyCode::Enter)));
+    assert!(!model.chat.app.monitor_overlay());
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        model.route_terminal_event(Event::Mouse(MouseEvent::new(kind, point)));
+    }
+    assert_eq!(model.chat.opening_session_id(), None);
+    model.route_terminal_event(Event::Mouse(MouseEvent::new(
+        MouseEventKind::Down(MouseButton::Left),
+        point,
+    )));
     assert_eq!(model.chat.opening_session_id(), Some(child));
     drop(model);
 }

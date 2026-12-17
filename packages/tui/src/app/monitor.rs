@@ -17,6 +17,8 @@ pub(super) struct MonitorState {
     filtered_collapsed: BTreeSet<ActivityGroup>,
     // Explicit navigation wins over positional fallback, even after a temporary filter.
     anchor: Option<SessionId>,
+    // First list item (including headings) while browsing independently of selection.
+    pub(super) wheel_top: Option<usize>,
 }
 
 impl Default for MonitorState {
@@ -28,6 +30,7 @@ impl Default for MonitorState {
             collapsed: BTreeSet::from([ActivityGroup::Idle, ActivityGroup::Unavailable]),
             filtered_collapsed: BTreeSet::new(),
             anchor: None,
+            wheel_top: None,
         }
     }
 }
@@ -193,9 +196,61 @@ impl BmuxApp {
             .get(view.rows.get(view.selected)?.source_index)
     }
 
+    /// A committed hit must still be visible. Keep the current presentation and viewport.
+    pub(crate) fn select_monitor_hit(&mut self, id: SessionId) -> bool {
+        let view = self.monitor_tree();
+        let Some(index) = view
+            .rows
+            .iter()
+            .position(|row| self.child_summaries[row.source_index].id == id)
+        else {
+            return false;
+        };
+        self.monitor.anchor = Some(id);
+        self.child_panel_selected = index;
+        true
+    }
+
+    /// Scroll from the committed list window, preserving pending wheel steps between frames.
+    pub(crate) fn scroll_monitor(&mut self, hits: &bmux_tui::hit::HitMap, down: bool) {
+        use crate::monitor_presentation::MonitorAction;
+        let view = self.monitor_tree();
+        let visible = hits.regions().iter().filter_map(|hit| {
+            match MonitorAction::from_key(hit.id.as_str())? {
+                action @ (MonitorAction::Select(_) | MonitorAction::Group(_)) => {
+                    Some((hit.area.y, action))
+                }
+                _ => None,
+            }
+        });
+        let Some((_, first)) = visible.clone().min_by_key(|(y, _)| *y) else {
+            return;
+        };
+        let top = match first {
+            MonitorAction::Group(i) => view.headers.get(i).map(|header| header.1 + i),
+            MonitorAction::Select(id) => view
+                .rows
+                .iter()
+                .position(|row| self.child_summaries[row.source_index].id == id)
+                .map(|i| i + view.headers.partition_point(|header| header.1 <= i)),
+            _ => None,
+        };
+        let Some(top) = top else {
+            return;
+        };
+        let last = (view.rows.len() + view.headers.len()).saturating_sub(visible.count());
+        let current = self.monitor.wheel_top.unwrap_or(top).min(last);
+        self.monitor.wheel_top = Some(if down {
+            current.saturating_add(1).min(last)
+        } else {
+            current.saturating_sub(1)
+        });
+    }
+
     /// Move through the full loaded projection, skipping group headings.
     pub fn move_monitor_selection(&mut self, down: bool) {
         self.clear_workspace_preview();
+        self.monitor.wheel_top = None;
         let view = self.monitor_tree();
         let index = if down {
             (view.selected + 1).min(view.rows.len().saturating_sub(1))
@@ -233,6 +288,7 @@ impl BmuxApp {
 
     fn reveal_monitor_session(&mut self, session_id: SessionId) {
         self.clear_workspace_preview();
+        self.monitor.wheel_top = None;
         self.monitor.anchor = Some(session_id);
         if self.monitor.tree {
             self.reveal_monitor_ancestors(session_id);
@@ -244,6 +300,7 @@ impl BmuxApp {
 
     /// Alternate between activity and the loaded relationship tree.
     pub fn monitor_toggle_tree(&mut self) {
+        self.monitor.wheel_top = None;
         let selected = self.selected_monitor_session();
         self.monitor.tree = !self.monitor.tree;
         if let Some(id) = selected {
@@ -287,6 +344,7 @@ impl BmuxApp {
     /// Search loaded titles, identities, groups and normalized operations locally.
     pub fn monitor_set_filter(&mut self, filter: String) {
         self.clear_workspace_preview();
+        self.monitor.wheel_top = None;
         if self.monitor.anchor.is_none() {
             self.monitor.anchor = self.selected_monitor_session();
         }

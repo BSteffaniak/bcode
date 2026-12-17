@@ -284,6 +284,12 @@ pub struct BcodeRuntimeModel {
     pub committed_hits: bmux_tui::hit::HitMap,
     /// Consume the matching drag/release even if dismissal has reflowed the shell.
     monitor_press: Option<bmux_tui::event::MouseButton>,
+    /// Right boundary of the committed sidebar at divider press, even after reflow.
+    monitor_resize_right: Option<u16>,
+    monitor_click: Option<(
+        bcode_session_models::SessionId,
+        bmux_text_edit::pointer::ClickTracker,
+    )>,
     /// Last successfully committed logical content-selection scene.
     pub committed_selection: bmux_tui::selection::SelectionScene,
     committed_visual_targets: Vec<(bmux_tui::geometry::Rect, String)>,
@@ -1236,6 +1242,8 @@ impl BcodeRuntimeModel {
             presentation_damage: bmux_tui::damage::Damage::Full,
             committed_hits: bmux_tui::hit::HitMap::default(),
             monitor_press: None,
+            monitor_resize_right: None,
+            monitor_click: None,
             committed_selection: bmux_tui::selection::SelectionScene::new(),
             committed_visual_targets: Vec::new(),
             selected_plain_text: None,
@@ -1886,6 +1894,42 @@ impl BcodeRuntimeModel {
         }
     }
 
+    fn monitor_capture(
+        &mut self,
+        mouse: bmux_tui::event::MouseEvent,
+    ) -> Option<super::invalidation::UiInvalidation> {
+        use super::invalidation::UiInvalidation;
+        use bmux_tui::event::MouseEventKind;
+        match mouse.kind {
+            MouseEventKind::Down(_) => {
+                self.monitor_press = None;
+                self.monitor_resize_right = None;
+            }
+            MouseEventKind::Up(button) if self.monitor_press == Some(button) => {
+                self.monitor_press = None;
+                self.monitor_resize_right = None;
+                return Some(UiInvalidation::None);
+            }
+            MouseEventKind::Drag(button) if self.monitor_press == Some(button) => {
+                self.monitor_click = None;
+                if let Some(right) = self.monitor_resize_right
+                    && !self.loop_state.modal_foreground()
+                    && self.chat.app.monitor_pinned()
+                    && !self.chat.app.monitor_overlay()
+                {
+                    let width = right.saturating_sub(mouse.position.x).max(1);
+                    if self.chat.app.sidebar_width() != width {
+                        self.chat.app.set_sidebar_width(width);
+                        return Some(UiInvalidation::Structural);
+                    }
+                }
+                return Some(UiInvalidation::None);
+            }
+            _ => {}
+        }
+        None
+    }
+
     fn route_monitor_mouse(
         &mut self,
         mouse: bmux_tui::event::MouseEvent,
@@ -1894,17 +1938,14 @@ impl BcodeRuntimeModel {
         use super::monitor_presentation::MonitorAction;
         use bmux_tui::event::{MouseButton, MouseEventKind};
 
-        match mouse.kind {
-            MouseEventKind::Down(_) => self.monitor_press = None,
-            MouseEventKind::Up(button) if self.monitor_press == Some(button) => {
-                self.monitor_press = None;
-                return Some(UiInvalidation::None);
-            }
-            MouseEventKind::Drag(button) if self.monitor_press == Some(button) => {
-                return Some(UiInvalidation::None);
-            }
-            _ => {}
+        if let Some(damage) = self.monitor_capture(mouse) {
+            return Some(damage);
         }
+        let previous = if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            self.monitor_click.take()
+        } else {
+            None
+        };
         if self.loop_state.modal_foreground() || !self.chat.app.child_panel_open() {
             return None;
         }
@@ -1924,34 +1965,70 @@ impl BcodeRuntimeModel {
             return None;
         }
         let action = key.and_then(MonitorAction::from_key);
+        let panel = self
+            .committed_hits
+            .regions()
+            .iter()
+            .find(|hit| hit.id.as_str() == "child-monitor-panel")
+            .map(|hit| hit.area);
+        let overlay = self.chat.app.monitor_overlay()
+            || self
+                .committed_layout
+                .is_some_and(super::render::FrameLayout::monitor_overlays_body);
         if key != Some("child-monitor-panel") && action.is_none() {
             if let MouseEventKind::Down(button) = mouse.kind
                 && self.chat.app.child_panel_focused()
             {
-                self.monitor_press = Some(button);
                 self.chat.app.release_child_panel_focus();
+                if !overlay && key == Some("composer") {
+                    // Forward this same press to the editor, including cursor placement.
+                    return None;
+                }
+                self.monitor_press = Some(button);
                 return Some(UiInvalidation::Structural);
             }
             return None;
         }
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                self.chat
-                    .app
-                    .move_monitor_selection(mouse.kind == MouseEventKind::ScrollDown);
+                self.monitor_click = None;
+                self.chat.app.scroll_monitor(
+                    &self.committed_hits,
+                    mouse.kind == MouseEventKind::ScrollDown,
+                );
             }
             MouseEventKind::Down(button) => {
                 self.monitor_press = Some(button);
                 if button != MouseButton::Left {
                     return Some(UiInvalidation::None);
                 }
+                if action == Some(MonitorAction::Close) {
+                    if overlay {
+                        self.chat.app.release_child_panel_focus();
+                    } else {
+                        self.chat.app.toggle_sidebar();
+                    }
+                    return Some(UiInvalidation::Structural);
+                }
+                if !overlay
+                    && let Some(area) = panel
+                    && mouse.position.x == area.x
+                {
+                    self.monitor_resize_right = Some(area.right());
+                    return Some(UiInvalidation::None);
+                }
                 self.transcript_host.release_focus();
                 self.focused_visual = None;
                 self.loop_state.composer_interaction.dismiss();
                 self.chat.app.composer_submit.dismiss();
-                self.chat.app.open_child_panel();
+                if !overlay {
+                    self.chat.app.focus_sidebar();
+                }
+                if let Some(MonitorAction::Select(id)) = action {
+                    self.monitor_click = previous.filter(|(last, _)| *last == id);
+                }
                 if let Some(action) = action {
-                    self.activate_monitor_hit(action);
+                    self.activate_monitor_hit(action, mouse.position);
                 }
             }
             _ => return Some(UiInvalidation::None),
@@ -1959,17 +2036,42 @@ impl BcodeRuntimeModel {
         Some(UiInvalidation::Structural)
     }
 
-    fn activate_monitor_hit(&mut self, action: super::monitor_presentation::MonitorAction) {
+    fn activate_monitor_hit(
+        &mut self,
+        action: super::monitor_presentation::MonitorAction,
+        position: bmux_tui::geometry::Point,
+    ) {
         use super::monitor_presentation::MonitorAction;
         let request = match action {
+            MonitorAction::Close => return, // handled before focus transfer
             MonitorAction::Select(id) => {
-                self.chat.app.select_monitor_session(id);
+                if !self.chat.app.select_monitor_hit(id) {
+                    self.monitor_click = None;
+                    return;
+                }
+                let (_, clicks) = self
+                    .monitor_click
+                    .get_or_insert_with(|| (id, bmux_text_edit::pointer::ClickTracker::new()));
+                if clicks.register(
+                    position.x,
+                    position.y,
+                    self.transcript_host.now(),
+                    &bmux_text_edit::pointer::ClickPolicy::default(),
+                ) == 2
+                {
+                    self.monitor_click = None;
+                    super::session_flow::start_switch_session(
+                        &mut self.chat,
+                        id,
+                        super::history_flow::initial_transcript_window_request(self.committed_area),
+                    );
+                } else {
+                    self.peek_workspace_session();
+                }
                 None
             }
             MonitorAction::ToggleExpansion(id) => {
-                self.chat.app.select_monitor_session(id);
-                // A row may have vanished since the committed frame.
-                if self.chat.app.selected_monitor_session() != Some(id) {
+                if !self.chat.app.select_monitor_hit(id) {
                     return;
                 }
                 self.chat.app.expand_monitor_selected().map(|id| (id, None))
@@ -9406,6 +9508,54 @@ mod tests {
         );
         assert!(model.chat.app.child_panel_focused());
         drop(model);
+    }
+
+    #[tokio::test]
+    async fn sidebar_captures_resize_but_forwards_the_first_composer_press() {
+        use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
+        use bmux_tui::geometry::{Point, Rect};
+        use bmux_tui::hit::HitRegion;
+        let mut model = root_test_model();
+        model.chat.app.restore_sidebar(true, 32);
+        model.committed_hits.push(HitRegion::new(
+            "child-monitor-panel",
+            Rect::new(88, 0, 32, 24),
+        ));
+        model
+            .committed_hits
+            .push(HitRegion::new("composer", Rect::new(0, 19, 88, 4)));
+        let press = MouseEventKind::Down(MouseButton::Left);
+        for (kind, x) in [
+            (press, 88),
+            (MouseEventKind::Drag(MouseButton::Left), 76),
+            (MouseEventKind::Up(MouseButton::Left), 76),
+        ] {
+            assert!(
+                model
+                    .route_monitor_mouse(MouseEvent::new(kind, Point::new(x, 20)))
+                    .is_some()
+            );
+        }
+        assert_eq!(model.chat.app.sidebar_width(), 44);
+        assert!(!model.chat.app.child_panel_focused());
+        model.chat.app.focus_sidebar();
+        assert!(
+            model
+                .route_monitor_mouse(MouseEvent::new(press, Point::new(4, 20)))
+                .is_none()
+        );
+        assert!(!model.chat.app.child_panel_focused());
+        assert!(model.chat.app.monitor_pinned());
+        model
+            .committed_hits
+            .push(HitRegion::new("child-monitor-close", Rect::new(116, 0, 3, 1)).layer(2));
+        let close = MouseEvent::new(press, Point::new(117, 0));
+        model.chat.app.open_child_panel();
+        assert!(model.route_monitor_mouse(close).is_some());
+        assert!(!model.chat.app.monitor_overlay());
+        assert!(model.chat.app.monitor_pinned());
+        assert!(model.route_monitor_mouse(close).is_some());
+        assert!(!model.chat.app.monitor_pinned());
     }
 
     #[tokio::test]
