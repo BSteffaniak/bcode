@@ -1646,9 +1646,20 @@ impl SessionDb {
             session_id,
             crate::child_creation_observation::ChildCreationStage::SchemaInitialization,
         );
+        // A new database takes every schema migration in one transaction: committed one at a
+        // time (each with its tracking-row updates), they cost hundreds of synchronous log
+        // flushes, seconds on an ordinary disk, before the first event. All or none apply, so
+        // an interrupted initialization leaves no partly migrated schema behind.
+        let tx = db.db.begin_transaction().await?;
         // Keep migration runner state on the heap while polling the synchronous
         // database compiler through nested session-creation futures.
-        Box::pin(run_session_migrations(&**db.db)).await?;
+        match Box::pin(run_session_migrations(&*tx)).await {
+            Ok(()) => tx.commit().await?,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error.into());
+            }
+        }
         drop(stage_timer);
         let stage_timer = crate::child_creation_observation::timer(
             session_id,
