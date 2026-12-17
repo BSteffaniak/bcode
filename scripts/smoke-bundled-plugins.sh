@@ -25,11 +25,6 @@ export BCODE_STATE_DIR="${workdir}/state"
 cd "${root}"
 
 cargo build --quiet -p bcode --features distribution
-rm -rf \
-    "${fs_plugin_dir}" \
-    "${shell_plugin_dir}" \
-    "${openai_plugin_dir}" \
-    "${default_agents_plugin_dir}"
 ./scripts/install-bundled-plugins.sh "${install_root}" >/dev/null
 
 export XDG_CONFIG_HOME="${workdir}/config"

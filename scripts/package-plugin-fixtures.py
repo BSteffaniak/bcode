@@ -51,8 +51,8 @@ def main() -> None:
     output.add_argument("--nextest-env", action="store_true",
                         help="append NAME=path lines to $NEXTEST_ENV (nextest setup scripts)")
     args = parser.parse_args()
-    packager = runpy.run_path(str(root / "scripts/package-plugin.py"))["shared_packager"]()
-    shared = runpy.run_path(str(packager))
+    packaging = runpy.run_path(str(root / "scripts/package-plugin.py"))
+    shared = runpy.run_path(str(packaging["shared_packager"]()))
     selected = [fixture for fixture in FIXTURES if not args.fixture or fixture[0] in args.fixture]
     destination_root = root / "target/plugin-fixtures"
     environment = {}
@@ -71,10 +71,7 @@ def main() -> None:
             # copying the library: every test then loads one file, which the
             # system inspects once rather than on each fresh copy.
             plugin_root = destination_root / "roots" / name
-            installed = shared["install"](library, plugin_root, component, f"bcode-fixture-{name}")
-            for stale in installed.parent.iterdir():
-                if stale != installed and not stale.name.startswith("."):
-                    shutil.rmtree(stale)
+            packaging["install_replacing"](shared, library, plugin_root, component, f"bcode-fixture-{name}")
             environment[variable.removesuffix("_ARTIFACT") + "_PLUGIN_ROOT"] = str(plugin_root)
     report = {"schema_version": 1, "environment": environment}
     (destination_root / "artifacts.json").write_text(json.dumps(report, indent=2) + "\n")

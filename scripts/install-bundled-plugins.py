@@ -2,15 +2,15 @@
 """Package selected bundled plugin crates as shared-ABI dynamic components.
 
 Each crate packages itself (role features plus `define_plugin!`) through the
-selected shared packager; no wrapper crate is generated. Artifacts are installed
-immutably, with the crate's embedded declaration as their sidecar. This does not activate plugins, replace a
+selected shared packager; no wrapper crate is generated. Each artifact is
+installed immutably, with the crate's embedded declaration as its sidecar, and
+replaces the plugin's previously installed artifact of that component, so the
+root holds one build of each plugin. This does not activate plugins, replace a
 running daemon, or silently override bundled selection.
 """
 import argparse
 from pathlib import Path
 import runpy
-import subprocess
-import sys
 import tomllib
 
 
@@ -37,20 +37,22 @@ def main() -> None:
     unknown = set(selected) - declared
     if unknown:
         parser.error(f"not bundled implementation dependencies: {sorted(unknown)}")
-    packager = runpy.run_path(str(root / "scripts/package-plugin.py"))["shared_packager"]()
+    packaging = runpy.run_path(str(root / "scripts/package-plugin.py"))
+    shared = runpy.run_path(str(packaging["shared_packager"]()))
+    install_root = args.install_root.resolve()
     for package in dict.fromkeys(selected):
         dependency = dependencies[package]
         if not isinstance(dependency, dict) or "path" not in dependency:
             parser.error(f"{package} has no declared local implementation path")
         implementation = (root / dependency["path"]).resolve()
-        command = [sys.executable, str(packager), "--implementation-manifest", str(implementation / "Cargo.toml"),
-                   "--output", str(root / "target/plugin-packaging" / package / args.component),
-                   "--component", args.component, "--build", "--install-root", str(args.install_root.resolve())]
-        if args.release:
-            command.append("--release")
-        if args.target:
-            command.extend(["--target", args.target])
-        subprocess.run(command, check=True, cwd=root)
+        # One stable artifact id per build of a package, so a rebuild replaces its own
+        # library snapshot (`<target>/artifacts/<id>/`) instead of adding one, and an
+        # unchanged rebuild reproduces the installed artifact exactly.
+        profile = "release" if args.release else "debug"
+        artifact_id = "-".join(["bcode-bundled", package, args.component, profile, *filter(None, [args.target])])
+        library, _ = shared["build_direct"](implementation / "Cargo.toml", args.component, [], args.release,
+                                            args.target, None, artifact_id)
+        print(packaging["install_replacing"](shared, library, install_root, args.component, artifact_id))
 
 
 if __name__ == "__main__":

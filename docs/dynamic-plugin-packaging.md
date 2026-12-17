@@ -44,7 +44,10 @@ All scripts need Python 3.11+. Run them from the repository development shell.
 - `scripts/stage-plugin.py`: packages one crate's backend and installs it into a
   discovery root, as the smoke scripts need.
 - `scripts/install-bundled-plugins.py`: packages bundled crates and publishes
-  immutable artifacts (`--install-root`).
+  immutable artifacts into a discovery root (default `target/debug/plugins`),
+  replacing each plugin's previously installed artifact, so a root holds one
+  build of each plugin. `python3 -m unittest scripts/test_install_bundled_plugins.py`
+  tests the replacement.
 - `scripts/package-plugin-acceptance.py`: runs BMUX's acceptance driver over
   this worktree.
 
