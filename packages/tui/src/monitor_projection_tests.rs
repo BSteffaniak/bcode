@@ -204,67 +204,39 @@ fn attention_reveals_loaded_work_below_a_collapsed_tree_branch() {
 }
 
 #[test]
-fn clipped_activity_headings_keep_shortcuts_and_hits_across_preview_scroll() {
-    use crate::monitor_presentation::{MonitorAction, MonitorStyles, paint_with_context};
-    use bmux_tui::paint::PaintCx;
-
+fn group_offsets_and_shortcuts_stay_absolute_across_navigation_and_toggles() {
     let mut states = vec![vec![Running]; 18];
     states.extend([vec![InputWait], vec![Idle], vec![Unknown]]);
     let (mut app, page) = fixture(&states);
-    let theme = render::TuiTheme::for_app(&app);
-    let styles = MonitorStyles {
-        text: theme.text,
-        muted: theme.muted,
-        border: theme.border,
-        focused: theme.focused,
-        raised: theme.raised,
-        selection: theme.selection,
-        info: theme.info,
-        warning: theme.warning,
-        error: theme.error,
-    };
-    for height in [6, 12, 6] {
-        let area = Rect::new(0, 0, 22, height);
-        let mut buffer = Buffer::empty(area);
-        let hits = paint_with_context(
-            &app.monitor_presentation(),
-            &app.monitor_context(),
-            area,
-            true,
-            styles,
-            &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+    for index in 0..19 {
+        let (view, context) = app.monitor_frame();
+        assert_eq!(view.rows.len(), 19);
+        assert_eq!(view.selected, Some(index));
+        assert_eq!(view.details.as_ref(), view.rows.get(index));
+        assert_eq!(
+            context.groups,
+            [
+                (0, "v 1 Attention (1)".to_owned()),
+                (1, "v 2 Running (18)".to_owned()),
+                (19, "> 3 Idle (1)".to_owned()),
+                (19, "> 4 Unavailable (1)".to_owned()),
+            ]
         );
-        let selected = app.selected_monitor_session().unwrap();
-        assert!(
-            hits.iter()
-                .any(|hit| hit.action == MonitorAction::Select(selected))
-        );
-        for (index, label) in [(2, "> 3 Idle"), (3, "> 4 Unavailable")] {
-            let hit = hits
-                .iter()
-                .find(|hit| hit.action == MonitorAction::Group(index))
-                .unwrap();
-            let line = buffer.row_symbols(hit.rect.y).unwrap();
-            assert!(line.contains(label), "{line}");
-        }
-        for _ in 0..6 {
-            app.move_monitor_selection(true);
-        }
+        app.move_monitor_selection(true);
     }
     app.monitor_toggle_group(3);
-    assert!(
-        app.monitor_presentation()
-            .rows
-            .iter()
-            .any(|row| row.session_id == page.descendants[20].session_id)
-    );
+    app.move_monitor_selection(true);
+    let unavailable = page.descendants[20].session_id;
+    assert_eq!(app.selected_monitor_session(), Some(unavailable));
     app.monitor_toggle_group(2);
-    assert!(
-        app.monitor_presentation()
-            .rows
-            .iter()
-            .any(|row| row.session_id == page.descendants[19].session_id)
-    );
+    let (view, context) = app.monitor_frame();
+    assert_eq!(context.groups[3], (20, "v 4 Unavailable (1)".to_owned()));
+    assert_eq!(view.selected, Some(20));
+    assert_eq!(view.rows[19].session_id, page.descendants[19].session_id);
+    assert_eq!(view.rows[20].session_id, unavailable);
+    app.monitor_toggle_group(1);
+    assert_eq!(app.monitor_presentation().selected, Some(2));
+    assert_eq!(app.selected_monitor_session(), Some(unavailable));
 }
 
 #[test]

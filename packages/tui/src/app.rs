@@ -1749,31 +1749,27 @@ impl BmuxApp {
         use super::monitor_presentation::{MonitorPresentation, MonitorRow};
         let observations = &tree.observations;
         let now = super::time_format::unix_time_millis(std::time::SystemTime::now());
-        let start = tree.start;
-        let rows: Vec<_> = tree
+        // Walk preorder backwards: a shallower row ends all deeper sibling runs.
+        // This avoids rescanning each subtree for every connector.
+        let mut continuations = Vec::new();
+        let mut rows: Vec<_> = tree
             .rows
             .iter()
-            .enumerate()
-            .skip(start)
-            .take(monitor::PREVIEW)
-            .map(|(index, row)| {
+            .rev()
+            .map(|row| {
+                continuations.resize(row.depth + 1, false);
+                let last_sibling = !continuations[row.depth];
+                continuations[row.depth] = true;
                 let summary = &self.child_summaries[row.source_index];
                 let observation = observations.get(&summary.id);
-                let continues = |depth| {
-                    tree.rows
-                        .iter()
-                        .skip(index + 1)
-                        .take_while(|next| next.depth >= depth)
-                        .any(|next| next.depth == depth)
-                };
                 MonitorRow {
                     session_id: summary.id,
                     title: summary.display_title().to_owned(),
                     parent_id: summary.parent_id,
                     detached: row.detached && summary.parent_id != self.session_id,
                     depth: row.depth,
-                    ancestor_continuations: (0..row.depth.min(4)).map(continues).collect(),
-                    last_sibling: !continues(row.depth),
+                    ancestor_continuations: continuations[..row.depth.min(4)].to_vec(),
+                    last_sibling,
                     expanded: self.child_expanded.contains(
                         &bcode_session_view::navigation::SessionNavigationKey::from_summary(
                             summary,
@@ -1797,10 +1793,8 @@ impl BmuxApp {
                 }
             })
             .collect();
-        let selected = tree
-            .selected
-            .checked_sub(start)
-            .filter(|index| *index < rows.len());
+        rows.reverse();
+        let selected = (tree.selected < rows.len()).then_some(tree.selected);
         let selected_id = selected.map(|index| rows[index].session_id);
         MonitorPresentation {
             parent_title: self.session_title().unwrap_or("Session").to_owned(),
@@ -1819,7 +1813,7 @@ impl BmuxApp {
         }
     }
 
-    /// Bounded accepted observation rows; selection scrolls the preview rather than imposing a total limit.
+    /// All accepted observation rows in the bounded logical projection.
     #[must_use]
     pub fn child_panel_rows(&self) -> Vec<String> {
         if !self.child_panel_open() {
@@ -1828,7 +1822,6 @@ impl BmuxApp {
         let tree = self.monitor_tree();
         let overview = tree.overview(self.session_id);
         let mut rows = vec![format!("{overview} · {}", self.child_panel_focus_hint())];
-        let start = tree.start;
         let observations = &tree.observations;
         let now_ms = u64::try_from(
             std::time::SystemTime::now()
@@ -1837,13 +1830,7 @@ impl BmuxApp {
                 .as_millis(),
         )
         .unwrap_or(u64::MAX);
-        for (index, row) in tree
-            .rows
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(monitor::PREVIEW)
-        {
+        for (index, row) in tree.rows.iter().enumerate() {
             let summary = &self.child_summaries[row.source_index];
             let evidence = observations.get(&summary.id).map_or_else(
                 || "Activity unavailable · unscanned".to_owned(),
@@ -1893,7 +1880,11 @@ impl BmuxApp {
             ));
             rows.extend(page.issues.iter().take(2).cloned());
         }
-        if self.monitor_next_page().is_some() {
+        let selected_id = tree
+            .rows
+            .get(tree.selected)
+            .map(|row| self.child_summaries[row.source_index].id);
+        if self.monitor_continuation(selected_id).is_some() {
             rows.push(format!(
                 "{}: load next bounded child page",
                 self.shortcut_hint("monitor", "tui.monitor.nextPage")

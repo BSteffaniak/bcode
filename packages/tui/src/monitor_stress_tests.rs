@@ -1,4 +1,4 @@
-//! Bounded monitor regressions with more siblings than fit in a preview.
+//! Bounded monitor regressions across a large sibling set.
 use super::{BmuxApp, SessionId, session_summary};
 use bcode_session_models::{
     SessionActivity, SessionActivityCoverage, SessionActivityPage, SessionActivityState as State,
@@ -67,7 +67,7 @@ fn assert_selected(app: &BmuxApp, id: SessionId) {
     assert_eq!(app.selected_monitor_session(), Some(id));
     assert_eq!(view.details.as_ref().map(|row| row.session_id), Some(id));
     assert_eq!(
-        view.rows[view.selected.expect("visible selection")].session_id,
+        view.rows[view.selected.expect("logical selection")].session_id,
         id
     );
 }
@@ -76,21 +76,45 @@ fn assert_selected(app: &BmuxApp, id: SessionId) {
 fn scattered_activity_has_the_same_compact_order_for_reversed_pages() {
     let (mut children, mut activity) = siblings(SessionId::new());
     let active = [3, 14, 26, 37].map(|index| children.children[index].id);
-    let preview = |app: &BmuxApp| {
+    let project_ids = |app: &BmuxApp| {
         app.monitor_presentation()
             .rows
             .into_iter()
             .map(|row| row.session_id)
             .collect::<Vec<_>>()
     };
-    let forward = preview(&open(&children, &activity));
+    let forward = project_ids(&open(&children, &activity));
     assert_eq!(forward.len(), active.len());
     assert!(active.iter().all(|id| forward.contains(id)));
 
     // Use a fresh app so an existing metadata cache cannot mask insertion-order ties.
     children.children.reverse();
     activity.descendants.reverse();
-    assert_eq!(preview(&open(&children, &activity)), forward);
+    assert_eq!(project_ids(&open(&children, &activity)), forward);
+}
+
+#[test]
+fn entire_loaded_tree_remains_available_at_the_navigation_boundary() {
+    let (children, activity) = siblings(SessionId::new());
+    let mut app = open(&children, &activity);
+    app.monitor_toggle_tree();
+    let count = children.children.len();
+    for _ in 0..count {
+        app.move_monitor_selection(true);
+    }
+    let (view, context) = app.monitor_frame();
+    assert!(context.groups.is_empty());
+    assert_eq!(view.rows.len(), count);
+    assert_eq!(view.selected, Some(count - 1));
+    assert_selected(&app, view.rows[count - 1].session_id);
+    assert!(view.rows[..count - 1].iter().all(|row| !row.last_sibling));
+    assert!(view.rows[count - 1].last_sibling);
+    let lines = app.child_panel_rows();
+    assert_eq!(
+        lines.iter().filter(|line| line.contains("worker-")).count(),
+        count
+    );
+    assert!(lines[count].starts_with("› "));
 }
 
 #[test]
