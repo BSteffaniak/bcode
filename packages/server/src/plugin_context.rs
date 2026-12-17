@@ -897,6 +897,16 @@ async fn route_nested(
     if payload.len() > 256 * 1024 {
         return denied();
     }
+    // A JSON request to a generated contract crosses as its checked frame, through the
+    // schema the provider declares; its response is read back as JSON.
+    let Ok(mut json_call) =
+        state
+            .plugins
+            .prepare_json_call(plugin, &request.interface_id, &request.operation, payload)
+    else {
+        return denied();
+    };
+    let payload = json_call.take_payload();
     match route(
         state,
         bound,
@@ -907,6 +917,7 @@ async fn route_nested(
         depth,
     )
     .await
+    .map(|response| json_call.finish(response))
     {
         Ok(response) if response.error.is_none() => serde_json::from_slice(&response.payload)
             .map_or_else(
@@ -3124,9 +3135,9 @@ library = "libtest_wait_second.dylib"
                 invocation_id: String::new(),
                 request_id: format!("diagnostic-{timeout_ms}"),
                 route_id: None,
-                interface_id: "bcode.filesystem/v1".into(),
-                operation: "search_paths".into(),
-                payload: serde_json::json!({"query":"", "directory":"", "recursive":true, "timeout_ms":timeout_ms}),
+                interface_id: "filesystem-paths/v1".into(),
+                operation: "search-paths".into(),
+                payload: serde_json::json!({"request": {"search_query":"", "directory":"", "recursive":true, "timeout_ms":timeout_ms}}),
             };
             results.push((timeout_ms, route_nested(state, &bound, request, 1).await));
         }
@@ -3220,9 +3231,9 @@ library = "libtest_wait_second.dylib"
             invocation_id: String::new(),
             request_id: "nested".into(),
             route_id: None,
-            interface_id: "bcode.filesystem/v1".into(),
-            operation: "search_paths".into(),
-            payload: serde_json::json!({"query":"visible", "directory":"", "recursive":true, "scope":"workspace", "timeout_ms":1000}),
+            interface_id: "filesystem-paths/v1".into(),
+            operation: "search-paths".into(),
+            payload: serde_json::json!({"request": {"search_query":"visible", "directory":"", "recursive":true, "scope":"workspace", "timeout_ms":1000}}),
         };
         let result = route_nested(&state, &bound, request.clone(), 1).await;
         let ToolInvocationServiceResolution::Responded { payload } = result else {

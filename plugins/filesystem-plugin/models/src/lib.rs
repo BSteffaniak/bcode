@@ -3,14 +3,50 @@
 #![allow(clippy::multiple_crate_versions)]
 
 //! Portable filesystem contracts. This crate has no plugin entrypoint or runtime.
-//! Requests never carry workspace grants; the provider authorizes each invocation.
+//!
+//! Path discovery (`filesystem-paths/v1`) is declared in `bpdl/path-search.bpdl`. Requests
+//! never carry workspace grants; the provider authorizes each invocation through its
+//! invocation-bound host bridge, and unknown request fields are refused.
 
-pub mod path_search;
+/// The path-discovery contract generated from `bpdl/path-search.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/path_search.rs"));
+}
+
+/// Interface identity, operations and endpoints of `filesystem-paths/v1`.
+pub use bpdl::filesystem_paths as contract;
+pub use bpdl::filesystem_paths::{
+    SearchPathEntry, SearchPathKind, SearchPathMatchRange, SearchPathsInput, SearchPathsOutput,
+    SearchPathsScope, SearchPathsState,
+};
+
+impl SearchPathsOutput {
+    /// An empty, explicitly non-successful search outcome.
+    #[must_use]
+    pub fn terminal(state: SearchPathsState, reason: &str) -> Self {
+        Self {
+            entries: Vec::new(),
+            state,
+            reason: Some(reason.into()),
+            visited_entries: 0,
+            effective_scope: SearchPathsScope::Tracked,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use super::path_search::{
-        SearchPathEntry, SearchPathsRequest, SearchPathsResponse, SearchPathsState,
+    use super::{
+        SearchPathEntry, SearchPathsInput, SearchPathsOutput, SearchPathsScope, SearchPathsState,
+        contract,
     };
 
     #[test]
@@ -20,21 +56,24 @@ mod tests {
             serde_json::json!({"grant": {"root": "/tmp"}}),
             serde_json::json!({"invocation_id": "invented"}),
         ] {
-            assert!(serde_json::from_value::<SearchPathsRequest>(payload).is_err());
+            assert!(serde_json::from_value::<SearchPathsInput>(payload).is_err());
         }
     }
 
     #[test]
     fn incomplete_and_cancelled_are_not_empty_success() {
+        type Endpoint = contract::client::SearchPathsEndpoint;
         for state in [
             SearchPathsState::Incomplete,
             SearchPathsState::Cancelled,
             SearchPathsState::Unavailable,
         ] {
-            let response = SearchPathsResponse::terminal(state, "bounded");
-            let encoded = serde_json::to_vec(&response).expect("serialize response");
-            let decoded: SearchPathsResponse =
-                serde_json::from_slice(&encoded).expect("deserialize response");
+            let frame = bmux_plugin_sdk::encode_service_message(&SearchPathsOutput::terminal(
+                state, "bounded",
+            ))
+            .expect("encode response");
+            let decoded: <Endpoint as bmux_plugin_sdk::TypedServiceEndpoint>::Response =
+                bmux_plugin_sdk::decode_service_message(&frame).expect("decode response");
             assert_eq!(decoded.state, state);
             assert_eq!(decoded.entries, [] as [SearchPathEntry; 0]);
             assert_eq!(decoded.reason.as_deref(), Some("bounded"));
@@ -43,16 +82,20 @@ mod tests {
 
     #[test]
     fn request_defaults_and_unicode_survive_wire_roundtrip() {
-        let request = SearchPathsRequest {
-            query: "源/👩‍💻 e\u{301}".into(),
-            ..SearchPathsRequest::default()
-        };
-        let encoded = serde_json::to_vec(&request).expect("serialize request");
-        let decoded: SearchPathsRequest =
-            serde_json::from_slice(&encoded).expect("deserialize request");
-        assert_eq!(decoded.query, request.query);
-        assert_eq!(decoded.max_entries, request.max_entries);
-        assert_eq!(decoded.scope, request.scope);
+        let decoded: SearchPathsInput =
+            serde_json::from_value(serde_json::json!({"search_query": "源/👩‍💻 e\u{301}"}))
+                .expect("decode request");
+        assert_eq!(decoded.search_query, "源/👩‍💻 e\u{301}");
+        assert_eq!(
+            decoded,
+            SearchPathsInput {
+                search_query: decoded.search_query.clone(),
+                ..SearchPathsInput::default()
+            }
+        );
+        assert_eq!(decoded.scope, SearchPathsScope::Tracked);
+        assert!(decoded.recursive);
+        assert_eq!(decoded.max_results, 100);
         assert!(!decoded.refresh);
     }
 }

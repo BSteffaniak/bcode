@@ -11,7 +11,12 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
-serde = { workspace = true, features = ["derive", "std"] }
+bmux_ipc        = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
+serde           = { workspace = true, features = ["derive", "std"] }
+
+[build-dependencies]
+bcode_bpdl_build = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
@@ -19,3 +24,8 @@ serde_json = { workspace = true }
 [features]
 default          = []
 fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references these crates; machete cannot
+# trace OUT_DIR.
+ignored = ["bmux_ipc", "bmux_plugin_sdk", "serde"]

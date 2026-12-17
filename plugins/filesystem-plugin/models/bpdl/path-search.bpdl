@@ -1,39 +1,102 @@
-// Path-only discovery; authority stays in the invocation-bound host bridge.
+/// Bounded, path-only workspace discovery. Requests never carry workspace
+/// authority: the provider authorizes each invocation through its
+/// invocation-bound host bridge, and no file content is read or returned.
 plugin bcode.filesystem version 1;
+
 capability PATH_SEARCH = bcode.filesystem.paths;
 
+/// Discover workspace-relative paths.
 @capability(PATH_SEARCH)
 @interface-version(1)
 interface filesystem-paths {
-    enum search-paths-scope { tracked, workspace }
-    enum search-paths-state { complete, incomplete, cancelled, unavailable }
-    enum search-path-kind { file, directory }
-    record search-paths-input {
-        search-query: string,
-        scope: search-paths-scope,
-        refresh: bool,
-        directory: string,
-        recursive: bool,
-        include-hidden: bool,
-        max-results: u64,
-        max-entries: u64,
-        max-depth: u64,
-        timeout-ms: u64,
-        max-bytes: u64,
+    /// Requested or effective path inventory scope.
+    enum search-paths-scope {
+        /// Existing Git-index files, including staged additions.
+        @default tracked,
+        /// Tracked and nonignored untracked files; confined traversal outside a repository.
+        workspace,
     }
-    record search-path-match-range { start: u64, end: u64 }
+
+    /// Truthful traversal outcome; an empty complete result differs from an unavailable search.
+    enum search-paths-state {
+        /// All permitted entries in the requested scope were examined.
+        complete,
+        /// A budget, depth boundary, encoding limitation or inaccessible entry stopped work.
+        incomplete,
+        /// Invocation cancellation was observed.
+        cancelled,
+        /// Context, authorization, platform or root was unavailable. No results are returned.
+        unavailable,
+    }
+
+    /// Kind of a candidate. Symlinks and special files are never candidates.
+    enum search-path-kind {
+        /// Regular file (contents are not opened).
+        file,
+        /// Directory (a consumer may navigate using its relative path).
+        directory,
+    }
+
+    /// A path search. Roots and grants are host-owned, never request data.
+    @strict
+    record search-paths-input {
+        /// Case-insensitive Unicode subsequence matched against workspace-relative paths.
+        @default search-query: string,
+        /// Git-index tracked paths by default; `workspace` also includes untracked paths.
+        @default scope: search-paths-scope,
+        /// Bypass a fresh inventory and coalesce a bounded refresh.
+        @default refresh: bool,
+        /// Workspace-relative directory; empty means the workspace root. No `..` or absolute paths.
+        @default directory: string,
+        /// Recurse beneath `directory`; false returns its immediate children.
+        @default(true) recursive: bool,
+        /// Include dot-prefixed names, except `.git`, when host policy permits it.
+        @default include-hidden: bool,
+        /// Result bound, clamped to `1..=256`.
+        @default(100) max-results: u64,
+        /// Enumeration bound, clamped to `1..=250000`, including excluded names.
+        @default(250000) max-entries: u64,
+        /// Directory descent bound, clamped to `1..=64`.
+        @default(32) max-depth: u64,
+        /// Cooperative traversal deadline, clamped to `1..=1000` milliseconds.
+        @default(100) timeout-ms: u64,
+        /// Cumulative path-storage and output budget, clamped to `1024..=1048576` bytes.
+        @default(262144) max-bytes: u64,
+    }
+
+    /// Half-open byte range in the original UTF-8 relative path.
+    record search-path-match-range {
+        /// Inclusive byte offset.
+        start: u64,
+        /// Exclusive byte offset.
+        end: u64,
+    }
+
+    /// A workspace-relative candidate, not a file attachment or a content reference.
     record search-path-entry {
+        /// Exact UTF-8 workspace-relative path; spaces and Unicode are preserved.
         path: string,
         kind: search-path-kind,
+        /// Lower is better. Equal scores are ordered by exact relative path.
         score: u64,
-        match-ranges: list<search-path-match-range>,
+        /// Matching original-path byte ranges, empty for an empty query.
+        @default match-ranges: list<search-path-match-range>,
     }
+
+    /// A bounded, path-only result; consumers display non-complete states explicitly.
     record search-paths-output {
+        /// Candidates in deterministic score/path order within the examined scope.
         entries: list<search-path-entry>,
+        /// Whether the results exhaust the requested authorized scope.
         state: search-paths-state,
+        /// Stable reason code, never an operating-system error containing sensitive paths.
         reason: string?,
+        /// Directory entries examined, including hidden and ignored entries.
         visited-entries: u64,
-        effective-scope: search-paths-scope,
+        /// Scope actually searched; a non-repository fallback requires explicit workspace scope.
+        @default effective-scope: search-paths-scope,
     }
+
+    /// Search workspace paths.
     query search-paths(request: search-paths-input) -> search-paths-output;
 }

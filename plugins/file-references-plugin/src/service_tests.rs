@@ -182,8 +182,8 @@ fn typed_path_cancellation_is_preserved_without_reason_inference() {
         .request
         .payload_json::<ComposerSearchRequest>()
         .unwrap();
-    let paths = bcode_filesystem_models::path_search::SearchPathsResponse::terminal(
-        bcode_filesystem_models::path_search::SearchPathsState::Cancelled,
+    let paths = bcode_filesystem_models::SearchPathsOutput::terminal(
+        bcode_filesystem_models::SearchPathsState::Cancelled,
         "not_used_to_classify_cancellation",
     );
     assert_eq!(
@@ -198,8 +198,8 @@ fn unavailable_path_reason_does_not_masquerade_as_typed_cancellation() {
         .request
         .payload_json::<ComposerSearchRequest>()
         .unwrap();
-    let paths = bcode_filesystem_models::path_search::SearchPathsResponse::terminal(
-        bcode_filesystem_models::path_search::SearchPathsState::Unavailable,
+    let paths = bcode_filesystem_models::SearchPathsOutput::terminal(
+        bcode_filesystem_models::SearchPathsState::Unavailable,
         "cancelled",
     );
     assert_eq!(

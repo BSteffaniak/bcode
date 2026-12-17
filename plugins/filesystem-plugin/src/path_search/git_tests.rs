@@ -144,7 +144,7 @@ fn benchmark_100k_cold_warm_git_and_workspace() {
     let grant = root.grant();
     let baseline = SearchPathsRequest {
         scope: SearchPathsScope::Workspace,
-        query: "domain099feature0999".into(),
+        search_query: "domain099feature0999".into(),
         max_entries: 20_000,
         max_bytes: 262_144,
         timeout_ms: 1000,
@@ -162,7 +162,7 @@ fn benchmark_100k_cold_warm_git_and_workspace() {
     for scope in [SearchPathsScope::Tracked, SearchPathsScope::Workspace] {
         let mut query = SearchPathsRequest {
             scope,
-            query: "domain099feature0999".into(),
+            search_query: "domain099feature0999".into(),
             max_entries: 200_000,
             max_bytes: 1_048_576,
             timeout_ms: 1000,
@@ -430,7 +430,7 @@ fn nonrepository_workspace_fallback_reports_effective_scope_on_cache_hits() {
     for query in ["", "cand", "candidate"] {
         let response = inventory_authorized_search(
             &SearchPathsRequest {
-                query: query.into(),
+                search_query: query.into(),
                 ..request()
             },
             &root.grant(),

@@ -42,6 +42,16 @@ fn request() -> SearchPathsRequest {
         ..SearchPathsRequest::default()
     }
 }
+fn search_call(request: SearchPathsRequest) -> ServiceRequest {
+    bcode_plugin_sdk::endpoint_request::<SearchPathsEndpoint>(
+        &bcode_filesystem_models::contract::client::SearchPathsRequest { request },
+    )
+    .unwrap()
+}
+fn searched(context: &NativeServiceContext) -> SearchPathsResponse {
+    bcode_plugin_sdk::decode_endpoint_response::<SearchPathsEndpoint>(&super::invoke(context))
+        .unwrap()
+}
 fn search(
     request: &SearchPathsRequest,
     grant: &SearchPathsGrant,
@@ -91,7 +101,7 @@ fn unicode_spaces_fuzzy_and_directory_navigation() {
         ]
     );
     let query = SearchPathsRequest {
-        query: "中 s".into(),
+        search_query: "中 s".into(),
         ..request()
     };
     assert_eq!(
@@ -226,7 +236,7 @@ fn bounds_truthfully_distinguish_empty_truncated_and_cancelled() {
     });
     assert_eq!(response.state, SearchPathsState::Cancelled);
     let query = SearchPathsRequest {
-        query: "not present".into(),
+        search_query: "not present".into(),
         ..request()
     };
     let response = search(&query, &root.grant(), &|| false);
@@ -346,7 +356,7 @@ fn inventory_keeps_invalid_byte_omissions_partial_across_cache_reuse() {
     for query in ["", "visible"] {
         let response = super::inventory_search(
             &SearchPathsRequest {
-                query: query.into(),
+                search_query: query.into(),
                 ..request()
             },
             &grant,
@@ -724,11 +734,7 @@ fn authorized_service_invocation_returns_only_paths() {
     let cancellation = ServiceCancellation::default();
     let context = NativeServiceContext {
         plugin_id: "bcode.filesystem".into(),
-        request: ServiceRequest {
-            interface_id: "bcode.filesystem/v1".into(),
-            operation: OP_SEARCH_PATHS.into(),
-            payload: serde_json::to_vec(&request()).unwrap(),
-        },
+        request: search_call(request()),
         config: PluginConfigContext::default(),
         events: ServiceEventEmitter::default(),
         cancellation: cancellation.clone(),
@@ -739,9 +745,7 @@ fn authorized_service_invocation_returns_only_paths() {
         ),
         transient_progress_limits: TransientProgressLimits::default(),
     };
-    let response = super::super::invoke_filesystem_service(&context);
-    assert!(response.error.is_none());
-    let response: SearchPathsResponse = serde_json::from_slice(&response.payload).unwrap();
+    let response = searched(&context);
     assert_eq!(response.state, SearchPathsState::Complete);
     assert_eq!(paths(&response), ["file name.rs"]);
     assert!(
@@ -770,11 +774,7 @@ fn cooperative_deadline_is_observed_before_more_enumeration() {
 fn missing_bridge_and_caller_supplied_root_fail_closed() {
     let mut context = NativeServiceContext {
         plugin_id: "bcode.filesystem".into(),
-        request: ServiceRequest {
-            interface_id: "bcode.filesystem/v1".into(),
-            operation: OP_SEARCH_PATHS.into(),
-            payload: serde_json::to_vec(&request()).unwrap(),
-        },
+        request: search_call(request()),
         config: PluginConfigContext::default(),
         events: ServiceEventEmitter::default(),
         cancellation: ServiceCancellation::default(),
@@ -782,12 +782,13 @@ fn missing_bridge_and_caller_supplied_root_fail_closed() {
         transient_progress_limits: TransientProgressLimits::default(),
     };
     assert_eq!(
-        invoke_response(&context).reason.as_deref(),
+        searched(&context).reason.as_deref(),
         Some("authorization_unavailable")
     );
+    // A caller-supplied root is not a request field: the frame is refused.
     context.request.payload = br#"{"invocation_id":"x","workspace_root":"/"}"#.to_vec();
     assert_eq!(
-        invoke_response(&context).reason.as_deref(),
+        searched(&context).reason.as_deref(),
         Some("invalid_request")
     );
 }

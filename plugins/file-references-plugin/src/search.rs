@@ -1,7 +1,8 @@
 //! Typed daemon search preparation. No client-local discovery or content IO.
 
-use bcode_filesystem_models::path_search::{
-    SearchPathKind, SearchPathsRequest, SearchPathsResponse, SearchPathsScope, SearchPathsState,
+use bcode_filesystem_models::{
+    SearchPathKind, SearchPathsInput as SearchPathsRequest,
+    SearchPathsOutput as SearchPathsResponse, SearchPathsScope, SearchPathsState, contract,
 };
 use bcode_plugin_sdk::composer::{ComposerSearchRequest, ComposerSnapshot};
 use bcode_plugin_sdk::prelude::*;
@@ -18,15 +19,15 @@ pub struct Config {
     /// Include dot entries only when the daemon policy also authorizes them.
     pub include_hidden: bool,
     /// Maximum displayed candidates, additionally bounded by the composer request.
-    pub max_results: usize,
+    pub max_results: u64,
     /// Maximum examined entries.
-    pub max_entries: usize,
+    pub max_entries: u64,
     /// Maximum subtree depth.
-    pub max_depth: usize,
+    pub max_depth: u64,
     /// Cooperative search deadline in milliseconds.
     pub timeout_ms: u64,
     /// Maximum path-only discovery storage.
-    pub max_bytes: usize,
+    pub max_bytes: u64,
 }
 
 impl Default for Config {
@@ -119,11 +120,14 @@ pub fn prepare(
     Ok(SearchPathsRequest {
         scope,
         refresh,
-        query: query.to_owned(),
+        search_query: query.to_owned(),
         directory: directory.to_owned(),
         recursive: true,
         include_hidden: config.include_hidden,
-        max_results: config.max_results.clamp(1, 64).min(request.max_results),
+        max_results: config
+            .max_results
+            .clamp(1, 64)
+            .min(u64::try_from(request.max_results).unwrap_or(u64::MAX)),
         max_entries: config.max_entries.clamp(1, 250_000),
         max_depth: config.max_depth.clamp(1, 64),
         timeout_ms: config.timeout_ms.clamp(1, 1000),
@@ -167,115 +171,36 @@ fn discover(
     request: &ComposerSearchRequest,
     prepared: &SearchPathsRequest,
 ) -> Result<SearchPathsResponse, &'static str> {
-    use crate::path_search_transport::filesystem_paths::{SearchPathsInput, client};
-    let mut request_value = serde_json::to_value(prepared).map_err(|_| "encode_failed")?;
-    let object = request_value.as_object_mut().ok_or("encode_failed")?;
-    let query = object.remove("query").ok_or("encode_failed")?;
-    object.insert("search_query".into(), query);
-    let input: SearchPathsInput =
-        serde_json::from_value(request_value).map_err(|_| "encode_failed")?;
-    let mut bridge = PathSearchBridge {
-        context,
-        request_id: format!("{}:paths", request.request_id),
-        failure: PathSearchFailure::Unavailable,
-    };
-    let response = futures::executor::block_on(client::search_paths(&mut bridge, input))
-        .map_err(|_| bridge.failure.code())?;
-    serde_json::from_value(serde_json::to_value(response).map_err(|_| "invalid_response")?)
-        .map_err(|_| "invalid_response")
-}
-
-// Only the generated path endpoint is accepted here. Authority and cancellation
-// remain in the invocation-bound bridge, never in the generated request record.
-#[derive(Clone, Copy)]
-enum PathSearchFailure {
-    Unavailable,
-    Cancelled,
-}
-
-impl PathSearchFailure {
-    const fn code(self) -> &'static str {
-        match self {
-            Self::Unavailable => "search_unavailable",
-            Self::Cancelled => "cancelled",
+    // The nested route bridges this JSON call to the contract's checked frame. Authority
+    // and cancellation stay in the invocation-bound bridge, never in the request record.
+    let payload = serde_json::to_value(contract::client::SearchPathsRequest {
+        request: prepared.clone(),
+    })
+    .map_err(|_| "encode_failed")?;
+    let response = context
+        .bridge
+        .request(&ServiceBridgeRequest::InvokeService(
+            ToolInvocationServiceRequest {
+                invocation_id: String::new(),
+                request_id: format!("{}:paths", request.request_id),
+                route_id: None,
+                interface_id: contract::INTERFACE_ID.as_str().to_owned(),
+                operation: contract::OP_SEARCH_PATHS.as_str().to_owned(),
+                payload,
+            },
+        ))
+        .map_err(|_| "search_unavailable")?;
+    match response {
+        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded { payload }) => {
+            if context.cancellation.is_cancelled() {
+                return Err("cancelled");
+            }
+            serde_json::from_value(payload).map_err(|_| "invalid_response")
         }
-    }
-}
-
-struct PathSearchBridge<'a> {
-    context: &'a NativeServiceContext,
-    request_id: String,
-    // Generated transport errors erase the nested resolution. Keep only typed
-    // cancellation evidence, never infer it from diagnostics or a late flag.
-    failure: PathSearchFailure,
-}
-
-impl bmux_plugin_sdk::TypedDispatchClient for PathSearchBridge<'_> {
-    fn invoke_service_raw(
-        &mut self,
-        _capability: &str,
-        _kind: bmux_ipc::InvokeServiceKind,
-        interface: &str,
-        operation: &str,
-        payload: Vec<u8>,
-    ) -> impl std::future::Future<Output = bmux_plugin_sdk::TypedDispatchClientResult<Vec<u8>>> + Send
-    {
-        self.failure = PathSearchFailure::Unavailable;
-        let result = (|| {
-            use crate::path_search_transport::filesystem_paths::{
-                self, SearchPathsOutput, client::SearchPathsRequest,
-            };
-            use bmux_plugin_sdk::TypedDispatchClientError;
-            let failed = || {
-                TypedDispatchClientError::transport(
-                    interface,
-                    operation,
-                    "path discovery unavailable",
-                )
-            };
-            if interface != filesystem_paths::INTERFACE_ID.as_str()
-                || operation != filesystem_paths::OP_SEARCH_PATHS.as_str()
-            {
-                return Err(failed());
-            }
-            if self.context.cancellation.is_cancelled() {
-                self.failure = PathSearchFailure::Cancelled;
-                return Err(failed());
-            }
-            let request: SearchPathsRequest =
-                bmux_plugin_sdk::decode_service_message(&payload).map_err(|_| failed())?;
-            let response = self
-                .context
-                .bridge
-                .request(&ServiceBridgeRequest::InvokeService(
-                    ToolInvocationServiceRequest {
-                        invocation_id: String::new(),
-                        request_id: self.request_id.clone(),
-                        route_id: None,
-                        interface_id: interface.to_owned(),
-                        operation: operation.to_owned(),
-                        payload: serde_json::to_value(request).map_err(|_| failed())?,
-                    },
-                ))
-                .map_err(|_| failed())?;
-            let payload = match response {
-                ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
-                    payload,
-                }) => payload,
-                ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled) => {
-                    self.failure = PathSearchFailure::Cancelled;
-                    return Err(failed());
-                }
-                _ => return Err(failed()),
-            };
-            if self.context.cancellation.is_cancelled() {
-                return Err(failed());
-            }
-            let response: SearchPathsOutput =
-                serde_json::from_value(payload).map_err(|_| failed())?;
-            bmux_plugin_sdk::encode_service_message(&response).map_err(|_| failed())
-        })();
-        std::future::ready(result)
+        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled) => {
+            Err("cancelled")
+        }
+        _ => Err("search_unavailable"),
     }
 }
 
@@ -344,11 +269,13 @@ pub fn snapshot(
         candidate.matched_ranges = entry
             .match_ranges
             .into_iter()
-            .map(|range| bcode_plugin_sdk::composer::ComposerTextRange {
-                start: range.start,
-                end: range.end,
+            .map(|range| {
+                Ok(bcode_plugin_sdk::composer::ComposerTextRange {
+                    start: usize::try_from(range.start).map_err(|_| "invalid_range")?,
+                    end: usize::try_from(range.end).map_err(|_| "invalid_range")?,
+                })
             })
-            .collect();
+            .collect::<Result<_, &'static str>>()?;
         if entry.kind == SearchPathKind::Directory {
             let mut state = interaction_state.clone();
             state.insert("directory".to_owned(), entry.path);
@@ -465,15 +392,15 @@ mod tests {
         assert!(prepare(&input, &config).is_err());
         let fuzzy = prepare(&request("@sr/ht"), &config).unwrap();
         assert_eq!(fuzzy.directory, "");
-        assert_eq!(fuzzy.query, "sr/ht");
+        assert_eq!(fuzzy.search_query, "sr/ht");
         input.action_id = None;
         let path = "src/how-to-my-life.txt";
         let response = SearchPathsResponse {
-            entries: vec![bcode_filesystem_models::path_search::SearchPathEntry {
+            entries: vec![bcode_filesystem_models::SearchPathEntry {
                 path: path.into(),
                 kind: SearchPathKind::File,
                 score: 0,
-                match_ranges: vec![bcode_filesystem_models::path_search::SearchPathMatchRange {
+                match_ranges: vec![bcode_filesystem_models::SearchPathMatchRange {
                     start: 0,
                     end: 1,
                 }],
@@ -499,15 +426,15 @@ mod tests {
         let prepared = prepare(
             &input,
             &Config {
-                max_results: usize::MAX,
-                max_entries: usize::MAX,
+                max_results: u64::MAX,
+                max_entries: u64::MAX,
                 timeout_ms: 0,
                 ..Config::default()
             },
         )
         .unwrap();
         assert_eq!(prepared.directory, "two words/src");
-        assert_eq!(prepared.query, "");
+        assert_eq!(prepared.search_query, "");
         assert_eq!(prepared.max_results, 8);
         assert_eq!(prepared.max_entries, 250_000);
         assert_eq!(prepared.timeout_ms, 1);
@@ -613,7 +540,7 @@ mod tests {
                 .insert("directory".into(), directory.into());
             let prepared = prepare(&next, &Config::default()).unwrap();
             assert_eq!(prepared.directory, directory);
-            assert_eq!(prepared.query, "文");
+            assert_eq!(prepared.search_query, "文");
             let file = crate::state::path_candidate(
                 &next,
                 "file".into(),
@@ -634,7 +561,7 @@ mod tests {
 
     #[test]
     fn mixed_unpresentable_names_keep_valid_peers_and_mark_truncation() {
-        use bcode_filesystem_models::path_search::SearchPathEntry;
+        use bcode_filesystem_models::SearchPathEntry;
         for name in [
             "bad\nname".to_owned(),
             "x".repeat(1025),
@@ -679,7 +606,7 @@ mod tests {
 
     #[test]
     fn deterministic_ranked_snapshot_and_rejection() {
-        use bcode_filesystem_models::path_search::SearchPathEntry;
+        use bcode_filesystem_models::SearchPathEntry;
         let request = request("@s");
         let response = SearchPathsResponse {
             entries: vec![

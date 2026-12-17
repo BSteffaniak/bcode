@@ -1,6 +1,6 @@
 //! Path-only composer search over an invocation-authorized workspace.
 //!
-//! `bcode.filesystem/v1`, operation `search_paths`, uses the JSON types below.
+//! Serves `filesystem-paths/v1` (`bcode_filesystem_models::contract`), declared in BPDL.
 //! Authorization is NOT part of the caller's payload: the invocation-bound host
 //! bridge must implement `bcode.workspace-access/v1/authorize`.
 //! It must verify the invocation identity, derive canonical workspace context,
@@ -30,101 +30,40 @@ use bcode_plugin_sdk::workspace_access::{
 };
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 
-/// Filesystem wire operation, additive to the existing v1 service.
-pub use bcode_filesystem_models::path_search::OP_SEARCH_PATHS;
 /// Invocation-bound host authorization interface, version 1.
 pub const PATH_SEARCH_AUTHORIZATION_INTERFACE: &str = WORKSPACE_ACCESS_INTERFACE_ID;
 
-pub use bcode_filesystem_models::path_search::{
-    SearchPathEntry, SearchPathKind, SearchPathMatchRange, SearchPathsRequest, SearchPathsResponse,
-    SearchPathsScope, SearchPathsState,
+pub use bcode_filesystem_models::{
+    SearchPathEntry, SearchPathKind, SearchPathMatchRange, SearchPathsInput as SearchPathsRequest,
+    SearchPathsOutput as SearchPathsResponse, SearchPathsScope, SearchPathsState,
 };
 
+type SearchPathsEndpoint = bcode_filesystem_models::contract::client::SearchPathsEndpoint;
+
+/// Answer one `search-paths` call. Every failure is a terminal search state, never a
+/// service error.
 pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    let response = invoke_response(context);
-    super::json_response(&response)
-}
-
-pub(crate) fn invoke_generated(context: NativeServiceContext) -> ServiceResponse {
-    use crate::path_search_transport::filesystem_paths::{
-        FilesystemPathsClient, client::SearchPathsRequest,
+    let response = if context.request.payload.len() > 16_384 {
+        SearchPathsResponse::terminal(SearchPathsState::Unavailable, "request_too_large")
+    } else {
+        bcode_plugin_sdk::decode_endpoint_request::<SearchPathsEndpoint>(&context.request)
+            .map_or_else(
+                |_| SearchPathsResponse::terminal(SearchPathsState::Unavailable, "invalid_request"),
+                |call| authorized_search(context, &call.request),
+            )
     };
-    use futures::FutureExt as _;
-
-    let Ok(request) = context.request.payload_json::<SearchPathsRequest>() else {
-        return ServiceResponse::error("invalid_request", "invalid path-search request");
-    };
-    let provider = FilesystemPathsClient::new(std::sync::Arc::new(PathSearchProvider { context }));
-    // Enumeration is synchronous and returns a ready future. Do not enter a nested
-    // executor when this provider is reached through a generated in-process client.
-    provider
-        .search_paths(request.request)
-        .now_or_never()
-        .map_or_else(
-            || {
-                ServiceResponse::error(
-                    "provider_pending",
-                    "path search did not finish synchronously",
-                )
-            },
-            |response| super::json_response(&response),
-        )
+    bcode_plugin_sdk::endpoint_response::<SearchPathsEndpoint>(&response)
 }
 
-// The generated provider retains the original invocation context, including its
-// authorized bridge and live cancellation, throughout filesystem enumeration.
-struct PathSearchProvider {
-    context: NativeServiceContext,
-}
-
-impl crate::path_search_transport::filesystem_paths::FilesystemPathsService for PathSearchProvider {
-    fn search_paths<'a>(
-        &'a self,
-        request: crate::path_search_transport::filesystem_paths::SearchPathsInput,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = crate::path_search_transport::filesystem_paths::SearchPathsOutput,
-                > + Send
-                + 'a,
-        >,
-    > {
-        use crate::path_search_transport::filesystem_paths::{
-            SearchPathsOutput, SearchPathsScope as WireScope, SearchPathsState as WireState,
-        };
-        let response = (|| {
-            let mut value = serde_json::to_value(request).ok()?;
-            let object = value.as_object_mut()?;
-            let query = object.remove("search_query")?;
-            object.insert("query".into(), query);
-            let mut context = self.context.clone();
-            context.request.payload = serde_json::to_vec(&value).ok()?;
-            let response = invoke_response(&context);
-            serde_json::from_value::<SearchPathsOutput>(serde_json::to_value(response).ok()?).ok()
-        })()
-        .unwrap_or_else(|| SearchPathsOutput {
-            entries: Vec::new(),
-            state: WireState::Unavailable,
-            reason: Some("invalid_request".into()),
-            visited_entries: 0,
-            effective_scope: WireScope::Tracked,
-        });
-        Box::pin(std::future::ready(response))
-    }
-}
-
-fn invoke_response(context: &NativeServiceContext) -> SearchPathsResponse {
+fn authorized_search(
+    context: &NativeServiceContext,
+    request: &SearchPathsRequest,
+) -> SearchPathsResponse {
     use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
     if context.cancellation.is_cancelled() {
         return SearchPathsResponse::terminal(SearchPathsState::Cancelled, "cancelled");
     }
-    if context.request.payload.len() > 16_384 {
-        return SearchPathsResponse::terminal(SearchPathsState::Unavailable, "request_too_large");
-    }
-    let Ok(request) = context.request.payload_json::<SearchPathsRequest>() else {
-        return SearchPathsResponse::terminal(SearchPathsState::Unavailable, "invalid_request");
-    };
-    if !valid_request(&request) {
+    if !valid_request(request) {
         return SearchPathsResponse::terminal(SearchPathsState::Unavailable, "invalid_request");
     }
     let authorization = WorkspaceAccessRequest {
@@ -167,7 +106,7 @@ fn invoke_response(context: &NativeServiceContext) -> SearchPathsResponse {
         }
     };
     search_with_metadata(
-        &request,
+        request,
         &grant,
         &|| context.cancellation.is_cancelled(),
         &|path| {
@@ -211,6 +150,11 @@ fn invoke_response(context: &NativeServiceContext) -> SearchPathsResponse {
     )
 }
 
+/// A request bound as a count, clamped to `min..=max`.
+fn request_bound(value: u64, min: usize, max: usize) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX).clamp(min, max)
+}
+
 fn valid_relative(path: &Path) -> bool {
     path.to_str().is_some_and(|directory| {
         WorkspaceAccessRequest {
@@ -223,7 +167,7 @@ fn valid_relative(path: &Path) -> bool {
 }
 
 fn valid_request(request: &SearchPathsRequest) -> bool {
-    request.query.len() <= 1024
+    request.search_query.len() <= 1024
         && WorkspaceAccessRequest {
             directory: request.directory.clone(),
             recursive: request.recursive,
@@ -292,7 +236,7 @@ mod walk {
         Component, Duration, Instant, Path, PathBuf, SearchPathEntry, SearchPathKind,
         SearchPathsGrant, SearchPathsRequest, SearchPathsResponse, SearchPathsState,
         WorkspaceResourceGrant, child, excluded, git_policy, ignore_policy, inventory, matcher,
-        prepared, under, valid_relative, valid_request, workspace_inventory,
+        prepared, request_bound, under, valid_relative, valid_request, workspace_inventory,
     };
     use bcode_confined_fs::{Dir, EntryKind, FileIdentity, Metadata};
     use std::io::Read as _;
@@ -551,7 +495,7 @@ mod walk {
                 progress.pending.pop();
                 for path in &captured {
                     if let Some(child) = path.strip_suffix('/') {
-                        if depth >= request.max_depth.clamp(1, 64) {
+                        if depth >= request_bound(request.max_depth, 1, 64) {
                             return Err("depth_limit".into());
                         }
                         progress.bytes = progress.bytes.saturating_add(
@@ -625,7 +569,7 @@ mod walk {
             let limit = if self.capture.is_some() {
                 32 * 1024 * 1024
             } else {
-                self.request.max_bytes.clamp(1024, 1_048_576)
+                request_bound(self.request.max_bytes, 1024, 1_048_576)
             };
             if total > limit {
                 self.mark("byte_limit");
@@ -894,7 +838,7 @@ mod walk {
                 return true;
             }
             let request = self.request;
-            let matched = match matcher::find(path, &request.query, &mut || self.tick()) {
+            let matched = match matcher::find(path, &request.search_query, &mut || self.tick()) {
                 Ok(Some(matched)) => matched,
                 Ok(None) => return true,
                 Err(reason) => {
@@ -905,10 +849,10 @@ mod walk {
             let entry = SearchPathEntry {
                 path: path.into(),
                 kind,
-                score: matched.score,
+                score: u64::try_from(matched.score).unwrap_or(u64::MAX),
                 match_ranges: matched.ranges,
             };
-            let limit = request.max_results.clamp(1, 256);
+            let limit = request_bound(request.max_results, 1, 256);
             if self.response.entries.len() == limit {
                 let worst = self
                     .response
@@ -942,7 +886,7 @@ mod walk {
             prepared: &'a prepared::Prepared,
             grant: &SearchPathsGrant,
         ) -> Option<Vec<(usize, &'a str, SearchPathKind)>> {
-            let query = matcher::Query::new(&self.request.query);
+            let query = matcher::Query::new(&self.request.search_query);
             let mut ranked = Vec::new();
             let directory = self.request.directory.as_str();
             let prefix = if directory.is_empty() {
@@ -967,7 +911,7 @@ mod walk {
                 }
                 let depth = entry.depth - base_depth;
                 if depth == 0
-                    || depth > self.request.max_depth.clamp(1, 64)
+                    || depth > request_bound(self.request.max_depth, 1, 64)
                     || (!self.request.recursive && depth != 1)
                 {
                     continue;
@@ -1008,7 +952,7 @@ mod walk {
                 return;
             }
             for (_, path, kind) in ranked {
-                if self.response.entries.len() >= self.request.max_results.clamp(1, 256) {
+                if self.response.entries.len() >= request_bound(self.request.max_results, 1, 256) {
                     self.mark("result_limit");
                     break;
                 }
@@ -1106,7 +1050,7 @@ mod walk {
                     return false;
                 }
                 if kind == SearchPathKind::Directory && self.request.recursive {
-                    if depth >= self.request.max_depth.clamp(1, 64) {
+                    if depth >= request_bound(self.request.max_depth, 1, 64) {
                         self.mark("depth_limit");
                         continue;
                     }

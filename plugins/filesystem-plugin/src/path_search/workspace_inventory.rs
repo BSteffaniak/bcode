@@ -49,7 +49,7 @@ struct SnapshotKey {
     exclusions: Vec<PathBuf>,
     directory: String,
     hidden: bool,
-    depth: usize,
+    depth: u64,
     policy: [u8; 32],
 }
 struct Snapshot {
@@ -318,7 +318,7 @@ mod tests {
         );
         assert_eq!(first.unwrap_err(), "time_limit");
         let extended_request = SearchPathsRequest {
-            query: "extended-query".into(),
+            search_query: "extended-query".into(),
             ..request.clone()
         };
         let second = resume_capture(

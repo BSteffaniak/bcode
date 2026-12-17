@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-const FILESYSTEM_INTERFACE_ID: &str = "bcode.filesystem/v1";
 const DEFAULT_SEARCH_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_GREP_MAX_MATCHES: usize = 100;
 const DEFAULT_FIND_MAX_RESULTS: usize = 1_000;
@@ -43,9 +42,8 @@ impl RustPlugin for FilesystemPlugin {
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
-            FILESYSTEM_INTERFACE_ID => invoke_filesystem_service(&context),
-            "filesystem-paths/v1" if context.request.operation == "search-paths" => {
-                path_search::invoke_generated(context)
+            interface if interface == bcode_filesystem_models::contract::INTERFACE_ID.as_str() => {
+                path_search::invoke(&context)
             }
             _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(&context),
             _ => ServiceResponse::error(
@@ -118,20 +116,10 @@ struct ReadRequest {
     limit: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
-struct ReadResponse {
-    contents: String,
-}
-
 #[derive(Debug, Deserialize)]
 struct WriteRequest {
     path: PathBuf,
     contents: String,
-}
-
-#[derive(Debug, Serialize)]
-struct WriteResponse {
-    bytes_written: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,19 +129,9 @@ struct EditRequest {
     new_text: String,
 }
 
-#[derive(Debug, Serialize)]
-struct EditResponse {
-    replacements: usize,
-}
-
 #[derive(Debug, Deserialize)]
 struct ExistsRequest {
     path: PathBuf,
-}
-
-#[derive(Debug, Serialize)]
-struct ExistsResponse {
-    exists: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -301,33 +279,6 @@ struct StatResponse {
     exists: bool,
     kind: String,
     len: Option<u64>,
-}
-
-fn invoke_filesystem_service(context: &NativeServiceContext) -> ServiceResponse {
-    let request = &context.request;
-    let _mutation_guard = if matches!(request.operation.as_str(), "write" | "edit") {
-        match coordination::acquire(&|| context.cancellation.is_cancelled()) {
-            Ok(guard) => Some(guard),
-            Err(error) => return io_error(&error),
-        }
-    } else {
-        None
-    };
-    match request.operation.as_str() {
-        path_search::OP_SEARCH_PATHS => path_search::invoke(context),
-        "read" => read_file(request),
-        "write" => write_file(request),
-        "edit" => edit_file(context),
-        "exists" => path_exists(request),
-        "list" => list_directory_service(request),
-        "find" => find_paths_service(request),
-        "grep" => grep_files_service(request),
-        "stat" => stat_path_service(request),
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported filesystem service operation",
-        ),
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1995,104 +1946,6 @@ fn resolve_session_path(cwd: Option<&Path>, path: &Path) -> PathBuf {
     }
 }
 
-fn read_file(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<ReadRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    match std::fs::read_to_string(&request.path) {
-        Ok(contents) => json_response(&ReadResponse { contents }),
-        Err(error) => io_error(&error),
-    }
-}
-
-fn write_file(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WriteRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    match write_file_inner(&request.path, &request.contents) {
-        Ok(bytes_written) => json_response(&WriteResponse { bytes_written }),
-        Err(error) => io_error(&error),
-    }
-}
-
-fn edit_file(context: &NativeServiceContext) -> ServiceResponse {
-    let request = match context.request.payload_json::<EditRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    let limits = match batch_request::snapshot_limits(&context.config.config) {
-        Ok(limits) => limits,
-        Err(error) => return ServiceResponse::error("edit_error", error),
-    };
-    match edit_file_inner(&request, limits.max_file_bytes, &|| {
-        context.cancellation.is_cancelled()
-    }) {
-        Ok((replacements, _)) => json_response(&EditResponse { replacements }),
-        Err(error) => ServiceResponse::error("edit_error", error),
-    }
-}
-
-fn path_exists(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<ExistsRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    json_response(&ExistsResponse {
-        exists: request.path.exists(),
-    })
-}
-
-fn list_directory_service(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<ListRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    list_directory(
-        &request,
-        bcode_plugin_sdk::ServiceCancellation::default(),
-        None,
-    )
-    .map_or_else(
-        |error| io_error(&error),
-        |response| json_response(&response),
-    )
-}
-
-fn find_paths_service(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<FindRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    find_paths(&request).map_or_else(
-        |error| io_error(&error),
-        |response| json_response(&response),
-    )
-}
-
-fn grep_files_service(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<GrepRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    grep_files(&request).map_or_else(
-        |error| io_error(&error),
-        |response| json_response(&response),
-    )
-}
-
-fn stat_path_service(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<StatRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    stat_path(&request).map_or_else(
-        |error| io_error(&error),
-        |response| json_response(&response),
-    )
-}
-
 #[derive(Debug)]
 struct SearchBudget {
     started: Instant,
@@ -2215,14 +2068,6 @@ fn collect_entries(
     Ok(())
 }
 
-fn find_paths(request: &FindRequest) -> Result<FindResponse, std::io::Error> {
-    find_paths_with_cancellation(
-        request,
-        bcode_plugin_sdk::ServiceCancellation::default(),
-        None,
-    )
-}
-
 fn find_paths_with_cancellation(
     request: &FindRequest,
     cancellation: bcode_plugin_sdk::ServiceCancellation,
@@ -2316,14 +2161,6 @@ fn collect_find_matches(
         }
     }
     Ok(())
-}
-
-fn grep_files(request: &GrepRequest) -> Result<GrepResponse, std::io::Error> {
-    grep_files_with_cancellation(
-        request,
-        bcode_plugin_sdk::ServiceCancellation::default(),
-        None,
-    )
 }
 
 fn grep_files_with_cancellation(
@@ -2913,21 +2750,6 @@ fn edit_file_inner(
     Ok((1, start_line))
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
-    }
-}
-
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
-}
-
-fn io_error(error: &std::io::Error) -> ServiceResponse {
-    ServiceResponse::error("io_error", error.to_string())
-}
-
 const fn tool_error(output: String) -> ToolInvocationResponse {
     ToolInvocationResponse {
         output,
@@ -3021,7 +2843,12 @@ fn filesystem_artifact_result(
 bcode_plugin_sdk::define_plugin!(serial FilesystemPlugin, include_str!("../bcode-plugin.toml"));
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            bcode_filesystem_models::contract::INTERFACE_ID,
+            bcode_filesystem_models::contract::SERVICE_CONTRACT,
+            bcode_filesystem_models::bpdl::SERVICE_PACKAGES,
+        ));
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(filesystem_tui_registry),
@@ -3478,45 +3305,6 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&empty_path).unwrap(), "");
 
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn filesystem_service_edit_enforces_configured_snapshot_limit() {
-        let root = temp_dir("service-edit-limit");
-        let path = root.join("service.txt");
-        let original = "a".repeat(200);
-        std::fs::write(&path, &original).unwrap();
-        let context = NativeServiceContext {
-            plugin_id: FILESYSTEM_PLUGIN_ID.to_owned(),
-            request: ServiceRequest {
-                interface_id: FILESYSTEM_INTERFACE_ID.to_owned(),
-                operation: "edit".to_owned(),
-                payload: serde_json::to_vec(&json!({
-                    "path": path,
-                    "old_text": original,
-                    "new_text": "b",
-                }))
-                .expect("edit request"),
-            },
-            config: bcode_plugin_sdk::PluginConfigContext {
-                config: json!({"multi_edit": {"max_file_bytes": 64}}),
-                ..bcode_plugin_sdk::PluginConfigContext::default()
-            },
-            events: ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: bcode_plugin_sdk::ServiceBridge::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        };
-        let response = invoke_filesystem_service(&context);
-        let error = response.error.expect("oversized edit must fail");
-        assert_eq!(error.code, "edit_error");
-        assert!(
-            error.message.contains("per-file limit of 64 bytes"),
-            "{}",
-            error.message
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let _ = std::fs::remove_dir_all(root);
     }
 

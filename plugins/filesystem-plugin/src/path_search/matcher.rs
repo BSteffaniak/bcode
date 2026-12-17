@@ -89,7 +89,8 @@ impl Query {
                 if folded != self.chars[needle] {
                     continue;
                 }
-                let end = start + character.len_utf8();
+                let offset = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+                let (start, end) = (offset(start), offset(start + character.len_utf8()));
                 if let Some(last) = ranges.last_mut().filter(|range| range.end >= start) {
                     last.end = last.end.max(end);
                 } else {
@@ -145,7 +146,8 @@ mod tests {
         let path = "src/İ中😀.rs";
         let matched = find(path, "i\u{307}中😀", &mut || Ok(())).unwrap().unwrap();
         assert_eq!(
-            &path[matched.ranges[0].start..matched.ranges[0].end],
+            &path[usize::try_from(matched.ranges[0].start).unwrap()
+                ..usize::try_from(matched.ranges[0].end).unwrap()],
             "İ中😀"
         );
         assert!(find(path, "absent", &mut || Ok(())).unwrap().is_none());

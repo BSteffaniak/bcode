@@ -17,9 +17,6 @@ crate-type = ["rlib"]
 bcode_filesystem_models = { workspace = true }
 bcode_plugin_sdk        = { workspace = true }
 bcode_tool              = { workspace = true }
-bmux_ipc                = { workspace = true }
-bmux_plugin_sdk         = { workspace = true }
-futures                 = { workspace = true, features = ["executor"] }
 serde                   = { workspace = true, features = ["derive", "std"] }
 serde_json              = { workspace = true }
 
@@ -32,9 +29,3 @@ dynamic-frontend = []
 fail-on-warnings = []
 tui              = ["bcode_plugin_sdk/tui"]
 
-[build-dependencies]
-bmux_plugin_schema = { workspace = true }
-
-[package.metadata.cargo-machete]
-# `bmux_plugin_schema` compiles the BPDL contract in build.rs, which machete cannot trace.
-ignored = ["bmux_plugin_schema"]

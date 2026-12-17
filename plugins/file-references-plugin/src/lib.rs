@@ -55,11 +55,6 @@ pub fn file_references_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistr
     registry
 }
 
-// Both consumers generate this transport from the contract-only schema owner.
-pub mod path_search_transport {
-    include!(concat!(env!("OUT_DIR"), "/path_search.rs"));
-}
-
 use bcode_plugin_sdk::composer::{
     ComposerActivation, ComposerDocument, ComposerTextRange, PluginComposerContributor,
 };
