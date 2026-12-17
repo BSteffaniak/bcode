@@ -2208,12 +2208,28 @@ impl BcodeRuntimeModel {
             }
         }
         if self.chat.app.managed_execution_session().is_some() {
+            // A focused page or transcript focus owns its keys (esc leaves it, tab moves
+            // through it), so managed shortcuts never pre-empt them.
             if let Event::Key(stroke) = &event
                 && !self.chat.app.child_panel_focused()
+                && !self.transcript_owns_keys()
             {
                 let action = self.settings.keymap().action("chat", *stroke);
                 if action == Some("app.interrupt") {
-                    super::chat_loop::start_cancel_turn(&mut self.chat, &mut self.loop_state);
+                    // The interrupt keeps its configured activation (esc needs a repeat).
+                    if let Some(binding) = self
+                        .settings
+                        .keymap()
+                        .binding_for_key(super::keymap::BmuxScope::Chat, *stroke)
+                        && matches!(
+                            self.chat
+                                .app
+                                .activate_key_binding(super::keymap::BmuxScope::Chat, &binding),
+                            super::app::KeyActivationOutcome::Activated(_)
+                        )
+                    {
+                        super::chat_loop::start_cancel_turn(&mut self.chat, &mut self.loop_state);
+                    }
                     return super::invalidation::UiInvalidation::Structural;
                 }
                 if let Some(edit @ ("tui.queue.edit" | "tui.queue.cancel")) = action
@@ -4390,6 +4406,12 @@ impl BcodeRuntimeModel {
         self.transcript_host.transcript_focus_active()
     }
 
+    /// Whether keys belong to the transcript: it holds keyboard focus, or a page (or the page
+    /// panel) is focused.
+    fn transcript_owns_keys(&self) -> bool {
+        self.transcript_focus_active() || self.transcript_host.page_focused()
+    }
+
     /// Route a key or pointer event to the transcript. `None` lets the host shell handle it.
     fn route_transcript_input(
         &mut self,
@@ -5044,6 +5066,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(event)) => {
                 if self.chat.app.managed_execution_session().is_some()
                     && !self.chat.app.child_panel_focused()
+                    && !self.transcript_owns_keys()
                     && let Event::Key(stroke) = &event
                     && self.settings.keymap().action("chat", *stroke) == Some("tui.agent.cycle")
                     && !self.loop_state.modal_foreground()
@@ -5069,9 +5092,10 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                     return Ok(bmux_tui_runtime::Update::redraw());
                 }
                 self.release_transcript_focus_for(&event);
-                // Transcript focus mode owns keys ahead of inline interactions and completion.
+                // Transcript focus mode and a focused page own keys ahead of inline interactions
+                // and completion.
                 let transcript_focus_owns = matches!(event, Event::Key(_))
-                    && self.transcript_focus_active()
+                    && self.transcript_owns_keys()
                     && !self.loop_state.modal_foreground();
                 if self.loop_state.has_interactive_surface()
                     && !self.loop_state.modal_foreground()
@@ -9082,6 +9106,37 @@ mod tests {
             "retained during disconnect"
         );
         assert_eq!(model.chat.app.managed_execution_session(), Some(owner));
+        drop(model);
+    }
+
+    #[test]
+    fn managed_interrupt_keeps_its_repeat_activation() {
+        let owner = bcode_session_models::SessionId::new();
+        let mut model = managed_root_test_model(owner);
+        let cancels = |model: &mut super::BcodeRuntimeModel| {
+            model
+                .chat
+                .pending_effects
+                .drain_runtime()
+                .0
+                .iter()
+                .filter(|scheduled| {
+                    matches!(
+                        scheduled.effect,
+                        crate::effects::TuiEffect::CancelTurn { .. }
+                    )
+                })
+                .count()
+        };
+        let escape = || {
+            bmux_tui::event::Event::Key(bmux_keyboard::KeyStroke::simple(
+                bmux_keyboard::KeyCode::Escape,
+            ))
+        };
+        model.handle_basic_terminal_event(escape());
+        assert_eq!(cancels(&mut model), 0, "one esc only arms the interrupt");
+        model.handle_basic_terminal_event(escape());
+        assert_eq!(cancels(&mut model), 1, "the repeated esc interrupts");
         drop(model);
     }
 

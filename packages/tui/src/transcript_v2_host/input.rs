@@ -811,11 +811,11 @@ impl TranscriptV2Host {
         entered
     }
 
-    /// Return keyboard focus to the composer (FO3), closing an open inspector. Returns whether
-    /// the transcript had focus.
+    /// Return keyboard focus to the composer (FO3), closing an open inspector and leaving a
+    /// focused page block. Returns whether the transcript or a page had focus.
     pub fn release_focus(&mut self) -> bool {
         self.discard_inspector();
-        let released = self.engine.release_focus();
+        let released = self.engine.release_focus() | self.pages_focus_clear();
         self.invalidated |= released;
         self.full_damage |= released;
         released

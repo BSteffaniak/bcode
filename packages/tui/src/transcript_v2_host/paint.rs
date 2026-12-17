@@ -123,7 +123,9 @@ impl TranscriptV2Host {
     /// The repaint scope of changes since the last call, then reset the full-damage mark. The
     /// transcript stays damaged until it is painted.
     pub const fn take_damage(&mut self) -> TranscriptDamage {
-        if std::mem::replace(&mut self.full_damage, false) {
+        // Page focus changes the composer's presentation too.
+        let page_focus_changed = self.take_page_focus_change();
+        if std::mem::replace(&mut self.full_damage, false) || page_focus_changed {
             TranscriptDamage::Full
         } else if self.invalidated {
             TranscriptDamage::Transcript
@@ -323,7 +325,7 @@ impl TranscriptV2Host {
                 engine.paint_selection(snapshot, child, style.selection);
                 paint_interaction(snapshot, child, style.focus);
                 self.paint_markdown_focus(child);
-                self.paint_page_focus(child);
+                self.paint_page_focus(child, style.accent);
             },
         );
         if let Some(bar) = self.regions.latest_bar {

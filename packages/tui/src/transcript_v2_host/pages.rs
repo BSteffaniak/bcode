@@ -186,6 +186,8 @@ pub struct PageHost {
     live: live::LiveState,
     /// The pointer gesture a live page received the press of.
     pointer: Option<PagePointer>,
+    /// Whether a page was focused when the host shell last took damage.
+    reported_focus: bool,
     /// Destinations handed to the opener (tests record instead of opening).
     #[cfg(test)]
     pub opened: Vec<String>,
@@ -364,6 +366,14 @@ impl TranscriptV2Host {
         self.pages.focused.is_some() || self.pages.panel.is_some()
     }
 
+    /// Whether page focus (focused or not) changed since the last call.
+    pub(super) const fn take_page_focus_change(&mut self) -> bool {
+        let focused = self.page_focused();
+        let changed = focused != self.pages.reported_focus;
+        self.pages.reported_focus = focused;
+        changed
+    }
+
     /// The status notice of the last page action, once.
     pub const fn take_page_notice(&mut self) -> Option<String> {
         self.pages.notice.take()
@@ -379,19 +389,21 @@ impl TranscriptV2Host {
         self.full_damage = true;
     }
 
-    /// Handle a click on a page region (block or link). A live page received the click's
-    /// press and release itself ([`Self::page_pointer`]) and is focused; on other pages a link
-    /// click follows the link. Returns whether anything changed.
+    /// Handle a click on a page region (block or link). A click on a link focuses the page
+    /// and follows the link (a live page received the press and release itself
+    /// ([`Self::page_pointer`])). A click on a page's text or background never takes keyboard
+    /// focus: like a click elsewhere in the transcript it leaves a focused page. Returns
+    /// whether anything changed.
     pub(super) fn page_hit(&mut self, unit: &UnitKey, key: &str) -> bool {
         let Some(action) = parse_action(key) else {
             return false;
         };
-        let (contribution_id, link) = match action {
-            PageAction::Block { contribution_id } => (contribution_id, None),
-            PageAction::Link {
-                contribution_id,
-                link,
-            } => (contribution_id, Some(link)),
+        let PageAction::Link {
+            contribution_id,
+            link,
+        } = action
+        else {
+            return self.pages_focus_clear();
         };
         let contribution_id = contribution_id.to_owned();
         if self.page_is_live(unit, &contribution_id) {
@@ -402,16 +414,12 @@ impl TranscriptV2Host {
         self.pages.focused = Some(FocusedPage {
             unit: unit.clone(),
             contribution_id,
-            link,
+            link: Some(link),
             node: None,
             live: false,
         });
         self.invalidated = true;
-        if link.is_some() {
-            self.follow_focused_link();
-        } else {
-            self.page_notice("Page focused; tab moves through links, enter follows, o opens in a browser, p opens a panel, esc returns");
-        }
+        self.follow_focused_link();
         true
     }
 
@@ -863,8 +871,9 @@ impl TranscriptV2Host {
         self.queue_page_input(&unit, &contribution_id, event);
     }
 
-    /// Forward pointer input to live pages: a press on a live page goes to it (focusing the
-    /// page; the document focuses what was pressed) and captures the gesture, whose drags and
+    /// Forward pointer input to live pages: a press on a live page goes to it (a press on one
+    /// of its controls or links focuses the page; the document focuses what was pressed) and
+    /// captures the gesture, whose drags and
     /// release follow to the same page; moves over a live page hover it and wheel notches
     /// reach it. `pressable` says the pointer is over the transcript's own presented content
     /// (not under another painter's overlay). Returns `Some` when the page owns the event;
@@ -882,10 +891,13 @@ impl TranscriptV2Host {
                     return None;
                 }
                 let (target, point, control) = self.live_page_at(mouse.position)?;
-                if let PagePointerTarget::Block {
-                    unit,
-                    contribution_id,
-                } = &target
+                // Only a press on a control or link takes keyboard focus; a press on the
+                // page's text or background selects text like the rest of the transcript.
+                if control
+                    && let PagePointerTarget::Block {
+                        unit,
+                        contribution_id,
+                    } = &target
                 {
                     self.focus_live_page(unit, contribution_id);
                 }
@@ -1244,13 +1256,15 @@ impl TranscriptV2Host {
         }
     }
 
-    /// Paint the focus highlight of the focused page into the viewport context: reversed
-    /// cells over the focused link, or an underline over the block's first row (paint-only).
-    pub(super) fn paint_page_focus(&self, cx: &mut PaintCx<'_, '_>) {
+    /// Paint the focus highlight of the focused page into the viewport context (paint-only):
+    /// its frame rules in `accent` with a "focused" label on the top rule, and reversed cells
+    /// over its focused link or control.
+    pub(super) fn paint_page_focus(&self, cx: &mut PaintCx<'_, '_>, accent: Style) {
         let (Some(focused), Some(snapshot)) = (&self.pages.focused, self.last_frame.as_ref())
         else {
             return;
         };
+        self.paint_page_frame(cx, focused, accent);
         if focused.link.is_none()
             && let Some(node) = focused.node
         {
@@ -1282,11 +1296,13 @@ impl TranscriptV2Host {
             }
             return;
         }
-        let block =
-            bcode_tui_transcript::layout::producers::page::block_action(&focused.contribution_id);
-        let wanted = focused
-            .link
-            .map_or_else(|| block.clone(), |link| format!("{block}#{link}"));
+        let Some(link) = focused.link else {
+            return;
+        };
+        let wanted = format!(
+            "{}#{link}",
+            bcode_tui_transcript::layout::producers::page::block_action(&focused.contribution_id)
+        );
         for region in &snapshot.hit_regions {
             if region.hit.unit != focused.unit {
                 continue;
@@ -1298,25 +1314,43 @@ impl TranscriptV2Host {
                 continue;
             }
             let rect = region.rect;
-            let height = if focused.link.is_some() {
-                rect.height
-            } else {
-                1.min(rect.height)
-            };
-            let style = if focused.link.is_some() {
-                Style::new().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::new().add_modifier(Modifier::UNDERLINE)
-            };
             cx.restyle(
                 LocalRect::new(
                     i32::try_from(rect.x).unwrap_or(i32::MAX),
                     i64::try_from(rect.y).unwrap_or(i64::MAX),
                     u16::try_from(rect.width).unwrap_or(u16::MAX),
-                    u16::try_from(height).unwrap_or(u16::MAX),
+                    u16::try_from(rect.height).unwrap_or(u16::MAX),
                 ),
+                Style::new().add_modifier(Modifier::REVERSED),
+            );
+        }
+    }
+
+    /// Repaint the frame rules of the focused page in `accent`, heavier, with the focus label
+    /// on the top rule.
+    fn paint_page_frame(&self, cx: &mut PaintCx<'_, '_>, focused: &FocusedPage, accent: Style) {
+        use bcode_tui_transcript::layout::producers::page::{PageBlock, paint_frame_rule};
+        let Some(frame) = self.page_frame(&focused.unit, &focused.contribution_id) else {
+            return;
+        };
+        let label = self
+            .page_parts(&focused.unit, &focused.contribution_id)
+            .map(|(page, _)| format!("{} · focused · esc returns", PageBlock::frame_title(&page)));
+        let style = accent.add_modifier(Modifier::BOLD);
+        let rule = |cx: &mut PaintCx<'_, '_>, row: i64, label: Option<&str>| {
+            paint_frame_rule(
+                cx,
+                LocalRect::new(frame.x, row, frame.width, 1),
+                "━",
+                label,
                 style,
             );
+        };
+        for (index, row) in frame.top.clone().enumerate() {
+            rule(cx, row, (index == 0).then_some(label.as_deref()).flatten());
+        }
+        for row in frame.bottom.clone() {
+            rule(cx, row, None);
         }
     }
 

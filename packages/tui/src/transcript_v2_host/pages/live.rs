@@ -101,8 +101,9 @@ impl super::super::TranscriptV2Host {
         }
     }
 
-    /// The viewport cell of a page block's top-left corner in the last prepared frame (it
-    /// may lie above the viewport when the block is scrolled partly out of view).
+    /// The viewport cell of the top-left corner of a page block's content (its visual slot,
+    /// inside the frame rules) in the last prepared frame (it may lie above the viewport when
+    /// the block is scrolled partly out of view).
     pub(super) fn page_origin(&self, unit: &UnitKey, contribution_id: &str) -> Option<(i64, i64)> {
         let frame = self.last_frame.as_ref()?;
         let visible = frame
@@ -112,17 +113,53 @@ impl super::super::TranscriptV2Host {
             .iter()
             .find(|visible| &visible.key == unit)?;
         let layout = self.engine.layouts().current(unit)?;
+        // The page content is the block's visual slot (inside its frame rules).
+        layout
+            .geometry
+            .visual_slots
+            .iter()
+            .find(|slot| slot.contribution_id == contribution_id)
+            .map(|slot| {
+                (
+                    i64::try_from(slot.rect.x).unwrap_or(i64::MAX),
+                    visible
+                        .top
+                        .saturating_add(i64::try_from(slot.rect.y).unwrap_or(i64::MAX)),
+                )
+            })
+    }
+
+    /// The frame rows of a page block in the last prepared frame: the rows of its block
+    /// region outside its visual slot ([`PageFrame`]).
+    pub(super) fn page_frame(&self, unit: &UnitKey, contribution_id: &str) -> Option<PageFrame> {
+        let frame = self.last_frame.as_ref()?;
+        let visible = frame
+            .viewport
+            .as_ref()?
+            .units
+            .iter()
+            .find(|visible| &visible.key == unit)?;
+        let layout = self.engine.layouts().current(unit)?;
+        let slot = layout
+            .geometry
+            .visual_slots
+            .iter()
+            .find(|slot| slot.contribution_id == contribution_id)?;
         let block = bcode_tui_transcript::layout::producers::page::block_action(contribution_id);
-        layout.geometry.hit_regions.iter().find_map(|region| {
+        let region = layout.geometry.hit_regions.iter().find(|region| {
             matches!(&region.action, bcode_tui_transcript::layout::geometry::ItemAction::Activate(key) if *key == block)
-                .then(|| {
-                    (
-                        i64::try_from(region.rect.x).unwrap_or(i64::MAX),
-                        visible
-                            .top
-                            .saturating_add(i64::try_from(region.rect.y).unwrap_or(i64::MAX)),
-                    )
-                })
+        })?;
+        let row = |y: u64| {
+            visible
+                .top
+                .saturating_add(i64::try_from(y).unwrap_or(i64::MAX))
+        };
+        Some(PageFrame {
+            x: i32::try_from(region.rect.x).unwrap_or(i32::MAX),
+            width: u16::try_from(region.rect.width).unwrap_or(u16::MAX),
+            top: row(region.rect.y)..row(slot.rect.y),
+            bottom: row(slot.rect.y.saturating_add(slot.rect.height))
+                ..row(region.rect.y.saturating_add(region.rect.height)),
         })
     }
 
@@ -320,4 +357,17 @@ impl super::super::TranscriptV2Host {
         changed |= self.flush_render_config(at);
         changed
     }
+}
+
+/// The frame rows of a page block in viewport coordinates (rows may lie outside the viewport).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PageFrame {
+    /// Left column of the block.
+    pub x: i32,
+    /// Width of the block.
+    pub width: u16,
+    /// Rows above the page content (the top rule).
+    pub top: std::ops::Range<i64>,
+    /// Rows below the page content (the bottom rule).
+    pub bottom: std::ops::Range<i64>,
 }

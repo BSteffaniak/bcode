@@ -13,6 +13,11 @@
 //!   arrives the unit is re-measured; the transcript re-anchors on stable unit identity.
 //! * **Fallback.** Pages without inline HTML, failed layouts and hosts without page
 //!   rendering show the page's renderer-neutral fallback text.
+//! * **Frame.** A block showing a page in its slot sits between two rules: a top rule with
+//!   the page title and a bottom rule ([`paint_frame_rule`]). The rules are muted; the host
+//!   repaints them in its focus style while the page holds keyboard focus. The visual slot is
+//!   the page content between them, so the rows outside the slot and inside the block region
+//!   are the frame.
 //! * **Interaction.** The block registers one region for itself
 //!   (`page:<contribution>`) and one per link (`page:<contribution>#<link index>`), clipped to
 //!   the block. The host resolves them against the accepted snapshot: clicking focuses the
@@ -31,12 +36,13 @@ use std::sync::Arc;
 use bcode_session_view_models::pages::PageRef;
 
 use bmux_html_view::{HtmlView, HtmlViewOptions, HtmlViewState, PageColors};
+use bmux_tui::component::ChildLayout;
 use bmux_tui::component::{
     Component, ComponentRevision, Constraints, LayoutCx, LayoutId, LayoutNode, LogicalRect,
     LogicalSize,
 };
 use bmux_tui::composition::TextBlock;
-use bmux_tui::paint::PaintCx;
+use bmux_tui::paint::{LocalRect, PaintCx};
 use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span, Text, TextWrap};
 
@@ -216,12 +222,39 @@ pub struct PageBlock {
     shown: Shown,
     graphics: bool,
     style: Style,
+    muted: Style,
     slot: bool,
     fallback: TextBlock,
 }
 
 fn width_u16(width: u64) -> u16 {
     u16::try_from(width).unwrap_or(u16::MAX)
+}
+
+/// Paint one frame rule of a page block over the row `area`: `glyph` across the row and,
+/// when given, `label` written after a two-cell lead (clipped to the row).
+pub fn paint_frame_rule(
+    cx: &mut PaintCx<'_, '_>,
+    area: LocalRect,
+    glyph: &str,
+    label: Option<&str>,
+    style: Style,
+) {
+    cx.fill(area, glyph, style);
+    let lead = 2;
+    if let Some(label) = label
+        && area.width > lead
+    {
+        cx.write_line(
+            LocalRect::new(
+                area.x.saturating_add(i32::from(lead)),
+                area.y,
+                area.width - lead,
+                area.height,
+            ),
+            &Line::from_spans(vec![Span::styled(format!(" {label} "), style)]),
+        );
+    }
 }
 
 impl PageBlock {
@@ -279,6 +312,7 @@ impl PageBlock {
             shown,
             graphics: markdown.images,
             style,
+            muted,
             slot,
             fallback,
         }
@@ -329,6 +363,7 @@ impl PageBlock {
             shown,
             graphics: markdown.images,
             style,
+            muted,
             slot,
             fallback,
         }
@@ -338,6 +373,17 @@ impl PageBlock {
     #[must_use]
     pub const fn is_ready(&self) -> bool {
         matches!(self.shown, Shown::Ready(_))
+    }
+
+    /// Whether the block shows its page in the slot between frame rules.
+    const fn framed(&self) -> bool {
+        matches!(self.shown, Shown::Ready(_) | Shown::Pending { .. })
+    }
+
+    /// The page title of the top frame rule.
+    #[must_use]
+    pub fn frame_title(page: &PageRef) -> String {
+        format!("▤ {}", page.display_title())
     }
 
     fn slot_request(&self) -> Option<VisualSlotRequest> {
@@ -367,11 +413,9 @@ impl PageBlock {
 }
 
 fn fallback_block(page: &PageRef, shown: &Shown, style: Style, muted: Style) -> TextBlock {
-    let mut lines = vec![Line::from_spans(vec![Span::styled(
-        format!("▤ {}", page.display_title()),
-        muted,
-    )])];
+    let mut lines = Vec::new();
     match shown {
+        // The title is on the frame's top rule.
         Shown::Pending { .. } => {
             lines.push(Line::from_spans(vec![Span::styled(
                 "laying out page…",
@@ -379,6 +423,10 @@ fn fallback_block(page: &PageRef, shown: &Shown, style: Style, muted: Style) -> 
             )]));
         }
         Shown::Fallback { notice } => {
+            lines.push(Line::from_spans(vec![Span::styled(
+                PageBlock::frame_title(page),
+                muted,
+            )]));
             if let Some(notice) = notice {
                 lines.push(Line::from_spans(vec![Span::styled(
                     notice.to_string(),
@@ -398,36 +446,71 @@ fn fallback_block(page: &PageRef, shown: &Shown, style: Style, muted: Style) -> 
 
 impl Component for PageBlock {
     fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
-        match &self.shown {
+        let content = match &self.shown {
             Shown::Ready(rendering) => {
                 let rows = u64::from(rendering.snapshot.rows).max(1);
                 LayoutNode::leaf(
-                    LayoutId::new("page-block"),
-                    constraints.constrain(LogicalSize::new(constraints.max_width(), rows)),
+                    LayoutId::new("page-content"),
+                    LogicalSize::new(constraints.max_width(), rows),
                 )
             }
             Shown::Pending { rows } => {
-                let node = self.fallback.layout(constraints, cx);
-                let mut node = node;
-                node.size = constraints
-                    .constrain(LogicalSize::new(constraints.max_width(), (*rows).max(1)));
+                let mut node = self.fallback.layout(constraints, cx);
+                node.size = LogicalSize::new(constraints.max_width(), (*rows).max(1));
                 node
             }
-            Shown::Fallback { .. } => self.fallback.layout(constraints, cx),
-        }
+            Shown::Fallback { .. } => return self.fallback.layout(constraints, cx),
+        };
+        // The page sits between its two frame rules.
+        let size = constraints.constrain(LogicalSize::new(
+            constraints.max_width(),
+            content.size.height.saturating_add(2),
+        ));
+        LayoutNode::with_children(
+            LayoutId::new("page-block"),
+            size,
+            vec![ChildLayout::new(0, 1, content)],
+        )
     }
 
     fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
-        match &self.shown {
+        let Some(content) = layout.children.first().filter(|_| self.framed()) else {
+            self.fallback.paint(layout, cx);
+            return;
+        };
+        let width = u16::try_from(layout.size.width).unwrap_or(u16::MAX);
+        let title = Self::frame_title(&self.page);
+        paint_frame_rule(
+            cx,
+            LocalRect::new(0, 0, width, 1),
+            "─",
+            Some(&title),
+            self.muted,
+        );
+        let bottom =
+            i64::try_from(content.y.saturating_add(content.node.size.height)).unwrap_or(i64::MAX);
+        if layout.size.height > content.y.saturating_add(content.node.size.height) {
+            paint_frame_rule(
+                cx,
+                LocalRect::new(0, bottom, width, 1),
+                "─",
+                None,
+                self.muted,
+            );
+        }
+        let offset = i64::try_from(content.y).unwrap_or(i64::MAX);
+        cx.with_child_size(0, offset, content.node.size, |cx| match &self.shown {
             Shown::Ready(rendering) => {
                 let state = HtmlViewState::default();
                 let options = self.view_options();
                 let view = HtmlView::new(&rendering.snapshot, &state, &options)
                     .with_rasters(&rendering.rasters);
-                view.paint(layout, cx);
+                view.paint(&content.node, cx);
             }
-            Shown::Pending { .. } | Shown::Fallback { .. } => self.fallback.paint(layout, cx),
-        }
+            Shown::Pending { .. } | Shown::Fallback { .. } => {
+                self.fallback.paint(&content.node, cx);
+            }
+        });
     }
 
     fn revision(&self) -> ComponentRevision {
@@ -443,17 +526,29 @@ impl ItemContent for PageBlock {
         if rows == 0 || width == 0 {
             return geometry;
         }
-        let rect = LogicalRect::new(0, 0, width, rows);
+        // The page content: between the frame rules when framed, else the whole block.
+        let (top, content_rows) =
+            layout
+                .children
+                .first()
+                .filter(|_| self.framed())
+                .map_or((0, rows), |content| {
+                    (
+                        content.y.min(rows),
+                        content.node.size.height.min(rows.saturating_sub(content.y)),
+                    )
+                });
+        let content = LogicalRect::new(0, top, width, content_rows);
         if let Some(request) = self.slot_request() {
             geometry.visual_slots.push(VisualSlot {
                 contribution_id: self.contribution_id.clone(),
-                rect,
+                rect: content,
                 request,
                 predecessor: self.predecessor.clone(),
             });
         }
         geometry.hit_regions.push(ItemHitRegion {
-            rect,
+            rect: LogicalRect::new(0, 0, width, rows),
             action: ItemAction::Activate(block_action(&self.contribution_id)),
         });
         if let Shown::Ready(rendering) = &self.shown {
@@ -463,7 +558,7 @@ impl ItemContent for PageBlock {
                         0,
                         0,
                         u32::try_from(width).unwrap_or(u32::MAX),
-                        u32::try_from(rows).unwrap_or(u32::MAX),
+                        u32::try_from(content_rows).unwrap_or(u32::MAX),
                     ));
                     if clipped.is_empty() {
                         continue;
@@ -471,7 +566,7 @@ impl ItemContent for PageBlock {
                     geometry.hit_regions.push(ItemHitRegion {
                         rect: LogicalRect::new(
                             u64::from(clipped.col),
-                            u64::from(clipped.row),
+                            top.saturating_add(u64::from(clipped.row)),
                             u64::from(clipped.width),
                             u64::from(clipped.height),
                         ),
@@ -484,7 +579,7 @@ impl ItemContent for PageBlock {
             }
         }
         geometry.selection_fragments.push(ItemSelectionFragment {
-            rows: 0..rows,
+            rows: top..top.saturating_add(content_rows),
             source: None,
             rendered: true,
         });

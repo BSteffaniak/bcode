@@ -317,6 +317,8 @@ pub struct BmuxApp {
     child_activity: Option<bcode_session_models::SessionActivityPage>,
     child_activity_error: Option<String>,
     child_panel: ChildPanelPresentation,
+    /// A transcript page holds keyboard focus, so the composer presents as unfocused.
+    page_keyboard_focus: bool,
     child_panel_selected: usize,
     monitor: monitor::MonitorState,
     preview: workspace_preview::PreviewState,
@@ -533,6 +535,7 @@ impl BmuxApp {
             child_activity: None,
             child_activity_error: None,
             child_panel: ChildPanelPresentation::default(),
+            page_keyboard_focus: false,
             child_panel_selected: 0,
             monitor: monitor::MonitorState::default(),
             preview: workspace_preview::PreviewState::default(),
@@ -1657,6 +1660,18 @@ impl BmuxApp {
 
     pub(crate) const fn monitor_set_searching(&mut self, active: bool) {
         self.child_panel.searching = active && self.child_panel_focused();
+    }
+
+    /// Record whether a transcript page holds keyboard focus (the composer then presents
+    /// as unfocused).
+    pub const fn set_page_keyboard_focus(&mut self, focused: bool) {
+        self.page_keyboard_focus = focused;
+    }
+
+    /// Whether a transcript page holds keyboard focus.
+    #[must_use]
+    pub const fn page_keyboard_focus(&self) -> bool {
+        self.page_keyboard_focus
     }
 
     /// Whether explicit monitor navigation owns keys.

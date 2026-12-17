@@ -1628,7 +1628,8 @@ fn render_composer(app: &mut BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, t
         |placeholder| placeholder.as_str().to_owned(),
     );
     // Keyboard ownership is stable across cursor blink phases.
-    let focused = !app.child_panel_focused() && !app.composer_submit.is_open();
+    let focused =
+        !app.child_panel_focused() && !app.composer_submit.is_open() && !app.page_keyboard_focus();
     let mut chrome = *theme;
     if !focused {
         chrome.composer_frame = theme.border;

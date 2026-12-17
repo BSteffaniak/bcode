@@ -6553,6 +6553,8 @@ pub fn draw_chat_frame<W: Write>(
     let terminal_area = terminal.area();
     let permission_docked = loop_state.permission_dock.is_some();
     let presentation = chat.app.shared_plugin_presentation();
+    // A focused page owns the keyboard: the composer presents as unfocused (no cursor).
+    chat.app.set_page_keyboard_focus(transcript.page_focused());
     let draw_result = terminal.draw_damage_with_prepared_output_hooks(
         damage,
         |frame| {

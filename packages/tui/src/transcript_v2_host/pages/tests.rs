@@ -134,6 +134,16 @@ fn press(host: &mut TranscriptV2Host, key: &str, at: Instant) -> TranscriptInput
     host.handle_key(&keymap(), parse_key_stroke(key).expect("key"), at)
 }
 
+/// Focus the page from the keyboard: enter transcript focus on its unit, then `tab`.
+fn focus_page_by_keyboard(host: &mut TranscriptV2Host, at: Instant) {
+    let _ = press(host, "alt+u", at);
+    assert_eq!(press(host, "tab", at), TranscriptInputOutcome::Redraw);
+    assert!(
+        host.page_focused(),
+        "tab on the page's unit focuses the page"
+    );
+}
+
 /// A host whose page has been laid out and painted.
 fn laid_out(at: Instant) -> (TranscriptV2Host, Painted) {
     laid_out_with(MESSAGE, at)
@@ -217,11 +227,12 @@ fn citations_open_their_file_or_say_they_need_their_review() {
 fn keys_move_through_links_open_the_panel_and_return() {
     let at = Instant::now();
     let (mut host, painted) = laid_out(at);
+    // A click on the page's text never takes keyboard focus.
     let heading = find(&painted, "Report").expect("page painted");
     click(&mut host, heading, at);
-    assert!(host.page_focused());
-    assert!(host.take_page_notice().is_some());
-    assert_eq!(press(&mut host, "tab", at), TranscriptInputOutcome::Redraw);
+    assert!(!host.page_focused());
+    // Entering focus with `tab` focuses the first link; `tab` moves to the second.
+    focus_page_by_keyboard(&mut host, at);
     assert_eq!(press(&mut host, "tab", at), TranscriptInputOutcome::Redraw);
     // The second link is a `bcode://open` file link: it resolves under no working directory
     // here, so nothing opens and the reader is told.
@@ -243,6 +254,50 @@ fn keys_move_through_links_open_the_panel_and_return() {
     assert!(!host.page_focused());
     // Other keys reach the composer again.
     assert_eq!(press(&mut host, "x", at), TranscriptInputOutcome::Ignored);
+}
+
+#[test]
+fn only_clicks_on_controls_focus_a_live_page() {
+    let at = Instant::now();
+    let (mut host, painted) = live_page(CONTROLS, at);
+    let text = find(&painted, "idle").expect("page painted");
+    click(&mut host, text, at);
+    assert!(
+        !host.page_focused(),
+        "a click on page text keeps the keyboard"
+    );
+    let button = find(&painted, "Go").expect("button painted");
+    click(&mut host, button, at);
+    assert!(host.page_focused(), "a click on a control focuses the page");
+    click(&mut host, text, at);
+    assert!(!host.page_focused(), "a click on page text leaves the page");
+    click(&mut host, button, at);
+    assert!(
+        host.release_focus(),
+        "returning to the composer leaves the page"
+    );
+    assert!(!host.page_focused());
+}
+
+#[test]
+fn pages_sit_between_rules_that_announce_focus() {
+    let at = Instant::now();
+    let (mut host, painted) = laid_out(at);
+    let title = find(&painted, "▤ Demo").expect("the top rule carries the title");
+    let report = find(&painted, "Report").expect("page painted");
+    assert!(title.y < report.y, "the rule sits above the page");
+    assert!(find(&painted, "focused").is_none());
+    focus_page_by_keyboard(&mut host, at);
+    let painted = paint(&mut host, at, GLOW);
+    assert!(
+        find(&painted, "▤ Demo · focused · esc returns").is_some(),
+        "the focused page's rule says how to leave"
+    );
+    let _ = press(&mut host, "escape", at);
+    assert!(!host.page_focused());
+    let painted = paint(&mut host, at, GLOW);
+    assert!(find(&painted, "focused").is_none());
+    assert!(find(&painted, "▤ Demo").is_some());
 }
 
 #[test]
@@ -347,8 +402,8 @@ fn keys_reach_focused_live_pages_and_esc_returns() {
     let at = Instant::now();
     let keys = "Keys\n\n```page id=keys\n<p id=out>keys:</p><script>document.addEventListener('keydown', function (event) { document.getElementById('out').textContent += event.key; });</script>\n```\n";
     let (mut host, painted) = live_page(keys, at);
-    let text = find(&painted, "keys:").expect("page painted");
-    click(&mut host, text, at);
+    assert!(find(&painted, "keys:").is_some(), "page painted");
+    focus_page_by_keyboard(&mut host, at);
     let _ = run_live(&mut host, at);
     for key in ["h", "i"] {
         assert_eq!(press(&mut host, key, at), TranscriptInputOutcome::Consumed);
@@ -369,10 +424,9 @@ fn keys_reach_focused_live_pages_and_esc_returns() {
 fn keys_type_into_focused_page_fields_and_o_does_not_steal_them() {
     let at = Instant::now();
     let (mut host, painted) = live_page(LIVE, at);
-    let text = find(&painted, "idle").expect("page painted");
-    click(&mut host, text, at);
-    // Tab moves the page focus: the button, then the field.
-    assert_eq!(press(&mut host, "tab", at), TranscriptInputOutcome::Redraw);
+    assert!(find(&painted, "idle").is_some(), "page painted");
+    // Entering page focus focuses the button; tab moves to the field.
+    focus_page_by_keyboard(&mut host, at);
     assert_eq!(press(&mut host, "tab", at), TranscriptInputOutcome::Redraw);
     let _ = run_live(&mut host, at);
     for key in ["h", "o", "p"] {
@@ -490,10 +544,9 @@ fn enter_activates_the_focused_button_every_time() {
     let at = Instant::now();
     let counter = "Count\n\n```page id=count\n<h2>Quick question</h2>\n<p>Clicks: <b id=n>0</b> <button onclick=\"var n = document.getElementById('n'); n.textContent = String(Number(n.textContent) + 1);\">Add</button></p>\n<form onsubmit=\"event.preventDefault(); bcode.send({color: document.getElementById('color').value});\"><label>Color <input id=color name=color></label> <button type=submit>Send</button></form>\n```\n";
     let (mut host, painted) = live_page(counter, at);
-    let text = find(&painted, "Clicks").expect("page painted");
-    click(&mut host, text, at);
-    let _ = run_live(&mut host, at);
-    assert_eq!(press(&mut host, "tab", at), TranscriptInputOutcome::Redraw);
+    assert!(find(&painted, "Clicks").is_some(), "page painted");
+    // Entering page focus focuses the first button.
+    focus_page_by_keyboard(&mut host, at);
     let _ = run_live(&mut host, at);
     for _ in 0..3 {
         assert_eq!(
@@ -570,7 +623,10 @@ fn mouse_clicks_reach_handler_properties_and_ranges_follow_the_pointer_and_keys(
     let (mut host, painted) = live_page(CONTROLS, at);
     let button = find(&painted, "Go").expect("button painted");
     click(&mut host, button, at);
-    assert!(host.page_focused(), "a click on a live page focuses it");
+    assert!(
+        host.page_focused(),
+        "a click on a live page's control focuses it"
+    );
     assert!(run_live(&mut host, at), "the click changed the page");
     let painted = paint(&mut host, at, GLOW);
     assert!(
