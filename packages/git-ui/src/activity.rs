@@ -9,6 +9,7 @@
 //! flickers; network work shows at once. Automatic fetches show only in the status bar.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bcode_git::models::{HeadState, Progress};
@@ -99,9 +100,51 @@ pub enum Mark<'a> {
     Done(&'a str, bool),
 }
 
+/// Time as activity sees it: when work started, how long it ran, when result marks expire.
+///
+/// The system clock by default. A manual clock stands still until advanced, so a caller that
+/// runs work synchronously (tests, headless automation) decides how long that work took,
+/// instead of the machine's load deciding whether a spinner or a result mark shows.
+#[derive(Debug, Clone, Default)]
+pub struct ActivityClock(Option<Arc<Mutex<Instant>>>);
+
+impl ActivityClock {
+    /// The system's monotonic clock.
+    #[must_use]
+    pub const fn system() -> Self {
+        Self(None)
+    }
+
+    /// A clock standing at the current instant until [`Self::advance`] moves it.
+    #[must_use]
+    pub fn manual() -> Self {
+        Self(Some(Arc::new(Mutex::new(Instant::now()))))
+    }
+
+    /// Move a manual clock forward by `by`; the system clock moves by itself.
+    pub fn advance(&self, by: Duration) {
+        if let Some(now) = &self.0 {
+            let mut now = now
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *now += by;
+        }
+    }
+
+    /// The current instant.
+    #[must_use]
+    pub fn now(&self) -> Instant {
+        self.0.as_ref().map_or_else(Instant::now, |now| {
+            *now.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
+    }
+}
+
 /// Running, queued and just-finished work.
 #[derive(Debug)]
 pub struct Activity {
+    clock: ActivityClock,
     epoch: Instant,
     spinner: Spinner,
     show_delay: Duration,
@@ -141,6 +184,7 @@ impl Activity {
         };
         (
             Self {
+                clock: ActivityClock::system(),
                 epoch: Instant::now(),
                 spinner,
                 show_delay: Duration::from_millis(config.show_delay_ms),
@@ -153,6 +197,12 @@ impl Activity {
             },
             diagnostics,
         )
+    }
+
+    /// Measure time with `clock` from now on.
+    pub fn set_clock(&mut self, clock: ActivityClock) {
+        self.epoch = clock.now();
+        self.clock = clock;
     }
 
     /// Queue an operation (`automatic` for work the user did not ask for, like auto-fetch).
@@ -170,7 +220,7 @@ impl Activity {
     pub fn start(&mut self, records_before: Option<u64>) {
         self.records_before = records_before;
         if let Some(task) = self.tasks.iter_mut().find(|task| task.started.is_none()) {
-            task.started = Some(Instant::now());
+            task.started = Some(self.clock.now());
         }
         self.progress = None;
     }
@@ -189,7 +239,7 @@ impl Activity {
                 subjects: task.description.subjects,
                 verb: task.description.verb,
                 ok,
-                until: Instant::now() + self.result_for,
+                until: self.clock.now() + self.result_for,
             });
         }
     }
@@ -201,7 +251,8 @@ impl Activity {
 
     /// A load began (an earlier one still running keeps its start).
     pub fn begin(&mut self, load: Load) {
-        self.loads.entry(load).or_insert_with(Instant::now);
+        let now = self.clock.now();
+        self.loads.entry(load).or_insert(now);
     }
 
     /// A load finished.
@@ -240,15 +291,16 @@ impl Activity {
 
     /// Drop result marks whose time is up. Returns whether any were dropped.
     pub fn expire(&mut self) -> bool {
-        let now = Instant::now();
+        let now = self.clock.now();
         let before = self.outcomes.len();
         self.outcomes.retain(|outcome| outcome.until > now);
         self.outcomes.len() != before
     }
 
     fn shown(&self, task: &Task, now: Instant) -> bool {
-        task.started
-            .is_some_and(|started| task.network || now - started >= self.show_delay)
+        task.started.is_some_and(|started| {
+            task.network || now.saturating_duration_since(started) >= self.show_delay
+        })
     }
 
     fn percent(&self) -> Option<u8> {
@@ -258,7 +310,7 @@ impl Activity {
     /// What a row for `subject` shows, if anything.
     #[must_use]
     pub fn mark(&self, subject: &Subject) -> Option<Mark<'_>> {
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut queued = false;
         for task in &self.tasks {
             if task.automatic || !task.description.subjects.contains(subject) {
@@ -310,15 +362,18 @@ impl Activity {
     /// Whether `load` has run long enough to show.
     #[must_use]
     pub fn loading(&self, load: Load) -> bool {
-        self.loads
-            .get(&load)
-            .is_some_and(|started| started.elapsed() >= self.show_delay)
+        self.loads.get(&load).is_some_and(|started| {
+            self.clock.now().saturating_duration_since(*started) >= self.show_delay
+        })
     }
 
     /// The current spinner frame, styled.
     #[must_use]
     pub fn spinner_span(&self, style: Style) -> Span {
-        self.spinner.span(self.epoch.elapsed(), style)
+        self.spinner.span(
+            self.clock.now().saturating_duration_since(self.epoch),
+            style,
+        )
     }
 
     /// Time each spinner frame shows.
@@ -331,7 +386,7 @@ impl Activity {
     /// and how many wait behind it. Automatic work is muted.
     #[must_use]
     pub fn status_spans(&self, theme: &GitTheme) -> Option<Vec<Span>> {
-        let now = Instant::now();
+        let now = self.clock.now();
         let task = self.tasks.iter().find(|task| task.started.is_some())?;
         let started = task.started?;
         if !self.shown(task, now) {
@@ -356,7 +411,7 @@ impl Activity {
                 },
             ));
         }
-        let elapsed = now - started;
+        let elapsed = now.saturating_duration_since(started);
         if elapsed >= Duration::from_secs(1) {
             spans.push(Span::styled(
                 format!(" · {}s", elapsed.as_secs()),

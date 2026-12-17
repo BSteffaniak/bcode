@@ -2637,6 +2637,10 @@ fn a_push_shows_on_its_branch_and_in_the_status_bar_while_it_runs() {
             "[plugins.config.\"bcode.git\".ui.activity]\nanimate = false\nresult_ms = 1000\n",
         ),
     );
+    // Time stands still unless the test moves it: how long the inline push and the reload
+    // after it take on a loaded machine must not expire the result mark early.
+    let clock = bcode_git_ui::ActivityClock::manual();
+    harness.app.set_activity_clock(clock.clone());
     harness.keys(&["3"]);
     assert!(
         main_row(&harness.screen(160, 40)).contains("↑1"),
@@ -2658,8 +2662,11 @@ fn a_push_shows_on_its_branch_and_in_the_status_bar_while_it_runs() {
     assert!(row.contains("✓ pushed"), "{screen}");
     assert!(!row.contains("↑1"), "{screen}");
     assert!(!status_bar(&screen).contains("Pushing"), "{screen}");
-    // The result mark goes after a moment.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // The result mark stays until its moment is up, then goes.
+    clock.advance(std::time::Duration::from_millis(999));
+    harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
+    assert!(main_row(&harness.screen(160, 40)).contains("✓ pushed"));
+    clock.advance(std::time::Duration::from_millis(1));
     harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
     let screen = harness.screen(160, 40);
     assert!(!main_row(&screen).contains("pushed"), "{screen}");
@@ -2693,6 +2700,10 @@ fn quick_local_work_never_flashes_a_spinner() {
         commit(path, "a.txt", "a\n", "init");
         std::fs::write(path.join("a.txt"), "changed\n").unwrap();
     });
+    // "Quick" is measured on the activity clock, which stands still while the inline stage
+    // runs; how long git takes on a loaded machine must not decide what this test sees.
+    let clock = bcode_git_ui::ActivityClock::manual();
+    harness.app.set_activity_clock(clock.clone());
     harness.keys(&["2"]);
     harness.key_held("space");
     let screen = harness.screen(120, 30);
@@ -2703,6 +2714,15 @@ fn quick_local_work_never_flashes_a_spinner() {
         "{screen}"
     );
     assert!(!status_bar(&screen).contains("Staged"), "{screen}");
+    // The same work still running at the show delay (150 ms by default) does show.
+    clock.advance(std::time::Duration::from_millis(150));
+    let screen = harness.screen(120, 30);
+    assert!(
+        screen
+            .chars()
+            .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
+        "{screen}"
+    );
     harness.drain();
 }
 

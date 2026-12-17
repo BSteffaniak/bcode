@@ -35,6 +35,7 @@ mod terminal;
 pub mod theme;
 mod view;
 
+pub use activity::ActivityClock;
 pub use run::{
     COMMIT_MESSAGE_ENV, DAEMON_ARGUMENT, RunError, RunOptions, build_app, commit_message_from_env,
     daemon_launch, find_repo_root, render_buffer, render_text, run, serve_daemon, stop_daemons,

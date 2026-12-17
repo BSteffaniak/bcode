@@ -948,6 +948,12 @@ impl App {
         self.inline = inline;
     }
 
+    /// Measure running work with `clock`: when it shows, and how long result marks stay.
+    /// With a manual clock, work run inline takes no time until the caller advances it.
+    pub fn set_activity_clock(&mut self, clock: crate::ActivityClock) {
+        self.activity.set_clock(clock);
+    }
+
     /// Apply queued inline results until none remain.
     ///
     /// # Errors
