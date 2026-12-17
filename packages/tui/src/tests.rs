@@ -4567,7 +4567,7 @@ fn attention_indicator_shows_pending_items_and_degrades_with_width() {
     assert!(!status_row(&mut app, 160).contains('⚠'), "nothing pending");
 
     let mut summary = crate::attention::fixtures::summary_for(SessionId::new(), true);
-    summary.viewer_session_id = Some(session_id);
+    summary.viewer_session_id = Some(session_id.into());
     assert!(app.absorb_inbox_summary(Ok(summary)));
     let wide = status_row(&mut app, 160);
     assert!(

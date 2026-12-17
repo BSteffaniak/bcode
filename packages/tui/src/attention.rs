@@ -1,7 +1,7 @@
 //! What waits on a person, as this terminal announces it: the status-line indicator, arrival
 //! notices and desktop notifications.
 //!
-//! The source is the inbox plugin's `summary` operation (`bcode.inbox/v1`), polled at a modest
+//! The source is the inbox plugin's `summary` operation (`inbox/v1`), polled at a modest
 //! interval and soon after relevant session events. The watch is presentation state of this
 //! TUI process only: it decides what to show and when to notify, never what is pending or how
 //! an item is resolved. When the inbox is unavailable (the plugin is disabled, or the daemon
@@ -172,7 +172,7 @@ impl AttentionWatch {
         }
         self.in_flight_since = Some(now);
         Some(SummaryRequest {
-            session_id: viewer,
+            session_id: viewer.map(Into::into),
             limit: Some(MAX_SUMMARY_ITEMS),
         })
     }
@@ -216,7 +216,9 @@ impl AttentionWatch {
                 .filter(|item| !self.noticed.contains(&item.id))
                 // The viewed session shows its own requests itself, and the requests routed to
                 // it (a sub-agent's or a workflow agent step's) pop up there too.
-                .filter(|item| !shown_by_viewer(item, viewer, summary.viewer_session_id))
+                .filter(|item| {
+                    !shown_by_viewer(item, viewer, summary.viewer_session_id.map(Into::into))
+                })
                 .collect();
             if self.config.notices && !fresh.is_empty() {
                 update.notices.push(arrival_notice(&fresh, open_hint));
@@ -316,7 +318,14 @@ impl AttentionWatch {
         self.summary
             .as_ref()
             .filter(|_| self.config.indicator)
-            .map(|summary| summary.counts.by_session.clone())
+            .map(|summary| {
+                summary
+                    .counts
+                    .by_session
+                    .iter()
+                    .map(|(session, count)| (SessionId::from(*session), *count))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -332,7 +341,7 @@ fn shown_by_viewer(
     let Some(viewer) = viewer else {
         return false;
     };
-    item.session_id == Some(viewer)
+    item.session_id.map(SessionId::from) == Some(viewer)
         || (related_to == Some(viewer)
             && item.relation == Some(AttentionRelation::RoutedToCurrentSession))
 }
@@ -604,10 +613,10 @@ pub mod fixtures {
                 total: 3,
                 mine: u32::from(mine),
                 by_kind: std::collections::BTreeMap::from([
-                    (AttentionKind::Permission, 1),
-                    (AttentionKind::Question, 2),
+                    (AttentionKind::Permission.as_str().to_owned(), 1),
+                    (AttentionKind::Question.as_str().to_owned(), 2),
                 ]),
-                by_session: std::collections::BTreeMap::from([(session, 1)]),
+                by_session: std::collections::BTreeMap::from([(session.into(), 1)]),
             },
             items: vec![AttentionItemBrief {
                 id: "perm:p1".to_owned(),
@@ -619,7 +628,7 @@ pub mod fixtures {
                 },
                 relation: None,
                 summary: "shell: cargo test".to_owned(),
-                session_id: Some(session),
+                session_id: Some(session.into()),
                 session_name: None,
                 workflow: None,
                 since_ms: None,

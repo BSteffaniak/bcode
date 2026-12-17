@@ -22,7 +22,7 @@ fn item(id: &str, kind: AttentionKind, group: AttentionGroup) -> AttentionItemBr
         group,
         relation: None,
         summary: format!("shell: cargo test {id}"),
-        session_id: Some(session(7)),
+        session_id: Some(session(7).into()),
         session_name: Some("Refactor".to_owned()),
         workflow: None,
         since_ms: None,
@@ -35,7 +35,10 @@ fn summary(items: Vec<AttentionItemBrief>) -> InboxSummary {
     for item in &items {
         counts.total += 1;
         counts.mine += u32::from(item.group == AttentionGroup::Mine);
-        *counts.by_kind.entry(item.kind).or_default() += 1;
+        *counts
+            .by_kind
+            .entry(item.kind.as_str().to_owned())
+            .or_default() += 1;
         if let Some(session) = item.session_id {
             *counts.by_session.entry(session).or_default() += 1;
         }
@@ -137,7 +140,7 @@ fn several_new_items_share_one_notice_and_the_viewed_sessions_own_are_skipped() 
     let now = Instant::now();
     let mut watch = started(NotificationsConfig::default(), now);
     let mut own = permission("perm:own");
-    own.session_id = Some(session(1));
+    own.session_id = Some(session(1).into());
     let update = watch.apply(now, Some(session(1)), None, Ok(summary(vec![own.clone()])));
     assert!(
         update.notices.is_empty(),
@@ -169,7 +172,7 @@ fn a_request_routed_to_the_viewed_session_is_not_noticed_again() {
     let routed_summary = |viewer_session_id| {
         // A workflow agent step's child asks; its route names the viewed session.
         let mut routed = permission("perm:routed");
-        routed.session_id = Some(session(9));
+        routed.session_id = Some(session(9).into());
         routed.relation = Some(AttentionRelation::RoutedToCurrentSession);
         let mut summary = summary(vec![routed]);
         summary.viewer_session_id = viewer_session_id;
@@ -177,7 +180,12 @@ fn a_request_routed_to_the_viewed_session_is_not_noticed_again() {
     };
 
     let mut watch = started(NotificationsConfig::default(), now);
-    let update = watch.apply(now, Some(viewer), None, Ok(routed_summary(Some(viewer))));
+    let update = watch.apply(
+        now,
+        Some(viewer),
+        None,
+        Ok(routed_summary(Some(viewer.into()))),
+    );
     assert!(
         update.notices.is_empty(),
         "the routed prompt pops up in the viewed session: {:?}",
@@ -191,7 +199,7 @@ fn a_request_routed_to_the_viewed_session_is_not_noticed_again() {
         now,
         Some(session(2)),
         None,
-        Ok(routed_summary(Some(viewer))),
+        Ok(routed_summary(Some(viewer.into()))),
     );
     assert_eq!(update.notices.len(), 1, "{:?}", update.notices);
 }
@@ -207,7 +215,7 @@ fn a_routed_prompt_can_name_the_workflow_step_it_comes_from() {
         definition: Some("build".to_owned()),
         task_id: Some(3),
         step_key: Some("implement".to_owned()),
-        run_session_id: Some(session(1)),
+        run_session_id: Some(session(1).into()),
     });
     watch.apply(now, Some(session(1)), None, Ok(summary(vec![routed])));
     assert_eq!(
@@ -388,7 +396,7 @@ fn polls_do_not_overlap_and_stalled_polls_expire() {
     );
     let start = now + Duration::from_secs(1);
     let request = watch.begin_poll(start, Some(session(1))).expect("due");
-    assert_eq!(request.session_id, Some(session(1)));
+    assert_eq!(request.session_id, Some(session(1).into()));
     assert!(watch.begin_poll(start, None).is_none(), "one at a time");
     watch.request_soon(start);
     assert!(

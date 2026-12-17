@@ -4861,21 +4861,36 @@ async fn load_inbox_summary(
     client: &BcodeClient,
     request: &bcode_inbox_plugin_models::SummaryRequest,
 ) -> Result<bcode_inbox_plugin_models::InboxSummary, String> {
-    use bcode_inbox_plugin_models::{INBOX_PLUGIN_ID, INBOX_SERVICE_INTERFACE_ID, op};
-    let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
-    let response = client
-        .invoke_plugin_service(
-            INBOX_PLUGIN_ID.to_owned(),
-            INBOX_SERVICE_INTERFACE_ID.to_owned(),
-            op::SUMMARY.to_owned(),
-            payload,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Some(error) = response.error {
-        return Err(error.message);
-    }
-    serde_json::from_slice(&response.payload).map_err(|error| error.to_string())
+    use bcode_inbox_plugin_models::{INBOX_PLUGIN_ID, contract};
+    bcode_plugin_sdk::call_endpoint::<contract::client::SummaryEndpoint, _, _>(
+        |call: bcode_plugin_sdk::ServiceRequest| async move {
+            match client
+                .invoke_plugin_service(
+                    INBOX_PLUGIN_ID.to_owned(),
+                    call.interface_id,
+                    call.operation,
+                    call.payload,
+                )
+                .await
+            {
+                Ok(response) => bcode_plugin_sdk::ServiceResponse {
+                    payload: response.payload,
+                    error: response.error.map(|error| bcode_plugin_sdk::ServiceError {
+                        code: error.code,
+                        message: error.message,
+                    }),
+                },
+                Err(error) => {
+                    bcode_plugin_sdk::ServiceResponse::error("unavailable", error.to_string())
+                }
+            }
+        },
+        &contract::client::SummaryRequest {
+            request: request.clone(),
+        },
+    )
+    .await
+    .map_err(|error| error.message)
 }
 
 async fn load_plugin_session_status(

@@ -9,7 +9,7 @@
 //!   the viewing session and ordered "mine first, oldest first".
 //! * [`actions`] routes a decision to the item's own source; the inbox grants no authority.
 //! * `bcode inbox` lists and acts from the command line; `/inbox` opens the [`tui`] surface.
-//! * The `bcode.inbox/v1` service answers [`bcode_inbox_plugin_models::op::SUMMARY`] with counts
+//! * The `inbox/v1` service answers `summary` with counts
 //!   and the first few items, for cheap indicators.
 
 pub mod actions;
@@ -31,7 +31,7 @@ use bcode_command::{
     CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
     InvokeCommandRequest, InvokeCommandResponse, SlashCommandContribution,
 };
-use bcode_inbox_plugin_models::{INBOX_PLUGIN_ID, INBOX_SERVICE_INTERFACE_ID, INBOX_SURFACE_KIND};
+use bcode_inbox_plugin_models::{INBOX_PLUGIN_ID, INBOX_SURFACE_KIND, contract};
 use bcode_plugin_sdk::prelude::*;
 use std::collections::BTreeSet;
 
@@ -65,13 +65,13 @@ impl RustPlugin for InboxPlugin {
                 Ok(invoke_command(&request))
             });
         }
-        match context.request.interface_id.as_str() {
-            INBOX_SERVICE_INTERFACE_ID => service::invoke(&context.request),
-            _ => ServiceResponse::error(
-                bcode_inbox_plugin_models::error::UNSUPPORTED_OPERATION,
-                "unsupported inbox plugin service interface",
-            ),
+        if context.request.interface_id == contract::INTERFACE_ID.as_str() {
+            return service::invoke(&context.request);
         }
+        ServiceResponse::error(
+            "unsupported_interface",
+            "unsupported inbox plugin service interface",
+        )
     }
 }
 
@@ -136,6 +136,11 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         frontend: Some(tui::tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
+    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+        contract::INTERFACE_ID,
+        contract::SERVICE_CONTRACT,
+        bcode_inbox_plugin_models::bpdl::SERVICE_PACKAGES,
+    ))
 }
 
 bcode_plugin_sdk::define_plugin!(

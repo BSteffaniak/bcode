@@ -199,8 +199,10 @@ nothing. Turning `indicator`, `notices`, `desktop` and `bell` all off stops the 
 
 ## Summary service
 
-The plugin serves `bcode.inbox/v1` with one operation, `summary`, for cheap indicators such as a
-status line. Request (`SummaryRequest`, empty payload allowed):
+The plugin serves `inbox/v1`, declared in BPDL (`plugins/inbox-plugin/models/bpdl/inbox.bpdl`),
+with one operation, `summary`, for cheap indicators such as a status line. Typed callers send the
+generated client's checked frames; a JSON caller (`bcode plugin call`) sends the operation's
+parameters, `{"request": SummaryRequest}`. Request (`SummaryRequest`, every field optional):
 
 ```json
 { "session_id": "<optional viewing session>", "limit": 3 }
@@ -228,8 +230,8 @@ Response (`InboxSummary`):
 
 `items` are the first `limit` items in inbox order (default 3, at most 16), each with its session,
 workflow context and actions when known. `by_session` counts items by the session they come from,
-for at most 64 sessions (the first in inbox order). Errors use the codes
-`invalid_request`, `unavailable`, `unsupported_operation` and `failed`. The service runs in the
+for at most 64 sessions (the first in inbox order). Requests outside the contract are refused
+by the generated decoding; reading pending state fails with `unavailable` or `failed`. The service runs in the
 daemon and reads pending state through the same application operations a client uses, as a
 client of the daemon serving its state location; it releases its connections after each call so
 it never keeps the daemon attached.

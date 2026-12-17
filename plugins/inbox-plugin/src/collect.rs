@@ -264,7 +264,7 @@ fn workflow_context(snapshot: &RunSnapshot, link: Option<&RunLink>) -> WorkflowC
         definition: Some(snapshot.summary.definition.name.clone()),
         task_id: link.map(|link| link.task_id),
         step_key: link.and_then(|link| link.step_key.clone()),
-        run_session_id: run_session(&snapshot.summary),
+        run_session_id: run_session(&snapshot.summary).map(Into::into),
     }
 }
 
@@ -366,7 +366,7 @@ fn gate_item(
             definition: Some(snapshot.summary.definition.name.clone()),
             task_id: Some(gate.task.get()),
             step_key,
-            run_session_id: run_session,
+            run_session_id: run_session.map(Into::into),
         }),
         summary,
         detail: detail.join("\n"),

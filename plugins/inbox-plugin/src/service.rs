@@ -1,4 +1,4 @@
-//! The `bcode.inbox/v1` service, hosted in the daemon.
+//! The `inbox/v1` service, hosted in the daemon.
 //!
 //! The service reads the daemon's pending state through the same application operations a
 //! client uses, as a client of the daemon serving this process: one bound to the resolved state
@@ -6,42 +6,31 @@
 //! daemon the same way). Connections are released after each call so the service never keeps
 //! the daemon attached.
 
-use bcode_inbox_plugin_models::{DEFAULT_SUMMARY_ITEMS, InboxSummary, SummaryRequest, error, op};
+use bcode_inbox_plugin_models::{
+    DEFAULT_SUMMARY_ITEMS, InboxSummary, SummaryRequest, contract, error,
+};
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 
 use crate::collect::collect;
 use crate::source::DaemonSource;
 
-/// Answer one request of the inbox interface.
+type SummaryEndpoint = contract::client::SummaryEndpoint;
+
+/// Answer one request of the inbox contract.
 pub fn invoke(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != op::SUMMARY {
-        return ServiceResponse::error(
-            error::UNSUPPORTED_OPERATION,
-            format!("unsupported inbox operation `{}`", request.operation),
-        );
-    }
-    let request = match decode(&request.payload) {
-        Ok(request) => request,
-        Err(message) => return ServiceResponse::error(error::INVALID_REQUEST, message),
+    let request = match bcode_plugin_sdk::decode_endpoint_request::<SummaryEndpoint>(request) {
+        Ok(call) => call.request,
+        Err(response) => return response,
     };
     let sources = match daemon_sources() {
         Ok(sources) => sources,
         Err(message) => return ServiceResponse::error(error::UNAVAILABLE, message),
     };
     match run_detached(summarize(sources, request)) {
-        Ok(Ok(summary)) => ServiceResponse::json(&summary)
-            .unwrap_or_else(|failure| ServiceResponse::error(error::FAILED, failure.to_string())),
+        Ok(Ok(summary)) => bcode_plugin_sdk::endpoint_response::<SummaryEndpoint>(&summary),
         Ok(Err(message)) => ServiceResponse::error(error::UNAVAILABLE, message),
         Err(message) => ServiceResponse::error(error::FAILED, message),
     }
-}
-
-/// Decode a summary request; an empty payload is the default request.
-fn decode(payload: &[u8]) -> Result<SummaryRequest, String> {
-    if payload.iter().all(u8::is_ascii_whitespace) {
-        return Ok(SummaryRequest::default());
-    }
-    serde_json::from_slice(payload).map_err(|error| format!("invalid summary request: {error}"))
 }
 
 /// The summary through the first source that can read the daemon's pending state.
@@ -52,7 +41,7 @@ async fn summarize(
     let limit = request.limit.unwrap_or(DEFAULT_SUMMARY_ITEMS);
     let mut failures = Vec::new();
     for source in sources {
-        let collected = collect(&source, request.session_id).await;
+        let collected = collect(&source, request.session_id.map(Into::into)).await;
         source.release_idle_connections();
         match collected {
             Ok(snapshot) => return Ok(snapshot.summary(limit)),
@@ -105,41 +94,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unknown_operations_are_rejected() {
+    fn requests_outside_the_contract_are_refused_before_reading_the_daemon() {
+        let mut request = bcode_plugin_sdk::endpoint_request::<SummaryEndpoint>(
+            &contract::client::SummaryRequest {
+                request: SummaryRequest::default(),
+            },
+        )
+        .unwrap();
+        request.operation = "list".to_owned();
+        assert!(invoke(&request).error.is_some());
         let response = invoke(&ServiceRequest {
-            interface_id: bcode_inbox_plugin_models::INBOX_SERVICE_INTERFACE_ID.to_owned(),
-            operation: "list".to_owned(),
-            payload: Vec::new(),
-        });
-        assert_eq!(
-            response.error.map(|error| error.code),
-            Some(error::UNSUPPORTED_OPERATION.to_owned())
-        );
-    }
-
-    #[test]
-    fn invalid_payloads_are_rejected_before_reading_the_daemon() {
-        let response = invoke(&ServiceRequest {
-            interface_id: bcode_inbox_plugin_models::INBOX_SERVICE_INTERFACE_ID.to_owned(),
-            operation: op::SUMMARY.to_owned(),
+            interface_id: contract::INTERFACE_ID.as_str().to_owned(),
+            operation: contract::OP_SUMMARY.as_str().to_owned(),
             payload: b"{\"limit\":\"many\"}".to_vec(),
         });
-        assert_eq!(
-            response.error.map(|error| error.code),
-            Some(error::INVALID_REQUEST.to_owned())
-        );
-    }
-
-    #[test]
-    fn empty_payload_is_the_default_request() {
-        assert_eq!(decode(b"").unwrap(), SummaryRequest::default());
-        assert_eq!(
-            decode(br#"{"limit":5}"#).unwrap(),
-            SummaryRequest {
-                session_id: None,
-                limit: Some(5),
-            }
-        );
+        assert!(response.error.is_some());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 [package]
 authors     = { workspace = true }
 categories  = ["development-tools"]
-description = "Attention items and the inbox service contract (`bcode.inbox/v1`)"
+description = "Attention items and the inbox service contract (`inbox/v1`)"
 edition     = { workspace = true }
 keywords    = ["bcode", "inbox", "permissions"]
 license     = { workspace = true }
@@ -12,9 +12,20 @@ version     = { workspace = true }
 
 [dependencies]
 bcode_session_models = { workspace = true }
+bmux_ipc             = { workspace = true }
+bmux_plugin_sdk      = { workspace = true }
 serde                = { workspace = true, features = ["derive", "std"] }
 serde_json           = { workspace = true, features = ["std"] }
+switchy_uuid         = { workspace = true, features = ["serde", "uuid"] }
+
+[build-dependencies]
+bcode_bpdl_build = { workspace = true }
 
 [features]
 default          = []
 fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc` and `bmux_plugin_sdk`;
+# machete cannot trace OUT_DIR.
+ignored = ["bmux_ipc", "bmux_plugin_sdk"]

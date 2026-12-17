@@ -6,7 +6,7 @@ version    = "0.0.1"
 [[services]]
 class        = "service"
 description  = "What is waiting on a person: counts and the first items (`summary`)"
-interface_id = "bcode.inbox/v1"
+interface_id = "inbox/v1"
 name         = "Inbox"
 
 [[services]]

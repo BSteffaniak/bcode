@@ -1,0 +1,135 @@
+/// What in the daemon is waiting on a person, summarized for cheap indicators
+/// such as a status line. Items are observations, not reservations; the inbox
+/// grants no authority of its own.
+plugin bcode.inbox version 1;
+
+capability INBOX = bcode.inbox.summary;
+
+/// Summarize pending attention items.
+@capability(INBOX)
+@interface-version(1)
+interface inbox {
+    /// What an item is waiting for.
+    enum attention-kind {
+        /// A tool call (or other request) waiting for a permission decision.
+        permission,
+        /// A tool waiting for a person to answer a question or fill in a form.
+        question,
+        /// A workflow task waiting at an approval or input gate.
+        workflow_gate,
+    }
+
+    /// Where an item sorts: items related to the viewing session come first.
+    enum attention-group {
+        /// Related to the viewing session.
+        mine,
+        /// Everything else pending in the daemon.
+        other,
+    }
+
+    /// Why an item is related to the viewing session.
+    enum attention-relation {
+        /// The request comes from the viewing session itself.
+        current_session,
+        /// The request's source routed its notifications to the viewing session.
+        routed_to_current_session,
+        /// The request comes from a descendant of the viewing session.
+        child_session,
+        /// The request belongs to a workflow run started from the viewing session or one of
+        /// its descendants, including the sessions of that run's agent steps.
+        current_session_workflow,
+    }
+
+    /// What a person can do with an item. Every action resolves through the item's own source.
+    enum attention-action {
+        /// Approve a permission request once, or approve a workflow approval gate.
+        approve,
+        /// Approve a permission request and remember the decision as policy.
+        approve_and_remember,
+        /// Deny a permission request or a workflow approval gate.
+        deny,
+        /// Answer a workflow input gate with a value.
+        answer,
+        /// Open the session the item comes from.
+        open_session,
+        /// Open the workflow run the item belongs to.
+        open_run,
+        /// Answer in the source session's own UI, or with `bcode interaction respond`.
+        respond_in_session,
+    }
+
+    /// The workflow an item belongs to.
+    record workflow-context {
+        /// The run.
+        run_id: string,
+        /// The definition the run executes.
+        definition: string?,
+        /// The task the item comes from.
+        task_id: u64?,
+        /// The step that task executes.
+        step_key: string?,
+        /// The session that started the run.
+        run_session_id: uuid?,
+    }
+
+    /// How many items are pending.
+    record attention-counts {
+        /// All items.
+        @default total: u32,
+        /// Items related to the viewing session.
+        @default mine: u32,
+        /// Items by kind (its wire name); kinds with no items are absent.
+        @default by_kind: map<string, u32>,
+        /// Items by the session they come from, for at most `MAX_COUNTED_SESSIONS` sessions
+        /// (the first in inbox order); items with no source session are not counted here.
+        @default by_session: map<uuid, u32>,
+    }
+
+    /// An item in short form.
+    record attention-item-brief {
+        /// Stable identity: `perm:<permission id>`, `ask:<exchange id>` or
+        /// `gate:<run>:<task>:<signal>/<key>`.
+        id: string,
+        kind: attention-kind,
+        group: attention-group,
+        /// Why it is related to the viewing session, for `mine` items.
+        relation: attention-relation?,
+        /// One line describing the request.
+        summary: string,
+        /// The session the request comes from, when one does.
+        session_id: uuid?,
+        /// That session's display title, when known.
+        session_name: string?,
+        /// The workflow the item belongs to, when known.
+        workflow: workflow-context?,
+        /// When the wait began, in milliseconds since the Unix epoch, when the source records it.
+        since_ms: u64?,
+        /// What can be done with the item.
+        @default actions: list<attention-action>,
+    }
+
+    /// A summary request.
+    @strict
+    record summary-request {
+        /// The viewing session: items related to it are counted as `mine` and listed first.
+        @default session_id: uuid?,
+        /// Items to list; `DEFAULT_SUMMARY_ITEMS` when absent, at most `MAX_SUMMARY_ITEMS`.
+        @default limit: u32?,
+    }
+
+    /// Counts by kind and the first items in inbox order.
+    record inbox-summary {
+        /// `INBOX_CONTRACT_VERSION`.
+        version: u32,
+        /// The session items were related to, when one was given.
+        viewer_session_id: uuid?,
+        counts: attention-counts,
+        /// The first items in inbox order (related first, then oldest first).
+        items: list<attention-item-brief>,
+        /// Sources that could not be read completely.
+        @default diagnostics: list<string>,
+    }
+
+    /// Summarize what is pending.
+    query summary(request: summary-request) -> inbox-summary;
+}
