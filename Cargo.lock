@@ -1743,9 +1743,12 @@ name = "bcode_auth_broker_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "axum",
+ "bcode_bpdl_build",
  "bcode_model",
  "bcode_plugin_sdk",
  "bcode_tool",
+ "bmux_ipc",
+ "bmux_plugin_sdk",
  "jsonwebtoken",
  "rand 0.9.5",
  "reqwest 0.12.28",

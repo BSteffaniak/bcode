@@ -18,6 +18,8 @@ axum = { workspace = true, features = ["http1", "json", "tokio"] }
 bcode_model = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
 bcode_tool = { workspace = true }
+bmux_ipc = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
 jsonwebtoken = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
@@ -31,6 +33,9 @@ tokio = { workspace = true, features = [
     "time",
 ] }
 
+[build-dependencies]
+bcode_bpdl_build = { workspace = true }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros"] }
 
@@ -41,3 +46,8 @@ default          = []
 dynamic-backend  = []
 dynamic-frontend = []
 fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc` and `bmux_plugin_sdk`;
+# machete cannot trace OUT_DIR.
+ignored = ["bmux_ipc", "bmux_plugin_sdk"]

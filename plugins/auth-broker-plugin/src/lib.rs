@@ -8,10 +8,25 @@ mod leases;
 mod oidc;
 
 use bcode_plugin_sdk::prelude::*;
-pub use config::{ServeRequest, TrustedWorkflow};
 
-/// Service interface owned by this plugin.
-pub const INTERFACE_ID: &str = "bcode.auth-broker/v1";
+/// The auth-broker contract generated from `bpdl/auth-broker.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/auth_broker.rs"));
+}
+
+/// Interface identity, operations and endpoints of `auth-broker/v1`.
+pub use bpdl::auth_broker as contract;
+pub use bpdl::auth_broker::{ServeRequest, TrustedWorkflow};
+
+type ServeEndpoint = contract::client::ServeEndpoint;
 
 /// Long-lived broker service plugin.
 #[derive(Default)]
@@ -19,12 +34,11 @@ pub struct AuthBrokerPlugin;
 
 impl RustPlugin for AuthBrokerPlugin {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != INTERFACE_ID || context.request.operation != "serve" {
-            return ServiceResponse::error("unsupported_operation", "unsupported broker operation");
-        }
-        let Ok(config) = context.request.payload_json::<ServeRequest>() else {
-            return ServiceResponse::error("invalid_request", "invalid broker configuration");
-        };
+        let config =
+            match bcode_plugin_sdk::decode_endpoint_request::<ServeEndpoint>(&context.request) {
+                Ok(call) => call.request,
+                Err(response) => return response,
+            };
         if let Err(message) = config.validate() {
             return ServiceResponse::error("invalid_request", message);
         }
@@ -36,15 +50,19 @@ impl RustPlugin for AuthBrokerPlugin {
             return ServiceResponse::error("runtime_unavailable", "broker runtime unavailable");
         };
         match runtime.block_on(http::serve(config, context.bridge, context.cancellation)) {
-            Ok(()) => {
-                ServiceResponse::json(&bcode_model::AckResponse::default()).unwrap_or_else(|_| {
-                    ServiceResponse::error("encode_failed", "broker result encoding failed")
-                })
-            }
+            Ok(()) => bcode_plugin_sdk::endpoint_response::<ServeEndpoint>(&()),
             Err(message) => ServiceResponse::error("broker_failed", message),
         }
     }
 }
 
 // One declaration serves bundled and native packaging; implementations export no ABI symbols.
-bcode_plugin_sdk::define_plugin!(serial AuthBrokerPlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::define_plugin!(
+    serial AuthBrokerPlugin, include_str!("../bcode-plugin.toml"),
+    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            contract::INTERFACE_ID,
+            contract::SERVICE_CONTRACT,
+            bpdl::SERVICE_PACKAGES,
+        )),
+);

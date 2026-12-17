@@ -1,0 +1,51 @@
+/// A single-owner GitHub OIDC broker serving a normalized model gateway.
+/// Provider credentials never enter the broker: admitted workflow leases
+/// reach models only through the host's model bridge.
+plugin bcode.auth_broker version 1;
+
+capability AUTH_BROKER = bcode.auth_broker.serve;
+
+/// Serve the broker until the invocation is cancelled.
+@capability(AUTH_BROKER)
+@interface-version(1)
+interface auth-broker {
+    /// An exact GitHub repository and workflow identity admitted to a lease.
+    @strict
+    record trusted-workflow {
+        /// Numeric repository id, stable across repository renames.
+        repository_id: string,
+        /// Exact owner/repository name.
+        repository: string,
+        /// Exact `workflow_ref`, including its ref suffix.
+        workflow_ref: string,
+        /// Reusable workflow identity; when set it must match `job_workflow_ref`.
+        job_workflow_ref: string?,
+        /// Exact git ref, preventing untrusted branch admission.
+        git_ref: string,
+        /// Exact GitHub subject (including the environment when applicable).
+        subject: string,
+    }
+
+    /// Administrator-owned configuration, accepted only by the local serve operation. The
+    /// host supplies it from the plugin's `serve` configuration and adds the invocation id.
+    @strict
+    record serve-request {
+        /// Correlation identity bound by the host bridge.
+        invocation_id: string,
+        /// Socket address to bind. Non-loopback requires a trusted TLS reverse proxy.
+        bind: string,
+        /// Explicit acknowledgement that a non-loopback listener is protected by TLS ingress.
+        trusted_tls_ingress: bool,
+        /// Exact audience requested from GitHub Actions.
+        audience: string,
+        /// Explicit repository and workflow allowlist.
+        allow: list<trusted-workflow>,
+        /// Most simultaneously retained leases.
+        max_leases: u32,
+        /// Lease lifetime in seconds, at most 900 and shortened by the token's expiry.
+        @default(900) lease_seconds: u64,
+    }
+
+    /// Serve until cancelled.
+    command serve(request: serve-request) -> unit;
+}

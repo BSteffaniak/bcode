@@ -1,6 +1,5 @@
 //! Thin HTTP transport over a long-lived invocation's normalized host bridge.
 use crate::{
-    config::ServeRequest,
     leases::{Lease, Leases},
     oidc::Verifier,
 };
@@ -265,7 +264,7 @@ async fn finish(
 }
 
 pub async fn serve(
-    config: ServeRequest,
+    config: crate::ServeRequest,
     bridge: ServiceBridge,
     cancellation: ServiceCancellation,
 ) -> Result<(), &'static str> {
@@ -273,10 +272,15 @@ pub async fn serve(
     if !bridge.is_available() {
         return Err("model host bridge is unavailable");
     }
+    let bind = config
+        .bind_address()
+        .ok_or("invalid broker configuration")?;
     let verifier = Verifier::new(config.audience, config.allow)?;
     let state = Arc::new(AppState {
         verifier,
-        leases: Mutex::new(Leases::new(config.max_leases)),
+        leases: Mutex::new(Leases::new(
+            usize::try_from(config.max_leases).map_err(|_| "invalid broker configuration")?,
+        )),
         ttl: config.lease_seconds,
         bridge,
         invocation_id: config.invocation_id,
@@ -291,7 +295,7 @@ pub async fn serve(
         .route("/v1/turns/{id}/finish", post(finish))
         .layer(DefaultBodyLimit::max(196_608))
         .with_state(state);
-    let listener = tokio::net::TcpListener::bind(config.bind)
+    let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|_| "broker bind failed")?;
     axum::serve(listener, router)

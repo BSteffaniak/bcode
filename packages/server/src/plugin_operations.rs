@@ -334,6 +334,9 @@ fn require_public_service(interface_id: &str) -> Result<(), PublicPluginError> {
     Ok(())
 }
 
+/// The broker plugin's serve interface, whose `serve` operation the host fills in.
+const BROKER_INTERFACE_ID: &str = "auth-broker/v1";
+
 pub async fn invoke_service(
     state: &ServerState,
     plugin_id: &str,
@@ -342,6 +345,14 @@ pub async fn invoke_service(
     payload: Vec<u8>,
 ) -> Result<PluginServiceOperationResult, PublicPluginError> {
     require_public_service(interface_id)?;
+    // The broker serves the administrator's configured request, never the caller's.
+    let (payload, model_owner) =
+        match configured_broker_serve(state, plugin_id, interface_id, &operation)? {
+            Some((payload, invocation_id)) => {
+                (payload, Some((plugin_id.to_owned(), invocation_id)))
+            }
+            None => (payload, None),
+        };
     // A JSON request to a generated contract crosses as its checked frame, through the
     // schema the provider declares; its response is read back as JSON.
     let mut json_call =
@@ -359,9 +370,63 @@ pub async fn invoke_service(
         interface_id,
         operation,
         payload,
+        model_owner,
         &json_call,
     )
     .await
+}
+
+/// The configured `serve` request of the broker interface (`auth-broker/v1`) with a fresh
+/// invocation id, as the JSON its contract bridges; `None` for every other call.
+///
+/// # Errors
+/// The model host does not admit the plugin, or its serve configuration is missing or
+/// not an object.
+fn configured_broker_serve(
+    state: &ServerState,
+    plugin_id: &str,
+    interface_id: &str,
+    operation: &str,
+) -> Result<Option<(Vec<u8>, String)>, PublicPluginError> {
+    if interface_id != BROKER_INTERFACE_ID || operation != "serve" {
+        return Ok(None);
+    }
+    if !state.model_host.admits(plugin_id) {
+        return Err(PublicPluginError {
+            code: "model_host_not_admitted",
+            message: "model host capability is disabled",
+        });
+    }
+    let configured = state
+        .startup_config
+        .plugins
+        .config
+        .get(plugin_id)
+        .and_then(|table| table.get("serve"))
+        .ok_or(PublicPluginError {
+            code: "broker_config_missing",
+            message: "broker serve configuration is missing",
+        })?;
+    let mut value = serde_json::to_value(configured).map_err(|_| PublicPluginError {
+        code: "invalid_request",
+        message: "invalid configured service request",
+    })?;
+    let object = value.as_object_mut().ok_or(PublicPluginError {
+        code: "invalid_request",
+        message: "invalid service request",
+    })?;
+    let invocation_id = uuid::Uuid::new_v4().to_string();
+    object.insert(
+        "invocation_id".into(),
+        serde_json::Value::String(invocation_id.clone()),
+    );
+    let payload = serde_json::to_vec(&serde_json::json!({ "request": value })).map_err(|_| {
+        PublicPluginError {
+            code: "invalid_request",
+            message: "invalid service request",
+        }
+    })?;
+    Ok(Some((payload, invocation_id)))
 }
 
 /// Invoke one admitted public service with the payload `json_call` prepared.
@@ -371,52 +436,11 @@ async fn invoke_prepared_service(
     interface_id: &str,
     operation: String,
     payload: Vec<u8>,
+    model_owner: Option<(String, String)>,
     json_call: &bcode_plugin::JsonServiceCall,
 ) -> Result<PluginServiceOperationResult, PublicPluginError> {
     let plugin_id = plugin_id.to_owned();
     let interface_id = interface_id.to_owned();
-    let mut payload = payload;
-    let model_owner = if interface_id == "bcode.auth-broker/v1"
-        && operation == "serve"
-        && state.model_host.admits(&plugin_id)
-    {
-        let configured = state
-            .startup_config
-            .plugins
-            .config
-            .get(&plugin_id)
-            .and_then(|table| table.get("serve"))
-            .ok_or(PublicPluginError {
-                code: "broker_config_missing",
-                message: "broker serve configuration is missing",
-            })?;
-        let mut value = serde_json::to_value(configured).map_err(|_| PublicPluginError {
-            code: "invalid_request",
-            message: "invalid configured service request",
-        })?;
-        let object = value.as_object_mut().ok_or(PublicPluginError {
-            code: "invalid_request",
-            message: "invalid service request",
-        })?;
-        let invocation_id = uuid::Uuid::new_v4().to_string();
-        object.insert(
-            "invocation_id".into(),
-            serde_json::Value::String(invocation_id.clone()),
-        );
-        payload = serde_json::to_vec(&value).map_err(|_| PublicPluginError {
-            code: "invalid_request",
-            message: "invalid service request",
-        })?;
-        Some((plugin_id.clone(), invocation_id))
-    } else {
-        None
-    };
-    if interface_id == "bcode.auth-broker/v1" && operation == "serve" && model_owner.is_none() {
-        return Err(PublicPluginError {
-            code: "model_host_not_admitted",
-            message: "model host capability is disabled",
-        });
-    }
     let labels = plugin_service_metric_labels(Some(&plugin_id), &interface_id, &operation);
     let authorized_session_id =
         super::command_invocation_session(&interface_id, &operation, &payload);

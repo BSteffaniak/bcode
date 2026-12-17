@@ -42,7 +42,7 @@ subject = "repo:owner/repository:ref:refs/heads/main"
 Launch using the selected executable/config/state root:
 
 ```text
-bcode plugin call bcode.auth-broker/v1 serve --daemon
+bcode plugin call auth-broker/v1 serve --daemon
 ```
 
 Missing/malformed admission disables the gateway rather than breaking unrelated daemon startup.

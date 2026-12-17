@@ -5,7 +5,7 @@ version = "0.0.1"
 [[services]]
 class        = "service"
 description  = "Serves a single-owner GitHub OIDC normalized model gateway"
-interface_id = "bcode.auth-broker/v1"
+interface_id = "auth-broker/v1"
 name         = "Auth Broker"
 
 [concurrency]

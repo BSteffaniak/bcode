@@ -321,13 +321,7 @@ fn config_only_rejects_fifo_without_waiting_for_writer() {
 fn broker_daemon_clients_do_not_autostart_a_missing_server() {
     for arguments in [
         vec!["server", "startup-probe"],
-        vec![
-            "plugin",
-            "call",
-            "bcode.auth-broker/v1",
-            "serve",
-            "--daemon",
-        ],
+        vec!["plugin", "call", "auth-broker/v1", "serve", "--daemon"],
     ] {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("trusted.toml"), "").unwrap();

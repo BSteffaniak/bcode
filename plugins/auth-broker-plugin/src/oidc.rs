@@ -1,5 +1,5 @@
 //! GitHub-only OIDC verification using library-owned signature validation.
-use crate::config::TrustedWorkflow;
+use crate::TrustedWorkflow;
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
     jwk::{Jwk, JwkSet},

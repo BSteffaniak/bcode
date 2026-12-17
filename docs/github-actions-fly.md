@@ -20,7 +20,7 @@ is authorization to deploy, spend money, install secrets, or enroll an account.
   client, enrollment, and probes.
 * `deploy/auth-broker/supervise.sh`: tini forwards SIGTERM/SIGINT to the Bash
   supervisor. It starts the foreground daemon, probes it, and explicitly runs
-  `plugin call bcode.auth-broker/v1 serve --daemon`. It never automatically enrolls,
+  `plugin call auth-broker/v1 serve --daemon`. It never automatically enrolls,
   reconnects, restarts, or repeats admission. Logs from daemon/client are suppressed.
 * `deploy/auth-broker/fly.toml`: maintenance-first template, HTTPS ingress, one
   persistent `/data` volume, immediate (non-overlapping) rollout, restart policy
