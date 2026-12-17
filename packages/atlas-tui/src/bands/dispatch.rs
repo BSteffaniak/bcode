@@ -2,6 +2,7 @@
 
 use bcode_atlas_models::DetailBand;
 use bcode_session_models::SessionId;
+use bmux_tui::blend::CellBlend;
 use bmux_tui::component::{Component, ComponentRevision, Constraints, LayoutCx, LayoutNode};
 use bmux_tui::geometry::Size;
 use bmux_tui::paint::PaintCx;
@@ -10,6 +11,7 @@ use bmux_tui::text::{Line, Span};
 use bmux_tui_components::plane::{ContentFrame, ItemContent, ScreenSize};
 
 use super::data::{BandData, BandSubject};
+use super::live::widgets::Faded;
 use super::parts::{LineRow, Rows, find_child};
 use super::plugin::{plugin_band, plugin_label_row, plugin_tone};
 use super::session::{self, child_slot_id};
@@ -100,9 +102,27 @@ fn paint_label(cx: &mut PaintCx<'_, '_>, frame: &ContentFrame<'_>, data: &BandDa
 /// * Framed unless [`BandData::framed`] is off; a framed item's title is in its frame.
 #[must_use]
 pub fn band_content<'a>(band: DetailBand, data: &BandData<'a>) -> ItemContent<'a> {
+    faded_band_content(band, data, None)
+}
+
+/// [`band_content`] drawn through `blend` (a crossfade in progress), when given.
+#[must_use]
+pub fn faded_band_content<'a>(
+    band: DetailBand,
+    data: &BandData<'a>,
+    blend: Option<CellBlend>,
+) -> ItemContent<'a> {
     let data = *data;
-    let revision = data.revision(band);
-    ItemContent::component(BandBody { band, data })
+    let body = BandBody { band, data };
+    let (content, revision) = match blend {
+        Some(blend) => {
+            let faded = Faded { child: body, blend };
+            let revision = faded.revision();
+            (ItemContent::component(faded), revision)
+        }
+        None => (ItemContent::component(body), data.revision(band)),
+    };
+    content
         .revision(revision)
         .framed(data.framed)
         .readable(ScreenSize::new(1.0, 1.0))

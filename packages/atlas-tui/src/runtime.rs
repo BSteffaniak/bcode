@@ -557,6 +557,10 @@ impl Host for ClientHost {
         }
     }
 
+    fn copy(&self, text: String) {
+        Self::write_clipboard(&text);
+    }
+
     fn render_visual(&self, request: VisualRequest) {
         let Some(handle) = self.inner.handle.get().cloned() else {
             return;
@@ -583,6 +587,17 @@ impl Host for ClientHost {
                 }),
             );
         }));
+    }
+}
+
+impl ClientHost {
+    /// Ask the terminal to put `text` on the clipboard (OSC 52), between frames.
+    fn write_clipboard(text: &str) {
+        if let Some(sequence) = bmux_tui::clipboard::osc52_copy(text) {
+            let mut out = io::stdout();
+            let _ = out.write_all(&sequence);
+            let _ = out.flush();
+        }
     }
 }
 
@@ -621,6 +636,11 @@ impl AtlasProgram {
         let area = cx.area();
         self.atlas
             .render(cx, Rect::new(0, 0, area.width, area.height));
+        // A crossfade started by this paint needs the frames that finish it.
+        if self.atlas.fading() {
+            let host = self.atlas.host();
+            host.schedule(FRAME_TIMER, host.now() + crate::app::FRAME);
+        }
     }
 
     fn finish(&self, outcome: Outcome) -> Update<Message> {

@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 
+use bmux_tui::blend::CellBlend;
 use bmux_tui::component::{
     ChildLayout, Component, ComponentRevision, Constraints, Element, EventCx, LayoutCx, LayoutId,
     LayoutNode, LogicalSize,
@@ -285,5 +286,40 @@ impl Component for Flow<'_> {
             }
         }
         EventOutcome::Ignored
+    }
+}
+
+/// A child drawn faded toward its background by a cell blend after it paints: the crossfade
+/// of content that just changed. Symbols, geometry, hit regions and input are the child's.
+pub struct Faded<C> {
+    /// The child.
+    pub child: C,
+    /// The blend applied over the child's cells.
+    pub blend: CellBlend,
+}
+
+impl<C: Component> Component for Faded<C> {
+    fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
+        self.child.layout(constraints, cx)
+    }
+
+    fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
+        self.child.paint(layout, cx);
+        let width = u16::try_from(layout.size.width).unwrap_or(u16::MAX);
+        let height = u16::try_from(layout.size.height).unwrap_or(u16::MAX);
+        if width > 0 && height > 0 {
+            cx.blend(LocalRect::new(0, 0, width, height), self.blend);
+        }
+    }
+
+    fn event(&self, event: &Event, layout: &LayoutNode, cx: &mut EventCx<'_>) -> EventOutcome {
+        self.child.event(event, layout, cx)
+    }
+
+    fn revision(&self) -> ComponentRevision {
+        let bits = self.blend.fade.to_bits();
+        self.child
+            .revision()
+            .combine(ComponentRevision::new(bits, bits))
     }
 }

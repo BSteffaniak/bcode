@@ -16,13 +16,16 @@ use bcode_session_view_models::{
     ToolInvocationViewStatus, ToolResultView, TranscriptViewItem, TranscriptViewItemKind,
 };
 use bmux_markdown::MarkdownTheme;
-use bmux_tui::component::Element;
+use bmux_tui::component::{
+    Component, ComponentRevision, Constraints, Element, LayoutCx, LayoutNode,
+};
 use bmux_tui::composition::{Column, SizeBox, TextBlock};
+use bmux_tui::paint::PaintCx;
 use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span, Text, TextWrap};
 use bmux_tui_components::virtual_list::{ListPosition, VirtualItemSource, VirtualListState};
 
-use super::markdown::{MarkdownBody, MarkdownCache};
+use super::markdown::{MarkdownBody, MarkdownCache, Selectable};
 use super::widgets::{Gutter, Toggle};
 use crate::theme::AtlasTheme;
 
@@ -45,6 +48,9 @@ pub struct TranscriptUi {
     pub toggled: BTreeSet<String>,
     /// Item toggles pressed during the last event routing, drained by the panel.
     pub pressed: RefCell<Vec<String>>,
+    /// The text of each selectable content painted (`{item}#{row}`), for copying a selection;
+    /// bounded by the resident items ([`Self::retain`]).
+    pub selectable: RefCell<BTreeMap<String, String>>,
     /// Rows reserved after an item for the inline child cards it spawned, per child, in screen
     /// rows at the size the transcript is drawn.
     reserved: BTreeMap<String, Vec<(SessionId, u64)>>,
@@ -59,6 +65,7 @@ impl Default for TranscriptUi {
             markdown: RefCell::new(MarkdownCache::default()),
             toggled: BTreeSet::new(),
             pressed: RefCell::new(Vec::new()),
+            selectable: RefCell::new(BTreeMap::new()),
             reserved: BTreeMap::new(),
         }
     }
@@ -140,6 +147,11 @@ impl TranscriptUi {
     pub fn retain(&mut self, resident: &BTreeSet<&str>) {
         self.markdown.get_mut().retain(|key| resident.contains(key));
         self.toggled.retain(|key| resident.contains(key.as_str()));
+        self.selectable.get_mut().retain(|content, _| {
+            content
+                .rsplit_once('#')
+                .is_some_and(|(key, _)| resident.contains(key))
+        });
     }
 }
 
@@ -149,6 +161,22 @@ pub struct TranscriptSource<'a> {
     pub ui: &'a TranscriptUi,
     pub theme: &'a AtlasTheme,
     pub markdown: MarkdownTheme,
+    /// The selection scope message text registers in.
+    pub scope: &'a str,
+}
+
+/// Content order between transcript items: an item's rows order after every row of the items
+/// before it.
+const ITEM_ORDER: u64 = 1 << 20;
+
+impl<'a> TranscriptSource<'a> {
+    fn selectable(&'a self, index: usize) -> Selectable<'a> {
+        Selectable {
+            scope: self.scope,
+            order: u64::try_from(index).unwrap_or(u64::MAX >> 21) * ITEM_ORDER,
+            texts: &self.ui.selectable,
+        }
+    }
 }
 
 impl VirtualItemSource<String> for TranscriptSource<'_> {
@@ -172,7 +200,7 @@ impl VirtualItemSource<String> for TranscriptSource<'_> {
 
     fn build(&self, index: usize) -> Element<'_> {
         let item = &self.items[index];
-        let element = build_item(item, self);
+        let element = build_item(item, self, index);
         let rows = self.ui.reserved_rows(item.id.get());
         if rows == 0 {
             return element;
@@ -205,18 +233,27 @@ fn header(spans: Vec<Span>) -> TextBlock {
     TextBlock::new(Text::from_lines(vec![Line::from_spans(spans)])).wrap(TextWrap::None)
 }
 
-fn build_item<'a>(item: &'a TranscriptViewItem, source: &'a TranscriptSource<'a>) -> Element<'a> {
+fn build_item<'a>(
+    item: &'a TranscriptViewItem,
+    source: &'a TranscriptSource<'a>,
+    index: usize,
+) -> Element<'a> {
     let theme = source.theme;
     let key = item.id.get();
     let toggled = source.ui.toggled.contains(key);
     match &item.kind {
         TranscriptViewItemKind::UserMessage { message } => Element::new(Gutter::new(
             marker("›", theme.user_marker),
-            wrapped(message.text.as_str(), theme.text),
+            SelectableText {
+                block: wrapped(message.text.as_str(), theme.text),
+                text: &message.text,
+                key,
+                select: source.selectable(index),
+            },
         )),
         TranscriptViewItemKind::AssistantMessage { message } => Element::new(Gutter::new(
             marker("●", theme.assistant_marker),
-            message_body(key, item, message, source),
+            message_body(key, item, message, source, index),
         )),
         TranscriptViewItemKind::SystemMessage { message } => Element::new(Gutter::new(
             marker("·", theme.note),
@@ -304,6 +341,7 @@ fn message_body<'a>(
     item: &'a TranscriptViewItem,
     message: &'a ChatMessageView,
     source: &'a TranscriptSource<'a>,
+    index: usize,
 ) -> Element<'a> {
     match message.format {
         TextFormat::Markdown => Element::new(MarkdownBody {
@@ -313,10 +351,50 @@ fn message_body<'a>(
             streaming: item.streaming,
             theme: source.markdown,
             cache: &source.ui.markdown,
+            select: Some(source.selectable(index)),
         }),
-        TextFormat::PlainText | TextFormat::Json => {
-            Element::new(wrapped(message.text.as_str(), source.theme.text))
-        }
+        TextFormat::PlainText | TextFormat::Json => Element::new(SelectableText {
+            block: wrapped(message.text.as_str(), source.theme.text),
+            text: &message.text,
+            key,
+            select: source.selectable(index),
+        }),
+    }
+}
+
+/// A wrapped text block whose painted graphemes register as selectable text (content
+/// `{item}#t`, offsets into `text`), from the block's own measured rows.
+struct SelectableText<'a> {
+    block: TextBlock,
+    text: &'a str,
+    key: &'a str,
+    select: Selectable<'a>,
+}
+
+impl Component for SelectableText<'_> {
+    fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
+        self.block.layout(constraints, cx)
+    }
+
+    fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
+        self.block.paint(layout, cx);
+        let content = format!("{}#t", self.key);
+        self.block.register_selection(
+            layout,
+            cx,
+            self.select.scope,
+            content.as_str(),
+            self.select.order,
+            0,
+        );
+        self.select
+            .texts
+            .borrow_mut()
+            .insert(content, self.text.to_owned());
+    }
+
+    fn revision(&self) -> ComponentRevision {
+        self.block.revision()
     }
 }
 

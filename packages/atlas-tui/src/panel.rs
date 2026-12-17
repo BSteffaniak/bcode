@@ -50,6 +50,17 @@ pub enum Pending<'a> {
     Interaction(&'a InteractionViewSummary),
 }
 
+impl Pending<'_> {
+    /// The request's identity.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Permission(permission) => &permission.permission_id,
+            Self::Interaction(interaction) => &interaction.interaction_id,
+        }
+    }
+}
+
 /// A daemon action a panel asks the client runtime to run.
 #[derive(Debug, Clone)]
 pub struct Dispatch {
@@ -146,6 +157,8 @@ pub struct SessionPanel {
     /// Presses on the dock and the composer during the last event routing, drained by
     /// [`Self::drain_dock`].
     pub dock_pressed: RefCell<Vec<String>>,
+    /// The pending request the dock last took the keyboard for.
+    pub docked: Option<String>,
 }
 
 impl SessionPanel {
@@ -172,6 +185,7 @@ impl SessionPanel {
             failed: None,
             dormant: false,
             dock_pressed: RefCell::new(Vec::new()),
+            docked: None,
         }
     }
 
@@ -192,11 +206,18 @@ impl SessionPanel {
             self.answer = None;
             self.typing_answer = false;
         }
-        if self.pending().is_none() {
+        // A new request takes the keyboard while the composer is empty; once the user moved
+        // the keyboard away, later snapshots of the same request leave it where it is.
+        let pending = self.pending().map(|pending| pending.id().to_owned());
+        if pending.is_none() {
             self.focus = Focus::Composer;
-        } else if self.composer.borrow().buffer().is_empty() && !self.typing_answer {
+        } else if pending != self.docked
+            && self.composer.borrow().buffer().is_empty()
+            && !self.typing_answer
+        {
             self.focus = Focus::Dock;
         }
+        self.docked = pending;
         let mut effects = Vec::new();
         if count > RESIDENT_ITEMS + RESIDENT_ITEMS / 2 && self.transcript.following() {
             effects.push(Effect::Feed(FeedCommand::Trim {
@@ -633,7 +654,8 @@ impl SessionPanel {
             | Action::Snap
             | Action::Parent
             | Action::Search
-            | Action::Settings => Handled::default(),
+            | Action::Settings
+            | Action::Copy => Handled::default(),
             Action::TypeAnswer => {
                 if matches!(self.pending(), Some(Pending::Interaction(_))) {
                     self.typing_answer = true;

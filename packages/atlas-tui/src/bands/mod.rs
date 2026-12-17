@@ -29,5 +29,6 @@ pub use data::{
     AdapterVisual, BandData, BandSubject, Cached, ChildRef, Motion, PluginData, SessionData,
 };
 pub use dispatch::{
-    BandBody, ChildSlot, band_content, condensed_child_slots, label_line, point_tone,
+    BandBody, ChildSlot, band_content, condensed_child_slots, faded_band_content, label_line,
+    point_tone,
 };

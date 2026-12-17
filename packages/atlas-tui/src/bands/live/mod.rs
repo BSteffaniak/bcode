@@ -9,21 +9,32 @@ pub mod widgets;
 
 use bcode_session_models::ModelTurnOutcome;
 use bcode_session_view_models::SessionConnectionViewStatus;
-use bmux_tui::component::{Component, Constraints, Element, EventCx, LayoutCx, LayoutNode};
+use bmux_tui::component::{
+    Component, Constraints, Element, EventCx, LayoutCx, LayoutId, LayoutNode,
+};
 use bmux_tui::composition::{Column, Flex, TextBlock};
 use bmux_tui::event::{Event, EventOutcome};
+use bmux_tui::geometry::Rect;
 use bmux_tui::paint::PaintCx;
+use bmux_tui::selection::SelectionScope;
 use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span, Text, TextWrap};
 use bmux_tui_components::text_input::TextInputComponent;
 use bmux_tui_components::virtual_list::{VirtualListChrome, VirtualListComponent};
 
+use crate::bands::parts::find_child;
 use crate::interaction::Prompt;
 use crate::keymap::{AtlasKeymap, DOCK_SCOPE, PANEL_SCOPE};
 use crate::panel::{Focus, Pending, SessionPanel};
 use crate::theme::AtlasTheme;
 use transcript::{TranscriptSource, tool_summary};
 use widgets::{Flow, Gutter, Rule, Toggle};
+
+/// The selection scope of `panel`'s transcript.
+#[must_use]
+pub fn selection_scope(panel: crate::panel::PanelId) -> String {
+    format!("atlas.transcript.{}", panel.0)
+}
 
 /// Layout identity of the transcript list.
 pub const TRANSCRIPT_ID: &str = "atlas.transcript";
@@ -69,7 +80,9 @@ impl<'a> LiveBand<'a> {
 
 impl LiveBand<'_> {
     fn with_tree<R>(&self, run: impl FnOnce(&Column<'_>) -> R) -> R {
+        let scope = selection_scope(self.panel.id);
         let source = TranscriptSource {
+            scope: &scope,
             items: self
                 .panel
                 .snapshot
@@ -467,6 +480,16 @@ impl Component for LiveBand<'_> {
             Style::new(),
         );
         self.with_tree(|tree| tree.paint(layout, cx));
+        // The transcript is one selection scope: a drag inside it selects its text.
+        if self.transcript
+            && let Some((x, y, width, height)) = find_child(layout, &LayoutId::new(TRANSCRIPT_ID))
+        {
+            let clamp = |value: u64| u16::try_from(value).unwrap_or(u16::MAX);
+            cx.push_selection_scope(SelectionScope::new(
+                selection_scope(self.panel.id),
+                Rect::new(clamp(x), clamp(y), clamp(width), clamp(height)),
+            ));
+        }
     }
 
     fn event(&self, event: &Event, layout: &LayoutNode, cx: &mut EventCx<'_>) -> EventOutcome {

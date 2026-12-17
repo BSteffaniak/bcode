@@ -44,6 +44,7 @@ pub struct RecordingHost {
     pub unfollowed: RefCell<Vec<PanelId>>,
     pub submitted: RefCell<Vec<Command>>,
     pub visuals: RefCell<Vec<crate::visuals::VisualRequest>>,
+    pub copied: RefCell<Vec<String>>,
 }
 
 impl Host for RecordingHost {
@@ -71,6 +72,10 @@ impl Host for RecordingHost {
 
     fn render_visual(&self, request: crate::visuals::VisualRequest) {
         self.visuals.borrow_mut().push(request);
+    }
+
+    fn copy(&self, text: String) {
+        self.copied.borrow_mut().push(text);
     }
 }
 
@@ -719,4 +724,47 @@ fn the_dock_takes_clicks_on_its_buttons_choices_and_the_composer() {
         } => assert_eq!((permission_id.as_str(), *approved), ("p1", true)),
         other => panic!("unexpected {other:?}"),
     }
+}
+
+#[test]
+fn a_drag_over_transcript_text_selects_and_copies_it() {
+    let (mut atlas, _) = atlas_with(conversation());
+    let rows = paint(&mut atlas, 60, 20).rows;
+    let (x, y) = find_cell(&rows, "Here is one:");
+    let at = |x: u16, kind| Event::Mouse(MouseEvent::new(kind, Point::new(x, y)));
+    let _ = atlas.handle_event(&at(x, MouseEventKind::Down(MouseButton::Left)), now());
+    let _ = atlas.handle_event(&at(x + 6, MouseEventKind::Drag(MouseButton::Left)), now());
+    let selected = paint(&mut atlas, 60, 20);
+    let _ = atlas.handle_event(&at(x + 6, MouseEventKind::Up(MouseButton::Left)), now());
+    let copied = atlas.host().copied.borrow().clone();
+    assert_eq!(copied.len(), 1, "{copied:?}");
+    assert!("Here is one:".starts_with(copied[0].as_str()), "{copied:?}");
+    assert!(copied[0].len() >= 6, "{copied:?}");
+    // The highlight is painted over exactly the selected cells.
+    let cell = selected.buffer.get(Point::new(x, y)).expect("cell");
+    assert!(cell.style.modifiers.contains(Modifier::REVERSED));
+    let after = selected
+        .buffer
+        .get(Point::new(x + 12, y))
+        .expect("cell after");
+    assert!(!after.style.modifiers.contains(Modifier::REVERSED));
+}
+
+#[test]
+fn leaving_the_dock_sticks_while_the_same_request_streams_on() {
+    let mut pending = conversation();
+    pending.permissions.push(permission());
+    let (mut atlas, panel) = atlas_with(pending.clone());
+    assert_eq!(atlas.panel(panel).expect("panel").focus, Focus::Dock);
+    let _ = atlas.handle_event(&key(KeyCode::Tab), now());
+    assert_eq!(atlas.panel(panel).expect("panel").focus, Focus::Composer);
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::Snapshot(Box::new(pending)),
+    });
+    assert_eq!(
+        atlas.panel(panel).expect("panel").focus,
+        Focus::Composer,
+        "a later snapshot of the same request does not take the keyboard back"
+    );
 }

@@ -73,6 +73,8 @@ pub enum Action {
     Search,
     /// The view settings.
     Settings,
+    /// Copy the transcript selection, or else the composer's selected text.
+    Copy,
 }
 
 const ACTIONS: &[(&str, &str, Action, &str, &[&str])] = &[
@@ -314,6 +316,13 @@ const ACTIONS: &[(&str, &str, Action, &str, &[&str])] = &[
         Action::Settings,
         "View settings",
         &["alt+v"],
+    ),
+    (
+        "atlas.copy",
+        PLANE_SCOPE,
+        Action::Copy,
+        "Copy the selected text",
+        &["alt+c"],
     ),
 ];
 

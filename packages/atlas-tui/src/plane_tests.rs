@@ -438,3 +438,25 @@ fn inline_children_sit_in_slots_measured_from_the_parent_transcript() {
         "the child card is drawn inline"
     );
 }
+
+#[test]
+fn changed_bands_crossfade_and_the_crossfade_ends() {
+    let mut atlas = nested();
+    let mut at = settle(&mut atlas, AREA, now());
+    assert!(!atlas.fading(), "nothing fades at rest");
+    let before = atlas.drawn_band(&node(CHILD));
+    let _ = atlas.snap_to(&node(CHILD));
+    let mut faded = false;
+    for _ in 0..400 {
+        let _ = paint(&mut atlas, AREA);
+        faded |= atlas.fading();
+        at += FRAME;
+        let outcome = atlas.frame(at);
+        if outcome.next_frame.is_none() && !atlas.animating() {
+            break;
+        }
+    }
+    assert_ne!(atlas.drawn_band(&node(CHILD)), before, "the band changed");
+    assert!(faded, "a band that changed crossfades");
+    assert!(!atlas.fading(), "the crossfade ends");
+}

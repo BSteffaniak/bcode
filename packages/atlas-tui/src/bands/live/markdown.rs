@@ -12,7 +12,9 @@ use bmux_markdown::{MarkdownRenderOptions, MarkdownStreamingRenderState, Markdow
 use bmux_tui::component::{
     Component, ComponentRevision, Constraints, LayoutCx, LayoutId, LayoutNode, LogicalSize,
 };
+use bmux_tui::geometry::Rect;
 use bmux_tui::paint::{LocalRect, PaintCx};
+use bmux_tui::selection::painted_text_fragments;
 use bmux_tui::text::Line;
 
 /// Rows of one rendered Markdown body.
@@ -108,6 +110,40 @@ pub struct MarkdownBody<'a> {
     pub streaming: bool,
     pub theme: MarkdownTheme,
     pub cache: &'a RefCell<MarkdownCache>,
+    /// Where its painted rows register as selectable text, if anywhere.
+    pub select: Option<Selectable<'a>>,
+}
+
+/// Where painted text registers as selectable: a selection scope, the content order of its
+/// first row, and the text each content stands for (read back to copy a selection).
+#[derive(Clone, Copy)]
+pub struct Selectable<'a> {
+    /// The selection scope.
+    pub scope: &'a str,
+    /// Content order of the first row.
+    pub order: u64,
+    /// Content id → its text, filled as rows are painted.
+    pub texts: &'a RefCell<BTreeMap<String, String>>,
+}
+
+impl Selectable<'_> {
+    /// Register painted row `row` (`text`, `width` cells wide at local row `row`) as content
+    /// `{key}#{row}`.
+    pub fn row(&self, cx: &mut PaintCx<'_, '_>, key: &str, row: u16, width: u16, text: String) {
+        let content = format!("{key}#{row}");
+        for fragment in painted_text_fragments(
+            self.scope,
+            content.as_str(),
+            Rect::new(0, row, width, 1),
+            self.order + u64::from(row),
+            &text,
+            0,
+            0,
+        ) {
+            cx.push_selection_fragment(fragment);
+        }
+        self.texts.borrow_mut().insert(content, text);
+    }
 }
 
 impl MarkdownBody<'_> {
@@ -155,6 +191,9 @@ impl Component for MarkdownBody<'_> {
                 LocalRect::new(0, i64::try_from(row).unwrap_or(i64::MAX), cells, 1),
                 line,
             );
+            if let (Some(select), Ok(row)) = (self.select, u16::try_from(row)) {
+                select.row(cx, self.key, row, cells, line.plain_text());
+            }
         }
     }
 

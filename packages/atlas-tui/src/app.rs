@@ -35,22 +35,25 @@ use bcode_plugin_models::notification::PluginNotificationSnapshot;
 use bcode_plugin_models::tui_visual::SerializedTuiRow;
 use bcode_session_models::{SessionId, SessionSummary};
 use bmux_keyboard::{KeyCode, KeyStroke};
+use bmux_tui::blend::CellBlend;
 use bmux_tui::component::{Component, Constraints, EventCx, LayoutCx};
 use bmux_tui::event::{Event, EventOutcome, MouseButton, MouseEvent, MouseEventKind};
 use bmux_tui::geometry::{Point, Rect};
 use bmux_tui::paint::{LocalRect, PaintCx};
-use bmux_tui::style::Style;
+use bmux_tui::selection::{SelectionController, SelectionOutcome, SelectionScene};
+use bmux_tui::style::{Modifier, Style};
 use bmux_tui::text::{Line, Span};
 use bmux_tui_components::plane::{
     ActivityClock, Connector, ConnectorInk, EditOutcome, EditResponse, FrameId, FrameStack,
     FrameStackConfig, FrameView, Heading, ItemBounds, ItemContent, ItemEmphasis, ItemId, LiveInput,
     OverviewConfig, Plane, PlaneConfig, PlaneController, PlaneEditor, PlaneEditorConfig,
     PlaneEditorStyles, PlaneIndex, PlaneInputContext, PlaneItem, PlaneItems, PlaneMotion,
-    PlaneOptions, PlaneOutcome, PlanePaint, PlaneState, PlaneStyles, ResizeConfig, WorldBounds,
-    WorldRect, WorldTransform, Zone, ZoomControl, ZoomLimits,
+    PlaneOptions, PlaneOutcome, PlanePaint, PlaneState, PlaneStyles, ResizeConfig, ScreenSize,
+    WorldBounds, WorldRect, WorldTransform, Zone, ZoomControl, ZoomLimits,
 };
 
 use crate::bands::live::LiveBand;
+use crate::bands::live::widgets::Faded;
 use crate::bands::{
     self, AdapterVisual, BandData, Cached, ChildRef, Motion, PluginData, SessionData,
 };
@@ -81,6 +84,8 @@ pub trait Host {
     fn plugin_tasks(&self, tasks: Vec<PluginTask>);
     /// Render a plugin node's rich visual; the answer comes back as [`AppMessage::Visual`].
     fn render_visual(&self, request: VisualRequest);
+    /// Put `text` on the clipboard.
+    fn copy(&self, text: String);
 }
 
 /// What the client runtime reports to the application.
@@ -177,7 +182,27 @@ struct Entry {
     band: DetailBand,
     /// Screen cells per panel cell.
     zoom: f64,
+    /// The crossfade drawn over it, while one runs.
+    fade: Option<CellBlend>,
+    /// Drawn as a picture of its band at its natural size, scaled (while the camera moves).
+    thumbnail: bool,
 }
+
+/// What a drawn item shows, compared frame to frame: a change starts a crossfade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    band: DetailBand,
+    thumbnail: bool,
+    tier: DataTier,
+    window: bool,
+}
+
+/// Share of its natural size under which a held band is drawn as its scaled picture.
+const THUMBNAIL_BELOW: f64 = 0.5;
+/// How long a crossfade runs.
+const FADE: Duration = Duration::from_millis(220);
+/// How far toward the background a crossfade starts.
+const FADE_START: f64 = 0.6;
 
 /// What a press grabbed for authoring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,20 +325,41 @@ impl PlaneItems for Board<'_> {
                 .panel(&entry.node)
                 .filter(|panel| panel.snapshot.is_some())
         {
-            return Some(
-                ItemContent::component(LiveBand {
-                    panel,
-                    theme: self.theme,
-                    keymap: self.keymap,
-                    composer: true,
-                    transcript: true,
-                })
-                .framed(false),
-            );
+            let band = LiveBand {
+                panel,
+                theme: self.theme,
+                keymap: self.keymap,
+                composer: true,
+                transcript: true,
+            };
+            let content = match entry.fade {
+                Some(blend) => ItemContent::component(Faded { child: band, blend }),
+                None => ItemContent::component(band),
+            };
+            return Some(content.framed(false));
         }
         let data = self.data(&entry.node)?;
-        Some(bands::band_content(entry.band, &data))
+        let content = bands::faded_band_content(entry.band, &data, entry.fade);
+        if entry.thumbnail {
+            // Below half its natural size, the band is a scaled picture of itself there: it
+            // shrinks and grows continuously instead of reflowing (and dropping rows) at every
+            // size it passes. Larger, it reflows, which keeps its text legible.
+            let natural = self.world.natural(&entry.node);
+            return Some(content.readable(ScreenSize::new(
+                (natural.width * THUMBNAIL_BELOW - 2.0).max(1.0),
+                (natural.height * THUMBNAIL_BELOW - 2.0).max(1.0),
+            )));
+        }
+        Some(content)
     }
+}
+
+/// The blend of a crossfade `share` of the way toward the background.
+const fn fade_blend(share: f64, styles: &PlaneStyles, theme: &AtlasTheme) -> CellBlend {
+    CellBlend::new()
+        .fade(share)
+        .over(Some(styles.palette.surface), theme.text.fg)
+        .fallback(Modifier::DIM)
 }
 
 /// The band a node is drawn at: `Live` needs its followed window (and draws as `Condensed`
@@ -410,6 +456,21 @@ pub struct Atlas<H> {
     fitted_zone: bool,
     notice: Option<String>,
     visuals: Visuals,
+    /// What each drawn item showed last frame.
+    shown: BTreeMap<ItemId, Shown>,
+    /// Crossfades in progress, by start.
+    fades: BTreeMap<ItemId, Instant>,
+    /// Bands held while the camera moves.
+    held: BTreeMap<ItemId, DetailBand>,
+    /// Where each parent with measured child slots was drawn (its own coordinates) when they
+    /// were measured.
+    slot_origins: BTreeMap<FrameId, WorldRect>,
+    /// Text selection in transcripts.
+    selection: SelectionController,
+    /// The selectable geometry of the last frame.
+    scene: SelectionScene,
+    /// The press a selection gesture armed, replayed as an ordinary click when it stays one.
+    armed: Option<MouseEvent>,
 }
 
 impl<H: Host> Atlas<H> {
@@ -480,6 +541,13 @@ impl<H: Host> Atlas<H> {
             fitted_zone: false,
             notice: None,
             visuals: Visuals::new(),
+            shown: BTreeMap::new(),
+            fades: BTreeMap::new(),
+            held: BTreeMap::new(),
+            slot_origins: BTreeMap::new(),
+            selection: SelectionController::new(),
+            scene: SelectionScene::default(),
+            armed: None,
         }
     }
 
@@ -639,6 +707,13 @@ impl<H: Host> Atlas<H> {
         self.viewport = viewport;
         self.sync();
         self.paint_plane(cx, viewport);
+        // The selection resolves against exactly the geometry this frame registered.
+        let scene = cx.selection().clone();
+        let _ = self.selection.reconcile(&scene);
+        if let Some(snapshot) = self.selection.snapshot(&scene) {
+            cx.paint_selection(&snapshot, Style::new().add_modifier(Modifier::REVERSED));
+        }
+        self.scene = scene;
         self.measure_slots();
         self.paint_chrome(cx, viewport);
     }
@@ -880,9 +955,11 @@ impl<H: Host> Atlas<H> {
         let now = self.now;
         self.entries.clear();
         let snapped = self.snap.snapped();
+        let moving = self.plane.is_animating();
         let mut on_top = Vec::new();
         let mut order = Vec::new();
-        for view in &self.window {
+        let window = std::mem::take(&mut self.window);
+        for view in &window {
             if view.id.0 == ROOT {
                 continue;
             }
@@ -893,6 +970,7 @@ impl<H: Host> Atlas<H> {
             let bounds = WorldRect::new(0.0, 0.0, natural.width, natural.height);
             let local = self.snap.rect(view.id, bounds, now);
             let mut rect = view.to_anchor.apply_rect(&local);
+            rect = self.carried(view.id, rect);
             let id = ItemId(view.id.0);
             if let Some((preview, preview_rect)) = self.preview
                 && preview == id
@@ -907,6 +985,7 @@ impl<H: Host> Atlas<H> {
             let band = drawable(planned, followed);
             let lifted = snapped.is_some_and(|snapped| self.descends(view.id, snapped))
                 || self.snap.morphing(view.id);
+            let (band, thumbnail, fade) = self.presentation(id, &node, band, lifted, followed);
             if lifted {
                 on_top.push(id);
             } else {
@@ -920,9 +999,20 @@ impl<H: Host> Atlas<H> {
                     rect,
                     band,
                     zoom: view.zoom,
+                    fade,
+                    thumbnail,
                 },
             );
         }
+        if !moving {
+            self.held.clear();
+        }
+        let entries = &self.entries;
+        self.shown.retain(|id, _| entries.contains_key(id));
+        self.fades.retain(|id, start| {
+            entries.contains_key(id) && now.saturating_duration_since(*start) < FADE
+        });
+        self.window = window;
         order.extend(on_top);
         self.index = PlaneIndex::from_items(
             order
@@ -944,6 +1034,99 @@ impl<H: Host> Atlas<H> {
             .filter_map(|link| Some((self.item_of(&link.from)?, self.item_of(&link.to)?)))
             .filter(|(from, to)| self.entries.contains_key(from) && self.entries.contains_key(to))
             .collect();
+    }
+
+    /// How item `id` (`node`, planned at `band`) is presented this frame: while the camera
+    /// moves a panel keeps the most detailed band it was drawn at and is drawn as that band's
+    /// picture, scaled, so no band pops in or out mid-flight; at rest it settles on its planned
+    /// band. Returns the band, whether it is drawn as a picture, and the crossfade running
+    /// over it.
+    fn presentation(
+        &mut self,
+        id: ItemId,
+        node: &NodeId,
+        mut band: DetailBand,
+        lifted: bool,
+        followed: bool,
+    ) -> (DetailBand, bool, Option<CellBlend>) {
+        let now = self.now;
+        let moving = self.plane.is_animating();
+        let mut thumbnail = false;
+        let holding = moving && !lifted && band != DetailBand::Live;
+        if holding {
+            let held = self.held.entry(id).or_insert(band);
+            if *held == DetailBand::Live {
+                *held = DetailBand::Condensed;
+            }
+            band = band.max(*held);
+            *held = band;
+            thumbnail = band >= DetailBand::Card;
+        }
+        let shown = Shown {
+            band,
+            thumbnail,
+            tier: self.world.graph.cached_tier(node),
+            window: followed,
+        };
+        // A held panel settles (and fades) when the camera rests; a lifted one (the snapped
+        // panel and its subtree) crossfades whenever its band changes.
+        if let Some(previous) = self.shown.insert(id, shown)
+            && previous != shown
+            && !holding
+        {
+            self.fades.insert(id, now);
+        }
+        let fade = self.fades.get(&id).and_then(|start| {
+            let elapsed = now.saturating_duration_since(*start).as_secs_f64();
+            let left = 1.0 - elapsed / FADE.as_secs_f64();
+            (left > 0.0).then(|| fade_blend(FADE_START * left * left, &self.styles, &self.theme))
+        });
+        (band, thumbnail, fade)
+    }
+
+    /// `rect` (frame `frame`'s, in anchor coordinates) carried along by each ancestor that
+    /// placed it in measured slots and is now drawn elsewhere than when they were measured (a
+    /// parent morphing to or from the viewport): moved with the parent's drawn origin and, when
+    /// the parent is drawn narrower, shrunk with it, so nested children stay inside it until
+    /// their slots are measured again at rest.
+    fn carried(&self, frame: FrameId, mut rect: WorldRect) -> WorldRect {
+        if self.snap.snapped() == Some(frame) {
+            return rect;
+        }
+        let mut current = self.stack.frame(frame).and_then(|frame| frame.parent);
+        for _ in 0..512 {
+            let Some(parent) = current else {
+                break;
+            };
+            if let Some(measured) = self.slot_origins.get(&parent)
+                && let Some(node) = self.world.ids.node(parent.0)
+                && let Some(map) = self.stack.to_anchor(parent)
+            {
+                let drawn = self.snap.rect(parent, self.natural_bounds(node), self.now);
+                if drawn != *measured {
+                    let scale = if measured.width > 0.0 {
+                        (drawn.width / measured.width).min(1.0)
+                    } else {
+                        1.0
+                    };
+                    let (mx, my) = map.apply(measured.x, measured.y);
+                    let (dx, dy) = map.apply(drawn.x, drawn.y);
+                    rect = WorldRect::new(
+                        (rect.x - mx).mul_add(scale, dx),
+                        (rect.y - my).mul_add(scale, dy),
+                        rect.width * scale,
+                        rect.height * scale,
+                    );
+                }
+            }
+            // The snapped panel is where the camera is locked: what it contains moves with it,
+            // and it does not move with its own ancestors.
+            if self.snap.snapped() == Some(parent) {
+                break;
+            }
+            current = self.stack.frame(parent).and_then(|frame| frame.parent);
+        }
+        rect
     }
 
     /// Whether `frame` is `ancestor` or nested in it.
@@ -1173,6 +1356,20 @@ impl<H: Host> Atlas<H> {
             reserve.insert(panel_id, wanted);
         }
         self.measure_condensed_slots(&mut slots);
+        // Where each parent was drawn when its children's slots were measured, so its children
+        // move with it while it morphs (until the next measurement at rest).
+        let parents: BTreeSet<FrameId> = slots
+            .keys()
+            .filter_map(|(parent, _)| self.world.ids.get(&NodeId::Session(*parent)))
+            .map(FrameId)
+            .collect();
+        self.slot_origins.retain(|frame, _| parents.contains(frame));
+        for frame in parents {
+            if let Some(node) = self.world.ids.node(frame.0) {
+                let drawn = self.snap.rect(frame, self.natural_bounds(node), self.now);
+                self.slot_origins.insert(frame, drawn);
+            }
+        }
         for (panel, wanted) in reserve {
             if let Some(panel) = self.panels.get_mut(&panel) {
                 panel.transcript.set_reserved(wanted);
@@ -1408,7 +1605,7 @@ impl<H: Host> Atlas<H> {
         self.now = now;
         let camera = self.controller.frame(&mut self.plane, now);
         let morphing = self.snap.advance(now);
-        let moving = (morphing || self.plane.is_animating()).then(|| now + FRAME);
+        let moving = (morphing || self.plane.is_animating() || self.fading()).then(|| now + FRAME);
         Outcome {
             redraw: true,
             quit: false,
@@ -1419,7 +1616,13 @@ impl<H: Host> Atlas<H> {
     /// Whether anything still animates.
     #[must_use]
     pub fn animating(&self) -> bool {
-        self.plane.is_animating() || self.controller.frame_scheduled()
+        self.plane.is_animating() || self.controller.frame_scheduled() || self.fading()
+    }
+
+    /// Whether a crossfade is running (it needs frames until it ends).
+    #[must_use]
+    pub fn fading(&self) -> bool {
+        !self.fades.is_empty()
     }
 
     /// A periodic tick at `now` (spinners, retries and refreshes).
@@ -1711,6 +1914,13 @@ impl<H: Host> Atlas<H> {
                 self.overlay = Some(overlay);
                 Outcome::REDRAW
             }
+            Action::Copy => {
+                if self.copy_selection() || self.copy_composer_selection() {
+                    Outcome::REDRAW
+                } else {
+                    Outcome::default()
+                }
+            }
             _ => Outcome::default(),
         }
     }
@@ -1737,8 +1947,114 @@ impl<H: Host> Atlas<H> {
         self.run_effects(id, handled.effects, handled.redraw)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn pointer(&mut self, mouse: &MouseEvent, event: &Event) -> Outcome {
+        let left = matches!(
+            mouse.kind,
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Drag(MouseButton::Left)
+                | MouseEventKind::Up(MouseButton::Left)
+        );
+        if self.overlay.is_none() && !self.editing && !self.controller.is_pressed() && left {
+            match self.selection.handle_mouse(&self.scene, *mouse) {
+                SelectionOutcome::Armed => {
+                    self.armed = Some(*mouse);
+                    return Outcome::default();
+                }
+                SelectionOutcome::Changed { .. } => return Outcome::REDRAW,
+                SelectionOutcome::Completed => {
+                    self.armed = None;
+                    self.copy_selection();
+                    return Outcome::REDRAW;
+                }
+                SelectionOutcome::Click => {
+                    // Not a drag: the press and this release act as an ordinary click.
+                    if let Some(down) = self.armed.take() {
+                        let pressed = self.pointer_plain(&down, &Event::Mouse(down));
+                        return pressed.merge(self.pointer_plain(mouse, event));
+                    }
+                }
+                SelectionOutcome::Cleared => {
+                    let outcome = self.pointer_plain(mouse, event);
+                    return outcome.merge(Outcome::REDRAW);
+                }
+                SelectionOutcome::Ignored | SelectionOutcome::Invalidated => {}
+            }
+        }
+        self.pointer_plain(mouse, event)
+    }
+
+    /// Copy the transcript selection, if any, to the clipboard; returns whether it copied.
+    fn copy_selection(&mut self) -> bool {
+        let Some(snapshot) = self.selection.snapshot(&self.scene) else {
+            return false;
+        };
+        let Some(id) = snapshot
+            .scope_id
+            .as_str()
+            .strip_prefix("atlas.transcript.")
+            .and_then(|id| id.parse::<u64>().ok())
+            .map(PanelId)
+        else {
+            return false;
+        };
+        let Some(panel) = self.panels.get_mut(&id) else {
+            return false;
+        };
+        let mut text = String::new();
+        {
+            let texts = panel.transcript.selectable.borrow();
+            let mut previous: Option<&str> = None;
+            for slice in &snapshot.slices {
+                let Some(part) = texts
+                    .get(slice.content_id.as_str())
+                    .and_then(|source| source.get(slice.source_range.clone()))
+                else {
+                    continue;
+                };
+                if previous.is_some_and(|previous| previous != slice.content_id.as_str()) {
+                    text.push('\n');
+                }
+                text.push_str(part);
+                previous = Some(slice.content_id.as_str());
+            }
+        }
+        if text.is_empty() {
+            return false;
+        }
+        panel.notice = Some(format!("copied {} characters", text.chars().count()));
+        self.host.copy(text);
+        true
+    }
+
+    /// Copy the selected panel's composer selection, if any; returns whether it copied.
+    fn copy_composer_selection(&mut self) -> bool {
+        let Some(id) = self
+            .selected
+            .as_ref()
+            .and_then(|node| self.world.ids.get(node))
+            .map(PanelId)
+        else {
+            return false;
+        };
+        let Some(panel) = self.panels.get_mut(&id) else {
+            return false;
+        };
+        let Some(text) = panel
+            .composer
+            .borrow()
+            .buffer()
+            .selected_text()
+            .filter(|text| !text.is_empty())
+        else {
+            return false;
+        };
+        panel.notice = Some(format!("copied {} characters", text.chars().count()));
+        self.host.copy(text);
+        true
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn pointer_plain(&mut self, mouse: &MouseEvent, event: &Event) -> Outcome {
         let now = self.now;
         if self.overlay.is_some() {
             if matches!(mouse.kind, MouseEventKind::Down(_)) {
@@ -1798,6 +2114,10 @@ impl<H: Host> Atlas<H> {
                         self.select(&node);
                     }
                     return outcome;
+                }
+                if mouse.kind == MouseEventKind::Up(MouseButton::Left) {
+                    // A drag in the composer selects its text; the release copies it.
+                    redraw |= self.copy_composer_selection();
                 }
                 if routing.consumed() {
                     if matches!(mouse.kind, MouseEventKind::Down(_))
@@ -2226,6 +2546,9 @@ impl<H: Host> Atlas<H> {
                 self.world
                     .plugins
                     .apply_notifications(&snapshot, &mut self.world.graph);
+                let graph = &self.world.graph;
+                self.visuals
+                    .retain(|node| graph.plugin_node(node).is_some());
                 Outcome::REDRAW
             }
             AppMessage::PluginNotificationsLost => {

@@ -407,6 +407,7 @@ impl CondensedMarkdown<'_> {
             streaming: false,
             theme: self.theme,
             cache: &self.cache,
+            select: None,
         }
     }
 }
