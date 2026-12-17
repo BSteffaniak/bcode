@@ -566,46 +566,30 @@ BMUX runtime.
 
 ### Bands
 
-The band dispatch lives in `bands/mod.rs`:
+The band renderers live in `bands/` and are reached through one dispatch point,
+`bands::band_content(band, &BandData) -> ItemContent`:
 
-```rust
-pub struct BandData<'a> {
-    pub node: &'a NodeId,
-    pub session: Option<&'a SessionNode>,     // catalog, activity, glance, outline, children
-    pub panel: Option<&'a SessionPanel>,      // followed window and presentation state
-    pub plugin_node: Option<&'a PluginNode>,
-    pub decorations: &'a [(&'a str, &'a PanelDecoration)],
-    pub tier: DataTier,                       // best tier resident
-    pub children: &'a [SessionId],
-    pub selected: bool,
-    pub theme: &'a AtlasTheme,
-    pub keymap: &'a AtlasKeymap,
-    pub now_ms: u64,
-}
-
-pub fn content(band: DetailBand, data: BandData<'_>) -> ItemContent<'_>;
-pub fn paint_band(band: DetailBand, data: &BandData<'_>, cx: &mut PaintCx<'_, '_>, size: Size);
-pub fn drawable(band: DetailBand, tier: DataTier) -> DetailBand;
-```
-
-* The planner chooses each node's band from its on-screen size, with hysteresis. `drawable`
-  keeps the bands up to `Outline` (which draw from whatever is resident, at least the catalog
-  row) and drops `Condensed` and `Live` to `Outline` until a window arrives, so nothing
-  draws blank.
-* `content` returns the interactive transcript and composer (`bands::live::LiveBand`) for
-  `Live`, the same transcript without the composer for `Condensed` once a window is
-  resident, and otherwise a painter over the on-screen size that calls `paint_band`.
-  Content is always repainted at the size it gets (never a scaled picture), so text stays
-  crisp at every zoom. `Point` is drawn by the plane itself as a dot.
-* Until the purpose-built renderers land, `paint_band` uses `bands/placeholder.rs`: one
-  clipped row per fact.
+* `BandData` is built per node from the world graph's cached tiers:
+  `SessionData::from_node(node, wanted)` with the followed window's snapshot
+  (`with_view`), plugin decorations (`with_decorations`) and the children drawn inline
+  (`with_children`), each tier `Cached` as absent, pending, ready or stale; plugin nodes use
+  `BandData::plugin`. `wanted` is the tier the plan wants for the node.
+* The planner chooses each node's band from its on-screen size, with hysteresis. `Live`
+  draws the interactive `bands::live::LiveBand` (transcript and composer) once the window is
+  resident, and `Condensed` until then. Every other band draws whatever is resident and marks
+  pending tiers, so nothing draws blank. `Point` is the plane's dot in `point_tone`.
+* Band content declares a revision, so the plane records each band's picture once per
+  revision and replays it while panning, and is repainted at its on-screen size.
 
 ### Inline child slots
 
+* At `Condensed`, `bands::condensed_child_slots` reports where each child's card sits in
+  the band's own layout at the content size it was painted at; the slots are mapped through
+  the camera and the parent frame's inverse transform into parent cells.
 * A parent's feed reports the children its event stream links (`SessionChildLinked` and
   `SessionChildPublished`), with the link event's sequence. These become
   `WorldUpdate::ChildSpawned` anchors.
-* When the parent draws a transcript, the item at or before the anchor reserves rows for the
+* When the parent draws its `Live` transcript, the item at or before the anchor reserves rows for the
   child's card: `LayoutEngine::inline_slot_height` cells, times the panel's on-screen scale.
   `TranscriptUi::set_reserved` invalidates only the items whose reservation changed.
 * After the paint, `TranscriptUi::item_rows` gives the spawning item's measured rows in the
