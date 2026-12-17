@@ -1104,17 +1104,19 @@ async fn strip_only_previous_title_opens_via_rollback_safe_navigation() {
     let current = SessionId::new();
     let previous = SessionId::new();
     let mut model = root_test_model_with_history(current, &[]);
-    let mut origin = crate::app::BmuxApp::new_with_history(Some(previous), &[], &[]);
-    let mut summary = child_summary(previous, None);
-    summary.explicit_name = Some("子 › e\u{301}".into());
-    summary.name.clone_from(&summary.explicit_name);
-    origin.apply_session_summary(&summary);
-    model.chat.app.commit_navigation(
-        origin,
-        ChatSessionAttachment::Attached {
-            session_id: previous,
-        },
-    );
+    {
+        let mut origin = crate::app::BmuxApp::new_with_history(Some(previous), &[], &[]);
+        let mut summary = child_summary(previous, None);
+        summary.explicit_name = Some("子 › e\u{301}".into());
+        summary.name.clone_from(&summary.explicit_name);
+        origin.apply_session_summary(&summary);
+        model.chat.app.commit_navigation(
+            origin,
+            ChatSessionAttachment::Attached {
+                session_id: previous,
+            },
+        );
+    }
     model.chat.app.replace_composer_with("keep draft");
     let mut bytes = Vec::new();
     let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 120, 26));
