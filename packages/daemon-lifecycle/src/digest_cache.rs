@@ -256,14 +256,57 @@ fn sha256_from_start(file: &mut fs::File, path: &Path) -> Result<String, DaemonL
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Whether this process is a Cargo test harness: its executable sits in a target profile's
+/// `deps` directory, where Cargo builds unit and integration test binaries.
+fn cargo_test_harness() -> bool {
+    static HARNESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HARNESS.get_or_init(|| {
+        std::env::current_exe().is_ok_and(|executable| {
+            executable
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "deps")
+        })
+    })
+}
+
+/// The persistent cache under `state_dir`, unless that would be the user's real state.
+///
+/// A test harness reaches the implicit default state directory whenever it derives its own
+/// artifact identity, and must never write the user's state there. In a test harness the
+/// cache therefore lives only under a state directory selected explicitly: one passed in that
+/// is not the default, or the default once `BCODE_STATE_DIR` selects it.
+fn persistent_cache(state_dir: &Path) -> Option<PathBuf> {
+    cache_location(
+        state_dir,
+        cargo_test_harness(),
+        std::env::var_os(bcode_config::BCODE_STATE_DIR_ENV).is_some(),
+        &bcode_config::default_state_dir,
+    )
+}
+
+/// [`persistent_cache`] for a process that is (`harness`) a test harness or not, with the
+/// state directory selected explicitly (`explicit`) or not, and its `default` state directory.
+fn cache_location(
+    state_dir: &Path,
+    harness: bool,
+    explicit: bool,
+    default: &dyn Fn() -> PathBuf,
+) -> Option<PathBuf> {
+    let implicit = || !explicit && state_dir == default();
+    (!(harness && implicit())).then(|| state_dir.join(CACHE_DIR))
+}
+
 /// Record `sha256` under `state_dir` (once that directory exists) for later processes,
 /// when this process verified it for `file`'s current, settled bytes.
 pub fn remember(file: &fs::File, state_dir: &Path, sha256: &str) {
     let Some(key) = file.metadata().ok().as_ref().and_then(file_key) else {
         return;
     };
-    if memoized(&key).as_deref() == Some(sha256) {
-        record(&state_dir.join(CACHE_DIR), &key, sha256);
+    if memoized(&key).as_deref() == Some(sha256)
+        && let Some(cache) = persistent_cache(state_dir)
+    {
+        record(&cache, &key, sha256);
     }
 }
 
@@ -278,14 +321,14 @@ pub fn file_sha256(
     path: &Path,
     state_dir: &Path,
 ) -> Result<String, DaemonLifecycleError> {
-    let cache = state_dir.join(CACHE_DIR);
+    let cache = persistent_cache(state_dir);
     let before = settled_key(file);
     if let Some(key) = &before {
         if let Some(digest) = memoized(key) {
             tracing::trace!(target: "bcode_daemon_lifecycle::startup", phase = "executable_digest", source = "process", "executable digest reused");
             return Ok(digest);
         }
-        if let Some(digest) = cached(&cache, key) {
+        if let Some(digest) = cache.as_deref().and_then(|cache| cached(cache, key)) {
             memoize(*key, &digest);
             tracing::debug!(target: "bcode_daemon_lifecycle::startup", phase = "executable_digest", source = "cache", "executable digest reused");
             return Ok(digest);
@@ -307,7 +350,9 @@ pub fn file_sha256(
     );
     if let Some(key) = reusable {
         memoize(key, &digest);
-        record(&cache, &key, &digest);
+        if let Some(cache) = &cache {
+            record(cache, &key, &digest);
+        }
     }
     Ok(digest)
 }
@@ -324,6 +369,37 @@ mod tests {
     /// Let a just-written file settle, so its digest may be reused.
     fn settle() {
         std::thread::sleep(super::COARSE_SETTLE + std::time::Duration::from_millis(50));
+    }
+
+    /// Test binaries derive their artifact identity through this cache: they must never
+    /// write the user's real state directory.
+    #[test]
+    fn a_test_harness_never_caches_in_the_implicit_state_directory() {
+        assert!(super::cargo_test_harness());
+        let default = bcode_config::default_state_dir();
+        let explicit = std::env::var_os(bcode_config::BCODE_STATE_DIR_ENV).is_some();
+        assert_eq!(
+            super::persistent_cache(&default),
+            explicit.then(|| default.join(CACHE_DIR))
+        );
+        let chosen = tempfile::tempdir().unwrap();
+        assert_eq!(
+            super::persistent_cache(chosen.path()),
+            Some(chosen.path().join(CACHE_DIR))
+        );
+        // Every combination: only a test harness on the implicit default is refused.
+        let user = std::path::PathBuf::from("/home/someone/.local/state/bcode");
+        let default = || user.clone();
+        let at = |dir: &std::path::Path, harness, explicit| {
+            super::cache_location(dir, harness, explicit, &default)
+        };
+        assert_eq!(at(&user, true, false), None);
+        assert_eq!(at(&user, true, true), Some(user.join(CACHE_DIR)));
+        assert_eq!(at(&user, false, false), Some(user.join(CACHE_DIR)));
+        assert_eq!(
+            at(chosen.path(), true, false),
+            Some(chosen.path().join(CACHE_DIR))
+        );
     }
 
     #[test]
