@@ -201,5 +201,8 @@ pub(crate) fn wire<T: Serialize>(value: &T, maximum: usize) -> Result<(), Harnes
 
 mod registrations;
 pub use registrations::*;
+/// Checked frames need the plugin SDK, which a browser build does not carry.
+#[cfg(not(target_arch = "wasm32"))]
 mod wire;
+#[cfg(not(target_arch = "wasm32"))]
 pub use wire::*;

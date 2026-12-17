@@ -12,11 +12,14 @@ version     = { workspace = true }
 
 [dependencies]
 bcode_provider_auth_models = { workspace = true }
-bmux_ipc                   = { workspace = true }
-bmux_plugin_sdk            = { workspace = true }
 serde                      = { workspace = true, features = ["derive", "std"] }
 serde_json                 = { workspace = true }
 sha2                       = { workspace = true }
+
+# A browser build reads the generated data types alone; the plugin SDK needs a native runtime.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bmux_ipc        = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
 
 [build-dependencies]
 bmux_plugin_schema = { workspace = true }

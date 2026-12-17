@@ -1,4 +1,5 @@
 //! Typed registration metadata for enabled harness plugins.
+#[cfg(not(target_arch = "wasm32"))]
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessContractError, MAX_HARNESS_ID_BYTES, contract,
 };
@@ -12,6 +13,9 @@ pub struct HarnessContribution {
     pub display_name: String,
     pub service_interface_id: String,
 }
+// A browser build carries the harness contract's data types alone, without its interface
+// identity; it never validates a plugin's harness declaration.
+#[cfg(not(target_arch = "wasm32"))]
 impl HarnessContribution {
     /// Validate portable discovery metadata. Does not load or inspect native programs.
     /// # Errors

@@ -33,12 +33,16 @@ fn main() {
     let schema = bmux_plugin_schema::compile_with_imports(&source, &schemas)
         .expect("compile harness contracts");
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    // A browser build only reads these values: generate the data types alone, without the
+    // plugin SDK (which needs a native runtime).
+    let generated = if std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "wasm32") {
+        bmux_plugin_schema::codegen_rust::emit_types(&schema, &imports)
+    } else {
+        bmux_plugin_schema::codegen_rust::emit_with_imports(&schema, &imports)
+    };
     std::fs::write(
         output.join("harness.rs"),
-        with_service_packages(
-            bmux_plugin_schema::codegen_rust::emit_with_imports(&schema, &imports),
-            std::iter::once(&schema).chain(schemas.values()),
-        ),
+        with_service_packages(generated, std::iter::once(&schema).chain(schemas.values())),
     )
     .expect("write generated harness contracts");
 }
