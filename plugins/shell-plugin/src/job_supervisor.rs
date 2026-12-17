@@ -445,13 +445,14 @@ struct Watched {
     orphaned: bool,
 }
 
-/// Wait for the command's exit, stopping its group when the deadline passes or the job's record
-/// disappears.
+/// Wait for the command's exit, stopping its group when the deadline passes on `clock` or the
+/// job's record disappears.
 fn watch(
     receiver: &std::sync::mpsc::Receiver<std::io::Result<std::process::ExitStatus>>,
     group: &platform::Group,
     files: &JobFiles,
     deadline_at_ms: Option<u64>,
+    clock: &dyn Fn() -> u64,
 ) -> Watched {
     let mut timed_out = false;
     let mut orphaned = false;
@@ -467,7 +468,7 @@ fn watch(
         let now = Instant::now();
         match kill_at {
             None => {
-                if deadline_at_ms.is_some_and(|deadline| now_ms() >= deadline) {
+                if deadline_at_ms.is_some_and(|deadline| clock() >= deadline) {
                     timed_out = true;
                 } else if now >= next_record_check {
                     next_record_check = now + RECORD_CHECK_INTERVAL;
@@ -497,6 +498,13 @@ fn watch(
 /// supervisor's exit code.
 #[must_use]
 pub fn supervise(record_path: &Path) -> i32 {
+    supervise_with_clock(record_path, &now_ms)
+}
+
+/// [`supervise`], judging the record's deadline by `clock` (milliseconds since the Unix epoch,
+/// like [`now_ms`]); tests hold the deadline off until the command reached a known point.
+#[must_use]
+pub fn supervise_with_clock(record_path: &Path, clock: &dyn Fn() -> u64) -> i32 {
     let Some(files) = JobFiles::from_record(record_path) else {
         return 2;
     };
@@ -559,7 +567,7 @@ pub fn supervise(record_path: &Path) -> i32 {
         status,
         timed_out,
         orphaned,
-    } = watch(&receiver, &group, &files, record.deadline_at_ms);
+    } = watch(&receiver, &group, &files, record.deadline_at_ms, clock);
     // The command is gone; hang up on what it left behind, as a closing terminal does.
     group.hang_up();
     let drain_deadline = Instant::now() + DRAIN_WAIT;

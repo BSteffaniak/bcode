@@ -3,11 +3,28 @@ use bcode_plugin_sdk::{ProductHostBridge, ServiceBridgeError, ServiceCancellatio
 use bcode_tool::ToolInvocationServiceResolution;
 use std::sync::Arc;
 
+/// File in a fixture's artifact directory that, while it exists, is the supervisors' clock
+/// (milliseconds since the Unix epoch) for that fixture's job deadlines.
+const SUPERVISOR_CLOCK: &str = "supervisor-clock";
+
 /// Runs the job supervisor when this test binary is started as one (see [`Fixture::new`]).
 #[test]
 fn supervisor_process() {
     if let Some(record) = std::env::var_os(supervisor::RECORD_ENV) {
-        std::process::exit(supervisor::supervise(Path::new(&record)));
+        let record = PathBuf::from(record);
+        // The record is `<artifacts>/shell-jobs/<id>.json`.
+        let clock_file = record
+            .parent()
+            .and_then(Path::parent)
+            .map(|artifacts| artifacts.join(SUPERVISOR_CLOCK));
+        let clock = || {
+            clock_file
+                .as_deref()
+                .and_then(|file| std::fs::read_to_string(file).ok())
+                .and_then(|text| text.trim().parse().ok())
+                .unwrap_or_else(supervisor::now_ms)
+        };
+        std::process::exit(supervisor::supervise_with_clock(&record, &clock));
     }
 }
 
@@ -228,6 +245,13 @@ impl Fixture {
 
     fn files(&self, job_id: &str) -> JobFiles {
         JobFiles::new(&jobs_dir(self.artifacts()), job_id).unwrap()
+    }
+
+    /// Set the clock the fixture's job supervisors judge deadlines by.
+    fn set_supervisor_clock(&self, now_ms: u64) {
+        let staged = self.dir.path().join(format!("{SUPERVISOR_CLOCK}.new"));
+        std::fs::write(&staged, now_ms.to_string()).unwrap();
+        std::fs::rename(&staged, self.dir.path().join(SUPERVISOR_CLOCK)).unwrap();
     }
 
     /// Wait for a pid the command writes to `name` in its working directory.
@@ -696,14 +720,23 @@ fn a_reused_process_id_is_neither_followed_nor_signalled() {
 #[test]
 fn a_timeout_terminates_the_group_and_is_reported() {
     let fixture = Fixture::new();
+    // The supervisor's clock stands before the deadline until the command has started its
+    // descendant and written its output: however slowly a loaded machine starts the
+    // supervisor and the shell, the deadline cannot pass before that.
+    fixture.set_supervisor_clock(0);
     let id = job_id(&fixture.start_with_timeout(
         "sleep 60 & echo $! > descendant.pid; echo started; sleep 60",
         1_500,
     ));
     let descendant = fixture.pid_from("descendant.pid");
-    let record: JobRecord = read_versioned(&fixture.files(&id).record()).unwrap();
+    let files = fixture.files(&id);
+    until("the command's output is logged", || {
+        std::fs::read_to_string(files.log()).is_ok_and(|log| log.contains("started"))
+    });
+    let record: JobRecord = read_versioned(&files.record()).unwrap();
     assert_eq!(record.timeout_ms, Some(1_500));
     assert_eq!(record.deadline_at_ms, Some(record.started_at_ms + 1_500));
+    fixture.set_supervisor_clock(record.deadline_at_ms.unwrap());
     let status = fixture.until_finished(&id);
     let text = notification_text(&status);
     assert!(text.contains("timed out (timeout_ms 1500)"), "{text}");
