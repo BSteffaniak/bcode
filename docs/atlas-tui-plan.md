@@ -518,6 +518,47 @@ Bcode-managed worktree.
 * Precision tests: round-trip 20 nested levels through re-root, and check that the camera stays steady to the cell.
 * Integration tests against the fake provider plugin and a real daemon: spawn children while a flight is in progress, resize while snapped, and simulate a daemon restart mid-follow.
 
+## Running Atlas
+
+Milestone M2 ships the `bcode-atlas` executable (crate `bcode_atlas_tui`,
+`packages/atlas-tui`). It is a separate binary that attaches to the daemon of
+your installed Bcode, so build or install `bcode` as usual first.
+
+```sh
+cargo build -p bcode_atlas_tui            # target/debug/bcode-atlas
+bcode-atlas                               # new session in the current directory
+bcode-atlas <SESSION_ID>                  # open an existing session
+bcode-atlas --state-root /abs/state       # same state options as bcode
+bcode-atlas --state-profile work
+bcode-atlas --bcode /path/to/bcode        # pick the Bcode whose daemon to use
+```
+
+* **Daemon targeting.** Atlas's own artifact identity names no daemon. It
+  targets the Bcode executable from `--bcode`, else `BCODE_BIN`, else `bcode`
+  on `PATH`. The client's installed-Bcode targeting verifies that executable
+  and its running daemon for the state location and configuration directory
+  Atlas resolved. When no daemon runs, Atlas starts one with that executable's
+  `server start`, passing the same `--state-root`. It then connects only to a
+  daemon serving that location.
+* **Keys.** Enter sends. Shift+Enter (where the terminal reports it) or
+  Ctrl+J adds a line. A message sent while a turn runs steers it. Ctrl+C clears
+  the composer, or cancels the running turn when the composer is empty.
+  Ctrl+D quits. PageUp/PageDown scroll, and Ctrl+Home/Ctrl+End jump to the top
+  or to the followed tail. Ctrl+O expands or collapses tool calls, and a click
+  on one toggles it.
+* **Requests.** A pending permission or question appears in the dock above the
+  composer and takes the keyboard while the composer is empty. Tab moves
+  between the dock and the composer.
+  * Permissions: `y` approves once, `a` approves and remembers, `n` denies.
+  * Questions: `1`–`9` or Space select a choice, and Enter sends. `c` types an
+    answer in the composer, and `d` dismisses.
+* **Rebinding.** Every key is rebindable under
+  `[tui.keybindings.scopes."atlas.panel"]` and `[...."atlas.dock"]`, using the
+  same action ids as the defaults (for example `atlas.quit`).
+* **History.** Atlas attaches to a bounded window and loads older pages as you
+  scroll toward its top. While you follow the tail, it trims the oldest turns
+  again.
+
 ## Open risks
 
 * **Inline slots inside a scrolling transcript.** A child's position depends on the parent's scroll and width. Mitigations: anchor the scroll during flights, lift on snap, and use the gallery policy as a fallback.
