@@ -2383,18 +2383,17 @@ pub async fn activity(
         .chain(children.iter().map(|child| child.id))
         .collect::<Vec<_>>();
     let recorded = state.sessions.recorded_activity(&ids).await;
-    let own = resolved_activity(
-        state,
-        &summary,
-        recorded.get(&session_id).copied(),
-        &mut issues,
-    )
-    .await;
+    // A durable omission can mean pending work. Only an in-memory manager
+    // has no durable source at all and relies on local observations alone.
+    let missing = state
+        .sessions
+        .session_store_root()
+        .map(|_| SessionActivityState::Unknown);
+    let status = |id| recorded.get(&id).copied().or(missing);
+    let own = resolved_activity(state, &summary, status(session_id), &mut issues).await;
     let mut descendants = Vec::with_capacity(children.len());
     for child in &children {
-        descendants.push(
-            resolved_activity(state, child, recorded.get(&child.id).copied(), &mut issues).await,
-        );
+        descendants.push(resolved_activity(state, child, status(child.id), &mut issues).await);
     }
     if !issues.is_empty() {
         coverage = Coverage::Degraded;
@@ -2409,24 +2408,14 @@ pub async fn activity(
     })
 }
 
-/// Resolve live work against a bounded canonical observation. Missing records
-/// may mean newer work is pending, not that an idle scheduler finished it.
-/// Count completeness remains separate in the evidence and page coverage.
-pub(crate) async fn resolved_activity(
-    state: &ServerState,
-    summary: &SessionSummary,
-    recorded: Option<SessionActivityState>,
-    issues: &mut Vec<String>,
-) -> bcode_session_models::SessionActivity {
-    let mut activity = observe_activity(state, summary, issues).await;
-    resolve_states(&mut activity.states, recorded);
-    activity
-}
-
 fn resolve_states(states: &mut Vec<SessionActivityState>, recorded: Option<SessionActivityState>) {
-    states.retain(|state| is_live_activity(*state));
-    if states.is_empty() {
-        states.push(recorded.unwrap_or(SessionActivityState::Unknown));
+    if states.iter().copied().any(is_live_activity) {
+        states.retain(|state| is_live_activity(*state));
+    } else if let Some(status) = recorded {
+        states.clear();
+        states.push(status);
+    } else if states.is_empty() {
+        states.push(SessionActivityState::Unknown);
     }
 }
 
@@ -2463,14 +2452,21 @@ fn recorded_outcomes_are_independent_of_count_coverage_but_yield_to_live_work() 
             assert_eq!(states, [live]);
         }
     }
-    let mut states = vec![Status::Idle];
-    resolve_states(&mut states, None);
-    assert_eq!(states, [Status::Unknown]);
+    for local in [Status::Idle, Status::Failed, Status::Interrupted] {
+        let mut states = vec![local];
+        resolve_states(&mut states, None);
+        assert_eq!(states, [local]);
+        resolve_states(&mut states, Some(Status::Unknown));
+        assert_eq!(states, [Status::Unknown]);
+    }
 }
 
-async fn observe_activity(
+/// Live work wins over history. `None` permits local observations alone;
+/// `Some(Unknown)` means history could not rule out newer work.
+pub(crate) async fn resolved_activity(
     state: &ServerState,
     summary: &SessionSummary,
+    recorded: Option<SessionActivityState>,
     issues: &mut Vec<String>,
 ) -> bcode_session_models::SessionActivity {
     use bcode_session_models::SessionActivityState as Status;
@@ -2539,18 +2535,31 @@ async fn observe_activity(
         }
     }
     if !evidence.counts_complete {
+        // A released session can have a verified outcome but no local stream.
+        // Do not excuse gaps in a stream we actually observed or work overflows.
+        let released = !owned && runtime.is_none() && !states.iter().copied().any(is_live_activity);
+        let known = matches!(
+            recorded,
+            Some(Status::Idle | Status::Settled | Status::Failed | Status::Interrupted)
+        );
+        let intact_or_absent = complete || evidence.observed_event_sequence.is_none();
+        if !work_complete {
+            issues.push(format!(
+                "{session_id}: runtime work observation budget exceeded"
+            ));
+        } else if !(released && known && intact_or_absent) {
+            let reason = if complete {
+                "no resident scheduler or local ownership"
+            } else {
+                "missing or incomplete lifecycle observation"
+            };
+            issues.push(format!("{session_id}: {reason}"));
+        }
         states.push(Status::Unknown);
-        let reason = if !complete {
-            "missing or incomplete lifecycle observation"
-        } else if !work_complete {
-            "runtime work observation budget exceeded"
-        } else {
-            "no resident scheduler or local ownership"
-        };
-        issues.push(format!("{session_id}: {reason}"));
     } else if states.is_empty() {
         states.push(Status::Idle);
     }
+    resolve_states(&mut states, recorded);
     bcode_session_models::SessionActivity {
         session_id,
         parent_id: summary.parent_id,

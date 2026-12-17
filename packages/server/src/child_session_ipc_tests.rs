@@ -230,6 +230,8 @@ async fn child_sessions_typed_ipc_creation_retry_navigation_and_activity() {
         };
         assert_eq!(page.own.states, vec![SessionActivityState::Unknown]);
         assert_eq!(page.coverage, SessionActivityCoverage::Degraded);
+        assert!(!page.own.evidence.unwrap().counts_complete);
+        assert!(!page.issues.is_empty());
         assert!(
             page.descendants
                 .iter()

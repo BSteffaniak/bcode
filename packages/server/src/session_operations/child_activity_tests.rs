@@ -57,7 +57,7 @@ async fn observed_failure_does_not_conceal_nonresident_unknown() {
         .await
         .unwrap();
     let mut issues = Vec::new();
-    let observed = observe_activity(&state, &summary, &mut issues).await;
+    let observed = resolved_activity(&state, &summary, None, &mut issues).await;
     let no_scheduler = state.session_runtimes.lock().await.is_empty();
     drop(state);
     assert_eq!(
@@ -77,8 +77,19 @@ async fn complete_empty_evidence_requires_resident_idle_scheduler() {
         .await
         .unwrap();
     install_idle_scheduler(&state, summary.id).await;
-    let mut issues = Vec::new();
-    let observed = observe_activity(&state, &summary, &mut issues).await;
+    let page = activity(
+        &state,
+        summary.id,
+        SessionActivityQuery {
+            scope: SessionActivityScope::Own,
+            after: None,
+            limit: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let observed = page.own;
+    let issues = page.issues;
     drop(state);
     assert_eq!(observed.states, vec![SessionActivityState::Idle]);
     assert_eq!(issues, [] as [std::string::String; 0]);
@@ -136,7 +147,7 @@ async fn resident_idle_scheduler_cannot_keep_a_released_turn_running() {
         .await
         .unwrap();
     let mut issues = Vec::new();
-    let active = observe_activity(&state, &summary, &mut issues).await;
+    let active = resolved_activity(&state, &summary, None, &mut issues).await;
     assert_eq!(active.states, vec![SessionActivityState::Running]);
     drop(guard);
     wait_for_settled_ownership(&state, id).await;
@@ -151,7 +162,20 @@ async fn resident_idle_scheduler_cannot_keep_a_released_turn_running() {
             .running,
         1
     );
-    let idle = observe_activity(&state, &summary, &mut issues).await;
+    // The scheduler is idle locally, but the durable turn has no finish.
+    let page = activity(
+        &state,
+        id,
+        SessionActivityQuery {
+            scope: SessionActivityScope::Own,
+            after: None,
+            limit: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.own.states, [SessionActivityState::Unknown]);
+    let idle = resolved_activity(&state, &summary, None, &mut issues).await;
     assert_eq!(idle.states, vec![SessionActivityState::Idle]);
     assert_eq!(idle.evidence.unwrap().running, 0);
     state.release_session_resources_if_idle(id).await;
@@ -159,7 +183,7 @@ async fn resident_idle_scheduler_cannot_keep_a_released_turn_running() {
     assert_eq!(compact.running, 0);
     assert_eq!(compact.observed_event_sequence, Some(1));
     assert!(compact.counts_complete);
-    let released = observe_activity(&state, &summary, &mut issues).await;
+    let released = resolved_activity(&state, &summary, None, &mut issues).await;
     drop(state);
     assert_eq!(released.states, vec![SessionActivityState::Idle]);
     assert_eq!(issues, Vec::<String>::new());
@@ -491,11 +515,21 @@ async fn assert_settled_children(
     .await
     .unwrap();
     assert_eq!(page.next_after, None);
+    assert_eq!(
+        page.coverage,
+        SessionActivityCoverage::Complete,
+        "{:?}",
+        page.issues
+    );
+    assert!(page.issues.is_empty());
+    assert_eq!(page.own.states, [SessionActivityState::Idle]);
+    assert!(!page.own.evidence.unwrap().counts_complete);
     assert_eq!(page.descendants.len(), 27, "issues: {:?}", page.issues);
     let mut remaining = children.clone();
     for child in page.descendants {
         assert!(remaining.remove(&child.session_id));
         assert_eq!(child.parent_id, Some(parent_id));
+        assert!(!child.evidence.as_ref().unwrap().counts_complete);
         assert_eq!(child.states, [SessionActivityState::Settled], "{child:?}");
     }
     assert!(remaining.is_empty());
@@ -548,7 +582,7 @@ async fn staged_child_prefix_supports_owned_running_then_idle_without_a_schedule
         .await
         .unwrap();
     let mut issues = Vec::new();
-    let running = observe_activity(&state, &child, &mut issues).await;
+    let running = resolved_activity(&state, &child, None, &mut issues).await;
     assert_eq!(running.states, vec![SessionActivityState::Running]);
     let evidence = running.evidence.unwrap();
     assert_eq!(evidence.running, 1);
@@ -565,7 +599,7 @@ async fn staged_child_prefix_supports_owned_running_then_idle_without_a_schedule
         )
         .await
         .unwrap();
-    let idle = observe_activity(&state, &child, &mut issues).await;
+    let idle = resolved_activity(&state, &child, None, &mut issues).await;
     assert_eq!(idle.states, vec![SessionActivityState::Idle]);
     assert_eq!(issues, Vec::<String>::new());
     assert!(state.session_runtimes.lock().await.is_empty());

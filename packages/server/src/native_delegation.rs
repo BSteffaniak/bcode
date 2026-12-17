@@ -2183,7 +2183,8 @@ async fn summarize_with_outcome(
     let activity = crate::session_operations::resolved_activity(
         state,
         child,
-        recorded_status(&latest),
+        // Pending or unreadable history must not turn local idle into settlement.
+        Some(recorded_status(&latest).unwrap_or(SessionActivityState::Unknown)),
         &mut Vec::new(),
     )
     .await;
