@@ -2469,6 +2469,18 @@ pub async fn execute_tool_exchange_committed(
         .sessions
         .durable_interaction_source(session_id, tool_call_id.into(), request.exchange_id.clone())
         .await;
+    if let Err(bcode_session::SessionError::DbUnavailable(_)) = &facts {
+        // A session without durable storage hosts only ephemeral exchanges.
+        return Box::pin(execute_tool_exchange_inner(
+            state,
+            session_id,
+            tool_call_id,
+            request,
+            cancel_state,
+            None,
+        ))
+        .await;
+    }
     if let Ok(facts) = facts
         && facts.exchange.sequence == exchange_sequence
         && request.invocation_id == tool_call_id
@@ -2621,12 +2633,13 @@ async fn request_tool_exchange_inner(
             return Ok(ToolExchangeResolution::Cancelled);
         }
     };
+    // An ephemeral exchange that no connected client can answer never had a consumer.
     if !retain_without_consumer(Ok(durable)) && !has_exchange_consumer(state, request).await {
-        observation.finish("consumer_detached");
+        observation.finish("no_compatible_consumer");
         return Ok(abort_tool_exchange(
             state,
             &request.exchange_id,
-            ToolExchangeResolution::ConsumerDetached,
+            ToolExchangeResolution::NoCompatibleConsumer,
         )
         .await);
     }
@@ -2788,13 +2801,21 @@ async fn register_pending_tool_exchange_inner(
     ),
     ExchangeRegistrationError,
 > {
+    // Without committed canonical sources there is nothing durable to prepare: the exchange
+    // is ephemeral. Canonical invocation paths always supply both sequences.
+    let checkpoint = async {
+        match sequences {
+            Some(sequences) => {
+                crate::durable_interaction::prepare_wait_before_ready(
+                    state, session_id, request, sequences,
+                )
+                .await
+            }
+            None => Ok(false),
+        }
+    };
     Box::pin(register_exchange_after_checkpoint(
-        state,
-        session_id,
-        request,
-        crate::durable_interaction::prepare_wait_before_ready(
-            state, session_id, request, sequences,
-        ),
+        state, session_id, request, checkpoint,
     ))
     .await
 }

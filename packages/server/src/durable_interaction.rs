@@ -927,11 +927,7 @@ pub async fn committed_completion_for_invocation(
     session_id: SessionId,
     invocation_id: &str,
 ) -> Result<Option<CommittedCompletion>, InteractionControllerError> {
-    let Some(record) = state
-        .sessions
-        .durable_interaction_for_invocation(session_id, invocation_id.into())
-        .await
-        .map_err(|_| InteractionControllerError::Unavailable)?
+    let Some(record) = durable_record_for_invocation(state, session_id, invocation_id).await?
     else {
         return Ok(None);
     };
@@ -1000,6 +996,28 @@ pub async fn committed_completion_for_invocation(
     }))
 }
 
+/// The durable interaction an invocation opted into. A session that does not exist or has
+/// no durable storage has none; any other read failure is unverified storage, never an
+/// absence.
+async fn durable_record_for_invocation(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    invocation_id: &str,
+) -> Result<Option<DurableInteractionRecord>, InteractionControllerError> {
+    match state
+        .sessions
+        .durable_interaction_for_invocation(session_id, invocation_id.into())
+        .await
+    {
+        Ok(record) => Ok(record),
+        Err(
+            bcode_session::SessionError::DbUnavailable(_)
+            | bcode_session::SessionError::NotFound(_),
+        ) => Ok(None),
+        Err(_) => Err(InteractionControllerError::Unavailable),
+    }
+}
+
 /// Prove one waiting checkpoint by exact invocation lookup before abandoned-work
 /// terminalization or last-consumer detach. `None` means no durable opt-in: preserve
 /// the caller's existing legacy/unknown-tool policy. Errors mean preserve-and-report,
@@ -1009,12 +1027,8 @@ pub async fn committed_wait_for_invocation(
     session_id: SessionId,
     invocation_id: &str,
 ) -> Result<Option<CommittedWait>, InteractionControllerError> {
-    let record = state
-        .sessions
-        .durable_interaction_for_invocation(session_id, invocation_id.into())
-        .await
-        .map_err(|_| InteractionControllerError::Unavailable)?;
-    let Some(record) = record else {
+    let Some(record) = durable_record_for_invocation(state, session_id, invocation_id).await?
+    else {
         return Ok(None);
     };
     if record.key.invocation_id != invocation_id {
@@ -1104,7 +1118,13 @@ async fn committed_views_at_generation(
         .sessions
         .durable_interaction_page(session_id, storage_query.clone())
         .await
-        .map_err(|_| InteractionControllerError::Conflict)?;
+        .map_err(|error| match error {
+            // A session without durable storage hosts only ephemeral interactions.
+            bcode_session::SessionError::DbUnavailable(_) => {
+                InteractionControllerError::Unsupported
+            }
+            _ => InteractionControllerError::Conflict,
+        })?;
     let mut views = Vec::with_capacity(page.entries.len());
     for locator in page.entries {
         let record = state
@@ -1402,29 +1422,8 @@ pub async fn prepare_wait_before_ready(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
     request: &bcode_session_models::ToolExchangeRequest,
-    sequences: Option<(u64, u64)>,
+    (invocation_sequence, exchange_sequence): (u64, u64),
 ) -> Result<bool, InteractionControllerError> {
-    let Some((invocation_sequence, exchange_sequence)) = sequences else {
-        let turn = state
-            .session_current_turn(session_id)
-            .await
-            .ok_or(InteractionControllerError::NotPending)?;
-        let cancellation = ServiceCancellation::default();
-        match bcode_plugin::interaction_controller::discover_durable_controller(
-            &state.plugins,
-            &request.producer_id,
-            &request.schema,
-            request.schema_version,
-            PluginInvocationScope::session(session_id.to_string()).with_turn_id(&turn.turn_id),
-            &cancellation,
-        )
-        .await
-        {
-            Err(InteractionControllerError::Unsupported) => return Ok(false),
-            Err(error) => return Err(error),
-            Ok(_) => return Err(InteractionControllerError::Unavailable),
-        }
-    };
     let facts = state
         .sessions
         .durable_interaction_facts(session_id, invocation_sequence, exchange_sequence)
@@ -2134,7 +2133,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_publication_does_not_discover_ephemeral_waits() {
+    async fn sessions_without_durable_storage_host_only_ephemeral_waits() {
         let state = std::sync::Arc::new(crate::tests::test_server_state(
             bcode_session::SessionManager::default(),
         ));

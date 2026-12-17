@@ -43032,7 +43032,13 @@ library = "test"
     #[tokio::test]
     async fn server_exchange_broker_maps_cancellation_and_unknown_schema() {
         let state = Arc::new(test_server_state(SessionManager::default()));
-        let session_id = SessionId::new();
+        // The broker commits the canonical exchange request first, so the session must exist.
+        let session_id = state
+            .sessions
+            .create_session(None, std::env::temp_dir())
+            .await
+            .unwrap()
+            .id;
         let call = bcode_model::ToolCall {
             id: "active-call".to_string(),
             name: "question".to_string(),
@@ -43076,6 +43082,7 @@ library = "test"
                 .await,
             ToolExchangeResolution::NoCompatibleConsumer
         );
+        drop(state);
     }
     #[tokio::test]
     async fn invocation_control_releases_on_detach_and_rejects_foreign_clients() {
