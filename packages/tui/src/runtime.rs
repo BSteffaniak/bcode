@@ -1182,6 +1182,9 @@ async fn run_managed_chat_bound<W: Write + Send>(
         chat.app.set_managed_execution(session_id);
         // Input held for this conversation (also across restarts) shows as queued rows.
         chat.start_effect(TuiEffect::LoadManagedQueue);
+        // Agent selection maps a read-only agent to the native plan mode, which needs the
+        // catalog: without it `/plan` would change only Bcode's agent.
+        chat.start_effect(TuiEffect::LoadAgentCatalog);
         match commands.auth_flow().await {
         Ok(mut auth) => match auth.readiness().await {
             Ok(status) if matches!(status.readiness, bcode_provider_auth_models::managed::AuthReadiness::Ready | bcode_provider_auth_models::managed::AuthReadiness::Verified) => {

@@ -5186,6 +5186,11 @@ fn apply_root_slash_command_outcome(
                 chat.app.set_pending_agent(agent_id, agent_accent);
                 chat.app
                     .set_status(agent_selection_status(chat, &agent_name));
+                // A managed conversation maps a read-only agent to the native plan mode when
+                // the staged agent is sent; that needs the catalog loaded by then.
+                if chat.agents.is_empty() {
+                    chat.start_effect(TuiEffect::LoadAgentCatalog);
+                }
             } else {
                 chat.app.set_current_agent(agent_id, agent_accent);
                 chat.app.set_status(format!("agent set to {agent_name}"));
@@ -7939,6 +7944,33 @@ mod scheduler_tests {
             matches!(entry.effect, TuiEffect::OpenSession { session_id, .. } if session_id == next)
         );
         drop(entry);
+    }
+
+    #[test]
+    fn selecting_an_agent_before_the_catalog_loads_loads_it() {
+        // The native plan mode follows a read-only agent, which needs the catalog by the time
+        // the staged agent is sent.
+        let mut chat = managed_test_chat();
+        let settings = TuiRuntimeSettings::bootstrap(std::path::PathBuf::from("."), &[]);
+        let mut loop_state = ChatLoopState::new_access(None, None, None, false);
+        apply_root_slash_command_outcome(
+            &settings,
+            &mut chat,
+            &mut loop_state,
+            "/plan",
+            super::super::slash_commands::SlashCommandOutcome::DraftAgentSelected {
+                agent_id: "plan".into(),
+                agent_name: "Plan".into(),
+                agent_accent: None,
+            },
+        );
+        assert_eq!(chat.app.pending_agent_id(), Some("plan"));
+        let (effects, _) = chat.pending_effects.drain_runtime();
+        assert!(
+            effects
+                .iter()
+                .any(|scheduled| matches!(scheduled.effect, TuiEffect::LoadAgentCatalog))
+        );
     }
 
     #[tokio::test]
