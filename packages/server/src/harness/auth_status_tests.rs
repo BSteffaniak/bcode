@@ -65,6 +65,29 @@ impl RustPlugin for StatusOnly {
     }
 }
 
+/// Capabilities retained before a correction; status must reinspect the enabled plugin.
+fn retained_capabilities() -> HarnessCapabilities {
+    let capability = HarnessCapability {
+        support: HarnessSupportLevel::Unsupported,
+        constraints: vec![
+            "Retained pre-correction capability; status must reinspect the enabled plugin".into(),
+        ],
+    };
+    HarnessCapabilities {
+        model_switch: bcode_harness_models::HarnessCapability::unsupported(),
+        permission_mode: bcode_harness_models::HarnessCapability::unsupported(),
+        resume: capability.clone(),
+        steering: capability.clone(),
+        approval: capability.clone(),
+        questions: capability.clone(),
+        assistance: capability.clone(),
+        interrupt: capability.clone(),
+        authoritative_settlement: capability.clone(),
+        background_continuation: capability.clone(),
+        authentication: capability,
+    }
+}
+
 async fn retained_status_fixture(
     root: &std::path::Path,
 ) -> (
@@ -103,25 +126,7 @@ async fn retained_status_fixture(
             custody: HarnessAuthCustody::NativeManaged,
         },
     };
-    let capability = HarnessCapability {
-        support: HarnessSupportLevel::Unsupported,
-        constraints: vec![
-            "Retained pre-correction capability; status must reinspect the enabled plugin".into(),
-        ],
-    };
-    let capabilities = HarnessCapabilities {
-        model_switch: bcode_harness_models::HarnessCapability::unsupported(),
-        permission_mode: bcode_harness_models::HarnessCapability::unsupported(),
-        resume: capability.clone(),
-        steering: capability.clone(),
-        approval: capability.clone(),
-        questions: capability.clone(),
-        assistance: capability.clone(),
-        interrupt: capability.clone(),
-        authoritative_settlement: capability.clone(),
-        background_continuation: capability.clone(),
-        authentication: capability,
-    };
+    let capabilities = retained_capabilities();
     let open = HarnessRequest {
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: "fixture-open".into(),
