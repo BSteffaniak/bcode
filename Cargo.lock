@@ -1763,6 +1763,8 @@ dependencies = [
  "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
  "bcode_xray",
+ "bmux_ipc",
+ "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "clap",
  "reqwest 0.12.28",

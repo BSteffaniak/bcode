@@ -9,9 +9,10 @@ bcode --no-credential-discovery --json-errors auth-broker prepare \
 ```
 
 `static_cli_registration()` contributes this local-only CLI without a daemon.
-The manifest also advertises `bcode.auth-broker-setup/v1`, operation `prepare`, with
-`PrepareRequest { directory, broker_url, audience, timeout_secs }` and
-`PrepareResponse { profile }`. Unknown request fields fail closed. Both entry
+The plugin also serves `auth-broker-setup/v1` (declared in
+`bpdl/auth-broker-setup.bpdl`), operation `prepare`, with
+`prepare-request { directory, broker_url, audience, timeout_secs }` and
+`prepare-response { profile }`. Unknown request fields fail closed. Both entry
 points share the Rust implementation. OIDC request URL/token are environment-only;
 credentials are never arguments, service payloads, config values or output.
 

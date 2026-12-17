@@ -20,6 +20,7 @@ bcode_model                  = { workspace = true }
 bcode_model_provider_runtime = { workspace = true }
 bcode_plugin_sdk             = { workspace = true }
 bcode_xray                   = { workspace = true }
+bmux_ipc                     = { workspace = true }
 bmux_plugin_sdk              = { workspace = true }
 clap                         = { workspace = true, features = ["derive", "std"] }
 reqwest                      = { workspace = true, features = ["json"] }
@@ -30,6 +31,10 @@ toml                         = { workspace = true, features = ["display"] }
 [dev-dependencies]
 tempfile = { workspace = true }
 
+[build-dependencies]
+bmux_plugin_schema = { workspace = true }
+serde_json         = { workspace = true }
+
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
 # component with one of them; workspace builds never select them.
@@ -37,3 +42,8 @@ default          = []
 dynamic-backend  = []
 dynamic-frontend = []
 fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc`; build.rs itself uses
+# `bmux_plugin_schema`. Machete cannot trace build scripts or OUT_DIR.
+ignored = ["bmux_ipc", "bmux_plugin_schema"]

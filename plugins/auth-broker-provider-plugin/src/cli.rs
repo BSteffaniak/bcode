@@ -73,6 +73,10 @@ async fn prepare(cli: Cli) -> Result<(), String> {
         audience,
         timeout_secs,
     } = cli.command;
+    let directory = directory
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "invalid_private_directory".to_owned())?;
     crate::setup::prepare(&crate::setup::PrepareRequest { directory, broker_url, audience, timeout_secs })
         .await.map_err(|code| {
             if code == "execution_budget_exceeds_lease" {

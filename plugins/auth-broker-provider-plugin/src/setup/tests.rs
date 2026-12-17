@@ -2,9 +2,9 @@ use super::*;
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 
-fn input(directory: PathBuf) -> PrepareRequest {
+fn input(directory: &str) -> PrepareRequest {
     PrepareRequest {
-        directory,
+        directory: directory.to_owned(),
         broker_url: "https://broker.example".into(),
         audience: "bcode".into(),
         timeout_secs: 600,
@@ -98,7 +98,7 @@ fn lease_budget_uses_actual_expiry_and_supported_nine_hundred_second_cap() {
 }
 #[test]
 fn typed_toml_preserves_paths_without_injection_or_secrets() {
-    let input = input(PathBuf::from("/private/quote\"[model.profiles.evil]"));
+    let input = input("/private/quote\"[model.profiles.evil]");
     let text = config(&input, &origin(&input.broker_url).expect("origin")).expect("encode");
     let parsed: Config = toml::from_str(&text).expect("typed roundtrip");
     assert_eq!(parsed.model.profiles.len(), 1);

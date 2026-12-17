@@ -10,7 +10,7 @@ name                  = "Scoped text model gateway"
 
 [[services]]
 description  = "Local GitHub OIDC exchange and private runner configuration; credentials never cross the service payload"
-interface_id = "bcode.auth-broker-setup/v1"
+interface_id = "auth-broker-setup/v1"
 name         = "GitHub broker lease preparation"
 
 [concurrency]

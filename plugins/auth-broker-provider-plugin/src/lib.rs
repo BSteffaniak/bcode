@@ -381,11 +381,6 @@ impl Default for AuthBrokerProviderPlugin {
         }
     }
 }
-fn json(value: &impl Serialize) -> ServiceResponse {
-    ServiceResponse::json(value).unwrap_or_else(|_| {
-        ServiceResponse::error("broker_encoding_failed", "broker response encoding failed")
-    })
-}
 fn failed(code: Failure) -> ServiceResponse {
     ServiceResponse::error(
         code,
@@ -434,20 +429,22 @@ impl AuthBrokerProviderPlugin {
     }
     fn handle(&self, context: &NativeServiceContext) -> Result<ServiceResponse, Failure> {
         let request = &context.request;
-        if request.interface_id == setup::INTERFACE {
-            if request.operation != "prepare" {
-                return Err("unsupported_operation");
-            }
-            let input: setup::PrepareRequest =
-                request.payload_json().map_err(|_| "invalid_request")?;
+        if request.interface_id == setup::contract::auth_broker_setup::INTERFACE_ID.as_str() {
+            type Endpoint = setup::contract::auth_broker_setup::client::PrepareEndpoint;
+            let input = match bcode_plugin_sdk::decode_endpoint_request::<Endpoint>(request) {
+                Ok(call) => call.request,
+                Err(response) => return Ok(response),
+            };
             let runtime = self
                 .runtime
                 .as_ref()
                 .map_err(|_| "broker_runtime_unavailable")?;
             return runtime
-                .block_on(
-                    async move { setup::prepare(&input).await.map(|response| json(&response)) },
-                )
+                .block_on(async move {
+                    setup::prepare(&input)
+                        .await
+                        .map(|response| bcode_plugin_sdk::endpoint_response::<Endpoint>(&response))
+                })
                 .map_err(|_| "broker_runtime_unavailable")?;
         }
         Ok(model_provider_service::serve(self, context))
@@ -701,6 +698,11 @@ impl RustPlugin for AuthBrokerProviderPlugin {
         bcode_plugin_sdk::definition::ProductRegistrations::default()
             .with_cli(cli::registration())
             .with_portable_cli(cli::invoke_structured)
+            .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+                setup::contract::auth_broker_setup::INTERFACE_ID,
+                setup::contract::auth_broker_setup::SERVICE_CONTRACT,
+                setup::contract::SERVICE_PACKAGES,
+            ))
     }
     fn deactivate(&mut self) -> Result<(), PluginError> {
         self.shutdown()

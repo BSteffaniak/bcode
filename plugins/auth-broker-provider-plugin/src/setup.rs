@@ -3,34 +3,25 @@
 use crate::{Failure, now};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
-pub(crate) const INTERFACE: &str = "bcode.auth-broker-setup/v1";
+/// The auth-broker setup contract generated from `bpdl/auth-broker-setup.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod contract {
+    include!(concat!(env!("OUT_DIR"), "/auth_broker_setup.rs"));
+}
+
+pub use contract::auth_broker_setup::{PrepareRequest, PrepareResponse};
 const LIMIT: usize = 65_536;
 const TOKEN_LIMIT: usize = 16_384;
 const MAX_LEASE_SECS: u64 = 900;
-
-/// Version-one bootstrap request. Credentials are read only from the process environment.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PrepareRequest {
-    /// Existing absolute, owner-only runner directory, outside the untrusted checkout.
-    pub directory: PathBuf,
-    /// Trusted HTTPS broker origin, without credentials, path, query or fragment.
-    pub broker_url: String,
-    /// GitHub OIDC audience admitted by that broker.
-    pub audience: String,
-    /// Execution budget; must fit within the actual returned lease minus ten seconds.
-    pub timeout_secs: u64,
-}
-
-/// Non-secret bootstrap result. Artifact names are fixed by the version-one contract.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PrepareResponse {
-    /// Profile written into `broker.toml`.
-    pub profile: String,
-}
 
 pub(crate) fn origin(value: &str) -> Result<Url, Failure> {
     let url = https(value)?;
@@ -186,10 +177,7 @@ struct Profile {
     settings: BTreeMap<String, String>,
 }
 fn config(input: &PrepareRequest, url: &Url) -> Result<String, Failure> {
-    let directory = input
-        .directory
-        .to_str()
-        .ok_or("invalid_private_directory")?;
+    let directory = &input.directory;
     let settings = BTreeMap::from([
         (
             "broker_url".into(),
@@ -225,11 +213,11 @@ fn config(input: &PrepareRequest, url: &Url) -> Result<String, Failure> {
 /// Returns normalized, secret-safe errors for invalid inputs, missing OIDC environment,
 /// network/rejection/bounds failures, insufficient lease budget, or unsafe/existing files.
 pub async fn prepare(input: &PrepareRequest) -> Result<PrepareResponse, &'static str> {
-    let directory = private::Directory::open(&input.directory)?;
+    let directory = private::Directory::open(Path::new(&input.directory))?;
     if let Some(workspace) = std::env::var_os("GITHUB_WORKSPACE") {
         let workspace =
             std::fs::canonicalize(workspace).map_err(|_| "invalid_trusted_directory")?;
-        if input.directory.starts_with(workspace) {
+        if Path::new(&input.directory).starts_with(workspace) {
             return Err("invalid_trusted_directory");
         }
     }

@@ -1,0 +1,36 @@
+/// GitHub OIDC bootstrap for the auth broker provider: one bounded exchange
+/// that writes private, non-secret runner configuration. The OIDC request URL
+/// and token are read only from the process environment; credentials never
+/// cross this service.
+plugin bcode.auth-broker-provider version 1;
+
+capability AUTH_BROKER_SETUP = bcode.auth_broker.setup;
+
+/// Prepare a runner for the scoped broker provider. Failures are the call's
+/// service error (a normalized, secret-safe code); nothing is retried.
+@capability(AUTH_BROKER_SETUP)
+@interface-version(1)
+interface auth-broker-setup {
+    /// Version-one bootstrap request.
+    @strict
+    record prepare-request {
+        /// Existing absolute, owner-only runner directory, outside the untrusted checkout.
+        directory: string,
+        /// Trusted HTTPS broker origin, without credentials, path, query or fragment.
+        broker_url: string,
+        /// GitHub OIDC audience admitted by that broker.
+        audience: string,
+        /// Execution budget; must fit within the returned lease minus ten seconds.
+        timeout_secs: u64,
+    }
+
+    /// Non-secret bootstrap result. Artifact names are fixed by the contract.
+    @strict
+    record prepare-response {
+        /// Profile written into `broker.toml`.
+        profile: string,
+    }
+
+    /// Exchange GitHub OIDC once and write the runner-private lease and configuration.
+    command prepare(request: prepare-request) -> prepare-response;
+}
