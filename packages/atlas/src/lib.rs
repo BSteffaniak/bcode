@@ -18,6 +18,8 @@
 //! * [`coordinator::Coordinator`] and [`driver::AtlasDriver`]: turn tier plans into bounded
 //!   subscriptions and requests against an [`source::AtlasDataSource`].
 //! * [`persistence`]: view state saved to interactive user state.
+//! * [`plugins`]: plugin nodes, groupers, panel decorations and view presets, called through
+//!   the ordinary plugin service invocation and fed into the graph and layout.
 //!
 //! # Driving Atlas from a render loop
 //!
@@ -36,6 +38,7 @@ pub mod grouping;
 pub mod layout;
 pub mod persistence;
 pub mod planner;
+pub mod plugins;
 pub mod source;
 
 #[cfg(feature = "client")]

@@ -15,13 +15,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bcode_atlas_models::plugin::NodeParent;
 use bcode_atlas_models::{
-    ChildPlacementPolicy, FrameId, FrameTransform, NamedView, NodeId, Point, Rect, Size, ZoneKey,
+    ChildPlacementPolicy, FrameId, FrameTransform, NamedView, NodeId, PluginNodeKey, Point, Rect,
+    Size, ZoneKey,
 };
 use bcode_session_models::SessionId;
 
 use crate::graph::WorldGraph;
-use crate::grouping::{PluginGrouper, passes_filters, zone_for};
+use crate::grouping::{PluginGrouper, passes_filters, zone_for, zone_for_plugin_node};
 
 /// Supplies the slot geometry of inline children from the renderer's transcript layout.
 ///
@@ -55,6 +57,8 @@ impl ChildSlotProvider for BTreeMap<(SessionId, SessionId), Rect> {
 pub struct LayoutConfig {
     /// Natural size of a session panel in its own cells.
     pub panel_size: Size,
+    /// Natural size of a plugin-contributed node in its own cells.
+    pub plugin_node_size: Size,
     /// Gap between neighbouring panels and zones.
     pub gap: f64,
     /// Padding inside a zone.
@@ -79,6 +83,7 @@ impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
             panel_size: Size::new(120.0, 40.0),
+            plugin_node_size: Size::new(60.0, 16.0),
             gap: 4.0,
             zone_padding: 4.0,
             zone_header: 3.0,
@@ -224,8 +229,47 @@ pub struct LayoutEngine {
 
 #[derive(Debug, Default)]
 struct ZoneTree {
-    members: Vec<SessionId>,
+    members: Vec<NodeId>,
     children: BTreeMap<String, Self>,
+}
+
+/// Plugin nodes keyed by the session or plugin node they nest inside.
+type PluginChildren = BTreeMap<NodeId, Vec<PluginNodeKey>>;
+
+fn plugin_children(input: &LayoutInput<'_>) -> PluginChildren {
+    let mut children = PluginChildren::new();
+    for (key, node) in input.graph.plugin_nodes() {
+        let parent = match &node.parent {
+            NodeParent::Zone { .. } => continue,
+            NodeParent::Session { session_id } => NodeId::Session(*session_id),
+            NodeParent::Node { key: parent } => NodeId::Plugin(PluginNodeKey {
+                plugin: key.plugin.clone(),
+                key: parent.clone(),
+            }),
+        };
+        children.entry(parent).or_default().push(key.clone());
+    }
+    children
+}
+
+/// A sort key placing members by creation time, then identity.
+fn member_order(input: &LayoutInput<'_>, node: &NodeId) -> (u64, NodeId) {
+    let created = match node {
+        NodeId::Session(id) => input
+            .graph
+            .session(*id)
+            .map_or(u64::MAX, |session| session.summary.created_at_ms),
+        NodeId::Plugin(key) => input
+            .graph
+            .plugin_node(key)
+            .and_then(|plugin| match plugin.parent {
+                NodeParent::Zone { created_at_ms, .. } => created_at_ms,
+                _ => None,
+            })
+            .unwrap_or(u64::MAX),
+        NodeId::Zone(_) => u64::MAX,
+    };
+    (created, node.clone())
 }
 
 impl LayoutEngine {
@@ -262,10 +306,20 @@ impl LayoutEngine {
     #[must_use]
     pub fn panel_size(&self, view: &NamedView, node: &NodeId, nested: bool) -> Size {
         let policy = view.settings.child_placement;
+        let natural = self.natural_size(node);
         if nested {
-            self.config.panel_size
+            natural
         } else {
-            view.size(node, policy).unwrap_or(self.config.panel_size)
+            view.size(node, policy).unwrap_or(natural)
+        }
+    }
+
+    /// The configured natural size of `node`'s panel: plugin nodes are smaller than sessions.
+    #[must_use]
+    pub const fn natural_size(&self, node: &NodeId) -> Size {
+        match node {
+            NodeId::Plugin(_) => self.config.plugin_node_size,
+            NodeId::Session(_) | NodeId::Zone(_) => self.config.panel_size,
         }
     }
 
@@ -287,7 +341,6 @@ impl LayoutEngine {
             .filter(|node| passes_filters(node, &input.view.settings.filters, input.now_ms))
             .map(crate::graph::SessionNode::id)
             .collect();
-        let policy = input.view.settings.child_placement;
         let mut tree = ZoneTree::default();
         for root in input.graph.roots() {
             if !visible.contains(&root) {
@@ -301,7 +354,26 @@ impl LayoutEngine {
             for segment in &zone.0 {
                 entry = entry.children.entry(segment.clone()).or_default();
             }
-            entry.members.push(root);
+            entry.members.push(NodeId::Session(root));
+        }
+        for (key, node) in input.graph.plugin_nodes() {
+            let NodeParent::Zone {
+                working_directory,
+                created_at_ms,
+            } = &node.parent
+            else {
+                continue;
+            };
+            let zone = zone_for_plugin_node(
+                working_directory.as_deref(),
+                *created_at_ms,
+                &input.view.settings.grouping,
+            );
+            let mut entry = &mut tree;
+            for segment in &zone.0 {
+                entry = entry.children.entry(segment.clone()).or_default();
+            }
+            entry.members.push(NodeId::Plugin(key.clone()));
         }
         let mut cursor = Point::new(0.0, 0.0);
         let mut ordered: Vec<(usize, String)> = tree
@@ -330,13 +402,23 @@ impl LayoutEngine {
             let size = self.layout_zone(input, &visible, &zone, child, cursor, &mut layout);
             cursor.x += size.width + self.config.gap;
         }
-        if policy != ChildPlacementPolicy::ExternalGraph {
-            let roots: Vec<SessionId> =
-                layout.nodes.keys().filter_map(NodeId::session_id).collect();
-            for root in roots {
-                let mut seen = BTreeSet::new();
-                self.nest_children(input, &visible, root, &mut layout, &mut seen);
-            }
+        let plugin_children = plugin_children(input);
+        let roots: Vec<NodeId> = layout
+            .nodes
+            .keys()
+            .filter(|node| !matches!(node, NodeId::Zone(_)))
+            .cloned()
+            .collect();
+        let mut seen = BTreeSet::new();
+        for root in roots {
+            self.nest_children(
+                input,
+                &visible,
+                &plugin_children,
+                &root,
+                &mut layout,
+                &mut seen,
+            );
         }
         layout.connections.sort();
         layout
@@ -408,31 +490,27 @@ impl LayoutEngine {
         input: &LayoutInput<'_>,
         visible: &BTreeSet<SessionId>,
         zone: &ZoneKey,
-        members: &[SessionId],
+        members: &[NodeId],
         origin: Point,
         layout: &mut Layout,
     ) -> Size {
         if input.view.settings.child_placement == ChildPlacementPolicy::ExternalGraph {
             return self.arrange_graph(input, visible, zone, members, origin, layout);
         }
-        let mut members: Vec<SessionId> = members.to_vec();
-        members.sort_by_key(|id| {
-            input
-                .graph
-                .session(*id)
-                .map(|node| (node.summary.created_at_ms, *id))
-        });
+        let mut members: Vec<NodeId> = members.to_vec();
+        members.sort_by_cached_key(|node| member_order(input, node));
         let policy = input.view.settings.child_placement;
         let columns = self.config.columns.max(1);
         let memory = self.memory.entry(zone.clone()).or_default();
         let mut grid: Vec<(usize, NodeId, Size)> = Vec::new();
         let mut pinned: Vec<(NodeId, Point, Size)> = Vec::new();
-        for id in members {
-            let node = NodeId::Session(id);
-            let size = input
-                .view
-                .size(&node, policy)
-                .unwrap_or(self.config.panel_size);
+        let config = self.config;
+        for node in members {
+            let natural = match node {
+                NodeId::Plugin(_) => config.plugin_node_size,
+                NodeId::Session(_) | NodeId::Zone(_) => config.panel_size,
+            };
+            let size = input.view.size(&node, policy).unwrap_or(natural);
             let slot = memory.slot(&node);
             match input.view.pin(&node, policy) {
                 Some(pin) if pin.frame == FrameId::Root => pinned.push((node, pin.position, size)),
@@ -489,36 +567,39 @@ impl LayoutEngine {
         input: &LayoutInput<'_>,
         visible: &BTreeSet<SessionId>,
         zone: &ZoneKey,
-        members: &[SessionId],
+        members: &[NodeId],
         origin: Point,
         layout: &mut Layout,
     ) -> Size {
         let policy = ChildPlacementPolicy::ExternalGraph;
         let mut nodes = Vec::new();
         let mut links = Vec::new();
-        let mut pending: Vec<SessionId> = members.to_vec();
+        let mut pending: Vec<NodeId> = members.to_vec();
         let mut seen = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node.clone()) {
                 continue;
             }
-            nodes.push(id);
-            for child in input.graph.children_of(id) {
-                if visible.contains(&child) {
-                    links.push((NodeId::Session(id), NodeId::Session(child)));
-                    pending.push(child);
+            if let NodeId::Session(id) = node {
+                for child in input.graph.children_of(id) {
+                    if visible.contains(&child) {
+                        links.push((node.clone(), NodeId::Session(child)));
+                        pending.push(NodeId::Session(child));
+                    }
                 }
             }
+            nodes.push(node);
         }
         let arranger = self.arrangers.entry(zone.clone()).or_default();
         let mut input_items = Vec::new();
         let mut wanted_pins = BTreeMap::new();
-        for id in &nodes {
-            let node = NodeId::Session(*id);
-            let size = input
-                .view
-                .size(&node, policy)
-                .unwrap_or(self.config.panel_size);
+        let config = self.config;
+        for node in nodes {
+            let natural = match node {
+                NodeId::Plugin(_) => config.plugin_node_size,
+                NodeId::Session(_) | NodeId::Zone(_) => config.panel_size,
+            };
+            let size = input.view.size(&node, policy).unwrap_or(natural);
             if let Some(pin) = input
                 .view
                 .pin(&node, policy)
@@ -529,13 +610,9 @@ impl LayoutEngine {
                     (pin.position.x - origin.x, pin.position.y - origin.y),
                 );
             }
-            let created = input
-                .graph
-                .session(*id)
-                .map_or(0, |node| node.summary.created_at_ms);
-            input_items.push(
-                bmux_arrange::Item::new(node, size.width, size.height).sorted_by((created, *id)),
-            );
+            let order = member_order(input, &node);
+            input_items
+                .push(bmux_arrange::Item::new(node, size.width, size.height).sorted_by(order));
         }
         let existing: Vec<NodeId> = arranger.pins().keys().cloned().collect();
         for node in existing {
@@ -598,40 +675,67 @@ impl LayoutEngine {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn nest_children(
         &self,
         input: &LayoutInput<'_>,
         visible: &BTreeSet<SessionId>,
-        parent: SessionId,
+        plugin_children: &PluginChildren,
+        parent: &NodeId,
         layout: &mut Layout,
-        seen: &mut BTreeSet<SessionId>,
+        seen: &mut BTreeSet<NodeId>,
     ) {
-        if !seen.insert(parent) {
+        if !seen.insert(parent.clone()) {
             return;
         }
-        let children: Vec<SessionId> = input
-            .graph
-            .children_of(parent)
-            .into_iter()
-            .filter(|child| visible.contains(child))
-            .collect();
+        let policy = input.view.settings.child_placement;
+        let mut children: Vec<NodeId> = Vec::new();
+        if let NodeId::Session(session) = parent
+            && policy != ChildPlacementPolicy::ExternalGraph
+        {
+            children.extend(
+                input
+                    .graph
+                    .children_of(*session)
+                    .into_iter()
+                    .filter(|child| visible.contains(child))
+                    .map(NodeId::Session),
+            );
+        }
+        children.extend(
+            plugin_children
+                .get(parent)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .map(NodeId::Plugin),
+        );
         if children.is_empty() {
             return;
         }
-        let parent_frame = FrameId::Node(NodeId::Session(parent));
+        let parent_frame = FrameId::Node(parent.clone());
         let Some(parent_size) = layout.frames.get(&parent_frame).map(|frame| frame.natural) else {
             return;
         };
-        let policy = input.view.settings.child_placement;
         let config = self.config;
-        let region = self.child_region(parent_size, policy);
-        let unmeasured: Vec<SessionId> = children
+        let measured = |child: &NodeId| match (parent, child) {
+            (NodeId::Session(parent), NodeId::Session(child))
+                if policy == ChildPlacementPolicy::InlineAtSpawn =>
+            {
+                input.slots.child_slot(*parent, *child)
+            }
+            _ => None,
+        };
+        // Plugin nodes have no transcript, so their children fill the panel body.
+        let region = if parent.is_session() {
+            self.child_region(parent_size, policy)
+        } else {
+            self.plugin_body(parent_size)
+        };
+        let unmeasured: Vec<NodeId> = children
             .iter()
-            .copied()
-            .filter(|child| {
-                policy != ChildPlacementPolicy::InlineAtSpawn
-                    || input.slots.child_slot(parent, *child).is_none()
-            })
+            .filter(|child| measured(child).is_none())
+            .cloned()
             .collect();
         let fallback = grid_slots(
             region,
@@ -639,35 +743,38 @@ impl LayoutEngine {
             unmeasured.len(),
             config.panel_inset,
         );
-        let mut fallback = unmeasured.iter().zip(fallback).collect::<BTreeMap<_, _>>();
-        for child in &children {
-            let node = NodeId::Session(*child);
-            let (slot, source) = match input.view.pin(&node, policy) {
+        let mut fallback = unmeasured
+            .into_iter()
+            .zip(fallback)
+            .collect::<BTreeMap<_, _>>();
+        for child in children {
+            let (slot, source) = match input.view.pin(&child, policy) {
                 Some(pin) if pin.frame == parent_frame => {
                     let size = input
                         .view
-                        .size(&node, policy)
+                        .size(&child, policy)
                         .unwrap_or_else(|| Size::new(region.width, config.inline_slot_height));
                     (
                         Rect::from_origin_size(pin.position, size),
                         PlacementSource::Pinned,
                     )
                 }
-                _ => match (policy, input.slots.child_slot(parent, *child)) {
-                    (ChildPlacementPolicy::InlineAtSpawn, Some(slot)) => {
-                        (slot, PlacementSource::Measured)
-                    }
-                    (ChildPlacementPolicy::InlineAtSpawn, None) => (
-                        fallback.remove(child).unwrap_or_default(),
-                        PlacementSource::Fallback,
-                    ),
-                    _ => (
-                        fallback.remove(child).unwrap_or_default(),
-                        PlacementSource::Auto,
-                    ),
-                },
+                _ => {
+                    let fallback_source = if policy == ChildPlacementPolicy::InlineAtSpawn
+                        && parent.is_session()
+                        && child.is_session()
+                    {
+                        PlacementSource::Fallback
+                    } else {
+                        PlacementSource::Auto
+                    };
+                    measured(&child).map_or_else(
+                        || (fallback.remove(&child).unwrap_or_default(), fallback_source),
+                        |slot| (slot, PlacementSource::Measured),
+                    )
+                }
             };
-            let natural = config.panel_size;
+            let natural = self.natural_size(&child);
             let transform = FrameTransform::fit(natural, slot);
             let fitted = transform.apply_rect(Rect::from_origin_size(Point::default(), natural));
             let depth = layout
@@ -676,7 +783,7 @@ impl LayoutEngine {
                 .map_or(0, |frame| frame.depth)
                 + 1;
             layout.frames.insert(
-                FrameId::Node(node.clone()),
+                FrameId::Node(child.clone()),
                 Frame {
                     parent: Some(parent_frame.clone()),
                     transform,
@@ -685,15 +792,26 @@ impl LayoutEngine {
                 },
             );
             layout.nodes.insert(
-                node,
+                child.clone(),
                 NodePlacement {
                     frame: parent_frame.clone(),
                     rect: fitted,
                     source,
                 },
             );
-            self.nest_children(input, visible, *child, layout, seen);
+            self.nest_children(input, visible, plugin_children, &child, layout, seen);
         }
+    }
+
+    /// The body of a plugin node panel (below its title bar), where its own nodes nest.
+    fn plugin_body(&self, size: Size) -> Rect {
+        let config = self.config;
+        Rect::new(
+            config.panel_inset,
+            config.panel_header,
+            2.0f64.mul_add(-config.panel_inset, size.width).max(0.0),
+            (size.height - config.panel_header - config.panel_inset).max(0.0),
+        )
     }
 }
 

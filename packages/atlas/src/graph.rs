@@ -9,7 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bcode_atlas_models::{DataTier, NodeId};
+use bcode_atlas_models::plugin::{NodeParent, PluginNode};
+use bcode_atlas_models::{DataTier, NodeId, PluginNodeKey};
 use bcode_session_models::{
     SessionActivity, SessionActivityPage, SessionActivityState, SessionCatalogCursor,
     SessionCatalogPage, SessionCatalogStatus, SessionChildPage, SessionId, SessionMilestoneEntry,
@@ -226,6 +227,7 @@ pub struct WorldGraph {
     children: BTreeMap<SessionId, BTreeSet<SessionId>>,
     catalog: CatalogProgress,
     protected: BTreeSet<SessionId>,
+    plugin_nodes: BTreeMap<PluginNodeKey, PluginNode>,
     tick: u64,
     revision: u64,
 }
@@ -281,11 +283,70 @@ impl WorldGraph {
         self.sessions.values()
     }
 
-    /// Whether a node is resident (zones and plugin nodes are always considered resident).
+    /// Whether a node is resident (zones are always considered resident).
     #[must_use]
     pub fn contains(&self, node: &NodeId) -> bool {
-        node.session_id()
-            .is_none_or(|id| self.sessions.contains_key(&id))
+        match node {
+            NodeId::Session(id) => self.sessions.contains_key(id),
+            NodeId::Zone(_) => true,
+            NodeId::Plugin(key) => self.plugin_nodes.contains_key(key),
+        }
+    }
+
+    /// A resident plugin node.
+    #[must_use]
+    pub fn plugin_node(&self, key: &PluginNodeKey) -> Option<&PluginNode> {
+        self.plugin_nodes.get(key)
+    }
+
+    /// Every resident plugin node, in key order.
+    pub fn plugin_nodes(&self) -> impl Iterator<Item = (&PluginNodeKey, &PluginNode)> {
+        self.plugin_nodes.iter()
+    }
+
+    /// Plugin nodes nested directly inside `parent` (a session or a plugin node), in key
+    /// order. Plugin nodes nest only inside sessions and nodes of their own plugin.
+    #[must_use]
+    pub fn plugin_children(&self, parent: &NodeId) -> Vec<PluginNodeKey> {
+        self.plugin_nodes
+            .iter()
+            .filter(|(key, node)| match (&node.parent, parent) {
+                (NodeParent::Session { session_id }, NodeId::Session(id)) => session_id == id,
+                (NodeParent::Node { key: parent_key }, NodeId::Plugin(owner)) => {
+                    owner.plugin == key.plugin && &owner.key == parent_key
+                }
+                _ => false,
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Replace every node contributed by `plugin`. The caller validates and bounds them.
+    pub fn replace_plugin_nodes(&mut self, plugin: &str, nodes: Vec<PluginNode>) {
+        let fresh: BTreeMap<PluginNodeKey, PluginNode> = nodes
+            .into_iter()
+            .map(|node| (node.node_key(plugin), node))
+            .collect();
+        let previous: Vec<(&PluginNodeKey, &PluginNode)> = self
+            .plugin_nodes
+            .iter()
+            .filter(|(key, _)| key.plugin == plugin)
+            .collect();
+        if previous.len() == fresh.len() && previous.into_iter().eq(fresh.iter()) {
+            return;
+        }
+        self.plugin_nodes.retain(|key, _| key.plugin != plugin);
+        self.plugin_nodes.extend(fresh);
+        self.revision += 1;
+    }
+
+    /// Forget every node contributed by `plugin` (for example after it was disabled).
+    pub fn remove_plugin(&mut self, plugin: &str) {
+        let before = self.plugin_nodes.len();
+        self.plugin_nodes.retain(|key, _| key.plugin != plugin);
+        if self.plugin_nodes.len() != before {
+            self.revision += 1;
+        }
     }
 
     /// Resident direct children of `parent`, ordered by spawn anchor, creation time and ID.

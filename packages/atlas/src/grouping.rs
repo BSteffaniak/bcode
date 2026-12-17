@@ -100,21 +100,59 @@ pub fn zone_for(
     strategies: &[GroupingStrategy],
     plugins: &dyn PluginGrouper,
 ) -> ZoneKey {
-    let (project, worktree) = project_and_worktree(&summary.working_directory);
+    zone_for_facts(
+        Some(&summary.working_directory),
+        Some(summary.created_at_ms),
+        Some(summary),
+        strategies,
+        plugins,
+    )
+}
+
+/// The zone path of a top-level plugin node placed by grouping facts, outermost first.
+///
+/// The node lands where a session with the same working directory and creation time would.
+/// Levels whose fact is absent, and plugin strategies (which group sessions), are skipped.
+#[must_use]
+pub fn zone_for_plugin_node(
+    working_directory: Option<&Path>,
+    created_at_ms: Option<u64>,
+    strategies: &[GroupingStrategy],
+) -> ZoneKey {
+    zone_for_facts(
+        working_directory,
+        created_at_ms,
+        None,
+        strategies,
+        &NoPluginGroupers,
+    )
+}
+
+fn zone_for_facts(
+    working_directory: Option<&Path>,
+    created_at_ms: Option<u64>,
+    session: Option<&SessionSummary>,
+    strategies: &[GroupingStrategy],
+    plugins: &dyn PluginGrouper,
+) -> ZoneKey {
+    let split = working_directory.map(project_and_worktree);
     let mut zone = ZoneKey::root();
     for strategy in strategies {
         let segment = match strategy {
-            GroupingStrategy::Project => Some(format!("project:{project}")),
+            GroupingStrategy::Project => split
+                .as_ref()
+                .map(|(project, _)| format!("project:{project}")),
             GroupingStrategy::WorkingDirectory => {
-                Some(format!("cwd:{}", summary.working_directory.display()))
+                working_directory.map(|directory| format!("cwd:{}", directory.display()))
             }
-            GroupingStrategy::Worktree => Some(format!(
-                "worktree:{}",
-                worktree.as_deref().unwrap_or("main")
-            )),
-            GroupingStrategy::Date(bucket) => Some(date_segment(summary.created_at_ms, *bucket)),
-            GroupingStrategy::Plugin(name) => plugins
-                .segment(name, summary)
+            GroupingStrategy::Worktree => split
+                .as_ref()
+                .map(|(_, worktree)| format!("worktree:{}", worktree.as_deref().unwrap_or("main"))),
+            GroupingStrategy::Date(bucket) => {
+                created_at_ms.map(|created| date_segment(created, *bucket))
+            }
+            GroupingStrategy::Plugin(name) => session
+                .and_then(|summary| plugins.segment(name, summary))
                 .map(|segment| format!("plugin:{name}:{segment}")),
         };
         if let Some(segment) = segment {
