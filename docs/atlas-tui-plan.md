@@ -789,8 +789,10 @@ fan-out, flown through, zoomed and resized from 1x1 to 1000x300 cells) bound wor
   ancestor.
 * A session whose state cannot be read (a glance failure, or a window that fails to attach)
   shows the reason in its status row instead of loading forever.
-* A catalog change without a delta re-reads the catalog's first page; the daemon going away
-  mid-flight or while snapped leaves feeds dormant and the flight lands.
+* A catalog change without a delta re-reads the catalog's first page and glances every planned
+  session again (visible or granted more than the catalog, whatever its band, at most 512, in
+  glance-batch-sized requests), so one deleted from a later page is removed at once; the daemon
+  going away mid-flight or while snapped leaves feeds dormant and the flight lands.
 * The selected panel shows a non-owning window first: attaching its live feed activates the
   session in the daemon, which can take seconds for a large or cold session, and the live
   feed's first snapshot replaces the preview.
@@ -806,7 +808,11 @@ fan-out, flown through, zoomed and resized from 1x1 to 1000x300 cells) bound wor
   `BcodeClient::daemon_live` without reconnecting. The panel's status says "daemon asleep",
   not "reconnecting". The data driver holds its commands and plugin tasks wait while the
   client is dormant. A send revives the daemon (the launch's `server start`), and everything
-  resumes on its own.
+  resumes on its own: windows and the plugin notification feed subscribe again, and the data
+  driver negotiates its multiplexed activity connection again. None of these subscriptions
+  keeps the daemon from stopping. The launch's `server start` runs without the endpoint and
+  daemon-log variables Atlas may inherit from a Bcode shell, so it starts exactly the daemon
+  the executable starts for its state (and never truncates another daemon's log).
 
 ## Running Atlas
 

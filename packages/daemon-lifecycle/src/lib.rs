@@ -16,8 +16,9 @@ mod target;
 pub use target::{DaemonTarget, DaemonTargetError};
 mod installed;
 pub use installed::{
-    BCODE_BIN_ENV, InstalledDaemonStartError, installed_bcode_executable,
-    installed_bcode_executable_from, start_installed_daemon,
+    BCODE_BIN_ENV, INHERITED_DAEMON_ENVIRONMENT, InstalledDaemonStartError,
+    installed_bcode_executable, installed_bcode_executable_from, start_installed_daemon,
+    without_inherited_daemon_environment,
 };
 
 mod in_process;

@@ -195,6 +195,9 @@ async fn verified(executable: &Path) -> Result<bcode_client::InstalledBcode, Ins
 /// * The command cannot run, fails, or does not finish in time.
 pub async fn start_daemon(executable: &Path, state_root: Option<&Path>) -> Result<(), LaunchError> {
     let mut command = tokio::process::Command::new(executable);
+    // Atlas run from a Bcode shell inherits that daemon's endpoint and log variables: they
+    // would start a daemon at another endpoint and truncate the parent daemon's log.
+    bcode_daemon_lifecycle::without_inherited_daemon_environment(&mut command);
     if let Some(root) = state_root {
         // The environment selects the same root for the executable's start-up, before it
         // reads its arguments, so it reuses the executable digest cached there.

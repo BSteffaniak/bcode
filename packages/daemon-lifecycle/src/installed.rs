@@ -16,6 +16,31 @@ use tokio::io::AsyncReadExt as _;
 /// `bcode` on `PATH`.
 pub const BCODE_BIN_ENV: &str = "BCODE_BIN";
 
+/// Variables that describe the daemon a process runs under, not one it starts.
+///
+/// A process run from a tool's shell inherits them. An endpoint override would bind the new
+/// daemon somewhere other than the executable's own endpoint for its state, and the daemon log
+/// variable would make the launcher truncate the parent daemon's log.
+pub const INHERITED_DAEMON_ENVIRONMENT: [&str; 6] = [
+    "BCODE_IPC_ENDPOINT",
+    "BCODE_IPC_ENDPOINT_NAMESPACE",
+    "BCODE_SOCKET",
+    "BCODE_DAEMON_LOG",
+    "BCODE_DAEMON_READY_STDOUT",
+    "BCODE_STARTUP_HANDOFF_V1",
+];
+
+/// Remove [`INHERITED_DAEMON_ENVIRONMENT`] from `command`, which starts an installed
+/// executable's daemon, so it starts exactly the daemon that executable starts for its state.
+pub fn without_inherited_daemon_environment(
+    command: &mut tokio::process::Command,
+) -> &mut tokio::process::Command {
+    for name in INHERITED_DAEMON_ENVIRONMENT {
+        command.env_remove(name);
+    }
+    command
+}
+
 /// Longest stderr excerpt kept from a failed start.
 const START_ERROR_LIMIT: u64 = 4096;
 
@@ -99,7 +124,8 @@ pub async fn start_installed_daemon(
     executable: &Path,
     timeout: Duration,
 ) -> Result<(), InstalledDaemonStartError> {
-    let mut child = tokio::process::Command::new(executable)
+    let mut command = tokio::process::Command::new(executable);
+    let mut child = without_inherited_daemon_environment(&mut command)
         .args(["server", "start"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -217,5 +243,28 @@ mod tests {
                 100
             )))
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod environment_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_started_daemon_does_not_inherit_the_parent_daemons_endpoint_or_log() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "printf '%s|%s|%s' \"${BCODE_DAEMON_LOG-unset}\" \"${BCODE_IPC_ENDPOINT-unset}\" \"${BCODE_SOCKET-unset}\"",
+            ])
+            .env("BCODE_DAEMON_LOG", "/parent/daemon.log")
+            .env("BCODE_IPC_ENDPOINT", "{}")
+            .env("BCODE_SOCKET", "/parent.sock");
+        let output = without_inherited_daemon_environment(&mut command)
+            .output()
+            .await
+            .expect("shell runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|unset|unset");
     }
 }
