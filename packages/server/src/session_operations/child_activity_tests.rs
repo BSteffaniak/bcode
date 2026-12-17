@@ -404,6 +404,109 @@ async fn invalid_budget_does_not_install_runtime() {
 }
 
 #[tokio::test]
+async fn completed_children_stay_settled_after_lease_release_and_server_restart() {
+    use bcode_session_models::{ModelTurnOutcome, SessionChildCreateRequest, SessionId};
+
+    let root = tempfile::tempdir().unwrap();
+    let open_server = || {
+        crate::tests::test_server_state(
+            bcode_session::SessionManager::persistent(root.path()).unwrap(),
+        )
+    };
+    let state = open_server();
+    let parent = state
+        .sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap();
+    let mut children = std::collections::BTreeSet::new();
+    for index in 0..27 {
+        let id = SessionId::new();
+        Box::pin(
+            state
+                .sessions
+                .create_child_session(SessionChildCreateRequest {
+                    child_id: id,
+                    parent_id: parent.id,
+                    name: None,
+                    working_directory: root.path().to_path_buf(),
+                }),
+        )
+        .await
+        .unwrap();
+        let ownership = state
+            .sessions
+            .acquire_session_ownership(id, bcode_session::SessionOwnershipKind::RuntimeWork)
+            .await
+            .unwrap();
+        let turn_id = format!("child-turn-{index}");
+        state
+            .sessions
+            .append_model_turn_started(id, turn_id.clone())
+            .await
+            .unwrap();
+        state
+            .sessions
+            .append_model_turn_finished(id, turn_id, ModelTurnOutcome::Completed, None)
+            .await
+            .unwrap();
+        drop(ownership);
+        assert!(children.insert(id));
+    }
+    for &id in children.iter().chain([&parent.id]) {
+        wait_for_settled_ownership(&state, id).await;
+        let outcome = Box::pin(crate::explicit_session_ownership_release_outcome(
+            &state, id,
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            bcode_ipc::SessionOwnershipReleaseOutcome::Released
+                | bcode_ipc::SessionOwnershipReleaseOutcome::AlreadyUnowned
+        ));
+        assert!(!state.sessions.session_is_owned(id).await);
+    }
+    assert_settled_children(&state, parent.id, &children).await;
+    drop(state);
+
+    let restarted = open_server();
+    assert_settled_children(&restarted, parent.id, &children).await;
+}
+
+async fn assert_settled_children(
+    state: &crate::ServerState,
+    parent_id: bcode_session_models::SessionId,
+    children: &std::collections::BTreeSet<bcode_session_models::SessionId>,
+) {
+    let page = activity(
+        state,
+        parent_id,
+        SessionActivityQuery {
+            scope: SessionActivityScope::DirectChildren,
+            after: None,
+            limit: 128,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.next_after, None);
+    assert_eq!(page.descendants.len(), 27, "issues: {:?}", page.issues);
+    let mut remaining = children.clone();
+    for child in page.descendants {
+        assert!(remaining.remove(&child.session_id));
+        assert_eq!(child.parent_id, Some(parent_id));
+        assert_eq!(child.states, [SessionActivityState::Settled], "{child:?}");
+    }
+    assert!(remaining.is_empty());
+    assert!(state.session_runtimes.lock().await.is_empty());
+    for &id in children.iter().chain([&parent_id]) {
+        assert!(!state.sessions.session_is_owned(id).await);
+        assert!(state.runtime_work.active_for_session(id).await.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn staged_child_prefix_supports_owned_running_then_idle_without_a_scheduler() {
     use bcode_session_models::{
         ModelTurnOutcome, SessionChildCreateRequest, SessionEventKind, SessionId,
