@@ -24,7 +24,8 @@ struct Target {
     child: SessionId,
 }
 
-pub(super) struct Review {
+/// Approval review bound to a viewer and child.
+pub struct Review {
     id: Uuid,
     target: Target,
     phase: Phase,
@@ -40,7 +41,8 @@ enum Phase {
     Sending,
 }
 
-pub(super) struct Completion {
+/// Result of a lookup or decision for a specific review.
+pub struct Completion {
     id: Uuid,
     outcome: Outcome,
 }
@@ -134,7 +136,7 @@ impl Review {
     pub(super) fn paint(
         &mut self,
         frame: &mut PaintCx<'_, '_>,
-        theme: TuiTheme,
+        theme: &TuiTheme,
         keys: &BmuxKeyMap,
     ) {
         if frame.area().width == 0 || frame.area().height == 0 {
@@ -157,18 +159,22 @@ impl Review {
                 choice,
                 presentation,
             } => {
-                let prompt = match *choice {
-                    Some(approved) => format!(
-                        "{} confirm {}",
-                        hint(BmuxAction::SelectConfirm),
-                        if approved { "APPROVE" } else { "DENY" }
-                    ),
-                    None => format!(
-                        "{} approve · {} deny",
-                        hint(BmuxAction::PermissionApprove),
-                        hint(BmuxAction::PermissionDeny)
-                    ),
-                };
+                let prompt = choice.map_or_else(
+                    || {
+                        format!(
+                            "{} approve · {} deny",
+                            hint(BmuxAction::PermissionApprove),
+                            hint(BmuxAction::PermissionDeny)
+                        )
+                    },
+                    |approved| {
+                        format!(
+                            "{} confirm {}",
+                            hint(BmuxAction::SelectConfirm),
+                            if approved { "APPROVE" } else { "DENY" }
+                        )
+                    },
+                );
                 let p = &checkpoint.permission;
                 let mut text = format!(
                     "{destination}\nRequest: {:?}\nAgent: {:?} · Tool: {:?}\nArguments: {:?}",
@@ -222,11 +228,10 @@ impl BcodeRuntimeModel {
         else {
             return None;
         };
-        let app = &self.chat.app;
-        if app.session_id() != Some(viewer) || !app.child_panel_focused() {
+        if self.chat.app.session_id() != Some(viewer) || !self.chat.app.child_panel_focused() {
             return None;
         }
-        let row = app.selected_monitor_summary()?;
+        let row = self.chat.app.selected_monitor_summary()?;
         if row
             .location
             .as_ref()
@@ -391,11 +396,11 @@ mod tests {
         .unwrap()
     }
 
-    fn page(checkpoint: ScopedPermissionCheckpoint) -> Option<ScopedPermissionLookup> {
-        Some(ScopedPermissionLookup::Ready {
+    fn page(checkpoint: ScopedPermissionCheckpoint) -> ScopedPermissionLookup {
+        ScopedPermissionLookup::Ready {
             checkpoints: vec![checkpoint],
             next_after: None,
-        })
+        }
     }
 
     fn paint(review: &mut Review, width: u16, height: u16) -> String {
@@ -403,7 +408,7 @@ mod tests {
         let mut frame = Frame::new(&mut buffer);
         review.paint(
             &mut PaintCx::new(&mut frame),
-            TuiTheme::for_agent("test", None, false),
+            &TuiTheme::for_agent("test", None, false),
             &BmuxKeyMap::from_config(&bcode_config::TuiConfig::default()),
         );
         (0..height)
@@ -423,7 +428,7 @@ mod tests {
                     viewer: SessionId::new(),
                     child,
                 },
-                phase: inspect(child, page(request.clone())).unwrap(),
+                phase: inspect(child, Some(page(request.clone()))).unwrap(),
             };
             let action = if approved {
                 BmuxAction::PermissionApprove
@@ -502,6 +507,7 @@ mod tests {
         });
         model.chat.app.apply_monitor_children(viewer, &page);
         assert!(model.review_target().is_none());
+        drop(model);
     }
 
     #[tokio::test]
@@ -521,7 +527,7 @@ mod tests {
         });
         let loaded = |id| Completion {
             id,
-            outcome: Outcome::Loaded(page(checkpoint(child))),
+            outcome: Outcome::Loaded(Some(page(checkpoint(child)))),
         };
         assert_eq!(
             model.finish_workspace_review(loaded(Uuid::new_v4())),
@@ -557,6 +563,7 @@ mod tests {
         });
         assert!(model.loop_state.workspace_review.is_none());
         assert!(model.chat.app.status().contains("review again"));
+        drop(model);
     }
 
     #[test]
@@ -591,16 +598,16 @@ mod tests {
                 destination_session_id: child,
             });
         request.permission.session_id = SessionId::new();
-        assert!(inspect(child, page(request.clone())).is_err());
+        assert!(inspect(child, Some(page(request.clone()))).is_err());
         request.permission.session_id = child;
         request.identity.permission_id = "other".to_owned();
-        assert!(inspect(child, page(request)).is_err());
+        assert!(inspect(child, Some(page(request))).is_err());
         let mut batch = checkpoint(child);
         batch.permission.batch = Some(bcode_session_models::PermissionBatchCorrelation {
             batch_id: "batch".into(),
             call_index: 0,
             call_count: 2,
         });
-        assert!(inspect(child, page(batch)).is_err());
+        assert!(inspect(child, Some(page(batch))).is_err());
     }
 }

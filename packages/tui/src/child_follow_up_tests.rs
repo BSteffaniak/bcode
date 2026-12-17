@@ -68,6 +68,7 @@ async fn review_requires_visible_destination_and_schedules_once_without_touching
     model.finish_child_follow_up(&bcode_session_models::SubmissionId("stale".into()), Ok(()));
     assert!(model.loop_state.modal_foreground());
     assert_eq!(model.chat.app.composer().text(), "parent draft");
+    drop(model);
 }
 
 #[tokio::test]
@@ -85,6 +86,7 @@ async fn selection_change_cannot_redirect_confirmation() {
     model.route_terminal_event(key(KeyCode::Escape));
     assert!(!model.loop_state.modal_foreground());
     assert_eq!(model.chat.app.composer().text(), "parent draft");
+    drop(model);
 }
 
 #[tokio::test]
@@ -100,6 +102,7 @@ async fn blank_and_cancel_never_submit() {
     assert!(model.take_child_follow_up_command().is_none());
     assert!(!model.loop_state.modal_foreground());
     assert_eq!(model.chat.app.composer().text(), "parent draft");
+    drop(model);
 }
 
 #[tokio::test]
@@ -137,4 +140,5 @@ async fn follow_up_owns_escape_over_a_new_parent_permission() {
             .is_none()
     );
     assert_eq!(model.chat.app.composer().text(), "parent draft");
+    drop(model);
 }

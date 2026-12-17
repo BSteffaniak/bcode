@@ -31,8 +31,10 @@ struct Target {
 
 impl Target {
     fn matches(self, row: &SessionSummary) -> bool {
-        self.child != self.parent
-            && row.id == self.child
+        if self.child == self.parent {
+            return false;
+        }
+        row.id == self.child
             && row.parent_id == Some(self.parent)
             && row
                 .location
@@ -88,7 +90,8 @@ enum Phase {
     Failed(&'static str),
 }
 
-pub(crate) struct Dialog {
+/// Child-addressed draft and its confirmation state.
+pub struct Dialog {
     target: Target,
     input: TextInputState,
     phase: Phase,
@@ -100,14 +103,13 @@ impl BcodeRuntimeModel {
         let ChatSessionAttachment::Attached { session_id: parent } = self.chat.attachment else {
             return None;
         };
-        let app = &self.chat.app;
-        if app.session_id() != Some(parent)
-            || !app.child_panel_focused()
-            || app.managed_execution_session().is_some()
+        if self.chat.app.session_id() != Some(parent)
+            || !self.chat.app.child_panel_focused()
+            || self.chat.app.managed_execution_session().is_some()
         {
             return None;
         }
-        let row = app.selected_monitor_summary()?;
+        let row = self.chat.app.selected_monitor_summary()?;
         let target = Target {
             parent,
             child: row.id,
@@ -217,7 +219,7 @@ impl Dialog {
                         self.presentation = Presentation::Hidden;
                     }
                     Phase::Review if matches!(self.presentation, Presentation::Committed) => {
-                        self.phase = Phase::Confirmed
+                        self.phase = Phase::Confirmed;
                     }
                     _ => (),
                 },

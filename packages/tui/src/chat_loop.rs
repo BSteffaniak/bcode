@@ -6806,7 +6806,7 @@ fn paint_foreground(
     if let Some(review) = &mut loop_state.workspace_review
         && foreground == Some(super::foreground::Foreground::Permission)
     {
-        review.paint(frame, theme, &effective);
+        review.paint(frame, &theme, &effective);
     } else if let Some(dialog) = &loop_state.permission_dialog
         && foreground == Some(super::foreground::Foreground::Permission)
     {

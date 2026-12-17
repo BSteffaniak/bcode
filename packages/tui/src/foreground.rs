@@ -6,7 +6,7 @@ use bmux_tui::geometry::{Point, Rect};
 use bmux_tui::paint::{LocalRect, PaintCx};
 
 /// A confirmation becomes actionable only after the terminal flush succeeds.
-pub(super) enum ConfirmationPresentation {
+pub enum ConfirmationPresentation {
     Hidden,
     Painted,
     Committed,
