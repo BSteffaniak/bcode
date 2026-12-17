@@ -319,8 +319,13 @@ pub fn call<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|_| CallFailure::Invalid)
 }
 
+/// Whether the native delegation host refused because the session is not a native delegated
+/// child of the caller. The host attaches its bounded detail, so the code arrives with it.
 fn is_not_delegated(failure: &CallFailure) -> bool {
-    matches!(failure, CallFailure::Host(code) if code == NOT_DELEGATED)
+    matches!(
+        failure,
+        CallFailure::Host(code) | CallFailure::HostDetail { code, .. } if code == NOT_DELEGATED
+    )
 }
 
 /// Delegate `prompt` to a fresh native Bcode child.
@@ -544,6 +549,12 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
             ));
             Outcome::ok(output)
         }
+        // An external agent's child is not a Bcode child; say how to follow it instead.
+        Err(failure) if is_not_delegated(&failure) => Outcome::error(json!({
+            "status": "failed",
+            "reason": "not_a_bcode_child",
+            "hint": "harness.wait follows Bcode child sessions only. For a child running an external coding agent, poll harness.result with its session_id.",
+        })),
         Err(failure) => native_failure(None, "wait", &failure),
     }
 }
@@ -975,15 +986,31 @@ mod tests {
 
     #[test]
     fn non_native_sessions_fall_back_to_the_external_path() {
-        let recorder = Recorder {
-            calls: RefCell::default(),
-            reply: Box::new(|_| Err(CallFailure::Host(NOT_DELEGATED.into()))),
-        };
-        let child = SessionId::new().to_string();
-        assert!(result(&recorder, &child).is_none());
-        assert!(interrupt(&recorder, &child).is_none());
-        assert!(continue_child(&recorder, &scope(), "call", &child, "next").is_none());
-        assert!(respond(&recorder, &child).is_none());
+        // The host sends its bounded detail with the code; both shapes must fall back.
+        let refusals: [fn() -> CallFailure; 2] = [
+            || CallFailure::Host(NOT_DELEGATED.into()),
+            || CallFailure::HostDetail {
+                code: NOT_DELEGATED.into(),
+                detail: "session is not a delegated child of the calling session".into(),
+            },
+        ];
+        for refusal in refusals {
+            let recorder = Recorder {
+                calls: RefCell::default(),
+                reply: Box::new(move |_| Err(refusal())),
+            };
+            let child = SessionId::new().to_string();
+            assert!(result(&recorder, &child).is_none());
+            assert!(interrupt(&recorder, &child).is_none());
+            assert!(continue_child(&recorder, &scope(), "call", &child, "next").is_none());
+            assert!(respond(&recorder, &child).is_none());
+            let waited = wait(
+                &recorder,
+                &serde_json::from_value(json!({"session_ids": [child]})).unwrap(),
+            );
+            assert!(waited.is_error);
+            assert_eq!(waited.output["reason"], "not_a_bcode_child");
+        }
     }
 
     #[test]
