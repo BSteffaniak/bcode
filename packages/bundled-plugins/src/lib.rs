@@ -755,7 +755,8 @@ mod tests {
             bcode_plugin::filter_selected_static_registrations(&bundles, &selection).unwrap();
         let mut host = super::test_host::load_selected(&selected).unwrap();
         let commands = host.registered_command_contributions(&bcode_command::CommandSurface::Slash);
-        assert_eq!(commands.len(), 4);
+        // create, refine, export, inspect and resume.
+        assert_eq!(commands.len(), 5);
         assert!(
             commands
                 .iter()
