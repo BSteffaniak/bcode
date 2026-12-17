@@ -34,6 +34,45 @@ pub struct PromptSubmission {
     /// is delivered exactly once. Uses [`crate::storage_features::SUBMISSION_STEERING_REDIRECT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirected_from: Option<SubmissionId>,
+    /// Why requested steering was accepted as a turn of its own instead of steering the running
+    /// turn. Absent when steering was accepted, was not requested, or predates this field.
+    /// Presentation only. Uses [`crate::storage_features::SUBMISSION_STEERING_REFUSAL`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_refusal: Option<SteeringRefusal>,
+}
+
+/// Why requested steering could not join the running turn and runs as a turn of its own.
+///
+/// Steering joins the running turn and executes under that turn's own model, account and
+/// execution policy, so only a request the running turn cannot honor is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteeringRefusal {
+    /// No turn was running, so the input starts a turn of its own.
+    NoRunningTurn,
+    /// The running turn was already finishing or cancelled.
+    TurnEnding,
+    /// The running turn had not yet resolved the model it runs on.
+    TurnStarting,
+    /// The running work cannot take conversational input, for example a compaction or a
+    /// structured, correlated or request-only turn.
+    TurnNotSteerable,
+    /// The input itself needs a turn of its own, for example structured output, correlation,
+    /// request-only context or explicit skill or history context.
+    OwnTurnRequired,
+    /// The input asked for a different provider or model.
+    DifferentModel,
+    /// The input asked for different reasoning settings.
+    DifferentReasoning,
+    /// The input asked for a different account, auth pool or external connection.
+    DifferentAccount,
+    /// The input asked for a different permission mode, tool policy or interaction route.
+    DifferentPermissions,
+    /// The input asked for a different agent profile.
+    DifferentAgent,
+    /// A reason this build does not recognize.
+    #[serde(other)]
+    Unrecognized,
 }
 
 /// Requested scheduling policy, retained independently of its resolved target.

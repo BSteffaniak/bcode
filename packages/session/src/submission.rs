@@ -1186,6 +1186,7 @@ mod tests {
             },
             execution_descriptor: None,
             redirected_from: None,
+            steering_refusal: None,
         }
     }
 
@@ -1412,6 +1413,7 @@ mod tests {
                         },
                         execution_descriptor: descriptor.map(Box::new),
                         redirected_from: None,
+                        steering_refusal: None,
                     },
                 },
             });
@@ -1458,6 +1460,7 @@ mod tests {
             },
             execution_descriptor: None,
             redirected_from: None,
+            steering_refusal: None,
         };
         let kinds = [
             SessionEventKind::SessionCreated {
@@ -1556,6 +1559,7 @@ mod tests {
             },
             execution_descriptor: None,
             redirected_from: None,
+            steering_refusal: None,
         };
         let seq = manager
             .accept_submission(session.id, prompt.clone())
@@ -1672,6 +1676,7 @@ mod tests {
                     },
                     execution_descriptor,
                     redirected_from: None,
+                    steering_refusal: None,
                 },
             };
         assert_eq!(
@@ -1718,6 +1723,7 @@ mod tests {
                 },
                 execution_descriptor: Some(Box::new(descriptor())),
                 redirected_from: None,
+                steering_refusal: None,
             };
             accepted.push(
                 manager
@@ -2009,6 +2015,7 @@ mod tests {
                     turn_id: TurnId("active".into()),
                 },
                 redirected_from: None,
+                steering_refusal: None,
             };
             manager
                 .accept_submission(session.id, prompt.clone())
@@ -2097,6 +2104,7 @@ mod tests {
                 turn_id: TurnId("own-turn".into()),
             },
             redirected_from: None,
+            steering_refusal: None,
         };
         let accepted = manager
             .accept_submission(session.id, prompt.clone())

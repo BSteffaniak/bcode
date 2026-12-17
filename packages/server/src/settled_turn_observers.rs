@@ -979,6 +979,7 @@ pub async fn accept_follow_up_submission(
                 },
                 execution_descriptor: execution_descriptor.map(Box::new),
                 redirected_from,
+                steering_refusal: None,
             },
         )
         .await
@@ -1449,6 +1450,7 @@ mod tests {
                     },
                     execution_descriptor: None,
                     redirected_from: None,
+                    steering_refusal: None,
                 },
             )
             .await

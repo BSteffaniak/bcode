@@ -3059,6 +3059,7 @@ mod tests {
                     admission: bcode_session_models::TurnAdmissionMetadata::default(),
                     execution_descriptor: None,
                     redirected_from: None,
+                    steering_refusal: None,
                 },
             )
             .await

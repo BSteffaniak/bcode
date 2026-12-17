@@ -2041,6 +2041,7 @@ mod tests {
             },
             execution_descriptor: None,
             redirected_from: None,
+            steering_refusal: None,
         };
         assert_eq!(
             inspect_prompt_submission(&submission, &policy),

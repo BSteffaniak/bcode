@@ -2424,6 +2424,7 @@ mod tests {
                         turn_id: bcode_session_models::TurnId("turn-1".to_owned()),
                     },
                     redirected_from: None,
+                    steering_refusal: None,
                 },
             },
         );

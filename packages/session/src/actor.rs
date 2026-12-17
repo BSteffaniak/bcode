@@ -5368,6 +5368,43 @@ impl SessionActor {
         Ok((record, Some(event)))
     }
 
+    /// The receipt recorded for an idempotent queued-turn admission and the event it accepted.
+    async fn prior_turn_receipt(
+        &mut self,
+        producer: &str,
+        key: &str,
+    ) -> Result<Option<(bcode_session_models::TurnReceipt, Option<SessionEvent>)>, SessionError>
+    {
+        Ok(if let Some(db) = self.existing_session_db().await? {
+            if let Some(receipt) = db.turn_receipt(producer, key).await? {
+                let event = db
+                    .accepted_turn_event(receipt.accepted_event_sequence)
+                    .await?;
+                Some((receipt, event))
+            } else {
+                None
+            }
+        } else {
+            self.state
+                .turn_receipts
+                .get(&(producer.to_owned(), key.to_owned()))
+                .cloned()
+                .map(|receipt| {
+                    let event = self
+                        .state
+                        .events
+                        .as_ref()
+                        .and_then(|events| {
+                            usize::try_from(receipt.accepted_event_sequence)
+                                .ok()
+                                .and_then(|index| events.get(index))
+                        })
+                        .cloned();
+                    (receipt, event)
+                })
+        })
+    }
+
     async fn admit_queued_turn(
         &mut self,
         client_id: ClientId,
@@ -5387,34 +5424,7 @@ impl SessionActor {
             self.refresh_state_from_db_for_write().await?;
         }
         if let Some((producer, key)) = admission.idempotency_identity() {
-            let prior = if let Some(db) = self.existing_session_db().await? {
-                if let Some(receipt) = db.turn_receipt(producer, key).await? {
-                    let event = db
-                        .accepted_turn_event(receipt.accepted_event_sequence)
-                        .await?;
-                    Some((receipt, event))
-                } else {
-                    None
-                }
-            } else {
-                self.state
-                    .turn_receipts
-                    .get(&(producer.to_owned(), key.to_owned()))
-                    .cloned()
-                    .map(|receipt| {
-                        let event = self
-                            .state
-                            .events
-                            .as_ref()
-                            .and_then(|events| {
-                                usize::try_from(receipt.accepted_event_sequence)
-                                    .ok()
-                                    .and_then(|index| events.get(index))
-                            })
-                            .cloned();
-                        (receipt, event)
-                    })
-            };
+            let prior = self.prior_turn_receipt(producer, key).await?;
             if let Some((receipt, event)) = prior {
                 let matches = event.is_some_and(|event| match event.kind {
                     SessionEventKind::UserMessage {
@@ -5457,6 +5467,7 @@ impl SessionActor {
                 turn_id: receipt.turn_id.clone(),
             },
             redirected_from: None,
+            steering_refusal: None,
         };
         let event = self
             .append_event(

@@ -40,6 +40,7 @@ async fn pending(
                 },
                 execution_descriptor: None,
                 redirected_from: None,
+                steering_refusal: None,
             },
         )
         .await
@@ -331,6 +332,7 @@ async fn restarted_fifo_fixture() -> (
                 },
                 execution_descriptor: Some(Box::new(descriptor.clone())),
                 redirected_from: None,
+                steering_refusal: None,
             },
         )
         .await
@@ -562,6 +564,7 @@ async fn blocked_head_fixture() -> (
                 },
                 execution_descriptor: Some(Box::new(descriptor)),
                 redirected_from: None,
+                steering_refusal: None,
             },
         )
         .await

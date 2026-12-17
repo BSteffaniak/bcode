@@ -1756,6 +1756,7 @@ fn interrupted_own_steering_returns_to_the_composer_unless_a_follow_up_carries_i
                 turn_id: TurnId("turn".to_owned()),
             },
             redirected_from: None,
+            steering_refusal: None,
         };
         app.absorb_session_event(&event(
             session_id,
@@ -1792,6 +1793,7 @@ fn interrupted_own_steering_returns_to_the_composer_unless_a_follow_up_carries_i
             turn_id: TurnId("own".to_owned()),
         },
         redirected_from: Some(carried.clone()),
+        steering_refusal: None,
     };
     app.absorb_session_event(&event(
         session_id,
@@ -1832,6 +1834,7 @@ fn producer_submissions_stay_out_of_input_history_and_status() {
             turn_id: TurnId("turn".to_owned()),
         },
         redirected_from: None,
+        steering_refusal: None,
     };
     let lifecycle = |sequence: u64, submission: &PromptSubmission| {
         [

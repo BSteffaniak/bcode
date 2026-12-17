@@ -935,6 +935,7 @@ fn steer(
             turn_id: bcode_session_models::TurnId("turn".to_owned()),
         },
         redirected_from: None,
+        steering_refusal: None,
     };
     history.push(SessionEventKind::SubmissionAccepted {
         submission: submission.clone(),

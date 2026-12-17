@@ -12,6 +12,7 @@ fn steering_test_turn(
         agent_profile: execution.agent_profile.clone(),
         execution: Some(execution),
         selection: Some(selection),
+        admitted_account: None,
     }
 }
 
@@ -77,9 +78,12 @@ fn steering_accepts_equivalent_effective_selection_without_changing_policy() {
         .provider_context
         .settings
         .insert("different".into(), "context".into());
-    assert!(!turn.accepts_steering(&explicit, &foreign_context));
+    // Steering runs under the turn's own provider context; another client's resolved settings
+    // for the same provider, model and account do not make it a different request.
+    assert!(turn.accepts_steering(&explicit, &foreign_context));
     let missing_selection = RuntimeCurrentTurn {
         selection: None,
+        admitted_account: None,
         ..turn
     };
     assert!(!missing_selection.accepts_steering(&explicit, &selection));

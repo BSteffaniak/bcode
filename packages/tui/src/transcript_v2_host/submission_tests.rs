@@ -27,6 +27,7 @@ fn steer(id: &str, origin: Option<TurnOrigin>) -> PromptSubmission {
             turn_id: TurnId("turn".to_owned()),
         },
         redirected_from: None,
+        steering_refusal: None,
     }
 }
 

@@ -2056,6 +2056,7 @@ mod tests {
             },
             execution_descriptor: None,
             redirected_from: None,
+            steering_refusal: None,
         };
         let activated = |id: &str| bcode_session_models::SessionEventKind::SubmissionActivated {
             submission_id: bcode_session_models::SubmissionId(id.to_owned()),

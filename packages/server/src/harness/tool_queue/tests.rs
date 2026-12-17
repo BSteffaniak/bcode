@@ -1261,6 +1261,7 @@ async fn install_parent_turn(state: &ServerState, session: SessionId, mode: Turn
                     ..TurnExecutionOptions::default()
                 }),
                 selection: None,
+                admitted_account: None,
             }))),
         },
     );

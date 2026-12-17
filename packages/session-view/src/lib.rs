@@ -1036,7 +1036,8 @@ type SubmissionViewFields<'a> = (
 /// Lifecycle label of a submission waiting for activation.
 ///
 /// Derived from the target the daemon resolved at acceptance, not from the placement the
-/// client asked for, so steering that could not reach the running turn says so.
+/// client asked for, so steering that could not reach the running turn says what happens
+/// instead and, when the daemon recorded it, why.
 #[must_use]
 pub const fn pending_submission_label(
     submission: &bcode_session_models::PromptSubmission,
@@ -1050,11 +1051,45 @@ pub const fn pending_submission_label(
         (SubmissionTarget::Steering { .. }, ..) => "Steer · waiting for next step",
         (SubmissionTarget::OwnTurn { .. }, _, true) => "Follow-up · turn ended first",
         (SubmissionTarget::OwnTurn { .. }, SubmissionPlacement::Steer, false) => {
-            "Follow-up · couldn't steer"
+            refused_steering_label(submission.steering_refusal)
         }
         (SubmissionTarget::OwnTurn { .. }, SubmissionPlacement::FollowUp, false) => {
             "Follow-up · after this turn"
         }
+    }
+}
+
+/// What happens to steering that runs as a turn of its own, and why.
+const fn refused_steering_label(
+    refusal: Option<bcode_session_models::SteeringRefusal>,
+) -> &'static str {
+    use bcode_session_models::SteeringRefusal;
+    match refusal {
+        Some(SteeringRefusal::NoRunningTurn) => "Follow-up · nothing was running to steer",
+        Some(SteeringRefusal::TurnEnding) => "Follow-up · next turn, this one was ending",
+        Some(SteeringRefusal::TurnStarting) => {
+            "Follow-up · after this turn, it was still starting"
+        }
+        Some(SteeringRefusal::TurnNotSteerable) => {
+            "Follow-up · after this turn, it can't take steering"
+        }
+        Some(SteeringRefusal::OwnTurnRequired) => "Follow-up · after this turn, needs its own turn",
+        Some(SteeringRefusal::DifferentModel) => {
+            "Follow-up · after this turn, steering needs the same model"
+        }
+        Some(SteeringRefusal::DifferentReasoning) => {
+            "Follow-up · after this turn, steering needs the same reasoning"
+        }
+        Some(SteeringRefusal::DifferentAccount) => {
+            "Follow-up · after this turn, steering needs the same account"
+        }
+        Some(SteeringRefusal::DifferentPermissions) => {
+            "Follow-up · after this turn, steering can't change permissions"
+        }
+        Some(SteeringRefusal::DifferentAgent) => {
+            "Follow-up · after this turn, steering needs the same agent"
+        }
+        Some(SteeringRefusal::Unrecognized) | None => "Follow-up · after this turn",
     }
 }
 
@@ -3973,6 +4008,7 @@ mod text_update_retention_tests {
                             },
                             execution_descriptor: None,
                             redirected_from: None,
+                            steering_refusal: None,
                         },
                     },
                 });
@@ -4332,6 +4368,7 @@ mod text_update_retention_tests {
                     },
                     execution_descriptor: None,
                     redirected_from: None,
+                    steering_refusal: None,
                 },
             },
             SessionEventKind::SubmissionContextObserved {
@@ -18733,6 +18770,55 @@ mod tests {
     };
     use std::path::PathBuf;
 
+    #[test]
+    fn refused_steering_label_says_what_happens_and_why() {
+        use bcode_session_models::{
+            ClientId, PromptSubmission, SteeringRefusal, SubmissionId, SubmissionPlacement,
+            SubmissionTarget, TurnId,
+        };
+        let submission = |refusal: Option<SteeringRefusal>| PromptSubmission {
+            id: SubmissionId("steer".into()),
+            client_id: ClientId::new(),
+            text: "whats the overall progress so far?".into(),
+            admission: bcode_session_models::TurnAdmissionMetadata::default(),
+            requested_placement: SubmissionPlacement::Steer,
+            target: SubmissionTarget::OwnTurn {
+                turn_id: TurnId("own".into()),
+            },
+            execution_descriptor: None,
+            redirected_from: None,
+            steering_refusal: refusal,
+        };
+        assert_eq!(
+            pending_submission_label(&submission(Some(SteeringRefusal::DifferentModel))),
+            "Follow-up · after this turn, steering needs the same model"
+        );
+        assert_eq!(
+            pending_submission_label(&submission(Some(SteeringRefusal::DifferentPermissions))),
+            "Follow-up · after this turn, steering can't change permissions"
+        );
+        // Older acceptances and unrecognized reasons still say what happens, never a bare error.
+        for refusal in [None, Some(SteeringRefusal::Unrecognized)] {
+            assert_eq!(
+                pending_submission_label(&submission(refusal)),
+                "Follow-up · after this turn"
+            );
+        }
+        let future: SteeringRefusal = serde_json::from_str("\"needs_a_future_reason\"").unwrap();
+        assert_eq!(future, SteeringRefusal::Unrecognized);
+        let mut legacy = serde_json::to_value(submission(None)).unwrap();
+        assert!(legacy.get("steering_refusal").is_none());
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .insert("steering_refusal".into(), "different_account".into());
+        let decoded: PromptSubmission = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            decoded.steering_refusal,
+            Some(SteeringRefusal::DifferentAccount)
+        );
+    }
+
     /// Exercise existing semantic fixtures through both reducers after every update.
     struct BoundedParityView {
         ordinary: SessionView,
@@ -20266,6 +20352,7 @@ mod tests {
                 turn_id: bcode_session_models::TurnId("turn".to_owned()),
             },
             redirected_from: None,
+            steering_refusal: None,
         }
     }
 
@@ -20431,6 +20518,7 @@ mod tests {
                 turn_id: turn_id.clone(),
             },
             redirected_from: None,
+            steering_refusal: None,
         };
         let mut view = SessionView::new();
         view.apply_event(&event(
@@ -20533,6 +20621,7 @@ mod tests {
                 },
                 execution_descriptor: None,
                 redirected_from: None,
+                steering_refusal: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: None,
@@ -20634,6 +20723,7 @@ mod tests {
                 },
                 execution_descriptor: None,
                 redirected_from: None,
+                steering_refusal: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: Some(SubmissionContextObservation {

@@ -4858,6 +4858,7 @@ mod generic_result_tests {
                 turn_id: TurnId("future-turn".into()),
             },
             redirected_from: None,
+            steering_refusal: None,
         };
         sessions
             .accept_submission(session.id, submission.clone())

@@ -70,6 +70,7 @@ async fn accept(
                 target: SubmissionTarget::OwnTurn { turn_id },
                 execution_descriptor: None,
                 redirected_from: None,
+                steering_refusal: None,
             },
         },
     )

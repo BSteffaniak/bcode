@@ -360,6 +360,7 @@ mod tests {
             },
             execution_descriptor: None,
             redirected_from: None,
+            steering_refusal: None,
         };
         sessions
             .append_event(
@@ -408,16 +409,8 @@ mod tests {
         while let Some(page) = reader.next_page(&sessions).await.unwrap() {
             recovered.extend(page);
         }
-        assert!(
-            recovered
-                .iter()
-                .any(|event| event.sequence == source.sequence)
-        );
-        assert!(
-            recovered
-                .iter()
-                .all(|event| event.sequence <= source.sequence)
-        );
+        let sequences = recovered.iter().map(|event| event.sequence);
+        assert_eq!(sequences.max(), Some(source.sequence));
         assert!(!recovered.iter().any(|event| matches!(
             event.kind,
             SessionEventKind::ContextCompacted { .. }
@@ -561,6 +554,7 @@ mod tests {
                     target: bcode_session_models::SubmissionTarget::OwnTurn { turn_id: turn },
                     execution_descriptor: None,
                     redirected_from: None,
+                    steering_refusal: None,
                 },
             },
         };

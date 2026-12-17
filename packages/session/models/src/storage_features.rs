@@ -66,6 +66,7 @@ pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
     DELEGATION_QUEUE,
     OUTCOME_LEDGER,
     SUBMISSION_STEERING_REDIRECT,
+    SUBMISSION_STEERING_REFUSAL,
 ];
 
 /// Permission requests owned by something other than a tool call
@@ -130,6 +131,16 @@ pub const SUBMISSION_STEERING_REDIRECT: StorageFeature = StorageFeature {
     class: StorageFeatureClass::Compat,
 };
 
+/// Submissions that record why requested steering ran as a turn of its own
+/// ([`crate::PromptSubmission::steering_refusal`]).
+///
+/// Presentation only: builds that do not know the field show the follow-up without its reason;
+/// nothing they append or derive depends on it.
+pub const SUBMISSION_STEERING_REFUSAL: StorageFeature = StorageFeature {
+    id: "submission_steering_refusal",
+    class: StorageFeatureClass::Compat,
+};
+
 /// Whether this build implements the feature with this identifier.
 #[must_use]
 pub fn is_known_storage_feature(id: &str) -> bool {
@@ -170,6 +181,9 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
             }
             if submission.redirected_from.is_some() {
                 features.push(SUBMISSION_STEERING_REDIRECT);
+            }
+            if submission.steering_refusal.is_some() {
+                features.push(SUBMISSION_STEERING_REFUSAL);
             }
             features
         }

@@ -695,6 +695,7 @@ mod tests {
                     },
                     execution_descriptor: None,
                     redirected_from: None,
+                    steering_refusal: None,
                 },
             )
             .await
@@ -808,6 +809,7 @@ mod tests {
                     target: bcode_session_models::SubmissionTarget::OwnTurn { turn_id },
                     execution_descriptor: None,
                     redirected_from: None,
+                    steering_refusal: None,
                 },
             )
             .await

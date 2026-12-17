@@ -25003,6 +25003,7 @@ mod send_cli_tests {
                     target,
                     execution_descriptor: None,
                     redirected_from: None,
+                    steering_refusal: None,
                 },
                 status,
                 context_observation,

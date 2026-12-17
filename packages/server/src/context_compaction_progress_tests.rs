@@ -33,6 +33,7 @@ async fn producer_attributes_automatic_progress_and_never_rebinds_delayed_or_man
         agent_profile: None,
         execution: Some(TurnExecutionOptions::default()),
         selection: Some(SessionModelSelection::default()),
+        admitted_account: None,
     };
     *handle.current_turn.lock().await = Some(active.clone());
     let owner = compaction_trace_owner(&state, session.id).await;

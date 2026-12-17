@@ -124,6 +124,8 @@ mod session_notifications;
 mod session_operations;
 mod session_search_operations;
 mod settled_turn_observers;
+#[cfg(test)]
+mod steering_compatibility_tests;
 pub mod storage_maintenance;
 pub mod storage_maintenance_worker;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1062,44 +1064,140 @@ struct RuntimeCurrentTurn {
     /// None for operations which cannot accept conversational steering.
     execution: Option<TurnExecutionOptions>,
     selection: Option<SessionModelSelection>,
+    /// Account identity the turn was admitted with, before account routing resolved it.
+    admitted_account: Option<SteeringAccount>,
+}
+
+/// The account a selection asks for, independent of the routing that resolves it.
+///
+/// Routing state, materialized credentials, candidate order and the client's environment are
+/// resolution details: they change between connections and once a turn freezes its routing,
+/// without the request naming another account. Within an auth pool, routing chooses the
+/// profile; outside one, the profile is the account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SteeringAccount {
+    account_reference: Option<String>,
+    external_auth_binding: Option<String>,
+    auth_pool: Option<String>,
+    auth_profile: Option<String>,
+}
+
+impl SteeringAccount {
+    fn of(context: &bcode_model::ProviderRequestContext) -> Self {
+        Self {
+            account_reference: context.account_reference.clone(),
+            external_auth_binding: context.external_auth_binding.clone(),
+            auth_pool: context.auth_pool.clone(),
+            auth_profile: context
+                .auth_pool
+                .is_none()
+                .then(|| context.auth_profile.clone())
+                .flatten(),
+        }
+    }
 }
 
 impl RuntimeCurrentTurn {
+    /// Remember the account the turn was admitted with before routing freezes it.
+    fn record_admitted_selection(&mut self, selection: &SessionModelSelection) {
+        self.admitted_account = Some(SteeringAccount::of(&selection.provider_context));
+    }
+
+    #[cfg(test)]
     fn accepts_steering(
         &self,
         execution: &TurnExecutionOptions,
         selection: &SessionModelSelection,
     ) -> bool {
-        self.kind == RuntimeOperationKind::ModelTurn
-            && !self.cancel_state.is_cancelled()
-            && self.selection.as_ref().is_some_and(|active_selection| {
-                // Requested spelling is provenance; the selected model and provider context
-                // remain authoritative, including all reasoning and authentication settings.
-                let mut normalized_selection = selection.clone();
-                normalized_selection
-                    .requested_model_id
-                    .clone_from(&active_selection.requested_model_id);
-                // Frozen state records representation, not permission to change selection.
-                // Normalize only this marker; actual auth, candidates, routing and environment
-                // still participate in the full equality check. Never resolve accounts here.
-                normalized_selection.provider_context.account_routing_frozen =
-                    active_selection.provider_context.account_routing_frozen;
-                active_selection == &normalized_selection
-            })
-            && self.execution.as_ref().is_some_and(|active| {
-                // Selection has already gone through the ordinary turn-selection path.
-                // Normalize only its syntactic overrides, never the active turn policy.
-                let mut normalized = execution.clone();
-                normalized
-                    .provider_plugin_id
-                    .clone_from(&active.provider_plugin_id);
-                normalized.model_id.clone_from(&active.model_id);
-                normalized.reasoning.clone_from(&active.reasoning);
-                active == &normalized
-                    && active.correlation.is_none()
-                    && active.request_context_id.is_none()
-                    && active.structured_output.is_none()
-            })
+        self.steering_refusal(execution, selection).is_none()
+    }
+
+    /// Why input requesting `execution` and `selection` cannot steer this turn, if it cannot.
+    ///
+    /// Steering joins this turn and runs under its own selection and execution policy, so it
+    /// is refused only when it asks for something the turn does not honor: another provider,
+    /// model, reasoning, account or agent, a different permission or tool policy, or a turn of
+    /// its own. Resolution details of an equivalent selection never refuse it.
+    fn steering_refusal(
+        &self,
+        execution: &TurnExecutionOptions,
+        selection: &SessionModelSelection,
+    ) -> Option<bcode_session_models::SteeringRefusal> {
+        use bcode_session_models::SteeringRefusal;
+        if self.kind != RuntimeOperationKind::ModelTurn {
+            return Some(SteeringRefusal::TurnNotSteerable);
+        }
+        // Steering closes when the turn ends its last round.
+        let Some(active) = self
+            .execution
+            .as_ref()
+            .filter(|_| !self.cancel_state.is_cancelled())
+        else {
+            return Some(SteeringRefusal::TurnEnding);
+        };
+        if active.correlation.is_some()
+            || active.request_context_id.is_some()
+            || active.structured_output.is_some()
+        {
+            return Some(SteeringRefusal::TurnNotSteerable);
+        }
+        // A newer options representation may carry policy the running turn does not honor.
+        if execution.schema_version > active.schema_version
+            || execution.correlation.is_some()
+            || execution.request_context_id.is_some()
+            || execution.structured_output.is_some()
+            || !execution.skill_contexts.is_empty()
+            || !execution.historical_context.is_empty()
+        {
+            return Some(SteeringRefusal::OwnTurnRequired);
+        }
+        let Some(active_selection) = &self.selection else {
+            return Some(SteeringRefusal::TurnStarting);
+        };
+        // Execution overrides of provider, model and reasoning are already applied to the
+        // selection, which is compared below.
+        if (&selection.provider_plugin_id, &selection.model_id)
+            != (
+                &active_selection.provider_plugin_id,
+                &active_selection.model_id,
+            )
+        {
+            return Some(SteeringRefusal::DifferentModel);
+        }
+        let admitted = self
+            .admitted_account
+            .clone()
+            .unwrap_or_else(|| SteeringAccount::of(&active_selection.provider_context));
+        if SteeringAccount::of(&selection.provider_context) != admitted {
+            return Some(SteeringRefusal::DifferentAccount);
+        }
+        if (
+            &selection.thinking_level,
+            &selection.reasoning_effort,
+            &selection.reasoning_summary,
+        ) != (
+            &active_selection.thinking_level,
+            &active_selection.reasoning_effort,
+            &active_selection.reasoning_summary,
+        ) {
+            return Some(SteeringRefusal::DifferentReasoning);
+        }
+        if execution.agent_profile != active.agent_profile {
+            return Some(SteeringRefusal::DifferentAgent);
+        }
+        if execution.permission_mode != active.permission_mode
+            || execution.tools != active.tools
+            || execution.tool_allowlist != active.tool_allowlist
+            || execution.allow_user_questions != active.allow_user_questions
+            || execution.interaction_route != active.interaction_route
+            || !execution
+                .pre_approved_tools
+                .iter()
+                .all(|tool| active.pre_approved_tools.contains(tool))
+        {
+            return Some(SteeringRefusal::DifferentPermissions);
+        }
+        None
     }
 
     fn model_attempt_for_provider_turn(
@@ -12536,6 +12634,36 @@ fn submission_target(
     )
 }
 
+/// Record why newly accepted steering runs as a turn of its own.
+fn log_steering_refusal(
+    session_id: SessionId,
+    refusal: Option<bcode_session_models::SteeringRefusal>,
+) {
+    if let Some(refusal) = refusal {
+        tracing::info!(
+            %session_id,
+            ?refusal,
+            "requested steering accepted as a turn of its own"
+        );
+    }
+}
+
+/// Why requested steering cannot join the session's current work, if it cannot.
+fn steering_refusal(
+    current: Option<&RuntimeCurrentTurn>,
+    phase: SessionRuntimePhase,
+    execution: &TurnExecutionOptions,
+    selection: &SessionModelSelection,
+) -> Option<bcode_session_models::SteeringRefusal> {
+    match current {
+        None => Some(bcode_session_models::SteeringRefusal::NoRunningTurn),
+        Some(_) if phase == SessionRuntimePhase::FinishingTurn => {
+            Some(bcode_session_models::SteeringRefusal::TurnEnding)
+        }
+        Some(turn) => turn.steering_refusal(execution, selection),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_prompt_submission_inner(
     state: &Arc<ServerState>,
@@ -12580,14 +12708,28 @@ async fn enqueue_prompt_submission_inner(
         .await?;
     let phase = *handle.phase.lock().await;
     let current = handle.current_turn.lock().await;
+    let refusal = (placement == bcode_session_models::SubmissionPlacement::Steer)
+        .then(|| {
+            steering_refusal(
+                current.as_ref(),
+                phase,
+                &admission.execution,
+                &requested_selection,
+            )
+        })
+        .flatten();
     let steering_turn = current
         .as_ref()
-        .filter(|turn| {
-            placement == bcode_session_models::SubmissionPlacement::Steer
-                && phase != SessionRuntimePhase::FinishingTurn
-                && turn.accepts_steering(&admission.execution, &requested_selection)
-        })
+        .filter(|_| placement == bcode_session_models::SubmissionPlacement::Steer)
+        .filter(|_| refusal.is_none())
         .map(|turn| bcode_session_models::TurnId(turn.turn_id.clone()));
+    // A retry keeps the reason recorded with its original acceptance.
+    let steering_refusal = previous
+        .as_ref()
+        .map_or(refusal, |record| record.submission.steering_refusal);
+    if previous.is_none() {
+        log_steering_refusal(session_id, refusal);
+    }
     if require_active_turn
         && !strict_steering_target_available(placement, previous.as_ref(), steering_turn.as_ref())
     {
@@ -12607,6 +12749,7 @@ async fn enqueue_prompt_submission_inner(
                 target,
                 execution_descriptor: execution_descriptor.map(Box::new),
                 redirected_from: None,
+                steering_refusal,
             },
         )
         .await?;
@@ -14587,6 +14730,7 @@ async fn begin_current_turn(
         agent_profile: execution.agent_profile.clone(),
         execution: Some(execution),
         selection: None,
+        admitted_account: None,
         client_id,
         turn_id,
         cancel_state,
@@ -14889,6 +15033,7 @@ async fn process_restart_session_compaction_command(
         agent_profile: None,
         execution: None,
         selection: None,
+        admitted_account: None,
         client_id,
         turn_id: format!("{session_id}-manual-compact-{}", uuid::Uuid::new_v4()),
         cancel_state: Arc::clone(&cancel_state),
@@ -14937,6 +15082,7 @@ async fn process_compact_session_command(
         agent_profile: None,
         execution: None,
         selection: None,
+        admitted_account: None,
         client_id,
         turn_id: format!("{session_id}-manual-compact-{}", uuid::Uuid::new_v4()),
         cancel_state: Arc::clone(&cancel_state),
@@ -16626,6 +16772,7 @@ async fn process_rebuild_summary_command(
         agent_profile: None,
         execution: None,
         selection: None,
+        admitted_account: None,
         client_id,
         turn_id: format!(
             "{}-summary-rebuild-{}",
@@ -18088,6 +18235,7 @@ async fn prepare_model_turn_setup(
     };
     let _activity_change = command_context.queued_followups.change_guard();
     if let Some(turn) = command_context.current_turn.lock().await.as_mut() {
+        turn.record_admitted_selection(&selection);
         turn.selection = Some(selection.clone());
     }
     state.metrics.record_histogram_with_labels(
@@ -41032,6 +41180,7 @@ abi_version = 5
                     },
                     execution_descriptor: execution_descriptor.map(Box::new),
                     redirected_from: None,
+                    steering_refusal: None,
                 },
             )
             .await
@@ -41647,6 +41796,7 @@ library = "test"
             agent_profile: None,
             execution: Some(TurnExecutionOptions::default()),
             selection: None,
+            admitted_account: None,
         })));
         let (followup_commands, mut followups) = mpsc::channel(1);
         let (steering_commands, mut steering) = mpsc::channel(1);
@@ -41764,6 +41914,7 @@ library = "test"
                 agent_profile: None,
                 execution: Some(TurnExecutionOptions::default()),
                 selection: None,
+                admitted_account: None,
             }))),
         };
         state
@@ -41895,6 +42046,7 @@ library = "test"
                     agent_profile: None,
                     execution: Some(TurnExecutionOptions::default()),
                     selection: None,
+                    admitted_account: None,
                 }))),
             },
         );
@@ -42079,6 +42231,7 @@ library = "test"
                 agent_profile: None,
                 execution: Some(TurnExecutionOptions::default()),
                 selection: None,
+                admitted_account: None,
             },
             None,
         );
@@ -44165,6 +44318,7 @@ library = "test"
                         target: bcode_session_models::SubmissionTarget::OwnTurn { turn_id },
                         execution_descriptor: None,
                         redirected_from: None,
+                        steering_refusal: None,
                     },
                 )
                 .await
@@ -56108,7 +56262,7 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[test]
-    fn steering_normalizes_only_frozen_routing_representation() {
+    fn steering_ignores_routing_resolution_but_not_account_identity() {
         let execution = TurnExecutionOptions::default();
         for active_frozen in [false, true] {
             let mut selection = SessionModelSelection::default();
@@ -56123,6 +56277,7 @@ library = "libbcode_shell_plugin.dylib"
                 agent_profile: None,
                 execution: Some(execution.clone()),
                 selection: Some(selection.clone()),
+                admitted_account: None,
             };
             let mut requested = selection.clone();
             requested.provider_context.account_routing_frozen = !active_frozen;
@@ -56132,33 +56287,44 @@ library = "libbcode_shell_plugin.dylib"
                 requested.provider_context.account_routing_frozen,
                 !active_frozen
             );
-            let mut changes = Vec::new();
-            let mut context = requested.provider_context.clone();
-            context.auth = Some(bcode_model::ProviderAuthContext::default());
-            changes.push(context);
-            let mut context = requested.provider_context.clone();
-            context.auth_profile = Some("different-profile".into());
-            changes.push(context);
-            let mut context = requested.provider_context.clone();
-            context
-                .auth_candidates
-                .push(bcode_model::ProviderAuthCandidate::default());
-            changes.push(context);
-            let mut context = requested.provider_context.clone();
-            context.auth_pool = Some("different-pool".into());
-            changes.push(context);
-            let mut context = requested.provider_context.clone();
-            context.auth_pool_routing.strategy = Some("different-strategy".into());
-            changes.push(context);
-            let mut context = requested.provider_context.clone();
-            context.env.insert("DIFFERENT_ENV".into(), "fixture".into());
-            changes.push(context);
-            for provider_context in changes {
-                let incompatible_selection = SessionModelSelection {
-                    provider_context,
+            let resolved = |change: fn(&mut bcode_model::ProviderRequestContext)| {
+                let mut context = requested.provider_context.clone();
+                change(&mut context);
+                SessionModelSelection {
+                    provider_context: context,
                     ..requested.clone()
-                };
-                assert!(!turn.accepts_steering(&execution, &incompatible_selection));
+                }
+            };
+            // Resolution details of the same account request: materialized credentials,
+            // candidates, routing strategy and reason, and the client's environment.
+            let resolution_details: [fn(&mut bcode_model::ProviderRequestContext); 5] = [
+                |context| context.auth = Some(bcode_model::ProviderAuthContext::default()),
+                |context| {
+                    context
+                        .auth_candidates
+                        .push(bcode_model::ProviderAuthCandidate::default());
+                },
+                |context| context.auth_pool_routing.strategy = Some("different-strategy".into()),
+                |context| context.auth_pool_selection_reason = Some("strategy".into()),
+                |context| {
+                    context.env.insert("DIFFERENT_ENV".into(), "fixture".into());
+                },
+            ];
+            for change in resolution_details {
+                assert_eq!(turn.steering_refusal(&execution, &resolved(change)), None);
+            }
+            // A different account, pool or external connection is a different request.
+            let account_changes: [fn(&mut bcode_model::ProviderRequestContext); 4] = [
+                |context| context.auth_profile = Some("different-profile".into()),
+                |context| context.auth_pool = Some("different-pool".into()),
+                |context| context.account_reference = Some("exact-account".into()),
+                |context| context.external_auth_binding = Some("connection".into()),
+            ];
+            for change in account_changes {
+                assert_eq!(
+                    turn.steering_refusal(&execution, &resolved(change)),
+                    Some(bcode_session_models::SteeringRefusal::DifferentAccount)
+                );
             }
             let changed_execution = TurnExecutionOptions {
                 permission_mode: bcode_session_models::TurnPermissionMode::Bypass,
@@ -56181,6 +56347,7 @@ library = "libbcode_shell_plugin.dylib"
             agent_profile: None,
             execution: Some(execution.clone()),
             selection: Some(SessionModelSelection::default()),
+            admitted_account: None,
         };
         let selection = SessionModelSelection::default();
         assert!(turn.accepts_steering(&execution, &selection));
@@ -56593,6 +56760,7 @@ library = "libbcode_shell_plugin.dylib"
                             turn_id: bcode_session_models::TurnId("durable-target".into()),
                         },
                         redirected_from: None,
+                        steering_refusal: None,
                     },
                 )
                 .await
@@ -56666,6 +56834,7 @@ library = "libbcode_shell_plugin.dylib"
                     },
                     execution_descriptor: Some(Box::new(descriptor.clone())),
                     redirected_from: None,
+                    steering_refusal: None,
                 },
             )
             .await
@@ -58352,6 +58521,7 @@ library = "libbcode_shell_plugin.dylib"
                     agent_profile: Some("build".into()),
                     execution: None,
                     selection: None,
+                    admitted_account: None,
                 }))),
             },
         );

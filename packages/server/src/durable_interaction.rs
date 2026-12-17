@@ -2069,6 +2069,7 @@ mod tests {
                 agent_profile: None,
                 execution: None,
                 selection: None,
+                admitted_account: None,
             })));
         let guard = InteractionCommitGuard {
             turn: Some(std::sync::Arc::clone(&current).lock_owned().await),

@@ -427,6 +427,7 @@ mod tests {
                 },
                 execution_descriptor: None,
                 redirected_from: None,
+                steering_refusal: None,
             },
         }
     }
