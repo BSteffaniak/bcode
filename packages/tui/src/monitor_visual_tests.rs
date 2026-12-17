@@ -86,6 +86,140 @@ fn styles(app: &BmuxApp) -> MonitorStyles {
     }
 }
 
+const CHILDREN: u16 = 27;
+
+fn settled_monitor() -> (BmuxApp, Vec<SessionSummary>) {
+    use bcode_session_models::{SessionActivity, SessionActivityPage, SessionChildPage};
+
+    let root = SessionId(Uuid::from_u128(1));
+    let mut app = BmuxApp::new_with_history(Some(root), &[], &[]);
+    disable_theme_transition(&mut app);
+    let keymap = crate::keymap::BmuxKeyMap::from_config(&bcode_config::BcodeConfig::default().tui);
+    app.set_effective_keymap(keymap.shared_registry());
+    let children: Vec<_> = (1..=CHILDREN)
+        .map(|n| {
+            let mut child = session_summary(SessionId(Uuid::from_u128(u128::from(n) + 1)));
+            child.parent_id = Some(root);
+            child.name = Some(format!("Worker {n:02}"));
+            child.explicit_name.clone_from(&child.name);
+            child
+        })
+        .collect();
+    app.apply_monitor_children(
+        root,
+        &SessionChildPage {
+            children: children.clone(),
+            next_after: None,
+            complete: true,
+            issues: vec![],
+        },
+    );
+    app.apply_child_activity(Ok(SessionActivityPage {
+        own: SessionActivity {
+            session_id: root,
+            parent_id: None,
+            states: vec![State::Idle],
+            evidence: None,
+        },
+        descendants: children
+            .iter()
+            .map(|child| SessionActivity {
+                session_id: child.id,
+                parent_id: Some(root),
+                states: vec![State::Settled],
+                evidence: None,
+            })
+            .collect(),
+        next_after: None,
+        coverage: SessionActivityCoverage::Complete,
+        observed_at_ms: crate::time_format::unix_time_millis(std::time::SystemTime::now()),
+        issues: vec![],
+    }));
+    app.open_child_panel();
+    (app, children)
+}
+
+fn painted_thumb(buffer: &Buffer, panel: Rect, visible: u16) -> u16 {
+    // Inspect the painted column, not a second scrollbar constructed from expected state.
+    let symbol = |x, y| buffer.get(Point::new(x, y)).unwrap().symbol.as_str();
+    let rows = panel.y..panel.bottom();
+    let is_thumb = |x, y| matches!(symbol(x, y), "┃" | "█");
+    let x = (panel.x..panel.right())
+        .find(|&x| rows.clone().any(|y| is_thumb(x, y)))
+        .expect("overflowing monitor has a visible thumb");
+    let track: Vec<_> = rows
+        .filter(|&y| is_thumb(x, y) || symbol(x, y) == "│")
+        .collect();
+    let thumb: Vec<_> = track.iter().copied().filter(|&y| is_thumb(x, y)).collect();
+    let length = u16::try_from(thumb.len()).unwrap();
+    let extent = u16::try_from(track.len()).unwrap();
+    assert_eq!(thumb.last().unwrap() - thumb[0] + 1, length);
+    assert!(length < extent);
+    // Allow a cell for rounding and the activity group heading.
+    assert!(
+        length.abs_diff(extent * visible / CHILDREN) <= 1,
+        "{length}/{extent} for {visible} visible children"
+    );
+    thumb[0]
+}
+
+#[test]
+fn settled_children_scroll_through_the_rendered_monitor() {
+    for height in [24, 40] {
+        let (mut app, children) = settled_monitor();
+        let mut previous = None;
+        for (index, selected) in children.iter().enumerate() {
+            if index > 0 {
+                app.move_monitor_selection(true);
+            }
+            if index != 0 && index != children.len() / 2 && index != children.len() - 1 {
+                continue;
+            }
+            assert_eq!(app.selected_monitor_session(), Some(selected.id));
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 140, height));
+            let mut frame = Frame::new(&mut buffer);
+            render::render(&mut app, &mut PaintCx::new(&mut frame));
+            let text = rendered_text(frame.buffer());
+            println!("\n140×{height} · child {}/{CHILDREN}\n{text}", index + 1);
+            assert!(!text.contains("Unverified"));
+            assert!(!text.to_ascii_lowercase().contains("unbound"));
+            let regions = frame.hits().regions();
+            let panel = regions
+                .iter()
+                .find(|r| r.id.as_str() == "child-monitor-panel")
+                .unwrap()
+                .area;
+            let mut visible = BTreeMap::new();
+            for region in regions {
+                let Some(MonitorAction::Select(id)) = MonitorAction::from_key(region.id.as_str())
+                else {
+                    continue;
+                };
+                let rect = region.area;
+                assert!(!rect.is_empty());
+                assert_eq!(rect.intersection(panel), rect);
+                let point = Point::new(rect.x + rect.width / 2, rect.y);
+                assert_eq!(frame.hits().hit_test(point).unwrap().id(), &region.id);
+                let child = children.iter().find(|child| child.id == id).unwrap();
+                let line = frame.buffer().row_symbols(rect.y).unwrap();
+                assert!(
+                    line.contains(child.display_title()) && line.contains("Settled"),
+                    "{line}"
+                );
+                assert!(visible.insert(id, rect.y).is_none());
+            }
+            assert!(visible.contains_key(&selected.id));
+            assert!(visible.len() > 8, "only {} visible children", visible.len());
+            let top = painted_thumb(frame.buffer(), panel, u16::try_from(visible.len()).unwrap());
+            assert!(
+                previous.is_none_or(|old| old < top),
+                "thumb did not advance: {previous:?} → {top}"
+            );
+            previous = Some(top);
+        }
+    }
+}
+
 #[test]
 fn monitor_visual_resize_round_trip() {
     let (presentation, context) = fixture();
