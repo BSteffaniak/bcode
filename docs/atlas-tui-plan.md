@@ -687,7 +687,14 @@ The band renderers live in `bands/` and are reached through one dispatch point,
   * Alt+0 fits everything.
   * Alt+Enter flies to the selection and snaps it.
   * Esc zooms to the parent.
-  * `/` or Alt+/ searches.
+  * `/` or Alt+/ searches. Search matches loaded sessions at once and asks the daemon's
+    catalog (`SessionCatalogQuery::text`, title or working directory, one bounded page per
+    query, stale answers dropped) for any other session. Each hit shows its ancestry. Flying
+    to an unloaded hit looks its ancestors up one `session_summary` at a time along
+    `parent_id` (at most 16 levels, 8 lookups in flight, 512 kept), stopping at the first
+    loaded one. It then adds them and the hit as directly read summaries
+    (`WorldUpdate::Known`, outermost first), which leaves catalog and child paging alone,
+    and flies there once the hit is laid out. Nothing in the daemon changes.
   * Alt+V opens the view settings.
   * Alt+C copies the selected transcript text, else the composer's selection.
   * Ctrl+D quits.

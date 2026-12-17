@@ -26,6 +26,8 @@ pub struct SearchHit {
     pub title: String,
     /// Its working directory.
     pub detail: String,
+    /// Its ancestors' titles, outermost first (`…` first while more are being looked up).
+    pub ancestry: Vec<String>,
     /// When it last changed (sort key, newest first).
     pub updated: u64,
 }
@@ -38,6 +40,12 @@ pub struct Search {
     pub cursor: usize,
     /// Matching sessions, newest first.
     pub hits: Vec<SearchHit>,
+    /// What the daemon's catalog answered for the query (any session, loaded or not).
+    pub found: Vec<bcode_session_models::SessionSummary>,
+    /// Whether the daemon is still searching for the query.
+    pub searching: bool,
+    /// Why the daemon's search failed, when it did (loaded sessions are still searched).
+    pub error: Option<String>,
 }
 
 impl Search {
@@ -383,11 +391,17 @@ impl Overlay {
                     Span::styled(search.query.clone(), theme.text),
                     Span::styled("▏", theme.prompt),
                 ])];
-                if search.hits.is_empty() {
-                    lines.push(Line::from_spans(vec![Span::styled(
-                        "no matching sessions",
-                        theme.muted,
-                    )]));
+                let status = if search.searching {
+                    Some("searching every session…".to_owned())
+                } else if let Some(error) = &search.error {
+                    Some(format!("only loaded sessions searched: {error}"))
+                } else if search.hits.is_empty() {
+                    Some("no matching sessions".to_owned())
+                } else {
+                    None
+                };
+                if let Some(status) = status {
+                    lines.push(Line::from_spans(vec![Span::styled(status, theme.muted)]));
                 }
                 for (index, hit) in search.hits.iter().enumerate() {
                     let style = if index == search.cursor {
@@ -395,10 +409,15 @@ impl Overlay {
                     } else {
                         theme.text
                     };
-                    lines.push(Line::from_spans(vec![
-                        Span::styled(hit.title.clone(), style),
-                        Span::styled(format!("  {}", hit.detail), theme.muted),
-                    ]));
+                    let mut spans = vec![Span::styled(hit.title.clone(), style)];
+                    if !hit.ancestry.is_empty() {
+                        spans.push(Span::styled(
+                            format!("  in {}", hit.ancestry.join(" › ")),
+                            theme.prompt,
+                        ));
+                    }
+                    spans.push(Span::styled(format!("  {}", hit.detail), theme.muted));
+                    lines.push(Line::from_spans(spans));
                 }
                 ("Fly to a session · Enter flies · Esc closes", lines)
             }

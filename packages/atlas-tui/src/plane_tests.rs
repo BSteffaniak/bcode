@@ -390,6 +390,81 @@ fn search_flies_to_a_session() {
 }
 
 #[test]
+fn search_finds_unloaded_sessions_and_resolves_their_ancestry_to_fly_there() {
+    const DEEP: u128 = 50;
+    const MIDDLE: u128 = 51;
+    let mut atlas = nested();
+    let at = settle(&mut atlas, AREA, now());
+    let _ = atlas.handle_event(&key(KeyCode::Char('/')), at);
+    for character in "session 50".chars() {
+        let _ = atlas.handle_event(&key(KeyCode::Char(character)), at);
+    }
+    // Every keystroke asks the daemon's catalog; only the latest answer counts.
+    let (serial, text) = atlas
+        .host()
+        .searches
+        .borrow()
+        .last()
+        .cloned()
+        .expect("searched");
+    assert_eq!(text, "session 50");
+    let _ = atlas.handle_message(AppMessage::SearchResults {
+        serial: serial - 1,
+        result: Ok(vec![summary(id(OTHER), None, 4)]),
+    });
+    let _ = atlas.handle_message(AppMessage::SearchResults {
+        serial,
+        result: Ok(vec![summary(id(DEEP), Some(id(MIDDLE)), 50)]),
+    });
+    // The hit's unknown parent is looked up; meanwhile its ancestry shows it is pending.
+    assert_eq!(atlas.host().resolves.borrow().as_slice(), &[id(MIDDLE)]);
+    let rows = paint(&mut atlas, AREA).join("\n");
+    assert!(rows.contains("session 50  in …"), "{rows}");
+    assert!(!rows.contains("session 4 "), "a stale answer is ignored: {rows}");
+    // Enter before the ancestry is known: the flight waits for it.
+    let _ = atlas.handle_event(&key(KeyCode::Enter), at);
+    assert!(atlas.world().graph.session(id(DEEP)).is_none(), "nothing added yet");
+    let _ = atlas.handle_message(AppMessage::Resolved {
+        session: id(MIDDLE),
+        result: Ok(Box::new(summary(id(MIDDLE), Some(id(ROOT)), 51))),
+    });
+    assert_eq!(
+        atlas.host().resolves.borrow().len(),
+        1,
+        "the walk stops at a loaded ancestor"
+    );
+    let _ = settle(&mut atlas, AREA, at);
+    assert_eq!(atlas.snapped(), Some(&node(DEEP)));
+    assert!(fills(&atlas, DEEP, AREA));
+    let middle = atlas.stack().frame(frame_of(&atlas, DEEP)).and_then(|f| f.parent);
+    assert_eq!(middle, Some(frame_of(&atlas, MIDDLE)), "nested under its parent");
+}
+
+#[test]
+fn search_shows_the_ancestry_of_its_hits() {
+    let mut atlas = nested();
+    let at = settle(&mut atlas, AREA, now());
+    let _ = atlas.handle_event(&key(KeyCode::Char('/')), at);
+    for character in "session 3".chars() {
+        let _ = atlas.handle_event(&key(KeyCode::Char(character)), at);
+    }
+    let rows = paint(&mut atlas, AREA).join("\n");
+    assert!(
+        rows.contains("session 3  in session 1 › session 2"),
+        "{rows}"
+    );
+    // A failed daemon search keeps the loaded sessions searchable and says so.
+    let serial = atlas.host().searches.borrow().last().expect("searched").0;
+    let _ = atlas.handle_message(AppMessage::SearchResults {
+        serial,
+        result: Err("daemon unavailable".to_owned()),
+    });
+    let rows = paint(&mut atlas, AREA).join("\n");
+    assert!(rows.contains("only loaded sessions searched"), "{rows}");
+    assert!(rows.contains("session 3  in session 1"), "{rows}");
+}
+
+#[test]
 fn a_slash_in_a_draft_is_typed_not_a_search() {
     let mut atlas = nested();
     let at = settle(&mut atlas, AREA, now());

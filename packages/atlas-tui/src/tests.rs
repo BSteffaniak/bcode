@@ -45,6 +45,8 @@ pub struct RecordingHost {
     pub submitted: RefCell<Vec<Command>>,
     pub visuals: RefCell<Vec<crate::visuals::VisualRequest>>,
     pub copied: RefCell<Vec<String>>,
+    pub searches: RefCell<Vec<(u64, String)>>,
+    pub resolves: RefCell<Vec<SessionId>>,
 }
 
 impl Host for RecordingHost {
@@ -76,6 +78,20 @@ impl Host for RecordingHost {
 
     fn copy(&self, text: String) {
         self.copied.borrow_mut().push(text);
+    }
+
+    fn search_sessions(
+        &self,
+        serial: u64,
+        _scope: bcode_session_models::SessionDiscoveryScope,
+        text: String,
+        _limit: usize,
+    ) {
+        self.searches.borrow_mut().push((serial, text));
+    }
+
+    fn resolve_session(&self, session: SessionId) {
+        self.resolves.borrow_mut().push(session);
     }
 }
 

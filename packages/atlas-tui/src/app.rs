@@ -33,7 +33,7 @@ use bcode_atlas_models::{
 };
 use bcode_plugin_models::notification::PluginNotificationSnapshot;
 use bcode_plugin_models::tui_visual::SerializedTuiRow;
-use bcode_session_models::{SessionId, SessionSummary};
+use bcode_session_models::{SessionDiscoveryScope, SessionId, SessionSummary};
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::blend::CellBlend;
 use bmux_tui::component::{Component, Constraints, EventCx, LayoutCx};
@@ -86,6 +86,19 @@ pub trait Host {
     fn render_visual(&self, request: VisualRequest);
     /// Put `text` on the clipboard.
     fn copy(&self, text: String);
+    /// Search every session of the discovery `scope` for `text` (title or working
+    /// directory), at most `limit` rows; the answer comes back as
+    /// [`AppMessage::SearchResults`] with `serial`.
+    fn search_sessions(
+        &self,
+        serial: u64,
+        scope: SessionDiscoveryScope,
+        text: String,
+        limit: usize,
+    );
+    /// Read `session`'s summary (a bounded, read-only lookup); the answer comes back as
+    /// [`AppMessage::Resolved`].
+    fn resolve_session(&self, session: SessionId);
 }
 
 /// What the client runtime reports to the application.
@@ -115,6 +128,20 @@ pub enum AppMessage {
     PluginNotifications(Box<PluginNotificationSnapshot>),
     /// The plugin notification subscription ended; the next snapshot resynchronizes.
     PluginNotificationsLost,
+    /// A session search answered.
+    SearchResults {
+        /// The search it answers ([`Host::search_sessions`]).
+        serial: u64,
+        /// Matching sessions, or why the search failed.
+        result: Result<Vec<SessionSummary>, String>,
+    },
+    /// A session summary lookup answered.
+    Resolved {
+        /// The session looked up.
+        session: SessionId,
+        /// Its summary, or why it could not be read.
+        result: Result<Box<SessionSummary>, String>,
+    },
     /// A plugin node's visual adapter answered.
     Visual {
         /// The node.
@@ -525,6 +552,14 @@ pub struct Atlas<H> {
     viewport: Rect,
     state_path: Option<PathBuf>,
     fitted_zone: bool,
+    /// The serial of the latest session search sent to the daemon.
+    search_serial: u64,
+    /// Sessions looked up for search (results and their ancestors), bounded.
+    lookups: BTreeMap<SessionId, Lookup>,
+    /// The search hit to fly to once its ancestors are known.
+    awaiting: Option<SessionId>,
+    /// A node to fly to (and snap) once it is laid out.
+    pending_fly: Option<NodeId>,
     /// What Esc at the top framed, re-aimed as layout and viewport change until the camera is
     /// moved some other way.
     framing: Option<Framing>,
@@ -544,6 +579,25 @@ pub struct Atlas<H> {
     /// The press a selection gesture armed, replayed as an ordinary click when it stays one.
     armed: Option<MouseEvent>,
     timings: FrameTimings,
+}
+
+/// Rows a daemon session search asks for.
+pub const SEARCH_LIMIT: usize = 24;
+/// Search hits listed.
+const SHOWN_HITS: usize = 12;
+/// Ancestors walked above a search hit at most.
+const MAX_ANCESTRY: usize = 16;
+/// Session lookups kept for search at most.
+const MAX_LOOKUPS: usize = 512;
+/// Session lookups in flight at most.
+const MAX_RESOLVING: usize = 8;
+
+/// A session summary looked up for search.
+#[derive(Debug, Clone, PartialEq)]
+enum Lookup {
+    Pending,
+    Found(Box<SessionSummary>),
+    Failed,
 }
 
 /// What an Esc at the top frames.
@@ -638,6 +692,10 @@ impl<H: Host> Atlas<H> {
             state_path: None,
             fitted_zone: false,
             framing: None,
+            search_serial: 0,
+            lookups: BTreeMap::new(),
+            awaiting: None,
+            pending_fly: None,
             notice: None,
             visuals: Visuals::new(),
             shown: BTreeMap::new(),
@@ -877,6 +935,14 @@ impl<H: Host> Atlas<H> {
                     self.snap.forget(frame);
                 }
             }
+        }
+        if let Some(node) = self.pending_fly.clone()
+            && let Some(id) = self.world.ids.get(&node)
+            && self.stack.frame(FrameId(id)).is_some()
+            && viewport.width > 0
+        {
+            self.pending_fly = None;
+            let _ = self.snap_to(&node);
         }
         if let Some(node) = self.pending_snap.clone()
             && let Some(id) = self.world.ids.get(&node)
@@ -2660,11 +2726,12 @@ impl<H: Host> Atlas<H> {
                     let hit = search.hits.get(search.cursor).map(|hit| hit.node.clone());
                     self.overlay = None;
                     if let Some(node) = hit {
-                        return self.snap_to(&node);
+                        return self.fly_to_hit(&node);
                     }
                 }
                 _ => {
                     if search.edit(event) {
+                        self.search_daemon();
                         self.refresh_search();
                     }
                 }
@@ -2692,12 +2759,123 @@ impl<H: Host> Atlas<H> {
         Outcome::REDRAW
     }
 
-    fn refresh_search(&mut self) {
+    /// Ask the daemon's catalog for every session matching the search query (a bounded,
+    /// read-only page); loaded sessions are matched locally meanwhile.
+    fn search_daemon(&mut self) {
         let Some(Overlay::Search(search)) = self.overlay.as_mut() else {
             return;
         };
+        let text = search.query().trim().to_owned();
+        self.search_serial += 1;
+        search.error = None;
+        search.searching = !text.is_empty();
+        if text.is_empty() {
+            search.found.clear();
+            return;
+        }
+        let scope = self.world.coordinator.config().scope.clone();
+        self.host
+            .search_sessions(self.search_serial, scope, text, SEARCH_LIMIT);
+    }
+
+    /// The summary of `session` the plane or a search lookup knows.
+    fn known_summary(&self, session: SessionId) -> Option<&SessionSummary> {
+        self.world
+            .graph
+            .session(session)
+            .map(|node| &node.summary)
+            .or_else(|| match self.lookups.get(&session) {
+                Some(Lookup::Found(summary)) => Some(summary),
+                _ => None,
+            })
+    }
+
+    /// `session`'s known ancestors, nearest first (at most [`MAX_ANCESTRY`]), and the first
+    /// ancestor that is not known yet.
+    fn ancestors(&self, session: SessionId) -> (Vec<&SessionSummary>, Option<SessionId>) {
+        let mut chain: Vec<&SessionSummary> = Vec::new();
+        let mut next = self
+            .known_summary(session)
+            .and_then(|summary| summary.parent_id);
+        while let Some(parent) = next {
+            if chain.len() == MAX_ANCESTRY || chain.iter().any(|known| known.id == parent) {
+                break;
+            }
+            let Some(summary) = self.known_summary(parent) else {
+                return (chain, Some(parent));
+            };
+            chain.push(summary);
+            next = summary.parent_id;
+        }
+        (chain, None)
+    }
+
+    /// Look `session` up unless it is known, already asked for, failed, or too many lookups
+    /// run.
+    fn resolve(&mut self, session: SessionId) {
+        if self.known_summary(session).is_some() || self.lookups.contains_key(&session) {
+            return;
+        }
+        let pending = self
+            .lookups
+            .values()
+            .filter(|lookup| matches!(lookup, Lookup::Pending))
+            .count();
+        if pending >= MAX_RESOLVING {
+            return;
+        }
+        if self.lookups.len() >= MAX_LOOKUPS {
+            self.lookups
+                .retain(|_, lookup| matches!(lookup, Lookup::Pending));
+        }
+        self.lookups.insert(session, Lookup::Pending);
+        self.host.resolve_session(session);
+    }
+
+    fn search_hit(&self, summary: &SessionSummary) -> SearchHit {
+        let title = summary
+            .title()
+            .map_or_else(|| short_id(&summary.id.to_string()), str::to_owned);
+        let (chain, missing) = self.ancestors(summary.id);
+        let mut ancestry: Vec<String> = chain
+            .iter()
+            .rev()
+            .map(|ancestor| {
+                ancestor
+                    .title()
+                    .map_or_else(|| short_id(&ancestor.id.to_string()), str::to_owned)
+            })
+            .collect();
+        if missing.is_some() {
+            ancestry.insert(0, "…".to_owned());
+        }
+        SearchHit {
+            node: NodeId::Session(summary.id),
+            title,
+            detail: summary.working_directory.display().to_string(),
+            ancestry,
+            updated: summary.updated_at_ms,
+        }
+    }
+
+    /// Rebuild the search hits: loaded sessions matching the query, and whatever the daemon
+    /// found, newest first, each with its ancestry (looked up as needed).
+    fn refresh_search(&mut self) {
+        let Some(Overlay::Search(search)) = self.overlay.as_ref() else {
+            return;
+        };
         let query = search.query().to_lowercase();
-        let mut hits: Vec<SearchHit> = self
+        let matches = |summary: &SessionSummary| {
+            let title = summary.title().unwrap_or_default();
+            let haystack = format!(
+                "{title} {} {}",
+                summary.working_directory.display(),
+                summary.id
+            )
+            .to_lowercase();
+            query.is_empty() || haystack.contains(&query)
+        };
+        let mut found: BTreeMap<SessionId, &SessionSummary> = self
             .world
             .graph
             .sessions()
@@ -2707,25 +2885,122 @@ impl<H: Host> Atlas<H> {
                     .nodes
                     .contains_key(&NodeId::Session(node.id()))
             })
-            .filter_map(|node| {
-                let title = node
-                    .summary
-                    .title()
-                    .map_or_else(|| short_id(&node.id().to_string()), str::to_owned);
-                let directory = node.summary.working_directory.display().to_string();
-                let haystack = format!("{title} {directory} {}", node.id()).to_lowercase();
-                (query.is_empty() || haystack.contains(&query)).then(|| SearchHit {
-                    node: NodeId::Session(node.id()),
-                    title,
-                    detail: directory,
-                    updated: node.summary.updated_at_ms,
-                })
-            })
+            .map(|node| &node.summary)
+            .filter(|summary| matches(summary))
+            .map(|summary| (summary.id, summary))
             .collect();
-        hits.sort_by_key(|hit| std::cmp::Reverse(hit.updated));
-        hits.truncate(12);
-        search.cursor = search.cursor.min(hits.len().saturating_sub(1));
-        search.hits = hits;
+        for summary in &search.found {
+            if matches(summary) {
+                found.entry(summary.id).or_insert(summary);
+            }
+        }
+        let mut summaries: Vec<&SessionSummary> = found.into_values().collect();
+        summaries.sort_by_key(|summary| (std::cmp::Reverse(summary.updated_at_ms), summary.id));
+        summaries.truncate(SHOWN_HITS);
+        let hits: Vec<SearchHit> = summaries
+            .iter()
+            .map(|summary| self.search_hit(summary))
+            .collect();
+        let missing: Vec<SessionId> = summaries
+            .iter()
+            .filter_map(|summary| self.ancestors(summary.id).1)
+            .collect();
+        for session in missing {
+            self.resolve(session);
+        }
+        if let Some(Overlay::Search(search)) = self.overlay.as_mut() {
+            search.cursor = search.cursor.min(hits.len().saturating_sub(1));
+            search.hits = hits;
+        }
+    }
+
+    /// Fly to a search hit: at once when it is laid out; otherwise once its ancestors are
+    /// known, by adding them (outermost first) and it to the plane as directly read
+    /// summaries, which leaves catalog and child paging alone.
+    fn fly_to_hit(&mut self, node: &NodeId) -> Outcome {
+        if self.world.layout.nodes.contains_key(node) {
+            return self.snap_to(node);
+        }
+        let NodeId::Session(session) = node else {
+            return Outcome::default();
+        };
+        let session = *session;
+        let Some(target) = self.known_summary(session).cloned() else {
+            self.notice = Some("that session is no longer known".to_owned());
+            return Outcome::REDRAW;
+        };
+        let (chain, missing) = self.ancestors(session);
+        if let Some(missing) = missing {
+            if matches!(self.lookups.get(&missing), Some(Lookup::Failed)) {
+                self.awaiting = None;
+                self.notice = Some("could not read that session's parent".to_owned());
+                return Outcome::REDRAW;
+            }
+            self.awaiting = Some(session);
+            self.resolve(missing);
+            return Outcome::REDRAW;
+        }
+        let ancestors: Vec<SessionSummary> = chain
+            .iter()
+            .rev()
+            .filter(|summary| self.world.graph.session(summary.id).is_none())
+            .map(|summary| (*summary).clone())
+            .collect();
+        self.awaiting = None;
+        for summary in ancestors.into_iter().chain(std::iter::once(target)) {
+            self.world.apply(WorldUpdate::Known(Box::new(summary)));
+        }
+        self.selected = Some(node.clone());
+        self.pending_fly = Some(node.clone());
+        Outcome::REDRAW
+    }
+
+    fn search_answered(&mut self, serial: u64, result: Result<Vec<SessionSummary>, String>) {
+        if serial != self.search_serial {
+            return;
+        }
+        let Some(Overlay::Search(search)) = self.overlay.as_mut() else {
+            return;
+        };
+        search.searching = false;
+        match result {
+            Ok(mut summaries) => {
+                summaries.truncate(SEARCH_LIMIT);
+                search.found.clone_from(&summaries);
+                search.error = None;
+                if self.lookups.len() + summaries.len() > MAX_LOOKUPS {
+                    self.lookups
+                        .retain(|_, lookup| matches!(lookup, Lookup::Pending));
+                }
+                for summary in summaries {
+                    self.lookups
+                        .insert(summary.id, Lookup::Found(Box::new(summary)));
+                }
+            }
+            Err(error) => {
+                search.found.clear();
+                search.error = Some(error);
+            }
+        }
+        self.refresh_search();
+    }
+
+    fn resolved(&mut self, session: SessionId, result: Result<Box<SessionSummary>, String>) {
+        if !self.lookups.contains_key(&session) {
+            return;
+        }
+        let lookup = result.map_or(Lookup::Failed, |summary| {
+            if summary.id == session {
+                Lookup::Found(summary)
+            } else {
+                Lookup::Failed
+            }
+        });
+        self.lookups.insert(session, lookup);
+        self.refresh_search();
+        if let Some(target) = self.awaiting {
+            let _ = self.fly_to_hit(&NodeId::Session(target));
+        }
     }
 
     fn apply_setting(&mut self, setting: Setting, forward: bool) {
@@ -2757,6 +3032,14 @@ impl<H: Host> Atlas<H> {
                 let effects = self.feed_update(panel, update);
                 let outcome = self.run_effects(panel, effects, true);
                 self.after_input(outcome)
+            }
+            AppMessage::SearchResults { serial, result } => {
+                self.search_answered(serial, result);
+                Outcome::REDRAW
+            }
+            AppMessage::Resolved { session, result } => {
+                self.resolved(session, result);
+                Outcome::REDRAW
             }
             AppMessage::Settled {
                 panel,

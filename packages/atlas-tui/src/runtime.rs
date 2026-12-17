@@ -25,8 +25,9 @@ use bcode_plugin_models::tui_visual::{
     OP_RENDER_TUI_VISUAL, RenderTuiVisualRequest, SerializedTuiRow, TUI_VISUAL_ADAPTER_INTERFACE_ID,
 };
 use bcode_session_models::{
-    MAX_HOSTED_OBSERVATION_UPDATES, SESSION_OBSERVATION_SCHEMA_VERSION, SessionId,
-    SessionObservationRequest, SessionSubscriptionBudgets, SessionSubscriptionTier, SessionSummary,
+    MAX_HOSTED_OBSERVATION_UPDATES, SESSION_OBSERVATION_SCHEMA_VERSION, SessionCatalogQuery,
+    SessionDiscoveryScope, SessionId, SessionObservationRequest, SessionSubscriptionBudgets,
+    SessionSubscriptionTier, SessionSummary,
 };
 use bcode_session_view::execute_session_view_action;
 use bcode_session_view::follow::{
@@ -682,6 +683,62 @@ impl Host for ClientHost {
 
     fn copy(&self, text: String) {
         Self::write_clipboard(&text);
+    }
+
+    fn search_sessions(
+        &self,
+        serial: u64,
+        scope: SessionDiscoveryScope,
+        text: String,
+        limit: usize,
+    ) {
+        let Some(handle) = self.inner.handle.get().cloned() else {
+            return;
+        };
+        let client = self.inner.client.clone();
+        let runtime = self.inner.tasks.clone();
+        drop(self.inner.tasks.spawn(async move {
+            if dormant(&client) {
+                client.daemon_live().await;
+            }
+            let query = SessionCatalogQuery {
+                text: Some(text),
+                origin: None,
+            };
+            let result = client
+                .list_sessions_page_with_scope(scope, query, None, limit)
+                .await
+                .map(|page| page.sessions)
+                .map_err(|error| error.to_string());
+            deliver(
+                &runtime,
+                &handle,
+                Message::App(AppMessage::SearchResults { serial, result }),
+            );
+        }));
+    }
+
+    fn resolve_session(&self, session: SessionId) {
+        let Some(handle) = self.inner.handle.get().cloned() else {
+            return;
+        };
+        let client = self.inner.client.clone();
+        let runtime = self.inner.tasks.clone();
+        drop(self.inner.tasks.spawn(async move {
+            if dormant(&client) {
+                client.daemon_live().await;
+            }
+            let result = client
+                .session_summary(session)
+                .await
+                .map(Box::new)
+                .map_err(|error| error.to_string());
+            deliver(
+                &runtime,
+                &handle,
+                Message::App(AppMessage::Resolved { session, result }),
+            );
+        }));
     }
 
     fn render_visual(&self, request: VisualRequest) {
