@@ -1071,9 +1071,38 @@ pub async fn committed_views_page(
         after_event_sequence: query.after_event_sequence,
         expected_generation: query.expected_generation,
     };
+    // A session with a running turn appends while the page is read; read it again at the new
+    // generation rather than failing the observer. A caller-pinned generation never moves.
+    for _ in 0..COMMITTED_PAGE_ATTEMPTS {
+        if let Some(result) =
+            committed_views_at_generation(state, session_id, &storage_query).await?
+        {
+            result.validate(&session_id.to_string(), &query)?;
+            return Ok(result);
+        }
+        if query.expected_generation.is_some() {
+            break;
+        }
+    }
+    Err(InteractionControllerError::Conflict)
+}
+
+/// Reads of a committed views page before the session's appends are reported as a conflict.
+const COMMITTED_PAGE_ATTEMPTS: usize = 8;
+
+/// One page of committed views at one generation; `None` when the session appended while it
+/// was read.
+async fn committed_views_at_generation(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    storage_query: &bcode_session_models::DurableInteractionQuery,
+) -> Result<
+    Option<bcode_plugin_models::interaction_controller::DurableInteractionPage>,
+    InteractionControllerError,
+> {
     let page = state
         .sessions
-        .durable_interaction_page(session_id, storage_query)
+        .durable_interaction_page(session_id, storage_query.clone())
         .await
         .map_err(|_| InteractionControllerError::Conflict)?;
     let mut views = Vec::with_capacity(page.entries.len());
@@ -1088,14 +1117,14 @@ pub async fn committed_views_page(
             || record.receipt.event_sequence != locator.event_sequence
             || record.outcome.is_some() != locator.terminal
         {
-            return Err(InteractionControllerError::Conflict);
+            return Ok(None);
         }
         let view = committed_record_view(state, session_id, &record).await?;
         views.push(view);
     }
     // Payload reads are separate bounded transactions. A final pinned read rejects
     // concurrent canonical edits rather than presenting a mixed-generation page.
-    state
+    if state
         .sessions
         .durable_interaction_page(
             session_id,
@@ -1106,14 +1135,17 @@ pub async fn committed_views_page(
             },
         )
         .await
-        .map_err(|_| InteractionControllerError::Conflict)?;
-    let result = bcode_plugin_models::interaction_controller::DurableInteractionPage {
-        generation: page.generation,
-        views,
-        next_after_event_sequence: page.next_after_event_sequence,
-    };
-    result.validate(&session_id.to_string(), &query)?;
-    Ok(result)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        bcode_plugin_models::interaction_controller::DurableInteractionPage {
+            generation: page.generation,
+            views,
+            next_after_event_sequence: page.next_after_event_sequence,
+        },
+    ))
 }
 
 async fn committed_record_view(
