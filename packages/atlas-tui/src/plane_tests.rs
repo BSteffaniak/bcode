@@ -420,10 +420,16 @@ fn search_finds_unloaded_sessions_and_resolves_their_ancestry_to_fly_there() {
     assert_eq!(atlas.host().resolves.borrow().as_slice(), &[id(MIDDLE)]);
     let rows = paint(&mut atlas, AREA).join("\n");
     assert!(rows.contains("session 50  in …"), "{rows}");
-    assert!(!rows.contains("session 4 "), "a stale answer is ignored: {rows}");
+    assert!(
+        !rows.contains("session 4 "),
+        "a stale answer is ignored: {rows}"
+    );
     // Enter before the ancestry is known: the flight waits for it.
     let _ = atlas.handle_event(&key(KeyCode::Enter), at);
-    assert!(atlas.world().graph.session(id(DEEP)).is_none(), "nothing added yet");
+    assert!(
+        atlas.world().graph.session(id(DEEP)).is_none(),
+        "nothing added yet"
+    );
     let _ = atlas.handle_message(AppMessage::Resolved {
         session: id(MIDDLE),
         result: Ok(Box::new(summary(id(MIDDLE), Some(id(ROOT)), 51))),
@@ -436,8 +442,15 @@ fn search_finds_unloaded_sessions_and_resolves_their_ancestry_to_fly_there() {
     let _ = settle(&mut atlas, AREA, at);
     assert_eq!(atlas.snapped(), Some(&node(DEEP)));
     assert!(fills(&atlas, DEEP, AREA));
-    let middle = atlas.stack().frame(frame_of(&atlas, DEEP)).and_then(|f| f.parent);
-    assert_eq!(middle, Some(frame_of(&atlas, MIDDLE)), "nested under its parent");
+    let middle = atlas
+        .stack()
+        .frame(frame_of(&atlas, DEEP))
+        .and_then(|f| f.parent);
+    assert_eq!(
+        middle,
+        Some(frame_of(&atlas, MIDDLE)),
+        "nested under its parent"
+    );
 }
 
 #[test]
@@ -743,5 +756,116 @@ fn panels_shrinking_in_a_flight_step_down_to_legible_bands() {
     assert!(
         seen.contains(&DetailBand::Outline) || seen.contains(&DetailBand::Card),
         "the root stepped down through the lower bands: {seen:?}"
+    );
+}
+
+/// The cell where `needle` starts in `rows`.
+fn cell_of(rows: &[String], needle: &str) -> Option<(u16, u16)> {
+    rows.iter().enumerate().find_map(|(y, row)| {
+        let byte = row.find(needle)?;
+        Some((
+            u16::try_from(row[..byte].chars().count()).ok()?,
+            u16::try_from(y).ok()?,
+        ))
+    })
+}
+
+#[test]
+fn a_selection_dragged_to_the_edge_scrolls_and_copies_rows_beyond_the_view() {
+    let mut atlas = nested();
+    let panel = atlas.panel_of(id(ROOT)).expect("panel");
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::Snapshot(long_snapshot()),
+    });
+    let mut at = settle(&mut atlas, AREA, now());
+    let rows = paint(&mut atlas, AREA);
+    assert!(
+        cell_of(&rows, "message 30").is_none(),
+        "scrolled out at first"
+    );
+    let (x, y) = cell_of(&rows, "message 55").expect("shown");
+    let mouse_at = |x: u16, y: u16, kind| Event::Mouse(MouseEvent::new(kind, Point::new(x, y)));
+    let _ = atlas.handle_event(
+        &mouse_at(x + 9, y, MouseEventKind::Down(MouseButton::Left)),
+        at,
+    );
+    // Drag to the transcript's top edge and hold still: it keeps scrolling up.
+    let outcome = atlas.handle_event(&mouse_at(x, 0, MouseEventKind::Drag(MouseButton::Left)), at);
+    assert!(outcome.next_frame.is_some(), "an edge drag asks for frames");
+    let mut seen = false;
+    for _ in 0..200 {
+        let rows = paint(&mut atlas, AREA);
+        seen |= cell_of(&rows, "message 20").is_some();
+        if seen {
+            break;
+        }
+        at += FRAME;
+        let _ = atlas.frame(at);
+    }
+    assert!(seen, "the drag scrolled the transcript up to message 20");
+    let rows = paint(&mut atlas, AREA);
+    assert!(
+        cell_of(&rows, "message 55").is_none(),
+        "the anchor scrolled out of view"
+    );
+    let _ = atlas.handle_event(&mouse_at(x, 0, MouseEventKind::Up(MouseButton::Left)), at);
+    let copied = atlas
+        .host()
+        .copied
+        .borrow()
+        .last()
+        .cloned()
+        .expect("copied");
+    for index in 21..55 {
+        assert!(
+            copied.contains(&format!("message {index}\n"))
+                || copied.contains(&format!("message {index}")),
+            "{index} in {copied:?}"
+        );
+    }
+    // The press put the anchor before the cell it hit: the last "5" of "message 55".
+    assert!(copied.ends_with("message 54\nmessage 5"), "{copied:?}");
+    assert!(!copied.contains("message 56"), "{copied:?}");
+    // Once the drag ends the transcript stops scrolling.
+    let before = cell_of(&paint(&mut atlas, AREA), "message 21");
+    at += Duration::from_millis(500);
+    let _ = atlas.frame(at);
+    assert_eq!(cell_of(&paint(&mut atlas, AREA), "message 21"), before);
+}
+
+#[test]
+fn copy_item_copies_a_whole_message() {
+    let mut atlas = nested();
+    let panel = atlas.panel_of(id(ROOT)).expect("panel");
+    let mut snapshot = long_snapshot();
+    let long = "a long line ".repeat(40);
+    if let bcode_session_view_models::TranscriptViewItemKind::UserMessage { message } =
+        &mut snapshot.transcript.items[59].kind
+    {
+        *message = bcode_session_view_models::ChatMessageView::plain(long.clone());
+    }
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::Snapshot(snapshot),
+    });
+    let at = settle(&mut atlas, AREA, now());
+    // Without a selection: the last message shown, whole (it wraps over several rows).
+    let _ = atlas.handle_event(&alt(KeyCode::Char('y')), at);
+    assert_eq!(atlas.host().copied.borrow().last(), Some(&long));
+    // With one: the message the selection ends in.
+    let rows = paint(&mut atlas, AREA);
+    let (x, y) = cell_of(&rows, "message 50").expect("shown");
+    let mouse_at = |x: u16, kind| Event::Mouse(MouseEvent::new(kind, Point::new(x, y)));
+    let _ = atlas.handle_event(&mouse_at(x, MouseEventKind::Down(MouseButton::Left)), at);
+    let _ = atlas.handle_event(
+        &mouse_at(x + 3, MouseEventKind::Drag(MouseButton::Left)),
+        at,
+    );
+    let _ = atlas.handle_event(&mouse_at(x + 3, MouseEventKind::Up(MouseButton::Left)), at);
+    let _ = atlas.handle_event(&alt(KeyCode::Char('y')), at);
+    assert_eq!(
+        atlas.host().copied.borrow().last().map(String::as_str),
+        Some("message 50")
     );
 }

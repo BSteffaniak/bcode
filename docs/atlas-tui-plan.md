@@ -697,6 +697,8 @@ The band renderers live in `bands/` and are reached through one dispatch point,
     and flies there once the hit is laid out. Nothing in the daemon changes.
   * Alt+V opens the view settings.
   * Alt+C copies the selected transcript text, else the composer's selection.
+  * Alt+Y copies the whole message or tool output the selection ends in, else the last one
+    shown in the selected panel.
   * Ctrl+D quits.
 * When the selected session's band draws no composer, a floating composer strip (status, dock
   and composer) is drawn at the bottom of the viewport.
@@ -834,7 +836,15 @@ bcode-atlas --bcode /path/to/bcode        # pick the Bcode whose daemon to use
   Ctrl+D quits. PageUp/PageDown scroll, and Ctrl+Home/Ctrl+End jump to the top
   or to the followed tail. Ctrl+O expands or collapses tool calls, and a click
   on one toggles it. Drag over transcript text (or in the composer) to select
-  it; releasing copies it to the clipboard (OSC 52), and Alt+C copies again.
+  it; releasing copies it to the clipboard, and Alt+C copies again. Dragging to
+  the transcript's top or bottom edge scrolls it while the pointer stays there,
+  and the selection extends through rows scrolled out of view. Alt+Y copies a
+  whole message or tool output.
+* **Clipboard.** Copies go to the terminal's clipboard (OSC 52, up to about 74
+  KB) and, when Atlas runs on your own desktop rather than over SSH, to the
+  desktop clipboard too, which takes any size and works in terminals without
+  OSC 52. Text neither can take is saved to a private file in the temporary
+  directory, and Atlas shows its path.
 * **Requests.** A pending permission or question appears in the dock above the
   composer and takes the keyboard when it arrives while the composer is empty.
   Tab (or Esc) moves between the dock and the composer, and a click on either

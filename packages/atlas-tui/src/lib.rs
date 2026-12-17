@@ -27,6 +27,7 @@
 
 pub mod app;
 pub mod bands;
+pub mod copy;
 pub mod feed;
 pub mod interaction;
 pub mod keymap;

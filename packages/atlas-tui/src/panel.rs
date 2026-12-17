@@ -656,7 +656,8 @@ impl SessionPanel {
             | Action::Parent
             | Action::Search
             | Action::Settings
-            | Action::Copy => Handled::default(),
+            | Action::Copy
+            | Action::CopyItem => Handled::default(),
             Action::TypeAnswer => {
                 if matches!(self.pending(), Some(Pending::Interaction(_))) {
                     self.typing_answer = true;

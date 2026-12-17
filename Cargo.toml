@@ -427,6 +427,7 @@ bcode_worktree_plugin                   = { version = "0.0.1-alpha.1", default-f
 
 # BMUX reuse
 bmux_arrange = { default-features = false, version = "0.0.1-alpha.4" }
+bmux_clipboard = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_codec = { default-features = false, features = [
     "serde",
     "positional",
@@ -744,6 +745,7 @@ opt-level = 0
 [patch.crates-io]
 bmux_arrange                       = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_attach_image_protocol         = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
+bmux_clipboard                     = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_codec                         = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_color                         = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_config_composition            = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }

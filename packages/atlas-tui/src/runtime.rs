@@ -682,7 +682,22 @@ impl Host for ClientHost {
     }
 
     fn copy(&self, text: String) {
-        Self::write_clipboard(&text);
+        let channels = crate::copy::channels(
+            text.len(),
+            crate::copy::is_local(|name| std::env::var(name).ok()),
+        );
+        if channels.terminal {
+            Self::write_clipboard(&text);
+        }
+        let Some(handle) = self.inner.handle.get().cloned() else {
+            return;
+        };
+        let runtime = self.inner.tasks.clone();
+        drop(self.inner.tasks.spawn_blocking(move || {
+            let system = channels.system && bmux_clipboard::copy_text(&text).is_ok();
+            let copied = crate::copy::finish(&text, channels, system, &std::env::temp_dir());
+            deliver(&runtime, &handle, Message::App(AppMessage::Copied(copied)));
+        }));
     }
 
     fn search_sessions(

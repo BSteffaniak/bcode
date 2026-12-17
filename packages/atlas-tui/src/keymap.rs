@@ -75,6 +75,8 @@ pub enum Action {
     Settings,
     /// Copy the transcript selection, or else the composer's selected text.
     Copy,
+    /// Copy the whole message or tool output the selection ends in (else the last one shown).
+    CopyItem,
 }
 
 const ACTIONS: &[(&str, &str, Action, &str, &[&str])] = &[
@@ -323,6 +325,13 @@ const ACTIONS: &[(&str, &str, Action, &str, &[&str])] = &[
         Action::Copy,
         "Copy the selected text",
         &["alt+c"],
+    ),
+    (
+        "atlas.copy-item",
+        PLANE_SCOPE,
+        Action::CopyItem,
+        "Copy the whole message or tool output",
+        &["alt+y"],
     ),
 ];
 

@@ -40,7 +40,10 @@ use bmux_tui::component::{Component, Constraints, EventCx, LayoutCx};
 use bmux_tui::event::{Event, EventOutcome, MouseButton, MouseEvent, MouseEventKind};
 use bmux_tui::geometry::{Point, Rect};
 use bmux_tui::paint::{LocalRect, PaintCx};
-use bmux_tui::selection::{SelectionController, SelectionOutcome, SelectionScene};
+use bmux_tui::selection::{
+    SelectionAffinity, SelectionAutoScrollRequest, SelectionController, SelectionOutcome,
+    SelectionScene, SelectionScopeId, SelectionScrollAxis, SelectionScrollDirection,
+};
 use bmux_tui::style::{Modifier, Style};
 use bmux_tui::text::{Line, Span};
 use bmux_tui_components::plane::{
@@ -51,6 +54,7 @@ use bmux_tui_components::plane::{
     PlaneMotion, PlaneOptions, PlaneOutcome, PlanePaint, PlaneState, PlaneStyles, ResizeConfig,
     WorldBounds, WorldRect, WorldTransform, Zone, ZoomControl, ZoomLimits,
 };
+use bmux_tui_components::virtual_list::{ItemOrder, LogicalSelection, LogicalSelectionEndpoint};
 
 use crate::bands::live::LiveBand;
 use crate::bands::live::widgets::Faded;
@@ -84,7 +88,8 @@ pub trait Host {
     fn plugin_tasks(&self, tasks: Vec<PluginTask>);
     /// Render a plugin node's rich visual; the answer comes back as [`AppMessage::Visual`].
     fn render_visual(&self, request: VisualRequest);
-    /// Put `text` on the clipboard.
+    /// Put `text` on the clipboard (see [`crate::copy`]); how it ended comes back as
+    /// [`AppMessage::Copied`].
     fn copy(&self, text: String);
     /// Search every session of the discovery `scope` for `text` (title or working
     /// directory), at most `limit` rows; the answer comes back as
@@ -135,6 +140,8 @@ pub enum AppMessage {
         /// Matching sessions, or why the search failed.
         result: Result<Vec<SessionSummary>, String>,
     },
+    /// A copy finished ([`Host::copy`]).
+    Copied(crate::copy::Copied),
     /// A session summary lookup answered.
     Resolved {
         /// The session looked up.
@@ -579,6 +586,89 @@ pub struct Atlas<H> {
     /// The press a selection gesture armed, replayed as an ordinary click when it stays one.
     armed: Option<MouseEvent>,
     timings: FrameTimings,
+    /// The transcript text selection, kept as logical endpoints so it extends through rows
+    /// scrolled out of view.
+    text_selection: Option<TextSelection>,
+}
+
+/// How often a selection drag resting at a transcript's edge scrolls it.
+const AUTO_SCROLL_EVERY: Duration = Duration::from_millis(40);
+
+/// A transcript text selection: logical endpoints (content id and source offset), which do
+/// not depend on rows, so the selection survives scrolling and reaches rows not on screen.
+#[derive(Debug, Clone)]
+struct TextSelection {
+    panel: PanelId,
+    scope: SelectionScopeId,
+    logical: LogicalSelection<String>,
+    /// The pointer while the drag goes on.
+    dragging: Option<Point>,
+    /// Rows to scroll per step while the pointer rests at an edge (negative: up).
+    scroll: i64,
+    /// When it last scrolled.
+    scrolled: Option<Instant>,
+}
+
+/// List order of a transcript's selectable contents (`{item}#t` or `{item}#{row}`): by item
+/// position in the resident window, then row.
+struct TranscriptOrder(BTreeMap<String, usize>);
+
+impl TranscriptOrder {
+    fn of(panel: &SessionPanel) -> Self {
+        Self(
+            panel
+                .snapshot
+                .as_ref()
+                .map(|snapshot| {
+                    snapshot
+                        .transcript
+                        .items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| (item.id.get().to_owned(), index))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        )
+    }
+
+    fn rank(&self, content: &str) -> Option<(usize, u32)> {
+        let (item, part) = content.rsplit_once('#')?;
+        let index = *self.0.get(item)?;
+        let part = if part == "t" {
+            0
+        } else {
+            part.parse::<u32>().ok()?.saturating_add(1)
+        };
+        Some((index, part))
+    }
+}
+
+impl ItemOrder<String> for TranscriptOrder {
+    fn compare_items(&self, left: &String, right: &String) -> Option<std::cmp::Ordering> {
+        Some(self.rank(left)?.cmp(&self.rank(right)?))
+    }
+}
+
+/// The panel whose transcript registered selection scope `scope`.
+fn transcript_panel(scope: &SelectionScopeId) -> Option<PanelId> {
+    scope
+        .as_str()
+        .strip_prefix("atlas.transcript.")
+        .and_then(|id| id.parse::<u64>().ok())
+        .map(PanelId)
+}
+
+/// Rows per step an edge auto-scroll request asks for (negative: toward the top).
+fn auto_scroll_rows(request: &SelectionAutoScrollRequest) -> i64 {
+    if request.axis != SelectionScrollAxis::Vertical {
+        return 0;
+    }
+    let rows = i64::from(request.intensity.max(1));
+    match request.direction {
+        SelectionScrollDirection::Backward => -rows,
+        SelectionScrollDirection::Forward => rows,
+    }
 }
 
 /// Rows a daemon session search asks for.
@@ -705,6 +795,7 @@ impl<H: Host> Atlas<H> {
             scene: SelectionScene::default(),
             armed: None,
             timings: FrameTimings::default(),
+            text_selection: None,
         }
     }
 
@@ -887,13 +978,24 @@ impl<H: Host> Atlas<H> {
         self.sync();
         let started = Instant::now();
         self.paint_plane(cx, viewport);
-        // The selection resolves against exactly the geometry this frame registered.
-        let scene = cx.selection().clone();
-        let _ = self.selection.reconcile(&scene);
-        if let Some(snapshot) = self.selection.snapshot(&scene) {
-            cx.paint_selection(&snapshot, Style::new().add_modifier(Modifier::REVERSED));
+        // The selection is highlighted on exactly the geometry this frame registered; a drag
+        // that scrolled the transcript re-resolves its end under the pointer.
+        self.scene = cx.selection().clone();
+        if let Some(point) = self
+            .text_selection
+            .as_ref()
+            .filter(|selection| selection.scroll != 0)
+            .and_then(|selection| selection.dragging)
+        {
+            self.extend_text_selection(point, None, true);
         }
-        self.scene = scene;
+        let highlights = self.selection_highlights();
+        if !highlights.is_empty() {
+            cx.paint_selection_highlights(
+                &highlights,
+                Style::new().add_modifier(Modifier::REVERSED),
+            );
+        }
         let painted = Instant::now();
         self.measure_slots();
         self.paint_chrome(cx, viewport);
@@ -1899,7 +2001,9 @@ impl<H: Host> Atlas<H> {
         self.now = now;
         let camera = self.controller.frame(&mut self.plane, now);
         let morphing = self.snap.advance(now);
-        let moving = (morphing || self.plane.is_animating() || self.fading()).then(|| now + FRAME);
+        let scrolling = self.auto_scroll(now);
+        let moving = (morphing || scrolling || self.plane.is_animating() || self.fading())
+            .then(|| now + FRAME);
         Outcome {
             redraw: true,
             quit: false,
@@ -2228,6 +2332,13 @@ impl<H: Host> Atlas<H> {
                     Outcome::default()
                 }
             }
+            Action::CopyItem => {
+                if self.copy_item() {
+                    Outcome::REDRAW
+                } else {
+                    Outcome::default()
+                }
+            }
             _ => Outcome::default(),
         }
     }
@@ -2262,18 +2373,34 @@ impl<H: Host> Atlas<H> {
                 | MouseEventKind::Up(MouseButton::Left)
         );
         if self.overlay.is_none() && !self.editing && !self.controller.is_pressed() && left {
+            let down = matches!(mouse.kind, MouseEventKind::Down(_));
             match self.selection.handle_mouse(&self.scene, *mouse) {
                 SelectionOutcome::Armed => {
-                    self.armed = Some(*mouse);
+                    if down {
+                        self.armed = Some(*mouse);
+                        self.begin_text_selection(mouse.position);
+                    }
                     return Outcome::default();
                 }
-                SelectionOutcome::Changed { .. } => return Outcome::REDRAW,
+                SelectionOutcome::Changed { auto_scroll } => {
+                    self.extend_text_selection(mouse.position, auto_scroll.as_ref(), false);
+                    if auto_scroll.is_some() {
+                        return Outcome::animate(Some(self.now));
+                    }
+                    return Outcome::REDRAW;
+                }
                 SelectionOutcome::Completed => {
                     self.armed = None;
+                    self.extend_text_selection(mouse.position, None, false);
+                    if let Some(selection) = self.text_selection.as_mut() {
+                        selection.dragging = None;
+                        selection.scroll = 0;
+                    }
                     self.copy_selection();
                     return Outcome::REDRAW;
                 }
                 SelectionOutcome::Click => {
+                    self.text_selection = None;
                     // Not a drag: the press and this release act as an ordinary click.
                     if let Some(down) = self.armed.take() {
                         let pressed = self.pointer_plain(&down, &Event::Mouse(down));
@@ -2281,48 +2408,248 @@ impl<H: Host> Atlas<H> {
                     }
                 }
                 SelectionOutcome::Cleared => {
+                    self.text_selection = None;
                     let outcome = self.pointer_plain(mouse, event);
                     return outcome.merge(Outcome::REDRAW);
                 }
-                SelectionOutcome::Ignored | SelectionOutcome::Invalidated => {}
+                SelectionOutcome::Ignored | SelectionOutcome::Invalidated => {
+                    // A press that starts no selection clears the one shown.
+                    if down && self.text_selection.take().is_some() {
+                        let _ = self.selection.clear();
+                        let outcome = self.pointer_plain(mouse, event);
+                        return outcome.merge(Outcome::REDRAW);
+                    }
+                }
             }
         }
         self.pointer_plain(mouse, event)
     }
 
-    /// Copy the transcript selection, if any, to the clipboard; returns whether it copied.
-    fn copy_selection(&mut self) -> bool {
-        let Some(snapshot) = self.selection.snapshot(&self.scene) else {
+    /// Start a transcript selection at `point` (where a press armed one).
+    fn begin_text_selection(&mut self, point: Point) {
+        self.text_selection = None;
+        let Some(scope) = self
+            .scene
+            .initiation_scope(point)
+            .map(|scope| scope.id.clone())
+        else {
+            return;
+        };
+        let Some(panel) = transcript_panel(&scope) else {
+            return;
+        };
+        let Some(endpoint) = self.scene.endpoint_at_granularity(
+            &scope,
+            point,
+            SelectionAffinity::Before,
+            self.selection.granularity(),
+        ) else {
+            return;
+        };
+        let anchor =
+            LogicalSelectionEndpoint::new(endpoint.content_id.as_str().to_owned(), endpoint.offset);
+        self.text_selection = Some(TextSelection {
+            panel,
+            scope,
+            logical: LogicalSelection::collapsed(anchor),
+            dragging: Some(point),
+            scroll: 0,
+            scrolled: None,
+        });
+    }
+
+    /// Move the selection's end to `point` (resolved in this frame's scene); `auto_scroll`
+    /// is the edge scroll the drag asks for (`keep_scroll` leaves the current one).
+    fn extend_text_selection(
+        &mut self,
+        point: Point,
+        auto_scroll: Option<&SelectionAutoScrollRequest>,
+        keep_scroll: bool,
+    ) {
+        let Some(selection) = self.text_selection.as_ref() else {
+            return;
+        };
+        let granularity = self.selection.granularity();
+        let resolve = |affinity| {
+            self.scene
+                .endpoint_at_granularity(&selection.scope, point, affinity, granularity)
+                .map(|endpoint| {
+                    LogicalSelectionEndpoint::new(
+                        endpoint.content_id.as_str().to_owned(),
+                        endpoint.offset,
+                    )
+                })
+        };
+        let focus = self.panels.get(&selection.panel).and_then(|panel| {
+            let order = TranscriptOrder::of(panel);
+            let before = resolve(SelectionAffinity::Before)?;
+            let probe = LogicalSelection::new(selection.logical.anchor().clone(), before.clone());
+            // Past the anchor the end takes the boundary after the cell under the pointer.
+            if probe.is_reversed(&order) == Some(false) {
+                resolve(SelectionAffinity::After).or(Some(before))
+            } else {
+                Some(before)
+            }
+        });
+        let Some(selection) = self.text_selection.as_mut() else {
+            return;
+        };
+        if let Some(focus) = focus {
+            selection.logical.set_focus(focus);
+        }
+        selection.dragging = Some(point);
+        if !keep_scroll {
+            selection.scroll = auto_scroll.map_or(0, auto_scroll_rows);
+        }
+    }
+
+    /// Scroll the transcript a drag rests at the edge of (once per [`AUTO_SCROLL_EVERY`]);
+    /// returns whether it keeps scrolling.
+    fn auto_scroll(&mut self, now: Instant) -> bool {
+        let Some(selection) = self.text_selection.as_mut() else {
             return false;
         };
-        let Some(id) = snapshot
-            .scope_id
-            .as_str()
-            .strip_prefix("atlas.transcript.")
-            .and_then(|id| id.parse::<u64>().ok())
-            .map(PanelId)
-        else {
+        if selection.dragging.is_none() || selection.scroll == 0 {
+            return false;
+        }
+        if selection
+            .scrolled
+            .is_some_and(|last| now.saturating_duration_since(last) < AUTO_SCROLL_EVERY)
+        {
+            return true;
+        }
+        selection.scrolled = Some(now);
+        let rows = selection.scroll;
+        let Some(panel) = self.panels.get_mut(&selection.panel) else {
+            return false;
+        };
+        let viewport = panel
+            .transcript
+            .list
+            .borrow()
+            .resolved()
+            .map_or(1, |resolved| resolved.viewport_height);
+        let _ = panel.transcript.list.get_mut().scroll_by(rows, viewport);
+        true
+    }
+
+    /// The screen rectangles the selection covers in this frame's scene.
+    fn selection_highlights(&self) -> Vec<Rect> {
+        let Some(selection) = self.text_selection.as_ref() else {
+            return Vec::new();
+        };
+        let Some(panel) = self.panels.get(&selection.panel) else {
+            return Vec::new();
+        };
+        let mut scene = SelectionScene::default();
+        for scope in self.scene.scopes() {
+            if scope.id == selection.scope {
+                scene.push_scope(scope.clone());
+            }
+        }
+        for fragment in self.scene.fragments() {
+            if fragment.scope_id == selection.scope {
+                scene.push_fragment(fragment.clone());
+            }
+        }
+        let order = TranscriptOrder::of(panel);
+        selection
+            .logical
+            .highlights(&scene, |content| Some(content.as_str().to_owned()), &order)
+    }
+
+    /// Copy the whole transcript item the selection ends in, else the last one shown in the
+    /// selected panel with text (a message, or a tool's output); returns whether it copied.
+    fn copy_item(&mut self) -> bool {
+        let from_selection = self.text_selection.as_ref().and_then(|selection| {
+            let item = selection.logical.focus().key.rsplit_once('#')?.0.to_owned();
+            Some((selection.panel, Some(item)))
+        });
+        let Some((id, item)) = from_selection.or_else(|| {
+            self.selected
+                .as_ref()
+                .and_then(|node| self.world.ids.get(node))
+                .map(|id| (PanelId(id), None))
+        }) else {
             return false;
         };
         let Some(panel) = self.panels.get_mut(&id) else {
             return false;
         };
+        let Some(snapshot) = panel.snapshot.as_ref() else {
+            return false;
+        };
+        let items = &snapshot.transcript.items;
+        let text = if let Some(item) = item {
+            items
+                .iter()
+                .find(|candidate| candidate.id.get() == item)
+                .and_then(crate::copy::item_text)
+        } else {
+            let shown = panel
+                .transcript
+                .list
+                .borrow()
+                .resolved()
+                .map(bmux_tui_components::virtual_list::ResolvedPosition::rows);
+            items
+                .iter()
+                .rev()
+                .filter(|item| {
+                    shown.as_ref().is_none_or(|shown| {
+                        panel
+                            .transcript
+                            .item_rows(item.id.get())
+                            .is_some_and(|rows| rows.start < shown.end && shown.start < rows.end)
+                    })
+                })
+                .find_map(crate::copy::item_text)
+        };
+        let Some(text) = text else {
+            return false;
+        };
+        panel.notice = Some(format!("copied {} characters", text.chars().count()));
+        self.host.copy(text);
+        true
+    }
+
+    /// Copy the transcript selection, if any, to the clipboard; returns whether it copied. Rows
+    /// scrolled out of view since they were selected are copied too.
+    fn copy_selection(&mut self) -> bool {
+        let Some(selection) = self.text_selection.as_ref() else {
+            return false;
+        };
+        if selection.logical.is_collapsed() {
+            return false;
+        }
+        let Some(panel) = self.panels.get_mut(&selection.panel) else {
+            return false;
+        };
+        let order = TranscriptOrder::of(panel);
         let mut text = String::new();
         {
             let texts = panel.transcript.selectable.borrow();
+            let mut fragments = selection
+                .logical
+                .fragments(texts.iter().map(|(key, text)| (key, text.len())), &order);
+            fragments.sort_by(|left, right| {
+                order
+                    .compare_items(&left.key, &right.key)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
             let mut previous: Option<&str> = None;
-            for slice in &snapshot.slices {
+            for fragment in &fragments {
                 let Some(part) = texts
-                    .get(slice.content_id.as_str())
-                    .and_then(|source| source.get(slice.source_range.clone()))
+                    .get(&fragment.key)
+                    .and_then(|source| source.get(fragment.source_range.clone()))
                 else {
                     continue;
                 };
-                if previous.is_some_and(|previous| previous != slice.content_id.as_str()) {
+                if previous.is_some_and(|previous| previous != fragment.key) {
                     text.push('\n');
                 }
                 text.push_str(part);
-                previous = Some(slice.content_id.as_str());
+                previous = Some(fragment.key.as_str());
             }
         }
         if text.is_empty() {
@@ -3032,6 +3359,12 @@ impl<H: Host> Atlas<H> {
                 let effects = self.feed_update(panel, update);
                 let outcome = self.run_effects(panel, effects, true);
                 self.after_input(outcome)
+            }
+            AppMessage::Copied(copied) => {
+                if !matches!(copied, crate::copy::Copied::Clipboard { .. }) {
+                    self.notice = Some(copied.notice());
+                }
+                Outcome::REDRAW
             }
             AppMessage::SearchResults { serial, result } => {
                 self.search_answered(serial, result);
