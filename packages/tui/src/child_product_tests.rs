@@ -336,6 +336,7 @@ async fn expanded_and_collapsed_loaded_branch_receives_push_and_reconnect_resnap
             issues: vec![],
         },
     );
+    model.chat.app.monitor_toggle_tree();
     model.chat.app.select_monitor_session(branch);
     assert_eq!(model.chat.app.expand_monitor_selected(), Some(branch));
     let scope = model.desired_child_watch_scope().unwrap();
@@ -1124,15 +1125,9 @@ async fn strip_only_previous_title_opens_via_rollback_safe_navigation() {
     present(&mut model, &mut terminal);
     click_strip(&mut model, 5);
     assert_eq!(model.chat.opening_session_id(), Some(previous));
-    assert_eq!(
-        model
-            .chat
-            .app
-            .rollback_open()
-            .unwrap()
-            .attached_session_id(),
-        Some(current)
-    );
-    assert_eq!(model.chat.app.composer().text(), "keep draft");
+    let attachment = model.chat.app.rollback_open().unwrap();
+    let restored = model.chat.app.composer().text().to_owned();
     drop(model);
+    assert_eq!(attachment.attached_session_id(), Some(current));
+    assert_eq!(restored, "keep draft");
 }

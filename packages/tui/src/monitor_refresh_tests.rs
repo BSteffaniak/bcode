@@ -57,6 +57,8 @@ fn visible_monitor_coalesces_requests_and_skips_busy_periodic_reads() {
     assert_eq!(app.take_monitor_refresh().len(), 2);
     app.open_child_panel();
     app.toggle_child_panel();
+    assert!(app.monitor_pinned());
+    app.toggle_sidebar();
     app.handle_invalidations(&[key], due);
     assert!(app.monitor_refresh.deadline.is_none());
     assert!(app.take_monitor_refresh().is_empty());
