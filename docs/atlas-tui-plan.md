@@ -336,13 +336,13 @@ world units; the camera and its re-rooting stay in the renderer and BMUX.
 | catalog | catalog pages; the first page is re-read on each catalog revision | catalog deltas mark changed sessions stale |
 | activity | activity watches, sharded at 16 targets and 8 child windows per watch, at most 64 watches | multiplexed subscriptions |
 | glance | activity-watch evidence (state, current operation); runtime fields unknown | glance batches, refreshed per `glance_refresh_ms` |
-| outline | milestone pages read forward from the last cursor, keeping the newest entries | unchanged |
+| outline | one newest-first milestone page per refresh (`newest_first`), keeping the newest entries | unchanged |
 | window, live | projection-window follows, at most 8 per client, tail-anchored | negotiated window budgets |
 | child counts | direct-child pages | subtree probes per child page |
 
-Milestone pages are publication-ordered from an exclusive cursor and have no
-"latest" anchor, so an outline catches up in bounded pages (up to
-`outline_catch_up_pages` per refresh). Message previews for the `Outline` band come
+An outline reads the latest milestones in one bounded newest-first page per refresh
+(`outline_milestones` entries), however many were published since the last read. Message
+previews for the `Outline` band come
 from a window follow when one is resident; the outline tier itself does not open
 one, so it does not spend the scarce window budget.
 
@@ -657,13 +657,30 @@ The band renderers live in `bands/` and are reached through one dispatch point,
   sizes. Changes are saved to the view state file.
 * The overview (minimap) and the zoom slider are BMUX plane options, hidden while snapped.
 
+### Connections and budgets
+
+* At startup Atlas negotiates the data source (`AtlasDataSource::negotiate`): activity
+  watches, glances and child windows share one multiplexed subscription connection, and the
+  coordinator uses the limits it reports (glance batches, catalog deltas, subtree probes).
+* Panels follow their windows two ways. The selected panel uses the pageable live follow
+  (older pages, trimming, composer draft, child link events). Every other followed panel is a
+  condensed window on a second multiplexed connection (`follow_session_view_subscribed`,
+  `SessionSubscriptionTier::Window`): daemon-projected snapshots within the window class's
+  budget. Selecting a panel moves its follow between the two.
+* The residency budgets follow what the daemon granted: one live follow plus up to 24
+  condensed windows, 256 activity targets and 128 glances.
+* Inline child slots hold still while the camera moves, so a flight's target does not move
+  as its parent reflows at the sizes the flight passes through; they are measured again once
+  the camera rests.
+
 ### Sending and dormancy
 
 * A send first runs `PrepareComposerSubmission`. A managed (external-harness) session answers
   with its envelope, which is sent with `SubmitManagedMessage`; any other session runs the
   ordinary `SubmitMessage` with the same submission id. Steering a running managed turn
   passes the active turn as the expected native turn.
-* When the daemon stops while idle, feeds report `Dormant` and wait on
+* When the daemon stops while idle, feeds (and condensed window follows, whose connection
+  ends) report `Dormant` and wait on
   `BcodeClient::daemon_live` without reconnecting. The panel's status says "daemon asleep",
   not "reconnecting". The data driver holds its commands and plugin tasks wait while the
   client is dormant. A send revives the daemon (the launch's `server start`), and everything

@@ -65,8 +65,9 @@ pub trait Host {
     fn dispatch(&self, panel: PanelId, dispatch: Dispatch);
     /// Send `command` to `panel`'s feed.
     fn feed(&self, panel: PanelId, command: FeedCommand);
-    /// Start following `session` for `panel` (a window follow).
-    fn follow(&self, panel: PanelId, session: SessionId);
+    /// Start following `session` for `panel`: `live` for the selected panel (a pageable
+    /// window with its composer state), otherwise a condensed window.
+    fn follow(&self, panel: PanelId, session: SessionId, live: bool);
     /// Stop following `panel`'s session.
     fn unfollow(&self, panel: PanelId);
     /// Run coordinator commands (other than window follows); completions come back as
@@ -357,6 +358,8 @@ pub struct Atlas<H> {
     world: World,
     panels: BTreeMap<PanelId, SessionPanel>,
     followed: BTreeSet<PanelId>,
+    /// The followed panel whose window is the selected panel's live follow.
+    live_follow: Option<PanelId>,
     selected: Option<NodeId>,
     pending_snap: Option<NodeId>,
     stack: FrameStack,
@@ -417,6 +420,7 @@ impl<H: Host> Atlas<H> {
             world,
             panels: BTreeMap::new(),
             followed: BTreeSet::new(),
+            live_follow: None,
             selected: None,
             pending_snap: None,
             stack: FrameStack::new(
@@ -727,14 +731,21 @@ impl<H: Host> Atlas<H> {
             match command {
                 Command::OpenWindow { session, .. } => {
                     let panel = self.ensure_panel(session);
+                    let live = self.selected == Some(NodeId::Session(session));
                     if self.followed.insert(panel) {
-                        self.host.follow(panel, session);
+                        self.host.follow(panel, session, live);
+                        if live {
+                            self.live_follow = Some(panel);
+                        }
                     }
                 }
                 Command::CloseWindow { session } => {
                     let panel = self.world.ids.panel(session);
                     if self.followed.remove(&panel) {
                         self.host.unfollow(panel);
+                    }
+                    if self.live_follow == Some(panel) {
+                        self.live_follow = None;
                     }
                     self.drop_panel(panel);
                 }
@@ -948,6 +959,11 @@ impl<H: Host> Atlas<H> {
         if self.world.view().settings.child_placement != ChildPlacementPolicy::InlineAtSpawn {
             return;
         }
+        // Slots hold still while the camera moves, so a flight's target does not move under it
+        // as the parent reflows at each size it passes through.
+        if self.plane.is_animating() {
+            return;
+        }
         let Some(painted) = self.painted.as_ref() else {
             return;
         };
@@ -988,21 +1004,18 @@ impl<H: Host> Atlas<H> {
             let to_local = view.to_anchor.inverse();
             let mut wanted: BTreeMap<String, Vec<(SessionId, u64)>> = BTreeMap::new();
             for child in children {
-                let Some(anchor) = self
+                // A child whose spawn is not known yet sits after the transcript, as the
+                // condensed band places it.
+                let anchor = self
                     .world
                     .graph
                     .session(child)
                     .and_then(|node| node.spawn_anchor)
-                else {
-                    continue;
-                };
-                let Some(item) = snapshot
-                    .transcript
-                    .items
-                    .iter()
-                    .rev()
-                    .find(|item| item.sequence.is_some_and(|sequence| sequence <= anchor))
-                else {
+                    .unwrap_or(u64::MAX);
+                let Some(item) = snapshot.transcript.items.iter().rev().find(|item| {
+                    item.sequence
+                        .map_or(anchor == u64::MAX, |sequence| sequence <= anchor)
+                }) else {
                     // Spawned before the resident window: the card is scrolled away above the
                     // transcript, folded to a point at its top edge (never over the composer).
                     #[allow(clippy::cast_precision_loss)]
@@ -1327,6 +1340,22 @@ impl<H: Host> Atlas<H> {
         if let Some(previous) = previous.and_then(|node| node.session_id()) {
             let panel = self.world.ids.panel(previous);
             self.drop_panel(panel);
+        }
+        // The selected panel's window is the pageable live follow; any other is condensed.
+        if let Some(panel) = self.live_follow.take()
+            && self.followed.contains(&panel)
+            && let Some(session) = self.world.ids.session(panel)
+        {
+            self.host.unfollow(panel);
+            self.host.follow(panel, session, false);
+        }
+        if let Some(session) = node.session_id() {
+            let panel = self.world.ids.panel(session);
+            if self.followed.contains(&panel) {
+                self.host.unfollow(panel);
+                self.host.follow(panel, session, true);
+                self.live_follow = Some(panel);
+            }
         }
     }
 
@@ -2097,6 +2126,9 @@ impl<H: Host> Atlas<H> {
                     self.apply_step(step);
                 }
                 self.followed.remove(&panel);
+                if self.live_follow == Some(panel) {
+                    self.live_follow = None;
+                }
                 if let Some(state) = self.panels.get_mut(&panel) {
                     state.failed = Some(message);
                 }

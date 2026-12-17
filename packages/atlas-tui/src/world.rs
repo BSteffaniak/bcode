@@ -11,7 +11,9 @@ use bcode_atlas::coordinator::{Command, Coordinator, CoordinatorConfig};
 use bcode_atlas::graph::{GraphLimits, WorldGraph, WorldUpdate};
 use bcode_atlas::grouping::zone_label;
 use bcode_atlas::layout::{Layout, LayoutConfig, LayoutEngine, LayoutInput};
-use bcode_atlas::planner::{CameraVelocity, CameraView, PlanNode, PlannerInput, TierPlan, plan};
+use bcode_atlas::planner::{
+    CameraVelocity, CameraView, PlanNode, PlannerInput, ResidencyBudgets, TierPlan, plan,
+};
 use bcode_atlas::plugins::{AtlasPlugins, PluginLimits};
 use bcode_atlas::source::SourceCapabilities;
 use bcode_atlas_models::{
@@ -137,6 +139,19 @@ impl World {
         scope: SessionDiscoveryScope,
         capabilities: SourceCapabilities,
     ) -> Self {
+        Self::with_budgets(views, scope, capabilities, ResidencyBudgets::default())
+    }
+
+    /// [`Self::new`] with residency `budgets` (for example raised to what the daemon granted).
+    #[must_use]
+    pub fn with_budgets(
+        views: AtlasViewState,
+        scope: SessionDiscoveryScope,
+        capabilities: SourceCapabilities,
+        budgets: ResidencyBudgets,
+    ) -> Self {
+        let mut config = CoordinatorConfig::new(scope);
+        config.budgets = budgets;
         let mut views = views;
         if views.active_view.is_none() {
             views.active_view = Some(DEFAULT_VIEW.to_owned());
@@ -149,7 +164,7 @@ impl World {
             layout: Layout::default(),
             views,
             plugins: AtlasPlugins::new(PluginLimits::default()),
-            coordinator: Coordinator::new(CoordinatorConfig::new(scope), capabilities),
+            coordinator: Coordinator::new(config, capabilities),
             plan: TierPlan::default(),
             slots: BTreeMap::new(),
             ids: Ids::default(),

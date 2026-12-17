@@ -40,7 +40,7 @@ use crate::world::World;
 pub struct RecordingHost {
     pub dispatched: RefCell<Vec<Dispatch>>,
     pub feeds: RefCell<Vec<FeedCommand>>,
-    pub followed: RefCell<Vec<(PanelId, SessionId)>>,
+    pub followed: RefCell<Vec<(PanelId, SessionId, bool)>>,
     pub unfollowed: RefCell<Vec<PanelId>>,
     pub submitted: RefCell<Vec<Command>>,
 }
@@ -54,8 +54,8 @@ impl Host for RecordingHost {
         self.feeds.borrow_mut().push(command);
     }
 
-    fn follow(&self, panel: PanelId, session: SessionId) {
-        self.followed.borrow_mut().push((panel, session));
+    fn follow(&self, panel: PanelId, session: SessionId, live: bool) {
+        self.followed.borrow_mut().push((panel, session, live));
     }
 
     fn unfollow(&self, panel: PanelId) {

@@ -20,9 +20,15 @@ use bcode_atlas::client_source::ClientDataSource;
 use bcode_atlas::coordinator::Command;
 use bcode_atlas::driver::AtlasDriver;
 use bcode_atlas::plugins::{ClientPluginHost, PluginLimits, PluginTask, run_task};
-use bcode_client::{BcodeClient, DaemonPresence};
-use bcode_session_models::{SessionId, SessionSummary};
+use bcode_client::{BcodeClient, DaemonPresence, SessionSubscriptions};
+use bcode_session_models::{
+    MAX_HOSTED_OBSERVATION_UPDATES, SESSION_OBSERVATION_SCHEMA_VERSION, SessionId,
+    SessionObservationRequest, SessionSubscriptionBudgets, SessionSubscriptionTier, SessionSummary,
+};
 use bcode_session_view::execute_session_view_action;
+use bcode_session_view::follow::{
+    SessionViewFollowUpdate, SessionViewSink, follow_session_view_subscribed,
+};
 use bcode_session_view_models::{SessionViewAction, SessionViewActionOutcome};
 use bmux_tui::geometry::{Rect, Size};
 use bmux_tui::paint::PaintCx;
@@ -70,6 +76,147 @@ struct HostInner {
     revive: Option<crate::feed::Revive>,
     feeds: Mutex<BTreeMap<PanelId, mpsc::UnboundedSender<FeedCommand>>>,
     driver: OnceLock<mpsc::UnboundedSender<Vec<Command>>>,
+    source: ClientDataSource,
+    /// The multiplexed connection condensed panels follow their windows on; reopened after
+    /// a daemon restart.
+    windows: tokio::sync::Mutex<Option<Arc<SessionSubscriptions>>>,
+    window_budget: u16,
+}
+
+/// Projection items a condensed panel's window holds.
+const CONDENSED_ITEMS: usize = 48;
+/// Largest snapshot of a condensed panel's window, within the window class's ceiling.
+const CONDENSED_BYTES: usize = 192 * 1024;
+
+/// The multiplexed window connection, opened (again) when there is none.
+// The slot stays locked while a connection opens, so concurrent follows share one.
+#[allow(clippy::significant_drop_tightening)]
+async fn window_subscriptions(
+    inner: &HostInner,
+) -> Result<Arc<SessionSubscriptions>, bcode_client::ClientError> {
+    let mut slot = inner.windows.lock().await;
+    if let Some(current) = slot.as_ref().filter(|current| !current.is_closed()) {
+        return Ok(Arc::clone(current));
+    }
+    let opened = Arc::new(
+        inner
+            .client
+            .open_session_subscriptions(SessionSubscriptionBudgets {
+                live: 0,
+                windows: inner.window_budget,
+                activity: 0,
+            })
+            .await?,
+    );
+    *slot = Some(Arc::clone(&opened));
+    Ok(opened)
+}
+
+/// Forwards a subscribed window follow's snapshots to a panel, until the panel's command
+/// channel closes (it is no longer followed).
+struct WindowSink {
+    sink: FeedSink,
+    commands: mpsc::UnboundedReceiver<FeedCommand>,
+    disconnected: Option<String>,
+}
+
+impl SessionViewSink for WindowSink {
+    fn deliver(
+        &mut self,
+        update: SessionViewFollowUpdate,
+    ) -> impl std::future::Future<Output = bool> + Send {
+        let delivered = match update {
+            SessionViewFollowUpdate::Snapshot(snapshot) => {
+                (self.sink)(FeedUpdate::Snapshot(snapshot))
+            }
+            SessionViewFollowUpdate::Disconnected { message, .. } => {
+                self.disconnected = Some(message);
+                true
+            }
+        };
+        std::future::ready(delivered)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.commands.is_closed()
+    }
+}
+
+/// Follow `session_id`'s latest window on the multiplexed connection (a condensed panel),
+/// resubscribing on a fresh connection after the daemon restarts.
+async fn follow_window(
+    inner: Arc<HostInner>,
+    session_id: SessionId,
+    commands: mpsc::UnboundedReceiver<FeedCommand>,
+    sink: FeedSink,
+) {
+    let mut sink = WindowSink {
+        sink,
+        commands,
+        disconnected: None,
+    };
+    let mut window = crate::feed::latest_window(CONDENSED_ITEMS);
+    window.limits.max_bytes = CONDENSED_BYTES;
+    let request = SessionObservationRequest {
+        schema_version: SESSION_OBSERVATION_SCHEMA_VERSION,
+        session_id,
+        window,
+        max_updates: MAX_HOSTED_OBSERVATION_UPDATES,
+        max_snapshot_bytes: CONDENSED_BYTES,
+    };
+    let mut first = true;
+    loop {
+        if sink.is_closed() {
+            return;
+        }
+        let subscriptions = match window_subscriptions(&inner).await {
+            Ok(subscriptions) => subscriptions,
+            Err(error) => {
+                if first && !dormant(&inner.client) {
+                    let _ = (sink.sink)(FeedUpdate::Failed {
+                        message: error.to_string(),
+                    });
+                    return;
+                }
+                inner.client.daemon_live().await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+        sink.disconnected = None;
+        follow_session_view_subscribed(
+            &subscriptions,
+            SessionSubscriptionTier::Window,
+            request.clone(),
+            &mut sink,
+        )
+        .await;
+        let Some(message) = sink.disconnected.take() else {
+            return;
+        };
+        if first && !subscriptions.is_closed() && !dormant(&inner.client) {
+            // The first subscription was refused (a budget or an unknown session).
+            let _ = (sink.sink)(FeedUpdate::Failed { message });
+            return;
+        }
+        first = false;
+        // The connection went away (the daemon stopped while idle, or restarted): wait
+        // quietly, then subscribe again on a new connection.
+        if !(sink.sink)(FeedUpdate::Dormant(true)) {
+            return;
+        }
+        tokio::select! {
+            () = inner.client.daemon_live() => {}
+            () = async {
+                while !sink.commands.is_closed() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            } => return,
+        }
+        if !(sink.sink)(FeedUpdate::Dormant(false)) {
+            return;
+        }
+    }
 }
 
 /// Longest wait for a revived daemon to take a request.
@@ -173,17 +320,22 @@ impl ClientHost {
     #[must_use]
     pub fn new(
         tasks: tokio::runtime::Handle,
-        client: BcodeClient,
+        source: ClientDataSource,
+        windows: Option<SessionSubscriptions>,
+        window_budget: u16,
         revive: Option<crate::feed::Revive>,
     ) -> Self {
         Self {
             inner: Arc::new(HostInner {
                 tasks,
-                client,
+                client: source.client().clone(),
                 handle: OnceLock::new(),
                 revive,
                 feeds: Mutex::new(BTreeMap::new()),
                 driver: OnceLock::new(),
+                source,
+                windows: tokio::sync::Mutex::new(windows.map(Arc::new)),
+                window_budget,
             }),
         }
     }
@@ -195,8 +347,9 @@ impl ClientHost {
         let _ = self.inner.driver.set(sender);
         let client = self.inner.client.clone();
         let tasks = self.inner.tasks.clone();
+        let source = self.inner.source.clone();
         drop(self.inner.tasks.spawn(async move {
-            let mut driver = AtlasDriver::new(Arc::new(ClientDataSource::new(client.clone())));
+            let mut driver = AtlasDriver::new(Arc::new(source));
             let mut held: Vec<Command> = Vec::new();
             loop {
                 if dormant(&client) && driver.is_idle() {
@@ -283,7 +436,7 @@ impl Host for ClientHost {
         }
     }
 
-    fn follow(&self, panel: PanelId, session_id: SessionId) {
+    fn follow(&self, panel: PanelId, session_id: SessionId, live: bool) {
         let Some(handle) = self.inner.handle.get().cloned() else {
             return;
         };
@@ -304,12 +457,21 @@ impl Host for ClientHost {
                 deliver(&tasks, &handle, message)
             }
         });
-        drop(self.inner.tasks.spawn(run_feed(
-            self.inner.client.clone(),
-            session_id,
-            receiver,
-            sink,
-        )));
+        if live {
+            drop(self.inner.tasks.spawn(run_feed(
+                self.inner.client.clone(),
+                session_id,
+                receiver,
+                sink,
+            )));
+        } else {
+            drop(self.inner.tasks.spawn(follow_window(
+                Arc::clone(&self.inner),
+                session_id,
+                receiver,
+                sink,
+            )));
+        }
     }
 
     fn unfollow(&self, panel: PanelId) {
@@ -404,8 +566,12 @@ impl Program for AtlasProgram {
 
 /// What Atlas opens.
 pub struct Launch {
-    /// The client of the daemon.
-    pub client: BcodeClient,
+    /// The data source, negotiated.
+    pub source: ClientDataSource,
+    /// The multiplexed connection condensed windows follow on, when it opened.
+    pub windows: Option<SessionSubscriptions>,
+    /// Condensed windows requested per connection.
+    pub window_budget: u16,
     /// The session to open snapped.
     pub session_id: SessionId,
     /// Its catalog row, when known.
@@ -432,7 +598,13 @@ pub async fn run_terminal(
     tasks: tokio::runtime::Handle,
     launch: Launch,
 ) -> io::Result<()> {
-    let host = ClientHost::new(tasks, launch.client, launch.revive);
+    let host = ClientHost::new(
+        tasks,
+        launch.source,
+        launch.windows,
+        launch.window_budget,
+        launch.revive,
+    );
     let mut atlas = Atlas::new(host.clone(), launch.keymap, launch.world, Instant::now())
         .with_state_path(launch.state_path);
     let _ = atlas.open(launch.session_id, launch.summary);

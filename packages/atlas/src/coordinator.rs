@@ -194,8 +194,6 @@ pub struct CoordinatorConfig {
     pub child_pages_per_expansion: usize,
     /// Milestones kept per outline.
     pub outline_milestones: usize,
-    /// Milestone pages read per outline refresh while catching up.
-    pub outline_catch_up_pages: usize,
     /// Outline refresh interval.
     pub outline_refresh_ms: u64,
     /// Glance refresh interval (glance-batch sources only).
@@ -217,7 +215,6 @@ impl CoordinatorConfig {
             child_page: 32,
             child_pages_per_expansion: 2,
             outline_milestones: 8,
-            outline_catch_up_pages: 4,
             outline_refresh_ms: 60_000,
             glance_refresh_ms: 5_000,
             retry_after_ms: 2_000,
@@ -628,28 +625,20 @@ impl Coordinator {
             .retain(|parent, _| expanded.contains(parent));
     }
 
-    fn milestone_command(
-        &mut self,
-        session: SessionId,
-        after: Option<u64>,
-        pages: usize,
-    ) -> Command {
+    fn milestone_command(&mut self, session: SessionId) -> Command {
         let limit = self
             .config
             .outline_milestones
             .clamp(1, self.capabilities.max_milestone_page.max(1));
-        let limit = if after.is_some() {
-            self.capabilities.max_milestone_page.max(limit)
-        } else {
-            limit
-        };
-        self.milestones_in_flight.insert(session, pages);
+        self.milestones_in_flight.insert(session, 1);
         Command::ReadMilestones {
             session,
+            // The latest milestones, newest first: one bounded page is always current, however
+            // many were published since the last read.
             query: SessionMilestoneQuery {
-                after_sequence: after,
+                after_sequence: None,
                 limit,
-                newest_first: false,
+                newest_first: true,
             },
         }
     }
@@ -687,11 +676,7 @@ impl Coordinator {
                         < self.config.outline_refresh_ms
             });
             if !fresh {
-                let after = node
-                    .outline
-                    .as_ref()
-                    .and_then(|outline| outline.next_after_sequence);
-                let command = self.milestone_command(session, after, 1);
+                let command = self.milestone_command(session);
                 commands.push(command);
             }
         }
@@ -844,21 +829,19 @@ impl Coordinator {
                 limit,
                 result,
             } => {
-                let pages = self.milestones_in_flight.remove(&session).unwrap_or(1);
+                self.milestones_in_flight.remove(&session);
                 match result {
-                    Ok(page) => {
-                        let full =
-                            page.milestones.len() >= limit && page.next_after_sequence.is_some();
-                        let next = page.next_after_sequence;
+                    Ok(mut page) => {
+                        // Newest first: the graph keeps milestones in publication order, and
+                        // this page is the current tail, so the outline is caught up.
+                        let _ = limit;
+                        page.milestones.reverse();
+                        page.next_after_sequence = None;
                         step.updates.push(WorldUpdate::Outline {
                             session,
                             page,
                             read_at_ms: now_ms,
                         });
-                        if full && pages < self.config.outline_catch_up_pages {
-                            let command = self.milestone_command(session, next, pages + 1);
-                            step.commands.push(command);
-                        }
                     }
                     Err(_) => self.back_off(Retry::Milestones, Some(session)),
                 }

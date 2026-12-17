@@ -44,6 +44,9 @@ mod plane_tests;
 mod tests;
 
 use std::io;
+
+/// Condensed windows Atlas asks the daemon for on its multiplexed connection.
+const CONDENSED_WINDOWS: usize = 24;
 use std::time::Duration;
 
 use bmux_tui::terminal_io::{TerminalGuard, terminal_size};
@@ -84,11 +87,7 @@ pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
         Ok(bcode_atlas::persistence::LoadedViewState::Unsupported { .. }) | Err(_) => None,
     };
     let source = bcode_atlas::client_source::ClientDataSource::new(client.clone());
-    let world = world::World::new(
-        views.clone().unwrap_or_default(),
-        bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
-        bcode_atlas::source::AtlasDataSource::capabilities(&source),
-    );
+    let (world, windows) = tasks.block_on(negotiate(&client, &source, views.clone()));
     let keymap = keymap::AtlasKeymap::new(keymap::configured_overrides())
         .map_err(|error| LaunchError::Usage(format!("invalid Atlas keybindings: {error}")))?;
     let revive: feed::Revive = {
@@ -115,7 +114,9 @@ pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
         size,
         tasks.handle().clone(),
         runtime::Launch {
-            client,
+            source,
+            windows,
+            window_budget: u16::try_from(CONDENSED_WINDOWS).unwrap_or(u16::MAX),
             session_id,
             summary,
             keymap,
@@ -130,4 +131,65 @@ pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
     restored?;
     drop(state);
     Ok(())
+}
+
+/// Negotiate the multiplexed connections with the daemon and build the world over what it
+/// granted: activity, glances and child windows for the data driver, and condensed windows
+/// for panels. Without them Atlas runs within the dedicated per-connection limits.
+async fn negotiate(
+    client: &bcode_client::BcodeClient,
+    source: &bcode_atlas::client_source::ClientDataSource,
+    views: Option<bcode_atlas_models::AtlasViewState>,
+) -> (world::World, Option<bcode_client::SessionSubscriptions>) {
+    let budgets = bcode_atlas::planner::ResidencyBudgets {
+        windows: CONDENSED_WINDOWS + 1,
+        activity_targets: 256,
+        glance: 128,
+        outline: 32,
+        resident_transcript_items: 64 * CONDENSED_WINDOWS + 512,
+        ..bcode_atlas::planner::ResidencyBudgets::default()
+    };
+    // Negotiate the multiplexed connections: activity, glances and child windows for the
+    // driver, and condensed windows for panels. Without them Atlas runs within the dedicated
+    // per-connection limits.
+    let (capabilities, windows) = {
+        let capabilities = bcode_atlas::source::AtlasDataSource::negotiate(
+            source,
+            bcode_atlas::source::BudgetRequest {
+                windows: budgets.windows,
+                activity_targets: budgets.activity_targets,
+                glance: budgets.glance,
+            },
+        )
+        .await
+        .unwrap_or_else(|_| bcode_atlas::source::AtlasDataSource::capabilities(source));
+        let windows = client
+            .open_session_subscriptions(bcode_session_models::SessionSubscriptionBudgets {
+                live: 0,
+                windows: u16::try_from(CONDENSED_WINDOWS).unwrap_or(u16::MAX),
+                activity: 0,
+            })
+            .await
+            .ok();
+        (capabilities, windows)
+    };
+    let granted = windows.as_ref().map_or_else(
+        || capabilities.max_windows.saturating_sub(1),
+        |windows| usize::from(windows.capabilities().windows.max_subscriptions),
+    );
+    let capabilities = bcode_atlas::source::SourceCapabilities {
+        // One live follow plus the condensed windows the daemon granted.
+        max_windows: granted + 1,
+        ..capabilities
+    };
+    let world = world::World::with_budgets(
+        views.unwrap_or_default(),
+        bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
+        capabilities,
+        bcode_atlas::planner::ResidencyBudgets {
+            windows: budgets.windows.min(granted + 1),
+            ..budgets
+        },
+    );
+    (world, windows)
 }
