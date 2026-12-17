@@ -18,10 +18,11 @@ use bcode_ipc::harness::{
 use serde::Deserialize;
 use std::path::PathBuf;
 
-const CONFIGURATION_INTERFACE: &str = "bcode.harness.configuration/v1";
 const MAX_CONFIGURATION_REQUEST: usize = 4096;
 // Matches the generic configuration service's bounded, nonsecret setup proposal budget.
 const MAX_SETUP_REQUEST: usize = 256 * 1024;
+/// Upper bound on a configuration response read back from the daemon.
+const MAX_CONFIGURATION_RESPONSE: usize = 1024 * 1024;
 
 /// Managed-only client retaining the normal config, endpoint, state-root and handshake pipeline.
 ///
@@ -322,6 +323,91 @@ impl ManagedSessionClient {
         Ok(response)
     }
 
+    /// The enabled configured instances and the explicitly configured default.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport and service failures; the plugin's own refusal (for example disabled
+    /// configuration) is the inner error.
+    pub async fn configured_instances(
+        &self,
+    ) -> Result<
+        Result<
+            bcode_harness_models::HarnessInstanceCatalog,
+            bcode_harness_models::HarnessConfigurationFailure,
+        >,
+        ClientError,
+    > {
+        use bcode_harness_models::configuration_contract::client::CatalogEndpoint;
+        self.configuration_call::<CatalogEndpoint>(&()).await
+    }
+
+    /// Resolve one explicit configured instance or the explicitly requested default. This
+    /// grants no execution authority: a returned instance is re-admitted before any effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport and service failures; the plugin's own refusal is the inner error.
+    pub async fn prepare_configured_instance(
+        &self,
+        selection: bcode_harness_models::HarnessInstanceSelection,
+    ) -> Result<
+        Result<
+            bcode_harness_models::HarnessPreparedInstance,
+            bcode_harness_models::HarnessConfigurationFailure,
+        >,
+        ClientError,
+    > {
+        use bcode_harness_models::configuration_contract::client::{
+            PrepareEndpoint, PrepareRequest,
+        };
+        self.configuration_call::<PrepareEndpoint>(&PrepareRequest { selection })
+            .await
+    }
+
+    /// Combine a native plugin's correlated preparation with the generic configured-instance
+    /// entry into one reviewable proposal. Nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// Rejects uncorrelated proposals before sending; returns transport and service failures.
+    /// The plugin's own refusal is the inner error.
+    pub async fn prepare_native_setup(
+        &self,
+        request: bcode_harness_models::HarnessNativeSetupRequest,
+    ) -> Result<
+        Result<
+            bcode_harness_models::HarnessNativeSetup,
+            bcode_harness_models::HarnessConfigurationFailure,
+        >,
+        ClientError,
+    > {
+        use bcode_harness_models::configuration_contract::client::{
+            PrepareSetupEndpoint, PrepareSetupRequest,
+        };
+        self.configuration_call::<PrepareSetupEndpoint>(&PrepareSetupRequest { request })
+            .await
+    }
+
+    /// Call one `harness-configuration/v1` operation with its checked frames.
+    async fn configuration_call<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+        &self,
+        request: &E::Request,
+    ) -> Result<E::Response, ClientError> {
+        let request = bcode_plugin_sdk::endpoint_request::<E>(request)
+            .map_err(|_| ClientError::Protocol("invalid configuration request".into()))?;
+        let response = self
+            .call_plugin_service(request.interface_id, request.operation, request.payload)
+            .await?;
+        if response.error.is_some() || response.payload.len() > MAX_CONFIGURATION_RESPONSE {
+            return Err(ClientError::Protocol(
+                "configured managed instances unavailable".into(),
+            ));
+        }
+        bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response.payload)
+            .map_err(|_| ClientError::Protocol("invalid configuration response".into()))
+    }
+
     async fn execution_request<T: serde::Serialize + Sync, R: serde::de::DeserializeOwned>(
         &self,
         operation: ManagedSessionOperation,
@@ -416,72 +502,23 @@ fn configured_context(
     })
 }
 
+/// The empty `request_json` of the registration snapshot and resolution operations.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CatalogRequest {}
+struct EmptyRequest {}
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrepareRequest {
-    selection: Selection,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Selection {
-    Default {},
-    Instance { instance_id: String },
-}
-
-// Local serialized contract for configuration/v1 prepare_setup. The native contracts remain
-// domain-owned; the client must not depend on the generic plugin implementation crate.
-#[derive(serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NativeSetupRequest {
-    request: bcode_harness_models::HarnessPrepareCandidateRequest,
-    response: bcode_harness_models::HarnessPrepareCandidateResponse,
-    adapter_configuration: serde_json::Value,
-    make_default: bool,
-}
-
-// Portable native structs are forward-compatible elsewhere. This sealed bootstrap route is
-// deliberately strict: reject fields that deserialization would silently discard. Opaque native
-// adapter settings retain all their fields when serialized and are not interpreted by the client.
-fn contains_unknown_fields(input: &serde_json::Value, typed: &serde_json::Value) -> bool {
-    match (input, typed) {
-        (serde_json::Value::Object(input), serde_json::Value::Object(typed)) => {
-            // The typed value leaves an unset optional off the wire, so a `null` the
-            // input spells out for it has no typed counterpart and carries nothing.
-            input.iter().any(|(key, value)| {
-                typed.get(key).map_or_else(
-                    || !value.is_null(),
-                    |known| contains_unknown_fields(value, known),
-                )
-            })
-        }
-        (serde_json::Value::Array(input), serde_json::Value::Array(typed)) => {
-            input.len() != typed.len()
-                || input
-                    .iter()
-                    .zip(typed)
-                    .any(|(value, known)| contains_unknown_fields(value, known))
-        }
-        _ => false,
-    }
-}
-
-fn validate_native_setup(payload: &[u8]) -> Result<(), ClientError> {
+/// A native setup proposal must correlate a prepared native candidate and carry the native
+/// plugin's settings as a table.
+fn validate_native_setup(
+    request: &bcode_harness_models::HarnessNativeSetupRequest,
+) -> Result<(), ClientError> {
     let invalid = || ClientError::Protocol("invalid native setup proposal".into());
-    let request: NativeSetupRequest = serde_json::from_slice(payload).map_err(|_| invalid())?;
-    let input: serde_json::Value = serde_json::from_slice(payload).map_err(|_| invalid())?;
-    let typed = serde_json::to_value(&request).map_err(|_| invalid())?;
     request.request.validate().map_err(|_| invalid())?;
     request
         .response
         .validate_for(&request.request, &request.request.candidate.plugin_id)
         .map_err(|_| invalid())?;
-    if contains_unknown_fields(&input, &typed)
-        || !(request.adapter_configuration.is_null() || request.adapter_configuration.is_object())
+    if !(request.adapter_configuration.is_null() || request.adapter_configuration.is_object())
         || !matches!(
             request.response.kind,
             bcode_harness_models::HarnessPrepareCandidateResponseKind::Prepared { .. }
@@ -492,42 +529,56 @@ fn validate_native_setup(payload: &[u8]) -> Result<(), ClientError> {
     Ok(())
 }
 
+/// Check one `harness-configuration/v1` request frame before it leaves the client.
+fn validate_configuration_request(operation: &str, payload: &[u8]) -> Result<(), ClientError> {
+    use bcode_harness_models::configuration_contract::{self as contract, client};
+    use bcode_plugin_sdk::decode_endpoint_request_payload as decode;
+    let invalid = || {
+        ClientError::Protocol("managed bootstrap only permits validated managed operations".into())
+    };
+    let budget = if operation == contract::OP_PREPARE_SETUP.as_str() {
+        MAX_SETUP_REQUEST
+    } else {
+        MAX_CONFIGURATION_REQUEST
+    };
+    if payload.len() > budget {
+        return Err(invalid());
+    }
+    if operation == contract::OP_CATALOG.as_str() {
+        return decode::<client::CatalogEndpoint>(payload)
+            .map(drop)
+            .map_err(|_| invalid());
+    }
+    if operation == contract::OP_PREPARE.as_str() {
+        let client::PrepareRequest { selection } =
+            decode::<client::PrepareEndpoint>(payload).map_err(|_| invalid())?;
+        return match selection {
+            bcode_harness_models::HarnessInstanceSelection::Default => Ok(()),
+            bcode_harness_models::HarnessInstanceSelection::Instance { instance_id }
+                if !instance_id.is_empty()
+                    && instance_id.len() <= 256
+                    && instance_id.trim() == instance_id
+                    && !instance_id.chars().any(char::is_control) =>
+            {
+                Ok(())
+            }
+            bcode_harness_models::HarnessInstanceSelection::Instance { .. } => Err(invalid()),
+        };
+    }
+    if operation == contract::OP_PREPARE_SETUP.as_str() {
+        let client::PrepareSetupRequest { request } =
+            decode::<client::PrepareSetupEndpoint>(payload).map_err(|_| invalid())?;
+        return validate_native_setup(&request);
+    }
+    Err(invalid())
+}
+
 fn validate_route(interface: &str, operation: &str, payload: &[u8]) -> Result<(), ClientError> {
     let invalid = || {
         ClientError::Protocol("managed bootstrap only permits validated managed operations".into())
     };
-    if interface == CONFIGURATION_INTERFACE {
-        let budget = if operation == "prepare_setup" {
-            MAX_SETUP_REQUEST
-        } else {
-            MAX_CONFIGURATION_REQUEST
-        };
-        if payload.len() > budget {
-            return Err(invalid());
-        }
-        return match operation {
-            "prepare_setup" => validate_native_setup(payload),
-            "catalog" => serde_json::from_slice::<CatalogRequest>(payload)
-                .map(|_| ())
-                .map_err(|_| invalid()),
-            "prepare" => {
-                let request: PrepareRequest =
-                    serde_json::from_slice(payload).map_err(|_| invalid())?;
-                match request.selection {
-                    Selection::Default {} => Ok(()),
-                    Selection::Instance { instance_id }
-                        if !instance_id.is_empty()
-                            && instance_id.len() <= 256
-                            && instance_id.trim() == instance_id
-                            && !instance_id.chars().any(char::is_control) =>
-                    {
-                        Ok(())
-                    }
-                    Selection::Instance { .. } => Err(invalid()),
-                }
-            }
-            _ => Err(invalid()),
-        };
+    if interface == bcode_harness_models::configuration_contract::INTERFACE_ID.as_str() {
+        return validate_configuration_request(operation, payload);
     }
     if interface != MANAGED_SESSION_INTERFACE_ID
         || payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES
@@ -544,7 +595,7 @@ fn validate_route(interface: &str, operation: &str, payload: &[u8]) -> Result<()
         ManagedSessionOperation::RegistrationSnapshot
             | ManagedSessionOperation::RegistrationResolution
     ) {
-        serde_json::from_str::<CatalogRequest>(&request.request_json).map_err(|_| invalid())?;
+        serde_json::from_str::<EmptyRequest>(&request.request_json).map_err(|_| invalid())?;
     } else if request.operation == ManagedSessionOperation::CommitRegistration {
         let query: bcode_ipc::harness::ManagedRegistrationCommitRequest =
             serde_json::from_str(&request.request_json).map_err(|_| invalid())?;

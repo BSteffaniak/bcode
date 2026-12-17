@@ -318,21 +318,17 @@ fn command_callback_owner(
         })
 }
 
-fn require_public_operation(interface_id: &str, operation: &str) -> Result<(), PublicPluginError> {
-    if interface_id == "bcode.harness.configuration/v1" && operation.starts_with("registrations_") {
-        return Err(PublicPluginError {
-            code: "host_only_service",
-            message: "native registration operations require application admission",
-        });
-    }
-    Ok(())
-}
-
 fn require_public_service(interface_id: &str) -> Result<(), PublicPluginError> {
     if interface_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str() {
         return Err(PublicPluginError {
             code: "host_only_service",
             message: "managed tool queue requires daemon admission",
+        });
+    }
+    if interface_id == bcode_harness_models::registrations_contract::INTERFACE_ID.as_str() {
+        return Err(PublicPluginError {
+            code: "host_only_service",
+            message: "native registration operations require application admission",
         });
     }
     Ok(())
@@ -345,7 +341,6 @@ pub async fn invoke_service(
     operation: String,
     payload: Vec<u8>,
 ) -> Result<PluginServiceOperationResult, PublicPluginError> {
-    require_public_operation(interface_id, &operation)?;
     require_public_service(interface_id)?;
     // A JSON request to a generated contract crosses as its checked frame, through the
     // schema the provider declares; its response is read back as JSON.

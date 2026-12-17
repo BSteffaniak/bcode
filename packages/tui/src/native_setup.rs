@@ -5,31 +5,9 @@ use crate::TuiError as CliError;
 use bcode_config::BcodeConfig;
 use bcode_harness_models::{
     HarnessCandidateReadiness, HarnessInstallationCandidate, HarnessPrepareCandidateRequest,
-    HarnessPrepareCandidateResponse, HarnessPrepareCandidateResponseKind, HarnessPreparedCandidate,
+    HarnessPrepareCandidateResponse, HarnessPrepareCandidateResponseKind,
 };
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PreparedInstance {
-    selection: serde_json::Value,
-    instance: bcode_harness_models::HarnessInstance,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InstanceSetup {
-    prepared: PreparedInstance,
-    configuration: serde_json::Value,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NativeSetup {
-    native: HarnessPreparedCandidate,
-    adapter_configuration: serde_json::Value,
-    harness: InstanceSetup,
-}
+use bcode_harness_models::{HarnessInstanceSelection, HarnessNativeSetup as NativeSetup};
 
 /// Result of one setup journey.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,14 +285,15 @@ async fn prepare(
         .transpose()
         .map_err(|_| unavailable("adapter settings unreadable"))?
         .unwrap_or_else(|| serde_json::json!({}));
-    let result = client.call_plugin_service("bcode.harness.configuration/v1".into(), "prepare_setup".into(), serde_json::to_vec(&serde_json::json!({
-        "request": request, "response": response, "adapter_configuration": adapter, "make_default": false,
-    })).map_err(|_| unavailable("request encoding"))?).await?;
-    if result.error.is_some() {
-        return Err(unavailable("instance settings refused"));
-    }
-    let prepared: NativeSetup = serde_json::from_slice(&result.payload)
-        .map_err(|_| unavailable("instance settings unreadable"))?;
+    let prepared = client
+        .prepare_native_setup(bcode_harness_models::HarnessNativeSetupRequest {
+            request: request.clone(),
+            response: response.clone(),
+            adapter_configuration: adapter,
+            make_default: false,
+        })
+        .await?
+        .map_err(|_| unavailable("instance settings refused"))?;
     verify(&prepared, request, &response)?;
     Ok((prepared, response))
 }
@@ -330,7 +309,9 @@ fn verify(
     if !matches!(&response.kind, HarnessPrepareCandidateResponseKind::Prepared { response: native } if native.as_ref() == &prepared.native)
         || prepared.harness.prepared.instance != prepared.native.instance
         || prepared.harness.prepared.selection
-            != serde_json::json!({"kind":"instance","instance_id":request.instance_id})
+            != (HarnessInstanceSelection::Instance {
+                instance_id: request.instance_id.clone(),
+            })
     {
         return Err(unavailable("preparation mismatch"));
     }

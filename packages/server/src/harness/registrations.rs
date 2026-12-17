@@ -1,25 +1,32 @@
 //! Native registration application operations; storage and merge policy remain plugin-owned.
 
 use super::ManagedHarnessError;
-use bcode_harness_models::{RegistrationResolution, RegistrationSnapshot};
+use bcode_harness_models::registrations_contract::client::{
+    CommitEndpoint, CommitRequest, ResolveEndpoint, ResolveRequest, SnapshotEndpoint,
+};
+use bcode_harness_models::{RegistrationFailure, RegistrationResolution, RegistrationSnapshot};
 use bcode_plugin::{PluginInvocationScope, PluginServiceConfigView};
 use std::{collections::BTreeMap, sync::Arc};
 
 const PLUGIN: &str = "bcode.harness";
-const INTERFACE: &str = "bcode.harness.configuration/v1";
 
-pub(super) async fn call<T: serde::de::DeserializeOwned>(
+/// Call one `harness-registrations/v1` operation on the generic harness plugin. A refusal by
+/// the plugin's registration store is a conflict with the reviewed state.
+async fn call<E, T>(
     view: &PluginServiceConfigView,
-    operation: &str,
-    request: &(impl serde::Serialize + Sync),
-) -> Result<T, ManagedHarnessError> {
-    let payload = serde_json::to_vec(request).map_err(|_| ManagedHarnessError::Invalid)?;
+    request: &E::Request,
+) -> Result<T, ManagedHarnessError>
+where
+    E: bmux_plugin_sdk::TypedServiceEndpoint<Response = Result<T, RegistrationFailure>>,
+{
+    let request = bcode_plugin_sdk::endpoint_request::<E>(request)
+        .map_err(|_| ManagedHarnessError::Invalid)?;
     let response = view
         .invoke_service_with_bridge_scoped(
             PLUGIN,
-            INTERFACE,
-            operation,
-            payload,
+            request.interface_id,
+            request.operation,
+            request.payload,
             PluginInvocationScope::Global,
             None,
         )
@@ -28,21 +35,24 @@ pub(super) async fn call<T: serde::de::DeserializeOwned>(
     if response.error.is_some() {
         return Err(ManagedHarnessError::Conflict);
     }
-    serde_json::from_slice(&response.payload).map_err(|_| ManagedHarnessError::Invalid)
+    bcode_plugin_sdk::decode_endpoint_response::<E>(&response)
+        .map_err(|_| ManagedHarnessError::Invalid)?
+        .map_err(|RegistrationFailure::Unavailable| ManagedHarnessError::Conflict)
 }
 
 pub async fn resolution(
     view: &PluginServiceConfigView,
 ) -> Result<RegistrationResolution, ManagedHarnessError> {
     let configurations = view.configuration_values();
-    call(
+    call::<ResolveEndpoint, _>(
         view,
-        "registrations_resolve",
-        &bcode_harness_models::RegistrationResolveRequest {
-            adapter_configurations: configurations
-                .into_iter()
-                .filter(|(id, _)| id != PLUGIN)
-                .collect(),
+        &ResolveRequest {
+            request: bcode_harness_models::RegistrationResolveRequest {
+                adapter_configurations: configurations
+                    .into_iter()
+                    .filter(|(id, _)| id != PLUGIN)
+                    .collect(),
+            },
         },
     )
     .await
@@ -72,7 +82,7 @@ pub(super) async fn effective(
 pub async fn snapshot(
     view: &PluginServiceConfigView,
 ) -> Result<RegistrationSnapshot, ManagedHarnessError> {
-    call(view, "registrations_snapshot", &serde_json::json!({})).await
+    call::<SnapshotEndpoint, _>(view, &()).await
 }
 
 pub async fn commit(
@@ -131,12 +141,13 @@ pub async fn commit(
     if current.configuration_values() != previous {
         return Err(ManagedHarnessError::Conflict);
     }
-    let result = call(
+    let result = call::<CommitEndpoint, _>(
         &current,
-        "registrations_commit",
-        &bcode_harness_models::RegistrationCommit {
-            expected_revision: query.expected_revision,
-            registration: query.expected_registration,
+        &CommitRequest {
+            request: bcode_harness_models::RegistrationCommit {
+                expected_revision: query.expected_revision,
+                registration: query.expected_registration,
+            },
         },
     )
     .await;

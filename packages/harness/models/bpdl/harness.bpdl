@@ -9,6 +9,7 @@ plugin bcode.harness version 1;
 import auth = bcode.provider_auth_managed;
 
 capability HARNESS = bcode.harness.provider;
+capability HARNESS_CONFIGURATION = bcode.harness.configuration;
 
 /// Native session lifecycle: inspection, open, submission, observation,
 /// interaction responses, control and native authentication. Every operation
@@ -1114,4 +1115,164 @@ interface harness-terminal-auth {
 
     /// Prepare a client-terminal login plan without launching or reading credentials.
     query prepare_login(request: harness-login-request) -> harness-login-reply;
+}
+
+/// Configured managed instances, served by the generic harness plugin from its
+/// non-secret configuration. Preparation grants no execution authority: the host
+/// re-admits a returned instance through managed admission before any execution
+/// or auth effect, and paths and native availability stay admission concerns.
+@capability(HARNESS_CONFIGURATION)
+@interface-version(1)
+interface harness-configuration {
+    /// Explicit selection; an absent reference never implies the default or the
+    /// first catalog entry.
+    @strict
+    @tag("kind")
+    variant harness-instance-selection {
+        /// Explicit consent to resolve the configured default; fails if none exists.
+        default,
+        /// Exact configured instance reference.
+        instance { instance_id: string },
+    }
+
+    /// Validated non-secret configuration, not proof of plugin availability or
+    /// auth readiness.
+    @strict
+    record harness-prepared-instance {
+        /// The selection, so callers can tell a default from an exact reference.
+        selection: harness-instance-selection,
+        /// Exact resolved instance; native admission verifies it independently.
+        instance: harness.harness-instance,
+    }
+
+    /// Bounded catalog of enabled instances, keyed by instance id. No implicit
+    /// recommendation is made.
+    @strict
+    record harness-instance-catalog {
+        default_instance: string?,
+        instances: map<string, harness.harness-instance>,
+    }
+
+    /// Native-correlated setup proposal. Adapter settings are proposals only and
+    /// stay native-plugin-owned.
+    @strict
+    record harness-native-setup-request {
+        /// Exact native preparation request, with the selected candidate and instance id.
+        request: harness-candidates.harness-prepare-candidate-request,
+        /// The selected native plugin's correlated `prepare_candidate` response.
+        response: harness-candidates.harness-prepare-candidate-response,
+        /// The native plugin's complete current settings (non-secret configuration only).
+        adapter_configuration: json,
+        /// Explicit consent to make this instance the catalog default.
+        make_default: bool,
+    }
+
+    /// Reviewable generic settings, not a write receipt or availability evidence.
+    @strict
+    record harness-instance-setup {
+        /// Exact instance preparation for managed admission after configuration.
+        prepared: harness-prepared-instance,
+        /// Full proposed generic configuration; unrelated instances are retained.
+        configuration: json,
+    }
+
+    /// Both plugins' proposals, for one policy-fenced atomic configuration edit.
+    @strict
+    record harness-native-setup {
+        /// Native proposal: exact candidate, instance binding and adapter entry.
+        native: harness-candidates.harness-prepared-candidate,
+        /// Full native plugin settings with only the selected instance inserted.
+        adapter_configuration: json,
+        /// Full generic catalog settings and the prepared instance.
+        harness: harness-instance-setup,
+    }
+
+    /// Why configuration could not be read or prepared.
+    enum harness-configuration-failure {
+        /// The configuration is absent or disabled.
+        disabled,
+        /// The configuration is malformed or exceeds its bounds.
+        invalid_configuration,
+        /// The request is malformed or inconsistent.
+        invalid_request,
+        /// The selected instance is not configured and enabled.
+        instance_unavailable,
+        /// The reference is already configured differently.
+        instance_conflict,
+        /// The native preparation did not prepare a candidate.
+        candidate_unavailable,
+    }
+
+    /// Enabled instances and the explicitly configured default.
+    query catalog() -> result<harness-instance-catalog, harness-configuration-failure>;
+    /// Resolve exactly one explicit reference or the explicitly requested default.
+    query prepare(selection: harness-instance-selection) -> result<harness-prepared-instance, harness-configuration-failure>;
+    /// Preview configuration for one native-prepared candidate; never writes it.
+    query prepare_setup(request: harness-native-setup-request) -> result<harness-native-setup, harness-configuration-failure>;
+}
+
+/// Durable, plugin-owned local registrations of native installations. No
+/// credentials or readiness are stored. Host-only: callers reach it through
+/// managed application admission, never as a public plugin service.
+@capability(HARNESS_CONFIGURATION)
+@interface-version(1)
+interface harness-registrations {
+    /// A reviewed native installation, never an auth readiness assertion.
+    @strict
+    record registration {
+        /// Exact installation/account identity.
+        instance: harness.harness-instance,
+        /// Native-plugin-owned, non-secret preparation settings.
+        adapter_settings: json,
+    }
+
+    /// Bounded local state with an optimistic concurrency identity.
+    @strict
+    record registration-snapshot {
+        /// Digest of the exact stored state.
+        revision: string,
+        /// Registered installations keyed by instance id.
+        registrations: map<string, registration>,
+    }
+
+    /// A reviewed mutation; grants no native execution authority.
+    @strict
+    record registration-commit {
+        /// The snapshot revision the change was reviewed against.
+        expected_revision: string,
+        /// Complete installation to add.
+        registration: registration,
+    }
+
+    /// Host-admitted native adapter declarations, keyed by plugin id.
+    @strict
+    record registration-resolve-request {
+        adapter_configurations: map<string, json>,
+    }
+
+    /// Effective projection; local state never re-enables disabled declarations.
+    @strict
+    record registration-resolution {
+        /// Local snapshot identity.
+        revision: string,
+        /// Complete generic and adapter configurations, keyed by plugin id.
+        configurations: map<string, json>,
+        /// Each instance's source: `configured` or `local`.
+        origins: map<string, string>,
+        /// Local ids shadowed by differing declarations.
+        shadowed: list<string>,
+    }
+
+    /// Why registration state could not be used.
+    enum registration-failure {
+        /// The state is unreadable, changed since review or needs maintenance.
+        unavailable,
+    }
+
+    /// Read the local registrations.
+    command snapshot() -> result<registration-snapshot, registration-failure>;
+    /// Merge local registrations into the declared configurations.
+    command resolve(request: registration-resolve-request) -> result<registration-resolution, registration-failure>;
+    /// Add one registration if the state still has the reviewed revision.
+    command commit(request: registration-commit) -> result<registration-snapshot, registration-failure>;
 }

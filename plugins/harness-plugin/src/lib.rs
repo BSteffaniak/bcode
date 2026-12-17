@@ -74,13 +74,17 @@ impl ConcurrentRustPlugin for HarnessPlugin {
     }
 
     fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        match (
-            context.request.interface_id.as_str(),
-            context.request.operation.as_str(),
-        ) {
-            (configuration::INTERFACE_ID, _) => configuration::invoke(&context),
-            (bcode_plugin_sdk::child_outcome::INTERFACE_ID, _) => notifications::invoke(&context),
-            (bcode_plugin_sdk::dispatch_notification::INTERFACE_ID, _) => {
+        let interface = context.request.interface_id.as_str();
+        match interface {
+            _ if interface
+                == bcode_harness_models::configuration_contract::INTERFACE_ID.as_str()
+                || interface
+                    == bcode_harness_models::registrations_contract::INTERFACE_ID.as_str() =>
+            {
+                configuration::invoke(&context)
+            }
+            bcode_plugin_sdk::child_outcome::INTERFACE_ID => notifications::invoke(&context),
+            bcode_plugin_sdk::dispatch_notification::INTERFACE_ID => {
                 notifications::invoke_dispatch(&context)
             }
             _ if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) => {

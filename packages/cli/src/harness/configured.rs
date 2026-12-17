@@ -2,7 +2,9 @@
 use crate::CliError;
 use bcode_client::ManagedSessionClient;
 use bcode_harness_models::{
-    HARNESS_SCHEMA_VERSION, HarnessInstance, HarnessOpenRequest, HarnessRequest, HarnessRequestKind,
+    HARNESS_SCHEMA_VERSION, HarnessInstance, HarnessInstanceCatalog,
+    HarnessInstanceSelection as Selection, HarnessOpenRequest, HarnessPreparedInstance,
+    HarnessRequest, HarnessRequestKind,
 };
 use bcode_ipc::harness::{
     MANAGED_SESSION_INTERFACE_ID, MANAGED_SESSION_VERSION, ManagedSessionCall,
@@ -10,10 +12,8 @@ use bcode_ipc::harness::{
 };
 use bcode_session_models::SessionId;
 use clap::Args;
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 
-const CONFIGURATION_INTERFACE: &str = "bcode.harness.configuration/v1";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Explicit configured selection and retained open identity; no native launch or auth arguments.
@@ -43,28 +43,6 @@ pub struct OpenOptions {
     open_id: Option<String>,
 }
 
-// Wire DTOs belong to the independently versioned service, not a concrete plugin dependency.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Selection {
-    Default {},
-    Instance { instance_id: String },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PreparedInstance {
-    selection: Selection,
-    instance: HarnessInstance,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Catalog {
-    default_instance: Option<String>,
-    instances: BTreeMap<String, HarnessInstance>,
-}
-
 fn invalid(message: &str) -> CliError {
     CliError::InvalidArguments(message.into())
 }
@@ -77,7 +55,7 @@ impl OpenOptions {
                     instance_id: instance_id.clone(),
                 })
             }
-            (None, true) => Ok(Selection::Default {}),
+            (None, true) => Ok(Selection::Default),
             _ => Err(invalid(
                 "choose exactly one of --instance or --default-instance",
             )),
@@ -147,34 +125,16 @@ fn envelope(call: &ManagedSessionCall) -> Result<ManagedSessionRequest, CliError
     })
 }
 
-async fn configuration<T: serde::de::DeserializeOwned>(
-    client: &ManagedSessionClient,
-    operation: &str,
-    payload: serde_json::Value,
-) -> Result<T, CliError> {
-    let response = client
-        .call_plugin_service(
-            CONFIGURATION_INTERFACE.into(),
-            operation.into(),
-            serde_json::to_vec(&payload)?,
-        )
-        .await?;
-    if response.error.is_some() || response.payload.len() > MAX_RESPONSE_BYTES {
-        return Err(invalid(
-            "configured managed instances unavailable; inspect enabled harness configuration",
-        ));
-    }
-    serde_json::from_slice(&response.payload)
-        .map_err(|_| invalid("invalid managed configuration response"))
+/// The failure every configured-instance refusal reports; the plugin's reason is not detailed.
+fn unavailable() -> CliError {
+    invalid("configured managed instances unavailable; inspect enabled harness configuration")
 }
 
 pub(super) async fn list() -> Result<(), CliError> {
-    let catalog: Catalog = configuration(
-        &ManagedSessionClient::default_endpoint(),
-        "catalog",
-        serde_json::json!({}),
-    )
-    .await?;
+    let catalog: HarnessInstanceCatalog = ManagedSessionClient::default_endpoint()
+        .configured_instances()
+        .await?
+        .map_err(|_| unavailable())?;
     for (reference, instance) in &catalog.instances {
         if reference != &instance.instance_id || instance.validate().is_err() {
             return Err(invalid("invalid managed instance catalog"));
@@ -191,7 +151,10 @@ pub(super) async fn list() -> Result<(), CliError> {
     Ok(())
 }
 
-fn verify_prepared(selection: &Selection, prepared: &PreparedInstance) -> Result<(), CliError> {
+fn verify_prepared(
+    selection: &Selection,
+    prepared: &HarnessPreparedInstance,
+) -> Result<(), CliError> {
     if &prepared.selection != selection || prepared.instance.validate().is_err() {
         return Err(invalid("managed instance preparation mismatch"));
     }
@@ -206,12 +169,10 @@ fn verify_prepared(selection: &Selection, prepared: &PreparedInstance) -> Result
 pub(super) async fn open(options: OpenOptions) -> Result<(), CliError> {
     let selection = options.selection()?;
     let client = ManagedSessionClient::default_endpoint();
-    let prepared: PreparedInstance = configuration(
-        &client,
-        "prepare",
-        serde_json::json!({"selection": selection}),
-    )
-    .await?;
+    let prepared = client
+        .prepare_configured_instance(selection.clone())
+        .await?
+        .map_err(|_| unavailable())?;
     verify_prepared(&selection, &prepared)?;
     let call = options.build_call(prepared.instance)?;
     let request = envelope(&call)?;

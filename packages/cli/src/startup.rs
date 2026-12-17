@@ -2,6 +2,12 @@
 
 use super::{CliError, load_cli_plugin_host};
 use bcode_config::BcodeConfig;
+// Configured-instance references are non-secret, never readiness evidence or authority to
+// invoke native processes.
+use bcode_harness_models::{
+    HarnessConfigurationFailure, HarnessInstanceCatalog as BackendCatalog,
+    HarnessInstanceSelection as BackendSelection, HarnessPreparedInstance as PreparedBackend,
+};
 use bcode_provider_auth::startup::{StartupAuthCandidate, discover_candidates};
 use std::io::IsTerminal as _;
 
@@ -150,31 +156,6 @@ pub async fn route(
     Ok(true)
 }
 
-const HARNESS_CONFIGURATION_INTERFACE: &str = "bcode.harness.configuration/v1";
-
-// Wire DTOs for the plugin-owned configuration service. These are non-secret
-// references, never readiness evidence or authority to invoke native processes.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum BackendSelection {
-    Default {},
-    Instance { instance_id: String },
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BackendCatalog {
-    default_instance: Option<String>,
-    instances: std::collections::BTreeMap<String, bcode_harness_models::HarnessInstance>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PreparedBackend {
-    selection: BackendSelection,
-    instance: bcode_harness_models::HarnessInstance,
-}
-
 fn backend_choices(catalog: &BackendCatalog) -> Result<Vec<BackendSelection>, CliError> {
     if catalog.instances.len() > 128
         || catalog
@@ -192,7 +173,7 @@ fn backend_choices(catalog: &BackendCatalog) -> Result<Vec<BackendSelection>, Cl
     }
     let mut choices = Vec::new();
     if catalog.default_instance.is_some() {
-        choices.push(BackendSelection::Default {});
+        choices.push(BackendSelection::Default);
     }
     choices.extend(
         catalog
@@ -211,7 +192,7 @@ fn verify_prepared_backend(
     prepared: &PreparedBackend,
 ) -> Result<(), CliError> {
     let id = match selection {
-        BackendSelection::Default {} => catalog.default_instance.as_deref(),
+        BackendSelection::Default => catalog.default_instance.as_deref(),
         BackendSelection::Instance { instance_id } => Some(instance_id.as_str()),
     };
     if prepared.selection != *selection
@@ -236,24 +217,16 @@ async fn configured_backend_catalog(
     _config: &bcode_config::BcodeConfig,
     remembered_managed: bool,
 ) -> Result<Option<BackendCatalog>, CliError> {
-    let response = bcode_client::ManagedSessionClient::default_endpoint()
-        .call_plugin_service(
-            HARNESS_CONFIGURATION_INTERFACE.into(),
-            "catalog".into(),
-            b"{}".to_vec(),
-        )
-        .await?;
-    if let Some(error) = response.error {
-        if error.code == "configuration_disabled" && !remembered_managed {
-            return Ok(None);
-        }
-        return Err(CliError::InvalidArguments(
+    match bcode_client::ManagedSessionClient::default_endpoint()
+        .configured_instances()
+        .await?
+    {
+        Ok(catalog) => Ok(Some(catalog)),
+        Err(HarnessConfigurationFailure::Disabled) if !remembered_managed => Ok(None),
+        Err(_) => Err(CliError::InvalidArguments(
             "Native registration catalog unavailable; no fallback selected".into(),
-        ));
+        )),
     }
-    Ok(Some(serde_json::from_slice(&response.payload).map_err(
-        |_| CliError::InvalidArguments("Invalid native registration catalog".into()),
-    )?))
 }
 
 async fn route_backend_selection(
@@ -282,7 +255,10 @@ async fn route_backend_selection(
     }
     let remembered_managed = config.execution.default_selection.is_some();
     // Provider preferences returned above; any remaining saved route is native.
-    if !host.has_service("bcode.harness", HARNESS_CONFIGURATION_INTERFACE) {
+    if !host.has_service(
+        "bcode.harness",
+        bcode_harness_models::configuration_contract::INTERFACE_ID.as_str(),
+    ) {
         if remembered_managed {
             return Err(CliError::InvalidArguments("Remembered managed route is disabled; enable it in Setup or explicitly change the execution preference. No provider fallback was selected".into()));
         }
@@ -429,23 +405,11 @@ async fn launch_execution_choice(
                 entries, selection.clone(),
             ).map_err(|_| CliError::InvalidArguments("The exact model/account is unavailable, ambiguous, or not ready. Use Setup/sign in or explicitly change the execution preference. No fallback was selected".into()))?;
             let backend = BackendSelection::Instance { instance_id };
-            let response = bcode_client::ManagedSessionClient::default_endpoint()
-                .call_plugin_service(
-                    HARNESS_CONFIGURATION_INTERFACE.into(),
-                    "prepare".into(),
-                    serde_json::to_vec(&serde_json::json!({"selection": backend})).map_err(
-                        |_| CliError::InvalidArguments("Invalid backend selection".into()),
-                    )?,
-                )
-                .await?;
-            if response.error.is_some() {
-                return Err(CliError::InvalidArguments(
-                    "Native backend preparation unavailable".into(),
-                ));
-            }
-            let prepared: PreparedBackend =
-                serde_json::from_slice(&response.payload).map_err(|_| {
-                    CliError::InvalidArguments("Invalid native preparation response".into())
+            let prepared = bcode_client::ManagedSessionClient::default_endpoint()
+                .prepare_configured_instance(backend.clone())
+                .await?
+                .map_err(|_| {
+                    CliError::InvalidArguments("Native backend preparation unavailable".into())
                 })?;
             verify_prepared_backend(catalog, &backend, &prepared)?;
             if review_preference
@@ -1656,19 +1620,15 @@ mod tests {
         catalog.default_instance = Some(prepared.instance.instance_id.clone());
         assert_eq!(
             super::backend_choices(&catalog).unwrap()[0],
-            super::BackendSelection::Default {}
+            super::BackendSelection::Default
         );
         // Requesting an exact reference cannot be answered as default, even when
         // both currently resolve to the same instance.
-        prepared.selection = super::BackendSelection::Default {};
+        prepared.selection = super::BackendSelection::Default;
         assert!(super::verify_prepared_backend(&catalog, &selection, &prepared).is_err());
         assert!(
-            super::verify_prepared_backend(
-                &catalog,
-                &super::BackendSelection::Default {},
-                &prepared
-            )
-            .is_ok()
+            super::verify_prepared_backend(&catalog, &super::BackendSelection::Default, &prepared)
+                .is_ok()
         );
         prepared.selection = selection.clone();
         prepared.instance.auth.profile = "different-billing-profile".into();

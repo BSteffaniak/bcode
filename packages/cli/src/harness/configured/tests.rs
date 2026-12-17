@@ -44,7 +44,7 @@ fn selection_is_explicit_and_exclusive() {
         options(&["test", "open", "--default-instance"])
             .selection()
             .unwrap(),
-        Selection::Default {}
+        Selection::Default
     );
     assert_eq!(
         options(&["test", "open", "--instance", "primary"])
@@ -165,7 +165,7 @@ fn preparation_must_echo_selection_and_exact_reference() {
     let selection = Selection::Instance {
         instance_id: "primary".into(),
     };
-    let mut prepared = PreparedInstance {
+    let mut prepared = HarnessPreparedInstance {
         selection: selection.clone(),
         instance: instance(),
     };
@@ -173,6 +173,6 @@ fn preparation_must_echo_selection_and_exact_reference() {
     prepared.instance.instance_id = "other".into();
     assert!(verify_prepared(&selection, &prepared).is_err());
     prepared.instance = instance();
-    prepared.selection = Selection::Default {};
+    prepared.selection = Selection::Default;
     assert!(verify_prepared(&selection, &prepared).is_err());
 }

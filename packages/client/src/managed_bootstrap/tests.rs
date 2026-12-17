@@ -134,36 +134,61 @@ fn malformed_auth_and_unknown_profile_are_not_deferred() {
 
 #[test]
 fn managed_route_surface_rejects_models_and_arbitrary_services() {
+    use bcode_harness_models::HarnessInstanceSelection;
+    use bcode_harness_models::configuration_contract::{self as contract, client};
+    let configuration = contract::INTERFACE_ID;
+    let configuration = configuration.as_str();
+    let catalog =
+        bcode_plugin_sdk::endpoint_request_payload::<client::CatalogEndpoint>(&()).unwrap();
+    let prepare = |selection| {
+        bcode_plugin_sdk::endpoint_request_payload::<client::PrepareEndpoint>(
+            &client::PrepareRequest { selection },
+        )
+        .unwrap()
+    };
     for (interface, operation, payload) in [
         ("model-provider/v1", "run_turn", b"{}".as_slice()),
         ("other.service/v1", "anything", b"{}".as_slice()),
-        (CONFIGURATION_INTERFACE, "other", b"{}".as_slice()),
-        (CONFIGURATION_INTERFACE, "prepare", b"{}".as_slice()),
+        (configuration, "other", catalog.as_slice()),
+        (configuration, "prepare", b"{}".as_slice()),
         (
-            CONFIGURATION_INTERFACE,
+            configuration,
             "catalog",
             br#"{"unexpected":true}"#.as_slice(),
         ),
+        (configuration, "prepare", catalog.as_slice()),
         (MANAGED_SESSION_INTERFACE_ID, "start", b"{}".as_slice()),
     ] {
         assert!(validate_route(interface, operation, payload).is_err());
     }
-    assert!(validate_route(CONFIGURATION_INTERFACE, "catalog", b"{}").is_ok());
+    assert!(validate_route(configuration, "catalog", &catalog).is_ok());
     assert!(
         validate_route(
-            CONFIGURATION_INTERFACE,
+            configuration,
             "prepare",
-            br#"{"selection":{"kind":"default"}}"#
+            &prepare(HarnessInstanceSelection::Default)
         )
         .is_ok()
     );
     assert!(
         validate_route(
-            CONFIGURATION_INTERFACE,
+            configuration,
             "prepare",
-            br#"{"selection":{"kind":"instance","instance_id":"primary"}}"#
+            &prepare(HarnessInstanceSelection::Instance {
+                instance_id: "primary".into()
+            })
         )
         .is_ok()
+    );
+    assert!(
+        validate_route(
+            configuration,
+            "prepare",
+            &prepare(HarnessInstanceSelection::Instance {
+                instance_id: " padded".into()
+            })
+        )
+        .is_err()
     );
 }
 
@@ -174,14 +199,7 @@ async fn malformed_configuration_stays_connection_blocking_and_routes_fail_befor
             "invalid configuration".into(),
         ))),
     };
-    let error = client
-        .call_plugin_service(
-            CONFIGURATION_INTERFACE.into(),
-            "catalog".into(),
-            b"{}".to_vec(),
-        )
-        .await
-        .unwrap_err();
+    let error = client.configured_instances().await.unwrap_err();
     assert!(error.to_string().contains("invalid configuration"));
     let error = client
         .call_plugin_service(

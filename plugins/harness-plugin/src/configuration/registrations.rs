@@ -1,10 +1,15 @@
-//! Durable, plugin-owned installation registration. No credential or readiness persistence.
+//! Durable, plugin-owned installation registration (`harness-registrations/v1`). No credential
+//! or readiness persistence.
 use bcode_confined_fs::{Creation, Dir, OpenOptions, RenameMode};
+use bcode_harness_models::registrations_contract::client::{
+    CommitEndpoint, CommitRequest, ResolveEndpoint, ResolveRequest, SnapshotEndpoint,
+};
 use bcode_harness_models::{
-    Registration, RegistrationCommit, RegistrationResolution, RegistrationResolveRequest,
-    RegistrationSnapshot,
+    Registration, RegistrationCommit, RegistrationFailure, RegistrationResolution,
+    RegistrationResolveRequest, RegistrationSnapshot, registrations_contract,
 };
 use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -21,13 +26,11 @@ struct State {
     version: u32,
     registrations: BTreeMap<String, Registration>,
 }
-fn invalid() -> ServiceResponse {
-    ServiceResponse::error(
-        "registration_unavailable",
-        "Native registration state is unavailable, changed or requires maintenance",
-    )
+/// Registration state is unavailable, changed or requires maintenance.
+const fn invalid() -> RegistrationFailure {
+    RegistrationFailure::Unavailable
 }
-fn load(root: Option<&Dir>) -> Result<RegistrationSnapshot, ServiceResponse> {
+fn load(root: Option<&Dir>) -> Result<RegistrationSnapshot, RegistrationFailure> {
     let mut bytes = Vec::new();
     let mut present = false;
     if let Some(root) = root {
@@ -73,7 +76,7 @@ fn load(root: Option<&Dir>) -> Result<RegistrationSnapshot, ServiceResponse> {
         registrations: state.registrations,
     })
 }
-fn validate(entry: &Registration) -> Result<(), ServiceResponse> {
+fn validate(entry: &Registration) -> Result<(), RegistrationFailure> {
     entry.instance.validate().map_err(|_| invalid())?;
     if !entry.adapter_settings.is_object()
         || serde_json::to_vec(&entry.adapter_settings)
@@ -85,7 +88,7 @@ fn validate(entry: &Registration) -> Result<(), ServiceResponse> {
     }
     Ok(())
 }
-fn root(context: &NativeServiceContext, create: bool) -> Result<Option<Dir>, ServiceResponse> {
+fn root(context: &NativeServiceContext, create: bool) -> Result<Option<Dir>, RegistrationFailure> {
     let Some(path) = &context.config.durable_state_root else {
         return if create { Err(invalid()) } else { Ok(None) };
     };
@@ -102,7 +105,7 @@ fn resolve(
     config: &serde_json::Value,
     request: RegistrationResolveRequest,
     snapshot: RegistrationSnapshot,
-) -> Result<RegistrationResolution, ServiceResponse> {
+) -> Result<RegistrationResolution, RegistrationFailure> {
     let mut generic = if config.is_null() {
         serde_json::json!({})
     } else {
@@ -174,7 +177,7 @@ fn resolve(
     })
 }
 /// This plugin's configuration with its local native registrations merged in as instances,
-/// exactly as `registrations_resolve` merges them for the host's effective views: a declared
+/// exactly as `resolve` merges them for the host's effective views: a declared
 /// instance wins as a whole, and nothing is added when the plugin's configuration is disabled.
 /// When the registration state cannot be read, the declared configuration is returned
 /// unchanged, so a damaged registration file never hides declared instances.
@@ -200,7 +203,7 @@ pub fn with_local_instances(context: &NativeServiceContext) -> serde_json::Value
             },
             snapshot,
         )?;
-        Ok::<_, ServiceResponse>(resolved.configurations.remove(crate::PLUGIN_ID))
+        Ok::<_, RegistrationFailure>(resolved.configurations.remove(crate::PLUGIN_ID))
     })();
     match merged {
         Ok(Some(config)) => config,
@@ -208,93 +211,104 @@ pub fn with_local_instances(context: &NativeServiceContext) -> serde_json::Value
     }
 }
 
+/// Serve one `harness-registrations/v1` operation.
 pub(super) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    let result = (|| match context.request.operation.as_str() {
-        "registrations_snapshot" => {
-            let root = root(context, false)?;
-            Ok(crate::json_response(&load(root.as_ref())?))
-        }
-        "registrations_resolve" => {
-            let request = context
-                .request
-                .payload_json::<RegistrationResolveRequest>()
-                .map_err(|_| invalid())?;
-            let root = root(context, false)?;
-            Ok(crate::json_response(&resolve(
-                &context.config.config,
-                request,
-                load(root.as_ref())?,
-            )?))
-        }
-        "registrations_commit" => {
-            let request = context
-                .request
-                .payload_json::<RegistrationCommit>()
-                .map_err(|_| invalid())?;
-            validate(&request.registration)?;
-            if context.config.config.get("enabled") == Some(&serde_json::json!(false))
-                || context
-                    .config
-                    .config
-                    .get("instances")
-                    .and_then(|v| v.get(&request.registration.instance.instance_id))
-                    .is_some()
-            {
-                return Err(invalid());
+    if context.request.payload.len() > super::MAX_CONFIG_BYTES {
+        return ServiceResponse::error("invalid_request", "invalid native registration request");
+    }
+    let operation = context.request.operation.as_str();
+    let config = &context.config.config;
+    if operation == registrations_contract::OP_RESOLVE.as_str() {
+        return match decode_endpoint_request::<ResolveEndpoint>(&context.request) {
+            Ok(ResolveRequest { request }) => endpoint_response::<ResolveEndpoint>(
+                &root(context, false)
+                    .and_then(|root| load(root.as_ref()))
+                    .and_then(|snapshot| resolve(config, request, snapshot)),
+            ),
+            Err(response) => response,
+        };
+    }
+    if operation == registrations_contract::OP_COMMIT.as_str() {
+        return match decode_endpoint_request::<CommitEndpoint>(&context.request) {
+            Ok(CommitRequest { request }) => {
+                endpoint_response::<CommitEndpoint>(&commit(context, request))
             }
-            let dir = root(context, true)?.ok_or_else(invalid)?;
-            let lock = dir
-                .open_file(
-                    OsStr::new("registrations.lock"),
-                    OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .creation(Creation::IfMissing),
-                )
-                .map_err(|_| invalid())?;
-            lock.lock().map_err(|_| invalid())?;
-            let mut snapshot = load(Some(&dir))?;
-            if snapshot.revision != request.expected_revision {
-                return Err(invalid());
-            }
-            snapshot.registrations.insert(
-                request.registration.instance.instance_id.clone(),
-                request.registration,
-            );
-            let bytes = serde_json::to_vec(&State {
-                version: 1,
-                registrations: snapshot.registrations,
-            })
-            .map_err(|_| invalid())?;
-            if bytes.len() as u64 > MAX_BYTES {
-                return Err(invalid());
-            }
-            let name = format!("registrations-{}.tmp", uuid::Uuid::new_v4());
-            let mut file = dir
-                .open_file(
-                    OsStr::new(&name),
-                    OpenOptions::new()
-                        .write(true)
-                        .creation(Creation::New)
-                        .private(true),
-                )
-                .map_err(|_| invalid())?;
-            file.write_all(&bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(|_| invalid())?;
-            dir.rename(
-                OsStr::new(&name),
-                &dir,
-                OsStr::new(FILE),
-                RenameMode::Replace,
-            )
-            .map_err(|_| invalid())?;
-            dir.sync().map_err(|_| invalid())?;
-            Ok(crate::json_response(&load(Some(&dir))?))
-        }
-        _ => Err(invalid()),
-    })();
-    result.unwrap_or_else(|error| error)
+            Err(response) => response,
+        };
+    }
+    match decode_endpoint_request::<SnapshotEndpoint>(&context.request) {
+        Ok(()) => endpoint_response::<SnapshotEndpoint>(
+            &root(context, false).and_then(|root| load(root.as_ref())),
+        ),
+        Err(response) => response,
+    }
+}
+
+/// Add one reviewed registration if the stored state still has the reviewed revision.
+fn commit(
+    context: &NativeServiceContext,
+    request: RegistrationCommit,
+) -> Result<RegistrationSnapshot, RegistrationFailure> {
+    validate(&request.registration)?;
+    if context.config.config.get("enabled") == Some(&serde_json::json!(false))
+        || context
+            .config
+            .config
+            .get("instances")
+            .and_then(|v| v.get(&request.registration.instance.instance_id))
+            .is_some()
+    {
+        return Err(invalid());
+    }
+    let dir = root(context, true)?.ok_or_else(invalid)?;
+    let lock = dir
+        .open_file(
+            OsStr::new("registrations.lock"),
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .creation(Creation::IfMissing),
+        )
+        .map_err(|_| invalid())?;
+    lock.lock().map_err(|_| invalid())?;
+    let mut snapshot = load(Some(&dir))?;
+    if snapshot.revision != request.expected_revision {
+        return Err(invalid());
+    }
+    snapshot.registrations.insert(
+        request.registration.instance.instance_id.clone(),
+        request.registration,
+    );
+    let bytes = serde_json::to_vec(&State {
+        version: 1,
+        registrations: snapshot.registrations,
+    })
+    .map_err(|_| invalid())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(invalid());
+    }
+    let name = format!("registrations-{}.tmp", uuid::Uuid::new_v4());
+    let mut file = dir
+        .open_file(
+            OsStr::new(&name),
+            OpenOptions::new()
+                .write(true)
+                .creation(Creation::New)
+                .private(true),
+        )
+        .map_err(|_| invalid())?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| invalid())?;
+    dir.rename(
+        OsStr::new(&name),
+        &dir,
+        OsStr::new(FILE),
+        RenameMode::Replace,
+    )
+    .map_err(|_| invalid())?;
+    dir.sync().map_err(|_| invalid())?;
+    load(Some(&dir))
 }
 
 #[cfg(test)]
@@ -303,6 +317,18 @@ mod tests {
     use serde_json::json;
     fn entry() -> Registration {
         serde_json::from_value(json!({"instance":{"instance_id":"claude", "plugin_id":"example.native", "executable":"/bin/native", "config_namespace":"/native", "auth":{"provider_id":"native", "profile":"native", "credential_namespace":"/native", "custody":"native_managed"}}, "adapter_settings":{"executable":"/bin/native","config_directory":"/native"}})).unwrap()
+    }
+    fn commit_context(request: RegistrationCommit) -> NativeServiceContext {
+        super::super::tests::context(
+            json!({}),
+            bcode_plugin_sdk::endpoint_request::<CommitEndpoint>(&CommitRequest { request })
+                .unwrap(),
+        )
+    }
+    fn committed(
+        context: &NativeServiceContext,
+    ) -> Result<RegistrationSnapshot, RegistrationFailure> {
+        bcode_plugin_sdk::decode_endpoint_response::<CommitEndpoint>(&invoke(context)).unwrap()
     }
     fn snapshot() -> RegistrationSnapshot {
         RegistrationSnapshot {
@@ -369,20 +395,15 @@ mod tests {
     #[test]
     fn commit_is_revision_checked_durable_and_confined() {
         let temp = tempfile::tempdir().unwrap();
-        let mut context =
-            super::super::tests::context(json!({}), "registrations_commit", &json!({}));
-        context.config.durable_state_root = Some(temp.path().to_path_buf());
         let initial = load(None).unwrap();
-        let request = RegistrationCommit {
+        let mut context = commit_context(RegistrationCommit {
             expected_revision: initial.revision,
             registration: entry(),
-        };
-        context.request.payload = serde_json::to_vec(&request).unwrap();
-        let response = invoke(&context);
-        assert!(response.error.is_none(), "{:?}", response.error);
-        let stored: RegistrationSnapshot = serde_json::from_slice(&response.payload).unwrap();
+        });
+        context.config.durable_state_root = Some(temp.path().to_path_buf());
+        let stored = committed(&context).unwrap();
         assert_eq!(stored.registrations["claude"], entry());
-        assert!(invoke(&context).error.is_some());
+        assert_eq!(committed(&context), Err(RegistrationFailure::Unavailable));
         let dir = Dir::open(temp.path()).unwrap();
         assert_eq!(load(Some(&dir)).unwrap().revision, stored.revision);
         assert!(temp.path().join(FILE).is_file());
@@ -390,17 +411,14 @@ mod tests {
     #[test]
     fn harness_tools_see_registered_instances_but_declarations_win() {
         let temp = tempfile::tempdir().unwrap();
-        let mut context =
-            super::super::tests::context(json!({}), "registrations_commit", &json!({}));
+        let mut context = commit_context(RegistrationCommit {
+            expected_revision: load(None).unwrap().revision,
+            registration: entry(),
+        });
         context.config.durable_state_root = Some(temp.path().to_path_buf());
         // Without registrations the declared configuration is used unchanged.
         assert_eq!(with_local_instances(&context), json!({}));
-        context.request.payload = serde_json::to_vec(&RegistrationCommit {
-            expected_revision: load(None).unwrap().revision,
-            registration: entry(),
-        })
-        .unwrap();
-        assert!(invoke(&context).error.is_none());
+        committed(&context).unwrap();
 
         let merged = with_local_instances(&context);
         let catalog = crate::configuration::catalog_value(&merged).unwrap();

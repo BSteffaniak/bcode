@@ -74,6 +74,12 @@ pub use bpdl::harness_candidates::{
     HarnessPrepareCandidateRequest, HarnessPrepareCandidateResponse,
     HarnessPrepareCandidateResponseKind, HarnessPreparedCandidate,
 };
+/// Interface identity, operations and endpoints of `harness-configuration/v1`.
+pub use bpdl::harness_configuration as configuration_contract;
+pub use bpdl::harness_configuration::{
+    HarnessConfigurationFailure, HarnessInstanceCatalog, HarnessInstanceSelection,
+    HarnessInstanceSetup, HarnessNativeSetup, HarnessNativeSetupRequest, HarnessPreparedInstance,
+};
 /// Interface identity, operations and endpoints of `harness-models/v1`.
 pub use bpdl::harness_models as models_contract;
 pub use bpdl::harness_models::{
@@ -85,6 +91,12 @@ pub use bpdl::harness_recovery as recovery_contract;
 pub use bpdl::harness_recovery::{
     HarnessRecoveryRequest, HarnessRecoveryRequestKind, HarnessRecoveryResponse,
     HarnessRecoveryResponseKind,
+};
+/// Interface identity, operations and endpoints of `harness-registrations/v1`.
+pub use bpdl::harness_registrations as registrations_contract;
+pub use bpdl::harness_registrations::{
+    Registration, RegistrationCommit, RegistrationFailure, RegistrationResolution,
+    RegistrationResolveRequest, RegistrationSnapshot,
 };
 /// Interface identity, operations and endpoints of `harness-terminal-auth/v1`.
 pub use bpdl::harness_terminal_auth as terminal_auth_contract;
@@ -198,8 +210,6 @@ pub(crate) fn wire<T: Serialize>(value: &T, maximum: usize) -> Result<(), Harnes
         .map_err(|_| HarnessContractError::BoundsExceeded)
 }
 
-mod registrations;
-pub use registrations::*;
 /// Checked frames need the plugin SDK, which a browser build does not carry.
 #[cfg(not(target_arch = "wasm32"))]
 mod wire;

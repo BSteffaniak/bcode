@@ -1,6 +1,9 @@
 //! Real framed IPC with a fake peer. No native harness or inference is launched.
 mod lifecycle;
 use super::*;
+use bcode_harness_models::configuration_contract::client::{
+    CatalogEndpoint, PrepareEndpoint, PrepareRequest,
+};
 use bcode_ipc::{Request, Response, ResponsePayload};
 use tokio::io::AsyncReadExt as _;
 
@@ -61,17 +64,16 @@ env = "BCODE_MANAGED_CATALOG_OPEN_UNSET_CREDENTIAL_714B"
         operation: ManagedSessionOperation::Start,
         request_json: serde_json::to_string(&call).unwrap(),
     };
+    let catalog = bcode_plugin_sdk::endpoint_request::<CatalogEndpoint>(&()).unwrap();
+    let prepare = bcode_plugin_sdk::endpoint_request::<PrepareEndpoint>(&PrepareRequest {
+        selection: bcode_harness_models::HarnessInstanceSelection::Instance {
+            instance_id: "primary".into(),
+        },
+    })
+    .unwrap();
     let requests = vec![
-        (
-            "bcode.harness.configuration/v1".to_owned(),
-            "catalog".to_owned(),
-            b"{}".to_vec(),
-        ),
-        (
-            "bcode.harness.configuration/v1".to_owned(),
-            "prepare".to_owned(),
-            br#"{"selection":{"kind":"instance","instance_id":"primary"}}"#.to_vec(),
-        ),
+        (catalog.interface_id, catalog.operation, catalog.payload),
+        (prepare.interface_id, prepare.operation, prepare.payload),
         (
             bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID.to_owned(),
             "start".to_owned(),
