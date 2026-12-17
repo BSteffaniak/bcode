@@ -507,7 +507,7 @@ fn render_app_text(app: &mut BmuxApp) -> String {
     rendered_text(&buffer)
 }
 
-pub(crate) fn rendered_text(buffer: &Buffer) -> String {
+pub fn rendered_text(buffer: &Buffer) -> String {
     (0..buffer.area().height)
         .filter_map(|row| buffer.row_symbols(row))
         .collect::<Vec<_>>()
@@ -522,7 +522,7 @@ mod monitor_visual_tests;
 #[path = "monitor_stress_tests.rs"]
 mod monitor_stress_tests;
 
-pub(crate) fn session_summary(session_id: SessionId) -> SessionSummary {
+pub fn session_summary(session_id: SessionId) -> SessionSummary {
     SessionSummary {
         origin: None,
         id: session_id,
@@ -3062,6 +3062,7 @@ async fn workspace_restores_only_the_matching_editor_and_monitor_and_unwinds_cyc
     );
     assert_eq!(chat.app.monitor_filter(), "review");
     assert!(chat.app.monitor_context().tree);
+    drop(chat);
 }
 
 #[tokio::test]

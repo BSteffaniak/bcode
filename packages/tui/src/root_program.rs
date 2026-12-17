@@ -1992,6 +1992,25 @@ impl BcodeRuntimeModel {
         }
     }
 
+    fn route_strip_mouse(
+        &mut self,
+        action: StripAction,
+        kind: bmux_tui::event::MouseEventKind,
+    ) -> Option<super::invalidation::UiInvalidation> {
+        use super::invalidation::UiInvalidation;
+        use bmux_tui::event::{MouseButton, MouseEventKind};
+
+        let MouseEventKind::Down(button) = kind else {
+            return None;
+        };
+        self.monitor_press = Some(button);
+        if button != MouseButton::Left {
+            return Some(UiInvalidation::None);
+        }
+        self.activate_strip(action);
+        Some(UiInvalidation::Structural)
+    }
+
     fn route_monitor_mouse(
         &mut self,
         mouse: bmux_tui::event::MouseEvent,
@@ -2023,15 +2042,7 @@ impl BcodeRuntimeModel {
         let hit = self.committed_hits.hit_mouse(mouse);
         let key = hit.as_ref().map(|hit| hit.id().as_str());
         if let Some(action) = key.and_then(StripAction::from_key) {
-            let MouseEventKind::Down(button) = mouse.kind else {
-                return None;
-            };
-            self.monitor_press = Some(button);
-            if button != MouseButton::Left {
-                return Some(UiInvalidation::None);
-            }
-            self.activate_strip(action);
-            return Some(UiInvalidation::Structural);
+            return self.route_strip_mouse(action, mouse.kind);
         }
         if !self.chat.app.child_panel_open() {
             return None;
@@ -5986,7 +5997,7 @@ pub enum BcodeRuntimeScreen {
 }
 
 #[cfg(test)]
-pub(crate) use tests::root_test_model_with_history as review_test_model;
+pub use tests::root_test_model_with_history as review_test_model;
 
 #[cfg(test)]
 #[path = "child_product_tests.rs"]
@@ -9666,6 +9677,7 @@ mod tests {
         assert!(model.chat.app.monitor_pinned());
         assert!(model.route_monitor_mouse(close).is_some());
         assert!(!model.chat.app.monitor_pinned());
+        drop(model);
     }
 
     #[tokio::test]
@@ -9840,6 +9852,7 @@ mod tests {
         model.update(key("escape")).unwrap();
         assert!(!model.chat.app.child_panel_focused());
         assert_eq!(model.chat.app.composer().text(), "x");
+        drop(model);
     }
 
     #[tokio::test]
@@ -10340,7 +10353,7 @@ X"
         }
     }
 
-    pub(crate) fn root_test_model_with_history(
+    pub fn root_test_model_with_history(
         session_id: bcode_session_models::SessionId,
         history: &[bcode_session_models::SessionEvent],
     ) -> super::BcodeRuntimeModel {

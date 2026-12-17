@@ -881,6 +881,7 @@ async fn passive_sidebar_keeps_live_chat_and_multiline_input_through_activity_an
             key(&mut model, "backspace");
         }
     }
+    drop(model);
 }
 
 #[tokio::test]
@@ -1133,4 +1134,5 @@ async fn strip_only_previous_title_opens_via_rollback_safe_navigation() {
         Some(current)
     );
     assert_eq!(model.chat.app.composer().text(), "keep draft");
+    drop(model);
 }
