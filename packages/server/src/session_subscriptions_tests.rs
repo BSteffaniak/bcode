@@ -337,6 +337,23 @@ mod plugin_notifications {
         }
     }
 
+    static PASSIVE_FEED: LazyLock<NotificationFeed> = LazyLock::new(NotificationFeed::new);
+
+    /// Serves the notification watch from its own feed, for the idle-stop scenario.
+    #[derive(Default)]
+    struct PassiveNotifier;
+
+    impl bcode_plugin_sdk::RustPlugin for PassiveNotifier {}
+
+    impl bcode_plugin_sdk::ConcurrentRustPlugin for PassiveNotifier {
+        fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
+            if context.request.operation != OP_WATCH_NOTIFICATIONS {
+                return ServiceResponse::error("unsupported_operation", "unsupported");
+            }
+            PASSIVE_FEED.serve(&context)
+        }
+    }
+
     /// Declares the interface but pushes nothing.
     #[derive(Default)]
     struct Silent;
@@ -494,5 +511,161 @@ mod plugin_notifications {
                 break;
             }
         }
+    }
+
+    fn passive_state(root: &std::path::Path) -> Arc<ServerState> {
+        const PASSIVE: &str = "test.passive";
+        fn definition() -> bcode_plugin_sdk::definition::PluginDefinition {
+            bcode_plugin_sdk::definition::concurrent_plugin_definition_from_manifest::<
+                PassiveNotifier,
+            >(
+                manifest(PASSIVE, "concurrent"),
+                bcode_plugin_sdk::definition::ProductRegistrations::default(),
+            )
+            .expect("passive definition")
+        }
+        let plugins = crate::tests::load_test_plugins(
+            &bcode_plugin::PluginSelection::all_enabled(),
+            &[bcode_plugin::StaticBundledPlugin::from_definition(
+                manifest(PASSIVE, "concurrent"),
+                definition,
+            )],
+        )
+        .expect("test plugins");
+        Arc::new(crate::tests::test_server_state_with_plugins(
+            SessionManager::persistent(root).expect("sessions"),
+            plugins,
+        ))
+    }
+
+    /// Atlas's subscriptions on one connection: a condensed window, an activity glance and the
+    /// plugin notification feed. Each yields its first delivery.
+    async fn atlas_subscriptions(
+        client: &bcode_client::BcodeClient,
+        id: SessionId,
+    ) -> (
+        bcode_client::SessionSubscriptions,
+        Vec<bcode_client::SessionSubscription>,
+    ) {
+        let subscriptions = client
+            .open_session_subscriptions(Budgets {
+                live: 0,
+                windows: 1,
+                activity: 1,
+                plugins: 1,
+            })
+            .await
+            .expect("subscriptions");
+        let mut window = subscriptions
+            .subscribe(Target::Window {
+                tier: Tier::Window,
+                request: window(id, 32 * 1024),
+            })
+            .await
+            .expect("window");
+        assert!(matches!(
+            next(&mut window).await.payload,
+            Payload::Window { .. }
+        ));
+        let mut activity = subscriptions
+            .subscribe(glance(vec![id]))
+            .await
+            .expect("glance");
+        assert!(matches!(
+            next(&mut activity).await.payload,
+            Payload::Activity { .. }
+        ));
+        let mut plugins = subscriptions
+            .subscribe(Target::PluginNotifications {
+                interface_id: INTERFACE.into(),
+            })
+            .await
+            .expect("plugin notifications");
+        snapshot_until(&mut plugins, |snapshot| {
+            snapshot
+                .providers
+                .iter()
+                .any(|provider| provider.status == PluginNotificationStatus::Live)
+        })
+        .await;
+        (subscriptions, vec![window, activity, plugins])
+    }
+
+    /// Passive subscriptions are not work: a daemon serving Atlas's window, activity and plugin
+    /// notification subscriptions still stops when idle, tells the client (which goes dormant
+    /// instead of reconnecting), and the subscriptions are restored once a daemon is back.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn passive_subscriptions_do_not_keep_an_idle_daemon_and_recover_after_wake() {
+        let socket_dir = crate::tests::test_socket_dir().expect("IPC socket directory");
+        let path = socket_dir.path().join("idle-atlas.sock");
+        let endpoint = bcode_ipc::IpcEndpoint::unix_socket(path.clone());
+        let root = tempfile::tempdir().unwrap();
+        let state = passive_state(root.path());
+        let id = session(&state, "watched").await;
+        let daemon = Daemon::start(&endpoint, Arc::clone(&state));
+        let client = bcode_client::BcodeClient::new(endpoint.clone());
+        let (subscriptions, mut routes) = atlas_subscriptions(&client, id).await;
+
+        // The provider's watch is open and counted as watching, never as running work.
+        let statuses = state.plugins.executor_statuses();
+        assert_eq!(
+            statuses.iter().map(|status| status.watching).sum::<usize>(),
+            1
+        );
+        assert_eq!(
+            statuses.iter().map(|status| status.running).sum::<usize>(),
+            0
+        );
+        assert_eq!(state.idle_shutdown_blocker().await, None);
+
+        state
+            .start_idle_shutdown_watcher(Duration::from_millis(10))
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), subscriptions.closed())
+            .await
+            .expect("the idle daemon stops with passive subscriptions open");
+        assert_eq!(
+            client.daemon_presence(),
+            bcode_client::DaemonPresence::Dormant {
+                reason: bcode_ipc::DaemonShutdownReason::Idle
+            },
+            "the announcement on the subscription connection makes the client dormant"
+        );
+        for route in &mut routes {
+            loop {
+                if let Payload::Ended { reason } = next(route).await.payload {
+                    assert_eq!(reason, End::ConnectionLost);
+                    break;
+                }
+            }
+        }
+        state
+            .stop_idle_shutdown_watcher()
+            .await
+            .expect("watcher joined");
+        drop(routes);
+        drop(subscriptions);
+        drop(state);
+        daemon.kill();
+
+        // Dormant subscribers wait without reconnecting until real work starts a daemon.
+        let waiting = tokio::spawn({
+            let client = client.clone();
+            async move { client.daemon_live().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "nothing wakes a dormant client");
+        let _ = std::fs::remove_file(&path);
+        let state = passive_state(root.path());
+        let replacement = Daemon::start(&endpoint, Arc::clone(&state));
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the new daemon's endpoint wakes the client")
+            .expect("wait");
+        assert_eq!(client.daemon_presence(), bcode_client::DaemonPresence::Live);
+        let (_subscriptions, _routes) = atlas_subscriptions(&client, id).await;
+        drop(state);
+        replacement.kill();
     }
 }

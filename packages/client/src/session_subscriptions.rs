@@ -6,7 +6,10 @@
 //! replacements, so a slow consumer skips intermediate states (the sequence then jumps)
 //! instead of growing a queue. When the connection ends, every open subscription receives a
 //! client-produced `ConnectionLost` terminal delivery; open a new subscription connection to
-//! resynchronize. No delivery is replayed.
+//! resynchronize. No delivery is replayed. The daemon's shutdown announcement on this connection
+//! makes the client dormant (see `docs/daemon-dormancy.md`): subscribers wait on
+//! [`BcodeClient::daemon_live`] before opening a new connection, so passive subscriptions never
+//! start a daemon.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,6 +82,9 @@ struct Shared {
     lost: Mutex<bool>,
     closed: Notify,
     request_timeout: std::time::Duration,
+    /// The client's shared daemon presence: the shutdown announcement on this connection makes
+    /// it dormant, so waiting subscribers resubscribe only once real work revives the daemon.
+    presence: crate::presence::Presence,
 }
 
 impl Shared {
@@ -204,7 +210,11 @@ async fn read_loop(shared: Arc<Shared>, mut reader: ReadHalf<LocalIpcStream>) {
                         }
                     }
                 }
-                Ok(Event::DaemonShutdown { .. }) | Err(_) => break,
+                Ok(Event::DaemonShutdown { reason }) => {
+                    shared.presence.stopped(reason);
+                    break;
+                }
+                Err(_) => break,
                 Ok(_) => {}
             },
             _ => break,
@@ -462,6 +472,7 @@ impl BcodeClient {
             lost: Mutex::new(false),
             closed: Notify::new(),
             request_timeout: self.request_timeout,
+            presence: self.presence.clone(),
         });
         let reader = tokio::spawn(read_loop(Arc::clone(&shared), reader));
         Ok(SessionSubscriptions {

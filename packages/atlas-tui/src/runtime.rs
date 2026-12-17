@@ -432,13 +432,17 @@ impl ClientHost {
         let tasks = self.inner.tasks.clone();
         let source = self.inner.source.clone();
         drop(self.inner.tasks.spawn(async move {
-            let mut driver = AtlasDriver::new(Arc::new(source));
+            let mut driver = AtlasDriver::new(Arc::new(source.clone()));
             let mut held: Vec<Command> = Vec::new();
             loop {
                 if dormant(&client) && driver.is_idle() {
                     // Send nothing while the daemon sleeps; hold commands until it is live.
                     tokio::select! {
-                        () = client.daemon_live() => {}
+                        () = client.daemon_live() => {
+                            // The idle stop closed the multiplexed connection: negotiate it
+                            // again, so activity and glances regain their granted budgets.
+                            source.restore_multiplexed().await;
+                        }
                         batch = receiver.recv() => match batch {
                             Some(batch) => held.extend(batch),
                             None => return,

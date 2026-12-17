@@ -43,7 +43,8 @@ A daemon is idle when it has no work. Work is:
 * session migrations in progress;
 * managed native sessions with live work (a running turn, unsettled background work) for a
   session the daemon still has loaded;
-* running plugin tasks;
+* running plugin tasks (a plugin's open notification watch, `bcode.watch_notifications`, waits
+  for changes on behalf of subscribers and is not a task: it is reported as watching);
 * background jobs the daemon follows for their exit notification (a `shell.run` background
   command). Stopping would not kill them (they outlive the daemon, and the next daemon resumes
   following them), but their exits would wait for the next daemon to be delivered;
@@ -58,7 +59,12 @@ for the next daemon, and the idle watcher's log lines report how many sessions h
 (`blocked_pending_input`).
 
 Connected clients are not work. A connection says that a client might want something, not that
-the daemon is doing anything.
+the daemon is doing anything. The same holds for what a connection subscribes to: catalog and
+session watches, multiplexed window, activity and glance subscriptions, and plugin notification
+feeds (with the provider watches they keep open) are passive, and an idle daemon stops with them
+open. The announcement reaches every one of those connections, including a multiplexed
+subscription connection, and makes the client dormant; its subscribers subscribe again once the
+daemon is live.
 
 When the daemon has been idle for `daemon.idle_shutdown_after_secs` (default 900), it reserves
 shutdown admission (no new work is admitted until it commits or rolls back), checks the blockers

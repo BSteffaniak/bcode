@@ -56,6 +56,8 @@ pub struct ClientDataSource {
     client: BcodeClient,
     capabilities: Arc<Mutex<SourceCapabilities>>,
     multiplexed: Arc<Mutex<Option<Arc<Multiplexed>>>>,
+    /// The budgets last negotiated, to negotiate again after the connection is lost.
+    negotiated: Arc<Mutex<Option<BudgetRequest>>>,
 }
 
 /// Limits without a negotiated subscription connection.
@@ -74,7 +76,25 @@ impl ClientDataSource {
             client,
             capabilities: Arc::new(Mutex::new(DEDICATED)),
             multiplexed: Arc::default(),
+            negotiated: Arc::default(),
         }
+    }
+
+    /// Negotiate the multiplexed connection again with the budgets last granted, when it was
+    /// lost (the daemon stopped while idle, or was replaced). Until then the source runs within
+    /// the dedicated-connection limits. Returns whether a connection is open afterwards.
+    pub async fn restore_multiplexed(&self) -> bool {
+        if self.multiplexed().is_some() {
+            return true;
+        }
+        let Some(request) = *self
+            .negotiated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        else {
+            return false;
+        };
+        self.negotiate(request).await.is_ok()
     }
 
     /// The underlying client, for operations outside Atlas's data loading.
@@ -157,6 +177,10 @@ impl AtlasDataSource for ClientDataSource {
             })
             .await
             .map_err(|error| client_error(&error))?;
+        *self
+            .negotiated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(request);
         let granted = SourceCapabilities {
             max_activity_watches: usize::from(
                 subscriptions.capabilities().activity.max_subscriptions,
