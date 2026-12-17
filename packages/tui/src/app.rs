@@ -14,9 +14,9 @@ use bcode_config::{
 };
 use bcode_plugin_sdk::path::display;
 use bcode_session_models::{
-    ProviderStreamEvent, SessionEvent, SessionEventKind, SessionId, SessionInputHistoryEntry,
-    SessionLiveEvent, SessionLiveEventKind, SessionTraceEvent, SessionTracePayload,
-    SessionTracePhase, ToolInvocationResult,
+    ProviderStreamEvent, SessionActivity, SessionActivityPage, SessionEvent, SessionEventKind,
+    SessionId, SessionInputHistoryEntry, SessionLiveEvent, SessionLiveEventKind, SessionTraceEvent,
+    SessionTracePayload, SessionTracePhase, ToolInvocationResult,
 };
 use bmux_text_edit::{SelectionMode, TextEditBuffer, TextMotion};
 use bmux_tui::event::MouseEvent;
@@ -216,6 +216,12 @@ struct PendingReasoningEffort {
     generation: u64,
 }
 
+fn has_activity_fact(row: &SessionActivity) -> bool {
+    row.states
+        .iter()
+        .any(|state| *state != bcode_session_models::SessionActivityState::Unknown)
+}
+
 #[derive(Debug, Clone, Default)]
 struct MonitorRefresh {
     deadline: Option<Instant>,
@@ -224,6 +230,9 @@ struct MonitorRefresh {
     rotation: usize,
     pending: BTreeMap<(bool, SessionId), Option<SessionId>>,
     windows: BTreeMap<(SessionId, Option<SessionId>), bcode_session_models::SessionActivityPage>,
+    // Combined pages have one transport timestamp, but rows may come from
+    // different cursors or survive an unavailable observation.
+    observed: BTreeMap<SessionId, u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -999,14 +1008,15 @@ impl BmuxApp {
         }
     }
 
-    /// Retain the latest observation per cursor. A pending or failed watch batch
-    /// must not discard successful siblings, or invalidate a pending one-shot.
+    /// Retain the latest observation per cursor.
+    /// `None` rejects the window; the accepted flag indicates fresh facts
+    /// that can supersede a pending one-shot.
     fn retain_activity_window(
         &mut self,
         id: SessionId,
         after: Option<SessionId>,
-        mut page: bcode_session_models::SessionActivityPage,
-    ) -> bool {
+        mut page: SessionActivityPage,
+    ) -> Option<bool> {
         use bcode_session_models::SessionActivityCoverage;
         let key = (id, after);
         let previous = self
@@ -1017,19 +1027,19 @@ impl BmuxApp {
         if page.own.session_id != id
             || previous.is_some_and(|old| old.observed_at_ms > page.observed_at_ms)
         {
-            return false;
-        }
-        if page.coverage == SessionActivityCoverage::Degraded && previous.is_some() {
-            self.monitor_observation_failed(id, &page.issues.join("; "));
-            return false;
+            return None;
         }
         if page.next_after.is_some() && page.next_after <= after {
             self.monitor_observation_failed(id, "activity cursor did not advance");
-            return false;
+            return None;
         }
         if after.is_some() && page.coverage == SessionActivityCoverage::Complete {
             page.coverage = SessionActivityCoverage::Partial;
         }
+        let fresh = previous != Some(&page)
+            && std::iter::once(&page.own)
+                .chain(&page.descendants)
+                .any(has_activity_fact);
         let windows = &mut self.monitor_refresh.windows;
         // A complete first page supersedes every former continuation.
         if after.is_none()
@@ -1051,23 +1061,176 @@ impl BmuxApp {
             windows.remove(&oldest);
         }
         windows.insert(key, page);
-        true
+        Some(fresh)
     }
 
     fn publish_activity_windows(&mut self, id: SessionId) {
-        let windows = self
+        let windows: Vec<_> = self
             .monitor_refresh
             .windows
             .iter()
             .filter(|((parent, _), _)| *parent == id)
             .map(|(_, page)| page.clone())
             .collect();
+        let times = bcode_session_view::child_attention::newest_observations(&windows)
+            .into_iter()
+            .map(|(id, (_, time))| (id, time))
+            .collect();
         if let Some(page) = bcode_session_view::child_activity::combine_activity_windows(windows) {
-            if self.session_id == Some(id) {
-                self.apply_child_activity(Ok(page));
-            } else {
-                self.apply_monitor_activity(id, page);
+            self.accept_activity_page(id, page, &times);
+        }
+    }
+
+    // Keep raw watch windows intact for duplicate detection. Only the displayed
+    // facts are reconciled: coverage describes discovery, not every sibling.
+    fn accept_activity_page(
+        &mut self,
+        id: SessionId,
+        mut page: SessionActivityPage,
+        times: &BTreeMap<SessionId, u64>,
+    ) {
+        if page.own.session_id != id
+            || self
+                .accepted_activity(id)
+                .is_some_and(|old| old.observed_at_ms > page.observed_at_ms)
+            || (Some(id) != self.session_id
+                && !self.child_summaries.iter().any(|child| child.id == id))
+        {
+            return;
+        }
+        let selected = self.selected_monitor_session();
+        self.reconcile_activity_rows(&mut page, times);
+        if Some(id) == self.session_id {
+            let observed: BTreeSet<_> = page
+                .descendants
+                .iter()
+                .map(|child| child.session_id)
+                .collect();
+            if self.child_activity.as_ref().is_some_and(|old| {
+                old.descendants
+                    .iter()
+                    .any(|child| !observed.contains(&child.session_id))
+            }) {
+                self.session_view.invalidate_child_card_activity();
             }
+            self.child_activity = Some(page);
+            self.child_activity_error = None;
+        } else {
+            self.child_pages.insert(id, page);
+        }
+        let loaded: BTreeSet<_> = self
+            .child_activity
+            .iter()
+            .chain(self.child_pages.values())
+            .flat_map(|p| std::iter::once(&p.own).chain(&p.descendants))
+            .map(|row| row.session_id)
+            .collect();
+        self.monitor_refresh
+            .observed
+            .retain(|key, _| loaded.contains(key));
+        if Some(id) == self.session_id
+            || self
+                .child_activity
+                .as_ref()
+                .is_some_and(|root| root.descendants.iter().any(|row| row.session_id == id))
+        {
+            self.refresh_activity_cards();
+        }
+        if let Some(selected) = selected {
+            self.child_panel_selected = self
+                .monitor_tree()
+                .rows
+                .iter()
+                .position(|row| self.child_summaries[row.source_index].id == selected)
+                .unwrap_or(0);
+        }
+    }
+
+    fn reconcile_activity_rows(
+        &mut self,
+        page: &mut SessionActivityPage,
+        times: &BTreeMap<SessionId, u64>,
+    ) {
+        let id = page.own.session_id;
+        let previous = bcode_session_view::child_attention::newest_observations(
+            self.child_activity.iter().chain(self.child_pages.values()),
+        );
+        let incoming = page.descendants.len();
+        // Degraded discovery cannot prove absence. Retain missing observations
+        // within the existing bounded window, never growing a history of old rows.
+        if page.coverage == bcode_session_models::SessionActivityCoverage::Degraded
+            && let Some(old) = self.accepted_activity(id)
+        {
+            let present: BTreeSet<_> = page.descendants.iter().map(|row| row.session_id).collect();
+            let room = old.descendants.len().saturating_sub(page.descendants.len());
+            page.descendants.extend(
+                old.descendants
+                    .iter()
+                    .filter(|row| !present.contains(&row.session_id))
+                    .take(room)
+                    .cloned(),
+            );
+        }
+        let mut updates = BTreeMap::new();
+        for row in std::iter::once(&mut page.own).chain(&mut page.descendants[..incoming]) {
+            let key = row.session_id;
+            let time = times.get(&key).copied().unwrap_or(page.observed_at_ms);
+            if let Some(&(old, stamp)) = previous.get(&key) {
+                let old_time = self
+                    .monitor_refresh
+                    .observed
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(stamp);
+                if time < old_time || (!has_activity_fact(row) && has_activity_fact(old)) {
+                    row.clone_from(old);
+                    continue;
+                }
+            }
+            self.monitor_refresh.observed.insert(key, time);
+            updates.insert(key, &*row);
+        }
+        // A coordinator may appear both in its parent's window and as the
+        // queried session of another window. Neither page clock orders its rows.
+        for other in self
+            .child_activity
+            .iter_mut()
+            .chain(self.child_pages.values_mut())
+        {
+            if other.own.session_id != id {
+                for row in std::iter::once(&mut other.own).chain(&mut other.descendants) {
+                    if let Some(&fresh) = updates.get(&row.session_id) {
+                        row.clone_from(fresh);
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh_activity_cards(&mut self) {
+        let Some(page) = &self.child_activity else {
+            return;
+        };
+        let now = super::time_format::unix_time_millis(std::time::SystemTime::now());
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for row in &page.descendants {
+            groups
+                .entry(self.monitor_refresh.observed[&row.session_id])
+                .or_default()
+                .push(row.clone());
+        }
+        for (observed_at_ms, descendants) in groups {
+            self.session_view.observe_child_card_activity(
+                &SessionActivityPage {
+                    observed_at_ms,
+                    descendants,
+                    own: page.own.clone(),
+                    coverage: page.coverage,
+                    issues: Vec::new(),
+                    next_after: None,
+                },
+                now,
+            );
         }
     }
 
@@ -1079,7 +1242,7 @@ impl BmuxApp {
         page: bcode_session_models::SessionActivityPage,
     ) {
         let next = page.next_after;
-        if self.retain_activity_window(id, after, page) {
+        if self.retain_activity_window(id, after, page).is_some() {
             self.publish_activity_windows(id);
             // After a terminal window, a new one-shot sweep starts at the head.
             // Previously retained tail windows must not pin its cursor to None.
@@ -1101,45 +1264,9 @@ impl BmuxApp {
     ) {
         match result {
             Ok(page) => {
-                if Some(page.own.session_id) != self.session_id
-                    || self
-                        .child_activity
-                        .as_ref()
-                        .is_some_and(|old| old.observed_at_ms > page.observed_at_ms)
-                {
-                    return;
+                if let Some(root) = self.session_id {
+                    self.accept_activity_page(root, page, &BTreeMap::new());
                 }
-                let observed: BTreeSet<_> = page
-                    .descendants
-                    .iter()
-                    .map(|child| child.session_id)
-                    .collect();
-                if self.child_activity.as_ref().is_some_and(|old| {
-                    old.descendants
-                        .iter()
-                        .any(|child| !observed.contains(&child.session_id))
-                }) {
-                    self.session_view.invalidate_child_card_activity();
-                }
-                let now_ms = u64::try_from(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis(),
-                )
-                .unwrap_or(u64::MAX);
-                self.session_view.observe_child_card_activity(&page, now_ms);
-                let selected = self.selected_monitor_session();
-                self.child_activity = Some(page);
-                if let Some(selected) = selected {
-                    self.child_panel_selected = self
-                        .monitor_tree()
-                        .rows
-                        .iter()
-                        .position(|row| self.child_summaries[row.source_index].id == selected)
-                        .unwrap_or(0);
-                }
-                self.child_activity_error = None;
             }
             Err(error) => {
                 self.child_activity_error = Some(format!("children: stale/degraded · {error}"));
@@ -1213,14 +1340,12 @@ impl BmuxApp {
             match result {
                 Ok(page) => {
                     let next = page.next_after;
-                    // Other batches can re-emit this unchanged window while a newer
-                    // one-shot is in flight. Only fresh evidence may supersede it.
-                    let unchanged =
-                        self.monitor_refresh.windows.get(&(id, target.query.after)) == Some(&page);
-                    if !self.retain_activity_window(id, target.query.after, page) {
+                    // Replayed or unavailable windows cannot supersede an in-flight read.
+                    let Some(fresh) = self.retain_activity_window(id, target.query.after, page)
+                    else {
                         continue;
-                    }
-                    if !unchanged {
+                    };
+                    if fresh {
                         self.supersede_matching_request(true, id, target.query.after);
                     }
                     if let Some(after) = next {
@@ -1228,6 +1353,7 @@ impl BmuxApp {
                     }
                     changed.insert(id);
                 }
+                Err(error) if error.code == "activity_watch_pending" => {}
                 Err(error) => errors.push(error.message),
             }
         }
@@ -1279,6 +1405,7 @@ impl BmuxApp {
                     }
                     self.apply_monitor_children(query.parent_id, &page);
                 }
+                Err(error) if error.code == "activity_watch_pending" => {}
                 Err(error) => errors.push(error.message),
             }
         }
@@ -1598,26 +1725,9 @@ impl BmuxApp {
         session_id: SessionId,
         page: bcode_session_models::SessionActivityPage,
     ) {
-        if page.own.session_id != session_id
-            || self
-                .child_pages
-                .get(&session_id)
-                .is_some_and(|old| old.observed_at_ms > page.observed_at_ms)
-        {
-            return;
+        if Some(session_id) != self.session_id {
+            self.accept_activity_page(session_id, page, &BTreeMap::new());
         }
-        let selected = self.selected_monitor_session();
-        self.child_pages.insert(session_id, page);
-        if let Some(selected) = selected {
-            self.child_panel_selected = self
-                .monitor_tree()
-                .rows
-                .iter()
-                .position(|row| self.child_summaries[row.source_index].id == selected)
-                .unwrap_or(0);
-        }
-        self.child_pages
-            .retain(|id, _| self.child_summaries.iter().any(|summary| summary.id == *id));
     }
 
     /// Expand selected coordinator and request only its direct-child frontier.
@@ -1790,7 +1900,7 @@ impl BmuxApp {
                     evidence: observation.and_then(|(activity, _)| activity.evidence.clone()),
                     age: observation.map_or_else(
                         || "unobserved".to_owned(),
-                        |(_, observed)| monitor::age_label(*observed, now),
+                        |_| monitor::age_label(self.monitor_refresh.observed[&summary.id], now),
                     ),
                 }
             })
@@ -1803,7 +1913,7 @@ impl BmuxApp {
             overview: tree.overview(self.session_id),
             freshness: self.child_activity.as_ref().map_or_else(
                 || "unobserved".to_owned(),
-                |page| monitor::age_label(page.observed_at_ms, now),
+                |page| monitor::age_label(self.monitor_refresh.observed[&page.own.session_id], now),
             ),
             details: selected.and_then(|index| rows.get(index)).cloned(),
             selected,
@@ -1836,7 +1946,7 @@ impl BmuxApp {
             let summary = &self.child_summaries[row.source_index];
             let evidence = observations.get(&summary.id).map_or_else(
                 || "Activity unavailable · unscanned".to_owned(),
-                |(activity, observed)| {
+                |(activity, _)| {
                     let operation = activity
                         .evidence
                         .as_ref()
@@ -1859,7 +1969,7 @@ impl BmuxApp {
                         } else {
                             String::new()
                         },
-                        monitor::age_label(*observed, now_ms)
+                        monitor::age_label(self.monitor_refresh.observed[&summary.id], now_ms)
                     )
                 },
             );
@@ -1878,7 +1988,7 @@ impl BmuxApp {
             rows.push(format!(
                 "own: {} · {} · descendants partial · acceptance unavailable",
                 monitor::evidence_label(&page.own),
-                monitor::age_label(page.observed_at_ms, now_ms)
+                monitor::age_label(self.monitor_refresh.observed[&page.own.session_id], now_ms)
             ));
             rows.extend(page.issues.iter().take(2).cloned());
         }
