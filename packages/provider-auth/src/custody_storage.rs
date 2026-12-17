@@ -26,6 +26,9 @@ pub enum CustodyStorageError {
     /// Publication may have occurred if its final durability barrier failed.
     #[error("credential custody storage failed")]
     Io(#[source] std::io::Error),
+    /// Another credential operation held exclusive ownership past the bounded wait.
+    #[error("credential custody is busy with another credential operation")]
+    Busy,
 }
 
 /// Retained ownership of encrypted credential state and its provisioning fence.
@@ -167,6 +170,21 @@ const CUSTODY: &str = "custody";
 const PROVISIONING: &str = "provisioning-v1";
 const REFRESH: &str = "refresh-v1";
 
+/// Longest a reader waits for a short exclusive credential operation to release ownership.
+const READER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Interval between a waiting reader's ownership attempts.
+const READER_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// How a holder shares the custody owner lock.
+#[derive(Clone, Copy)]
+enum OwnerLock {
+    /// Mutating ownership: excludes every other holder and fails at once when contended.
+    Exclusive,
+    /// Read-only coordination: excludes only exclusive holders, so concurrent readers never
+    /// contend. A reader waits a bounded time for a short exclusive operation to finish.
+    Shared,
+}
+
 fn entry(name: &str) -> &std::ffi::OsStr {
     std::ffi::OsStr::new(name)
 }
@@ -235,7 +253,37 @@ impl CredentialCustodyStorage {
         }
     }
 
+    /// Acquire read-only coordination for an existing native vault refresh directory.
+    ///
+    /// Readers share ownership with each other and exclude only exclusive holders (refresh
+    /// admission and commit, deletion), so concurrent credential reads never fail on each
+    /// other. A reader waits a bounded time for an exclusive holder; the directory is never
+    /// created or repaired here. The returned owner coordinates reads only and must never
+    /// publish or mutate refresh state.
+    ///
+    /// # Errors
+    /// Returns ownership or I/O errors for a missing or unverifiable coordinator,
+    /// [`CustodyStorageError::Busy`] when an exclusive holder outlasts the bounded wait, and
+    /// maintenance errors for an interrupted publication.
+    pub(crate) fn native_reader(vault: &Path) -> Result<Self, CustodyStorageError> {
+        if !vault.is_absolute()
+            || std::fs::symlink_metadata(vault)
+                .map_err(CustodyStorageError::Io)?
+                .file_type()
+                .is_symlink()
+        {
+            return Err(CustodyStorageError::Ownership);
+        }
+        let mut name = vault.as_os_str().to_os_string();
+        name.push(".refresh");
+        Self::acquire_as(&std::path::PathBuf::from(name), false, OwnerLock::Shared)
+    }
+
     fn acquire(path: &Path, create: bool) -> Result<Self, CustodyStorageError> {
+        Self::acquire_as(path, create, OwnerLock::Exclusive)
+    }
+
+    fn acquire_as(path: &Path, create: bool, mode: OwnerLock) -> Result<Self, CustodyStorageError> {
         if !path.is_absolute() {
             return Err(CustodyStorageError::Ownership);
         }
@@ -257,8 +305,7 @@ impl CredentialCustodyStorage {
                     }),
             )
             .map_err(CustodyStorageError::Io)?;
-        lock.try_lock()
-            .map_err(|_| CustodyStorageError::Ownership)?;
+        lock_owner(&lock, mode)?;
         let store = Self {
             directory,
             _lock: lock,
@@ -494,6 +541,31 @@ impl AuthCustodyStorage for CredentialCustodyStorage {
 
     fn finish_provisioning(&self) -> Result<(), CustodyStorageError> {
         Self::finish_provisioning(self)
+    }
+}
+
+fn lock_owner(lock: &std::fs::File, mode: OwnerLock) -> Result<(), CustodyStorageError> {
+    match mode {
+        OwnerLock::Exclusive => lock.try_lock().map_err(|_| CustodyStorageError::Ownership),
+        OwnerLock::Shared => {
+            let deadline = std::time::Instant::now() + READER_LOCK_WAIT;
+            loop {
+                match lock.try_lock_shared() {
+                    Ok(()) => return Ok(()),
+                    Err(std::fs::TryLockError::WouldBlock)
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(READER_LOCK_RETRY);
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        return Err(CustodyStorageError::Busy);
+                    }
+                    Err(std::fs::TryLockError::Error(_)) => {
+                        return Err(CustodyStorageError::Ownership);
+                    }
+                }
+            }
+        }
     }
 }
 

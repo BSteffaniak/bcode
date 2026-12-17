@@ -96,6 +96,16 @@ pub fn resolve(
     }
 }
 
+/// Coordinate a credential read with refresh of a vault that has refresh coordination.
+///
+/// Readers share the coordinator with each other, so concurrent reads (parallel model rounds,
+/// delegated children, compaction) never fail on one another; they are excluded only by an
+/// exclusive refresh admission, commit, or deletion, and by an unresolved refresh fence.
+///
+/// # Errors
+/// Returns [`AuthVaultLifecycleError::VaultBusy`] when an exclusive credential operation
+/// outlasts the bounded wait, and [`AuthVaultLifecycleError::RefreshBlocked`] for a refresh
+/// fence or unverifiable coordination.
 pub fn read_guard(
     vault: &Path,
 ) -> Result<Option<CredentialCustodyStorage>, AuthVaultLifecycleError> {
@@ -103,6 +113,16 @@ pub fn read_guard(
     name.push(".refresh");
     match std::fs::symlink_metadata(std::path::PathBuf::from(name)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => guard(vault).map(Some),
+        _ => {
+            let reader =
+                CredentialCustodyStorage::native_reader(vault).map_err(|error| match error {
+                    crate::custody_storage::CustodyStorageError::Busy => {
+                        AuthVaultLifecycleError::VaultBusy
+                    }
+                    _ => unavailable(),
+                })?;
+            reader.ensure_no_refresh().map_err(|_| unavailable())?;
+            Ok(Some(reader))
+        }
     }
 }

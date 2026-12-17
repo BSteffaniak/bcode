@@ -74,6 +74,9 @@ pub enum AuthVaultLifecycleError {
     SchemeMismatch { expected: String, actual: String },
     #[error("auth vault is unavailable: {0}")]
     VaultUnavailable(String),
+    /// Another credential operation held the vault exclusively past the bounded read wait.
+    #[error("auth vault is busy with another credential operation; retry")]
+    VaultBusy,
     #[error("auth vault profile is unavailable: {0}")]
     ProfileUnavailable(String),
     #[error("auth vault write failed: {0}")]
@@ -1260,6 +1263,105 @@ mod tests {
             registration,
             retained,
         }
+    }
+
+    /// A vault whose credentials were refreshed once, so every later read is coordinated with
+    /// refresh, as for an interactive account in long-running use.
+    #[cfg(not(feature = "custody-simulation"))]
+    fn refreshed_vault(
+        root: &std::path::Path,
+    ) -> (
+        std::path::PathBuf,
+        ResolvedAuthProfile,
+        AuthMethodContribution,
+    ) {
+        use crate::operations::refresh::{RefreshOperation, native};
+        use bcode_provider_auth_models::{
+            AuthRefreshBeginRequest, AuthRefreshBeginResponse, AuthRefreshCommitRequest,
+        };
+        let path = root.join("vault");
+        let profile = resolved(&path);
+        let registration = method();
+        AuthVaultLifecycle::new(&profile, "exa", "bcode.web-search", &registration)
+            .unwrap()
+            .update(BTreeMap::from([("api_key".into(), Some("old".into()))]))
+            .unwrap();
+        let admitted: AuthRefreshBeginResponse = serde_json::from_value(
+            native::resolve(
+                &profile,
+                &registration,
+                RefreshOperation::Begin(AuthRefreshBeginRequest {
+                    schema_version: 1,
+                    provider_id: "exa".into(),
+                    profile: profile.profile_name.clone(),
+                    credentials: BTreeMap::from([("api_key".into(), Some("old".into()))]),
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        native::resolve(
+            &profile,
+            &registration,
+            RefreshOperation::Commit(AuthRefreshCommitRequest {
+                schema_version: 1,
+                provider_id: "exa".into(),
+                profile: profile.profile_name.clone(),
+                attempt: admitted.attempt,
+                credentials: BTreeMap::from([("api_key".into(), Some("rotated".into()))]),
+            }),
+        )
+        .unwrap();
+        (path, profile, registration)
+    }
+
+    #[test]
+    #[cfg(not(feature = "custody-simulation"))]
+    fn concurrent_reads_of_a_refreshed_vault_do_not_fail_each_other() {
+        use crate::operations::refresh::native;
+        let root = tempfile::tempdir().unwrap();
+        let (path, profile, registration) = refreshed_vault(root.path());
+        let lifecycle =
+            AuthVaultLifecycle::new(&profile, "exa", "bcode.web-search", &registration).unwrap();
+
+        // Another dispatch is reading the same account's credentials right now.
+        let in_flight = native::read_guard(&path).unwrap();
+        assert!(in_flight.is_some(), "a refreshed vault coordinates reads");
+        let auth = lifecycle
+            .materialize_exact()
+            .expect("a concurrent read must not make the credentials unavailable");
+        assert_eq!(auth.credentials["api_key"].value, "rotated");
+        // Reads still exclude refresh admission while they are in flight.
+        assert!(native::guard(&path).is_err());
+        drop(in_flight);
+        assert!(native::guard(&path).is_ok());
+
+        // Many parallel dispatches (delegated children, compaction) all materialize.
+        std::thread::scope(|scope| {
+            let readers = (0..16)
+                .map(|_| scope.spawn(|| lifecycle.materialize_exact().map(|_| ())))
+                .collect::<Vec<_>>();
+            for reader in readers {
+                reader.join().unwrap().expect("parallel read");
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(not(feature = "custody-simulation"))]
+    fn reads_wait_for_a_short_exclusive_credential_operation() {
+        use crate::operations::refresh::native;
+        let root = tempfile::tempdir().unwrap();
+        let (path, profile, registration) = refreshed_vault(root.path());
+        let lifecycle =
+            AuthVaultLifecycle::new(&profile, "exa", "bcode.web-search", &registration).unwrap();
+        let exclusive = native::guard(&path).unwrap();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| lifecycle.read());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(exclusive);
+            assert_eq!(reader.join().unwrap().unwrap()["api_key"], "rotated");
+        });
     }
 
     #[test]

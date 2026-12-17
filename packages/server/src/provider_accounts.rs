@@ -351,13 +351,15 @@ fn metadata(
         provider,
         method,
     )
-    .map_err(|_| "account credentials are unavailable")?;
+    .map_err(|error| credentials_unavailable(provider, account, &error))?;
     let vault = resolved.profile.settings.get("vault").map_or_else(
         bcode_config::default_auth_vault_path,
         std::path::PathBuf::from,
     );
     if !std::fs::metadata(vault).is_ok_and(|metadata| metadata.is_file()) {
-        return Err("account credentials are unavailable".into());
+        return Err(format!(
+            "account credentials are unavailable for {provider} account '{account}': the credential vault does not exist; sign in again"
+        ));
     }
     Ok(resolved)
 }
@@ -676,10 +678,42 @@ async fn materialize_inner(
             method,
         )
         .and_then(|lifecycle| lifecycle.materialize_exact())
-        .map_err(|_| "account credentials are unavailable")?,
+        .map_err(|error| credentials_unavailable(provider, account, &error))?,
     );
     bcode_provider_auth::account_routing::validate_required_account(&context, account)?;
     Ok(context)
+}
+
+/// A secret-safe explanation of why `account`'s credentials could not be materialized.
+///
+/// Names the provider, the account, and the failure category, and whether retrying or signing
+/// in again resolves it. Vault paths and storage error details are never included.
+fn credentials_unavailable(
+    provider: &str,
+    account: &str,
+    error: &bcode_provider_auth::lifecycle::AuthVaultLifecycleError,
+) -> String {
+    use bcode_provider_auth::lifecycle::AuthVaultLifecycleError as Error;
+    let reason = match error {
+        Error::VaultBusy => {
+            "the credential vault stayed busy with another credential operation; retry"
+        }
+        Error::RefreshBlocked => {
+            "a credential refresh for this account is in progress or did not finish; retry, and sign in again if it persists"
+        }
+        Error::VaultUnavailable(_) => "the credential vault could not be read",
+        Error::ProfileUnavailable(_) => {
+            "the account's stored credentials could not be read; sign in again"
+        }
+        Error::InvalidCredential => {
+            "the account's stored credentials are incomplete; sign in again"
+        }
+        Error::DeviceSealRequired(_) => {
+            "the credential vault's device-seal requirement is not satisfied"
+        }
+        _ => "the account's credential configuration is invalid",
+    };
+    format!("account credentials are unavailable for {provider} account '{account}': {reason}")
 }
 
 /// Keep invocation-specific non-auth semantics while replacing all account routing/auth policy.
