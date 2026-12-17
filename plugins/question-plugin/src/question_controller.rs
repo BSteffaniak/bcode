@@ -117,6 +117,95 @@ fn restore_question(
     Ok(controller)
 }
 
+/// Map one raw consumer response onto checkpoint answers. Selections name an option by
+/// value or label, exactly as the native tool accepts them; anything the immutable request
+/// cannot represent is rejected rather than guessed.
+fn response_answers(
+    request: &super::NormalizedQuestionRequest,
+    questions: Vec<super::QuestionAnswerPayload>,
+) -> Result<Vec<QuestionCheckpointAnswerV1>, ()> {
+    let mut answers = request
+        .questions
+        .iter()
+        .map(|_| None)
+        .collect::<Vec<Option<QuestionCheckpointAnswerV1>>>();
+    for answer in questions {
+        let question = request.questions.get(answer.question_index).ok_or(())?;
+        let slot = answers.get_mut(answer.question_index).ok_or(())?;
+        if slot.is_some() {
+            return Err(());
+        }
+        let mut selected_option_indices = Vec::with_capacity(answer.selected.len());
+        let mut selected = Vec::with_capacity(answer.selected.len());
+        for choice in &answer.selected {
+            let index = question
+                .options
+                .iter()
+                .position(|option| {
+                    option.value.as_ref().is_some_and(|value| value == choice)
+                        || option.label == *choice
+                })
+                .ok_or(())?;
+            if selected_option_indices.contains(&index) {
+                return Err(());
+            }
+            let option = &question.options[index];
+            selected_option_indices.push(index);
+            selected.push(option.value.clone().unwrap_or_else(|| option.label.clone()));
+        }
+        selected_option_indices.sort_unstable();
+        *slot = Some(QuestionCheckpointAnswerV1 {
+            selected_option_indices,
+            selected,
+            custom: answer.custom,
+        });
+    }
+    Ok(answers
+        .into_iter()
+        .map(|answer| {
+            answer.unwrap_or(QuestionCheckpointAnswerV1 {
+                selected_option_indices: Vec::new(),
+                selected: Vec::new(),
+                custom: None,
+            })
+        })
+        .collect())
+}
+
+/// Derive the terminal transition a raw response implies, validated by the same
+/// controller that semantic input drives. A response the form would not submit fails.
+fn respond_question(
+    checkpoint: &QuestionCheckpointV1,
+    payload: serde_json::Value,
+) -> Result<InteractionControllerTransition, ()> {
+    if checkpoint.terminal.is_some() {
+        return Err(());
+    }
+    let pending = restore_question(checkpoint)?;
+    let (mut controller, input) = match serde_json::from_value::<super::QuestionResolutionPayload>(
+        payload,
+    )
+    .map_err(|_| ())?
+    {
+        super::QuestionResolutionPayload::Answered { questions } => (
+            QuestionInteractionController::restore_durable_answers(
+                checkpoint.request.clone(),
+                &response_answers(&checkpoint.request, questions)?,
+            )?,
+            bcode_tool::InteractionInput::Submit,
+        ),
+        super::QuestionResolutionPayload::Dismissed => {
+            (pending, bcode_tool::InteractionInput::Cancel)
+        }
+        super::QuestionResolutionPayload::Unanswered => return Err(()),
+    };
+    let output = controller.handle_input(input);
+    if !matches!(output, InteractionOutput::Submitted { .. }) {
+        return Err(());
+    }
+    question_transition(controller, output)
+}
+
 fn question_transition(
     controller: QuestionInteractionController,
     output: InteractionOutput,
@@ -140,6 +229,23 @@ pub fn durable_transition(
     request: DurableInteractionRequest,
 ) -> Result<DurableInteractionResponse, QuestionControllerError> {
     durable_transition_inner(request).map_err(|()| QuestionControllerError)
+}
+
+/// The question outcome a terminal checkpoint completes with.
+fn terminal_outcome(payload: QuestionCheckpointV1) -> Result<super::QuestionToolOutcome, ()> {
+    restore_question(&payload)?;
+    let InteractionOutput::Submitted { payload: result } = payload.terminal.ok_or(())? else {
+        return Err(());
+    };
+    match serde_json::from_value::<super::QuestionResolutionPayload>(result).map_err(|_| ())? {
+        super::QuestionResolutionPayload::Answered { questions } => {
+            super::answered_outcome(&payload.request, questions).map_err(|_| ())
+        }
+        super::QuestionResolutionPayload::Dismissed => {
+            Ok(super::dismissed_outcome(&payload.request))
+        }
+        super::QuestionResolutionPayload::Unanswered => Err(()),
+    }
 }
 
 fn durable_transition_inner(
@@ -211,23 +317,7 @@ fn durable_transition_inner(
             validate_binding(&binding)?;
             let payload: QuestionCheckpointV1 =
                 serde_json::from_value(checkpoint.payload).map_err(|_| ())?;
-            restore_question(&payload)?;
-            let outcome = match payload.terminal.ok_or(())? {
-                InteractionOutput::Submitted { payload: result } => {
-                    let resolution: super::QuestionResolutionPayload =
-                        serde_json::from_value(result).map_err(|_| ())?;
-                    match resolution {
-                        super::QuestionResolutionPayload::Answered { questions } => {
-                            super::answered_outcome(&payload.request, questions).map_err(|_| ())?
-                        }
-                        super::QuestionResolutionPayload::Dismissed => {
-                            super::dismissed_outcome(&payload.request)
-                        }
-                        super::QuestionResolutionPayload::Unanswered => return Err(()),
-                    }
-                }
-                _ => return Err(()),
-            };
+            let outcome = terminal_outcome(payload)?;
             DurableInteractionResponse::Completed(DurableInvocationCompletion {
                 response: serde_json::to_value(durable_question_response(
                     &binding.invocation_id,
@@ -237,6 +327,17 @@ fn durable_transition_inner(
                 binding,
                 completion_id,
             })
+        }
+        DurableInteractionRequest::Respond {
+            binding,
+            checkpoint,
+            payload,
+            ..
+        } => {
+            validate_binding(&binding)?;
+            let checkpoint: QuestionCheckpointV1 =
+                serde_json::from_value(checkpoint.payload).map_err(|_| ())?;
+            DurableInteractionResponse::Restored(respond_question(&checkpoint, payload)?)
         }
     };
     validate_durable_size(&response).map_err(|_| ())?;
@@ -287,6 +388,7 @@ pub fn invoke_durable(context: &NativeServiceContext) -> ServiceResponse {
         DurableInteractionRequest::Export { .. } => "export",
         DurableInteractionRequest::Restore { .. } => "restore",
         DurableInteractionRequest::Complete { .. } => "complete",
+        DurableInteractionRequest::Respond { .. } => "respond",
     };
     if context.request.operation != operation {
         return invalid();
@@ -500,6 +602,85 @@ mod tests {
             panic!("restore");
         };
         transition
+    }
+
+    fn respond(
+        checkpoint: ProducerInteractionCheckpoint,
+        payload: Value,
+    ) -> Result<InteractionControllerTransition, QuestionControllerError> {
+        durable_transition(DurableInteractionRequest::Respond {
+            version: 1,
+            binding: durable_binding(),
+            checkpoint,
+            payload,
+        })
+        .map(|response| {
+            let DurableInteractionResponse::Restored(transition) = response else {
+                panic!("respond");
+            };
+            transition
+        })
+    }
+
+    #[test]
+    fn raw_response_becomes_the_same_terminal_checkpoint_semantic_input_would() {
+        let pending = export(open());
+        // Options may be named by label; the canonical answer uses the option value.
+        let responded = respond(
+            pending.clone(),
+            json!({"status":"answered","questions":[{"question_index":0,"selected":["Yes"]}]}),
+        )
+        .unwrap();
+        let submitted = apply(
+            apply(
+                open().state,
+                InteractionInput::Activate {
+                    control_id: InteractionControlId::new("question-0.option-0"),
+                },
+            )
+            .state,
+            InteractionInput::Submit,
+        );
+        assert_eq!(responded.output, submitted.output);
+        let InteractionOutput::Submitted { payload } = &responded.output else {
+            panic!("terminal response");
+        };
+        assert_eq!(payload["questions"][0]["selected"], json!(["yes"]));
+        // The host exports and restores it like any other terminal transition.
+        let terminal = export(responded.clone());
+        assert_eq!(restore(terminal.clone()).output, responded.output);
+        // A terminal checkpoint cannot be answered again.
+        assert!(
+            respond(
+                terminal,
+                json!({"status":"answered","questions":[{"question_index":0,"selected":["yes"]}]}),
+            )
+            .is_err()
+        );
+
+        let dismissed = respond(pending.clone(), json!({"status":"dismissed"})).unwrap();
+        assert_eq!(
+            dismissed.output,
+            InteractionOutput::Submitted {
+                payload: json!({"status": "dismissed"})
+            }
+        );
+        for refused in [
+            // Unknown option, duplicate question, missing required answer, unknown
+            // question, malformed payload, and an "unanswered" non-answer.
+            json!({"status":"answered","questions":[{"question_index":0,"selected":["Maybe"]}]}),
+            json!({"status":"answered","questions":[
+                {"question_index":0,"selected":["yes"]},{"question_index":0,"selected":["yes"]}]}),
+            json!({"status":"answered","questions":[]}),
+            json!({"status":"answered","questions":[{"question_index":1,"selected":["yes"]}]}),
+            json!({"questions":[]}),
+            json!({"status":"unanswered"}),
+        ] {
+            assert!(
+                respond(pending.clone(), refused.clone()).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

@@ -474,6 +474,52 @@ pub async fn complete_durable_controller(
     validate_completion_response(binding, completion_id, response)
 }
 
+/// Pure producer application of one raw consumer response to a nonterminal checkpoint.
+///
+/// Returns the terminal transition the producer derived; the caller exports and commits
+/// it before any acknowledgement. No registry mutation, tool dispatch or canonical append.
+///
+/// # Errors
+/// Rejects terminal checkpoints, incompatible producers, producers without this operation,
+/// responses the producer refuses, nonterminal or malformed transitions, unavailable services
+/// and cancellation.
+pub async fn respond_durable_controller(
+    plugins: &PluginRuntimeHost,
+    binding: &DurableInteractionBinding,
+    checkpoint: &ProducerInteractionCheckpoint,
+    payload: &Value,
+    scope: PluginInvocationScope,
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+) -> Result<InteractionControllerTransition, InteractionControllerError> {
+    let request = DurableInteractionRequest::Respond {
+        version: DURABLE_INTERACTION_VERSION,
+        binding: binding.clone(),
+        checkpoint: checkpoint.clone(),
+        payload: payload.clone(),
+    };
+    request.validate()?;
+    let restored =
+        restore_durable_controller(plugins, binding, checkpoint, scope.clone(), cancellation)
+            .await?;
+    if terminal(&restored.output) {
+        return Err(InteractionControllerError::NotPending);
+    }
+    let response = invoke_durable(
+        plugins,
+        &binding.capability.route.producer_id,
+        "respond",
+        &request,
+        scope,
+        cancellation,
+    )
+    .await?;
+    let transition = validate_restore_response(binding, response)?;
+    if !terminal(&transition.output) {
+        return Err(InteractionControllerError::InvalidContract);
+    }
+    Ok(transition)
+}
+
 struct ControllerEntry {
     owner: String,
     session_id: String,

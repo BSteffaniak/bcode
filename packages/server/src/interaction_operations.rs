@@ -1091,6 +1091,9 @@ pub enum ResolveToolExchangeError {
     IncompatibleConsumer,
     /// The serialized resolution is malformed or uses an unknown variant.
     InvalidResolution,
+    /// The interaction's producer refused the resolution or it could not be recorded;
+    /// the interaction remains pending.
+    NotCommitted,
 }
 
 impl ResolveToolExchangeError {
@@ -1100,6 +1103,7 @@ impl ResolveToolExchangeError {
         match self {
             Self::IncompatibleConsumer => "incompatible_exchange_consumer",
             Self::InvalidResolution => "invalid_exchange_resolution",
+            Self::NotCommitted => "exchange_resolution_not_committed",
         }
     }
 
@@ -1109,6 +1113,9 @@ impl ResolveToolExchangeError {
         match self {
             Self::IncompatibleConsumer => "client did not advertise a compatible exchange adapter",
             Self::InvalidResolution => "tool exchange resolution is malformed or unsupported",
+            Self::NotCommitted => {
+                "the interaction did not accept this resolution and remains pending"
+            }
         }
     }
 }
@@ -3258,7 +3265,7 @@ fn validate_client_resolution(
 /// Rejects host-owned outcomes, oversized encoded resolutions, and incompatible consumers.
 /// Validation precedes pending-state lookup so direct and IPC callers obey the same restrictions.
 pub async fn resolve_tool_exchange(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     client_id: ClientId,
     interaction_id: &str,
     resolution: ToolExchangeResolution,
@@ -3275,6 +3282,31 @@ pub async fn resolve_tool_exchange(
     };
     if !client_supports_exchange(state, client_id, &pending.summary.request).await {
         return Err(ResolveToolExchangeError::IncompatibleConsumer);
+    }
+    // A durable wait settles only through its producer transaction, which commits the
+    // resolution and original result together before this acknowledgement and releases
+    // the live waiter. Answering it ephemerally would leave nothing the session can store.
+    match Box::pin(crate::durable_interaction::resolve_live_wait(
+        state,
+        pending.summary.session_id,
+        &pending.summary.request.invocation_id,
+        Some(interaction_id),
+        &resolution,
+        crate::durable_interaction::LiveResolutionSource::Consumer,
+    ))
+    .await
+    {
+        Ok(Some((_, committed_here))) => return Ok(committed_here),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(
+                session_id = %pending.summary.session_id,
+                exchange_id = interaction_id,
+                error = error.message(),
+                "durable exchange resolution not committed; the wait remains pending"
+            );
+            return Err(ResolveToolExchangeError::NotCommitted);
+        }
     }
     Ok(complete_pending_tool_exchange(state, interaction_id, resolution).await)
 }

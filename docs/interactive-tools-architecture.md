@@ -112,6 +112,18 @@ lifecycle.
 * Canonical terminal outcomes are absorbing. Duplicate/stale requests, hydration, and conflicting
   later terminal delivery cannot reopen or replace the first authoritative result.
 * Remote resolution closes the active surface and updates the semantic transcript item.
+* A durable wait never settles through a bare resolution or result; storage refuses them. A raw
+  exchange response (`bcode interaction respond`, generic consumers) goes through the producer's
+  `respond` operation, which derives the terminal transition the response implies; the host
+  exports and commits it like semantic input, before acknowledging. A response the producer
+  refuses, or one that cannot be recorded, is rejected and the wait stays pending. A producer
+  without `respond` cannot be answered raw.
+* Any other ending of a live durable wait (turn cancellation, consumer loss, host failure)
+  commits the producer's cancellation from the original invocation, which a cancelled owning
+  turn may still record; an answer never commits after cancellation.
+* The session view ends an exchange that is still unresolved when its own invocation ends
+  (completed, failed or cancelled), since nothing can answer it any more. It shows a derived
+  `invocation_ended` failure, or cancellation; a resolution recorded earlier always stays.
 * Unknown adapters remain generic, bounded transcript items rather than being guessed as a known
   interaction type.
 

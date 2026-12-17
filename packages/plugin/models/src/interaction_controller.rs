@@ -450,6 +450,22 @@ pub enum DurableInteractionRequest {
         /// Stable canonical completion identity; retries reuse this value.
         completion_id: String,
     },
+    /// Apply one consumer's complete exchange response to a nonterminal checkpoint.
+    ///
+    /// The producer validates the response against its own request and returns the
+    /// terminal transition it implies (`Restored`), or rejects it. Hosts export and
+    /// commit that transition like any other input; the response is never trusted as
+    /// a terminal outcome by itself. Producers that predate this operation reject it.
+    Respond {
+        /// Protocol version.
+        version: u32,
+        /// Expected original identity.
+        binding: DurableInteractionBinding,
+        /// Canonical nonterminal checkpoint the response answers.
+        checkpoint: ProducerInteractionCheckpoint,
+        /// Producer-schema response payload, as a raw exchange consumer supplied it.
+        payload: Value,
+    },
 }
 
 /// Producer responses. A host must commit before acknowledging or publishing them.
@@ -614,6 +630,12 @@ impl DurableInteractionRequest {
                 checkpoint,
             }
             | Self::Complete {
+                version,
+                binding,
+                checkpoint,
+                ..
+            }
+            | Self::Respond {
                 version,
                 binding,
                 checkpoint,

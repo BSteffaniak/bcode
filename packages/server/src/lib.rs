@@ -32114,6 +32114,43 @@ async fn routed_service_call(
     serde_json::to_value(response).map_err(|error| error.to_string())
 }
 
+/// A live exchange ended without its producer transaction (cancellation, consumer loss,
+/// or an ephemeral answer). Storage refuses a bare resolution for a durable wait, so the
+/// ending commits through the producer and the invocation continues with what committed.
+/// `None` means the exchange was ephemeral and its resolution is appended as usual.
+async fn settle_ended_durable_exchange(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    request: &ToolExchangeRequest,
+    resolution: &ToolExchangeResolution,
+) -> Option<ToolExchangeResolution> {
+    match Box::pin(durable_interaction::resolve_live_wait(
+        state,
+        session_id,
+        &request.invocation_id,
+        Some(&request.exchange_id),
+        resolution,
+        durable_interaction::LiveResolutionSource::OriginalInvocation,
+    ))
+    .await
+    {
+        Ok(Some((committed, _))) => Some(committed),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(
+                %session_id,
+                exchange_id = %request.exchange_id,
+                error = error.message(),
+                "durable exchange ending could not be committed"
+            );
+            Some(ToolExchangeResolution::Failed {
+                code: "durable_completion_unavailable".to_owned(),
+                message: "the interaction's ending could not be recorded".to_owned(),
+            })
+        }
+    }
+}
+
 struct ServerExchangeBroker<'a> {
     state: &'a Arc<ServerState>,
     session_id: SessionId,
@@ -32207,6 +32244,12 @@ impl InvocationExchangeBroker for ServerExchangeBroker<'_> {
                     };
                 }
                 Ok(None) => {}
+            }
+            if let Some(committed) =
+                settle_ended_durable_exchange(self.state, self.session_id, &request, &resolution)
+                    .await
+            {
+                return committed;
             }
             append_tool_exchange_resolved_event(
                 self.state,
@@ -32524,6 +32567,33 @@ async fn settle_cancelled_plugin_tool(
     )
 }
 
+/// Cancellation drops the invocation's exchange broker before it can record how its
+/// wait ended, so a durable wait it left pending commits the producer's cancellation
+/// here. Storage would refuse the invocation's bare result for that wait otherwise.
+async fn settle_cancelled_durable_wait(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    invocation_id: &str,
+) {
+    if let Err(error) = Box::pin(durable_interaction::resolve_live_wait(
+        state,
+        session_id,
+        invocation_id,
+        None,
+        &ToolExchangeResolution::Cancelled,
+        durable_interaction::LiveResolutionSource::OriginalInvocation,
+    ))
+    .await
+    {
+        tracing::warn!(
+            %session_id,
+            invocation_id,
+            error = error.message(),
+            "cancelled durable interaction could not be recorded"
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn invoke_plugin_tool_transport(
     state: &Arc<ServerState>,
@@ -32660,6 +32730,7 @@ async fn invoke_plugin_tool_transport(
                 drop(bridge_resolutions);
                 input_receiver.lock().await.close();
                 let response = settle_cancelled_plugin_tool(&mut invocation, invocation_scope).await;
+                settle_cancelled_durable_wait(state, session_id, &call.id).await;
                 if let Some(scope) = invocation_scope {
                     let _ = scope.unregister_cancellation();
                 }
@@ -32676,6 +32747,7 @@ async fn invoke_plugin_tool_transport(
                 drop(bridge_resolutions);
                 input_receiver.lock().await.close();
                 let response = settle_cancelled_plugin_tool(&mut invocation, invocation_scope).await;
+                settle_cancelled_durable_wait(state, session_id, &call.id).await;
                 if let Some(scope) = invocation_scope {
                     let _ = scope.unregister_cancellation();
                 }
@@ -53617,7 +53689,7 @@ library = "test"
     }
 
     async fn assert_invalid_resolutions_preserve_pending_exchange(
-        state: &ServerState,
+        state: &Arc<ServerState>,
         client_id: ClientId,
         request: &ToolExchangeRequest,
     ) {
@@ -53776,7 +53848,7 @@ library = "test"
 
     #[tokio::test]
     async fn interaction_operation_rejects_host_outcomes_and_oversized_direct_resolutions() {
-        let state = test_server_state(SessionManager::default());
+        let state = Arc::new(test_server_state(SessionManager::default()));
         let client_id = ClientId::new();
         for resolution in [
             ToolExchangeResolution::TimedOut,
@@ -54275,7 +54347,7 @@ library = "test"
 
     #[tokio::test]
     async fn interaction_operations_reject_incompatible_consumers_without_mutation() {
-        let state = test_server_state(SessionManager::default());
+        let state = Arc::new(test_server_state(SessionManager::default()));
         let client_id = ClientId::new();
         state.register_client(client_id).await;
         let pending = pending_tool_exchange("exchange-1", "example.plugin", "example.request");
@@ -64076,6 +64148,351 @@ library = "libbcode_shell_plugin.dylib"
         let mut state = test_server_state(sessions);
         state.plugins = plugins;
         state
+    }
+
+    fn test_server_state_with_fake_provider_and_question(sessions: SessionManager) -> ServerState {
+        let provider = crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/fake-provider-plugin/bcode-plugin.toml"),
+            bcode_fake_provider_plugin::plugin_definition,
+        );
+        let question = crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
+            bcode_question_plugin::plugin_definition,
+        );
+        let plugins = crate::tests::load_test_plugins(
+            &bcode_plugin::PluginSelection {
+                mode: bcode_plugin::PluginSelectionMode::Explicit,
+                enabled: BTreeSet::from([
+                    "bcode.fake-provider".to_string(),
+                    "bcode.question".to_string(),
+                ]),
+                disabled: BTreeSet::new(),
+            },
+            &[provider, question],
+        )
+        .expect("load fake provider and question plugin");
+        let mut state = test_server_state(sessions);
+        state.plugins = plugins;
+        state
+    }
+
+    /// A durable question waiting inside a real model turn of a persistent session,
+    /// with one client able to answer it. Returns the turn completion receiver.
+    async fn start_durable_question_turn(
+        root: &Path,
+    ) -> (
+        Arc<ServerState>,
+        SessionId,
+        ClientId,
+        oneshot::Receiver<ModelTurnCompletion>,
+        String,
+    ) {
+        let sessions = SessionManager::persistent(root).expect("persistent sessions");
+        let session_id = sessions
+            .create_session(
+                Some("durable question".to_owned()),
+                test_working_directory(),
+            )
+            .await
+            .expect("session")
+            .id;
+        let trigger_event = sessions
+            .append_event(
+                session_id,
+                SessionEventKind::UserMessage {
+                    client_id: ClientId::new(),
+                    text: r#"tool-call question {"questions":[{"question":"Proceed?","options":[{"label":"Yes","value":"yes"},{"label":"No","value":"no"}],"required":true}]}"#
+                        .to_owned(),
+                    admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                },
+            )
+            .await
+            .expect("trigger");
+        let state = Arc::new(test_server_state_with_fake_provider_and_question(sessions));
+        let selection = SessionModelSelection {
+            provider_plugin_id: Some("bcode.fake-provider".to_string()),
+            requested_model_id: None,
+            model_id: Some("fake-echo".to_string()),
+            provider_context: state.selected_provider_context.clone(),
+            ..SessionModelSelection::default()
+        };
+        state
+            .session_model_selections
+            .lock()
+            .await
+            .insert(session_id, selection);
+        let client_id = ClientId::new();
+        state
+            .set_client_runtime_context(
+                client_id,
+                Some(ClientRuntimeContext {
+                    interaction_adapters: bcode_bundled_plugins::interaction_adapters("tui"),
+                    ..ClientRuntimeContext::default()
+                }),
+            )
+            .await;
+        let (turn_tx, turn_rx) = oneshot::channel();
+        let ownership = state
+            .sessions
+            .acquire_session_ownership(
+                session_id,
+                bcode_session::SessionOwnershipKind::QueuedCommand,
+            )
+            .await
+            .expect("queued ownership");
+        enqueue_followup_command(
+            &state,
+            session_id,
+            FollowupCommand::ExecuteTurn {
+                client_id,
+                runtime_context: None,
+                user_event: Box::new(trigger_event),
+                queued_steering: None,
+                cancel_state: None,
+                completion: Some(turn_tx),
+                recovering: false,
+                ownership,
+            },
+        )
+        .await
+        .expect("enqueue model turn");
+        let exchange_id = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let pending = state
+                    .pending_tool_exchanges
+                    .lock()
+                    .await
+                    .keys()
+                    .next()
+                    .cloned();
+                if let Some(id) = pending {
+                    break id;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("question exchange should become pending");
+        (state, session_id, client_id, turn_rx, exchange_id)
+    }
+
+    fn session_view_of(history: &[SessionEvent]) -> bcode_session_view::SessionView {
+        let mut view = bcode_session_view::SessionView::new();
+        view.apply_history(history);
+        view
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn raw_answer_to_durable_question_completes_the_turn_once() {
+        let root = tempfile::tempdir().expect("session root");
+        let (state, session_id, client_id, turn_rx, exchange_id) =
+            start_durable_question_turn(root.path()).await;
+        let history = state
+            .sessions
+            .session_history(session_id)
+            .await
+            .expect("history");
+        assert!(
+            history.iter().any(|event| matches!(
+                &event.kind,
+                SessionEventKind::DurableInteractionCommitted { .. }
+            )),
+            "the question must be a durable wait for this regression"
+        );
+
+        // An answer naming the option by label, as a person typing it would.
+        let resolved = interaction_operations::resolve_tool_exchange(
+            &state,
+            client_id,
+            &exchange_id,
+            ToolExchangeResolution::Responded {
+                payload: serde_json::json!({
+                    "status": "answered",
+                    "questions": [{"question_index": 0, "selected": ["Yes"]}]
+                }),
+            },
+        )
+        .await
+        .expect("durable answer commits");
+        assert!(resolved);
+        // A repeated answer finds the question already resolved.
+        assert!(
+            !interaction_operations::resolve_tool_exchange(
+                &state,
+                client_id,
+                &exchange_id,
+                ToolExchangeResolution::Cancelled,
+            )
+            .await
+            .expect("stale resolution is not an error")
+        );
+
+        let completion = tokio::time::timeout(Duration::from_secs(20), turn_rx)
+            .await
+            .expect("turn finishes")
+            .expect("turn completion");
+        assert_eq!(
+            completion.outcome,
+            ModelTurnOutcome::Completed,
+            "{:?}",
+            completion.message
+        );
+        let history = state
+            .sessions
+            .session_history(session_id)
+            .await
+            .expect("history");
+        let resolutions = history
+            .iter()
+            .filter_map(|event| match &event.kind {
+                SessionEventKind::ToolExchangeResolved { event } => Some(&event.resolution),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(
+                resolutions.as_slice(),
+                [ToolExchangeResolution::Responded { payload }]
+                    if payload["questions"][0]["selected"] == serde_json::json!(["yes"])
+            ),
+            "{resolutions:?}"
+        );
+        let results = history
+            .iter()
+            .filter_map(|event| match &event.kind {
+                SessionEventKind::ToolInvocationResultRecorded { record } => Some(record),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(results.as_slice(), [record] if !record.is_error && record.model_output.contains("selected=[Yes]")),
+            "{results:?}"
+        );
+        let view = session_view_of(&history);
+        assert!(view.snapshot().active_exchanges.is_empty());
+        assert!(
+            view.snapshot()
+                .interactions
+                .iter()
+                .all(|interaction| interaction.resolved)
+        );
+        drop(state);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_raw_answer_leaves_durable_question_pending() {
+        let root = tempfile::tempdir().expect("session root");
+        let (state, session_id, client_id, turn_rx, exchange_id) =
+            start_durable_question_turn(root.path()).await;
+        assert_eq!(
+            interaction_operations::resolve_tool_exchange(
+                &state,
+                client_id,
+                &exchange_id,
+                ToolExchangeResolution::Responded {
+                    payload: serde_json::json!({
+                        "status": "answered",
+                        "questions": [{"question_index": 0, "selected": ["Maybe"]}]
+                    }),
+                },
+            )
+            .await,
+            Err(interaction_operations::ResolveToolExchangeError::NotCommitted)
+        );
+        assert!(
+            state
+                .pending_tool_exchanges
+                .lock()
+                .await
+                .contains_key(&exchange_id)
+        );
+        assert!(
+            interaction_operations::resolve_tool_exchange(
+                &state,
+                client_id,
+                &exchange_id,
+                ToolExchangeResolution::Responded {
+                    payload: serde_json::json!({
+                        "status": "answered",
+                        "questions": [{"question_index": 0, "selected": ["no"]}]
+                    }),
+                },
+            )
+            .await
+            .expect("valid answer commits")
+        );
+        let completion = tokio::time::timeout(Duration::from_secs(20), turn_rx)
+            .await
+            .expect("turn finishes")
+            .expect("turn completion");
+        assert_eq!(
+            completion.outcome,
+            ModelTurnOutcome::Completed,
+            "{:?}",
+            completion.message
+        );
+        let history = state
+            .sessions
+            .session_history(session_id)
+            .await
+            .expect("history");
+        assert_eq!(
+            history
+                .iter()
+                .filter(|event| matches!(event.kind, SessionEventKind::ToolExchangeResolved { .. }))
+                .count(),
+            1
+        );
+        drop(state);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_turn_settles_pending_durable_question() {
+        use bcode_session_models::SessionApplication as _;
+        let root = tempfile::tempdir().expect("session root");
+        let (state, session_id, client_id, turn_rx, _exchange_id) =
+            start_durable_question_turn(root.path()).await;
+        Box::pin(
+            SessionApplicationHandle::new(&state, client_id)
+                .cancel_session_turn(session_id, false, None),
+        )
+        .await
+        .expect("cancel turn");
+        let completion = tokio::time::timeout(Duration::from_secs(20), turn_rx)
+            .await
+            .expect("turn finishes")
+            .expect("turn completion");
+        assert_eq!(
+            completion.outcome,
+            ModelTurnOutcome::Cancelled,
+            "{:?}",
+            completion.message
+        );
+        let history = state
+            .sessions
+            .session_history(session_id)
+            .await
+            .expect("history");
+        assert_eq!(
+            history
+                .iter()
+                .filter(|event| matches!(event.kind, SessionEventKind::ToolExchangeResolved { .. }))
+                .count(),
+            1,
+            "the cancelled question must reach one canonical terminal resolution"
+        );
+        let view = session_view_of(&history);
+        assert!(view.snapshot().active_exchanges.is_empty());
+        assert!(
+            view.snapshot()
+                .interactions
+                .iter()
+                .all(|interaction| interaction.resolved)
+        );
+        drop(state);
     }
 
     #[cfg(unix)]

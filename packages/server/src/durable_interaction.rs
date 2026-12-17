@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use bcode_plugin::interaction_controller::{
-    complete_durable_controller, export_durable_controller, restore_durable_controller,
-    validate_controller_size,
+    complete_durable_controller, export_durable_controller, respond_durable_controller,
+    restore_durable_controller, validate_controller_size,
 };
 use bcode_plugin::{PluginInvocationScope, PluginRuntimeHost};
 use bcode_plugin_models::interaction_controller::{
@@ -31,6 +31,10 @@ use sha2::{Digest, Sha256};
 const ENVELOPE: &str = "bcode.host.durable-controller";
 const OPEN_OPERATION: &str = "host:open";
 const CANCEL_OPERATION: &str = "host:cancel-recovered:v1";
+/// Host cancellation of a live wait whose original invocation ended without an answer.
+const LIVE_CANCEL_OPERATION: &str = "host:cancel-live:v1";
+/// Prefix of a host-committed raw consumer response; the payload digest completes it.
+const RESPOND_OPERATION_PREFIX: &str = "host:respond:";
 
 /// Exact canonical original invocation/exchange, read under current execution ownership.
 /// The adapter obtains every field independently of the consumer-supplied binding.
@@ -149,6 +153,15 @@ pub struct SessionDurableInteractionStore {
     state: std::sync::Arc<crate::ServerState>,
     initial_exchange_sequence: Option<u64>,
     recovered: Option<std::sync::Arc<RecoveredTurnBinding>>,
+    settlement: Option<LiveSettlement>,
+}
+
+/// The original live invocation itself records how its wait ended. Its pending registry
+/// entry was already consumed by that ending, so it is not required; a cancelled owning
+/// turn may still record a cancellation, never an answer.
+#[derive(Clone, Copy)]
+struct LiveSettlement {
+    allow_cancelled_turn: bool,
 }
 
 /// Admission owner for one canonical recovered turn. This reserves the existing
@@ -324,6 +337,7 @@ pub async fn claim_recovered_wait(
         state: std::sync::Arc::clone(state),
         initial_exchange_sequence: Some(proof.record.exchange_request_event_sequence),
         recovered: Some(std::sync::Arc::new(recovered)),
+        settlement: None,
     })
 }
 
@@ -337,6 +351,7 @@ impl SessionDurableInteractionStore {
             state: std::sync::Arc::clone(state),
             initial_exchange_sequence,
             recovered: None,
+            settlement: None,
         }
     }
 
@@ -358,6 +373,7 @@ impl SessionDurableInteractionStore {
             state: std::sync::Arc::clone(state),
             initial_exchange_sequence: None,
             recovered: Some(std::sync::Arc::clone(binding)),
+            settlement: None,
         }
     }
 
@@ -519,6 +535,7 @@ impl SessionDurableInteractionStore {
         &self,
         session_id: SessionId,
         source: &CanonicalSource,
+        allow_cancelled: bool,
     ) -> Result<
         Option<tokio::sync::OwnedMutexGuard<Option<crate::RuntimeCurrentTurn>>>,
         InteractionControllerError,
@@ -536,7 +553,7 @@ impl SessionDurableInteractionStore {
             Ok(None)
         } else {
             Ok(Some(
-                self.current_turn(session_id, &source.binding.turn_id)
+                self.current_turn(session_id, &source.binding.turn_id, allow_cancelled)
                     .await?,
             ))
         }
@@ -567,6 +584,7 @@ impl SessionDurableInteractionStore {
         &self,
         session_id: SessionId,
         turn_id: &str,
+        allow_cancelled: bool,
     ) -> Result<
         tokio::sync::OwnedMutexGuard<Option<crate::RuntimeCurrentTurn>>,
         InteractionControllerError,
@@ -583,7 +601,7 @@ impl SessionDurableInteractionStore {
         if !current.as_ref().is_some_and(|turn| {
             turn.turn_id == turn_id
                 && turn.kind == crate::RuntimeOperationKind::ModelTurn
-                && !turn.cancel_state.is_cancelled()
+                && (allow_cancelled || !turn.cancel_state.is_cancelled())
         }) {
             return Err(InteractionControllerError::NotPending);
         }
@@ -598,6 +616,8 @@ struct InteractionCommitGuard {
     recovered: Option<std::sync::Arc<RecoveredTurnBinding>>,
     recovered_commit: Option<tokio::sync::OwnedMutexGuard<()>>,
     turn_id: String,
+    /// Only a live invocation recording its own cancellation sets this.
+    allow_cancelled: bool,
 }
 
 impl bcode_session::DurableInteractionCommitGuard for InteractionCommitGuard {
@@ -612,7 +632,7 @@ impl bcode_session::DurableInteractionCommitGuard for InteractionCommitGuard {
                 if (**turn).as_ref().is_some_and(|turn| {
                     turn.turn_id == self.turn_id
                         && turn.kind == crate::RuntimeOperationKind::ModelTurn
-                        && !turn.cancel_state.is_cancelled()
+                        && (self.allow_cancelled || !turn.cancel_state.is_cancelled())
                 }) => {}
             (None, Some(binding))
                 if self.recovered_commit.is_some()
@@ -678,7 +698,7 @@ impl DurableInteractionStore for SessionDurableInteractionStore {
             // Initial admission requires live invocation ownership. Existing canonical
             // checkpoints may be inspected/restored before runtime reconstruction;
             // commit still requires an owned original-turn continuation guard.
-            drop(self.current_turn(session_id, turn_id).await?);
+            drop(self.current_turn(session_id, turn_id, false).await?);
             // Initial admission precedes registry visibility. Exact source facts plus
             // the original live turn are checked again under the commit guard.
         }
@@ -793,9 +813,20 @@ impl DurableInteractionStore for SessionDurableInteractionStore {
         // Share the existing semantic-controller completion boundary so an ephemeral
         // resolver cannot terminalize the original wait concurrently with this CAS.
         let _controllers = self.state.interaction_controllers.lock().await;
-        if operation.expected_revision.is_some() && self.recovered.is_none() {
+        if operation.expected_revision.is_some()
+            && self.recovered.is_none()
+            && self.settlement.is_none()
+        {
             self.validate_pending_source(session_id, source).await?;
         }
+        // A cancelled owning turn may record only a terminal cancellation of its own wait.
+        let allow_cancelled = self
+            .settlement
+            .is_some_and(|settlement| settlement.allow_cancelled_turn)
+            && matches!(
+                operation.transition,
+                DurableInteractionTransition::Complete { .. }
+            );
         let cancellation;
         // False positive: this Option retains a marker-commit mutex guard, not
         // collection data. Its lifetime fences cancellation through CAS/readback.
@@ -806,10 +837,13 @@ impl DurableInteractionStore for SessionDurableInteractionStore {
         let _commit_boundary;
         let guard: std::sync::Arc<dyn bcode_session::DurableInteractionCommitGuard> = {
             let mut guard = InteractionCommitGuard {
-                turn: self.commit_turn(session_id, source).await?,
+                turn: self
+                    .commit_turn(session_id, source, allow_cancelled)
+                    .await?,
                 recovered: self.recovered.clone(),
                 recovered_commit: None,
                 turn_id: source.binding.turn_id.clone(),
+                allow_cancelled,
             };
             cancellation = guard
                 .turn
@@ -994,6 +1028,123 @@ pub async fn committed_completion_for_invocation(
         result: *result,
         exchange_resolution,
     }))
+}
+
+/// How a live wait's resolution is committed through its producer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LiveResolutionSource {
+    /// A consumer resolves a still-pending wait; it must be registered and the owning
+    /// turn live, and nothing is acknowledged before the commit.
+    Consumer,
+    /// The original invocation records how its own wait ended, after that ending
+    /// consumed the pending registration (including a cancelled owning turn).
+    OriginalInvocation,
+}
+
+/// Commit a live durable wait's terminal resolution through its producer transaction.
+///
+/// A durable wait never settles through a bare resolution or result: storage refuses
+/// them. A response becomes the producer's own terminal transition; every other
+/// ending (cancellation, consumer loss, host failure) commits the producer's
+/// cancellation. The commit also releases a still-registered live waiter.
+///
+/// Returns `Ok(None)` when the invocation has no durable wait (an ephemeral exchange),
+/// otherwise the authoritative committed resolution and whether this call committed it
+/// (`false` when an earlier terminal resolution won).
+///
+/// # Errors
+/// Returns the controller error when no terminal resolution could be committed; the
+/// wait then remains pending.
+pub async fn resolve_live_wait(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    invocation_id: &str,
+    exchange_id: Option<&str>,
+    resolution: &ToolExchangeResolution,
+    source: LiveResolutionSource,
+) -> Result<Option<(ToolExchangeResolution, bool)>, InteractionControllerError> {
+    const ATTEMPTS: usize = 3;
+    let committed = || async {
+        committed_completion_for_invocation(state, session_id, invocation_id)
+            .await?
+            .map(|completion| completion.exchange_resolution.resolution)
+            .ok_or(InteractionControllerError::InvalidContract)
+    };
+    let mut last_error = InteractionControllerError::Conflict;
+    let mut respond = match resolution {
+        ToolExchangeResolution::Responded { payload } => Some(payload),
+        _ => None,
+    };
+    for _ in 0..ATTEMPTS {
+        let Some(record) = durable_record_for_invocation(state, session_id, invocation_id).await?
+        else {
+            return Ok(None);
+        };
+        if record.key.invocation_id != invocation_id
+            || exchange_id.is_some_and(|exchange_id| record.key.interaction_id != exchange_id)
+        {
+            return Err(InteractionControllerError::Conflict);
+        }
+        if record.outcome.is_some() {
+            return committed()
+                .await
+                .map(|resolution| Some((resolution, false)));
+        }
+        let binding = CommittedExport::read(&record.checkpoint)?.view.binding;
+        let store = SessionDurableInteractionStore {
+            state: std::sync::Arc::clone(state),
+            initial_exchange_sequence: None,
+            recovered: None,
+            settlement: (source == LiveResolutionSource::OriginalInvocation).then_some(
+                LiveSettlement {
+                    allow_cancelled_turn: respond.is_none(),
+                },
+            ),
+        };
+        let cancellation = ServiceCancellation::default();
+        let controller = DurableController {
+            store: &store,
+            plugins: &state.plugins,
+            session_id,
+            scope: PluginInvocationScope::session(session_id.to_string())
+                .with_turn_id(&binding.turn_id),
+            cancellation: &cancellation,
+        };
+        let attempt = match respond {
+            Some(payload) => Box::pin(controller.respond(&binding, payload))
+                .await
+                .map(drop),
+            None => Box::pin(controller.input(&DurableInteractionInput {
+                version: DURABLE_INTERACTION_VERSION,
+                binding: binding.clone(),
+                operation:
+                    bcode_plugin_models::interaction_controller::DurableInteractionOperation {
+                        operation_id: LIVE_CANCEL_OPERATION.into(),
+                        expected_revision: record.receipt.revision,
+                    },
+                input: bcode_plugin_models::interaction_controller::InteractionInput::Cancel,
+            }))
+            .await
+            .map(drop),
+        };
+        drop(controller);
+        match attempt {
+            Ok(()) => return committed().await.map(|resolution| Some((resolution, true))),
+            // A concurrent edit moved the revision; a concurrent terminal commit wins.
+            Err(error) => last_error = error,
+        }
+        // The original invocation is over: an answer it can no longer record (its turn
+        // was cancelled meanwhile, or the producer refused it) still ends the wait.
+        if source == LiveResolutionSource::OriginalInvocation {
+            respond = None;
+        }
+    }
+    match durable_record_for_invocation(state, session_id, invocation_id).await? {
+        Some(record) if record.outcome.is_some() => committed()
+            .await
+            .map(|resolution| Some((resolution, false))),
+        _ => Err(last_error),
+    }
 }
 
 /// The durable interaction an invocation opted into. A session that does not exist or has
@@ -1761,12 +1912,31 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         {
             return Err(InteractionControllerError::InvalidContract);
         }
+        // Live cancellation is host-chosen; any other input under its identity is refused.
+        if input.operation.operation_id == LIVE_CANCEL_OPERATION
+            && input.input != bcode_plugin_models::interaction_controller::InteractionInput::Cancel
+        {
+            return Err(InteractionControllerError::InvalidContract);
+        }
+        self.committed_transition(source, &input.operation.operation_id, export, payload)
+            .await
+    }
+
+    /// The transition storing this export: a checkpoint, or for a terminal export the
+    /// producer's pure completion together with the original exchange resolution.
+    async fn committed_transition(
+        &self,
+        source: &CanonicalSource,
+        operation_id: &str,
+        export: &CommittedExport,
+        payload: DurableInteractionPayload,
+    ) -> Result<DurableInteractionTransition, InteractionControllerError> {
         Ok(if terminal(&export.view.snapshot.output) {
             let completion = complete_durable_controller(
                 self.plugins,
                 &source.binding,
                 &export.checkpoint,
-                &input.operation.operation_id,
+                operation_id,
                 self.scope.clone(),
                 self.cancellation,
             )
@@ -1886,6 +2056,77 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
             .commit(self.session_id, &source, operation)
             .await?;
         receipt(&committed, input)
+    }
+
+    /// Commit one raw consumer response through the producer, exactly as semantic
+    /// input would: the producer derives the terminal transition, the host exports
+    /// it, and the outcome, exchange resolution and original result commit together.
+    /// An exact retry of the same response returns the committed operation.
+    ///
+    /// # Errors
+    /// Rejects responses the producer refuses, terminal or stale waits, producers
+    /// without response support, conflicting commits and unavailable storage.
+    pub async fn respond(
+        &self,
+        binding: &DurableInteractionBinding,
+        payload: &Value,
+    ) -> Result<RetainedOperation, InteractionControllerError> {
+        let source = self.source(binding).await?;
+        let operation_id = format!("{RESPOND_OPERATION_PREFIX}{}", digest(payload)?);
+        if let Some(operation) = self
+            .store
+            .operation(self.session_id, &source.key(), &operation_id)
+            .await?
+        {
+            return Ok(operation);
+        }
+        let record = self
+            .store
+            .latest(self.session_id, &source.key())
+            .await?
+            .ok_or(InteractionControllerError::NotPending)?;
+        source.validate_record(&record)?;
+        if record.outcome.is_some() {
+            return Err(InteractionControllerError::NotPending);
+        }
+        let previous = CommittedExport::read(&record.checkpoint)?;
+        if previous.view.binding != source.binding
+            || previous.view.revision != record.receipt.revision
+        {
+            return Err(InteractionControllerError::InvalidContract);
+        }
+        let transition = respond_durable_controller(
+            self.plugins,
+            &source.binding,
+            &previous.checkpoint,
+            payload,
+            self.scope.clone(),
+            self.cancellation,
+        )
+        .await?;
+        let revision = record
+            .receipt
+            .revision
+            .checked_add(1)
+            .ok_or(InteractionControllerError::LimitExceeded)?;
+        let export = self
+            .export(&source.binding, revision, &transition, None)
+            .await?;
+        if !terminal(&export.view.snapshot.output) {
+            return Err(InteractionControllerError::InvalidContract);
+        }
+        let committed = export.payload()?;
+        let transition = self
+            .committed_transition(&source, &operation_id, &export, committed)
+            .await?;
+        let operation = Self::operation(
+            &source,
+            operation_id,
+            digest(&(binding, payload))?,
+            Some(record.receipt.revision),
+            transition,
+        );
+        self.store.commit(self.session_id, &source, operation).await
     }
 }
 
@@ -2076,6 +2317,7 @@ mod tests {
             recovered: None,
             recovered_commit: None,
             turn_id: "standalone".into(),
+            allow_cancelled: false,
         };
         assert!(guard.validate().is_ok());
         assert!(current.try_lock().is_err());

@@ -4123,20 +4123,38 @@ impl SessionActor {
         record: bcode_session_models::ToolInvocationResultRecord,
         activity_timestamp_ms: u64,
     ) -> Result<SessionEvent, SessionError> {
-        if let Some(db) = self.existing_session_db().await?
-            && let Some(tool_run) = db.tool_run(&record.invocation_id).await?
-            && let Some(event_sequence) = tool_run.event_seq_end
-            && let Some(event) = db
-                .events_range(event_sequence, event_sequence, 1)
+        if let Some(db) = self.existing_session_db().await? {
+            // A terminal lifecycle event may follow the result and own the run's end, and a
+            // durable wait's result commits with its completion; either is the existing one.
+            let run_end = db
+                .tool_run(&record.invocation_id)
                 .await?
-                .pop()
-            && matches!(
-                &event.kind,
-                SessionEventKind::ToolInvocationResultRecorded { record: existing }
-                    if existing.invocation_id == record.invocation_id
-            )
-        {
-            return Ok(event);
+                .and_then(|tool_run| tool_run.event_seq_end);
+            let durable_result = if run_end.is_some()
+                && !record.invocation_id.trim().is_empty()
+                && record.invocation_id.len()
+                    <= bcode_session_models::MAX_DURABLE_INTERACTION_ID_BYTES
+            {
+                db.durable_interaction_for_invocation(&record.invocation_id)
+                    .await?
+                    .and_then(|interaction| interaction.tool_result_event_sequence)
+            } else {
+                None
+            };
+            for event_sequence in [run_end, durable_result].into_iter().flatten() {
+                if let Some(event) = db
+                    .events_range(event_sequence, event_sequence, 1)
+                    .await?
+                    .pop()
+                    && matches!(
+                        &event.kind,
+                        SessionEventKind::ToolInvocationResultRecorded { record: existing }
+                            if existing.invocation_id == record.invocation_id
+                    )
+                {
+                    return Ok(event);
+                }
+            }
         }
         if let Some(event) = self.state.events.as_ref().and_then(|events| {
             events.iter().rev().find(|event| {
