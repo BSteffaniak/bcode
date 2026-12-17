@@ -29,6 +29,20 @@ fn loaded_window_replacement_keeps_newest_attention_and_truthful_partial_coverag
         crate::child_activity::child_activity_label(&second),
         "children: activity unavailable · partial · stale"
     );
+    second.descendants[0].states = vec![SessionActivityState::Settled];
+    let settled = &second.descendants[0];
+    assert!(!crate::child_activity::has_active_evidence(settled));
+    assert_eq!(
+        crate::child_activity::activity_evidence_label(settled),
+        "settled"
+    );
+    assert_eq!(
+        crate::child_activity::child_activity_label(&second),
+        "children: 1 settled · partial · stale"
+    );
+    assert!(
+        overview_label(&second, [&second]).contains("0 known active · 1 settled · 0 observed idle")
+    );
     second.descendants[0].states = vec![SessionActivityState::Failed];
     second.observed_at_ms = 2;
     second.next_after = None;

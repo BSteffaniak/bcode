@@ -6,7 +6,7 @@ mod tests;
 use bcode_session_models::{SessionActivity, SessionActivityPage, SessionActivityState, SessionId};
 use std::collections::BTreeMap;
 
-/// Attention order: blocked/error work precedes ordinary active work, then unknown and idle.
+/// Attention order: blocked/error work precedes ordinary active work, then unknown and inactive sessions.
 /// Coexisting facts are retained; this ordering is not a scalar execution outcome.
 #[must_use]
 pub fn attention_rank(activity: &SessionActivity) -> u8 {
@@ -18,7 +18,7 @@ pub fn attention_rank(activity: &SessionActivity) -> u8 {
             SessionActivityState::Failed | SessionActivityState::Interrupted => 1,
             SessionActivityState::Running | SessionActivityState::Queued => 2,
             SessionActivityState::Unknown => 3,
-            SessionActivityState::Idle => 4,
+            SessionActivityState::Settled | SessionActivityState::Idle => 4,
         })
         .min()
         .unwrap_or(3)
@@ -51,6 +51,7 @@ pub fn overview_label<'a>(
 ) -> String {
     let observations = newest_observations(pages);
     let mut active = 0;
+    let mut settled = 0;
     let mut idle = 0;
     let mut attention = 0;
     let mut unknown = 0;
@@ -63,6 +64,8 @@ pub fn overview_label<'a>(
         }
         if crate::child_activity::has_active_evidence(activity) {
             active += 1;
+        } else if activity.states.contains(&SessionActivityState::Settled) {
+            settled += 1;
         } else if activity.states.contains(&SessionActivityState::Idle) {
             idle += 1;
         } else {
@@ -70,7 +73,7 @@ pub fn overview_label<'a>(
         }
     }
     format!(
-        "Attention {attention} · {active} known active · {idle} observed idle (not done) · {unknown} unknown · descendants partial/unscanned"
+        "Attention {attention} · {active} known active · {settled} settled · {idle} observed idle (not done) · {unknown} unknown · descendants partial/unscanned"
     )
 }
 

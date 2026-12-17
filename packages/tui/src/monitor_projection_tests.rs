@@ -53,6 +53,38 @@ fn fixture(states: &[Vec<SessionActivityState>]) -> (BmuxApp, SessionActivityPag
 }
 
 #[test]
+fn settled_is_expanded_and_filterable_separately_from_idle() {
+    use SessionActivityState::Settled;
+    let (mut app, _) = fixture(&[
+        vec![Idle],
+        vec![Settled],
+        vec![Running, Settled],
+        vec![Failed, Settled],
+    ]);
+    let groups = app.monitor_context().groups;
+    assert_eq!(groups[2].1, "v 3 Settled (1)");
+    assert_eq!(groups[3].1, "> 4 Idle (1)");
+    let view = app.monitor_presentation();
+    assert_eq!(view.rows[2].states, [Settled]);
+    assert!(view.overview.contains("1 settled"));
+    assert_eq!(
+        crate::monitor_presentation::status_label(Settled).1,
+        "Settled"
+    );
+    for label in [
+        "Attention",
+        "Running",
+        "Queued",
+        "Failed / interrupted",
+        "Settled",
+        "Idle",
+    ] {
+        app.monitor_cycle_filter();
+        assert_eq!(app.monitor_filter(), label);
+    }
+}
+
+#[test]
 fn activity_groups_keep_concurrent_facts_and_collapsed_counts() {
     let (mut app, page) = fixture(&[
         vec![Idle],

@@ -105,7 +105,7 @@ impl MonitorStatusStyles {
             }
             SessionActivityState::Failed => self.failure,
             SessionActivityState::Interrupted => self.attention,
-            SessionActivityState::Idle => self.idle,
+            SessionActivityState::Settled | SessionActivityState::Idle => self.idle,
             SessionActivityState::Unknown => self.unknown,
         }
     }
@@ -140,6 +140,7 @@ pub const fn status_label(state: SessionActivityState) -> (&'static str, &'stati
         SessionActivityState::InputWait => ("◇", "Needs input"),
         SessionActivityState::Failed => ("×", "Failed"),
         SessionActivityState::Interrupted => ("◼", "Interrupted"),
+        SessionActivityState::Settled => ("✓", "Settled"),
         SessionActivityState::Idle => ("○", "Idle"),
         SessionActivityState::Unknown => ("◌", "Unverified"),
     }
@@ -909,6 +910,7 @@ fn inspector_activity(row: &MonitorRow, theme: MonitorStyles) -> bmux_tui::text:
     for (state, description) in [
         (State::Failed, "Work failed"),
         (State::Interrupted, "Work interrupted"),
+        (State::Settled, "Settled · last turn completed"),
         (State::Idle, "Idle · no active work observed"),
     ] {
         if row.states.contains(&state) {

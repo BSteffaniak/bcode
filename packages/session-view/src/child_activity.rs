@@ -58,7 +58,7 @@ pub fn child_activity_summary<'a>(
     .unwrap_or(u64::MAX);
     let is_stale = |time| time == 0 || time > now_ms || now_ms.saturating_sub(time) / 1000 > 10;
     let mut stale = root.is_some_and(|page| is_stale(page.observed_at_ms));
-    let mut counts = [0_usize; 6];
+    let mut counts = [0_usize; 7];
     for (activity, time) in observed.values() {
         stale |= is_stale(*time);
         let states = &activity.states;
@@ -69,6 +69,7 @@ pub fn child_activity_summary<'a>(
             states.contains(&State::Interrupted),
             states.contains(&State::Running),
             states.contains(&State::Queued),
+            states.contains(&State::Settled),
             states.contains(&State::Idle),
         ]) {
             *count += usize::from(present);
@@ -81,6 +82,7 @@ pub fn child_activity_summary<'a>(
         "interrupted",
         "running",
         "queued",
+        "settled",
         "idle",
     ]) {
         if count > 0 {
@@ -246,6 +248,7 @@ pub fn activity_evidence_label(activity: &SessionActivity) -> String {
     for (state, label) in [
         (State::Failed, "failed"),
         (State::Interrupted, "interrupted"),
+        (State::Settled, "settled"),
         (State::Idle, "idle"),
     ] {
         if activity.states.contains(&state) {

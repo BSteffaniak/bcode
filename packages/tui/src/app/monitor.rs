@@ -54,9 +54,12 @@ impl Projection<'_> {
     pub(super) fn overview(&self, root: Option<SessionId>) -> String {
         let mut attention = 0;
         let mut active = 0;
+        let mut settled = 0;
         for (&id, (activity, _)) in &self.observations {
             if Some(id) != root {
-                attention += usize::from(self.needs_attention(id));
+                let group = ActivityGroup::classify(Some(activity), self.waiting.contains_key(&id));
+                attention += usize::from(group == ActivityGroup::Attention);
+                settled += usize::from(group == ActivityGroup::Settled);
                 active += usize::from(bcode_session_view::child_activity::has_active_evidence(
                     activity,
                 ));
@@ -70,7 +73,9 @@ impl Projection<'_> {
         if self.observations.is_empty() {
             format!("Attention {attention} · awaiting activity · descendants unscanned")
         } else {
-            format!("Attention {attention} · {active} known active · descendants partial/unscanned")
+            format!(
+                "Attention {attention} · {active} known active · {settled} settled · descendants partial/unscanned"
+            )
         }
     }
 
@@ -326,13 +331,14 @@ impl BmuxApp {
 
     /// Cycle through activity filters without changing observation scope.
     pub fn monitor_cycle_filter(&mut self) {
-        use ActivityGroup::{Attention, Failed, Idle, Queued, Running, Unavailable};
+        use ActivityGroup::{Attention, Failed, Idle, Queued, Running, Settled, Unavailable};
         let next = match self.monitor.group_filter {
             None => Some(Attention),
             Some(Attention) => Some(Running),
             Some(Running) => Some(Queued),
             Some(Queued) => Some(Failed),
-            Some(Failed) => Some(Idle),
+            Some(Failed) => Some(Settled),
+            Some(Settled) => Some(Idle),
             Some(Idle) => Some(Unavailable),
             Some(Unavailable) => None,
         };

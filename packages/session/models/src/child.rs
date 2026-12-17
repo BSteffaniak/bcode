@@ -75,7 +75,7 @@ pub enum SessionActivityState {
     PermissionWait,
     /// User input is pending.
     InputWait,
-    /// No active work is observed.
+    /// No active work is observed; this alone does not establish turn completion.
     Idle,
     /// A failure is observed.
     Failed,
@@ -83,6 +83,8 @@ pub enum SessionActivityState {
     Interrupted,
     /// State cannot be verified.
     Unknown,
+    /// The last turn completed. This does not imply acceptance of the assignment.
+    Settled,
 }
 
 /// Non-owning portable activity for one session.

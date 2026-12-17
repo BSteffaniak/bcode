@@ -14,6 +14,8 @@ pub enum ActivityGroup {
     Queued,
     /// Observed failure or interruption.
     Failed,
+    /// Last turn completed, without implying assignment acceptance.
+    Settled,
     /// Observed idle.
     Idle,
     /// Missing observation or no recognized activity.
@@ -29,6 +31,7 @@ impl ActivityGroup {
             Self::Running => "Running",
             Self::Queued => "Queued",
             Self::Failed => "Failed / interrupted",
+            Self::Settled => "Settled",
             Self::Idle => "Idle",
             Self::Unavailable => "Unavailable",
         }
@@ -58,6 +61,8 @@ impl ActivityGroup {
             || activity.states.contains(&State::Interrupted)
         {
             Self::Failed
+        } else if activity.states.contains(&State::Settled) {
+            Self::Settled
         } else if activity.states.contains(&State::Idle) {
             Self::Idle
         } else {

@@ -469,7 +469,8 @@ pub enum NativeChildStatus {
     Running,
     /// A permission decision or question is pending.
     NeedsAttention,
-    /// No active work; the latest turn finished. Settled is not accepted or complete.
+    /// No active work; also returned for idle observations for wait compatibility.
+    /// This does not establish assignment completion or acceptance.
     Settled,
     /// The latest turn failed.
     Failed,
@@ -503,7 +504,7 @@ impl NativeChildStatus {
             Self::Failed
         } else if has(SessionActivityState::Interrupted) {
             Self::Interrupted
-        } else if has(SessionActivityState::Idle) {
+        } else if has(SessionActivityState::Settled) || has(SessionActivityState::Idle) {
             Self::Settled
         } else {
             Self::Unknown
@@ -925,6 +926,17 @@ mod tests {
     }
 
     #[test]
+    fn activity_wire_distinguishes_settled_from_idle() {
+        use SessionActivityState as S;
+        let wire = serde_json::json!(["idle", "settled"]);
+        assert_eq!(serde_json::to_value([S::Idle, S::Settled]).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<Vec<S>>(wire).unwrap(),
+            [S::Idle, S::Settled]
+        );
+    }
+
+    #[test]
     fn attention_outranks_running_and_idle_is_settled() {
         use SessionActivityState as S;
         assert_eq!(
@@ -934,6 +946,18 @@ mod tests {
         assert_eq!(
             NativeChildStatus::from_states(&[S::Queued]),
             NativeChildStatus::Running
+        );
+        assert_eq!(
+            NativeChildStatus::from_states(&[S::Settled]),
+            NativeChildStatus::Settled
+        );
+        assert_eq!(
+            NativeChildStatus::from_states(&[S::Settled, S::Running]),
+            NativeChildStatus::Running
+        );
+        assert_eq!(
+            NativeChildStatus::from_states(&[S::Settled, S::Interrupted]),
+            NativeChildStatus::Interrupted
         );
         assert_eq!(
             NativeChildStatus::from_states(&[S::Idle]),
