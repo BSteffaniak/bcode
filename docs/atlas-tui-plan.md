@@ -2,7 +2,8 @@
 
 Status: in progress. The renderer-neutral crates `bcode_atlas_models`
 (`packages/atlas/models/`) and `bcode_atlas` (`packages/atlas/`) implement milestone M1; see
-[Renderer-neutral core](#renderer-neutral-core). The binary name is still a proposal.
+[Renderer-neutral core](#renderer-neutral-core). The plugin extension points of milestone M6 are in place in the core; see
+[Plugin extension points](#plugin-extension-points-m6). The binary name is still a proposal.
 
 Atlas is a new terminal frontend for Bcode, built from scratch and not derived
 from the current TUI. The whole interface is one infinitely zoomable plane built
@@ -411,14 +412,76 @@ All of this is generic and is developed with `scripts/bmux-dev.sh`:
 
 ## Plugin extension points (M6)
 
-Plugins contribute display data only (per the invariants):
+Plugins contribute display data only (per the invariants). The session panel
+itself stays in Atlas. The contracts live in `bcode_atlas_models::plugin` and the
+host plumbing in `bcode_atlas::plugins`; see [Atlas contributions](plugins.md#atlas-contributions)
+for the plugin side.
 
-* **Node providers:** extra node kinds on the plane, such as workflow runs, reviews and worktrees, with renderer-neutral band presentations and optional TUI adapters.
-* **Groupers:** additional zone strategies.
-* **Panel decorations:** badges and status for session panels.
-* **View presets.**
+* **Declaration.** A plugin declares the `bcode.atlas/v1` service in its manifest.
+  Its `describe` operation returns the typed `AtlasContributions`: node kinds,
+  groupers, view presets, whether it decorates panels, and a refresh interval.
+  Every request and response carries `contract_version`; responses outside the
+  supported range are rejected and the provider backs off.
+* **Node providers.** `list_nodes` returns bounded pages (at most 64 nodes, an
+  opaque cursor and the revision they were read at) for a `NodeScope` listing the
+  working directories of top-level sessions and the visible sessions.
+  `nodes_revision` is the cheap change check: pages are re-read only when it moves
+  or the scope changes. A node's parent is a zone (grouped like a session with the
+  same working directory and creation time), a session panel, or another node of
+  the same plugin. Its presentation reuses the serialized visual vocabulary:
+  a title, a status badge whose semantic role colours the node, badges, and a
+  `SerializedTuiToolPresentation` body (summary, target, named sections of styled
+  rows). An optional activation names a session to fly to, or one of the plugin's
+  own commands or TUI surfaces.
+* **Groupers.** A view selects `GroupingStrategy::Plugin("<plugin>/<grouper>")`.
+  `group` assigns batches of up to 128 sessions to zone segments; `AtlasPlugins`
+  caches them behind `PluginGrouper`, so layout stays synchronous. A session whose
+  segment is not known yet stays ungrouped at that level.
+* **Panel decorations.** `decorate` returns badges and a status line for visible
+  sessions, refreshed after a TTL and bounded in number of sessions kept.
+* **View presets.** Named `ViewSettings` a renderer can offer when creating a view.
 
-The session panel itself stays in Atlas.
+### Host plumbing
+
+`AtlasPlugins` is a synchronous state machine like the coordinator: `tasks`
+returns at most one call in flight per provider and kind, `run_task` performs it
+through an `AtlasPluginHost` (`ClientPluginHost` lists enabled plugins with
+`plugin_services` and invokes them with `invoke_plugin_service`; `FakePluginHost`
+serves tests), and `complete` applies the answer. Nodes are normalized and
+validated against the provider's declared kinds, de-duplicated and capped
+(`PluginLimits::max_nodes_per_plugin`, 256 by default), then replace that
+plugin's nodes in `WorldGraph`. Layout places zone-parented nodes among the
+zone's members (at `LayoutConfig::plugin_node_size`), and nests session- and
+node-parented ones in the parent panel's child region. The planner gives plugin
+nodes bands and draws them from the catalog tier without spending data budgets.
+When a plugin is no longer listed as enabled, the next discovery removes its
+nodes, zone assignments and decorations; failures keep the last good data and
+back off.
+
+### Rendering plugin contributions
+
+* **Generic fallback (every renderer).** Draw a plugin node from
+  `NodePresentation::at_band(band)`: `Point` is a dot coloured by the status role;
+  `Label` adds the title and status; `Card` adds badges, summary and target;
+  `Outline` adds each section's label and first three rows (with a count of hidden
+  rows); `Condensed` and `Live` show every section. Roles resolve through the
+  renderer's theme. Session panels draw `PanelDecoration::at_band(band)` from
+  `AtlasPlugins::decorations`: the first badge at `Label`, every badge at `Card`,
+  and the status line from `Outline` up.
+* **Rich adapter hook (optional).** When the node's kind declares a
+  `NodeVisualDeclaration { schema, schema_version }`, a terminal renderer may
+  render `PluginNode::visual` through the plugin's matching `[[visual_adapters]]`
+  entry with the existing `bcode.tui-visual-adapter/v1` `render` operation at
+  `Condensed` and `Live`. If the adapter is missing or fails, it falls back to the
+  generic presentation.
+* **Activation.** On snap or Enter, after flying to the node, the renderer acts on
+  `PluginNode::activation`, resolving commands and surfaces only against the
+  contributing plugin's own declarations.
+
+The bundled worktree plugin is the first provider. It contributes a node for
+each Git worktree of the repositories on the plane, a "Worktrees" preset
+(project, then worktree grouping), and a badge on sessions running inside a
+Bcode-managed worktree.
 
 ## Milestones
 
@@ -440,6 +503,7 @@ The session panel itself stays in Atlas.
 * **M5: daemon contracts.**
   * Multiplexed subscriptions, glance batches, catalog deltas and the subtree probe. Atlas switches over to them, and its budgets are raised.
 * **M6: plugin extension points**, plus the side-gallery and external-graph placement policies.
+  * Done in the core: contracts, host plumbing and the worktree provider. Rendering of plugin nodes and decorations is the renderer's part.
 * **M7: hardening.**
   * Performance budgets for paint, index and picture cache with many sessions.
   * The full rendering test matrix from `AGENTS.md`: zero and tiny widths, CJK, emoji, combining marks, resize during a flight, and agreement between clipping, hits and selection at every band.

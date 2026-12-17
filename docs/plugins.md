@@ -219,6 +219,37 @@ plugin separately retrieves the complete canonical user message so truncated pre
 becomes authoritative draft state. Disabling the plugin removes these commands without
 affecting session storage or normal session use.
 
+## Atlas contributions
+
+Plugins can contribute to Atlas, the zoomable session plane
+([design](atlas-tui-plan.md#plugin-extension-points-m6)), by declaring the
+`bcode.atlas/v1` service:
+
+```toml
+[[services]]
+description  = "Worktree nodes, a Worktrees view preset and worktree badges for the Atlas plane"
+interface_id = "bcode.atlas/v1"
+name         = "Worktree Atlas Contributions"
+```
+
+The service answers JSON operations typed in `bcode_atlas_models::plugin`:
+
+* `describe` returns `AtlasContributions`: node kinds, groupers, view presets,
+  whether the plugin decorates session panels, and its refresh interval.
+* `list_nodes` and `nodes_revision` page the plugin's nodes for a scope (the
+  working directories and sessions on the plane) and report a revision that
+  changes when they do.
+* `group` assigns sessions to zone segments for a declared grouper.
+* `decorate` returns badges and a status line for session panels.
+
+Contributions are display data only, bounded by the limits in the contract, and
+validated by the host; invalid entries are dropped and counted. Node presentation
+reuses the serialized visual vocabulary (semantic roles, summary, target,
+sections), so every renderer has a generic fallback; a node kind may name one of
+the plugin's visual adapters for a richer terminal body. Disabling a plugin
+removes all of its contributions; Atlas needs none of them to work. The worktree
+plugin is the bundled example.
+
 ## Presentation
 
 Plugins can publish structured presentation payloads with renderer-specific adapters and a generic fallback.
