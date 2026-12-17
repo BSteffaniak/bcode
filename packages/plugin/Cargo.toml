@@ -37,6 +37,7 @@ uuid                             = { workspace = true }
 [dev-dependencies]
 bcode_hello_plugin    = { workspace = true }
 bcode_question_plugin = { workspace = true, features = ["native"] }
+tempfile              = { workspace = true }
 tokio                 = { workspace = true, features = ["macros", "rt", "time"] }
 
 [features]

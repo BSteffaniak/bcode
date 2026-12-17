@@ -576,9 +576,22 @@ fn run_cli_with_stdio(
 }
 
 fn isolated_cli(root: &std::path::Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_bcode"));
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_bcode"));
+    let mut command = Command::new(executable);
     command
         .env_clear()
+        // The executable's own resource trees (`target/debug/plugins`, where
+        // `install-bundled-plugins` and plugin rebuilds install) are shared by
+        // every build of this checkout, not this test's: run it as an artifact
+        // that ships none, naming an absent snapshot beside it. Plugins come only
+        // from the test's own roots, and a daemon it starts snapshots nothing.
+        .env(
+            bcode_plugin_sdk::artifact_resources::BCODE_ARTIFACT_RESOURCES_ENV,
+            executable
+                .parent()
+                .expect("executable directory")
+                .join("cli-process-tests-ship-no-resources"),
+        )
         .env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_DATA_HOME", root.join("data"))

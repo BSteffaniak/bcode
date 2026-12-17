@@ -1874,6 +1874,19 @@ pub enum PluginLoadError {
     /// An installed artifact under a discovery root is malformed or ambiguous.
     #[error("invalid installed plugin artifact: {0}")]
     InstalledArtifact(#[from] bmux_plugin::InstalledArtifactError),
+    /// Two discovery roots install different backend artifacts of one plugin.
+    #[error(
+        "plugin '{plugin_id}' is installed as two different backends, {} and {}; remove the one that should not load",
+        first.display(),
+        second.display()
+    )]
+    ConflictingInstalledPlugin {
+        plugin_id: String,
+        /// The artifact directory in the earlier discovery root.
+        first: PathBuf,
+        /// The conflicting artifact directory in a later root.
+        second: PathBuf,
+    },
     /// An installed artifact's declaration is not a Bcode plugin manifest.
     #[error("invalid installed plugin declaration {path}: {source}")]
     InstalledDeclaration {
@@ -2096,20 +2109,49 @@ pub fn discover_plugins() -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
 /// (`<root>/<plugin id>/backend/<digests>/`, see [`ARTIFACT_RECEIPT_FILE`]), read by
 /// BMUX's [`bmux_plugin::discover_installed_components`].
 ///
+/// One plugin id resolves to exactly one implementation. An artifact several roots
+/// share (the same library and declaration bytes, as a linked plugin directory
+/// reaches) is registered once, from the first root. Different artifacts of one
+/// plugin in two roots are refused rather than guessed between: remove the one
+/// that should not load.
+///
 /// # Errors
 ///
 /// Returns an error when a root cannot be read, an installed artifact is malformed,
-/// or one root holds several backend artifacts of one plugin.
+/// one root holds several backend artifacts of one plugin, or two roots install
+/// different backend artifacts of one plugin.
 pub fn discover_plugins_in_roots(
     roots: &[PathBuf],
 ) -> Result<Vec<RegisteredPlugin>, PluginLoadError> {
     let mut plugins = Vec::new();
+    // Each registered plugin's library and declaration digests and artifact directory.
+    let mut registered = BTreeMap::<String, (String, String, PathBuf)>::new();
     for root in roots {
         let installed = bmux_plugin::discover_installed_components(
             root,
             bmux_plugin_sdk::definition::ComponentRole::Backend,
         )?;
         for artifact in installed.into_values() {
+            if let Some((library, declaration, first)) = registered.get(&artifact.plugin_id) {
+                if *library == artifact.library_sha256
+                    && *declaration == artifact.declaration_sha256
+                {
+                    continue;
+                }
+                return Err(PluginLoadError::ConflictingInstalledPlugin {
+                    plugin_id: artifact.plugin_id,
+                    first: first.clone(),
+                    second: artifact.directory,
+                });
+            }
+            registered.insert(
+                artifact.plugin_id.clone(),
+                (
+                    artifact.library_sha256.clone(),
+                    artifact.declaration_sha256.clone(),
+                    artifact.directory.clone(),
+                ),
+            );
             let manifest = toml::from_str(&artifact.declaration).map_err(|source| {
                 PluginLoadError::InstalledDeclaration {
                     path: artifact.declaration_path.clone(),
@@ -7889,6 +7931,79 @@ library = "libexample_plugin.dylib"
             artifact.display(),
         );
         artifact
+    }
+
+    /// Link the packaged hello backend's installed plugin directory into `root`.
+    fn link_installed_hello(root: &Path) -> PathBuf {
+        const VARIABLE: &str = "BCODE_HELLO_BACKEND_PLUGIN_ROOT";
+        let installed = PathBuf::from(std::env::var_os(VARIABLE).unwrap_or_else(|| {
+            panic!(
+                "{VARIABLE} selects the installed hello backend; package it with `python3 scripts/package-plugin-fixtures.py` (cargo nextest runs it)"
+            )
+        }))
+        .join("example.hello");
+        assert!(installed.is_dir(), "{}", installed.display());
+        std::fs::create_dir_all(root).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&installed, root.join("example.hello")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&installed, root.join("example.hello")).unwrap();
+        installed
+    }
+
+    #[test]
+    fn dynamic_discovery_resolves_one_plugin_id_to_one_installed_backend() {
+        let roots = tempfile::tempdir().unwrap();
+        let (first, shared, rebuilt) = (
+            roots.path().join("first"),
+            roots.path().join("shared"),
+            roots.path().join("rebuilt"),
+        );
+        let installed = link_installed_hello(&first);
+        link_installed_hello(&shared);
+
+        // One artifact reached through two roots is one implementation.
+        let discovered = discover_plugins_in_roots(&[first.clone(), shared]).unwrap();
+        assert_eq!(
+            discovered
+                .iter()
+                .map(|plugin| plugin.manifest.id.as_str())
+                .collect::<Vec<_>>(),
+            ["example.hello"]
+        );
+
+        // Another build of the plugin in a later root is a different implementation.
+        let artifact = std::fs::read_dir(installed.join("backend"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.'))
+            .unwrap();
+        let name = artifact.file_name().unwrap().to_str().unwrap().to_owned();
+        let (library_digest, declaration_digest) = name.split_once('-').unwrap();
+        let other_digest = "0".repeat(library_digest.len());
+        let other = rebuilt
+            .join("example.hello/backend")
+            .join(format!("{other_digest}-{declaration_digest}"));
+        std::fs::create_dir_all(&other).unwrap();
+        for entry in std::fs::read_dir(&artifact).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), other.join(entry.file_name())).unwrap();
+        }
+        let receipt = other.join(ARTIFACT_RECEIPT_FILE);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+        value["sha256"] = serde_json::Value::String(other_digest);
+        std::fs::write(&receipt, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let error = discover_plugins_in_roots(&[first, rebuilt]).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                PluginLoadError::ConflictingInstalledPlugin { plugin_id, second, .. }
+                    if plugin_id == "example.hello" && *second == other
+            ),
+            "{error:?}"
+        );
     }
 
     fn load_dynamic_hello_plugin() -> ActivatedNativeTestPlugin {
