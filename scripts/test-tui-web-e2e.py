@@ -249,6 +249,10 @@ def browser_dom(command, url, evidence_dir=None, on_checkpoint=None):
                 call('Emulation.setDeviceMetricsOverride', {
                     'width': 1100, 'height': 800, 'deviceScaleFactor': 1, 'mobile': False,
                 }, session)
+                # The created target is not necessarily the window's active tab, and an
+                # unfocused page fires no focus events: a fresh surface would then drop
+                # pointer input it never saw focus for. Give the page focus explicitly.
+                call('Emulation.setFocusEmulationEnabled', {'enabled': True}, session)
                 call('Network.enable', {}, session)
                 call("Page.navigate", {"url": url}, session)
                 while time.monotonic() < deadline:

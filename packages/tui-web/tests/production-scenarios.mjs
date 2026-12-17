@@ -71,6 +71,10 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
       }
     };
     const checkpoint = async (label, activation = null) => {
+      // A press that focuses the surface is dropped: the focus repaints the surface, and a
+      // pointer is honored only against the output it was mapped on. Focus the surface
+      // first (a remount starts unfocused) and let the refresh settle that repaint.
+      if (activation) mounted.focus();
       await mounted.refresh();
       const currentRegions = regions;
       return committedCheckpoint(`${scenario.kind}-${label}`, canvas, currentRegions,

@@ -643,6 +643,8 @@ async fn real_wasm_registered_router_durable_retry_and_restart() -> TestResult<(
     restart_result?;
     backend.0.kill()?;
     backend.0.wait()?;
+    // Pooled sockets to the killed daemon are dead; the client deliberately never resends.
+    client.release_idle_connections();
     backend = backend::spawn(directory.path())?;
     ready(&client).await?;
     let result = retry_after_restart(

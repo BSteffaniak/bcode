@@ -78,6 +78,8 @@ pub async fn restart_on_request(
     // not the disposable-daemon invariant. This handle owns only our child.
     backend.0.kill()?;
     backend.0.wait()?;
+    // Pooled sockets to the killed daemon are dead; the client deliberately never resends.
+    client.release_idle_connections();
     *backend = spawn(root)?;
     ready(client).await?;
     std::fs::write(
