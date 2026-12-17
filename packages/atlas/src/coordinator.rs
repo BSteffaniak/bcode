@@ -691,7 +691,9 @@ impl Coordinator {
         let due: Vec<SessionId> = plan
             .nodes
             .iter()
-            .filter(|(_, node)| matches!(node.granted, DataTier::Glance | DataTier::Outline))
+            // A followed window does not carry the card's runtime summary (model, usage,
+            // children), so windowed nodes keep their glance too.
+            .filter(|(_, node)| node.granted >= DataTier::Glance)
             .filter_map(|(id, _)| id.session_id())
             .filter(|id| !self.glance_in_flight.contains(id))
             .filter(|id| self.ready(Retry::Glance, Some(*id)))
