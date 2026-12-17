@@ -1,6 +1,7 @@
 //! TUI app state.
 
 mod monitor;
+mod workspace_strip;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -233,6 +234,8 @@ struct MonitorRefresh {
     // Combined pages have one transport timestamp, but rows may come from
     // different cursors or survive an unavailable observation.
     observed: BTreeMap<SessionId, u64>,
+    // One bit per loaded child, reset with the attachment, not the panel.
+    unread: BTreeSet<SessionId>,
 }
 
 #[derive(Debug, Clone)]
@@ -1128,6 +1131,9 @@ impl BmuxApp {
         self.monitor_refresh
             .observed
             .retain(|key, _| loaded.contains(key));
+        self.monitor_refresh
+            .unread
+            .retain(|key| loaded.contains(key));
         if Some(id) == self.session_id
             || self
                 .child_activity
@@ -1185,6 +1191,9 @@ impl BmuxApp {
                 if time < old_time || (!has_activity_fact(row) && has_activity_fact(old)) {
                     row.clone_from(old);
                     continue;
+                }
+                if Some(key) != self.session_id && workspace_strip::progress_changed(old, row) {
+                    self.monitor_refresh.unread.insert(key);
                 }
             }
             self.monitor_refresh.observed.insert(key, time);

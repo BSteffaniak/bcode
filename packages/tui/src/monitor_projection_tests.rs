@@ -101,6 +101,54 @@ fn sidebar_preference_outlives_switcher_and_management_focus() {
 }
 
 #[test]
+fn strip_counts_each_loaded_child_once_regardless_of_filter() {
+    let (mut app, _) = fixture(&[vec![Running, InputWait], vec![Running], vec![Idle]]);
+    app.monitor_set_filter("not loaded".into());
+    let line = app.workspace_strip(120).unwrap();
+    assert_eq!(line.spans[0].style, app.presented_theme().warning);
+    let text = line.plain_text();
+    assert!(text.starts_with("1 attention · partial"));
+    assert!(text.contains("1 running · 1 idle"));
+    assert!(!text.contains("unread"));
+    assert!(app.workspace_strip(0).is_none());
+    for width in [1, 2, 12, 30, 80, 3] {
+        assert!(app.workspace_strip(width).unwrap().width() <= usize::from(width));
+    }
+}
+
+#[test]
+fn strip_acknowledges_only_selected_progress_not_polls_or_navigation() {
+    let (mut app, mut page) = fixture(&[vec![Running, Queued], vec![Queued]]);
+    let strip = |app: &BmuxApp| app.workspace_strip(120).unwrap().plain_text();
+    page.descendants[0].states.reverse();
+    page.observed_at_ms = 10;
+    app.apply_child_activity(Ok(page.clone()));
+    assert!(!strip(&app).contains("unread"));
+    page.observed_at_ms = 20;
+    page.descendants[0].states = vec![PermissionWait];
+    page.descendants[1].states = vec![Running];
+    app.apply_child_activity(Ok(page.clone()));
+    app.select_monitor_session(page.descendants[0].session_id);
+    assert!(strip(&app).starts_with("1 attention · 2 unread"));
+    app.mark_workspace_read();
+    app.mark_workspace_read();
+    app.apply_child_activity(Ok(page.clone()));
+    assert!(strip(&app).starts_with("1 attention · 1 unread"));
+    app.select_monitor_session(page.descendants[1].session_id);
+    app.mark_workspace_read();
+    assert!(!strip(&app).contains("unread"));
+    page.descendants[1].states = vec![Queued];
+    page.observed_at_ms = 15;
+    app.apply_child_activity(Ok(page.clone()));
+    assert!(!strip(&app).contains("unread"));
+    page.observed_at_ms = 30;
+    app.apply_child_activity(Ok(page));
+    assert!(strip(&app).contains("1 unread"));
+    app.apply_session_summary(&session_summary(SessionId::new()));
+    assert!(app.workspace_strip(120).is_none());
+}
+
+#[test]
 fn settled_is_expanded_and_filterable_separately_from_idle() {
     use SessionActivityState::Settled;
     let (mut app, _) = fixture(&[
