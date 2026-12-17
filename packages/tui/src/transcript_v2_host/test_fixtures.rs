@@ -80,8 +80,8 @@ pub fn attached(turns: u64, at: Instant) -> TranscriptV2Host {
 pub fn attached_to(session: SessionId, turns: u64, at: Instant) -> TranscriptV2Host {
     let mut host = TranscriptV2Host::new();
     host.sync_geometry(REGION, at);
-    host.set_composer_area(COMPOSER);
     host.sync_session(Some(session), at);
+    host.set_composer_area(COMPOSER);
     let effects = host.drain_effects();
     let [TuiEffect::LoadTranscriptV2History { load }] = effects.as_slice() else {
         panic!("one tail request, got {} effects", effects.len());
@@ -118,8 +118,8 @@ pub fn attached_with_events(
 ) -> TranscriptV2Host {
     let mut host = TranscriptV2Host::new();
     host.sync_geometry(REGION, at);
-    host.set_composer_area(COMPOSER);
     host.sync_session(Some(session), at);
+    host.set_composer_area(COMPOSER);
     let effects = host.drain_effects();
     let [TuiEffect::LoadTranscriptV2History { load }] = effects.as_slice() else {
         panic!("one tail request, got {} effects", effects.len());

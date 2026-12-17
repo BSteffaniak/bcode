@@ -896,20 +896,17 @@ async fn pinned_chat_switcher_is_centered_and_only_takes_input_until_dismissed()
     let mut terminal = Terminal::new(&mut bytes, area);
     present(&mut model, &mut terminal);
     let sidebar = panel(&model).unwrap();
+    let body = model.committed_layout.unwrap().body();
     for dismiss in ["ctrl+g", "escape"] {
         key(&mut model, "ctrl+g");
         present(&mut model, &mut terminal);
         assert!(model.chat.app.child_panel_focused());
         let popup = panel(&model).expect("quick switcher");
         assert_ne!(popup, sidebar);
-        assert!(popup.x > 0 && popup.y > 0);
-        assert!(
-            popup.x.abs_diff(area.width - popup.right()) <= 1,
-            "{popup:?}"
-        );
-        assert!(
-            popup.y.abs_diff(area.height - popup.bottom()) <= 1,
-            "{popup:?}"
+        assert_eq!(model.committed_layout.unwrap().body(), body);
+        assert_eq!(
+            popup,
+            bmux_tui::layout::centered(body, Size::new(popup.width, popup.height))
         );
         assert!(painted(&terminal, popup).contains("Lint"));
         key(&mut model, "down");
