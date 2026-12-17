@@ -1,11 +1,13 @@
 //! Product-boundary child monitor tests: canonical event, projection, render and input routing.
-#[path = "workspace_preview_tests.rs"]
-mod workspace_preview_tests;
-
 use super::tests::root_test_model_with_history;
 use bcode_session_models::SessionId;
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::event::Event;
+use bmux_tui::geometry::{Point, Rect, Size};
+use bmux_tui::terminal::Terminal;
+use bmux_tui_runtime::{Presenter, Program, RuntimeEvent};
+
+use super::{BcodeRuntimeMessage, BcodeRuntimeModel};
 
 fn child_summary(
     id: SessionId,
@@ -486,7 +488,6 @@ async fn monitor_slash_outcome_opens_refocuses_and_refreshes_children() {
 #[tokio::test]
 async fn monitor_panel_wheel_navigates_and_outside_press_consumes_the_gesture() {
     use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
-    use bmux_tui::geometry::{Point, Rect};
 
     let root = SessionId::new();
     let mut model = root_test_model_with_history(root, &[]);
@@ -591,8 +592,8 @@ async fn monitor_mouse_row_selects_and_chevron_expands_without_opening_session()
         },
     );
     model.chat.app.monitor_toggle_tree();
-    model.chat.app.open_child_panel();
-    let area = bmux_tui::geometry::Rect::new(0, 0, 80, 24);
+    model.chat.app.toggle_sidebar();
+    let area = bmux_tui::geometry::Rect::new(0, 0, 120, 32);
     let mut buffer = bmux_tui::buffer::Buffer::empty(area);
     let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
     crate::render::render(
@@ -619,8 +620,7 @@ async fn monitor_mouse_row_selects_and_chevron_expands_without_opening_session()
     assert!(!chevron.contains(point));
     model.committed_hits = frame.hits().clone();
     model.focused_visual = Some("previous visual".into());
-    model.chat.app.monitor_toggle_pin();
-    model.chat.app.release_child_panel_focus();
+    assert!(!model.chat.app.child_panel_focused());
     model.route_terminal_event(Event::Mouse(bmux_tui::event::MouseEvent::new(
         bmux_tui::event::MouseEventKind::Down(bmux_tui::event::MouseButton::Left),
         point,
@@ -656,6 +656,252 @@ fn key(model: &mut super::BcodeRuntimeModel, stroke: &str) {
     );
 }
 
+fn message(model: &mut BcodeRuntimeModel, message: BcodeRuntimeMessage) {
+    model
+        .update(RuntimeEvent::Message(message))
+        .expect("root message");
+}
+
+async fn active_conversation(root: SessionId) -> BcodeRuntimeModel {
+    use bcode_session_models::{
+        ClientId, SessionEvent, SessionEventKind, SessionHistoryPage, TurnAdmissionMetadata,
+    };
+    let prompt = SessionEvent {
+        schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+        session_id: root,
+        sequence: 1,
+        timestamp_ms: 1,
+        provenance: None,
+        kind: SessionEventKind::UserMessage {
+            client_id: ClientId::new(),
+            text: "Review the patch".into(),
+            admission: TurnAdmissionMetadata::default(),
+        },
+    };
+    let mut model = root_test_model_with_history(root, std::slice::from_ref(&prompt));
+    model.chat.app.apply_streaming_presentation_policy(
+        bcode_session_view_models::StreamingPresentationPolicy::immediate(),
+    );
+    // Attach replay alone does not populate the transcript engine's resident window.
+    let _ = model.flush_transcript();
+    let loads = model.chat.pending_effects.queued_transcript_v2_history();
+    let [load] = loads.as_slice() else {
+        panic!("expected one tail request")
+    };
+    let result = crate::transcript_v2_host::effects::load_history(*load, |_| {
+        std::future::ready(Ok(SessionHistoryPage {
+            session_id: root,
+            events: vec![prompt.clone()],
+            compatibility_issues: vec![],
+            next_cursor: None,
+            has_more: false,
+        }))
+    })
+    .await;
+    message(
+        &mut model,
+        BcodeRuntimeMessage::EffectCompleted(Box::new(
+            crate::effects::TuiEffectResult::TranscriptV2HistoryLoaded {
+                load: *load,
+                result,
+            },
+        )),
+    );
+    model.chat.app.toggle_sidebar();
+    assert!(!model.chat.app.child_panel_focused());
+    terminal_input(&mut model, Event::Paste("Check tests\nThen docs".into()));
+    stream_chunk(&mut model, 2, "Reading changes");
+    model
+}
+
+fn stream_chunk(model: &mut BcodeRuntimeModel, sequence: u64, text: &str) {
+    use bcode_session_models::{SessionEvent, SessionEventKind};
+    let event = SessionEvent {
+        schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+        session_id: model.chat.attached_session_id().unwrap(),
+        sequence,
+        timestamp_ms: sequence,
+        provenance: None,
+        kind: SessionEventKind::AssistantDelta { text: text.into() },
+    };
+    message(
+        model,
+        BcodeRuntimeMessage::SessionStream(Box::new(
+            crate::history_flow::SessionStreamUpdate::Event(Box::new(bcode_ipc::Event::Session(
+                event,
+            ))),
+        )),
+    );
+}
+
+fn background_activity(
+    model: &mut BcodeRuntimeModel,
+    child: SessionId,
+    state: bcode_session_models::SessionActivityState,
+) {
+    let scope = model.desired_child_watch_scope().unwrap();
+    model.child_watch_navigation = Some(model.chat.app.child_watch_navigation());
+    let mut snapshot = watch_snapshot(&scope, child, state);
+    let mut summary = child_summary(child, model.chat.attached_session_id());
+    summary.name = Some("Lint".into());
+    summary.explicit_name.clone_from(&summary.name);
+    snapshot.children[0]
+        .as_mut()
+        .unwrap()
+        .children
+        .push(summary);
+    model.child_watch_scope = Some(scope);
+    let generation = model.child_watch_generation;
+    message(
+        model,
+        BcodeRuntimeMessage::ChildWatchProjection {
+            generation,
+            result: Ok(snapshot),
+        },
+    );
+}
+
+fn present(model: &mut BcodeRuntimeModel, terminal: &mut Terminal<&mut Vec<u8>>) {
+    let report = super::bcode_runtime_presenter(terminal)
+        .present(model)
+        .unwrap();
+    let _ = model.presentation_committed(report);
+}
+
+fn painted(terminal: &Terminal<&mut Vec<u8>>, area: Rect) -> String {
+    let buffer = terminal.retained_buffer().unwrap();
+    (area.y..area.bottom())
+        .map(|y| {
+            (area.x..area.right())
+                .filter_map(|x| buffer.get(Point::new(x, y)))
+                .map(|cell| cell.symbol.as_str())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn panel(model: &BcodeRuntimeModel) -> Option<Rect> {
+    model
+        .committed_hits
+        .regions()
+        .iter()
+        .rev()
+        .find(|hit| hit.id.as_str() == "child-monitor-panel")
+        .map(|hit| hit.area)
+}
+
+fn assert_conversation(
+    model: &BcodeRuntimeModel,
+    terminal: &Terminal<&mut Vec<u8>>,
+    reply: &str,
+    last_line: &str,
+) {
+    let layout = model.committed_layout.unwrap();
+    let transcript = painted(terminal, layout.body());
+    let draft = painted(terminal, layout.composer());
+    assert!(
+        transcript.contains("Review the patch") && transcript.contains(reply),
+        "{transcript}"
+    );
+    assert!(
+        draft.contains("Check tests") && draft.contains(last_line),
+        "{draft}"
+    );
+    assert_eq!(
+        model.chat.app.composer().text(),
+        format!("Check tests\n{last_line}")
+    );
+    assert!(!model.chat.app.child_panel_focused());
+    assert!(model.chat.app.monitor_pinned());
+    assert_eq!(model.chat.opening_session_id(), None);
+}
+
+#[tokio::test]
+async fn passive_sidebar_keeps_live_chat_and_multiline_input_through_activity_and_resize() {
+    use bcode_session_models::SessionActivityState;
+    let mut model = active_conversation(SessionId::new()).await;
+    let child = SessionId::new();
+    let mut bytes = Vec::new();
+    let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 120, 32));
+    background_activity(&mut model, child, SessionActivityState::Running);
+    present(&mut model, &mut terminal);
+    assert_conversation(&model, &terminal, "Reading changes", "Then docs");
+    let sidebar = panel(&model).expect("visible sidebar");
+    let running = painted(&terminal, sidebar);
+    assert!(running.contains("Lint"), "{running}");
+    background_activity(&mut model, child, SessionActivityState::PermissionWait);
+    present(&mut model, &mut terminal);
+    assert_ne!(painted(&terminal, sidebar), running);
+    assert!(model.chat.app.child_activity_text().contains("1 waiting"));
+    assert_conversation(&model, &terminal, "Reading changes", "Then docs");
+    key(&mut model, "p");
+    stream_chunk(&mut model, 3, " look good");
+    present(&mut model, &mut terminal);
+    assert_conversation(&model, &terminal, "Reading changes look good", "Then docsp");
+    for width in [90, 64, 120] {
+        terminal.resize(Rect::new(0, 0, width, 26));
+        terminal_input(&mut model, Event::Resize(Size::new(width, 26)));
+        present(&mut model, &mut terminal);
+        assert_conversation(&model, &terminal, "Reading changes look good", "Then docsp");
+        let layout = model.committed_layout.unwrap();
+        if width >= 90 {
+            let side = panel(&model).expect("sidebar restored at supported width");
+            assert!(painted(&terminal, side).contains("Lint"));
+            assert!(layout.body().width >= width / 2);
+            assert!(side.right() <= layout.body().x || layout.body().right() <= side.x);
+            assert!(side.intersection(layout.composer()).is_empty());
+        } else {
+            assert_eq!(panel(&model), None);
+            assert!(!painted(&terminal, terminal.area()).contains("Lint"));
+            key(&mut model, "t");
+            assert_eq!(model.chat.app.composer().text(), "Check tests\nThen docspt");
+            key(&mut model, "backspace");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pinned_chat_switcher_is_centered_and_only_takes_input_until_dismissed() {
+    let mut model = active_conversation(SessionId::new()).await;
+    background_activity(
+        &mut model,
+        SessionId::new(),
+        bcode_session_models::SessionActivityState::Running,
+    );
+    let mut bytes = Vec::new();
+    let area = Rect::new(0, 0, 120, 36);
+    let mut terminal = Terminal::new(&mut bytes, area);
+    present(&mut model, &mut terminal);
+    let sidebar = panel(&model).unwrap();
+    for dismiss in ["ctrl+g", "escape"] {
+        key(&mut model, "ctrl+g");
+        present(&mut model, &mut terminal);
+        assert!(model.chat.app.child_panel_focused());
+        let popup = panel(&model).expect("quick switcher");
+        assert_ne!(popup, sidebar);
+        assert!(popup.x > 0 && popup.y > 0);
+        assert!(
+            popup.x.abs_diff(area.width - popup.right()) <= 1,
+            "{popup:?}"
+        );
+        assert!(
+            popup.y.abs_diff(area.height - popup.bottom()) <= 1,
+            "{popup:?}"
+        );
+        assert!(painted(&terminal, popup).contains("Lint"));
+        key(&mut model, "down");
+        terminal_input(&mut model, Event::Paste("not chat".into()));
+        key(&mut model, dismiss);
+        present(&mut model, &mut terminal);
+        assert_eq!(panel(&model), Some(sidebar));
+        assert_conversation(&model, &terminal, "Reading changes", "Then docs");
+    }
+    key(&mut model, "t");
+    present(&mut model, &mut terminal);
+    assert_conversation(&model, &terminal, "Reading changes", "Then docst");
+}
+
 #[tokio::test]
 async fn monitor_journey_unpinned_escape_hides_and_returns_input_to_draft() {
     let mut model = root_test_model_with_history(SessionId::new(), &[]);
@@ -677,7 +923,6 @@ async fn monitor_journey_unpinned_escape_hides_and_returns_input_to_draft() {
 #[tokio::test]
 async fn monitor_journey_pin_refocus_title_search_tree_and_reopen() {
     use bcode_session_models::{SessionActivity, SessionActivityState};
-    use bmux_tui_runtime::{Presenter, Program};
 
     let root = SessionId::new();
     let mut model = root_test_model_with_history(root, &[]);
@@ -711,15 +956,8 @@ async fn monitor_journey_pin_refocus_title_search_tree_and_reopen() {
     let mut terminal =
         bmux_tui::terminal::Terminal::new(&mut bytes, bmux_tui::geometry::Rect::new(0, 0, 120, 36));
     let mut screen = |model: &mut super::BcodeRuntimeModel| {
-        let report = super::bcode_runtime_presenter(&mut terminal)
-            .present(model)
-            .unwrap();
-        let _ = model.presentation_committed(report);
-        let buffer = terminal.retained_buffer().unwrap();
-        (0..buffer.area().height)
-            .map(|y| buffer.row_symbols(y).unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n")
+        present(model, &mut terminal);
+        painted(&terminal, panel(model).unwrap_or_else(|| terminal.area()))
     };
     terminal_input(&mut model, Event::Paste("draft 子".into()));
     key(&mut model, "ctrl+g");
@@ -727,6 +965,10 @@ async fn monitor_journey_pin_refocus_title_search_tree_and_reopen() {
     assert!(!model.chat.app.monitor_context().tree);
     key(&mut model, "p");
     assert!(model.chat.app.monitor_pinned());
+    assert!(!model.chat.app.child_panel_focused());
+    key(&mut model, "ctrl+g");
+    assert!(model.chat.app.child_panel_focused());
+    key(&mut model, "escape");
     assert!(model.chat.app.child_panel_open());
     assert!(!model.chat.app.child_panel_focused());
     let pinned = screen(&mut model);
@@ -757,13 +999,18 @@ async fn monitor_journey_pin_refocus_title_search_tree_and_reopen() {
     key(&mut model, "t");
     assert!(model.chat.app.monitor_context().tree);
     key(&mut model, "ctrl+g");
-    assert!(!model.chat.app.child_panel_open());
+    assert!(model.chat.app.child_panel_open());
+    assert!(model.chat.app.monitor_pinned());
     assert!(!model.chat.app.child_panel_focused());
-    assert!(!screen(&mut model).contains("Pine build"));
+    assert!(screen(&mut model).contains("Pine build"));
     key(&mut model, "ctrl+g");
     assert!(model.chat.app.child_panel_open());
     assert!(model.chat.app.child_panel_focused());
     assert!(screen(&mut model).contains("Pine build"));
+    key(&mut model, "p");
+    assert!(!model.chat.app.monitor_pinned());
+    assert!(!model.chat.app.child_panel_focused());
+    assert!(!screen(&mut model).contains("Pine build"));
     assert_eq!(model.chat.app.composer().text(), "draft 子text");
     drop(model);
 }
