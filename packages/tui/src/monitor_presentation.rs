@@ -257,6 +257,10 @@ impl MonitorHit {
 pub struct MonitorContext {
     /// Remains visible when focus returns to the composer.
     pub pinned: bool,
+    /// The quick switcher or expanded manager owns focus over chat.
+    pub overlay: bool,
+    /// The overlay is showing the expanded management view.
+    pub expanded: bool,
     /// Keyboard and paste input edit the monitor filter.
     pub searching: bool,
     /// Absolute row offsets before which to insert headers, including collapsed groups.

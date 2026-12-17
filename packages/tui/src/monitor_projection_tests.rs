@@ -53,6 +53,54 @@ fn fixture(states: &[Vec<SessionActivityState>]) -> (BmuxApp, SessionActivityPag
 }
 
 #[test]
+fn switcher_search_reaches_collapsed_settled_sessions() {
+    let (mut app, page) = fixture(&[vec![SessionActivityState::Settled]]);
+    app.toggle_child_panel();
+    app.monitor_toggle_group(0);
+    assert_eq!(app.selected_monitor_session(), None);
+    app.monitor_set_searching(true);
+    app.monitor_set_filter("worker 0".to_owned());
+    assert_eq!(
+        app.selected_monitor_session(),
+        Some(page.descendants[0].session_id)
+    );
+}
+
+#[test]
+fn sidebar_preference_outlives_switcher_and_management_focus() {
+    let (mut app, _) = fixture(&[vec![Running]]);
+    assert_eq!(app.sidebar_width(), 0);
+    app.restore_sidebar(true, 36);
+    assert!(app.child_panel_open() && !app.child_panel_focused());
+    app.focus_sidebar();
+    assert!(app.child_panel_focused() && !app.monitor_overlay());
+    app.toggle_child_panel();
+    let quick = app.monitor_context();
+    assert!(quick.pinned && quick.overlay && !quick.expanded);
+    app.toggle_monitor_expanded();
+    let manager = app.monitor_context();
+    assert!(manager.pinned && manager.overlay && manager.expanded);
+    app.toggle_monitor_expanded();
+    assert_eq!(app.monitor_context(), quick);
+    app.monitor_set_searching(true);
+    app.toggle_child_panel();
+    assert!(!app.monitor_searching() && !app.child_panel_focused());
+    assert!(app.monitor_pinned() && app.child_panel_open());
+    app.focus_sidebar();
+    app.release_child_panel_focus();
+    assert!(app.monitor_pinned() && !app.child_panel_focused());
+    app.toggle_child_panel();
+    app.monitor_toggle_pin();
+    assert!(!app.child_panel_open() && !app.child_panel_focused());
+    assert_eq!(app.sidebar_width(), 36);
+    app.toggle_child_panel();
+    app.monitor_toggle_pin();
+    assert!(app.monitor_pinned() && !app.child_panel_focused());
+    app.set_sidebar_width(0);
+    assert_eq!(app.sidebar_width(), 0);
+}
+
+#[test]
 fn settled_is_expanded_and_filterable_separately_from_idle() {
     use SessionActivityState::Settled;
     let (mut app, _) = fixture(&[

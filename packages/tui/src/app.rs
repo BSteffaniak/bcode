@@ -524,7 +524,7 @@ impl BmuxApp {
             monitor_refresh: MonitorRefresh::default(),
             child_activity: None,
             child_activity_error: None,
-            child_panel: ChildPanelPresentation::Hidden,
+            child_panel: ChildPanelPresentation::default(),
             child_panel_selected: 0,
             monitor: monitor::MonitorState::default(),
             child_summaries: Vec::new(),
@@ -1525,20 +1525,17 @@ impl BmuxApp {
         )
     }
 
-    /// Open the child monitor with keyboard focus, retaining its loaded state.
+    /// Open the quick switcher without changing the sidebar preference.
     pub fn open_child_panel(&mut self) {
-        self.child_panel = ChildPanelPresentation::Monitor {
-            pinned: self.monitor_pinned(),
-            searching: false,
-        };
+        self.child_panel.focus = MonitorFocus::Switcher;
+        self.child_panel.searching = false;
         self.request_monitor_refresh();
     }
 
-    /// Refocus a visible panel, or explicitly close a focused one.
+    /// Toggle the overlay even when the sidebar already owns input.
     pub fn toggle_child_panel(&mut self) {
-        if self.child_panel_focused() {
-            self.stop_monitor_refresh();
-            self.child_panel = ChildPanelPresentation::Hidden;
+        if self.monitor_overlay() {
+            self.release_child_panel_focus();
         } else {
             self.open_child_panel();
         }
@@ -1550,59 +1547,110 @@ impl BmuxApp {
         self.monitor_refresh.deadline = None;
     }
 
-    /// Return to the composer, leaving only a pinned overview visible.
+    /// Return to the composer without changing the sidebar preference.
     pub const fn release_child_panel_focus(&mut self) {
-        self.child_panel = if self.monitor_pinned() {
-            ChildPanelPresentation::Pinned
-        } else {
+        self.child_panel.focus = MonitorFocus::Chat;
+        self.child_panel.searching = false;
+        if !self.monitor_pinned() {
             self.stop_monitor_refresh();
-            ChildPanelPresentation::Hidden
-        };
+        }
     }
 
-    /// Whether the monitor remains visible while the composer owns input.
+    /// Persistent sidebar preference, independent of available space and focus.
     #[must_use]
     pub const fn monitor_pinned(&self) -> bool {
+        self.child_panel.pinned
+    }
+
+    #[must_use]
+    pub(crate) const fn monitor_overlay(&self) -> bool {
         matches!(
-            self.child_panel,
-            ChildPanelPresentation::Pinned | ChildPanelPresentation::Monitor { pinned: true, .. }
+            self.child_panel.focus,
+            MonitorFocus::Switcher | MonitorFocus::Expanded
         )
+    }
+
+    #[must_use]
+    pub(crate) const fn monitor_expanded(&self) -> bool {
+        matches!(self.child_panel.focus, MonitorFocus::Expanded)
+    }
+
+    pub(crate) fn toggle_monitor_expanded(&mut self) {
+        if self.monitor_expanded() {
+            self.open_child_panel();
+        } else {
+            self.child_panel.focus = MonitorFocus::Expanded;
+            self.child_panel.searching = false;
+            self.request_monitor_refresh();
+        }
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self) {
+        self.child_panel.pinned = !self.monitor_pinned();
+        if self.monitor_pinned() {
+            self.request_monitor_refresh();
+        } else if !self.monitor_overlay() {
+            self.release_child_panel_focus();
+        }
+    }
+
+    pub(crate) fn focus_sidebar(&mut self) {
+        if self.monitor_pinned() && !matches!(self.child_panel.focus, MonitorFocus::Sidebar) {
+            self.child_panel.focus = MonitorFocus::Sidebar;
+            self.child_panel.searching = false;
+            self.request_monitor_refresh();
+        }
+    }
+
+    pub(crate) const fn set_sidebar_width(&mut self, width: u16) {
+        self.child_panel.width = width;
+    }
+
+    /// Preferred columns before layout constraints; zero requests automatic sizing.
+    #[must_use]
+    pub(crate) const fn sidebar_width(&self) -> u16 {
+        self.child_panel.width
+    }
+
+    pub(crate) fn restore_sidebar(&mut self, pinned: bool, width: u16) {
+        self.set_sidebar_width(width);
+        if pinned != self.monitor_pinned() {
+            self.toggle_sidebar();
+        }
     }
 
     /// Whether monitor input edits the filter rather than navigating.
     #[must_use]
     pub const fn monitor_searching(&self) -> bool {
-        matches!(
-            self.child_panel,
-            ChildPanelPresentation::Monitor {
-                searching: true,
-                ..
-            }
-        )
+        self.child_panel.searching
     }
 
-    pub(crate) const fn monitor_toggle_pin(&mut self) {
-        if let ChildPanelPresentation::Monitor { pinned, .. } = &mut self.child_panel {
-            *pinned = !*pinned;
+    pub(crate) fn monitor_toggle_pin(&mut self) {
+        self.toggle_monitor_pin();
+    }
+
+    /// Pin or unpin from the monitor and give input back to chat.
+    pub(crate) fn toggle_monitor_pin(&mut self) {
+        if self.child_panel_focused() {
+            self.toggle_sidebar();
+            self.release_child_panel_focus();
         }
     }
 
     pub(crate) const fn monitor_set_searching(&mut self, active: bool) {
-        if let ChildPanelPresentation::Monitor { searching, .. } = &mut self.child_panel {
-            *searching = active;
-        }
+        self.child_panel.searching = active && self.child_panel_focused();
     }
 
     /// Whether explicit monitor navigation owns keys.
     #[must_use]
     pub const fn child_panel_focused(&self) -> bool {
-        matches!(self.child_panel, ChildPanelPresentation::Monitor { .. })
+        !matches!(self.child_panel.focus, MonitorFocus::Chat)
     }
 
     /// Whether the monitor is visible, including a pinned overview.
     #[must_use]
     pub const fn child_panel_open(&self) -> bool {
-        !matches!(self.child_panel, ChildPanelPresentation::Hidden)
+        self.monitor_pinned() || self.monitor_overlay()
     }
 
     /// Merge explicitly requested child metadata, preserving selection and observed coverage.
@@ -1842,6 +1890,8 @@ impl BmuxApp {
         }
         MonitorContext {
             pinned: self.monitor_pinned(),
+            overlay: self.monitor_overlay(),
+            expanded: self.monitor_expanded(),
             searching: self.monitor_searching(),
             current_session: self.session_id,
             descendant_badges: badges,
@@ -2039,16 +2089,20 @@ impl BmuxApp {
                 "monitor",
                 "tui.monitor.pin",
                 if self.monitor_pinned() {
-                    "unpin"
+                    "hide sidebar"
                 } else {
-                    "pin"
+                    "show sidebar"
                 },
             );
             hint("monitor", "tui.monitor.search", "search");
             hint("monitor", "tui.control.submit", "open");
-            "MONITOR"
+            match self.child_panel.focus {
+                MonitorFocus::Expanded => "MANAGE",
+                MonitorFocus::Switcher => "SWITCHER",
+                MonitorFocus::Sidebar | MonitorFocus::Chat => "SIDEBAR",
+            }
         } else {
-            hint("chat", "tui.monitor.toggle", "focus");
+            hint("chat", "tui.monitor.toggle", "switcher");
             parts.push("click selects".to_owned());
             "COMPOSER"
         };
@@ -7503,12 +7557,22 @@ mod tests {
     }
 }
 
-/// Local monitor presentation and keyboard ownership.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChildPanelPresentation {
-    Hidden,
-    Pinned,
-    Monitor { pinned: bool, searching: bool },
+/// Sidebar preferences outlive transient monitor input ownership.
+#[derive(Debug, Clone, Default)]
+struct ChildPanelPresentation {
+    pinned: bool,
+    width: u16,
+    focus: MonitorFocus,
+    searching: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum MonitorFocus {
+    #[default]
+    Chat,
+    Sidebar,
+    Switcher,
+    Expanded,
 }
 
 #[cfg(test)]
