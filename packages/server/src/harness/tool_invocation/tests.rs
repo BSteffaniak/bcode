@@ -46,6 +46,48 @@ impl RustPlugin for NeverNative {
     }
 }
 
+const STRICT_MANIFEST: &str = "id='test.strict-tools'\nname='Strict tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v1'\nname='Tools'\n[concurrency]\ntype='concurrent'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+
+/// One read-only tool, `fixture.strict`, that refuses a call without `path` while preparing it.
+#[derive(Default)]
+struct StrictTools;
+impl RustPlugin for StrictTools {
+    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
+        let definitions = vec![bcode_tool::ToolDefinition {
+            name: "fixture.strict".into(),
+            description: "fixture".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        bcode_plugin_sdk::tool_service::serve(
+            &context.request,
+            || {
+                Ok(bcode_tool::ToolList {
+                    tools: definitions.clone(),
+                    discovery: std::collections::BTreeMap::new(),
+                    cache_policy: None,
+                })
+            },
+            |preparation| {
+                bcode_plugin_sdk::prepare_tool(&preparation, definitions.clone(), |request, _| {
+                    if request.invocation.arguments.get("path").is_none() {
+                        return Err("path is required".into());
+                    }
+                    Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only())
+                })
+            },
+            |_| {
+                Ok(bcode_tool::ToolInvocationResponse {
+                    output: "not invoked".into(),
+                    is_error: true,
+                    content: Vec::new(),
+                    full_output: None,
+                    result: None,
+                })
+            },
+        )
+    }
+}
+
 type Fixture = (
     tempfile::TempDir,
     Arc<ServerState>,
@@ -174,6 +216,15 @@ fn fixture_server(
                     include_str!("../../../../../plugins/filesystem-plugin/bcode-plugin.toml"),
                     bcode_filesystem_plugin::plugin_definition,
                 ),
+                bcode_plugin::StaticBundledPlugin::from_definition(STRICT_MANIFEST, || {
+                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
+                        StrictTools,
+                    >(
+                        STRICT_MANIFEST,
+                        <StrictTools as RustPlugin>::component_registrations(),
+                    )
+                    .expect("strict fixture definition")
+                }),
             ],
         )
         .unwrap(),
@@ -1064,16 +1115,13 @@ async fn exposure_modes_covered_tools_and_agent_profile_filter_catalog_prepare_a
     let names = catalog_tool_names(&mut bridge).await;
     assert!(!names.contains("filesystem.read"));
     assert!(names.contains("filesystem.write"));
-    assert!(
-        bridge
-            .prepare(
-                "covered-read".into(),
-                "filesystem.read".into(),
-                serde_json::json!({"path": "note.txt"}),
-            )
-            .await
-            .is_err()
-    );
+    assert_unavailable(
+        &mut bridge,
+        "covered-read",
+        "filesystem.read",
+        serde_json::json!({"path": "note.txt"}),
+    )
+    .await;
 
     let ads = build_bridged_tool_advertisements(&state, &caller, &call).await;
     assert!(!ads.iter().any(|ad| ad.canonical_name == "filesystem.read"));
@@ -1119,16 +1167,13 @@ async fn exposure_modes_covered_tools_and_agent_profile_filter_catalog_prepare_a
         build_bridged_tool_advertisements(&state, &caller, &call).await,
         Vec::new()
     );
-    assert!(
-        bridge
-            .prepare(
-                "none-read".into(),
-                "filesystem.read".into(),
-                serde_json::json!({"path": "note.txt"}),
-            )
-            .await
-            .is_err()
-    );
+    assert_unavailable(
+        &mut bridge,
+        "none-read",
+        "filesystem.read",
+        serde_json::json!({"path": "note.txt"}),
+    )
+    .await;
 
     // Plan agent profile excludes mutating tools even in mode = All.
     let mut cfg = bcode_config::BcodeConfig::default();
@@ -1148,15 +1193,29 @@ async fn exposure_modes_covered_tools_and_agent_profile_filter_catalog_prepare_a
     .unwrap();
     let plan_names = catalog_tool_names(&mut plan_bridge).await;
     assert!(plan_names.contains("filesystem.read") && !plan_names.contains("filesystem.write"));
+    assert_unavailable(
+        &mut plan_bridge,
+        "plan-write",
+        "filesystem.write",
+        serde_json::json!({"path": "blocked.txt", "contents": "x"}),
+    )
+    .await;
+}
+
+/// Prepare `tool` and require the refusal naming it as unavailable.
+async fn assert_unavailable(
+    bridge: &mut ManagedToolBridge,
+    id: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) {
+    let outcome = bridge
+        .prepare(id.into(), tool.into(), arguments)
+        .await
+        .unwrap();
     assert!(
-        plan_bridge
-            .prepare(
-                "plan-write".into(),
-                "filesystem.write".into(),
-                serde_json::json!({"path": "blocked.txt", "contents": "x"}),
-            )
-            .await
-            .is_err()
+        matches!(&outcome, ManagedToolOutcome::Failed { message } if message.contains(tool)),
+        "{outcome:?}"
     );
 }
 
@@ -1244,4 +1303,58 @@ async fn session_scoped_bypass_allows_client_tool_calls_and_narrows_immediately(
     let second = prepare_and_invoke_write(&mut bridge, "bypass-2", "second.txt", "blocked").await;
     assert_eq!(second, ManagedToolOutcome::Denied);
     assert!(!root.path().join("second.txt").exists());
+}
+
+#[tokio::test]
+async fn a_tool_refusing_preparation_returns_its_own_explanation() {
+    let (_root, state, caller, call) = fixture().await;
+    let (_endpoint, mut bridge) = ManagedToolBridge::issue(
+        state,
+        caller,
+        call,
+        TurnExecutionOptions::default(),
+        Arc::new(TurnCancelState::default()),
+    )
+    .await
+    .unwrap();
+    // `fixture.strict` refuses a call without `path` while preparing it.
+    let outcome = bridge
+        .prepare(
+            "refused".into(),
+            "fixture.strict".into(),
+            serde_json::json!({"unexpected": true}),
+        )
+        .await
+        .unwrap();
+    let ManagedToolOutcome::Failed { message } = outcome else {
+        panic!("expected the tool's refusal, got {outcome:?}");
+    };
+    assert!(message.contains("path is required"), "{message}");
+    assert!(message.len() <= bcode_harness_models::MAX_HARNESS_REASON_BYTES);
+    // Nothing was retained, so a corrected call prepares afresh.
+    assert!(!bridge.retained.contains_key("refused"));
+    // A tool the grant does not expose is named as unavailable, not silently denied.
+    let unknown = bridge
+        .prepare(
+            "unknown".into(),
+            "fixture.nonexistent".into(),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&unknown, ManagedToolOutcome::Failed { message } if message.contains("fixture.nonexistent")),
+        "{unknown:?}"
+    );
+    drop(bridge);
+}
+
+#[test]
+fn tool_refusals_are_bounded_at_a_character_boundary() {
+    let long = "é".repeat(bcode_harness_models::MAX_HARNESS_REASON_BYTES);
+    let ManagedToolOutcome::Failed { message } = tool_refusal(&long) else {
+        panic!("refusal");
+    };
+    assert!(message.len() <= bcode_harness_models::MAX_HARNESS_REASON_BYTES);
+    assert!(message.chars().all(|c| c == 'é'));
 }

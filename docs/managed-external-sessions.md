@@ -273,6 +273,12 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
   (`revoke_tool_queue_bypass`), before its next tool call. Runtime bypass lives only in daemon
   memory and resets to `Enforce` on daemon restart. `Workflow` callers remain `Enforce` and
   cannot be issued a `Bypass` bridge.
+* **Tool refusals reach the agent.** When the tool itself refuses a call while preparing it
+  (invalid arguments, an unknown delegation target) the host answers `Failed { message }` with
+  the tool's own model-facing explanation, bounded like other reasons, and a tool the grant does
+  not expose is named as unavailable. Each harness returns it as an ordinary error tool result,
+  so the agent can correct the call; nothing was approved, claimed or run. Policy denials,
+  stale scopes and uncertain outcomes still disclose nothing beyond their category.
 * **Delegated harness children.** When a parent session's tool call opens or continues its
   managed child (`harness.delegate`, `harness.continue`), the child's bridged tools are
   advertised and granted under the parent's *delegating authority*, a daemon-only caller

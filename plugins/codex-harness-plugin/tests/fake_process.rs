@@ -1970,6 +1970,64 @@ fn bridged_tool_call_unbound_denied_revoked_and_namespaced_reply_with_failure() 
         assert_eq!(reply["success"], false);
     }
 
+    // 2b. A tool's own preparation refusal reaches the model as a failed result with its text.
+    {
+        let (temp, launch) = fixture();
+        let mut session = CodexSession::open_with_tools(
+            &launch,
+            binding(),
+            false,
+            None,
+            None,
+            None,
+            &bridged_ads(),
+        )
+        .unwrap();
+        let scope = queue_scope("bcode-session", 7, "bridge-refuse");
+        assert!(session.bind_tool_queue(scope.clone()));
+        session
+            .submit(&HarnessSubmission {
+                placement: HarnessPlacement::NextTurn,
+                ..submission("bridged-ocr")
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let req = loop {
+            assert!(Instant::now() < deadline);
+            let _ = session.observe(16).unwrap();
+            let mut drained = session.drain_tool_queue(&scope).unwrap();
+            if !drained.is_empty() {
+                break drained.remove(0);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            session
+                .complete_tool_queue(
+                    &scope,
+                    ManagedToolResponse {
+                        version: MANAGED_TOOL_BRIDGE_VERSION,
+                        request_id: req.request_id,
+                        outcome: ManagedToolOutcome::Failed {
+                            message: "path is required".into(),
+                        },
+                    },
+                )
+                .is_some()
+        );
+        assert_eq!(session.drain_tool_queue(&scope).unwrap(), Vec::new());
+        let _ = observations(&mut session, false);
+        let reply = calls(&temp)
+            .into_iter()
+            .find(|call| call["callback"] == 92)
+            .unwrap();
+        assert_eq!(reply["success"], false);
+        assert_eq!(
+            reply["result"]["contentItems"][0]["text"],
+            "path is required"
+        );
+    }
+
     // 3. Revoke fails pending bridged call with "Host tool grant revoked".
     {
         let (temp, launch) = fixture();

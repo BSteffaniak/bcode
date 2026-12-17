@@ -826,6 +826,51 @@ impl ManagedToolBridge {
         .ok_or(())
     }
 
+    /// Ask the producing plugin to prepare `call`. A refusal or timeout is returned as the
+    /// tool's own explanation, the way a Bcode turn shows it to the model.
+    async fn prepare_with_plugin(
+        &self,
+        tool: &RegisteredTool,
+        call: &bcode_model::ToolCall,
+        cancellation: &TurnCancelState,
+    ) -> Result<ToolPreparationResponse, ManagedToolOutcome> {
+        bridge_stage("prepare_plugin_start");
+        let timeout = Duration::from_millis(
+            self.state
+                .startup_config
+                .tools
+                .execution
+                .preparation_timeout_ms
+                .max(1),
+        );
+        match tokio::time::timeout(
+            timeout,
+            prepare_registered_server_tool_with_provenance(
+                &self.state,
+                self.grant.owner.session_id,
+                tool.clone(),
+                call,
+                cancellation,
+                Some(self.grant.provenance()),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(preparation)) => {
+                bridge_stage("prepare_plugin_done");
+                Ok(preparation)
+            }
+            Ok(Err(message)) => {
+                bridge_stage("prepare_plugin_refused");
+                Err(tool_refusal(&message))
+            }
+            Err(_) => {
+                bridge_stage("prepare_plugin_timed_out");
+                Err(tool_refusal("preparing the tool call timed out"))
+            }
+        }
+    }
+
     async fn prepare(
         &mut self,
         id: String,
@@ -834,7 +879,7 @@ impl ManagedToolBridge {
     ) -> BridgeResult<ManagedToolOutcome> {
         bridge_stage("prepare_start");
         if !self.grant.allows_policy(&self.state, &name).await {
-            return Err(());
+            return Ok(unavailable_tool(&name));
         }
         if let Some(retained) = self.retained.get(&id) {
             if retained.call.name != name || retained.call.arguments != arguments {
@@ -862,7 +907,9 @@ impl ManagedToolBridge {
             });
         }
         bridge_stage("prepare_inspect_done");
-        let tool = self.resolve_exposed_tool(&name).await?;
+        let Ok(tool) = self.resolve_exposed_tool(&name).await else {
+            return Ok(unavailable_tool(&name));
+        };
         self.reclaim_preparations().await?;
         bridge_stage("prepare_reclaim_done");
         let call = bcode_model::ToolCall {
@@ -875,29 +922,10 @@ impl ManagedToolBridge {
         };
         let producer_plugin_id = plugin_id.clone();
         let cancellation = Arc::new(TurnCancelState::default());
-        bridge_stage("prepare_plugin_start");
-        let preparation = tokio::time::timeout(
-            Duration::from_millis(
-                self.state
-                    .startup_config
-                    .tools
-                    .execution
-                    .preparation_timeout_ms
-                    .max(1),
-            ),
-            prepare_registered_server_tool_with_provenance(
-                &self.state,
-                self.grant.owner.session_id,
-                tool.clone(),
-                &call,
-                &cancellation,
-                Some(self.grant.provenance()),
-            ),
-        )
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
-        bridge_stage("prepare_plugin_done");
+        let preparation = match self.prepare_with_plugin(&tool, &call, &cancellation).await {
+            Ok(preparation) => preparation,
+            Err(refusal) => return Ok(refusal),
+        };
         let preparation_sha256 =
             preparation_hash(&tool, &producer_plugin_id, &preparation, &self.grant)?;
         bridge_stage("prepare_revalidate_start");
@@ -1087,6 +1115,28 @@ impl InvocationRunner {
             .await
             .take()
             .unwrap_or(ManagedToolOutcome::Denied))
+    }
+}
+
+/// The refusal for a tool this grant does not expose (unknown, filtered by exposure, the turn
+/// ceiling or the agent's policy). It names only the requested tool.
+fn unavailable_tool(name: &str) -> ManagedToolOutcome {
+    tool_refusal(&format!(
+        "Tool `{name}` is not available in this session; use a tool from the current list."
+    ))
+}
+
+/// A tool's own preparation refusal, bounded to the contract's reason size at a character
+/// boundary.
+fn tool_refusal(message: &str) -> ManagedToolOutcome {
+    let mut end = message
+        .len()
+        .min(bcode_harness_models::MAX_HARNESS_REASON_BYTES);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    ManagedToolOutcome::Failed {
+        message: message[..end].to_owned(),
     }
 }
 

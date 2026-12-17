@@ -262,6 +262,16 @@ impl Queue {
                     }),
                 ));
             }
+            // The tool refused the call itself; its explanation lets the agent correct it.
+            (_, ManagedToolOutcome::Failed { message }) => {
+                pending.waiter.resolve(json_rpc_result(
+                    &pending.rpc_id,
+                    &json!({
+                        "content": [{ "type": "text", "text": message }],
+                        "isError": true,
+                    }),
+                ));
+            }
             (_, _) => {
                 pending.waiter.resolve(json_rpc_error(
                     &pending.rpc_id,
@@ -1635,6 +1645,54 @@ mod tests {
         ));
         assert!(queue.lock().expect("lock").revoke(&scope()));
         let _ = client_call.join().expect("join call");
+    }
+
+    #[test]
+    fn a_tool_refusal_reaches_the_agent_as_an_error_result_with_its_text() {
+        let queue = Arc::new(Mutex::new(Queue::with_advertisements(&[ocr_ad()])));
+        let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
+        let auth = auth_from_config(&server.mcp_server_config());
+        let addr = server.addr();
+        assert!(queue.lock().expect("lock").bind(scope()));
+        let client_thread = thread::spawn(move || {
+            raw_http_request(
+                addr,
+                "POST",
+                "/mcp",
+                Some(&auth),
+                br#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"ocr_extract","arguments":{}}}"#,
+            )
+        });
+        let prepare = loop {
+            let drained = queue.lock().expect("lock").drain(&scope()).expect("bound");
+            if let Some(req) = drained.into_iter().next() {
+                break req;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        queue
+            .lock()
+            .expect("lock")
+            .complete(
+                &scope(),
+                ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: prepare.request_id,
+                    outcome: ManagedToolOutcome::Failed {
+                        message: "path is required".into(),
+                    },
+                },
+            )
+            .expect("complete refusal");
+        // Nothing further is queued: the refusal ends the call.
+        let queued = queue.lock().expect("lock").drain(&scope()).expect("bound");
+        assert_eq!(queued.len(), 0);
+        let (status, body) = client_thread.join().expect("join client");
+        assert_eq!(status, 200);
+        let resp: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(resp["id"], 12);
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(resp["result"]["content"][0]["text"], "path is required");
     }
 
     #[test]

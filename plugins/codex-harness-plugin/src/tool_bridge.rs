@@ -305,6 +305,10 @@ impl Queue {
                     tool_result(output, !is_error),
                 )))
             }
+            // The tool refused the call itself; its explanation lets the agent correct it.
+            (_, ManagedToolOutcome::Failed { message }) => {
+                Ok(Some((pending.native_rpc_id, tool_result(&message, false))))
+            }
             (_, _) => Ok(Some((
                 pending.native_rpc_id,
                 tool_error("Host tool denied, cancelled or uncertain; do not replay"),

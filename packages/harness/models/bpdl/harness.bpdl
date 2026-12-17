@@ -986,8 +986,15 @@ interface harness-tool-queue {
         uncertain,
         missing,
         cancel_requested,
+        /// Policy/approval refused before dispatch, without a canonical execution claim.
         denied,
+        /// Invalid/stale/conflicting/unavailable requests disclose no internal error material.
         rejected,
+        /// The tool itself refused the call while preparing it, before any approval, claim or
+        /// execution: for example invalid arguments or an unknown target. `message` is the
+        /// tool's own model-facing explanation, bounded like other reasons, the same text a
+        /// Bcode turn would show the model. Nothing ran, so a corrected call may follow.
+        failed { message: string },
     }
 
     /// Reply to one bridged tool request.

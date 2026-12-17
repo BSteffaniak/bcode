@@ -304,6 +304,14 @@ impl Queue {
                     ),
                 )))
             }
+            // The tool refused the call itself; its explanation lets the agent correct it.
+            (_, ManagedToolOutcome::Failed { message }) => Ok(Some((
+                pending.callback_id,
+                reply(
+                    &pending.rpc_id,
+                    &json!({"content":[{"type":"text","text":message}],"isError":true}),
+                ),
+            ))),
             (_, _) => Ok(Some((
                 pending.callback_id,
                 error(
@@ -464,6 +472,54 @@ mod tests {
         ));
         assert!(queue.queued.is_empty());
         assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn a_tool_refusal_reaches_claude_as_an_error_result_with_its_text() {
+        let mut queue = Queue::default();
+        queue.seed_advertisements(&[ManagedToolAdvertisement {
+            canonical_name: "fixture.strict".into(),
+            wire_name: "fixture_strict".into(),
+            description: "fixture".into(),
+            input_schema: json!({"type": "object"}),
+        }]);
+        assert!(queue.bind(scope()));
+        let request = CallbackRequest::McpMessage {
+            server_name: SERVER.into(),
+            message: json!({"jsonrpc":"2.0","id":9,"method":"tools/call",
+                "params":{"name":"fixture_strict","arguments":{}}}),
+        };
+        assert!(matches!(
+            queue.callback("strict-call", &request),
+            Some(CallbackAction::Queued)
+        ));
+        let requests = queue.drain(&scope()).unwrap();
+        assert!(matches!(
+            requests[0].operation,
+            ManagedToolOperation::Prepare { .. }
+        ));
+        let (callback_id, response) = queue
+            .complete(
+                &scope(),
+                ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: requests[0].request_id.clone(),
+                    outcome: ManagedToolOutcome::Failed {
+                        message: "path is required".into(),
+                    },
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(callback_id, "strict-call");
+        let CallbackResponse::Mcp { response } = response else {
+            panic!("MCP response required");
+        };
+        assert_eq!(response["id"], 9);
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(response["result"]["content"][0]["text"], "path is required");
+        assert!(queue.pending.is_empty());
+        assert!(queue.queued.is_empty());
     }
 
     #[test]
