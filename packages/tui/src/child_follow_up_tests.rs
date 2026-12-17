@@ -25,8 +25,14 @@ fn model_with_children() -> BcodeRuntimeModel {
         },
     );
     model.chat.app.open_child_panel();
+    // These summaries have no activity, so their group starts collapsed.
+    model.chat.app.monitor_toggle_tree();
+    assert!(model.chat.app.selected_monitor_session().is_some());
     model.follow_up_workspace_session();
-    assert!(model.loop_state.modal_foreground());
+    assert_eq!(
+        model.loop_state.foreground(),
+        Some(crate::foreground::Foreground::ChildFollowUp)
+    );
     model
 }
 
@@ -108,8 +114,18 @@ async fn follow_up_owns_escape_over_a_new_parent_permission() {
     model.route_terminal_event(Event::Resize(bmux_tui::geometry::Size::new(12, 4)));
     model.route_terminal_event(key(KeyCode::Enter));
     assert!(model.take_child_follow_up_command().is_none());
-    model.route_terminal_event(key(KeyCode::Escape));
-    model.route_terminal_event(key(KeyCode::Escape));
+    // Exercise the runtime's permission shortcuts as well as the dialog handler.
+    for expected in [
+        crate::foreground::Foreground::ChildFollowUp,
+        crate::foreground::Foreground::Permission,
+    ] {
+        bmux_tui_runtime::Program::update(
+            &mut model,
+            bmux_tui_runtime::RuntimeEvent::Terminal(key(KeyCode::Escape)),
+        )
+        .unwrap();
+        assert_eq!(model.loop_state.foreground(), Some(expected));
+    }
     assert!(model.loop_state.child_follow_up.is_none());
     assert!(
         model
