@@ -74,8 +74,9 @@ producer_default   = true
 render_mode        = "transcript_block"
 surfaces           = ["tui"]
 
+# One slot is held by the Atlas notification watch while the host consumes it.
 [concurrency]
-max  = 2
+max  = 3
 type = "limited"
 
 [runtime]

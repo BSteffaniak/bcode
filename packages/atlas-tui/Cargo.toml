@@ -46,6 +46,7 @@ clap = { workspace = true, features = [
     "std",
     "usage",
 ] }
+futures = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 switchy_async = { workspace = true, features = ["rt-multi-thread", "time"] }
 tokio = { workspace = true, features = [

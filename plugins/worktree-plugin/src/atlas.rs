@@ -5,6 +5,10 @@
 //! * A "Worktrees" view preset groups sessions by project, then worktree.
 //! * Session panels running inside a Bcode-managed worktree carry a badge naming it.
 //!
+//! Changes are pushed: the host's notification watch is served from the plugin's
+//! [`AtlasWatch`] feed, which a bounded filesystem watcher on the listed repositories' Git
+//! metadata bumps (see [`crate::atlas_watch`]).
+//!
 //! Everything here is display data: listing is read-only and bounded, and disabling the
 //! plugin simply removes these contributions from Atlas.
 
@@ -15,14 +19,16 @@ use std::path::{Component, Path, PathBuf};
 use bcode_atlas_models::plugin::{
     ATLAS_PLUGIN_CONTRACT_VERSION, ATLAS_PLUGIN_INTERFACE_ID, AtlasBadge, AtlasContributions,
     DecorateRequest, DecorateResponse, ListNodesRequest, MAX_NODE_PAGE, NodeKindDeclaration,
-    NodePage, NodeParent, NodePresentation, NodeScope, NodesRevision, NodesRevisionRequest,
-    OP_DECORATE, OP_DESCRIBE, OP_LIST_NODES, OP_NODES_REVISION, PanelDecoration, PluginNode,
-    ViewPreset,
+    NodePage, NodeParent, NodePresentation, NodeScope, OP_DECORATE, OP_DESCRIBE, OP_LIST_NODES,
+    PanelDecoration, PluginNode, ViewPreset,
 };
 use bcode_atlas_models::{GroupingStrategy, ViewSettings};
 use bcode_plugin_models::tui_visual::{SerializedTuiStyleRole, SerializedTuiToolPresentation};
+use bcode_plugin_sdk::notifications::OP_WATCH_NOTIFICATIONS;
 use bcode_plugin_sdk::prelude::*;
 use bcode_worktree_models::WorktreeInfo;
+
+use crate::atlas_watch::AtlasWatch;
 
 /// Repositories listed per request; further scope directories are ignored.
 const MAX_REPOSITORIES: usize = 16;
@@ -38,19 +44,22 @@ pub fn is_atlas_request(request: &ServiceRequest) -> bool {
     request.interface_id == ATLAS_PLUGIN_INTERFACE_ID
 }
 
-/// Serve one Atlas operation.
-pub fn invoke_atlas_service(request: &ServiceRequest) -> ServiceResponse {
+/// Serve one Atlas operation. The notification watch blocks for as long as the host keeps it
+/// open.
+pub fn invoke_atlas_service(watch: &AtlasWatch, context: &NativeServiceContext) -> ServiceResponse {
+    let request = &context.request;
     let response = match request.operation.as_str() {
+        OP_WATCH_NOTIFICATIONS => return watch.feed().serve(context),
         OP_DESCRIBE => ServiceResponse::json(&contributions()),
         OP_LIST_NODES => match request.payload_json::<ListNodesRequest>() {
-            Ok(request) => ServiceResponse::json(&list_nodes(&request, list_repository)),
-            Err(error) => return invalid(&error),
-        },
-        OP_NODES_REVISION => match request.payload_json::<NodesRevisionRequest>() {
-            Ok(request) => ServiceResponse::json(&NodesRevision {
-                contract_version: ATLAS_PLUGIN_CONTRACT_VERSION,
-                revision: revision(&worktree_nodes(&request.scope, list_repository)),
-            }),
+            Ok(request) => ServiceResponse::json(&list_nodes(&request, |directory| {
+                let listed = list_repository(directory);
+                if let Some((root, _)) = &listed {
+                    // Watch before the listing is answered, so no change can fall between.
+                    watch.register(root);
+                }
+                listed
+            })),
             Err(error) => return invalid(&error),
         },
         OP_DECORATE => match request.payload_json::<DecorateRequest>() {
@@ -92,7 +101,6 @@ fn contributions() -> AtlasContributions {
             },
         }],
         decorations: true,
-        refresh_ms: Some(15_000),
         ..AtlasContributions::new()
     }
 }
@@ -386,22 +394,30 @@ mod tests {
 
     #[test]
     fn unknown_operations_and_bad_payloads_fail_closed() {
-        let request = |operation: &str, payload: &[u8]| ServiceRequest {
-            interface_id: ATLAS_PLUGIN_INTERFACE_ID.to_owned(),
-            operation: operation.to_owned(),
-            payload: payload.to_vec(),
+        let watch = AtlasWatch::default();
+        let invoke = |operation: &str, payload: &[u8]| {
+            invoke_atlas_service(
+                &watch,
+                &NativeServiceContext {
+                    plugin_id: "bcode.worktree".to_owned(),
+                    request: ServiceRequest {
+                        interface_id: ATLAS_PLUGIN_INTERFACE_ID.to_owned(),
+                        operation: operation.to_owned(),
+                        payload: payload.to_vec(),
+                    },
+                    config: bcode_plugin_sdk::PluginConfigContext::default(),
+                    events: ServiceEventEmitter::default(),
+                    cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+                    bridge: ServiceBridge::default(),
+                    transient_progress_limits: TransientProgressLimits::default(),
+                },
+            )
         };
-        assert!(
-            invoke_atlas_service(&request("activate", b"{}"))
-                .error
-                .is_some()
-        );
-        assert!(
-            invoke_atlas_service(&request(OP_LIST_NODES, b"not json"))
-                .error
-                .is_some()
-        );
-        let described = invoke_atlas_service(&request(OP_DESCRIBE, b"{}"));
+        assert!(invoke("activate", b"{}").error.is_some());
+        assert!(invoke(OP_LIST_NODES, b"not json").error.is_some());
+        // Without a host event stream the watch is refused rather than blocking.
+        assert!(invoke(OP_WATCH_NOTIFICATIONS, b"{}").error.is_some());
+        let described = invoke(OP_DESCRIBE, b"{}");
         assert!(described.error.is_none());
         let decoded: AtlasContributions = serde_json::from_slice(&described.payload).unwrap();
         assert_eq!(decoded.view_presets[0].id, "worktrees");

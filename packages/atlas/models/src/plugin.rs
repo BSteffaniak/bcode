@@ -6,13 +6,23 @@
 //! are presented on the plane, never authorization, dispatch or the presentation of other
 //! producers' units.
 //!
-//! * **Node providers** ([`OP_LIST_NODES`], [`OP_NODES_REVISION`]) contribute nodes of the kinds
-//!   the plugin declares. Discovery is paged and bounded, and a cheap revision lets the host
-//!   re-read pages only after a change.
+//! * **Node providers** ([`OP_LIST_NODES`]) contribute nodes of the kinds the plugin declares.
+//!   Discovery is paged and bounded.
 //! * **Groupers** ([`OP_GROUP`]) add zone strategies, selected in a view as
 //!   [`crate::GroupingStrategy::Plugin`] with a [`qualified_id`].
 //! * **Panel decorations** ([`OP_DECORATE`]) add badges and a status line to session panels.
 //! * **View presets** are named [`ViewSettings`] returned by [`OP_DESCRIBE`].
+//!
+//! # Change notifications
+//!
+//! Hosts never poll. A provider whose contributions change pushes notifications by answering
+//! the generic
+//! [`OP_WATCH_NOTIFICATIONS`](bcode_plugin_models::notification::OP_WATCH_NOTIFICATIONS)
+//! operation on this interface (see [`bcode_plugin_models::notification`]), naming what changed
+//! with the scopes below: [`SCOPE_CONTRIBUTIONS`], [`SCOPE_NODES`], [`SCOPE_GROUPS`] and
+//! [`SCOPE_DECORATIONS`]. Unknown scopes, and notifications without scopes, make the host
+//! re-read everything of that provider. A provider that does not push is read once when it
+//! appears and again only when the host resynchronizes (after a reconnect).
 //!
 //! # Presentation
 //!
@@ -33,6 +43,10 @@
 //! reject responses outside [`MIN_ATLAS_PLUGIN_CONTRACT_VERSION`]..=
 //! [`ATLAS_PLUGIN_CONTRACT_VERSION`] rather than guessing. Within a version, unknown fields are
 //! ignored, so additive fields stay compatible.
+//!
+//! Version 2 replaced revision polling with change notifications: the `nodes_revision`
+//! operation and the `refresh_ms` description field are gone. Version 1 providers remain
+//! accepted; hosts ignore their `refresh_ms` and never call `nodes_revision`.
 
 use std::path::PathBuf;
 
@@ -48,7 +62,7 @@ use crate::{DetailBand, PluginNodeKey, ViewSettings};
 /// Versioned service interface a plugin declares in its manifest to contribute to Atlas.
 pub const ATLAS_PLUGIN_INTERFACE_ID: &str = "bcode.atlas/v1";
 /// Current contract version.
-pub const ATLAS_PLUGIN_CONTRACT_VERSION: u32 = 1;
+pub const ATLAS_PLUGIN_CONTRACT_VERSION: u32 = 2;
 /// Oldest contract version hosts accept.
 pub const MIN_ATLAS_PLUGIN_CONTRACT_VERSION: u32 = 1;
 
@@ -56,8 +70,6 @@ pub const MIN_ATLAS_PLUGIN_CONTRACT_VERSION: u32 = 1;
 pub const OP_DESCRIBE: &str = "describe";
 /// Read one page of nodes: [`ListNodesRequest`] → [`NodePage`].
 pub const OP_LIST_NODES: &str = "list_nodes";
-/// Read the node revision: [`NodesRevisionRequest`] → [`NodesRevision`].
-pub const OP_NODES_REVISION: &str = "nodes_revision";
 /// Assign sessions to zone segments: [`GroupRequest`] → [`GroupResponse`].
 pub const OP_GROUP: &str = "group";
 /// Decorate session panels: [`DecorateRequest`] → [`DecorateResponse`].
@@ -87,8 +99,16 @@ pub const MAX_SEGMENT_BYTES: usize = 96;
 pub const MAX_VISUAL_PAYLOAD_BYTES: usize = 16 * 1024;
 /// Rows of each section shown at [`DetailBand::Outline`].
 pub const OUTLINE_SECTION_ROWS: usize = 3;
-/// Shortest refresh interval a plugin may ask for, in milliseconds.
-pub const MIN_REFRESH_MS: u64 = 1_000;
+
+/// Notification scope: the provider's description changed; the host describes it again,
+/// which also re-reads its nodes, groups and decorations.
+pub const SCOPE_CONTRIBUTIONS: &str = "contributions";
+/// Notification scope: the provider's nodes changed; the host re-reads its pages.
+pub const SCOPE_NODES: &str = "nodes";
+/// Notification scope: zone assignments of the provider's groupers changed.
+pub const SCOPE_GROUPS: &str = "groups";
+/// Notification scope: the provider's panel decorations changed.
+pub const SCOPE_DECORATIONS: &str = "decorations";
 
 /// Whether `version` is a contract version hosts accept.
 #[must_use]
@@ -156,10 +176,6 @@ pub struct AtlasContributions {
     /// Whether the plugin answers [`OP_DECORATE`].
     #[serde(default)]
     pub decorations: bool,
-    /// How often the host checks [`OP_NODES_REVISION`], in milliseconds; clamped up to
-    /// [`MIN_REFRESH_MS`]. `None` uses the host default.
-    #[serde(default)]
-    pub refresh_ms: Option<u64>,
 }
 
 impl AtlasContributions {
@@ -172,7 +188,6 @@ impl AtlasContributions {
             groupers: Vec::new(),
             view_presets: Vec::new(),
             decorations: false,
-            refresh_ms: None,
         }
     }
 
@@ -195,7 +210,6 @@ impl AtlasContributions {
             preset.description =
                 bounded_optional_line(preset.description.as_deref(), MAX_DETAIL_BYTES);
         }
-        self.refresh_ms = self.refresh_ms.map(|ms| ms.max(MIN_REFRESH_MS));
     }
 
     /// Validate a normalized description.
@@ -368,24 +382,6 @@ pub struct NodePage {
     #[serde(default)]
     pub next_cursor: Option<String>,
     /// Revision of the provider's node set this page was read at.
-    pub revision: u64,
-}
-
-/// Request for [`OP_NODES_REVISION`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodesRevisionRequest {
-    /// Contract version the host speaks.
-    pub contract_version: u32,
-    /// The scope the host would list.
-    pub scope: NodeScope,
-}
-
-/// The provider's current node revision. A change means pages must be re-read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodesRevision {
-    /// Contract version of this response.
-    pub contract_version: u32,
-    /// Current revision.
     pub revision: u64,
 }
 
@@ -861,7 +857,6 @@ mod tests {
                 },
             }],
             decorations: true,
-            refresh_ms: Some(10),
             ..AtlasContributions::new()
         }
     }
@@ -914,8 +909,12 @@ mod tests {
     fn contributions_normalize_and_validate() {
         let mut described = contributions();
         described.normalize();
-        assert_eq!(described.refresh_ms, Some(MIN_REFRESH_MS));
         described.validate().unwrap();
+
+        // A version 1 description with its retired refresh interval still decodes.
+        let legacy: AtlasContributions =
+            serde_json::from_str(r#"{"contract_version":1,"refresh_ms":15000}"#).unwrap();
+        legacy.validate().unwrap();
 
         let mut repeated = contributions();
         repeated.groupers.push(repeated.groupers[0].clone());

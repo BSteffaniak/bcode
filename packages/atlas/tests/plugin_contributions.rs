@@ -7,7 +7,8 @@ use bcode_atlas::planner::{
     CameraVelocity, CameraView, PlanNode, PlannerInput, ResidencyBudgets, plan,
 };
 use bcode_atlas::plugins::{
-    AtlasPlugins, FakePluginHost, FakeProvider, PluginLimits, PluginTask, PluginTaskInput, run_task,
+    AtlasPluginHost as _, AtlasPlugins, FakePluginHost, FakeProvider, PluginLimits,
+    PluginNotifications, PluginTask, PluginTaskInput, run_task,
 };
 use bcode_atlas_models::plugin::{
     ATLAS_PLUGIN_CONTRACT_VERSION, AtlasBadge, AtlasContributions, GrouperDeclaration,
@@ -18,10 +19,14 @@ use bcode_atlas_models::{
     BandThresholds, DataTier, DetailBand, FrameId, GroupingStrategy, NamedView, NodeId,
     PluginNodeKey, Rect, ViewSettings, ZoneKey,
 };
+use bcode_plugin_models::notification::{
+    PluginNotificationProvider, PluginNotificationSnapshot, PluginNotificationStatus,
+};
 use bcode_session_models::{
     SessionCatalogPage, SessionCatalogStatus, SessionId, SessionSummary, SessionTitleSource,
 };
 use futures::executor::block_on;
+use futures::{FutureExt as _, StreamExt as _};
 
 const PLUGIN: &str = "test.worktree";
 
@@ -115,6 +120,7 @@ fn plugin_key(key: &str) -> PluginNodeKey {
 
 struct Harness {
     host: FakePluginHost,
+    notifications: Option<PluginNotifications>,
     plugins: AtlasPlugins,
     graph: WorldGraph,
     view: NamedView,
@@ -125,8 +131,10 @@ impl Harness {
     fn new(provider: FakeProvider, sessions: Vec<SessionSummary>, limits: PluginLimits) -> Self {
         let host = FakePluginHost::new();
         host.enable(PLUGIN, provider);
+        let notifications = Some(block_on(host.subscribe()).unwrap());
         Self {
             host,
+            notifications,
             plugins: AtlasPlugins::new(limits),
             graph: graph_with(sessions),
             view: NamedView::new("test"),
@@ -134,8 +142,29 @@ impl Harness {
         }
     }
 
-    /// Run tasks until none remain; returns every task that ran.
+    /// Apply every pushed snapshot; a stream that ended reports the gap and is dropped.
+    fn sync(&mut self) {
+        while let Some(stream) = self.notifications.as_mut() {
+            match stream.next().now_or_never() {
+                Some(Some(snapshot)) => {
+                    self.plugins.apply_notifications(&snapshot, &mut self.graph)
+                }
+                Some(None) => {
+                    self.notifications = None;
+                    self.plugins.notifications_lost();
+                }
+                None => return,
+            }
+        }
+    }
+
+    fn resubscribe(&mut self) {
+        self.notifications = Some(block_on(self.host.subscribe()).unwrap());
+    }
+
+    /// Apply pushed snapshots, then run tasks until none remain; returns every task that ran.
     fn settle(&mut self) -> Vec<PluginTask> {
+        self.sync();
         let mut ran = Vec::new();
         let visible: Vec<SessionId> = self.graph.sessions().map(|node| node.id()).collect();
         for _ in 0..16 {
@@ -295,44 +324,154 @@ fn node_discovery_is_paged_validated_and_bounded() {
 }
 
 #[test]
-fn revision_changes_trigger_a_reread() {
+fn pushed_scopes_trigger_only_the_named_rereads_and_nothing_is_polled() {
     let zone = NodeParent::Zone {
         working_directory: None,
         created_at_ms: None,
     };
-    let provider = FakeProvider {
+    let mut provider = FakeProvider {
         contributions: contributions(),
         nodes: vec![node("a", zone.clone())],
         revision: 1,
         ..FakeProvider::default()
     };
-    let mut harness = Harness::new(provider, Vec::new(), PluginLimits::default());
+    provider.decorations.insert(
+        id(1),
+        PanelDecoration {
+            session_id: id(1),
+            badges: vec![AtlasBadge::new("one", None)],
+            status: None,
+        },
+    );
+    let mut harness = Harness::new(provider, vec![summary(1, "/repo")], PluginLimits::default());
     harness.settle();
     let graph_revision = harness.graph.revision();
 
-    // Nothing is due before the refresh interval.
+    // However much time passes, nothing is read again without a notification.
+    harness.now_ms += 3_600_000;
     assert!(harness.settle().is_empty());
 
-    // An unchanged revision is checked without re-reading pages.
-    harness.now_ms += PluginLimits::default().refresh_ms;
-    let ran = harness.settle();
-    assert!(matches!(ran.as_slice(), [PluginTask::CheckRevision { .. }]));
-    assert_eq!(harness.graph.revision(), graph_revision);
-
+    // A change the provider does not announce stays invisible.
     harness.host.update(PLUGIN, |provider| {
-        provider.nodes.push(node("b", zone));
+        provider.nodes.push(node("b", zone.clone()));
         provider.revision = 2;
     });
-    harness.now_ms += PluginLimits::default().refresh_ms;
+    assert!(harness.settle().is_empty());
+    assert_eq!(harness.graph.revision(), graph_revision);
+
+    // Announced node changes re-read pages only.
+    harness.host.notify(PLUGIN, Some(&["nodes"]));
     let ran = harness.settle();
-    assert!(matches!(
-        ran.as_slice(),
-        [
-            PluginTask::CheckRevision { .. },
-            PluginTask::ReadNodes { .. }
-        ]
-    ));
+    assert!(matches!(ran.as_slice(), [PluginTask::ReadNodes { .. }]));
     assert!(harness.graph.contains(&NodeId::Plugin(plugin_key("b"))));
+
+    // Announced decoration changes re-read decorations only.
+    harness.host.update(PLUGIN, |provider| {
+        provider.decorations.get_mut(&id(1)).unwrap().badges[0].label = "two".into();
+    });
+    harness.host.notify(PLUGIN, Some(&["decorations"]));
+    let ran = harness.settle();
+    assert!(matches!(ran.as_slice(), [PluginTask::Decorate { .. }]));
+    assert_eq!(
+        harness.plugins.decorations(id(1))[0].1.badges[0].label,
+        "two"
+    );
+
+    // An unscoped or unknown-scope notification re-describes and re-reads everything once.
+    harness.host.notify(PLUGIN, Some(&["something-new"]));
+    let ran = harness.settle();
+    assert!(matches!(ran.first(), Some(PluginTask::Describe { .. })));
+    assert!(
+        ran.iter()
+            .any(|task| matches!(task, PluginTask::ReadNodes { .. }))
+    );
+    assert!(
+        ran.iter()
+            .any(|task| matches!(task, PluginTask::Decorate { .. }))
+    );
+    assert!(harness.settle().is_empty());
+}
+
+#[test]
+fn a_gap_or_restarted_stream_resynchronizes_once() {
+    let provider = FakeProvider {
+        contributions: contributions(),
+        nodes: vec![node("a", NodeParent::Session { session_id: id(1) })],
+        revision: 1,
+        ..FakeProvider::default()
+    };
+    let mut harness = Harness::new(provider, vec![summary(1, "/repo")], PluginLimits::default());
+    let initial = harness.settle();
+    assert!(matches!(initial.first(), Some(PluginTask::Describe { .. })));
+    assert!(harness.plugins.is_subscribed());
+
+    // The connection is lost: contributions stay while disconnected.
+    harness.host.end_subscriptions();
+    assert!(harness.settle().is_empty());
+    assert!(!harness.plugins.is_subscribed());
+    assert_eq!(harness.graph.plugin_nodes().count(), 1);
+
+    // The first snapshot after resubscribing re-reads every provider exactly once.
+    harness.resubscribe();
+    let resync = harness.settle();
+    assert_eq!(resync, initial);
+    assert!(harness.settle().is_empty());
+
+    // A provider whose stream restarted (it failed, or was upgraded) is re-read the same way.
+    harness.host.restart_stream(PLUGIN);
+    assert_eq!(harness.settle(), initial);
+    assert_eq!(harness.host.subscriptions(), 1);
+}
+
+#[test]
+fn providers_that_cannot_push_are_read_once_and_starting_streams_wait() {
+    let provider = FakeProvider {
+        contributions: contributions(),
+        nodes: vec![node("a", NodeParent::Session { session_id: id(1) })],
+        silent: true,
+        ..FakeProvider::default()
+    };
+    let mut harness = Harness::new(provider, vec![summary(1, "/repo")], PluginLimits::default());
+    assert!(!harness.settle().is_empty());
+    let (_, status) = harness.plugins.providers().next().unwrap();
+    assert_eq!(status.stream, Some(&PluginNotificationStatus::Unsupported));
+    harness.now_ms += 3_600_000;
+    assert!(harness.settle().is_empty());
+
+    // A stream that has not confirmed yet is not read until it does.
+    let mut plugins = AtlasPlugins::new(PluginLimits::default());
+    let mut graph = graph_with(Vec::new());
+    let entry = |status| PluginNotificationSnapshot {
+        interface_id: "bcode.atlas/v1".into(),
+        providers: vec![PluginNotificationProvider {
+            plugin_id: PLUGIN.into(),
+            stream: 9,
+            status,
+            sequence: 0,
+            revision: None,
+            since_sequence: 0,
+            scopes: None,
+        }],
+    };
+    let tasks = |plugins: &AtlasPlugins, graph: &WorldGraph| {
+        plugins.clone().tasks(
+            0,
+            &PluginTaskInput {
+                graph,
+                grouping: &[],
+                visible: &[],
+            },
+        )
+    };
+    plugins.apply_notifications(&entry(PluginNotificationStatus::Starting), &mut graph);
+    assert!(tasks(&plugins, &graph).is_empty());
+    plugins.apply_notifications(&entry(PluginNotificationStatus::Live), &mut graph);
+    assert_eq!(
+        tasks(&plugins, &graph),
+        vec![PluginTask::Describe {
+            plugin: PLUGIN.into()
+        }]
+    );
 }
 
 #[test]
@@ -400,8 +539,8 @@ fn disabling_a_plugin_removes_every_contribution() {
     assert_eq!(harness.graph.plugin_nodes().count(), 1);
     assert_eq!(harness.plugins.decorations(id(1)).len(), 1);
 
+    // Disabling is pushed: no discovery interval passes.
     harness.host.disable(PLUGIN);
-    harness.now_ms += PluginLimits::default().discovery_ms;
     harness.settle();
     assert_eq!(harness.graph.plugin_nodes().count(), 0);
     assert!(harness.plugins.decorations(id(1)).is_empty());
@@ -435,7 +574,7 @@ fn unsupported_versions_and_failures_back_off_without_contributions() {
     };
     let mut harness = Harness::new(provider, Vec::new(), PluginLimits::default());
     let ran = harness.settle();
-    assert_eq!(ran.len(), 2, "discover and one describe, then back off");
+    assert_eq!(ran.len(), 1, "one describe, then back off");
     let (_, status) = harness.plugins.providers().next().unwrap();
     assert!(status.contributions.is_none());
     assert!(status.issue.unwrap().contains("unsupported"));

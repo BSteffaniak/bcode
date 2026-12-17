@@ -4,14 +4,18 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bcode_atlas_models::plugin::{
-    ATLAS_PLUGIN_CONTRACT_VERSION, AtlasContributions, DecorateRequest, DecorateResponse,
-    GroupAssignment, GroupRequest, GroupResponse, ListNodesRequest, NodePage, NodesRevision,
-    OP_DECORATE, OP_DESCRIBE, OP_GROUP, OP_LIST_NODES, OP_NODES_REVISION, PanelDecoration,
-    PluginNode,
+    ATLAS_PLUGIN_CONTRACT_VERSION, ATLAS_PLUGIN_INTERFACE_ID, AtlasContributions, DecorateRequest,
+    DecorateResponse, GroupAssignment, GroupRequest, GroupResponse, ListNodesRequest, NodePage,
+    OP_DECORATE, OP_DESCRIBE, OP_GROUP, OP_LIST_NODES, PanelDecoration, PluginNode,
+};
+use bcode_plugin_models::notification::{
+    PluginNotificationProvider, PluginNotificationSnapshot, PluginNotificationStatus,
 };
 use bcode_session_models::SessionId;
+use futures::StreamExt as _;
+use futures::channel::mpsc;
 
-use super::host::{AtlasPluginHost, PluginCallError};
+use super::host::{AtlasPluginHost, PluginCallError, PluginNotifications};
 
 /// One fake plugin's answers.
 #[derive(Debug, Clone, Default)]
@@ -20,8 +24,10 @@ pub struct FakeProvider {
     pub contributions: AtlasContributions,
     /// Every node, paged in order with a numeric cursor.
     pub nodes: Vec<PluginNode>,
-    /// The node revision.
+    /// The node revision reported with pages.
     pub revision: u64,
+    /// Whether the provider does not push notifications (reported as unsupported).
+    pub silent: bool,
     /// Group segments by grouper and session.
     pub groups: BTreeMap<(String, SessionId), String>,
     /// Decorations by session.
@@ -30,15 +36,79 @@ pub struct FakeProvider {
     pub failing: Vec<String>,
 }
 
+/// One fake provider's notification stream.
+#[derive(Debug, Clone, Copy)]
+struct FakeStream {
+    stream: u64,
+    sequence: u64,
+    /// The sequence last published to subscribers.
+    published: u64,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     providers: BTreeMap<String, FakeProvider>,
+    streams: BTreeMap<String, FakeStream>,
+    /// Scopes changed since the last publication, per plugin; `None` for everything.
+    pending: BTreeMap<String, Option<Vec<String>>>,
+    next_stream: u64,
+    subscribers: Vec<mpsc::UnboundedSender<PluginNotificationSnapshot>>,
     calls: Vec<(String, String)>,
     largest_page: usize,
     largest_batch: usize,
 }
 
-/// An [`AtlasPluginHost`] answering from in-memory [`FakeProvider`]s. Clones share state.
+impl Inner {
+    fn open_stream(&mut self, plugin: &str) {
+        self.next_stream += 1;
+        self.streams.insert(
+            plugin.to_owned(),
+            FakeStream {
+                stream: self.next_stream,
+                sequence: 1,
+                published: 0,
+            },
+        );
+        self.pending.insert(plugin.to_owned(), None);
+    }
+
+    fn snapshot(&mut self) -> PluginNotificationSnapshot {
+        let mut providers = Vec::new();
+        for (plugin, provider) in &self.providers {
+            let Some(stream) = self.streams.get_mut(plugin) else {
+                continue;
+            };
+            let scopes = self.pending.remove(plugin).unwrap_or(Some(Vec::new()));
+            providers.push(PluginNotificationProvider {
+                plugin_id: plugin.clone(),
+                stream: stream.stream,
+                status: if provider.silent {
+                    PluginNotificationStatus::Unsupported
+                } else {
+                    PluginNotificationStatus::Live
+                },
+                sequence: stream.sequence,
+                revision: Some(provider.revision),
+                since_sequence: stream.published,
+                scopes,
+            });
+            stream.published = stream.sequence;
+        }
+        PluginNotificationSnapshot {
+            interface_id: ATLAS_PLUGIN_INTERFACE_ID.to_owned(),
+            providers,
+        }
+    }
+
+    fn publish(&mut self) {
+        let snapshot = self.snapshot();
+        self.subscribers
+            .retain(|subscriber| subscriber.unbounded_send(snapshot.clone()).is_ok());
+    }
+}
+
+/// An [`AtlasPluginHost`] answering from in-memory [`FakeProvider`]s, and pushing provider
+/// changes to its subscribers as the daemon would. Clones share state.
 #[derive(Debug, Clone, Default)]
 pub struct FakePluginHost {
     inner: Arc<Mutex<Inner>>,
@@ -55,17 +125,76 @@ impl FakePluginHost {
         apply(&mut self.inner.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Enable (or replace) a plugin.
+    /// Enable (or replace, as an upgrade would) a plugin under a new notification stream, and
+    /// push the change.
     pub fn enable(&self, plugin: &str, provider: FakeProvider) {
-        self.with(|inner| inner.providers.insert(plugin.to_owned(), provider));
+        self.with(|inner| {
+            inner.providers.insert(plugin.to_owned(), provider);
+            inner.open_stream(plugin);
+            inner.publish();
+        });
     }
 
-    /// Disable a plugin: it is no longer listed and its calls fail.
+    /// Disable a plugin: it is no longer listed, its calls fail, and the change is pushed.
     pub fn disable(&self, plugin: &str) {
-        self.with(|inner| inner.providers.remove(plugin));
+        self.with(|inner| {
+            inner.providers.remove(plugin);
+            inner.streams.remove(plugin);
+            inner.pending.remove(plugin);
+            inner.publish();
+        });
     }
 
-    /// Change a plugin's answers in place.
+    /// Push a notification from `plugin`: `Some(scopes)` names what changed, `None` means
+    /// anything may have changed.
+    pub fn notify(&self, plugin: &str, scopes: Option<&[&str]>) {
+        self.with(|inner| {
+            let Some(stream) = inner.streams.get_mut(plugin) else {
+                return;
+            };
+            stream.sequence += 1;
+            let pending = inner
+                .pending
+                .entry(plugin.to_owned())
+                .or_insert_with(|| Some(Vec::new()));
+            match (pending.as_mut(), scopes) {
+                (Some(pending), Some(scopes)) => {
+                    pending.extend(scopes.iter().map(|scope| (*scope).to_owned()));
+                }
+                _ => *pending = None,
+            }
+            inner.publish();
+        });
+    }
+
+    /// Restart `plugin`'s notification stream under a new identity, as after a provider
+    /// failure, and push the change.
+    pub fn restart_stream(&self, plugin: &str) {
+        self.with(|inner| {
+            if inner.providers.contains_key(plugin) {
+                inner.open_stream(plugin);
+                inner.publish();
+            }
+        });
+    }
+
+    /// End every subscription, as a lost connection would.
+    pub fn end_subscriptions(&self) {
+        self.with(|inner| inner.subscribers.clear());
+    }
+
+    /// Open subscriptions.
+    #[must_use]
+    pub fn subscriptions(&self) -> usize {
+        self.with(|inner| {
+            inner
+                .subscribers
+                .retain(|subscriber| !subscriber.is_closed());
+            inner.subscribers.len()
+        })
+    }
+
+    /// Change a plugin's answers in place, without notifying.
     pub fn update(&self, plugin: &str, change: impl FnOnce(&mut FakeProvider)) {
         self.with(|inner| {
             if let Some(provider) = inner.providers.get_mut(plugin) {
@@ -110,11 +239,6 @@ impl FakePluginHost {
             let version = ATLAS_PLUGIN_CONTRACT_VERSION;
             match operation {
                 OP_DESCRIBE => serde_json::to_vec(&provider.contributions).map_err(malformed),
-                OP_NODES_REVISION => serde_json::to_vec(&NodesRevision {
-                    contract_version: version,
-                    revision: provider.revision,
-                })
-                .map_err(malformed),
                 OP_LIST_NODES => {
                     let request: ListNodesRequest =
                         serde_json::from_slice(payload).map_err(malformed)?;
@@ -180,12 +304,21 @@ impl FakePluginHost {
 }
 
 impl AtlasPluginHost for FakePluginHost {
-    fn providers(
+    fn subscribe(
         &self,
-    ) -> impl std::future::Future<Output = Result<Vec<String>, PluginCallError>> + Send {
-        std::future::ready(Ok(
-            self.with(|inner| inner.providers.keys().cloned().collect())
-        ))
+    ) -> impl std::future::Future<Output = Result<PluginNotifications, PluginCallError>> + Send
+    {
+        let (sender, receiver) = mpsc::unbounded();
+        self.with(|inner| {
+            // A new subscriber starts from a complete snapshot of the current providers.
+            for stream in inner.streams.values_mut() {
+                stream.published = 0;
+            }
+            let snapshot = inner.snapshot();
+            let _ = sender.unbounded_send(snapshot);
+            inner.subscribers.push(sender);
+        });
+        std::future::ready(Ok(receiver.boxed()))
     }
 
     fn call(

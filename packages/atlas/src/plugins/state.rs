@@ -1,4 +1,9 @@
 //! The plugin contribution state machine: what to ask plugins next, and what they answered.
+//!
+//! Providers and their changes are pushed: [`AtlasPlugins::apply_notifications`] takes each
+//! notification snapshot and marks exactly what must be read again. Nothing is re-read on a
+//! timer; the only time-based behaviour is back-off after a failed call and a short settle
+//! interval for scope-driven node re-reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -6,10 +11,14 @@ use std::path::PathBuf;
 use bcode_atlas_models::plugin::{
     ATLAS_PLUGIN_CONTRACT_VERSION, AtlasContributions, DecorateRequest, GroupAssignment,
     GroupRequest, GrouperDeclaration, MAX_NODE_PAGE, MAX_SCOPE_ENTRIES, MAX_SUBJECTS,
-    NodeKindDeclaration, NodeScope, PanelDecoration, PluginNode, SessionSubject, ViewPreset,
-    normalize_segment, qualified_id, split_qualified_id,
+    NodeKindDeclaration, NodeScope, PanelDecoration, PluginNode, SCOPE_CONTRIBUTIONS,
+    SCOPE_DECORATIONS, SCOPE_GROUPS, SCOPE_NODES, SessionSubject, ViewPreset, normalize_segment,
+    qualified_id, split_qualified_id,
 };
 use bcode_atlas_models::{GroupingStrategy, PluginNodeKey};
+use bcode_plugin_models::notification::{
+    PluginNotificationChange, PluginNotificationSnapshot, PluginNotificationStatus,
+};
 use bcode_session_models::{SessionId, SessionSummary};
 
 use crate::graph::WorldGraph;
@@ -26,16 +35,16 @@ pub struct PluginLimits {
     pub max_pages: usize,
     /// Nodes requested per page, at most [`MAX_NODE_PAGE`].
     pub page_size: usize,
-    /// Default interval between node revision checks, in milliseconds.
-    pub refresh_ms: u64,
-    /// Interval between re-listing enabled providers, in milliseconds.
-    pub discovery_ms: u64,
+    /// Shortest interval between node re-reads caused by the plane's scope changing (sessions
+    /// appearing in new directories), in milliseconds. Notifications are never delayed.
+    pub scope_settle_ms: u64,
     /// Sessions per group or decorate request, at most [`MAX_SUBJECTS`].
     pub subject_batch: usize,
-    /// How long a panel decoration stays fresh, in milliseconds.
-    pub decoration_ttl_ms: u64,
-    /// Back-off after a failed call, in milliseconds.
+    /// First back-off after a failed call, in milliseconds; it doubles per consecutive failure
+    /// up to [`Self::max_retry_after_ms`]. Also the wait before resubscribing to notifications.
     pub retry_after_ms: u64,
+    /// Longest back-off after consecutive failures, in milliseconds.
+    pub max_retry_after_ms: u64,
     /// Cached group assignments kept per grouper.
     pub max_group_cache: usize,
     /// Sessions whose decorations are kept.
@@ -48,11 +57,10 @@ impl Default for PluginLimits {
             max_nodes_per_plugin: 256,
             max_pages: 8,
             page_size: MAX_NODE_PAGE,
-            refresh_ms: 5_000,
-            discovery_ms: 30_000,
+            scope_settle_ms: 1_000,
             subject_batch: 64,
-            decoration_ttl_ms: 15_000,
-            retry_after_ms: 5_000,
+            retry_after_ms: 1_000,
+            max_retry_after_ms: 60_000,
             max_group_cache: 8_192,
             max_decorated_sessions: 1_024,
         }
@@ -62,19 +70,10 @@ impl Default for PluginLimits {
 /// One call to make against a plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginTask {
-    /// List enabled Atlas providers.
-    Discover,
     /// Read a provider's contributions.
     Describe {
         /// Provider.
         plugin: String,
-    },
-    /// Check whether a provider's nodes changed.
-    CheckRevision {
-        /// Provider.
-        plugin: String,
-        /// Scope the nodes would be listed for.
-        scope: NodeScope,
     },
     /// Read a provider's nodes, page by page.
     ReadNodes {
@@ -103,7 +102,6 @@ pub enum PluginTask {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum TaskKey {
-    Discover,
     Describe(String),
     Nodes(String),
     Group(String, String),
@@ -113,11 +111,8 @@ enum TaskKey {
 impl PluginTask {
     fn key(&self) -> TaskKey {
         match self {
-            Self::Discover => TaskKey::Discover,
             Self::Describe { plugin } => TaskKey::Describe(plugin.clone()),
-            Self::CheckRevision { plugin, .. } | Self::ReadNodes { plugin, .. } => {
-                TaskKey::Nodes(plugin.clone())
-            }
+            Self::ReadNodes { plugin, .. } => TaskKey::Nodes(plugin.clone()),
             Self::Group {
                 plugin, grouper, ..
             } => TaskKey::Group(plugin.clone(), grouper.clone()),
@@ -125,16 +120,14 @@ impl PluginTask {
         }
     }
 
-    /// The provider this task calls, or `None` for discovery.
+    /// The provider this task calls.
     #[must_use]
-    pub fn plugin(&self) -> Option<&str> {
+    pub fn plugin(&self) -> &str {
         match self {
-            Self::Discover => None,
             Self::Describe { plugin }
-            | Self::CheckRevision { plugin, .. }
             | Self::ReadNodes { plugin, .. }
             | Self::Group { plugin, .. }
-            | Self::Decorate { plugin, .. } => Some(plugin),
+            | Self::Decorate { plugin, .. } => plugin,
         }
     }
 }
@@ -153,12 +146,8 @@ pub struct NodeSet {
 /// What a successful task returned.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PluginOutcome {
-    /// Enabled providers.
-    Discovered(Vec<String>),
     /// A provider's validated contributions.
     Described(Box<AtlasContributions>),
-    /// A provider's node revision.
-    Revision(u64),
     /// A provider's nodes.
     Nodes(NodeSet),
     /// Group assignments.
@@ -184,15 +173,9 @@ pub async fn run_task<H: AtlasPluginHost>(
     limits: PluginLimits,
 ) -> PluginCompletion {
     let result = match &task {
-        PluginTask::Discover => host.providers().await.map(PluginOutcome::Discovered),
         PluginTask::Describe { plugin } => host::describe(host, plugin)
             .await
             .map(|described| PluginOutcome::Described(Box::new(described))),
-        PluginTask::CheckRevision { plugin, scope } => {
-            host::nodes_revision(host, plugin, scope.clone())
-                .await
-                .map(PluginOutcome::Revision)
-        }
         PluginTask::ReadNodes { plugin, scope } => read_nodes(host, plugin, scope, limits)
             .await
             .map(PluginOutcome::Nodes),
@@ -276,22 +259,18 @@ pub struct PluginTaskInput<'a> {
 #[derive(Debug, Clone, Default)]
 struct Provider {
     contributions: Option<AtlasContributions>,
-    revision: Option<u64>,
+    /// The description must be read again; the current one stays in effect until then.
+    describe_due: bool,
     nodes_loaded: bool,
     scope: Option<NodeScope>,
-    checked_at_ms: Option<u64>,
+    read_at_ms: Option<u64>,
+    /// `(stream, sequence)` of the last applied notification entry.
+    applied: Option<(u64, u64)>,
+    status: Option<PluginNotificationStatus>,
     retry_at_ms: u64,
+    failures: u32,
     issue: Option<String>,
     dropped_nodes: usize,
-}
-
-impl Provider {
-    fn refresh_ms(&self, limits: &PluginLimits) -> u64 {
-        self.contributions
-            .as_ref()
-            .and_then(|contributions| contributions.refresh_ms)
-            .unwrap_or(limits.refresh_ms)
-    }
 }
 
 /// A provider's status, for diagnostics.
@@ -299,6 +278,8 @@ impl Provider {
 pub struct ProviderStatus<'a> {
     /// Its contributions, once described.
     pub contributions: Option<&'a AtlasContributions>,
+    /// The state of its notification stream, as last pushed.
+    pub stream: Option<&'a PluginNotificationStatus>,
     /// The last failure, cleared by the next success.
     pub issue: Option<&'a str>,
     /// Nodes dropped from the last refresh for being invalid or over the limit.
@@ -308,19 +289,26 @@ pub struct ProviderStatus<'a> {
 /// Every enabled plugin's Atlas contributions, and the work to keep them current.
 ///
 /// A synchronous state machine in the style of [`crate::coordinator::Coordinator`]:
+/// [`Self::apply_notifications`] takes the pushed provider list and changes,
 /// [`Self::tasks`] says which calls to make (at most one in flight per provider and kind),
 /// [`run_task`] makes one, and [`Self::complete`] applies the answer, writing plugin nodes
-/// into the [`WorldGraph`]. A plugin that is no longer listed as enabled loses every node,
-/// zone assignment and decoration it contributed.
+/// into the [`WorldGraph`]. A plugin that is no longer listed loses every node, zone
+/// assignment and decoration it contributed.
+///
+/// After [`Self::notifications_lost`] (the subscription ended, or its connection was lost) the
+/// current contributions stay in place, and the next snapshot resynchronizes every provider
+/// with a single read of each.
 #[derive(Debug, Clone, Default)]
 pub struct AtlasPlugins {
     limits: PluginLimits,
     providers: BTreeMap<String, Provider>,
-    discovered_at_ms: Option<u64>,
-    discovery_retry_at_ms: u64,
+    resync: bool,
+    subscribed: bool,
     in_flight: BTreeSet<TaskKey>,
     groups: BTreeMap<String, BTreeMap<SessionId, Option<String>>>,
     decorations: BTreeMap<SessionId, BTreeMap<String, PanelDecoration>>,
+    /// When each `(plugin, session)` decoration was read; reads are repeated only after a
+    /// notification invalidates them, and the oldest are evicted beyond the bound.
     decorated_at: BTreeMap<(String, SessionId), u64>,
     revision: u64,
 }
@@ -348,6 +336,12 @@ impl AtlasPlugins {
         self.revision
     }
 
+    /// Whether a notification snapshot was applied since the subscription last ended.
+    #[must_use]
+    pub const fn is_subscribed(&self) -> bool {
+        self.subscribed
+    }
+
     /// Known providers, in ID order.
     pub fn providers(&self) -> impl Iterator<Item = (&str, ProviderStatus<'_>)> {
         self.providers.iter().map(|(plugin, provider)| {
@@ -355,6 +349,7 @@ impl AtlasPlugins {
                 plugin.as_str(),
                 ProviderStatus {
                     contributions: provider.contributions.as_ref(),
+                    stream: provider.status.as_ref(),
                     issue: provider.issue.as_deref(),
                     dropped_nodes: provider.dropped_nodes,
                 },
@@ -418,6 +413,100 @@ impl AtlasPlugins {
         })
     }
 
+    /// Apply one pushed notification snapshot: add newly listed providers, remove unlisted
+    /// ones with everything they contributed, and mark exactly what changed for re-reading.
+    ///
+    /// A provider whose stream is still starting is left alone until it confirms the stream
+    /// (or reports that it cannot push), so its data is read once rather than twice.
+    pub fn apply_notifications(
+        &mut self,
+        snapshot: &PluginNotificationSnapshot,
+        graph: &mut WorldGraph,
+    ) {
+        let resync = std::mem::take(&mut self.resync);
+        self.subscribed = true;
+        let listed: BTreeSet<&str> = snapshot
+            .providers
+            .iter()
+            .map(|provider| provider.plugin_id.as_str())
+            .collect();
+        let gone: Vec<String> = self
+            .providers
+            .keys()
+            .filter(|plugin| !listed.contains(plugin.as_str()))
+            .cloned()
+            .collect();
+        for plugin in gone {
+            self.remove_provider(&plugin, graph);
+        }
+        for entry in &snapshot.providers {
+            if entry.status == PluginNotificationStatus::Starting {
+                continue;
+            }
+            let provider = self.providers.entry(entry.plugin_id.clone()).or_default();
+            if provider.status.as_ref() != Some(&entry.status) {
+                provider.status = Some(entry.status.clone());
+            }
+            let applied = if resync { None } else { provider.applied };
+            provider.applied = Some((entry.stream, entry.sequence));
+            match entry.change_since(applied) {
+                PluginNotificationChange::None => {}
+                PluginNotificationChange::Everything => {
+                    self.invalidate(&entry.plugin_id, None);
+                }
+                PluginNotificationChange::Scopes(scopes) => {
+                    self.invalidate(&entry.plugin_id, Some(&scopes));
+                }
+            }
+        }
+    }
+
+    /// The notification subscription ended (a gap, or a lost connection). Contributions stay
+    /// as they are; the next applied snapshot re-reads every provider once.
+    pub const fn notifications_lost(&mut self) {
+        self.resync = true;
+        self.subscribed = false;
+    }
+
+    /// Mark `scopes` of `plugin` (everything for `None`) to be read again.
+    fn invalidate(&mut self, plugin: &str, scopes: Option<&[String]>) {
+        let known = [
+            SCOPE_CONTRIBUTIONS,
+            SCOPE_NODES,
+            SCOPE_GROUPS,
+            SCOPE_DECORATIONS,
+        ];
+        let everything = scopes.is_none_or(|scopes| {
+            scopes
+                .iter()
+                .any(|scope| scope == SCOPE_CONTRIBUTIONS || !known.contains(&scope.as_str()))
+        });
+        let has = |wanted: &str| {
+            everything || scopes.is_some_and(|scopes| scopes.iter().any(|scope| scope == wanted))
+        };
+        let Some(provider) = self.providers.get_mut(plugin) else {
+            return;
+        };
+        if everything {
+            provider.describe_due = true;
+            // A changed provider deserves a prompt retry of anything that failed before.
+            provider.retry_at_ms = 0;
+        }
+        if has(SCOPE_NODES) {
+            provider.nodes_loaded = false;
+        }
+        if has(SCOPE_GROUPS) {
+            self.groups.retain(|qualified, _| {
+                split_qualified_id(qualified).is_none_or(|(owner, _)| owner != plugin)
+            });
+            self.revision += 1;
+        }
+        if has(SCOPE_DECORATIONS) {
+            // Shown decorations stay until their re-read replaces them.
+            self.decorated_at.retain(|(owner, _), _| owner != plugin);
+        }
+    }
+
     fn start(&mut self, tasks: &mut Vec<PluginTask>, task: PluginTask) {
         if self.in_flight.insert(task.key()) {
             tasks.push(task);
@@ -429,12 +518,6 @@ impl AtlasPlugins {
     pub fn tasks(&mut self, now_ms: u64, input: &PluginTaskInput<'_>) -> Vec<PluginTask> {
         let mut tasks = Vec::new();
         let limits = self.limits;
-        let discovery_due = self
-            .discovered_at_ms
-            .is_none_or(|at| now_ms >= at.saturating_add(limits.discovery_ms));
-        if discovery_due && now_ms >= self.discovery_retry_at_ms {
-            self.start(&mut tasks, PluginTask::Discover);
-        }
         let scope = node_scope(input);
         let plugins: Vec<String> = self.providers.keys().cloned().collect();
         for plugin in plugins {
@@ -442,7 +525,11 @@ impl AtlasPlugins {
             if now_ms < provider.retry_at_ms {
                 continue;
             }
-            let Some(contributions) = &provider.contributions else {
+            let Some(contributions) = provider
+                .contributions
+                .as_ref()
+                .filter(|_| !provider.describe_due)
+            else {
                 self.start(&mut tasks, PluginTask::Describe { plugin });
                 continue;
             };
@@ -453,22 +540,14 @@ impl AtlasPlugins {
                 .map(|grouper| grouper.id.clone())
                 .collect();
             if !contributions.node_kinds.is_empty() {
-                let due = provider
-                    .checked_at_ms
-                    .is_none_or(|at| now_ms >= at.saturating_add(provider.refresh_ms(&limits)));
+                let settled = provider
+                    .read_at_ms
+                    .is_none_or(|at| now_ms >= at.saturating_add(limits.scope_settle_ms));
                 let scope_changed = provider.scope.as_ref() != Some(&scope);
-                if !provider.nodes_loaded || (scope_changed && due) {
+                if !provider.nodes_loaded || (scope_changed && settled) {
                     self.start(
                         &mut tasks,
                         PluginTask::ReadNodes {
-                            plugin: plugin.clone(),
-                            scope: scope.clone(),
-                        },
-                    );
-                } else if due {
-                    self.start(
-                        &mut tasks,
-                        PluginTask::CheckRevision {
                             plugin: plugin.clone(),
                             scope: scope.clone(),
                         },
@@ -497,7 +576,7 @@ impl AtlasPlugins {
                 }
             }
             if decorations {
-                let subjects = self.decoration_subjects(&plugin, now_ms, input);
+                let subjects = self.decoration_subjects(&plugin, input);
                 if !subjects.is_empty() {
                     self.start(&mut tasks, PluginTask::Decorate { plugin, subjects });
                 }
@@ -527,7 +606,6 @@ impl AtlasPlugins {
     fn decoration_subjects(
         &self,
         plugin: &str,
-        now_ms: u64,
         input: &PluginTaskInput<'_>,
     ) -> Vec<SessionSubject> {
         let batch = self
@@ -540,18 +618,14 @@ impl AtlasPlugins {
             .visible
             .iter()
             .filter(|id| seen.insert(**id))
-            .filter(|id| {
-                self.decorated_at
-                    .get(&(plugin.to_owned(), **id))
-                    .is_none_or(|at| now_ms >= at.saturating_add(self.limits.decoration_ttl_ms))
-            })
+            .filter(|id| !self.decorated_at.contains_key(&(plugin.to_owned(), **id)))
             .filter_map(|id| input.graph.session(*id).map(|node| subject(&node.summary)))
             .take(batch)
             .collect()
     }
 
     /// Apply a finished task. Node results are validated against the provider's description,
-    /// bounded, and written into `graph`; plugins no longer enabled are removed from it.
+    /// bounded, and written into `graph`.
     pub fn complete(&mut self, completion: PluginCompletion, now_ms: u64, graph: &mut WorldGraph) {
         let PluginCompletion { task, result } = completion;
         self.in_flight.remove(&task.key());
@@ -562,34 +636,12 @@ impl AtlasPlugins {
                 return;
             }
         };
+        if let Some(provider) = self.providers.get_mut(task.plugin()) {
+            provider.failures = 0;
+        }
         match (task, result) {
-            (PluginTask::Discover, PluginOutcome::Discovered(plugins)) => {
-                self.discovered_at_ms = Some(now_ms);
-                let enabled: BTreeSet<String> = plugins.into_iter().collect();
-                let gone: Vec<String> = self
-                    .providers
-                    .keys()
-                    .filter(|plugin| !enabled.contains(*plugin))
-                    .cloned()
-                    .collect();
-                for plugin in gone {
-                    self.remove_provider(&plugin, graph);
-                }
-                for plugin in enabled {
-                    self.providers.entry(plugin).or_default();
-                }
-            }
             (PluginTask::Describe { plugin }, PluginOutcome::Described(contributions)) => {
                 self.describe(&plugin, *contributions, graph);
-            }
-            (PluginTask::CheckRevision { plugin, .. }, PluginOutcome::Revision(revision)) => {
-                if let Some(provider) = self.providers.get_mut(&plugin) {
-                    provider.checked_at_ms = Some(now_ms);
-                    provider.issue = None;
-                    if provider.revision != Some(revision) {
-                        provider.nodes_loaded = false;
-                    }
-                }
             }
             (PluginTask::ReadNodes { plugin, scope }, PluginOutcome::Nodes(set)) => {
                 self.apply_nodes(&plugin, scope, set, now_ms, graph);
@@ -615,18 +667,15 @@ impl AtlasPlugins {
     }
 
     fn fail(&mut self, task: &PluginTask, error: &PluginCallError, now_ms: u64) {
-        let retry = now_ms.saturating_add(self.limits.retry_after_ms);
-        match task.plugin() {
-            None => self.discovery_retry_at_ms = retry,
-            Some(plugin) => {
-                if let Some(provider) = self.providers.get_mut(plugin) {
-                    provider.retry_at_ms = retry;
-                    provider.issue = Some(error.to_string());
-                    if matches!(task, PluginTask::CheckRevision { .. }) {
-                        provider.checked_at_ms = Some(now_ms);
-                    }
-                }
-            }
+        let limits = self.limits;
+        if let Some(provider) = self.providers.get_mut(task.plugin()) {
+            let backoff = limits
+                .retry_after_ms
+                .saturating_mul(1 << provider.failures.min(16))
+                .min(limits.max_retry_after_ms.max(limits.retry_after_ms));
+            provider.failures = provider.failures.saturating_add(1);
+            provider.retry_at_ms = now_ms.saturating_add(backoff);
+            provider.issue = Some(error.to_string());
         }
     }
 
@@ -642,27 +691,25 @@ impl AtlasPlugins {
         if contributions.node_kinds.is_empty() {
             graph.remove_plugin(plugin);
         }
-        if !contributions.decorations {
+        provider.contributions = Some(contributions);
+        provider.describe_due = false;
+        provider.nodes_loaded = false;
+        provider.issue = None;
+        // A new description invalidates everything read under the previous one.
+        self.groups.retain(|qualified, _| {
+            split_qualified_id(qualified).is_none_or(|(owner, _)| owner != plugin)
+        });
+        self.decorated_at.retain(|(owner, _), _| owner != plugin);
+        if !self
+            .contributions(plugin)
+            .is_some_and(|described| described.decorations)
+        {
             for decorations in self.decorations.values_mut() {
                 decorations.remove(plugin);
             }
             self.decorations
                 .retain(|_, decorations| !decorations.is_empty());
-            self.decorated_at.retain(|(owner, _), _| owner != plugin);
         }
-        let groupers: BTreeSet<String> = contributions
-            .groupers
-            .iter()
-            .map(|grouper| qualified_id(plugin, &grouper.id))
-            .collect();
-        self.groups.retain(|qualified, _| {
-            split_qualified_id(qualified).is_none_or(|(owner, _)| owner != plugin)
-                || groupers.contains(qualified)
-        });
-        provider.contributions = Some(contributions);
-        provider.nodes_loaded = false;
-        provider.revision = None;
-        provider.issue = None;
         self.revision += 1;
     }
 
@@ -695,10 +742,11 @@ impl AtlasPlugins {
             }
         }
         graph.replace_plugin_nodes(plugin, accepted);
-        provider.revision = set.revision;
+        // Pages read at different revisions raced a change; that change's notification
+        // triggers the next read.
         provider.nodes_loaded = true;
         provider.scope = Some(scope);
-        provider.checked_at_ms = Some(now_ms);
+        provider.read_at_ms = Some(now_ms);
         provider.dropped_nodes = dropped;
         provider.issue = None;
     }
@@ -784,12 +832,12 @@ impl AtlasPlugins {
         if excess == 0 {
             return;
         }
-        let mut oldest: BTreeMap<SessionId, u64> = BTreeMap::new();
+        let mut latest: BTreeMap<SessionId, u64> = BTreeMap::new();
         for ((_, session), at) in &self.decorated_at {
-            let entry = oldest.entry(*session).or_insert(*at);
+            let entry = latest.entry(*session).or_insert(*at);
             *entry = (*entry).max(*at);
         }
-        let mut by_age: Vec<(u64, SessionId)> = oldest
+        let mut by_age: Vec<(u64, SessionId)> = latest
             .into_iter()
             .map(|(session, at)| (at, session))
             .collect();
@@ -817,7 +865,6 @@ impl AtlasPlugins {
             .retain(|_, decorations| !decorations.is_empty());
         self.decorated_at.retain(|(owner, _), _| owner != plugin);
         self.in_flight.retain(|key| match key {
-            TaskKey::Discover => true,
             TaskKey::Describe(owner)
             | TaskKey::Nodes(owner)
             | TaskKey::Group(owner, _)

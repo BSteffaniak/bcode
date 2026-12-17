@@ -5,9 +5,10 @@ use std::future::Future;
 use bcode_atlas_models::plugin::{
     ATLAS_PLUGIN_CONTRACT_VERSION, AtlasContributions, DecorateRequest, DecorateResponse,
     DescribeRequest, GroupRequest, GroupResponse, ListNodesRequest, NodePage, NodeScope,
-    NodesRevision, NodesRevisionRequest, OP_DECORATE, OP_DESCRIBE, OP_GROUP, OP_LIST_NODES,
-    OP_NODES_REVISION, supported_version,
+    OP_DECORATE, OP_DESCRIBE, OP_GROUP, OP_LIST_NODES, supported_version,
 };
+use bcode_plugin_models::notification::PluginNotificationSnapshot;
+use futures::stream::BoxStream;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -38,15 +39,24 @@ pub enum PluginCallError {
     UnsupportedVersion(u32),
 }
 
+/// Pushed notification snapshots of the Atlas interface's providers. The stream ends when the
+/// subscription ends or its connection is lost; subscribe again to resynchronize.
+pub type PluginNotifications = BoxStream<'static, PluginNotificationSnapshot>;
+
 /// Routes Atlas plugin calls to enabled plugins.
 ///
-/// Implementations list only enabled plugins that declare
-/// [`bcode_atlas_models::plugin::ATLAS_PLUGIN_INTERFACE_ID`], and invoke that interface through
-/// the host's ordinary plugin service invocation. [`crate::plugins::ClientPluginHost`] (feature
-/// `client`) uses the daemon; tests use [`crate::plugins::FakePluginHost`].
+/// Implementations push the enabled plugins that declare
+/// [`bcode_atlas_models::plugin::ATLAS_PLUGIN_INTERFACE_ID`], with their change notifications,
+/// and invoke that interface through the host's ordinary plugin service invocation.
+/// [`crate::plugins::ClientPluginHost`] (feature `client`) uses the daemon; tests use
+/// [`crate::plugins::FakePluginHost`].
 pub trait AtlasPluginHost: Send + Sync + 'static {
-    /// Enabled plugins offering the Atlas interface, in a stable order.
-    fn providers(&self) -> impl Future<Output = Result<Vec<String>, PluginCallError>> + Send;
+    /// Subscribe to the providers and their change notifications (see
+    /// [`bcode_plugin_models::notification`]). Every item is a complete replacement listing
+    /// every enabled provider.
+    fn subscribe(
+        &self,
+    ) -> impl Future<Output = Result<PluginNotifications, PluginCallError>> + Send;
 
     /// Invoke `operation` of `plugin`'s Atlas service with a JSON payload, returning the
     /// JSON response payload.
@@ -129,30 +139,6 @@ pub async fn list_nodes<H: AtlasPluginHost>(
     .await?;
     check_version(page.contract_version)?;
     Ok(page)
-}
-
-/// Read `plugin`'s current node revision.
-///
-/// # Errors
-///
-/// Returns an error when the call fails or the response is malformed or unsupported.
-pub async fn nodes_revision<H: AtlasPluginHost>(
-    host: &H,
-    plugin: &str,
-    scope: NodeScope,
-) -> Result<u64, PluginCallError> {
-    let revision: NodesRevision = call_typed(
-        host,
-        plugin,
-        OP_NODES_REVISION,
-        &NodesRevisionRequest {
-            contract_version: ATLAS_PLUGIN_CONTRACT_VERSION,
-            scope,
-        },
-    )
-    .await?;
-    check_version(revision.contract_version)?;
-    Ok(revision.revision)
 }
 
 /// Assign sessions to zone segments with one of `plugin`'s groupers.

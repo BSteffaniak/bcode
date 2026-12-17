@@ -5,6 +5,7 @@
 //! Git worktree tool plugin for Bcode.
 
 mod atlas;
+mod atlas_watch;
 #[cfg(feature = "tui")]
 mod cli;
 #[cfg(feature = "tui")]
@@ -34,8 +35,13 @@ const WORKTREE_CREATE_SCHEMA: &str = "bcode.worktree.create_result";
 const WORKTREE_REMOVE_SCHEMA: &str = "bcode.worktree.remove_result";
 
 /// worktree plugin.
+///
+/// Runs concurrently: the Atlas notification watch stays open for as long as the host consumes
+/// it, which an exclusively executed plugin could not serve beside its other calls.
 #[derive(Default)]
-pub struct WorktreePlugin;
+pub struct WorktreePlugin {
+    atlas: atlas_watch::AtlasWatch,
+}
 
 impl RustPlugin for WorktreePlugin {
     fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
@@ -43,6 +49,20 @@ impl RustPlugin for WorktreePlugin {
     }
 
     fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
+        self.register_commands_concurrent(registrar)
+    }
+
+    fn deactivate(&mut self) -> Result<(), PluginError> {
+        self.deactivate_concurrent()
+    }
+
+    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
+        self.invoke_service_concurrent(context)
+    }
+}
+
+impl ConcurrentRustPlugin for WorktreePlugin {
+    fn register_commands_concurrent(&self, registrar: CommandRegistrar) -> Result<(), PluginError> {
         for command in worktree_command_contributions() {
             registrar
                 .register(&command)
@@ -51,14 +71,19 @@ impl RustPlugin for WorktreePlugin {
         Ok(())
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
+    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
+        self.atlas.stop();
+        Ok(())
+    }
+
+    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
             _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(&context),
             _ if command_service::is_command_request(&context.request) => {
                 invoke_command_service(&context.request)
             }
             _ if atlas::is_atlas_request(&context.request) => {
-                atlas::invoke_atlas_service(&context.request)
+                atlas::invoke_atlas_service(&self.atlas, &context)
             }
             _ => ServiceResponse::error(
                 "unsupported_interface",
@@ -582,7 +607,7 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 }
 
 // Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(serial WorktreePlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::define_plugin!(concurrent WorktreePlugin, include_str!("../bcode-plugin.toml"));
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
@@ -873,7 +898,7 @@ mod tests {
             registry.register(contribution);
         }
 
-        let mut plugin = WorktreePlugin;
+        let mut plugin = WorktreePlugin::default();
         let mut registry = bcode_command::CommandRegistry::new();
         plugin
             .register_commands(CommandRegistrar::new(

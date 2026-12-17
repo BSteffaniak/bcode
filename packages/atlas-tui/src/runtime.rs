@@ -341,9 +341,11 @@ impl ClientHost {
         }
     }
 
-    /// Report to `handle` from now on, and start the data driver.
+    /// Report to `handle` from now on, and start the data driver and the plugin
+    /// notification subscription.
     pub fn attach(&self, handle: RuntimeHandle<Message>) {
         let _ = self.inner.handle.set(handle.clone());
+        self.subscribe_plugins(handle.clone());
         let (sender, mut receiver) = mpsc::unbounded_channel::<Vec<Command>>();
         let _ = self.inner.driver.set(sender);
         let client = self.inner.client.clone();
@@ -379,6 +381,44 @@ impl ClientHost {
                         }
                     }
                 }
+            }
+        }));
+    }
+
+    /// Keep one plugin notification subscription open: forward every pushed snapshot, report
+    /// each loss once, and subscribe again after the retry interval. Plugins are never polled.
+    fn subscribe_plugins(&self, handle: RuntimeHandle<Message>) {
+        let client = self.inner.client.clone();
+        let tasks = self.inner.tasks.clone();
+        drop(self.inner.tasks.spawn(async move {
+            use bcode_atlas::plugins::AtlasPluginHost as _;
+            use futures::StreamExt as _;
+            let host = ClientPluginHost::new(client.clone());
+            let retry = Duration::from_millis(PluginLimits::default().retry_after_ms);
+            let mut subscribed = false;
+            loop {
+                if dormant(&client) {
+                    client.daemon_live().await;
+                }
+                if let Ok(mut snapshots) = host.subscribe().await {
+                    while let Some(snapshot) = snapshots.next().await {
+                        subscribed = true;
+                        let message = AppMessage::PluginNotifications(Box::new(snapshot));
+                        if !deliver(&tasks, &handle, Message::App(message)) {
+                            return;
+                        }
+                    }
+                }
+                if std::mem::take(&mut subscribed)
+                    && !deliver(
+                        &tasks,
+                        &handle,
+                        Message::App(AppMessage::PluginNotificationsLost),
+                    )
+                {
+                    return;
+                }
+                tokio::time::sleep(retry).await;
             }
         }));
     }

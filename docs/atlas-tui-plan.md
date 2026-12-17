@@ -425,14 +425,14 @@ for the plugin side.
 
 * **Declaration.** A plugin declares the `bcode.atlas/v1` service in its manifest.
   Its `describe` operation returns the typed `AtlasContributions`: node kinds,
-  groupers, view presets, whether it decorates panels, and a refresh interval.
-  Every request and response carries `contract_version`; responses outside the
-  supported range are rejected and the provider backs off.
+  groupers, view presets and whether it decorates panels. Every request and
+  response carries `contract_version` (currently 2; version 1 providers are still
+  accepted); responses outside the supported range are rejected and the provider
+  backs off.
 * **Node providers.** `list_nodes` returns bounded pages (at most 64 nodes, an
   opaque cursor and the revision they were read at) for a `NodeScope` listing the
-  working directories of top-level sessions and the visible sessions.
-  `nodes_revision` is the cheap change check: pages are re-read only when it moves
-  or the scope changes. A node's parent is a zone (grouped like a session with the
+  working directories of top-level sessions and the visible sessions. Pages are
+  re-read only when the provider pushes a change or the scope changes. A node's parent is a zone (grouped like a session with the
   same working directory and creation time), a session panel, or another node of
   the same plugin. Its presentation reuses the serialized visual vocabulary:
   a title, a status badge whose semantic role colours the node, badges, and a
@@ -444,25 +444,43 @@ for the plugin side.
   caches them behind `PluginGrouper`, so layout stays synchronous. A session whose
   segment is not known yet stays ungrouped at that level.
 * **Panel decorations.** `decorate` returns badges and a status line for visible
-  sessions, refreshed after a TTL and bounded in number of sessions kept.
+  sessions, read once per session and again only after the provider pushes a
+  `decorations` change; the number of sessions kept is bounded.
+* **Change notifications.** Nothing is polled. A provider pushes changes through
+  the generic plugin notification channel
+  ([Plugin change notifications](plugins.md#plugin-change-notifications)), naming
+  the scopes that changed: `contributions` (describe again), `nodes`, `groups` or
+  `decorations`. Unknown scopes and unscoped notifications re-read everything of
+  that provider. A provider that cannot push is read once, and again only on a
+  resynchronization.
 * **View presets.** Named `ViewSettings` a renderer can offer when creating a view.
 
 ### Host plumbing
 
-`AtlasPlugins` is a synchronous state machine like the coordinator: `tasks`
-returns at most one call in flight per provider and kind, `run_task` performs it
-through an `AtlasPluginHost` (`ClientPluginHost` lists enabled plugins with
-`plugin_services` and invokes them with `invoke_plugin_service`; `FakePluginHost`
-serves tests), and `complete` applies the answer. Nodes are normalized and
+`AtlasPlugins` is a synchronous state machine like the coordinator. The driver
+keeps one notification subscription open (`AtlasPluginHost::subscribe`) and passes
+every snapshot to `apply_notifications`: the snapshot lists every enabled provider,
+so additions and removals are pushed too, and each provider entry says exactly
+what changed since the previous one. `tasks` returns at most one call in flight per
+provider and kind, `run_task` performs it through an `AtlasPluginHost`
+(`ClientPluginHost` subscribes on a multiplexed subscription connection and invokes
+providers with `invoke_plugin_service`; `FakePluginHost` serves tests), and
+`complete` applies the answer. When the subscription ends (a gap, a daemon restart
+or a lost connection) the driver calls `notifications_lost` and subscribes again
+after `PluginLimits::retry_after_ms`; contributions stay in place meanwhile, and the
+first new snapshot re-reads each provider exactly once. A provider whose stream
+restarted is re-read the same way. Within one daemon the plugin set is fixed, so
+enabling, disabling or upgrading a plugin arrives as a daemon replacement and its
+resynchronization re-describes every provider. Nodes are normalized and
 validated against the provider's declared kinds, de-duplicated and capped
 (`PluginLimits::max_nodes_per_plugin`, 256 by default), then replace that
 plugin's nodes in `WorldGraph`. Layout places zone-parented nodes among the
 zone's members (at `LayoutConfig::plugin_node_size`), and nests session- and
 node-parented ones in the parent panel's child region. The planner gives plugin
 nodes bands and draws them from the catalog tier without spending data budgets.
-When a plugin is no longer listed as enabled, the next discovery removes its
-nodes, zone assignments and decorations; failures keep the last good data and
-back off.
+When a plugin is no longer listed in a snapshot, its nodes, zone assignments and
+decorations are removed at once; failures keep the last good data and back off
+(doubling from `retry_after_ms` up to `max_retry_after_ms`).
 
 ### Rendering plugin contributions
 

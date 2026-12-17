@@ -14,6 +14,7 @@ version     = { workspace = true }
 bcode_atlas_models   = { workspace = true }
 bcode_client         = { workspace = true, optional = true }
 bcode_config_layers  = { workspace = true }
+bcode_plugin_models  = { workspace = true }
 bcode_session_models = { workspace = true }
 bmux_arrange         = { workspace = true }
 futures              = { workspace = true, features = ["std"] }

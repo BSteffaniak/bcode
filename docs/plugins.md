@@ -235,12 +235,15 @@ name         = "Worktree Atlas Contributions"
 The service answers JSON operations typed in `bcode_atlas_models::plugin`:
 
 * `describe` returns `AtlasContributions`: node kinds, groupers, view presets,
-  whether the plugin decorates session panels, and its refresh interval.
-* `list_nodes` and `nodes_revision` page the plugin's nodes for a scope (the
-  working directories and sessions on the plane) and report a revision that
-  changes when they do.
+  and whether the plugin decorates session panels.
+* `list_nodes` pages the plugin's nodes for a scope (the working directories and
+  sessions on the plane), with the revision each page was read at.
 * `group` assigns sessions to zone segments for a declared grouper.
 * `decorate` returns badges and a status line for session panels.
+* `bcode.watch_notifications` (optional) pushes changes through the
+  [notification channel](#plugin-change-notifications) with the scopes
+  `contributions`, `nodes`, `groups` and `decorations`. Atlas never polls: a
+  provider without it is read once per resynchronization.
 
 Contributions are display data only, bounded by the limits in the contract, and
 validated by the host; invalid entries are dropped and counted. Node presentation
@@ -248,7 +251,44 @@ reuses the serialized visual vocabulary (semantic roles, summary, target,
 sections), so every renderer has a generic fallback; a node kind may name one of
 the plugin's visual adapters for a richer terminal body. Disabling a plugin
 removes all of its contributions; Atlas needs none of them to work. The worktree
-plugin is the bundled example.
+plugin is the bundled example: it watches the listed repositories' Git metadata
+(`HEAD`, `packed-refs`, `refs/heads/` and `worktrees/`, at most 16 repositories and
+256 paths) and pushes a `nodes` change when a worktree is added, removed or moves.
+
+## Plugin change notifications
+
+Any plugin service interface can push "my data changed" events instead of being
+polled. The contract is `bcode_plugin_models::notification`; the plugin side is
+`bcode_plugin_sdk::notifications::NotificationFeed`.
+
+* **Plugin to daemon.** The daemon opens one long-lived invocation of the
+  reserved `bcode.watch_notifications` operation on each provider of an interface
+  a client subscribes to. The provider emits `PluginNotification { revision,
+  scopes }` events: one when the watch starts, then one per change. `revision` is
+  the provider's opaque data revision; `scopes` names what changed in the
+  interface's own vocabulary (at most 64), and `None` means anything. A plugin
+  keeps a `NotificationFeed`, calls `notify(scopes)` from wherever it learns of a
+  change, and answers the operation with `feed.serve(&context)`, which coalesces
+  bursts and waits on the invocation's event credit, so a slow consumer never
+  makes it queue. Serving plugins must be concurrent (`ConcurrentRustPlugin`):
+  the watch holds one of the plugin's declared concurrency slots for its
+  lifetime. Streams use their own runtime lane (at most 32 across plugins), so
+  they never take capacity from tool, model or query work, and deactivating the
+  runtime cancels them before plugins deactivate. A provider that answers the
+  operation with `unsupported_operation` (or runs exclusively) is reported as
+  unsupported and is not retried.
+* **Daemon to client.** A multiplexed subscription connection subscribes with
+  `SessionSubscriptionTarget::PluginNotifications { interface_id }` under the
+  `plugins` budget (see [Atlas daemon contracts](atlas-daemon-contracts.md#plugin-notifications)).
+  Each delivery is a complete `PluginNotificationSnapshot` listing every loaded
+  provider of the interface with its stream status, a host-assigned stream
+  identity and a contiguous notification sequence. The last subscriber leaving
+  stops the providers' streams.
+* **Consumers.** `PluginNotificationProvider::change_since` turns an entry into
+  what to re-read: nothing, the named scopes, or everything (a new provider, a
+  restarted stream, a skipped delivery, or unscoped changes). After a lost
+  connection, subscribe again and resynchronize once from the first snapshot;
+  snapshots are state transfer, not a durable resume protocol.
 
 ## Presentation
 

@@ -30,6 +30,7 @@ use bcode_atlas_models::{
     ChildPlacementPolicy, DataTier, DetailBand, FrameId as AtlasFrame, NodeId, PinnedPlacement,
     Point as ModelPoint, Rect as ModelRect, Size as ModelSize,
 };
+use bcode_plugin_models::notification::PluginNotificationSnapshot;
 use bcode_session_models::{SessionId, SessionSummary};
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::component::{Component, Constraints, LayoutCx};
@@ -100,6 +101,10 @@ pub enum AppMessage {
     Completion(Box<Completion>),
     /// A plugin task completed.
     Plugin(Box<PluginCompletion>),
+    /// Plugin providers and their changes, pushed by the daemon.
+    PluginNotifications(Box<PluginNotificationSnapshot>),
+    /// The plugin notification subscription ended; the next snapshot resynchronizes.
+    PluginNotificationsLost,
 }
 
 /// What handling an input or message asks of the runtime.
@@ -2069,6 +2074,16 @@ impl<H: Host> Atlas<H> {
                 self.world
                     .plugins
                     .complete(*completion, now_ms, &mut self.world.graph);
+                Outcome::REDRAW
+            }
+            AppMessage::PluginNotifications(snapshot) => {
+                self.world
+                    .plugins
+                    .apply_notifications(&snapshot, &mut self.world.graph);
+                Outcome::REDRAW
+            }
+            AppMessage::PluginNotificationsLost => {
+                self.world.plugins.notifications_lost();
                 Outcome::REDRAW
             }
         }
