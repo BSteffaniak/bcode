@@ -16,6 +16,8 @@ mod harness_manager;
 pub(crate) mod harness_operation;
 #[path = "harness_prepare.rs"]
 mod harness_prepare;
+#[path = "db_recorded_activity.rs"]
+mod recorded_activity;
 use external_backend::{project_external_backend, validate_external_backend_append};
 
 use std::{
@@ -2236,15 +2238,21 @@ impl SessionDb {
     }
 
     async fn latest_event_sequence(&self, event_type: &str) -> SessionDbResult<Option<u64>> {
-        let locator = self
-            .db
+        Self::latest_sequence_in(&**self.db, event_type).await
+    }
+
+    async fn latest_sequence_in(
+        db: &dyn Database,
+        event_type: &str,
+    ) -> SessionDbResult<Option<u64>> {
+        let locator = db
             .select("events")
             .project_as(
                 switchy::database::query::max(switchy::database::query::identifier("event_seq")),
                 "event_seq",
             )
             .where_eq("event_type", event_type)
-            .execute_first(&**self.db)
+            .execute_first(db)
             .await?
             .ok_or_else(|| SessionDbError::InvalidRow {
                 column: "event_seq".into(),
@@ -7328,6 +7336,7 @@ async fn project_event(
     if update_state {
         update_session_state(db, event).await?;
     }
+    recorded_activity::project(db, event).await?;
     crate::milestone::project(db, event).await?;
     crate::db_managed_tool::project(db, event).await?;
     project_native_harness_usage(db, event).await?;
