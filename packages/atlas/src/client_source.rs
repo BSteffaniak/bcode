@@ -1,10 +1,8 @@
-//! The data source over the daemon client's current APIs.
+//! The data source over the daemon client.
 //!
-//! Every call maps onto an existing bounded, non-mutating client operation. Optional
-//! contracts the daemon does not offer yet (glance batches, catalog deltas, subtree probes and
-//! budget negotiation) use the trait's fallbacks, and the advertised
-//! [`SourceCapabilities::CURRENT_DAEMON`] limits keep the coordinator within today's admission
-//! budgets.
+//! Every call maps onto a bounded, non-mutating client operation, including the glance batch
+//! and catalog deltas described in `docs/atlas-daemon-contracts.md`. Contracts not wired here
+//! use the trait's fallbacks.
 
 use bcode_client::{BcodeClient, ClientError, SessionCatalogWatcher, SessionWatcher};
 use bcode_session_models::{
@@ -15,7 +13,9 @@ use bcode_session_models::{
     SessionMilestonePage, SessionMilestoneQuery,
 };
 
-use crate::source::{AtlasDataSource, CatalogChange, SourceCapabilities, SourceError};
+use crate::source::{
+    AtlasDataSource, CatalogChange, SessionGlance, SourceCapabilities, SourceError,
+};
 
 fn client_error(error: &ClientError) -> SourceError {
     SourceError::failed("client", error.to_string())
@@ -41,7 +41,11 @@ impl ClientDataSource {
     pub const fn new(client: BcodeClient) -> Self {
         Self {
             client,
-            capabilities: SourceCapabilities::CURRENT_DAEMON,
+            capabilities: SourceCapabilities {
+                glance_batch: Some(bcode_session_models::MAX_SESSION_GLANCE_BATCH),
+                catalog_deltas: true,
+                ..SourceCapabilities::CURRENT_DAEMON
+            },
         }
     }
 
@@ -87,16 +91,37 @@ impl AtlasDataSource for ClientDataSource {
         &self,
         mut watch: Self::CatalogWatch,
     ) -> (Self::CatalogWatch, Result<CatalogChange, SourceError>) {
+        // Deltas are conservative: a named session may have been removed, which a re-read of
+        // that session reveals, so removals are not reported separately.
         let result = watch
-            .next_revision()
+            .next_change()
             .await
-            .map(|revision| CatalogChange {
-                revision,
-                changed: None,
+            .map(|change| CatalogChange {
+                revision: change.revision,
+                changed: change.changed,
                 removed: Vec::new(),
             })
             .map_err(|error| client_error(&error));
         (watch, result)
+    }
+
+    async fn glance_batch(
+        &self,
+        sessions: Vec<SessionId>,
+    ) -> Result<Vec<SessionGlance>, SourceError> {
+        let batch = self
+            .client
+            .session_glance(sessions)
+            .await
+            .map_err(|error| client_error(&error))?;
+        let observed_at_ms = batch.observed_at_ms;
+        // Failed entries are omitted so the caller keeps its best cached tier for them.
+        Ok(batch
+            .entries
+            .into_iter()
+            .filter_map(|entry| entry.glance.ok())
+            .map(|glance| glance_from_daemon(glance, observed_at_ms))
+            .collect())
     }
 
     async fn query_children(
@@ -167,5 +192,36 @@ impl AtlasDataSource for ClientDataSource {
             .watch_session_projection_window(session_id, request)
             .await
             .map_err(|error| client_error(&error))
+    }
+}
+
+/// Map a daemon glance onto Atlas's card-band data.
+fn glance_from_daemon(
+    glance: bcode_session_models::SessionGlance,
+    observed_at_ms: u64,
+) -> SessionGlance {
+    let usage = glance.usage.as_ref();
+    #[allow(clippy::cast_precision_loss)]
+    let cost_usd = usage
+        .and_then(|usage| usage.totals_micros.get("USD"))
+        .map(|micros| *micros as f64 / 1_000_000.0);
+    SessionGlance {
+        session_id: glance.session_id,
+        current_operation: glance
+            .activity
+            .evidence
+            .as_ref()
+            .and_then(|evidence| evidence.current_operation.clone()),
+        states: glance.activity.states,
+        model: glance
+            .model
+            .map(|model| model.display_name.unwrap_or(model.model_id)),
+        tokens: usage.map(|usage| usage.cumulative_metered_tokens),
+        cost_usd,
+        last_result_preview: glance.preview.map(|preview| preview.text),
+        // A count past the probed window is only a lower bound, so it is not reported.
+        child_count: (!glance.children.more).then_some(u64::from(glance.children.observed)),
+        pending_interactions: Some(glance.pending_interactions),
+        observed_at_ms,
     }
 }
