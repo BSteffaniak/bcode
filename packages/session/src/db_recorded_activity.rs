@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     path::Path,
 };
 
@@ -10,7 +11,11 @@ use bcode_session_models::{
     ModelTurnOutcome, SessionActivityState, SessionEvent, SessionEventKind, SessionId,
 };
 use serde::{Deserialize, Serialize};
-use switchy::database::{Database, query::FilterableQuery as _};
+use switchy::database::{
+    Database,
+    query::{FilterableQuery as _, SortDirection},
+};
+use tokio::task::JoinSet;
 
 use super::{
     SessionDb, SessionDbError, SessionDbResult, validate_all_projection_checkpoints_at_tail,
@@ -27,6 +32,7 @@ use crate::{
 
 const SNAPSHOT: &str = "native_turn_outcome_v1";
 const VERSION: i64 = 1;
+const MAX_OPEN_STORES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,6 +64,8 @@ pub(super) async fn project(db: &dyn Database, event: &SessionEvent) -> SessionD
         SessionEventKind::SessionCreated { .. } => Outcome::NeverStarted,
         SessionEventKind::ModelTurnStarted { .. }
         | SessionEventKind::UserMessage { .. }
+        | SessionEventKind::ModelTurnCancelRequested { .. }
+        | SessionEventKind::ExternalSubmissionAccepted { .. }
         | SessionEventKind::SubmissionActivated { .. } => Outcome::Pending,
         SessionEventKind::ModelTurnFinished { outcome, .. } => Outcome::Finished(*outcome),
         _ => return Ok(()),
@@ -82,19 +90,46 @@ impl SessionManager {
         &self,
         ids: &[SessionId],
     ) -> BTreeMap<SessionId, SessionActivityState> {
-        let mut result = BTreeMap::new();
         let Some(root) = self.session_store_root() else {
-            return result;
+            return BTreeMap::new();
         };
-        for id in ids.iter().copied().collect::<BTreeSet<_>>() {
-            if let Ok(Some(state)) =
-                crate::db_connection::without_open_retries(observe(&root, id)).await
-            {
-                result.insert(id, state);
+        observe_batch(ids, |id| {
+            let root = root.clone();
+            async move {
+                crate::db_connection::without_open_retries(observe(&root, id))
+                    .await
+                    .ok()
+                    .flatten()
             }
-        }
-        result
+        })
+        .await
     }
+}
+
+// Refill as each store finishes. Dropping the batch aborts outstanding observations.
+async fn observe_batch<F>(
+    ids: &[SessionId],
+    observe_one: impl Fn(SessionId) -> F,
+) -> BTreeMap<SessionId, SessionActivityState>
+where
+    F: Future<Output = Option<SessionActivityState>> + Send + 'static,
+{
+    let mut result = BTreeMap::new();
+    let mut ids = ids.iter().copied().collect::<BTreeSet<_>>().into_iter();
+    let mut tasks = JoinSet::new();
+    loop {
+        for id in ids.by_ref().take(MAX_OPEN_STORES - tasks.len()) {
+            let observation = observe_one(id);
+            tasks.spawn(async move { (id, observation.await) });
+        }
+        let Some(completed) = tasks.join_next().await else {
+            break;
+        };
+        if let Ok((id, Some(state))) = completed {
+            result.insert(id, state);
+        }
+    }
+    result
 }
 
 async fn observe(root: &Path, id: SessionId) -> SessionDbResult<Option<SessionActivityState>> {
@@ -128,20 +163,17 @@ async fn pending(db: &dyn Database) -> SessionDbResult<bool> {
     {
         return Ok(true);
     }
-    for status in ["queued", "running", "cancelling", "suspended"] {
-        if db
-            .select("runtime_work")
-            .columns(&["status"])
-            .where_eq("status", status)
-            .limit(1)
-            .execute_first(db)
-            .await?
-            .is_some()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(db
+        .select("runtime_work")
+        .columns(&["status"])
+        .where_in(
+            "status",
+            vec!["queued", "running", "cancelling", "suspended"],
+        )
+        .limit(1)
+        .execute_first(db)
+        .await?
+        .is_some())
 }
 
 fn invalid() -> SessionDbError {
@@ -187,42 +219,103 @@ async fn checkpoint(db: &dyn Database) -> SessionDbResult<Option<(u64, Outcome)>
     )))
 }
 
+// Do not silently fall back to history scans on a damaged store.
+async fn require_indexes(db: &dyn Database) -> SessionDbResult<()> {
+    let names = vec![
+        "idx_events_event_type",
+        "idx_submissions_pending",
+        "idx_runtime_work_status",
+    ];
+    let expected = names.len();
+    let indexes = db
+        .select("sqlite_master")
+        .columns(&["name"])
+        .where_eq("type", "index")
+        .where_in("name", names)
+        .execute(db)
+        .await?;
+    if indexes.len() != expected {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+// event_seq is the integer primary key, hence the tie-breaker in idx_events_event_type.
+async fn latest(db: &dyn Database, kind: &str) -> SessionDbResult<Option<u64>> {
+    db.select("events")
+        .columns(&["event_seq"])
+        .where_eq("event_type", kind)
+        .sort("event_seq", SortDirection::Desc)
+        .limit(1)
+        .execute_first(db)
+        .await?
+        .map(|row| required_non_negative_u64(&row, "event_seq"))
+        .transpose()
+}
+
+async fn newer_edge(db: &dyn Database, edge: u64, tail: u64) -> SessionDbResult<bool> {
+    if edge == tail {
+        return Ok(false);
+    }
+    let mut kinds = vec![
+        "model_turn_started",
+        "model_turn_finished",
+        "user_message",
+        "submission_activated",
+        "model_turn_cancel_requested",
+        "external_submission_accepted",
+    ];
+    if edge == 0 {
+        kinds.push("submission_accepted");
+    }
+    Ok(db
+        .select("events")
+        .columns(&["event_seq"])
+        .where_in("event_type", kinds)
+        .where_gt("event_seq", seq_to_value(edge))
+        .limit(1)
+        .execute_first(db)
+        .await?
+        .is_some())
+}
+
 async fn read(db: &dyn Database, id: SessionId) -> SessionDbResult<Option<SessionActivityState>> {
     validate_storage_writer_contract(db).await?;
     crate::db_storage_features::validate_storage_feature_access(db, false).await?;
     let tail = last_sequence(db).await?.ok_or_else(invalid)?;
     validate_all_projection_checkpoints_at_tail(db, Some(tail)).await?;
-    if pending(db).await? {
-        return Ok(None);
-    }
     let saved = checkpoint(db).await?;
-    let finish = SessionDb::latest_sequence_in(db, "model_turn_finished").await?;
-    if let Some((sequence, Outcome::Pending)) = saved
-        && Some(sequence) > finish
-    {
-        return Ok(None);
-    }
-    let start = SessionDb::latest_sequence_in(db, "model_turn_started").await?;
-    if start > finish {
-        return Ok(None);
-    }
-    for kind in [
-        "user_message",
-        "submission_activated",
-        "model_turn_cancel_requested",
-        "external_submission_accepted",
-    ] {
-        if SessionDb::latest_sequence_in(db, kind).await? > finish {
+    if let Some((seq, value)) = saved {
+        if seq > tail || (seq == 0) != (value == Outcome::NeverStarted) {
+            return Err(invalid());
+        }
+        if seq == tail && value == Outcome::Pending {
             return Ok(None);
         }
     }
-    if finish.is_none()
-        && SessionDb::latest_sequence_in(db, "submission_accepted")
-            .await?
-            .is_some()
-    {
+    require_indexes(db).await?;
+    if pending(db).await? {
         return Ok(None);
     }
+    // A current checkpoint locates the terminal directly. Metadata-only suffixes need
+    // one existence probe; only absent or superseded checkpoints require discovery.
+    let edge = match saved {
+        Some((seq, value)) if !newer_edge(db, seq, tail).await? => {
+            if value == Outcome::Pending {
+                return Ok(None);
+            }
+            seq
+        }
+        _ => {
+            let seq = latest(db, "model_turn_finished").await?.unwrap_or(0);
+            if saved.is_some_and(|(previous, _)| previous >= seq)
+                || newer_edge(db, seq, tail).await?
+            {
+                return Ok(None);
+            }
+            seq
+        }
+    };
     let mut budget = EventDecodeBudget::new(
         1024 * 1024,
         bcode_session_models::retention::ObservationRetentionLimits {
@@ -239,37 +332,48 @@ async fn read(db: &dyn Database, id: SessionId) -> SessionDbResult<Option<Sessio
     ) {
         return Ok(None);
     }
-    let canonical = match (start, finish) {
-        (None, None) => Outcome::NeverStarted,
-        (Some(begin), Some(end)) => {
-            let SessionEventKind::ModelTurnStarted { turn_id } =
-                fact(db, id, begin, &mut budget).await?
-            else {
-                return Ok(None);
-            };
-            let SessionEventKind::ModelTurnFinished {
-                turn_id: terminal,
-                outcome,
-                ..
-            } = fact(db, id, end, &mut budget).await?
-            else {
-                return Ok(None);
-            };
-            if turn_id.is_empty() || terminal != turn_id {
-                return Ok(None);
-            }
-            Outcome::Finished(outcome)
+    let canonical = if edge == 0 {
+        Outcome::NeverStarted
+    } else {
+        let begin = latest(db, "model_turn_started")
+            .await?
+            .ok_or_else(invalid)?;
+        // A second terminal cannot reuse a start already closed by an earlier finish.
+        if db
+            .select("events")
+            .columns(&["event_seq"])
+            .where_eq("event_type", "model_turn_finished")
+            .where_gt("event_seq", seq_to_value(begin))
+            .where_lt("event_seq", seq_to_value(edge))
+            .limit(1)
+            .execute_first(db)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
         }
-        _ => return Ok(None),
+        let SessionEventKind::ModelTurnStarted { turn_id } =
+            fact(db, id, begin, &mut budget).await?
+        else {
+            return Ok(None);
+        };
+        let SessionEventKind::ModelTurnFinished {
+            turn_id: terminal,
+            outcome,
+            ..
+        } = fact(db, id, edge, &mut budget).await?
+        else {
+            return Ok(None);
+        };
+        if turn_id.trim().is_empty() || terminal != turn_id {
+            return Ok(None);
+        }
+        Outcome::Finished(outcome)
     };
-    // Another writer may not maintain this optional snapshot. Recover in memory only;
-    // never let a future or contradictory checkpoint override canonical evidence.
-    let edge = finish.unwrap_or(0);
-    match saved {
-        Some((seq, value)) if seq == edge && value == canonical => Ok(value.activity()),
-        Some((seq, _)) if seq >= edge => Ok(None),
-        _ => Ok(canonical.activity()),
+    if saved.is_some_and(|(seq, value)| seq == edge && value != canonical) {
+        return Err(invalid());
     }
+    Ok(canonical.activity())
 }
 
 #[cfg(test)]
@@ -374,6 +478,151 @@ mod tests {
         drop(store);
         assert_eq!(manager.recorded_activity(&ids).await, expected);
         assert!(!super::super::session_dir_path(root.path(), missing).exists());
+    }
+
+    #[tokio::test]
+    async fn batch_limits_in_flight_observations_and_deduplicates_ids() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let mut ids: Vec<_> = (0..27).map(|_| SessionId::new()).collect();
+        ids.push(ids[0]);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
+        let result = observe_batch(&ids, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let active = Arc::clone(&active);
+            peak.fetch_max(
+                active.fetch_add(1, Ordering::Relaxed) + 1,
+                Ordering::Relaxed,
+            );
+            async move {
+                tokio::task::yield_now().await;
+                active.fetch_sub(1, Ordering::Relaxed);
+                Some(SessionActivityState::Idle)
+            }
+        })
+        .await;
+        assert_eq!(calls.into_inner(), 27);
+        assert_eq!(result.len(), 27);
+        assert_eq!(peak.into_inner(), MAX_OPEN_STORES);
+    }
+
+    async fn set_checkpoint(db: &dyn Database, sequence: u64, outcome: Outcome) {
+        db.update("snapshots")
+            .value("last_event_seq", seq_to_value(sequence))
+            .value("payload", serde_json::to_string(&outcome).unwrap())
+            .where_eq("snapshot_name", SNAPSHOT)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn older_writes_supersede_pending_and_finished_snapshots_without_backfill() {
+        let root = tempfile::tempdir().unwrap();
+        let store = create(root.path()).await;
+        let id = store.session_id();
+        let db = store.database();
+        turn(&store, ModelTurnOutcome::Completed).await;
+        set_checkpoint(db, 1, Outcome::Pending).await;
+        assert_eq!(
+            read(db, id).await.unwrap(),
+            Some(SessionActivityState::Settled)
+        );
+        assert_eq!(checkpoint(db).await.unwrap(), Some((1, Outcome::Pending)));
+
+        let previous = Outcome::Finished(ModelTurnOutcome::Completed);
+        append(
+            &store,
+            3,
+            SessionEventKind::ModelTurnStarted {
+                turn_id: "two".into(),
+            },
+        )
+        .await;
+        set_checkpoint(db, 2, previous).await;
+        assert_eq!(read(db, id).await.unwrap(), None);
+        append(
+            &store,
+            4,
+            SessionEventKind::ModelTurnFinished {
+                turn_id: "two".into(),
+                outcome: ModelTurnOutcome::Error,
+                message: None,
+            },
+        )
+        .await;
+        set_checkpoint(db, 2, previous).await;
+        assert_eq!(
+            read(db, id).await.unwrap(),
+            Some(SessionActivityState::Failed)
+        );
+        assert_eq!(checkpoint(db).await.unwrap(), Some((2, previous)));
+    }
+
+    #[tokio::test]
+    async fn current_snapshot_cannot_override_queue_or_contradict_canonical_facts() {
+        let root = tempfile::tempdir().unwrap();
+        let store = create(root.path()).await;
+        let id = store.session_id();
+        let db = store.database();
+        turn(&store, ModelTurnOutcome::Completed).await;
+        set_checkpoint(db, 2, Outcome::Finished(ModelTurnOutcome::Error)).await;
+        assert!(read(db, id).await.is_err());
+        set_checkpoint(db, 3, Outcome::Pending).await;
+        assert!(read(db, id).await.is_err());
+        set_checkpoint(db, 2, Outcome::Finished(ModelTurnOutcome::Completed)).await;
+        assert_eq!(
+            read(db, id).await.unwrap(),
+            Some(SessionActivityState::Settled)
+        );
+        db.insert("native_input_queue")
+            .value("submission_id", "queued")
+            .value("attempt_id", "attempt")
+            .value("text", "next")
+            .value("queued_at_ms", 1_i64)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(read(db, id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn conflicting_terminals_do_not_reuse_a_closed_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let store = create(root.path()).await;
+        turn(&store, ModelTurnOutcome::Completed).await;
+        append(
+            &store,
+            3,
+            SessionEventKind::ModelTurnFinished {
+                turn_id: "one".into(),
+                outcome: ModelTurnOutcome::Error,
+                message: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            read(store.database(), store.session_id()).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_event_index_fails_closed_instead_of_scanning_history() {
+        let root = tempfile::tempdir().unwrap();
+        let store = create(root.path()).await;
+        turn(&store, ModelTurnOutcome::Completed).await;
+        let db = store.database();
+        switchy::database::schema::drop_index("idx_events_event_type", "events")
+            .execute(db)
+            .await
+            .unwrap();
+        assert!(read(db, store.session_id()).await.is_err());
     }
 
     #[tokio::test]
