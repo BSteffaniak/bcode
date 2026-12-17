@@ -417,6 +417,27 @@ enum WorkspaceShortcut {
     PreviousSession,
 }
 
+#[derive(Clone, Copy)]
+enum StripAction {
+    Sidebar,
+    Attention,
+    Previous(bcode_session_models::SessionId),
+}
+
+impl StripAction {
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "workspace-strip" => Some(Self::Sidebar),
+            "workspace-attention" => Some(Self::Attention),
+            _ => key
+                .strip_prefix("workspace-previous:")?
+                .parse()
+                .ok()
+                .map(Self::Previous),
+        }
+    }
+}
+
 impl BcodeRuntimeModel {
     /// Request the selected monitor row's latest output without opening it.
     pub(crate) fn peek_workspace_session(&mut self) {
@@ -1933,6 +1954,44 @@ impl BcodeRuntimeModel {
         None
     }
 
+    fn open_previous_session(&mut self) {
+        if let Some(session_id) = self.chat.app.previous_session_id() {
+            super::session_flow::start_switch_session(
+                &mut self.chat,
+                session_id,
+                super::history_flow::initial_transcript_window_request(self.committed_area),
+            );
+        }
+    }
+
+    fn take_monitor_focus(&mut self) {
+        self.transcript_host.release_focus();
+        self.focused_visual = None;
+        self.loop_state.composer_interaction.dismiss();
+        self.chat.app.composer_submit.dismiss();
+    }
+
+    fn activate_strip(&mut self, action: StripAction) {
+        match action {
+            StripAction::Previous(id) => {
+                // A newer attachment may have changed the trail since presentation.
+                if self.chat.app.previous_session_id() == Some(id) {
+                    self.open_previous_session();
+                }
+            }
+            StripAction::Attention if self.chat.app.select_next_attention() => {
+                self.review_workspace_request();
+            }
+            StripAction::Sidebar if super::render::sidebar_fits(self.committed_area) => {
+                self.chat.app.toggle_sidebar();
+            }
+            StripAction::Sidebar | StripAction::Attention => {
+                self.take_monitor_focus();
+                self.chat.app.open_child_panel();
+            }
+        }
+    }
+
     fn route_monitor_mouse(
         &mut self,
         mouse: bmux_tui::event::MouseEvent,
@@ -1949,7 +2008,7 @@ impl BcodeRuntimeModel {
         } else {
             None
         };
-        if self.loop_state.modal_foreground() || !self.chat.app.child_panel_open() {
+        if self.loop_state.modal_foreground() {
             return None;
         }
         // The interaction paints over the chrome even where it registers no hit.
@@ -1963,6 +2022,20 @@ impl BcodeRuntimeModel {
         }
         let hit = self.committed_hits.hit_mouse(mouse);
         let key = hit.as_ref().map(|hit| hit.id().as_str());
+        if let Some(action) = key.and_then(StripAction::from_key) {
+            let MouseEventKind::Down(button) = mouse.kind else {
+                return None;
+            };
+            self.monitor_press = Some(button);
+            if button != MouseButton::Left {
+                return Some(UiInvalidation::None);
+            }
+            self.activate_strip(action);
+            return Some(UiInvalidation::Structural);
+        }
+        if !self.chat.app.child_panel_open() {
+            return None;
+        }
         if key == Some(super::inspector::INSPECTOR_HIT_ID) {
             // An inspector press is not an outside press dismissing the monitor.
             return None;
@@ -2020,10 +2093,7 @@ impl BcodeRuntimeModel {
                     self.monitor_resize_right = Some(area.right());
                     return Some(UiInvalidation::None);
                 }
-                self.transcript_host.release_focus();
-                self.focused_visual = None;
-                self.loop_state.composer_interaction.dismiss();
-                self.chat.app.composer_submit.dismiss();
+                self.take_monitor_focus();
                 if !overlay {
                     self.chat.app.focus_sidebar();
                 }
@@ -2495,15 +2565,7 @@ impl BcodeRuntimeModel {
                         WorkspaceShortcut::ToggleSidebar => self.chat.app.toggle_sidebar(),
                         WorkspaceShortcut::FocusSidebar => self.chat.app.focus_sidebar(),
                         WorkspaceShortcut::PreviousSession => {
-                            if let Some(session_id) = self.chat.app.previous_session_id() {
-                                super::session_flow::start_switch_session(
-                                    &mut self.chat,
-                                    session_id,
-                                    super::history_flow::initial_transcript_window_request(
-                                        self.committed_area,
-                                    ),
-                                );
-                            }
+                            self.open_previous_session();
                             return super::invalidation::UiInvalidation::Structural;
                         }
                     }

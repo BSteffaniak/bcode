@@ -68,16 +68,23 @@ impl BmuxApp {
 
     /// Compact tail of the path, including the current display title.
     pub fn workspace_breadcrumb(&self) -> Option<String> {
-        let path = &self.workspace.trail;
-        path.back()?;
-        let mut titles = path
-            .iter()
-            .skip(path.len().saturating_sub(2))
-            .map(|(_, title)| title.as_str())
-            .collect::<Vec<_>>();
-        let current = self.workspace_title();
-        titles.push(&current);
-        Some(titles.join(" › "))
+        self.breadcrumb_parts().map(|(text, _)| text)
+    }
+
+    // Keep the previous title distinct even when a title contains the separator.
+    pub(super) fn breadcrumb_parts(&self) -> Option<(String, std::ops::Range<usize>)> {
+        use bmux_tui::text::Line;
+        let mut trail = self.workspace.trail.iter().rev();
+        let (_, previous) = trail.next()?;
+        let mut text = trail
+            .next()
+            .map_or_else(String::new, |(_, title)| format!("{title} › "));
+        let start = Line::raw(&text).width();
+        text.push_str(previous);
+        let end = Line::raw(&text).width();
+        text.push_str(" › ");
+        text.push_str(&self.workspace_title());
+        Some((text, start..end))
     }
 
     fn workspace_title(&self) -> String {

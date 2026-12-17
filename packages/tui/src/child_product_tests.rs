@@ -1036,3 +1036,104 @@ async fn monitor_journey_pin_refocus_title_search_tree_and_reopen() {
     assert_eq!(model.chat.app.composer().text(), "draft 子text");
     drop(model);
 }
+
+fn click_strip(model: &mut BcodeRuntimeModel, column: u16) {
+    use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
+    let strip = model.committed_layout.unwrap().workspace_strip();
+    assert!(column < strip.width);
+    let point = Point::new(strip.x + column, strip.y);
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        terminal_input(model, Event::Mouse(MouseEvent::new(kind, point)));
+    }
+}
+
+#[tokio::test]
+async fn strip_toggles_passive_sidebar_and_opens_switcher_below_minimum_width() {
+    let mut model = root_test_model_with_history(SessionId::new(), &[]);
+    background_activity(
+        &mut model,
+        SessionId::new(),
+        bcode_session_models::SessionActivityState::Running,
+    );
+    let mut bytes = Vec::new();
+    let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 90, 26));
+    present(&mut model, &mut terminal);
+    click_strip(&mut model, 0);
+    present(&mut model, &mut terminal);
+    assert!(panel(&model).is_some());
+    assert!(!model.chat.app.child_panel_focused());
+    click_strip(&mut model, 0);
+    assert!(!model.chat.app.monitor_pinned());
+    terminal.resize(Rect::new(0, 0, 89, 26));
+    terminal_input(&mut model, Event::Resize(Size::new(89, 26)));
+    present(&mut model, &mut terminal);
+    click_strip(&mut model, 0);
+    assert!(model.chat.app.monitor_overlay());
+    assert!(!model.chat.app.monitor_pinned());
+}
+
+#[tokio::test]
+async fn strip_attention_reveals_filtered_child_and_requests_review_without_switching() {
+    let mut model = root_test_model_with_history(SessionId::new(), &[]);
+    let child = SessionId::new();
+    background_activity(
+        &mut model,
+        child,
+        bcode_session_models::SessionActivityState::PermissionWait,
+    );
+    model.chat.app.monitor_set_filter("not present".into());
+    assert_eq!(model.chat.app.selected_monitor_session(), None);
+    let mut bytes = Vec::new();
+    let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 120, 26));
+    present(&mut model, &mut terminal);
+    click_strip(&mut model, 10);
+    assert_eq!(model.chat.app.selected_monitor_session(), Some(child));
+    // The disconnected test client cannot load the review.
+    assert!(model.chat.app.status().contains("review approvals"));
+    assert_eq!(model.chat.opening_session_id(), None);
+    assert!(!model.chat.app.monitor_pinned());
+    click_strip(&mut model, 11);
+    assert!(model.chat.app.monitor_pinned());
+}
+
+#[tokio::test]
+async fn strip_only_previous_title_opens_via_rollback_safe_navigation() {
+    use crate::session_flow::ChatSessionAttachment;
+    let current = SessionId::new();
+    let previous = SessionId::new();
+    let mut model = root_test_model_with_history(current, &[]);
+    let mut origin = crate::app::BmuxApp::new_with_history(Some(previous), &[], &[]);
+    let mut summary = child_summary(previous, None);
+    summary.explicit_name = Some("子 › e\u{301}".into());
+    summary.name.clone_from(&summary.explicit_name);
+    origin.apply_session_summary(&summary);
+    model.chat.app.commit_navigation(
+        origin,
+        ChatSessionAttachment::Attached {
+            session_id: previous,
+        },
+    );
+    model.chat.app.replace_composer_with("keep draft");
+    let mut bytes = Vec::new();
+    let mut terminal = Terminal::new(&mut bytes, Rect::new(0, 0, 120, 26));
+    present(&mut model, &mut terminal);
+    click_strip(&mut model, 9);
+    assert_eq!(model.chat.opening_session_id(), None);
+    assert!(model.chat.app.monitor_pinned());
+    present(&mut model, &mut terminal);
+    click_strip(&mut model, 5);
+    assert_eq!(model.chat.opening_session_id(), Some(previous));
+    assert_eq!(
+        model
+            .chat
+            .app
+            .rollback_open()
+            .unwrap()
+            .attached_session_id(),
+        Some(current)
+    );
+    assert_eq!(model.chat.app.composer().text(), "keep draft");
+}

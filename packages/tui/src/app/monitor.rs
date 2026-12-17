@@ -379,6 +379,11 @@ impl BmuxApp {
 
     /// Visit the next loaded decision or input request, wrapping across hidden branches.
     pub fn monitor_next_attention(&mut self) {
+        self.select_next_attention();
+    }
+
+    /// Only review a request when its loaded row could actually be selected.
+    pub(crate) fn select_next_attention(&mut self) -> bool {
         let view = self.monitor_tree();
         let mut attention: Vec<_> = self
             .child_summaries
@@ -394,9 +399,12 @@ impl BmuxApp {
             .iter()
             .position(|s| Some(s.id) == selected)
             .map_or(0, |i| i + 1);
-        if let Some(target) = attention.get(index).or_else(|| attention.first()) {
-            self.reveal_monitor_session(target.id);
-        }
+        let Some(target) = attention.get(index).or_else(|| attention.first()) else {
+            return false;
+        };
+        let id = target.id;
+        self.reveal_monitor_session(id);
+        self.selected_monitor_session() == Some(id)
     }
 }
 

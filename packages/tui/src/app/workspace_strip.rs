@@ -4,6 +4,7 @@ use super::{BTreeMap, BmuxApp};
 use bcode_session_models::{SessionActivity, SessionActivityCoverage, SessionActivityState};
 use bcode_session_view::{child_attention::newest_observations, monitor::ActivityGroup};
 use bmux_tui::text::{Line, Span};
+use std::ops::Range;
 
 // The first accepted observation is a baseline. A poll, coverage change or
 // reordering of concurrent facts is not progress.
@@ -31,6 +32,21 @@ struct ActivityCounts {
     unread: usize,
     partial: bool,
     stale: bool,
+}
+
+pub(crate) struct WorkspaceStrip {
+    pub(crate) line: Line,
+    pub(crate) attention: Range<usize>,
+    pub(crate) previous: Range<usize>,
+}
+
+// Generated overflow markers are not part of either clickable label.
+fn truncate(line: &Line, width: usize) -> (Line, usize) {
+    let clipped = line.truncate(width);
+    let visible = clipped
+        .width()
+        .saturating_sub(usize::from(line.width() > width));
+    (clipped, visible)
 }
 
 impl BmuxApp {
@@ -92,10 +108,14 @@ impl BmuxApp {
 
     /// One owned BMUX row; normal single-session chat reserves no space.
     pub(crate) fn workspace_strip(&self, width: u16) -> Option<Line> {
+        self.workspace_strip_layout(width).map(|strip| strip.line)
+    }
+
+    pub(crate) fn workspace_strip_layout(&self, width: u16) -> Option<WorkspaceStrip> {
         if width == 0 {
             return None;
         }
-        let breadcrumb = self.workspace_breadcrumb();
+        let breadcrumb = self.breadcrumb_parts();
         if self.child_summaries.is_empty()
             && self.child_pages.is_empty()
             && self
@@ -111,18 +131,27 @@ impl BmuxApp {
 }
 
 impl ActivityCounts {
-    fn line(mut self, app: &BmuxApp, breadcrumb: Option<String>, width: usize) -> Option<Line> {
+    fn line(
+        mut self,
+        app: &BmuxApp,
+        breadcrumb: Option<(String, Range<usize>)>,
+        width: usize,
+    ) -> Option<WorkspaceStrip> {
         let theme = app.presented_theme();
         let mut line = Line::new();
+        let mut attention = 0..0;
+        let mut previous = 0..0;
         let mut add = |text: String, style| {
             if !line.spans.is_empty() {
                 line.push_span(Span::styled(" · ", theme.muted));
             }
+            let start = line.width();
             line.push_span(Span::styled(text, style));
+            start..line.width()
         };
         if !self.groups.is_empty() {
             if let Some(n) = self.groups.remove(&ActivityGroup::Attention) {
-                add(format!("{n} attention"), theme.warning);
+                attention = add(format!("{n} attention"), theme.warning);
             }
             if self.unread > 0 {
                 add(format!("{} unread", self.unread), theme.info);
@@ -134,8 +163,10 @@ impl ActivityCounts {
                 add("stale".into(), theme.muted);
             }
         }
-        if let Some(path) = breadcrumb.filter(|path| !path.is_empty()) {
-            add(Line::raw(path).truncate(32).plain_text(), theme.text);
+        if let Some((path, title)) = breadcrumb {
+            let (path, visible) = truncate(&Line::raw(path), 32);
+            let offset = add(path.plain_text(), theme.text).start;
+            previous = offset + title.start..offset + title.end.min(visible);
         }
         for (group, n) in self.groups {
             let style = match group {
@@ -145,7 +176,17 @@ impl ActivityCounts {
             };
             add(format!("{n} {}", group.label().to_lowercase()), style);
         }
-        (!line.spans.is_empty()).then(|| line.truncate(width))
+        if line.spans.is_empty() {
+            return None;
+        }
+        let (line, visible) = truncate(&line, width);
+        attention.end = attention.end.min(visible);
+        previous.end = previous.end.min(visible);
+        Some(WorkspaceStrip {
+            line,
+            attention,
+            previous,
+        })
     }
 }
 
@@ -159,9 +200,11 @@ mod tests {
         assert!(app.workspace_strip(80).is_none());
         let path = "协调 👩‍💻 e\u{301}".repeat(12);
         for width in [1, 4, 32, 100, 2] {
-            let line = ActivityCounts::default()
-                .line(&app, Some(path.clone()), width)
+            let strip = ActivityCounts::default()
+                .line(&app, Some((path.clone(), 0..32)), width)
                 .unwrap();
+            let line = strip.line;
+            assert_eq!(strip.previous, 0..line.width() - 1);
             assert!(line.width() <= width.min(32));
             assert!(line.plain_text().ends_with('…'));
         }

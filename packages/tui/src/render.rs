@@ -411,8 +411,14 @@ fn chat_columns(app: &BmuxApp, area: Rect) -> Split {
     split_sidebar(area, app.monitor_pinned(), app.sidebar_width())
 }
 
+/// A narrower frame uses the switcher instead of a pinned column.
+#[must_use]
+pub(crate) const fn sidebar_fits(area: Rect) -> bool {
+    area.width >= 90
+}
+
 fn split_sidebar(area: Rect, pinned: bool, requested: u16) -> Split {
-    let width = if !pinned || area.width < 90 {
+    let width = if !pinned || !sidebar_fits(area) {
         0
     } else {
         let preferred = if requested == 0 {
@@ -675,8 +681,26 @@ pub fn render_prepared_damage_with(
     if !strip.is_empty() && intersects(strip) {
         let row = LocalRect::terminal(strip);
         frame.fill(row, " ", app.presented_theme().canvas);
-        if let Some(line) = app.workspace_strip(strip.width) {
-            frame.write_line(row, &line);
+        if let Some(content) = app.workspace_strip_layout(strip.width) {
+            frame.write_line(row, &content.line);
+            frame.push_hit(HitRegion::new("workspace-strip", strip).role(HitRole::Action));
+            let mut label = |id: String, cells: std::ops::Range<usize>| {
+                if !cells.is_empty() {
+                    let x = strip
+                        .x
+                        .saturating_add(u16::try_from(cells.start).unwrap_or_default());
+                    let width = u16::try_from(cells.len()).unwrap_or_default();
+                    frame.push_hit(
+                        HitRegion::new(id, Rect::new(x, strip.y, width, 1))
+                            .role(HitRole::Action)
+                            .layer(1),
+                    );
+                }
+            };
+            label("workspace-attention".into(), content.attention);
+            if let Some(id) = app.previous_session_id() {
+                label(format!("workspace-previous:{id}"), content.previous);
+            }
         }
     }
     if intersects(layout.composer) {
