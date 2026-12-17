@@ -353,6 +353,15 @@ impl Component for LiveBand<'_> {
     }
 
     fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
+        // The band is opaque: nothing drawn beneath it on the plane shows through its blank
+        // cells.
+        let width = u16::try_from(layout.size.width).unwrap_or(u16::MAX);
+        let height = u16::try_from(layout.size.height).unwrap_or(u16::MAX);
+        cx.fill(
+            bmux_tui::paint::LocalRect::new(0, 0, width, height),
+            " ",
+            Style::new(),
+        );
         self.with_tree(|tree| tree.paint(layout, cx));
     }
 

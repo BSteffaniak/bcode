@@ -951,11 +951,18 @@ impl<H: Host> Atlas<H> {
         let Some(painted) = self.painted.as_ref() else {
             return;
         };
-        let mut slots = self.world.slots.clone();
+        // Only what was measured this frame: a parent that no longer draws its transcript (or
+        // its condensed band) gives its children back to the layout's fallback.
+        let mut slots = BTreeMap::new();
         let mut reserve: BTreeMap<PanelId, BTreeMap<String, Vec<(SessionId, u64)>>> =
             BTreeMap::new();
         for live in &painted.live {
-            let Some(entry) = self.entries.get(&live.id) else {
+            // Only a `Live` band paints the transcript whose rows are measured here.
+            let Some(entry) = self
+                .entries
+                .get(&live.id)
+                .filter(|entry| entry.band == DetailBand::Live)
+            else {
                 continue;
             };
             let Some(parent) = entry.node.session_id() else {
@@ -996,6 +1003,13 @@ impl<H: Host> Atlas<H> {
                     .rev()
                     .find(|item| item.sequence.is_some_and(|sequence| sequence <= anchor))
                 else {
+                    // Spawned before the resident window: the card is scrolled away above the
+                    // transcript, folded to a point at its top edge (never over the composer).
+                    #[allow(clippy::cast_precision_loss)]
+                    let top = live.y as f64;
+                    let (wx, wy) = self.plane.to_world(f64::from(live.x) + 2.0, top);
+                    let (lx, ly) = to_local.apply(wx, wy);
+                    slots.insert((parent, child), ModelRect::new(lx, ly, 0.5, 0.5));
                     continue;
                 };
                 let key = item.id.get().to_owned();
