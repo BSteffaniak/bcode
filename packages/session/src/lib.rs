@@ -1846,17 +1846,21 @@ impl SessionManager {
                 now_ms,
             )
             .await?;
-        if let Some(request) = child {
-            handle
-                .append_event(
-                    SessionEventKind::ChildSessionCreated {
-                        request: Box::new(request),
-                        spawning: None,
-                    },
-                    now_ms,
-                )
-                .await?;
-        }
+        let child_event = if let Some(request) = child {
+            Some(
+                handle
+                    .append_event(
+                        SessionEventKind::ChildSessionCreated {
+                            request: Box::new(request),
+                            spawning: None,
+                        },
+                        now_ms,
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
         let execution_event = if let Some(execution) = summary.execution.clone() {
             Some(
                 handle
@@ -1875,6 +1879,11 @@ impl SessionManager {
         self.inner.lock().await.sessions.insert(id, handle);
         self.release_persistent_idle_session_resources(id).await;
         self.publish_committed_mutation(event, summary.clone());
+        // In-memory children publish sequence zero, so also deliver the relationship
+        // before later prompts. Otherwise contiguous observers wait forever for 1.
+        if let Some(event) = child_event {
+            self.publish_committed_mutation(event, summary.clone());
+        }
         if let Some(event) = execution_event {
             self.publish_committed_mutation(event, summary.clone());
         }

@@ -407,11 +407,26 @@ fn mutation_relevant(
     ) {
         return false;
     }
+    // Persistent creation stages the child's prefix outside the mutation feed.
+    // Its publication is committed on the parent, even when the watched target
+    // is the previously unavailable child itself.
+    if let bcode_session_models::SessionEventKind::SessionChildPublished { child_id, .. } =
+        &mutation.event.kind
+        && relevant(scope, snapshot, *child_id)
+    {
+        return true;
+    }
     relevant(scope, snapshot, mutation.session_id)
-        || mutation
-            .summary
-            .parent_id
-            .is_some_and(|id| relevant(scope, snapshot, id))
+        || mutation.summary.parent_id.is_some_and(|parent| {
+            // Retry sparse windows, but don't walk through a loaded child to
+            // invalidate its parent's window for every grandchild mutation.
+            scope.children.iter().any(|query| query.parent_id == parent)
+                || scope.activity.iter().any(|target| {
+                    target.session_id == parent
+                        && target.query.scope
+                            == bcode_session_models::SessionActivityScope::DirectChildren
+                })
+        })
 }
 
 fn relevant(scope: &Scope, snapshot: Option<&Snapshot>, id: SessionId) -> bool {

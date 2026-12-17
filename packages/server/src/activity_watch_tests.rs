@@ -399,12 +399,7 @@ async fn scheduler_queue_phase_and_attention_contributors_are_change_driven() {
     assert_attention_contributors_are_change_driven(state, id, owner, handle).await;
 }
 
-async fn assert_attention_contributors_are_change_driven(
-    state: Arc<ServerState>,
-    id: SessionId,
-    owner: ClientId,
-    handle: Handle,
-) {
+async fn request_permission(state: &ServerState, id: SessionId) {
     state
         .sessions
         .append_permission_requested(
@@ -423,6 +418,15 @@ async fn assert_attention_contributors_are_change_driven(
         )
         .await
         .unwrap();
+}
+
+async fn assert_attention_contributors_are_change_driven(
+    state: Arc<ServerState>,
+    id: SessionId,
+    owner: ClientId,
+    handle: Handle,
+) {
+    request_permission(&state, id).await;
     let attention = pull(&state, owner, handle).await;
     assert!(
         attention.snapshot.activity[0]
@@ -473,6 +477,172 @@ async fn assert_attention_contributors_are_change_driven(
             .states
             .contains(&State::InputWait)
     );
+}
+
+fn direct_children(parent: SessionId) -> Scope {
+    let mut window = scope(parent);
+    window.activity[0].query.scope = SessionActivityScope::DirectChildren;
+    window.activity[0].query.limit = 64;
+    window
+}
+
+async fn create_child(state: &ServerState, parent_id: SessionId, child_id: SessionId) {
+    Box::pin(state.sessions.create_child_session(
+        bcode_session_models::SessionChildCreateRequest {
+            child_id,
+            parent_id,
+            name: None,
+            working_directory: std::env::current_dir().unwrap(),
+        },
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn one_parent_watch_pushes_ordered_prompt_and_work_changes_beyond_target_cap() {
+    let (state, parent, owner) = fixture().await;
+    let mut ids = Vec::new();
+    for _ in 0..20 {
+        let id = SessionId::new();
+        create_child(&state, parent, id).await;
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    let child = ids[19];
+    let handle = state
+        .activity_watches
+        .open(&state, owner, direct_children(parent))
+        .unwrap();
+    for sequence in 0..=4 {
+        match sequence {
+            0 => (),
+            1 => {
+                start_work(&state, child).await;
+            }
+            2 => {
+                request_permission(&state, child).await;
+            }
+            3 => {
+                state
+                    .sessions
+                    .append_permission_resolved(child, "permission".into(), false)
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                state
+                    .runtime_work
+                    .finish(child, &WorkId::new("watch-work"))
+                    .await;
+            }
+        }
+        let delivery = pull(&state, owner, handle).await;
+        assert_eq!(delivery.sequence, sequence);
+        assert_eq!(
+            delivery.update,
+            if sequence == 0 {
+                Update::Initial
+            } else {
+                Update::Changed
+            }
+        );
+        let children = &delivery.snapshot.activity[0].as_ref().unwrap().descendants;
+        assert_eq!(
+            children
+                .iter()
+                .map(|row| row.session_id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(
+            children[19].states.contains(&State::PermissionWait),
+            sequence == 2
+        );
+        assert_eq!(
+            children[19].states.contains(&State::Running),
+            (1..=3).contains(&sequence)
+        );
+    }
+    let registry = state.activity_watches.inner.lock().unwrap();
+    assert_eq!((registry.entries.len(), registry.groups.len()), (1, 1));
+}
+
+#[tokio::test]
+async fn publication_wakes_missing_child_and_restart_opens_fresh_parent_epoch() {
+    let root = tempfile::tempdir().unwrap();
+    let restart = || {
+        Arc::new(crate::tests::test_server_state(
+            bcode_session::SessionManager::persistent(root.path()).unwrap(),
+        ))
+    };
+    let state = restart();
+    let owner = ClientId::new();
+    let parent = state
+        .sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    let child = SessionId::new();
+    let pending = state
+        .activity_watches
+        .open(&state, owner, scope(child))
+        .unwrap();
+    assert!(pull(&state, owner, pending).await.snapshot.activity[0].is_err());
+    create_child(&state, parent, child).await;
+    let published = pull(&state, owner, pending).await;
+    assert_eq!(
+        published.snapshot.activity[0]
+            .as_ref()
+            .unwrap()
+            .own
+            .parent_id,
+        Some(parent)
+    );
+    state.activity_watches.close(owner, pending);
+    let window = direct_children(parent);
+    let before = state
+        .activity_watches
+        .open(&state, owner, window.clone())
+        .unwrap();
+    pull(&state, owner, before).await;
+    state.activity_watches.close(owner, before);
+    state
+        .sessions
+        .release_session_ownership(parent)
+        .await
+        .unwrap();
+    state.sessions.shutdown_catalog_updates().await;
+    drop(state);
+
+    let state = restart();
+    let after = state.activity_watches.open(&state, owner, window).unwrap();
+    assert_ne!(before.epoch, after.epoch);
+    let initial = pull(&state, owner, after).await;
+    assert_eq!((initial.sequence, initial.update), (0, Update::Initial));
+    let row = &initial.snapshot.activity[0].as_ref().unwrap().descendants[0];
+    assert_eq!(row.session_id, child);
+    assert!(!row.states.contains(&State::Running));
+    start_work(&state, child).await;
+    let running = pull(&state, owner, after).await;
+    assert!(
+        running.snapshot.activity[0].as_ref().unwrap().descendants[0]
+            .states
+            .contains(&State::Running)
+    );
+    state
+        .runtime_work
+        .finish(child, &WorkId::new("watch-work"))
+        .await;
+    let released = pull(&state, owner, after).await;
+    assert!(
+        !released.snapshot.activity[0].as_ref().unwrap().descendants[0]
+            .states
+            .contains(&State::Running)
+    );
+    assert!(state.session_runtimes.lock().await.is_empty());
+    state.activity_watches.close(owner, after);
 }
 
 #[tokio::test]
