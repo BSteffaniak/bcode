@@ -7,14 +7,16 @@
 
 use std::fmt::Write as _;
 
+use bcode_atlas::layout::INLINE_SLOT_ASPECT;
 use bcode_atlas_models::DetailBand;
 use bcode_atlas_models::plugin::AtlasBadge;
 use bcode_session_view_models::{
     ReasoningContentAvailability, SessionViewSnapshot, ToolInvocationView,
     ToolInvocationViewStatus, TranscriptViewItem, TranscriptViewItemKind,
 };
-use bmux_tui::component::{Component, Element, LayoutId};
+use bmux_tui::component::{Component, Constraints, Element, LayoutCx, LayoutId, LayoutNode};
 use bmux_tui::composition::{SizeBox, TextBlock};
+use bmux_tui::paint::PaintCx;
 use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span, TextWrap};
 
@@ -569,24 +571,65 @@ fn item_row<'a>(item: &'a TranscriptViewItem, theme: &AtlasTheme) -> Element<'a>
 
 /// A child's slot in a `Condensed` transcript: the child drawn as a small card (or a label
 /// when narrow) behind a rail, so the slot is never blank before the nested panel covers it.
+///
+/// The slot is at least [`CHILD_SLOT_ROWS`] tall and no wider than
+/// [`INLINE_SLOT_ASPECT`] columns per row, the shape the layout gives the nested panel drawn
+/// over it, so that panel fills the slot exactly.
 fn child_slot<'a>(child: &ChildRef<'a>, data: &BandData<'a>) -> impl Component + 'a {
-    let theme = data.theme;
-    let session = &child.data;
-    let mut rows = Rows::new("atlas.condensed.child");
-    rows.push(label_row(session, data, true));
-    rows.push(status_row(session, data));
-    if let Some(row) = attention_row(session, theme) {
-        rows.push(row);
-    } else if let Some(row) = meta_row(session, theme) {
-        rows.push(row);
+    ChildSlotBox {
+        child: *child,
+        data: *data,
     }
-    Gutter::new(
-        Line::from_spans(vec![Span::styled(
-            "┃ ",
-            Status::of(session).kind.style(theme),
-        )]),
-        SizeBox::new(rows).height(CHILD_SLOT_ROWS),
-    )
+}
+
+/// Rows of a child slot `width` cells wide.
+#[must_use]
+pub fn child_slot_rows(width: u64) -> u64 {
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let shaped = (width as f64 / INLINE_SLOT_ASPECT).ceil() as u64;
+    shaped.max(CHILD_SLOT_ROWS)
+}
+
+struct ChildSlotBox<'a> {
+    child: ChildRef<'a>,
+    data: BandData<'a>,
+}
+
+impl<'a> ChildSlotBox<'a> {
+    fn tree(&self, width: u64) -> impl Component + 'a {
+        let data = &self.data;
+        let theme = data.theme;
+        let session = &self.child.data;
+        let mut rows = Rows::new("atlas.condensed.child");
+        rows.push(label_row(session, data, true));
+        rows.push(status_row(session, data));
+        if let Some(row) = attention_row(session, theme) {
+            rows.push(row);
+        } else if let Some(row) = meta_row(session, theme) {
+            rows.push(row);
+        }
+        Gutter::new(
+            Line::from_spans(vec![Span::styled(
+                "┃ ",
+                Status::of(session).kind.style(theme),
+            )]),
+            SizeBox::new(rows).height(child_slot_rows(width)),
+        )
+    }
+}
+
+impl Component for ChildSlotBox<'_> {
+    fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
+        self.tree(constraints.max_width()).layout(constraints, cx)
+    }
+
+    fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
+        self.tree(layout.size.width).paint(layout, cx);
+    }
 }
 
 /// Where each child goes: after the resident item with the greatest sequence at or before its

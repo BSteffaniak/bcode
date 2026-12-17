@@ -43,6 +43,7 @@ pub struct RecordingHost {
     pub followed: RefCell<Vec<(PanelId, SessionId, bool)>>,
     pub unfollowed: RefCell<Vec<PanelId>>,
     pub submitted: RefCell<Vec<Command>>,
+    pub visuals: RefCell<Vec<crate::visuals::VisualRequest>>,
 }
 
 impl Host for RecordingHost {
@@ -67,6 +68,10 @@ impl Host for RecordingHost {
     }
 
     fn plugin_tasks(&self, _tasks: Vec<PluginTask>) {}
+
+    fn render_visual(&self, request: crate::visuals::VisualRequest) {
+        self.visuals.borrow_mut().push(request);
+    }
 }
 
 /// The instant tests start at.

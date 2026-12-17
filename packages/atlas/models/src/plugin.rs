@@ -302,6 +302,11 @@ pub struct NodeVisualDeclaration {
     pub schema: String,
     /// Schema version of node payloads.
     pub schema_version: u32,
+    /// ID of the plugin's own `[[visual_adapters]]` entry that renders the payload. Renderers
+    /// invoke the producing plugin's `bcode.tui-visual-adapter/v1` service with it; without
+    /// one they draw the generic presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
 }
 
 /// One zone grouping strategy a plugin provides.

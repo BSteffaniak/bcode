@@ -577,7 +577,7 @@ fn condensed_folds_tool_runs_truncates_messages_and_places_children_at_their_spa
     assert_eq!(slots.len(), 1);
     let slot = slots[0];
     assert_eq!(slot.child, child_summary.id);
-    assert_eq!(slot.height, super::session::CHILD_SLOT_ROWS);
+    assert_eq!(slot.height, super::session::child_slot_rows(slot.width));
     let row = usize::try_from(slot.y).expect("row");
     assert!(
         painted.rows[row].contains("Reviewer"),
@@ -590,7 +590,8 @@ fn condensed_folds_tool_runs_truncates_messages_and_places_children_at_their_spa
         painted.rows
     );
     assert!(
-        painted.rows[row + CHILD_ROWS].contains("cargo test -p sched"),
+        painted.rows[row + usize::try_from(slot.height).expect("rows")]
+            .contains("cargo test -p sched"),
         "{:?}",
         painted.rows
     );
@@ -605,10 +606,13 @@ fn condensed_folds_tool_runs_truncates_messages_and_places_children_at_their_spa
     assert!(
         (rect.y - f64::from(u32::try_from(slot.y).expect("row")).mul_add(2.0, 1.0)).abs() < 1e-9
     );
-    assert!((rect.height - 6.0).abs() < 1e-9);
+    assert!(
+        f64::from(u32::try_from(slot.height).expect("rows"))
+            .mul_add(-2.0, rect.height)
+            .abs()
+            < 1e-9
+    );
 }
-
-const CHILD_ROWS: usize = 3;
 
 fn summary_child() -> SessionSummary {
     let mut summary = summary(7, "Reviewer");
@@ -987,6 +991,7 @@ fn the_adapter_request_carries_the_node_visual_and_the_declared_schema() {
     let declaration = bcode_atlas_models::plugin::NodeVisualDeclaration {
         schema: "worktree.graph".to_owned(),
         schema_version: 2,
+        adapter: Some("graph".to_owned()),
     };
     let plugin = |node| PluginData {
         key: &key,
@@ -1007,4 +1012,64 @@ fn the_adapter_request_carries_the_node_visual_and_the_declared_schema() {
     assert_eq!(request.adapter_id, "graph");
     assert_eq!(request.payload, json!({ "commits": 3 }));
     assert_eq!(request.context.width, 40);
+}
+
+#[test]
+fn visuals_render_once_per_revision_and_fall_back_on_failure() {
+    let mut node = plugin_node();
+    node.visual = Some(json!({ "commits": 3 }));
+    let key = node.node_key("worktree");
+    let declaration = bcode_atlas_models::plugin::NodeVisualDeclaration {
+        schema: "worktree.graph".to_owned(),
+        schema_version: 1,
+        adapter: Some("graph".to_owned()),
+    };
+    let data = PluginData {
+        key: &key,
+        node: &node,
+        adapter: AdapterVisual::Unavailable,
+    };
+    let mut visuals = crate::visuals::Visuals::new();
+    let request = visuals
+        .want(&data, &declaration, 40, theme())
+        .expect("first render");
+    assert!(matches!(visuals.visual(&key), AdapterVisual::Pending));
+    assert!(
+        visuals.want(&data, &declaration, 40, theme()).is_none(),
+        "in flight"
+    );
+    let rows = vec![SerializedTuiRow::default()];
+    assert!(visuals.complete(&key, request.revision, Ok(rows)));
+    assert!(matches!(
+        visuals.visual(&key),
+        AdapterVisual::Ready { rows, revision } if rows.len() == 1 && revision == request.revision
+    ));
+    assert!(
+        visuals.want(&data, &declaration, 40, theme()).is_none(),
+        "current"
+    );
+    // A new payload renders again; the old rows stay drawn meanwhile.
+    let mut changed = node.clone();
+    changed.visual = Some(json!({ "commits": 4 }));
+    let data = PluginData {
+        key: &key,
+        node: &changed,
+        adapter: AdapterVisual::Unavailable,
+    };
+    let next = visuals
+        .want(&data, &declaration, 40, theme())
+        .expect("new revision");
+    assert!(matches!(visuals.visual(&key), AdapterVisual::Ready { .. }));
+    assert!(visuals.complete(&key, next.revision, Err("boom".to_owned())));
+    assert!(matches!(visuals.visual(&key), AdapterVisual::Failed));
+    assert!(
+        visuals.want(&data, &declaration, 40, theme()).is_none(),
+        "not retried"
+    );
+    // Without an adapter id the generic presentation is drawn.
+    let generic = bcode_atlas_models::plugin::NodeVisualDeclaration {
+        adapter: None,
+        ..declaration
+    };
+    assert!(visuals.want(&data, &generic, 40, theme()).is_none());
 }

@@ -366,8 +366,8 @@ fn a_flight_prefetches_what_it_will_land_on() {
             .any(|(panel, _, live)| *panel == child && *live),
         "the landing panel's window opened during the flight"
     );
-    let (_, _, width, _) = atlas.drawn_rect(&node(CHILD)).expect("child");
-    assert!(width < 140.0 - 1.0, "before landing");
+    let (_, _, _, height) = atlas.drawn_rect(&node(CHILD)).expect("child");
+    assert!(height < 45.0 - 1.0, "before landing");
     let _ = at + Duration::from_secs(1);
 }
 

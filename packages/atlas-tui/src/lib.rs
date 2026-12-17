@@ -36,6 +36,7 @@ pub mod panel;
 pub mod runtime;
 pub mod snap;
 pub mod theme;
+pub mod visuals;
 pub mod world;
 
 #[cfg(test)]

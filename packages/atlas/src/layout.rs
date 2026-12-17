@@ -52,6 +52,13 @@ impl ChildSlotProvider for BTreeMap<(SessionId, SessionId), Rect> {
     }
 }
 
+/// The widest a nested child's inline slot is, in columns per row.
+///
+/// Renderers make each slot at least `width / INLINE_SLOT_ASPECT` rows tall, and a child in a
+/// measured slot takes the slot's shape, so it fills the slot exactly and its own panel stays
+/// tall enough to nest further children.
+pub const INLINE_SLOT_ASPECT: f64 = 10.0;
+
 /// Fixed dimensions of the arrangement, in world units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutConfig {
@@ -774,7 +781,13 @@ impl LayoutEngine {
                     )
                 }
             };
-            let natural = self.natural_size(&child);
+            // A measured or pinned slot shapes its child; fallback grid slots already have the
+            // panel's aspect.
+            let natural = if matches!(source, PlacementSource::Measured | PlacementSource::Pinned) {
+                self.nested_natural(&child, slot)
+            } else {
+                self.natural_size(&child)
+            };
             let transform = FrameTransform::fit(natural, slot);
             let fitted = transform.apply_rect(Rect::from_origin_size(Point::default(), natural));
             let depth = layout
@@ -801,6 +814,26 @@ impl LayoutEngine {
             );
             self.nest_children(input, visible, plugin_children, &child, layout, seen);
         }
+    }
+
+    /// The natural size of a child nested in `slot`.
+    ///
+    /// A session child takes the slot's shape at the configured panel width, so it fills its
+    /// slot exactly (the parent's placeholder for it is covered, never shown beside it). Its
+    /// height is kept between the [`INLINE_SLOT_ASPECT`] shape and four panel heights, so a
+    /// degenerate slot cannot give a frame too few rows to nest in or an unbounded extent.
+    /// Plugin nodes keep their configured size.
+    fn nested_natural(&self, child: &NodeId, slot: Rect) -> Size {
+        let natural = self.natural_size(child);
+        let usable = slot.width > 0.0 && slot.height > 0.0;
+        if !child.is_session() || !usable {
+            return natural;
+        }
+        let height = (natural.width * slot.height / slot.width).clamp(
+            natural.width / INLINE_SLOT_ASPECT,
+            4.0 * natural.height.max(1.0),
+        );
+        Size::new(natural.width, height)
     }
 
     /// The body of a plugin node panel (below its title bar), where its own nodes nest.
@@ -1003,8 +1036,10 @@ mod tests {
         let child = &layout.nodes[&NodeId::Session(ids[1])];
         assert_eq!(child.frame, parent_frame);
         assert_eq!(child.source, PlacementSource::Measured);
-        // Fitted uniformly into the slot: 10 rows of a 40-row panel scale by 0.25.
-        assert_eq!(child.rect, Rect::new(2.0, 10.0, 30.0, 10.0));
+        // The child takes the slot's shape at the panel width (120 by 20 cells) and fills it.
+        assert_eq!(child.rect, Rect::new(2.0, 10.0, 60.0, 10.0));
+        let natural = layout.frames[&FrameId::Node(NodeId::Session(ids[1]))].natural;
+        assert_eq!(natural, Size::new(120.0, 20.0));
         let fallback = &layout.nodes[&NodeId::Session(ids[2])];
         assert_eq!(fallback.source, PlacementSource::Fallback);
         let again = engine.layout(&LayoutInput {
@@ -1021,7 +1056,7 @@ mod tests {
             .transform_to_ancestor(&child_frame, &FrameId::Root)
             .unwrap();
         let parent_rect = layout.nodes[&NodeId::Session(parent)].rect;
-        assert!((world.scale - 0.25).abs() < 1e-12);
+        assert!((world.scale - 0.5).abs() < 1e-12);
         assert!((world.translate_x - (parent_rect.x + 2.0)).abs() < 1e-9);
         assert!(!layout.nodes.contains_key(&NodeId::Zone(ZoneKey::root())));
     }

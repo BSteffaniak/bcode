@@ -24,13 +24,15 @@ use std::time::{Duration, Instant};
 
 use bcode_atlas::coordinator::{Command, Completion};
 use bcode_atlas::graph::WorldUpdate;
+use bcode_atlas::layout::INLINE_SLOT_ASPECT;
 use bcode_atlas::plugins::{PluginCompletion, PluginTask, PluginTaskInput};
 use bcode_atlas_models::plugin::PanelDecoration;
 use bcode_atlas_models::{
     ChildPlacementPolicy, DataTier, DetailBand, FrameId as AtlasFrame, NodeId, PinnedPlacement,
-    Point as ModelPoint, Rect as ModelRect, Size as ModelSize,
+    PluginNodeKey, Point as ModelPoint, Rect as ModelRect, Size as ModelSize,
 };
 use bcode_plugin_models::notification::PluginNotificationSnapshot;
+use bcode_plugin_models::tui_visual::SerializedTuiRow;
 use bcode_session_models::{SessionId, SessionSummary};
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::component::{Component, Constraints, LayoutCx};
@@ -58,6 +60,7 @@ use crate::overlay::{Overlay, SearchHit, Setting};
 use crate::panel::{Dispatch, Effect, PanelId, SessionPanel};
 use crate::snap::{Snap, viewport_shaped};
 use crate::theme::AtlasTheme;
+use crate::visuals::{VisualRequest, Visuals};
 use crate::world::{DrawnZone, ROOT, World};
 
 /// Where daemon work runs: the client runtime in production, a recorder in tests.
@@ -76,6 +79,8 @@ pub trait Host {
     fn submit(&self, commands: Vec<Command>);
     /// Run plugin tasks; completions come back as [`AppMessage::Plugin`].
     fn plugin_tasks(&self, tasks: Vec<PluginTask>);
+    /// Render a plugin node's rich visual; the answer comes back as [`AppMessage::Visual`].
+    fn render_visual(&self, request: VisualRequest);
 }
 
 /// What the client runtime reports to the application.
@@ -105,6 +110,15 @@ pub enum AppMessage {
     PluginNotifications(Box<PluginNotificationSnapshot>),
     /// The plugin notification subscription ended; the next snapshot resynchronizes.
     PluginNotificationsLost,
+    /// A plugin node's visual adapter answered.
+    Visual {
+        /// The node.
+        node: PluginNodeKey,
+        /// The revision rendered.
+        revision: u64,
+        /// Its validated rows, or why the render failed.
+        result: Result<Vec<SerializedTuiRow>, String>,
+    },
 }
 
 /// What handling an input or message asks of the runtime.
@@ -181,6 +195,7 @@ struct Board<'a> {
     panels: &'a BTreeMap<PanelId, SessionPanel>,
     decorations: BTreeMap<SessionId, Vec<(&'a str, &'a PanelDecoration)>>,
     children: BTreeMap<SessionId, Vec<ChildRef<'a>>>,
+    visuals: &'a Visuals,
     theme: &'a AtlasTheme,
     keymap: &'a AtlasKeymap,
     motion: Motion,
@@ -225,7 +240,7 @@ impl Board<'_> {
                     PluginData {
                         key,
                         node: plugin,
-                        adapter: AdapterVisual::Unavailable,
+                        adapter: self.visuals.visual(key),
                     },
                     self.theme,
                     self.motion,
@@ -316,6 +331,7 @@ fn board<'a>(
     entries: &'a BTreeMap<ItemId, Entry>,
     world: &'a World,
     panels: &'a BTreeMap<PanelId, SessionPanel>,
+    visuals: &'a Visuals,
     theme: &'a AtlasTheme,
     keymap: &'a AtlasKeymap,
     motion: Motion,
@@ -351,6 +367,7 @@ fn board<'a>(
         panels,
         decorations,
         children,
+        visuals,
         theme,
         keymap,
         motion,
@@ -392,6 +409,7 @@ pub struct Atlas<H> {
     state_path: Option<PathBuf>,
     fitted_zone: bool,
     notice: Option<String>,
+    visuals: Visuals,
 }
 
 impl<H: Host> Atlas<H> {
@@ -403,8 +421,12 @@ impl<H: Host> Atlas<H> {
                 min: 0.002,
                 max: 60.0,
             },
+            // Short moves converge exponentially; long dives through many nested levels zoom
+            // at a steady, legible pace (about 22 000-fold per second) instead of jumping most
+            // of the way in their first frame.
             motion: PlaneMotion {
                 rate: 11.0,
+                max_log_zoom_speed: Some(10.0),
                 ..PlaneMotion::DEFAULT
             },
             ..PlaneConfig::DEFAULT
@@ -457,6 +479,7 @@ impl<H: Host> Atlas<H> {
             state_path: None,
             fitted_zone: false,
             notice: None,
+            visuals: Visuals::new(),
         }
     }
 
@@ -660,6 +683,45 @@ impl<H: Host> Atlas<H> {
             .window(self.plane.camera(), viewport, &mut self.window);
         self.replan();
         self.build_entries();
+        self.request_visuals();
+    }
+
+    /// Ask for the rich visuals of plugin nodes drawn at a band that shows them, at their
+    /// natural content width (one revision per payload, whatever the zoom).
+    fn request_visuals(&mut self) {
+        let mut requests = Vec::new();
+        for entry in self.entries.values() {
+            let NodeId::Plugin(key) = &entry.node else {
+                continue;
+            };
+            if entry.band < DetailBand::Condensed {
+                continue;
+            }
+            let Some(node) = self.world.graph.plugin_node(key) else {
+                continue;
+            };
+            let Some(declaration) = self
+                .world
+                .plugins
+                .node_kind(key, &node.kind)
+                .and_then(|kind| kind.visual.as_ref())
+            else {
+                continue;
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let width = (self.world.natural(&entry.node).width - 2.0).clamp(1.0, 512.0) as u16;
+            let data = PluginData {
+                key,
+                node,
+                adapter: AdapterVisual::Unavailable,
+            };
+            if let Some(request) = self.visuals.want(&data, declaration, width, &self.theme) {
+                requests.push(request);
+            }
+        }
+        for request in requests {
+            self.host.render_visual(request);
+        }
     }
 
     fn rebase(&mut self, map: &WorldTransform) {
@@ -672,6 +734,34 @@ impl<H: Host> Atlas<H> {
     fn natural_bounds(&self, node: &NodeId) -> WorldRect {
         let natural = self.world.natural(node);
         WorldRect::new(0.0, 0.0, natural.width, natural.height)
+    }
+
+    /// `views` with each morphing panel at the rectangle it is drawn at (or, `landing`, the
+    /// one it lands at) when that is larger than its natural extent: a snapped panel is planned
+    /// as filling the viewport, whatever its natural shape.
+    fn morphed(&self, views: &[FrameView], landing: bool) -> Vec<FrameView> {
+        views
+            .iter()
+            .map(|view| {
+                let mut view = *view;
+                if self.snap.morphing(view.id)
+                    && let Some(node) = self.world.ids.node(view.id.0)
+                {
+                    let bounds = self.natural_bounds(node);
+                    let local = if landing {
+                        self.snap.target_rect(view.id, bounds)
+                    } else {
+                        self.snap.rect(view.id, bounds, self.now)
+                    };
+                    // Never planned smaller than its natural extent (a viewport smaller than
+                    // the panel still shows it live).
+                    if local.width * local.height > bounds.width * bounds.height {
+                        view.rect = view.to_anchor.apply_rect(&local);
+                    }
+                }
+                view
+            })
+            .collect()
     }
 
     fn replan(&mut self) {
@@ -692,15 +782,17 @@ impl<H: Host> Atlas<H> {
         };
         let mut nodes = Vec::new();
         let mut seen = BTreeSet::new();
+        let drawn = self.morphed(&self.window, false);
         self.world
-            .plan_nodes(&self.window, &resident, &mut seen, &mut nodes);
+            .plan_nodes(&drawn, &resident, &mut seen, &mut nodes);
         let target = self.plane.is_animating().then(|| self.plane.target());
         if let Some(target) = target {
             // Target-aware prefetch: what the flight will show when it lands.
             self.stack
                 .window(target, self.viewport, &mut self.target_window);
+            let landing = self.morphed(&self.target_window, true);
             self.world
-                .plan_nodes(&self.target_window, &resident, &mut seen, &mut nodes);
+                .plan_nodes(&landing, &resident, &mut seen, &mut nodes);
         }
         let commands = self.world.replan(
             &nodes,
@@ -921,6 +1013,7 @@ impl<H: Host> Atlas<H> {
             &self.entries,
             &self.world,
             &self.panels,
+            &self.visuals,
             &self.theme,
             &self.keymap,
             self.motion(),
@@ -1031,7 +1124,9 @@ impl<H: Host> Atlas<H> {
                     continue;
                 };
                 let key = item.id.get().to_owned();
-                let height = self.world.inline_slot_height(child) * entry.zoom;
+                // At least the slot shape the nested panel takes, so it fills its rows.
+                let height = (self.world.inline_slot_height(child) * entry.zoom)
+                    .max((f64::from(live.size.width) - 3.0).max(1.0) / INLINE_SLOT_ASPECT);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let rows = height.ceil().max(1.0) as u64;
                 wanted.entry(key.clone()).or_default().push((child, rows));
@@ -1093,6 +1188,7 @@ impl<H: Host> Atlas<H> {
             &self.entries,
             &self.world,
             &self.panels,
+            &self.visuals,
             &self.theme,
             &self.keymap,
             self.motion(),
@@ -1640,6 +1736,7 @@ impl<H: Host> Atlas<H> {
                     &self.entries,
                     &self.world,
                     &self.panels,
+                    &self.visuals,
                     &self.theme,
                     &self.keymap,
                     self.motion(),
@@ -2074,6 +2171,9 @@ impl<H: Host> Atlas<H> {
                 self.world
                     .plugins
                     .complete(*completion, now_ms, &mut self.world.graph);
+                let graph = &self.world.graph;
+                self.visuals
+                    .retain(|node| graph.plugin_node(node).is_some());
                 Outcome::REDRAW
             }
             AppMessage::PluginNotifications(snapshot) => {
@@ -2085,6 +2185,17 @@ impl<H: Host> Atlas<H> {
             AppMessage::PluginNotificationsLost => {
                 self.world.plugins.notifications_lost();
                 Outcome::REDRAW
+            }
+            AppMessage::Visual {
+                node,
+                revision,
+                result,
+            } => {
+                let changed = self.visuals.complete(&node, revision, result);
+                Outcome {
+                    redraw: changed,
+                    ..Outcome::default()
+                }
             }
         }
     }

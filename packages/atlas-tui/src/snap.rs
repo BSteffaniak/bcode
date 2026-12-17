@@ -95,6 +95,13 @@ impl Snap {
             .map_or(bounds, |morph| morph.at(now))
     }
 
+    /// The rectangle `frame`'s panel heads for, in its own coordinates: where its morph ends
+    /// (the viewport-shaped rectangle when snapped), else `bounds`.
+    #[must_use]
+    pub fn target_rect(&self, frame: FrameId, bounds: WorldRect) -> WorldRect {
+        self.morphs.get(&frame).map_or(bounds, |morph| morph.to)
+    }
+
     /// Whether `frame`'s panel is drawn away from its natural extent.
     #[must_use]
     pub fn morphing(&self, frame: FrameId) -> bool {
