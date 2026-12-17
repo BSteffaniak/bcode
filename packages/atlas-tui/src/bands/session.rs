@@ -5,6 +5,7 @@
 //! tier is pending keep their place with a muted placeholder, so data arriving later fills a
 //! row in rather than moving the rows below it.
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 
 use bcode_atlas::layout::INLINE_SLOT_ASPECT;
@@ -21,6 +22,7 @@ use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span, TextWrap};
 
 use super::data::{BandData, Cached, ChildRef, SessionData};
+use super::live::markdown::{MarkdownBody, MarkdownCache};
 use super::live::transcript::tool_summary;
 use super::live::widgets::{Gutter, Rule};
 use super::parts::{LineRow, Rows, TailRows};
@@ -125,7 +127,7 @@ fn status_row(session: &SessionData<'_>, data: &BandData<'_>) -> LineRow {
     }
     if let Some(operation) = status.operation {
         spans.push(dot());
-        spans.push(Span::styled(operation.to_owned(), theme.text));
+        spans.push(Span::styled(plain_inline(operation), theme.text));
     }
     LineRow::new(Line::from_spans(spans))
 }
@@ -186,9 +188,15 @@ fn meta_row(session: &SessionData<'_>, theme: &AtlasTheme) -> Option<LineRow> {
     )])))
 }
 
+/// One-line previews of Markdown text without its inline emphasis and code markers, so a
+/// summary row reads as prose rather than source.
+fn plain_inline(text: &str) -> String {
+    text.replace("**", "").replace("__", "").replace('`', "")
+}
+
 fn result_row(session: &SessionData<'_>, theme: &AtlasTheme) -> Option<LineRow> {
     let preview = session.glance.get()?.last_result_preview.as_deref()?;
-    let single = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+    let single = plain_inline(&preview.split_whitespace().collect::<Vec<_>>().join(" "));
     (!single.is_empty()).then(|| {
         LineRow::new(Line::from_spans(vec![
             Span::styled("↳ ", theme.muted),
@@ -381,6 +389,38 @@ fn first_lines(text: &str, limit: usize) -> String {
     out
 }
 
+/// An assistant message's first lines rendered as Markdown at the width the band grants
+/// (measured once per layout width, painted from the measured rows).
+struct CondensedMarkdown<'a> {
+    key: &'a str,
+    source: String,
+    theme: bmux_markdown::MarkdownTheme,
+    cache: RefCell<MarkdownCache>,
+}
+
+impl CondensedMarkdown<'_> {
+    fn body(&self) -> MarkdownBody<'_> {
+        MarkdownBody {
+            key: self.key,
+            revision: 0,
+            source: &self.source,
+            streaming: false,
+            theme: self.theme,
+            cache: &self.cache,
+        }
+    }
+}
+
+impl Component for CondensedMarkdown<'_> {
+    fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
+        self.body().layout(constraints, cx)
+    }
+
+    fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
+        self.body().paint(layout, cx);
+    }
+}
+
 fn wrapped_message<'a>(
     marker: &str,
     marker_style: Style,
@@ -489,13 +529,19 @@ fn item_row<'a>(item: &'a TranscriptViewItem, theme: &AtlasTheme) -> Element<'a>
             CONDENSED_USER_LINES,
             theme.text,
         )),
-        TranscriptViewItemKind::AssistantMessage { message } => Element::new(wrapped_message(
-            "● ",
-            theme.assistant_marker,
-            &message.text,
-            CONDENSED_ASSISTANT_LINES,
-            theme.text,
-        )),
+        TranscriptViewItemKind::AssistantMessage { message } => {
+            let limit = u64::try_from(CONDENSED_ASSISTANT_LINES).unwrap_or(u64::MAX);
+            Element::new(Gutter::new(
+                Line::from_spans(vec![Span::styled("● ", theme.assistant_marker)]),
+                SizeBox::new(CondensedMarkdown {
+                    key: item.id.get(),
+                    source: first_lines(&message.text, CONDENSED_ASSISTANT_LINES),
+                    theme: theme.markdown(),
+                    cache: RefCell::new(MarkdownCache::default()),
+                })
+                .max_height(limit),
+            ))
+        }
         TranscriptViewItemKind::SystemMessage { message } => {
             Element::new(one_line("·", theme.note, &message.text, theme.note))
         }
@@ -600,35 +646,57 @@ struct ChildSlotBox<'a> {
 }
 
 impl<'a> ChildSlotBox<'a> {
-    fn tree(&self, width: u64) -> impl Component + 'a {
+    /// The slot's size in a band `width` columns wide with `rows` rows left: its shaped rows
+    /// when they fit, else the rows left at the [`INLINE_SLOT_ASPECT`] width, so the nested
+    /// panel still takes exactly the slot's shape.
+    fn size(width: u64, rows: Option<u64>) -> (u64, u64) {
+        let shaped = child_slot_rows(width);
+        match rows {
+            Some(rows) if rows < shaped => {
+                let rows = rows.max(1);
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss
+                )]
+                let narrow = (rows as f64 * INLINE_SLOT_ASPECT).floor() as u64;
+                (width.min(narrow.max(1)), rows)
+            }
+            _ => (width, shaped),
+        }
+    }
+
+    fn tree(&self, rows: u64) -> impl Component + 'a {
         let data = &self.data;
         let theme = data.theme;
         let session = &self.child.data;
-        let mut rows = Rows::new("atlas.condensed.child");
-        rows.push(label_row(session, data, true));
-        rows.push(status_row(session, data));
+        let mut lines = Rows::new("atlas.condensed.child");
+        lines.push(label_row(session, data, true));
+        lines.push(status_row(session, data));
         if let Some(row) = attention_row(session, theme) {
-            rows.push(row);
+            lines.push(row);
         } else if let Some(row) = meta_row(session, theme) {
-            rows.push(row);
+            lines.push(row);
         }
         Gutter::new(
             Line::from_spans(vec![Span::styled(
                 "┃ ",
                 Status::of(session).kind.style(theme),
             )]),
-            SizeBox::new(rows).height(child_slot_rows(width)),
+            SizeBox::new(lines).height(rows),
         )
     }
 }
 
 impl Component for ChildSlotBox<'_> {
     fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
-        self.tree(constraints.max_width()).layout(constraints, cx)
+        let (width, rows) = Self::size(constraints.max_width(), constraints.max_height());
+        self.tree(rows)
+            .layout(Constraints::new(width, width, rows, Some(rows)), cx)
     }
 
     fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
-        self.tree(layout.size.width).paint(layout, cx);
+        self.tree(layout.size.height).paint(layout, cx);
     }
 }
 

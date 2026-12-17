@@ -412,7 +412,8 @@ fn card_fills_rows_in_as_tiers_arrive_without_moving_the_status_row() {
         44,
         4,
     );
-    assert_eq!(full.rows[0].trim_end(), "⠋ running · Edit src/main.rs");
+    // The live activity evidence's operation wins over the glance's periodic sample.
+    assert_eq!(full.rows[0].trim_end(), "⠋ running · cargo test");
     assert_eq!(
         full.rows[1].trim_end(),
         "opus · 12.3k tokens · $0.42 · 2 children"

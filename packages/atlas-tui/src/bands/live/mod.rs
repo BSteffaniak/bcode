@@ -23,7 +23,7 @@ use crate::keymap::{AtlasKeymap, DOCK_SCOPE, PANEL_SCOPE};
 use crate::panel::{Focus, Pending, SessionPanel};
 use crate::theme::AtlasTheme;
 use transcript::{TranscriptSource, tool_summary};
-use widgets::{Gutter, Rule};
+use widgets::{Flow, Gutter, Rule, Toggle};
 
 /// Layout identity of the transcript list.
 pub const TRANSCRIPT_ID: &str = "atlas.transcript";
@@ -124,16 +124,24 @@ impl LiveBand<'_> {
         } else {
             "Message (Enter sends, Shift+Enter or Ctrl+J adds a line)"
         };
-        column.child(Gutter::new(
-            Line::from_spans(vec![Span::styled("› ", theme.prompt)]),
-            TextInputComponent::new(
-                COMPOSER_ID,
-                &self.panel.composer,
-                &self.panel.composer_policy,
+        column.child(
+            Toggle::new(
+                COMPOSER_PRESS,
+                Gutter::new(
+                    Line::from_spans(vec![Span::styled("› ", theme.prompt)]),
+                    TextInputComponent::new(
+                        COMPOSER_ID,
+                        &self.panel.composer,
+                        &self.panel.composer_policy,
+                    )
+                    .focused(self.panel.focus == Focus::Composer)
+                    .placeholder(placeholder, theme.placeholder),
+                ),
+                &self.panel.dock_pressed,
             )
-            .focused(self.panel.focus == Focus::Composer)
-            .placeholder(placeholder, theme.placeholder),
-        ))
+            .scoped(COMPOSER_HIT_PREFIX)
+            .forwarding(),
+        )
     }
 
     fn status(&self) -> TextBlock {
@@ -212,13 +220,56 @@ impl LiveBand<'_> {
         Line::from_spans(spans)
     }
 
-    /// The dock rows of a question-plugin prompt.
-    fn question_lines(
+    /// The dock's action buttons: each entry's key and label, pressed as `press`.
+    fn buttons(&self, entries: &[(&str, &str, &str, &'static str)]) -> Element<'_> {
+        let theme = self.theme;
+        let mut flow = Flow::new("atlas.dock.buttons", 3);
+        for (scope, id, label, press) in entries {
+            let Some(key) = self.keymap.key(scope, id) else {
+                continue;
+            };
+            let line = Line::from_spans(vec![
+                Span::styled(key.to_owned(), theme.prompt),
+                Span::styled(format!(" {label}"), theme.muted),
+            ]);
+            flow = flow.child(
+                Toggle::new(
+                    *press,
+                    TextBlock::new(Text::from_lines(vec![line])).wrap(TextWrap::None),
+                    &self.panel.dock_pressed,
+                )
+                .scoped(DOCK_HIT_PREFIX),
+            );
+        }
+        Element::new(flow)
+    }
+
+    /// One dock line: wrapped, and pressed as `press` (a click focuses the dock).
+    fn dock_line(
         &self,
+        line: Line,
+        press: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> Element<'_> {
+        let press: std::borrow::Cow<'static, str> = press.into();
+        Element::new(
+            Toggle::new(
+                press,
+                TextBlock::new(Text::from_lines(vec![line]))
+                    .wrap(TextWrap::Word)
+                    .style(Style::new()),
+                &self.panel.dock_pressed,
+            )
+            .scoped(DOCK_HIT_PREFIX),
+        )
+    }
+
+    /// The dock rows of a question-plugin prompt.
+    fn question_rows<'s>(
+        &'s self,
         interaction: &bcode_session_view_models::InteractionViewSummary,
         questions: &[crate::interaction::Question],
         focused: bool,
-        lines: &mut Vec<Line>,
+        rows: &mut Vec<Element<'s>>,
     ) {
         let theme = self.theme;
         let answer = self
@@ -240,7 +291,7 @@ impl LiveBand<'_> {
                 head.push(Span::styled(format!("{header}: "), theme.attention));
             }
             head.push(Span::styled(question.text.clone(), theme.attention));
-            lines.push(Line::from_spans(head));
+            rows.push(self.dock_line(Line::from_spans(head), DOCK_PRESS));
             for (index, choice) in question.choices.iter().enumerate() {
                 let selected =
                     answer.is_some_and(|answer| answer.selected[current].contains(&index));
@@ -263,26 +314,34 @@ impl LiveBand<'_> {
                 if let Some(description) = &choice.description {
                     spans.push(Span::styled(format!(" — {description}"), theme.muted));
                 }
-                lines.push(Line::from_spans(spans));
+                rows.push(
+                    self.dock_line(Line::from_spans(spans), format!("{CHOICE_PRESS}{index}")),
+                );
             }
             if let Some(custom) = answer.and_then(|answer| answer.custom[current].as_ref()) {
-                lines.push(Line::from_spans(vec![Span::styled(
-                    format!("answer: {custom}"),
-                    theme.text,
-                )]));
+                rows.push(self.dock_line(
+                    Line::from_spans(vec![Span::styled(format!("answer: {custom}"), theme.text)]),
+                    DOCK_PRESS,
+                ));
             }
         }
-        lines.push(if focused {
-            self.hint(&[
-                (DOCK_SCOPE, "atlas.dock.toggle", "select"),
-                (DOCK_SCOPE, "atlas.dock.submit", "send"),
-                (DOCK_SCOPE, "atlas.dock.type", "type an answer"),
-                (DOCK_SCOPE, "atlas.dock.dismiss", "dismiss"),
+        rows.push(if focused {
+            self.buttons(&[
+                (DOCK_SCOPE, "atlas.dock.toggle", "select", DOCK_PRESS),
+                (DOCK_SCOPE, "atlas.dock.submit", "send", SUBMIT_PRESS),
+                (DOCK_SCOPE, "atlas.dock.type", "type an answer", TYPE_PRESS),
+                (DOCK_SCOPE, "atlas.dock.dismiss", "dismiss", DISMISS_PRESS),
             ])
         } else if self.panel.typing_answer {
-            self.hint(&[(PANEL_SCOPE, "atlas.dock.focus", "choices")])
+            self.dock_line(
+                self.hint(&[(PANEL_SCOPE, "atlas.dock.focus", "choices")]),
+                DOCK_PRESS,
+            )
         } else {
-            self.hint(&[(PANEL_SCOPE, "atlas.dock.focus", "answer")])
+            self.dock_line(
+                self.hint(&[(PANEL_SCOPE, "atlas.dock.focus", "answer")]),
+                DOCK_PRESS,
+            )
         });
     }
 
@@ -290,45 +349,64 @@ impl LiveBand<'_> {
         let theme = self.theme;
         let pending = self.panel.pending()?;
         let focused = self.panel.focus == Focus::Dock;
-        let mut lines = Vec::new();
+        let mut rows = Vec::new();
         match pending {
             Pending::Permission(permission) => {
-                lines.push(Line::from_spans(vec![
-                    Span::styled(format!("Allow {}? ", permission.tool_name), theme.attention),
-                    Span::styled(tool_summary(Some(&permission.arguments_json)), theme.text),
-                ]));
+                rows.push(self.dock_line(
+                    Line::from_spans(vec![
+                        Span::styled(format!("Allow {}? ", permission.tool_name), theme.attention),
+                        Span::styled(tool_summary(Some(&permission.arguments_json)), theme.text),
+                    ]),
+                    DOCK_PRESS,
+                ));
                 if let Some(detail) = permission.detail.as_deref() {
-                    lines.push(Line::from_spans(vec![Span::styled(
-                        detail.to_owned(),
-                        theme.muted,
-                    )]));
+                    rows.push(self.dock_line(
+                        Line::from_spans(vec![Span::styled(detail.to_owned(), theme.muted)]),
+                        DOCK_PRESS,
+                    ));
                 }
-                lines.push(if focused {
-                    self.hint(&[
-                        (DOCK_SCOPE, "atlas.dock.approve", "approve"),
-                        (DOCK_SCOPE, "atlas.dock.approveAlways", "always"),
-                        (DOCK_SCOPE, "atlas.dock.deny", "deny"),
-                        (DOCK_SCOPE, "atlas.dock.focus", "composer"),
+                rows.push(if focused {
+                    self.buttons(&[
+                        (DOCK_SCOPE, "atlas.dock.approve", "approve", APPROVE_PRESS),
+                        (
+                            DOCK_SCOPE,
+                            "atlas.dock.approveAlways",
+                            "always",
+                            ALWAYS_PRESS,
+                        ),
+                        (DOCK_SCOPE, "atlas.dock.deny", "deny", DENY_PRESS),
+                        (DOCK_SCOPE, "atlas.dock.focus", "composer", COMPOSER_PRESS),
                     ])
                 } else {
-                    self.hint(&[(PANEL_SCOPE, "atlas.dock.focus", "answer")])
+                    self.dock_line(
+                        self.hint(&[(PANEL_SCOPE, "atlas.dock.focus", "answer")]),
+                        DOCK_PRESS,
+                    )
                 });
             }
             Pending::Interaction(interaction) => match Prompt::of(interaction) {
                 Prompt::Questions(questions) => {
-                    self.question_lines(interaction, &questions, focused, &mut lines);
+                    self.question_rows(interaction, &questions, focused, &mut rows);
                 }
                 Prompt::Generic { title, detail } => {
-                    lines.push(Line::from_spans(vec![Span::styled(title, theme.attention)]));
+                    rows.push(self.dock_line(
+                        Line::from_spans(vec![Span::styled(title, theme.attention)]),
+                        DOCK_PRESS,
+                    ));
                     for line in detail.lines().take(GENERIC_DETAIL_LINES) {
-                        lines.push(Line::from_spans(vec![Span::styled(
-                            line.to_owned(),
-                            theme.muted,
-                        )]));
+                        rows.push(self.dock_line(
+                            Line::from_spans(vec![Span::styled(line.to_owned(), theme.muted)]),
+                            DOCK_PRESS,
+                        ));
                     }
-                    lines.push(self.hint(&[
-                        (DOCK_SCOPE, "atlas.dock.submit", "type a response"),
-                        (DOCK_SCOPE, "atlas.dock.dismiss", "cancel"),
+                    rows.push(self.buttons(&[
+                        (
+                            DOCK_SCOPE,
+                            "atlas.dock.submit",
+                            "type a response",
+                            SUBMIT_PRESS,
+                        ),
+                        (DOCK_SCOPE, "atlas.dock.dismiss", "cancel", DISMISS_PRESS),
                     ]));
                 }
             },
@@ -338,14 +416,40 @@ impl LiveBand<'_> {
         } else {
             theme.muted
         };
+        let mut column = Column::new();
+        for row in rows {
+            column = column.child_element(row);
+        }
         Some(Element::new(Gutter::new(
             Line::from_spans(vec![Span::styled("▍ ", marker_style)]),
-            TextBlock::new(Text::from_lines(lines))
-                .wrap(TextWrap::Word)
-                .style(Style::new()),
+            column,
         )))
     }
 }
+
+/// Hit-region prefix of the dock's and the composer's press regions.
+pub const DOCK_HIT_PREFIX: &str = "atlas.dock";
+/// Hit-region prefix of the composer's press region.
+pub const COMPOSER_HIT_PREFIX: &str = "atlas.composer.press";
+/// What a press in the dock or on the composer asks of the panel
+/// ([`SessionPanel::drain_dock`]).
+pub const DOCK_PRESS: &str = "dock";
+/// A press on the composer: it takes the keyboard.
+pub const COMPOSER_PRESS: &str = "composer";
+/// A press on a question's choice: the suffix is its index.
+pub const CHOICE_PRESS: &str = "choice.";
+/// A press on the approve button.
+pub const APPROVE_PRESS: &str = "approve";
+/// A press on the approve-and-remember button.
+pub const ALWAYS_PRESS: &str = "always";
+/// A press on the deny button.
+pub const DENY_PRESS: &str = "deny";
+/// A press on the send button.
+pub const SUBMIT_PRESS: &str = "submit";
+/// A press on the type-an-answer button.
+pub const TYPE_PRESS: &str = "type";
+/// A press on the dismiss button.
+pub const DISMISS_PRESS: &str = "dismiss";
 
 impl Component for LiveBand<'_> {
     fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {

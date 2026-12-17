@@ -1,6 +1,6 @@
 area 0,0 44x4
 [text]
-  0|⠋ running · Edit src/main.rs                |
+  0|⠋ running · cargo test                      |
   1|opus · 12.3k tokens · $0.42 · 2 children    |
   2|↳ All tests pass                            |
   3|                                            |

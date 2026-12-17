@@ -133,9 +133,11 @@ impl<'a> Status<'a> {
             .get()
             .and_then(|activity| activity.evidence.as_ref());
         let glance = session.glance.get();
-        let operation = glance
-            .and_then(|glance| glance.current_operation.as_deref())
-            .or_else(|| evidence.and_then(|evidence| evidence.current_operation.as_deref()))
+        // Activity evidence is pushed live; a glance is a periodic sample. The live one wins.
+        let operation = evidence
+            .and_then(|evidence| evidence.current_operation.as_deref())
+            .filter(|operation| !operation.trim().is_empty())
+            .or_else(|| glance.and_then(|glance| glance.current_operation.as_deref()))
             .filter(|operation| !operation.trim().is_empty());
         let (permissions, inputs) = evidence.map_or_else(
             || {
@@ -146,10 +148,14 @@ impl<'a> Status<'a> {
             },
             |evidence| (evidence.permission_waits, evidence.input_waits),
         );
-        let pending = glance
-            .and_then(|glance| glance.pending_interactions)
-            .unwrap_or(0)
-            .max(permissions.saturating_add(inputs));
+        let pending = if evidence.is_some() {
+            permissions.saturating_add(inputs)
+        } else {
+            glance
+                .and_then(|glance| glance.pending_interactions)
+                .unwrap_or(0)
+                .max(permissions.saturating_add(inputs))
+        };
         Self {
             kind,
             permissions,

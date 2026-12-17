@@ -1,5 +1,6 @@
 //! Small layout components the live band composes from BMUX primitives.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use bmux_tui::component::{
@@ -120,25 +121,44 @@ impl Component for Rule {
 /// regions and input agree under clipping and scrolling.
 pub struct Toggle<'a> {
     id: LayoutId,
-    key: &'a str,
+    key: Cow<'a, str>,
     child: Element<'a>,
     pressed: &'a RefCell<Vec<String>>,
+    forward: bool,
 }
 
 impl<'a> Toggle<'a> {
     /// A toggle for item `key` around `child`, queueing presses into `pressed`.
     #[must_use]
     pub fn new(
-        key: &'a str,
+        key: impl Into<Cow<'a, str>>,
         child: impl Component + 'a,
         pressed: &'a RefCell<Vec<String>>,
     ) -> Self {
+        let key = key.into();
         Self {
             id: LayoutId::new(format!("atlas.toggle.{key}")),
             key,
             child: Element::new(child),
             pressed,
+            forward: false,
         }
+    }
+
+    /// Return this toggle identified under `prefix` instead of `atlas.toggle` (its hit region
+    /// and layout identity), for presses that are not transcript item toggles.
+    #[must_use]
+    pub fn scoped(mut self, prefix: &str) -> Self {
+        self.id = LayoutId::new(format!("{prefix}.{}", self.key));
+        self
+    }
+
+    /// Return this toggle passing every event on to its child after recording a press (a
+    /// focusable region around an interactive child, such as the composer).
+    #[must_use]
+    pub const fn forwarding(mut self) -> Self {
+        self.forward = true;
+        self
     }
 }
 
@@ -167,23 +187,103 @@ impl Component for Toggle<'_> {
     }
 
     fn event(&self, event: &Event, layout: &LayoutNode, cx: &mut EventCx<'_>) -> EventOutcome {
-        let Event::Mouse(mouse) = event else {
-            return EventOutcome::Ignored;
+        let pressed = match event {
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => cx
+                .find_visible_rect(&layout.id)
+                .is_some_and(|visible| visible.contains(mouse.position)),
+            _ => false,
         };
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
-            return EventOutcome::Ignored;
+        if pressed {
+            self.pressed
+                .borrow_mut()
+                .push(self.key.clone().into_owned());
         }
-        let Some(visible) = cx.find_visible_rect(&layout.id) else {
-            return EventOutcome::Ignored;
-        };
-        if !visible.contains(mouse.position) {
-            return EventOutcome::Ignored;
+        if self.forward
+            && let Some(child) = layout.children.first()
+        {
+            let outcome = cx.with_child(child, |cx| self.child.event(event, &child.node, cx));
+            if outcome != EventOutcome::Ignored || !pressed {
+                return outcome;
+            }
         }
-        self.pressed.borrow_mut().push(self.key.to_owned());
-        EventOutcome::Redraw
+        if pressed {
+            EventOutcome::Redraw
+        } else {
+            EventOutcome::Ignored
+        }
     }
 
     fn revision(&self) -> ComponentRevision {
         self.child.revision()
+    }
+}
+
+/// Children laid out left to right on one row, each at its own width, separated by `gap`
+/// columns; children that do not fit the width are left out (not painted, not routed).
+pub struct Flow<'a> {
+    id: LayoutId,
+    gap: u64,
+    children: Vec<Element<'a>>,
+}
+
+impl<'a> Flow<'a> {
+    /// An empty flow identified as `id`.
+    #[must_use]
+    pub fn new(id: impl Into<String>, gap: u64) -> Self {
+        Self {
+            id: LayoutId::new(id.into()),
+            gap,
+            children: Vec::new(),
+        }
+    }
+
+    /// Append `child`.
+    #[must_use]
+    pub fn child(mut self, child: impl Component + 'a) -> Self {
+        self.children.push(Element::new(child));
+        self
+    }
+}
+
+impl Component for Flow<'_> {
+    fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
+        let width = constraints.max_width();
+        let mut x = 0u64;
+        let mut placed = Vec::new();
+        for child in &self.children {
+            let left = width.saturating_sub(x);
+            if left == 0 {
+                break;
+            }
+            let node = child.layout(Constraints::new(0, left, 1, Some(1)), cx);
+            if node.size.width > left {
+                break;
+            }
+            let next = x.saturating_add(node.size.width);
+            placed.push(ChildLayout::new(x, 0, node));
+            x = next.saturating_add(self.gap);
+        }
+        let height = u64::from(!placed.is_empty());
+        LayoutNode::with_children(
+            self.id.clone(),
+            constraints.constrain(LogicalSize::new(width, height)),
+            placed,
+        )
+    }
+
+    fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
+        for (child, placed) in self.children.iter().zip(&layout.children) {
+            cx.paint_retained(child, placed);
+        }
+    }
+
+    fn event(&self, event: &Event, layout: &LayoutNode, cx: &mut EventCx<'_>) -> EventOutcome {
+        for (child, placed) in self.children.iter().zip(&layout.children) {
+            let outcome = cx.with_child(placed, |cx| child.event(event, &placed.node, cx));
+            if outcome != EventOutcome::Ignored {
+                return outcome;
+            }
+        }
+        EventOutcome::Ignored
     }
 }

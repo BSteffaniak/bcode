@@ -3,19 +3,19 @@ area 0,0 60x20
   0|⠋ running                                                   |
   1|────────────────────────────────────────────────────────────|
   2|› Fix the flaky test in the scheduler                       |
-  3|● Looking at it.                                            |
-  4|  The race is in `tick`.                                    |
-  5|  I will add a barrier.                                     |
-  6|  Then rerun. …                                             |
-  7|⏺ 3 tool calls (shell ×2, read)                             |
-  8|● Spawning a reviewer.                                      |
-  9|┃ ⠋ Reviewer                                                |
- 10|  ⠋ running · reading diff                                  |
+  3|● Looking at it. The race is in tick. I will add a barrier. |
+  4|  Then rerun. …                                             |
+  5|⏺ 3 tool calls (shell ×2, read)                             |
+  6|● Spawning a reviewer.                                      |
+  7|┃ ⠋ Reviewer                                                |
+  8|  ⠋ running · reading diff                                  |
+  9|                                                            |
+ 10|                                                            |
  11|                                                            |
  12|                                                            |
- 13|                                                            |
+ 13|⏺ shell cargo test -p sched  running                        |
  14|                                                            |
- 15|⏺ shell cargo test -p sched  running                        |
+ 15|                                                            |
  16|                                                            |
  17|                                                            |
  18|                                                            |
@@ -32,19 +32,19 @@ area 0,0 60x20
   0 s0*9 s1*51
   1 s2*60
   2 s3*2 s1*58
-  3 s4*2 s1*58
+  3 s4*2 s1*30 s0*4 s1*24
   4 s1*60
-  5 s1*60
-  6 s1*60
-  7 s5*2 s6*12 s2*17 s1*29
-  8 s4*2 s1*58
-  9 s0*4 s1*56
- 10 s1*2 s0*9 s1*49
+  5 s5*2 s6*12 s2*17 s1*29
+  6 s4*2 s1*58
+  7 s0*4 s1*56
+  8 s1*2 s0*9 s1*49
+  9 s1*60
+ 10 s1*60
  11 s1*60
  12 s1*60
- 13 s1*60
+ 13 s0*2 s6*5 s1*1 s2*19 s1*1 s0*8 s1*24
  14 s1*60
- 15 s0*2 s6*5 s1*1 s2*19 s1*1 s0*8 s1*24
+ 15 s1*60
  16 s1*60
  17 s1*60
  18 s1*60

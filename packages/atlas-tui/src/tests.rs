@@ -675,3 +675,48 @@ fn the_panel_is_live_content_of_the_plane() {
     assert_eq!(live.clip, Rect::new(0, 0, 60, 20));
     assert_eq!((live.x, live.y), (0, 0));
 }
+
+/// The cell where `needle` starts in `rows`.
+fn find_cell(rows: &[String], needle: &str) -> (u16, u16) {
+    rows.iter()
+        .enumerate()
+        .find_map(|(y, row)| {
+            row.find(needle).map(|byte| {
+                let x = row[..byte].chars().count();
+                (
+                    u16::try_from(x).expect("column"),
+                    u16::try_from(y).expect("row"),
+                )
+            })
+        })
+        .unwrap_or_else(|| panic!("{needle:?} in {rows:#?}"))
+}
+
+fn press(atlas: &mut Atlas<RecordingHost>, (x, y): (u16, u16)) {
+    click(atlas, Point::new(x, y));
+}
+
+#[test]
+fn the_dock_takes_clicks_on_its_buttons_choices_and_the_composer() {
+    let mut pending = conversation();
+    pending.permissions.push(permission());
+    let (mut atlas, panel) = atlas_with(pending);
+    let rows = paint(&mut atlas, 60, 20).rows;
+    // A click on the composer takes the keyboard from the dock; one on the dock gives it back.
+    press(&mut atlas, find_cell(&rows, "Message"));
+    assert_eq!(atlas.panel(panel).expect("panel").focus, Focus::Composer);
+    let rows = paint(&mut atlas, 60, 20).rows;
+    press(&mut atlas, find_cell(&rows, "Allow shell?"));
+    assert_eq!(atlas.panel(panel).expect("panel").focus, Focus::Dock);
+    let rows = paint(&mut atlas, 60, 20).rows;
+    // The approve button is where it is painted.
+    press(&mut atlas, find_cell(&rows, "approve"));
+    match &atlas.host().dispatched.borrow()[0].action {
+        SessionViewAction::ResolvePermission {
+            permission_id,
+            approved,
+            ..
+        } => assert_eq!((permission_id.as_str(), *approved), ("p1", true)),
+        other => panic!("unexpected {other:?}"),
+    }
+}

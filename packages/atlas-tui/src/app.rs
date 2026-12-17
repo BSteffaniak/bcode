@@ -35,8 +35,8 @@ use bcode_plugin_models::notification::PluginNotificationSnapshot;
 use bcode_plugin_models::tui_visual::SerializedTuiRow;
 use bcode_session_models::{SessionId, SessionSummary};
 use bmux_keyboard::{KeyCode, KeyStroke};
-use bmux_tui::component::{Component, Constraints, LayoutCx};
-use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+use bmux_tui::component::{Component, Constraints, EventCx, LayoutCx};
+use bmux_tui::event::{Event, EventOutcome, MouseButton, MouseEvent, MouseEventKind};
 use bmux_tui::geometry::{Point, Rect};
 use bmux_tui::paint::{LocalRect, PaintCx};
 use bmux_tui::style::Style;
@@ -1321,6 +1321,39 @@ impl<H: Host> Atlas<H> {
         cx.paint_component(&LiveBand::strip(panel, &self.theme, &self.keymap), body);
     }
 
+    /// Route a pointer event inside the floating composer strip to its dock and composer,
+    /// through the same layout the strip is painted from.
+    fn strip_pointer(&mut self, event: &Event, strip: Rect, id: PanelId) -> Outcome {
+        let body = Rect::new(
+            strip.x,
+            strip.y + 1,
+            strip.width,
+            strip.height.saturating_sub(1),
+        );
+        let outcome = {
+            let Some(panel) = self.panels.get(&id) else {
+                return Outcome::default();
+            };
+            let band = LiveBand::strip(panel, &self.theme, &self.keymap);
+            let mut cx = LayoutCx::new();
+            let layout = band.layout(
+                Constraints::tight(bmux_tui::geometry::Size::new(body.width, body.height)),
+                &mut cx,
+            );
+            let mut events = EventCx::with_clip(&layout, body);
+            events.with_transform(0, 0, i32::from(body.x), i64::from(body.y), body, |cx| {
+                band.event(event, &layout, cx)
+            })
+        };
+        let rows = self.transcript_rows(id);
+        let Some(panel) = self.panels.get_mut(&id) else {
+            return Outcome::default();
+        };
+        let handled = panel.drain_dock(rows);
+        let redraw = handled.redraw || outcome != EventOutcome::Ignored;
+        self.run_effects(id, handled.effects, redraw)
+    }
+
     fn paint_hints(&self, cx: &mut PaintCx<'_, '_>, viewport: Rect) {
         if viewport.height < 3 || self.composer_strip_rect(viewport).is_some() {
             return;
@@ -1714,10 +1747,10 @@ impl<H: Host> Atlas<H> {
             }
             return Outcome::default();
         }
-        if let Some((strip, _)) = self.composer_strip_rect(self.viewport)
+        if let Some((strip, panel)) = self.composer_strip_rect(self.viewport)
             && strip.contains(mouse.position)
         {
-            return Outcome::default();
+            return self.strip_pointer(event, strip, panel);
         }
         let wheel = matches!(
             mouse.kind,
@@ -1750,8 +1783,21 @@ impl<H: Host> Atlas<H> {
                 && let Some(item) = routing.item
             {
                 let mut redraw = routing.needs_redraw();
-                if let Some(panel) = self.panels.get_mut(&PanelId(item.0)) {
+                let rows = self.transcript_rows(PanelId(item.0));
+                let effects = if let Some(panel) = self.panels.get_mut(&PanelId(item.0)) {
                     redraw |= panel.transcript.drain_pressed();
+                    let handled = panel.drain_dock(rows);
+                    redraw |= handled.redraw;
+                    handled.effects
+                } else {
+                    Vec::new()
+                };
+                if !effects.is_empty() {
+                    let outcome = self.run_effects(PanelId(item.0), effects, true);
+                    if let Some(node) = self.entries.get(&item).map(|e| e.node.clone()) {
+                        self.select(&node);
+                    }
+                    return outcome;
                 }
                 if routing.consumed() {
                     if matches!(mouse.kind, MouseEventKind::Down(_))

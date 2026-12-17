@@ -143,6 +143,9 @@ pub struct SessionPanel {
     pub failed: Option<String>,
     /// The daemon stopped while idle; the feed reattaches when real work starts one again.
     pub dormant: bool,
+    /// Presses on the dock and the composer during the last event routing, drained by
+    /// [`Self::drain_dock`].
+    pub dock_pressed: RefCell<Vec<String>>,
 }
 
 impl SessionPanel {
@@ -168,6 +171,7 @@ impl SessionPanel {
             last_submitted: None,
             failed: None,
             dormant: false,
+            dock_pressed: RefCell::new(Vec::new()),
         }
     }
 
@@ -308,6 +312,59 @@ impl SessionPanel {
             return self.dock_key(event);
         }
         self.compose(event)
+    }
+
+    /// Apply the presses on the dock and the composer recorded during event routing: a press
+    /// moves the keyboard there, and a choice or button acts as its key does.
+    pub fn drain_dock(&mut self, viewport_rows: u64) -> Handled {
+        use crate::bands::live::{
+            ALWAYS_PRESS, APPROVE_PRESS, CHOICE_PRESS, COMPOSER_PRESS, DENY_PRESS, DISMISS_PRESS,
+            DOCK_PRESS, SUBMIT_PRESS, TYPE_PRESS,
+        };
+        let presses = std::mem::take(self.dock_pressed.get_mut());
+        let mut handled = Handled::default();
+        for press in presses {
+            let pending = self.pending().is_some();
+            let step = match press.as_str() {
+                COMPOSER_PRESS => {
+                    if self.focus == Focus::Composer {
+                        continue;
+                    }
+                    self.focus = Focus::Composer;
+                    Handled::redraw()
+                }
+                DOCK_PRESS if pending => {
+                    self.focus = Focus::Dock;
+                    self.typing_answer = false;
+                    Handled::redraw()
+                }
+                APPROVE_PRESS => self.run(Action::Approve, viewport_rows),
+                ALWAYS_PRESS => self.run(Action::ApproveAlways, viewport_rows),
+                DENY_PRESS => self.run(Action::Deny, viewport_rows),
+                SUBMIT_PRESS => self.run(Action::Submit, viewport_rows),
+                TYPE_PRESS => self.run(Action::TypeAnswer, viewport_rows),
+                DISMISS_PRESS => self.run(Action::Dismiss, viewport_rows),
+                choice => {
+                    let Some(index) = choice
+                        .strip_prefix(CHOICE_PRESS)
+                        .and_then(|index| index.parse::<usize>().ok())
+                    else {
+                        continue;
+                    };
+                    self.focus = Focus::Dock;
+                    self.typing_answer = false;
+                    if let Some((_, Prompt::Questions(questions), answer)) = self.question() {
+                        answer.cursor = index;
+                        answer.choose(&questions, index);
+                    }
+                    Handled::redraw()
+                }
+            };
+            handled.consumed |= step.consumed;
+            handled.redraw |= step.redraw;
+            handled.effects.extend(step.effects);
+        }
+        handled
     }
 
     fn dock_key(&mut self, event: &Event) -> Handled {
