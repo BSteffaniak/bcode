@@ -203,7 +203,7 @@ fn settled_children_scroll_through_the_rendered_monitor() {
                 let child = children.iter().find(|child| child.id == id).unwrap();
                 let line = frame.buffer().row_symbols(rect.y).unwrap();
                 assert!(
-                    line.contains(child.display_title()) && line.contains("Settled"),
+                    line.contains(child.display_title()) && line.contains('✓'),
                     "{line}"
                 );
                 assert!(visible.insert(id, rect.y).is_none());
@@ -226,7 +226,10 @@ fn settled_children_scroll_through_the_rendered_monitor() {
 
 #[test]
 fn monitor_visual_resize_round_trip() {
-    let (presentation, context) = fixture();
+    let (presentation, mut context) = fixture();
+    context.tree = true;
+    context.overlay = true;
+    context.expanded = true;
     let selected = presentation.details.as_ref().unwrap().session_id;
     let mut app = BmuxApp::new_with_history(context.current_session, &[], &[]);
     disable_theme_transition(&mut app);
@@ -283,7 +286,7 @@ fn monitor_visual_resize_round_trip() {
                 .rect;
             let line = buffer.row_symbols(row.y).unwrap();
             assert!(line.contains(TITLE), "{line}");
-            assert!(line.contains("Running"), "{line}");
+            assert!(line.contains('●') && line.contains('◇'), "{line}");
             if width == 132 {
                 for label in ["Idle", "Queued", "Failed", "Unverified", "input"] {
                     assert!(text.contains(label), "missing {label}");
@@ -295,6 +298,119 @@ fn monitor_visual_resize_round_trip() {
                 } else {
                     original = Some(snapshot);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_monitor_keeps_titles_and_routes_only_visible_controls() {
+    let (mut presentation, mut context) = fixture();
+    let app = BmuxApp::new_with_history(context.current_session, &[], &[]);
+    let selected = presentation.rows[1].session_id;
+    presentation.rows[1].depth = 900;
+    presentation.rows[1].ancestor_continuations = vec![true; 4];
+    context.pinned = true;
+    context.searching = true;
+    context.filter = "部署".into();
+    for (overlay, focused, title) in [
+        (false, false, "○ Sessions"),
+        (false, true, "● Sessions"),
+        (true, true, "● Switch session"),
+    ] {
+        context.overlay = overlay;
+        context.tree = !overlay;
+        context.groups = if overlay {
+            vec![(0, "▾ Running (5)".into()), (5, "▸ Idle (4)".into())]
+        } else {
+            vec![]
+        };
+        for width in [26, 32, 44, 132] {
+            let area = Rect::new(3, 2, width, 16);
+            let mut buffer = Buffer::empty(Rect::new(0, 0, area.right() + 1, area.bottom() + 1));
+            let hits = paint_with_context(
+                &presentation,
+                &context,
+                area,
+                focused,
+                styles(&app),
+                &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+            );
+            let text = rendered_text(&buffer);
+            assert!(text.contains(title), "{text}");
+            assert!(text.contains("Search  部署▏"));
+            assert_eq!(text.matches(TITLE).count(), 1);
+            assert!(!text.contains("Partial") && !text.contains("Enter open"));
+            assert!(!text.contains(&selected.to_string()));
+            let hit = |action| hits.iter().find(|hit| hit.action == action).unwrap().rect;
+            let row = hit(MonitorAction::Select(selected));
+            assert!(buffer.row_symbols(row.y).unwrap().contains(TITLE));
+            let close = hit(MonitorAction::Close);
+            assert_eq!(
+                buffer
+                    .get(Point::new(close.x + 1, close.y))
+                    .unwrap()
+                    .symbol
+                    .as_str(),
+                "×"
+            );
+            assert!(
+                buffer
+                    .row_symbols(hit(MonitorAction::LoadMore).y)
+                    .unwrap()
+                    .contains("Load more")
+            );
+            for region in &hits {
+                assert_eq!(MonitorAction::from_key(&region.key()), Some(region.action));
+                assert_eq!(region.rect.intersection(area), region.rect);
+            }
+            if overlay {
+                assert_eq!(text.matches("Running").count(), 1);
+                assert!(hit(MonitorAction::Group(0)).y < row.y);
+                assert!(hit(MonitorAction::Group(1)).y > row.y);
+            } else {
+                let toggle = hit(MonitorAction::ToggleExpansion(selected));
+                assert_eq!(toggle.intersection(row), toggle);
+                assert_eq!(
+                    buffer
+                        .get(Point::new(toggle.x, toggle.y))
+                        .unwrap()
+                        .symbol
+                        .as_str(),
+                    "▸"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tiny_sidebar_never_registers_an_invisible_close() {
+    let (presentation, context) = fixture();
+    let app = BmuxApp::new_with_history(context.current_session, &[], &[]);
+    for width in 1..=8 {
+        for height in 1..=4 {
+            let area = Rect::new(0, 0, width, height);
+            let mut buffer = Buffer::empty(area);
+            let hits = paint_with_context(
+                &presentation,
+                &context,
+                area,
+                true,
+                styles(&app),
+                &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+            );
+            let close = hits.iter().find(|hit| hit.action == MonitorAction::Close);
+            assert_eq!(close.is_some(), height > 1 && width >= 3);
+            if let Some(hit) = close {
+                assert_eq!(
+                    buffer
+                        .get(Point::new(hit.rect.x + 1, hit.rect.y))
+                        .unwrap()
+                        .symbol
+                        .as_str(),
+                    "×"
+                );
             }
         }
     }

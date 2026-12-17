@@ -205,6 +205,8 @@ pub struct MonitorStyles {
 /// A monitor action, independent of display strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorAction {
+    /// Dismiss the visible monitor.
+    Close,
     /// Select a row without opening it.
     Select(SessionId),
     /// Select a row and toggle its branch.
@@ -217,6 +219,9 @@ pub enum MonitorAction {
 
 impl MonitorAction {
     pub(crate) fn from_key(key: &str) -> Option<Self> {
+        if key == "child-monitor-close" {
+            return Some(Self::Close);
+        }
         if key == "child-monitor-more" {
             return Some(Self::LoadMore);
         }
@@ -244,6 +249,7 @@ impl MonitorHit {
     #[must_use]
     pub fn key(self) -> String {
         match self.action {
+            MonitorAction::Close => "child-monitor-close".to_owned(),
             MonitorAction::Select(id) => format!("child-monitor:{id}"),
             MonitorAction::ToggleExpansion(id) => format!("child-monitor-expand:{id}"),
             MonitorAction::Group(index) => format!("child-monitor-group:{index}"),
@@ -255,7 +261,11 @@ impl MonitorHit {
 /// Supplemental observation chrome, kept separate for row-constructor compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MonitorContext {
-    /// Remains visible when focus returns to the composer.
+    /// Actual placement; a preferred sidebar may temporarily use an overlay.
+    pub overlay: bool,
+    /// Management view, with details when space permits.
+    pub expanded: bool,
+    /// User preference for a persistent sidebar, independent of placement.
     pub pinned: bool,
     /// The quick switcher or expanded manager owns focus over chat.
     pub overlay: bool,
@@ -340,19 +350,23 @@ pub fn paint_with_context(
         return Vec::new();
     }
     let border = if focused { theme.focused } else { theme.border };
+    let inset = u64::from(if context.overlay {
+        area.width >= 42
+    } else {
+        area.width >= 12
+    });
     let shell = Surface::new(TextBlock::new(""))
-        .border(Border::rounded().style(bmux_tui::style::Style {
+        .padding(bmux_tui::component::LogicalInsets::new(0, inset, 0, inset))
+        .background(theme.raised)
+        .content_style(theme.text);
+    let shell = if context.overlay && area.width >= 6 && area.height >= 5 {
+        shell.border(Border::rounded().style(bmux_tui::style::Style {
             bg: theme.raised.bg,
             ..border
         }))
-        .padding(bmux_tui::component::LogicalInsets::new(
-            0,
-            u64::from(area.width >= 42),
-            0,
-            u64::from(area.width >= 42),
-        ))
-        .background(theme.raised)
-        .content_style(theme.text);
+    } else {
+        shell
+    };
     let shell_layout = shell.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
     frame.with_child(
         i32::from(area.x),
@@ -374,13 +388,24 @@ pub fn paint_with_context(
     if inner.is_empty() {
         return Vec::new();
     }
-    let (tree_area, detail_area) = split_areas(inner, presentation.details.is_some());
+    let mut hits = Vec::new();
+    let content = if inner.height > 1 {
+        let header = Rect::new(inner.x, inner.y, inner.width, 1);
+        if let Some(close) = paint_header(header, context, focused, theme, frame) {
+            hits.push(close);
+        }
+        Rect::new(inner.x, header.bottom(), inner.width, inner.height - 1)
+    } else {
+        inner
+    };
+    let (tree_area, detail_area) =
+        split_areas(content, context.expanded && presentation.details.is_some());
     if let Some(detail_area) = detail_area
         && let Some(row) = &presentation.details
     {
         paint_details(row, context, detail_area, theme, frame);
     }
-    paint_lists(
+    hits.extend(paint_lists(
         presentation,
         context,
         tree_area,
@@ -388,7 +413,8 @@ pub fn paint_with_context(
         focused,
         theme,
         frame,
-    )
+    ));
+    hits
 }
 
 const fn list_styles(theme: MonitorStyles) -> SelectableListStyles {
@@ -565,48 +591,59 @@ fn monitor_hits<'a>(
     hits
 }
 
-fn monitor_header(
-    presentation: &MonitorPresentation,
+fn paint_header(
+    area: bmux_tui::geometry::Rect,
     context: &MonitorContext,
-    width: u16,
     focused: bool,
     theme: MonitorStyles,
-) -> SelectableListItem {
+    frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
+) -> Option<MonitorHit> {
+    use bmux_tui::geometry::Rect;
     use bmux_tui::prelude::{Line, Modifier, Span, TrailingAlign, TrailingPlacement};
+    let title = if context.expanded {
+        "Manage sessions"
+    } else if context.overlay {
+        "Switch session"
+    } else {
+        "Sessions"
+    };
     let accent = if focused { theme.focused } else { theme.muted };
-    let mode = if focused { "FOCUSED" } else { "PREVIEW" };
     let mut spans = vec![
         Span::styled(if focused { "● " } else { "○ " }, accent),
-        Span::styled("SESSIONS", theme.text.add_modifier(Modifier::BOLD)),
+        Span::styled(
+            title,
+            if focused { accent } else { theme.text }.add_modifier(Modifier::BOLD),
+        ),
     ];
-    if width >= 18 {
-        spans.push(Span::styled(
-            format!(" {mode}"),
-            accent.add_modifier(Modifier::BOLD),
-        ));
+    if context.tree && area.width >= 30 {
+        spans.push(Span::styled("  · Tree", theme.muted));
     }
-    if context.pinned && width >= 24 {
-        spans.push(Span::styled("  PIN", theme.info));
+    let mut item = SelectableListItem::rich("monitor-header", Line::from_spans(spans));
+    let close = Line::from_spans(vec![Span::styled(" × ", theme.text)]);
+    let width = u16::try_from(close.width()).ok()?;
+    let hit = (area.width >= width).then(|| MonitorHit {
+        action: MonitorAction::Close,
+        rect: Rect::new(area.right() - width, area.y, width, 1),
+    });
+    if hit.is_some() {
+        item = item.trailing(
+            close,
+            TrailingPlacement::new(TrailingAlign::Right).keep_visible(true),
+        );
     }
-    if width >= 34 {
-        spans.push(Span::styled(
-            if context.tree {
-                "  · Tree"
-            } else {
-                "  · Activity"
-            },
-            theme.muted,
-        ));
-    }
-    let mut header = SelectableListItem::rich("monitor-header", Line::from_spans(spans));
-    let age = Line::from_spans(vec![Span::styled(
-        presentation.freshness.clone(),
-        theme.muted,
-    )]);
-    if header.lines[0].width() + 2 + age.width() <= usize::from(width) {
-        header = header.trailing(age, TrailingPlacement::new(TrailingAlign::Right));
-    }
-    header
+    SelectableList::new(&[item])
+        .policy(SelectableListPolicy {
+            highlight: SelectableListHighlightPolicy::new("", false),
+            ..Default::default()
+        })
+        .styles(list_styles(theme))
+        .paint(
+            area,
+            &SelectableListState::new(None),
+            theme.text.patch(theme.raised),
+            frame,
+        );
+    hit
 }
 
 fn prepare_chrome(
@@ -618,24 +655,11 @@ fn prepare_chrome(
     theme: MonitorStyles,
 ) -> (Vec<SelectableListItem>, Vec<SelectableListItem>) {
     use bmux_tui::prelude::{Line, Span};
-    if area.height <= 1 {
-        return (Vec::new(), Vec::new());
-    }
-    let height = usize::from(area.height - 1);
-    let mut items = vec![monitor_header(
-        presentation,
-        context,
-        area.width,
-        focused,
-        theme,
-    )];
+    // Always leave at least one row for the selected session.
+    let mut budget = usize::from(area.height.saturating_sub(1));
+    let mut items = Vec::new();
     let filter = context.searching || !context.filter.is_empty();
-    // Keep one session ahead of optional chrome.
-    let extra = height.saturating_sub(1 + usize::from(filter));
-    let show_more = presentation.load_more && height >= 4 && extra > 0;
-    let footer = height >= 3 && !presentation.footer.is_empty() && extra > usize::from(show_more);
-    let mut budget = height - usize::from(show_more) - usize::from(footer);
-    if filter && budget > 1 {
+    if filter && budget > 0 {
         items.push(SelectableListItem::rich(
             "monitor-filter",
             Line::from_spans(vec![
@@ -653,28 +677,38 @@ fn prepare_chrome(
         ));
         budget -= 1;
     }
-    let overview = budget >= 5 || (presentation.error.is_some() && budget >= 3);
-    let root = budget >= 7;
-    items.extend(context_items(presentation, root, overview, theme));
-    budget -= usize::from(root) + usize::from(overview);
+    if presentation.error.is_some() && budget > 0 {
+        items.push(SelectableListItem::rich(
+            "monitor-error",
+            Line::from_spans(vec![Span::styled("Refresh failed", theme.warning)]),
+        ));
+        budget -= 1;
+    }
     let mut tail = Vec::new();
-    if show_more {
+    if presentation.load_more && budget > 0 {
+        budget -= 1;
         tail.push(SelectableListItem::rich(
             "child-monitor-more",
             Line::from_spans(vec![Span::styled("↓ Load more", theme.info)]),
         ));
     }
-    if !wide
-        && budget >= 8
+    if context.expanded
+        && !wide
+        && budget >= 7
         && let Some(row) = &presentation.details
     {
         tail.extend(
-            detail_items(row, context, theme)
+            inspector_lines(row, context, theme)
                 .into_iter()
-                .take((budget / 2).min(5)),
+                .map(|line| SelectableListItem::rich("monitor-detail", line)),
         );
     }
-    if footer {
+    if focused
+        && context.expanded
+        && budget >= 5
+        && !presentation.footer.is_empty()
+        && bmux_tui::text_width::display_width(&presentation.footer) <= usize::from(area.width)
+    {
         tail.push(SelectableListItem::rich(
             "monitor-footer",
             Line::from_spans(vec![Span::styled(presentation.footer.clone(), theme.muted)]),
@@ -713,13 +747,13 @@ fn prepare_items(
             }
             entries.push(SelectableListItem::multiline(
                 format!("child-monitor:{}", row.session_id),
-                row_lines(row, context, width, theme, context.tree),
+                row_lines(row, context, width, theme),
             ));
         }
     }
     if entries.is_empty() {
         let message = if context.filter.is_empty() {
-            "No loaded sessions · discovery may be partial"
+            "No loaded sessions"
         } else {
             "No matching sessions"
         };
@@ -736,7 +770,10 @@ fn descendant_badge<'a>(
     context: &'a MonitorContext,
 ) -> Option<&'a MonitorDescendantBadge> {
     if context.tree && !row.expanded {
-        context.descendant_badges.get(&row.session_id)
+        context
+            .descendant_badges
+            .get(&row.session_id)
+            .filter(|b| b.active > 0 || b.attention > 0)
     } else {
         None
     }
@@ -748,23 +785,13 @@ fn row_lines(
     context: &MonitorContext,
     width: u16,
     theme: MonitorStyles,
-    tree: bool,
 ) -> Vec<bmux_tui::text::Line> {
     use bmux_tui::prelude::{Line, Span};
-    let mut lines = vec![row_line(
-        row,
-        width,
-        theme,
-        context.waiting.get(&row.session_id).copied(),
-        tree,
-    )];
+    let mut lines = vec![row_line(row, context, width, theme)];
     if let Some(badge) = descendant_badge(row, context) {
         lines.push(
             Line::from_spans(vec![Span::styled(
-                format!(
-                    "  Descendants · partial · {} active · {} need attention",
-                    badge.active, badge.attention
-                ),
+                format!("  ↳ {} waiting · {} active", badge.attention, badge.active),
                 if badge.attention > 0 {
                     theme.warning
                 } else {
@@ -777,23 +804,11 @@ fn row_lines(
     lines
 }
 
-fn detail_items(
-    row: &MonitorRow,
-    context: &MonitorContext,
-    theme: MonitorStyles,
-) -> Vec<SelectableListItem> {
-    inspector_lines(row, context, theme)
-        .into_iter()
-        .map(|line| SelectableListItem::rich("monitor-detail", line))
-        .collect()
-}
-
-// Keep the four rows reserved by prepare_items. The side panel can wrap these same facts.
 fn inspector_lines(
     row: &MonitorRow,
     context: &MonitorContext,
     theme: MonitorStyles,
-) -> [bmux_tui::text::Line; 4] {
+) -> [bmux_tui::text::Line; 3] {
     use bmux_tui::prelude::{Line, Span};
 
     let age = match row.age.as_str() {
@@ -801,47 +816,27 @@ fn inspector_lines(
         "" | "unknown" | "observation time unknown" => "Time unavailable",
         age => age,
     };
-    let mut snapshot = vec![
-        Span::styled("Selected  ", theme.focused),
-        Span::styled(
-            age,
-            if age.starts_with("stale") {
-                theme.warning
-            } else {
-                theme.muted
-            },
-        ),
-    ];
+    let mut snapshot = vec![Span::styled(
+        age,
+        if age.starts_with("stale") {
+            theme.warning
+        } else {
+            theme.muted
+        },
+    )];
     if row.evidence.as_ref().is_some_and(|e| !e.counts_complete) {
         snapshot.push(Span::styled(" · partial counts", theme.warning));
     }
     if let Some(count) = context.waiting.get(&row.session_id).filter(|&&n| n > 0) {
         snapshot.push(Span::styled(format!(" · Inbox: {count}"), theme.warning));
     }
-    let parent = match row.parent_id {
-        Some(id) if row.detached => format!("Ancestry unverified · {id}"),
-        Some(id) if Some(id) == context.current_session => format!("You are here · {id}"),
-        Some(id) => id.to_string(),
-        None => "Not verified".to_owned(),
-    };
+    if row.detached {
+        snapshot.push(Span::styled(" · Unverified parent", theme.warning));
+    }
     [
-        Line::from_spans(snapshot),
+        Line::from_spans(vec![Span::styled(row.title.clone(), theme.focused)]),
         inspector_activity(row, theme),
-        Line::from_spans(vec![
-            Span::styled("Session   ", theme.muted),
-            Span::styled(row.session_id.to_string(), theme.text),
-        ]),
-        Line::from_spans(vec![
-            Span::styled("Parent    ", theme.muted),
-            Span::styled(
-                parent,
-                if row.detached {
-                    theme.warning
-                } else {
-                    theme.text
-                },
-            ),
-        ]),
+        Line::from_spans(snapshot),
     ]
 }
 
@@ -901,8 +896,8 @@ fn inspector_activity(row: &MonitorRow, theme: MonitorStyles) -> bmux_tui::text:
     for (state, description) in [
         (State::Failed, "Work failed"),
         (State::Interrupted, "Work interrupted"),
-        (State::Settled, "Settled · last turn completed"),
-        (State::Idle, "Idle · no active work observed"),
+        (State::Settled, "Settled"),
+        (State::Idle, "Idle"),
     ] {
         if row.states.contains(&state) {
             fact(description.to_owned(), styles.for_state(state));
@@ -923,13 +918,16 @@ fn inspector_activity(row: &MonitorRow, theme: MonitorStyles) -> bmux_tui::text:
     Line::from_spans(spans)
 }
 
-// Responsive presentation policy, not a text measurement/clipping engine. On narrow
-// rows, remove ancestor chrome entirely before sacrificing status/title content.
+// Keep the disclosure and title ahead of deep ancestry. Hits use this same prefix.
 fn row_prefix(row: &MonitorRow, width: u16) -> String {
-    if width < 48 {
-        String::new()
+    if width < 16 || row.depth == 0 {
+        return String::new();
+    }
+    let prefix = row.connector_prefix();
+    if bmux_tui::text_width::display_width(&prefix) <= usize::from(width / 4) {
+        prefix
     } else {
-        row.connector_prefix()
+        "…─".to_owned()
     }
 }
 
@@ -943,22 +941,8 @@ fn paint_details(
     use bmux_tui::component::{Component, Constraints, LayoutCx};
     use bmux_tui::composition::{Surface, TextBlock};
     use bmux_tui::paint::LocalRect;
-    use bmux_tui::prelude::{Border, Line, Span, Text, TextWrap};
-    let title = bmux_tui::text_width::truncate_to_display_width(
-        &row.title,
-        usize::from(area.width.saturating_sub(2)),
-    );
-    let mut lines = vec![Line::from_spans(vec![Span::styled(title, theme.focused)])];
-    lines.extend(inspector_lines(row, context, theme));
-    if let Some(badge) = context.descendant_badges.get(&row.session_id) {
-        lines.push(Line::from_spans(vec![Span::styled(
-            format!(
-                "Descendants (partial) · {} active · attention: {}",
-                badge.active, badge.attention
-            ),
-            theme.muted,
-        )]));
-    }
+    use bmux_tui::prelude::{Border, Text, TextWrap};
+    let lines = inspector_lines(row, context, theme).to_vec();
     let detail = Surface::new(TextBlock::new(Text::from_lines(lines)).wrap(TextWrap::Word))
         .border(Border::rounded().style(theme.border))
         .background(theme.raised)
@@ -974,16 +958,13 @@ fn paint_details(
 
 fn row_line(
     row: &MonitorRow,
+    context: &MonitorContext,
     width: u16,
     theme: MonitorStyles,
-    waiting: Option<u32>,
-    tree: bool,
 ) -> bmux_tui::text::Line {
-    use bmux_tui::prelude::{Line, Span};
-    use bmux_tui::text_width::{display_width, truncate_to_display_width};
-
+    use bmux_tui::prelude::{Line, Span, TrailingAlign, TrailingPlacement};
     let mut spans = Vec::new();
-    if tree && width > 0 {
+    if context.tree && width > 0 {
         spans.push(Span::styled(row_prefix(row, width), theme.muted));
         spans.push(Span::styled(
             if row.expanded { "▾" } else { "▸" },
@@ -994,23 +975,29 @@ fn row_line(
         }
         spans.push(Span::styled(" ", theme.muted));
     }
-    // Anchor the status column to the panel, not the variable tree depth or badge.
-    let width = usize::from(width);
-    let indent = spans.iter().map(Span::width).sum::<usize>();
-    let status_width = (width / 3).clamp(14, 32).min(width / 2);
-    let left = width.saturating_sub(indent + status_width);
-    let badge = waiting
-        .filter(|&count| count > 0 && left >= 5)
-        .map(|count| waiting_badge(count, left < 24 || count > 999));
-    let badge_width = badge.as_ref().map_or(0, |text| display_width(text) + 1);
-    let title = truncate_to_display_width(&row.title, left.saturating_sub(badge_width + 1));
-    let padding = left.saturating_sub(display_width(&title) + badge_width);
-    spans.push(Span::styled(title, theme.text));
-    spans.push(Span::styled(" ".repeat(padding), theme.muted));
-    if let Some(badge) = badge {
-        spans.push(Span::styled(format!("{badge} "), theme.warning));
+    let available = usize::from(width).saturating_sub(spans.iter().map(Span::width).sum::<usize>());
+    spans.push(Span::styled(
+        bmux_tui::text_width::truncate_to_display_width(&row.title, available),
+        theme.text,
+    ));
+    let content = Line::from_spans(spans);
+    if available < 6 {
+        return content.truncate(usize::from(width));
     }
-
+    let mut badges = Vec::new();
+    if let Some(&count) = context
+        .waiting
+        .get(&row.session_id)
+        .filter(|&&count| count > 0)
+    {
+        badges.push(Span::styled(
+            waiting_badge(count, available < 26 || count > 999),
+            theme.warning,
+        ));
+    }
+    // Group headings already name the activity. Keep only compact signals when
+    // scrolling those headings out of view, and reserve the rest for the title.
+    let grouped = !context.tree && !context.groups.is_empty();
     let styles = status_styles(
         theme.text,
         theme.info,
@@ -1018,23 +1005,30 @@ fn row_line(
         theme.error,
         theme.muted,
     );
-    let states = if row.states.is_empty() {
+    let states: &[SessionActivityState] = if row.states.is_empty() {
         &[SessionActivityState::Unknown][..]
     } else {
-        &row.states[..]
+        &row.states
     };
     for (index, &state) in states.iter().enumerate() {
         let (icon, label) = status_label(state);
-        let text = if index == 0 {
+        let text = if !grouped && index == 0 && available >= 36 && badges.is_empty() {
             format!("{icon} {label}")
-        } else if status_width < 28 {
-            format!(" {icon}")
         } else {
-            format!("  {icon} {label}")
+            icon.to_owned()
         };
-        spans.push(Span::styled(text, styles.for_state(state)));
+        if !badges.is_empty() {
+            badges.push(Span::raw(" "));
+        }
+        badges.push(Span::styled(text, styles.for_state(state)));
     }
-    Line::from_spans(spans).truncate(width)
+    let trailing = Line::from_spans(badges).truncate(available / 2);
+    bmux_tui::text::place_trailing(
+        &content,
+        &trailing,
+        usize::from(width),
+        TrailingPlacement::new(TrailingAlign::Right).keep_visible(true),
+    )
 }
 
 fn split_areas(
@@ -1070,39 +1064,4 @@ fn split_areas(
         (inner, None)
     };
     (tree_area, detail_area)
-}
-
-fn context_items(
-    presentation: &MonitorPresentation,
-    show_root: bool,
-    show_overview: bool,
-    theme: MonitorStyles,
-) -> Vec<SelectableListItem> {
-    use bmux_tui::prelude::{Line, Span};
-    let chrome = |text: String, style| {
-        SelectableListItem::rich(
-            "monitor-context",
-            Line::from_spans(vec![Span::styled(text, style)]),
-        )
-    };
-    let mut items = Vec::new();
-    if show_root {
-        let parent = &presentation.parent_title;
-        items.push(chrome(format!("Current  · {parent}"), theme.text));
-    }
-    if show_overview {
-        let overview = presentation.error.as_ref().map_or_else(
-            || presentation.overview.clone(),
-            |_| format!("Partial update · {}", presentation.overview),
-        );
-        items.push(chrome(
-            overview,
-            if presentation.error.is_some() {
-                theme.warning
-            } else {
-                theme.muted
-            },
-        ));
-    }
-    items
 }
