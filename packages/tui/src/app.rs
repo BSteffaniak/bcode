@@ -2,6 +2,7 @@
 
 mod monitor;
 mod workspace_strip;
+pub(crate) mod workspace_preview;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -316,6 +317,7 @@ pub struct BmuxApp {
     child_panel: ChildPanelPresentation,
     child_panel_selected: usize,
     monitor: monitor::MonitorState,
+    preview: workspace_preview::PreviewState,
     child_summaries: Vec<bcode_session_models::SessionSummary>,
     child_expanded: BTreeSet<bcode_session_view::navigation::SessionNavigationKey>,
     child_pages: BTreeMap<SessionId, bcode_session_models::SessionActivityPage>,
@@ -530,6 +532,7 @@ impl BmuxApp {
             child_panel: ChildPanelPresentation::default(),
             child_panel_selected: 0,
             monitor: monitor::MonitorState::default(),
+            preview: workspace_preview::PreviewState::default(),
             child_summaries: Vec::new(),
             child_expanded: BTreeSet::new(),
             child_pages: BTreeMap::new(),
@@ -1557,7 +1560,8 @@ impl BmuxApp {
     }
 
     /// Return to the composer without changing the sidebar preference.
-    pub const fn release_child_panel_focus(&mut self) {
+    pub fn release_child_panel_focus(&mut self) {
+        self.clear_workspace_preview();
         self.child_panel.focus = MonitorFocus::Chat;
         self.child_panel.searching = false;
         if !self.monitor_pinned() {
@@ -2137,6 +2141,7 @@ impl BmuxApp {
             self.request_monitor_refresh();
             self.child_watch.windows.clear();
             self.child_watch.activity.clear();
+            self.preview = workspace_preview::PreviewState::default();
             self.child_watch.navigation = SessionId::new();
             self.child_watch.relationships.clear();
             self.child_request_fence = crate::child_request_fence::ChildRequestFence::default();

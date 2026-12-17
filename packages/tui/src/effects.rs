@@ -1375,6 +1375,8 @@ pub enum TuiEffect {
     },
     /// Load host and plugin command-palette contributions.
     LoadCommandPalette,
+    /// Query the selected child's bounded transcript without attaching.
+    PeekWorkspace(super::app::workspace_preview::PeekRequest),
     /// Load one bounded direct-child page; no recursive daemon traversal.
     LoadSessionChildren {
         parent_id: SessionId,
@@ -1731,6 +1733,10 @@ pub enum TuiEffectResult {
                 ClientError,
             >,
         >,
+    },
+    WorkspacePeeked {
+        request: super::app::workspace_preview::PeekRequest,
+        result: Result<super::app::workspace_preview::Preview, ClientError>,
     },
     SessionChildrenLoaded {
         parent_id: SessionId,
@@ -2146,6 +2152,7 @@ impl TuiEffectResult {
                 DaemonObservation::from_client_result(result)
             }
             Self::QueueRecovery { result, .. } => DaemonObservation::from_client_result(result),
+            Self::WorkspacePeeked { result, .. } => DaemonObservation::from_client_result(result),
             Self::SessionChildrenLoaded { result, .. } => {
                 DaemonObservation::from_client_result(result)
             }
@@ -2356,6 +2363,7 @@ enum EffectKey {
     DraftSave,
     SlashPalette,
     CommandPalette,
+    WorkspacePeek,
     SessionChildren(SessionId),
     ChildActivity(SessionId),
     SessionPicker,
@@ -2431,6 +2439,10 @@ impl TuiEffect {
                 generation,
                 session_id,
                 result: Box::new(Err(client_error)),
+            },
+            Self::PeekWorkspace(request) => TuiEffectResult::WorkspacePeeked {
+                request,
+                result: Err(client_error),
             },
             Self::LoadSessionChildren {
                 parent_id,
@@ -2776,6 +2788,7 @@ impl TuiEffect {
                 allow_daemon_start: false,
                 ..
             }
+            | Self::PeekWorkspace(_)
             | Self::LoadSessionChildren { .. }
             | Self::LoadChildActivity { .. }
             | Self::LoadConfig
@@ -3168,6 +3181,7 @@ impl TuiEffect {
             Self::SaveDraft { .. } => EffectKey::DraftSave,
             Self::LoadSlashPalette { .. } => EffectKey::SlashPalette,
             Self::LoadCommandPalette => EffectKey::CommandPalette,
+            Self::PeekWorkspace(_) => EffectKey::WorkspacePeek,
             Self::LoadSessionChildren { parent_id, .. } => EffectKey::SessionChildren(*parent_id),
             Self::LoadChildActivity { session_id, .. } => EffectKey::ChildActivity(*session_id),
             Self::LoadSessionPicker { .. } => EffectKey::SessionPicker,
@@ -3243,7 +3257,8 @@ impl TuiEffect {
     pub(crate) const fn is_managed_host_operation(&self) -> bool {
         matches!(
             self,
-            Self::LoadSessionChildren { .. }
+            Self::PeekWorkspace(_)
+                | Self::LoadSessionChildren { .. }
                 | Self::LoadChildActivity { .. }
                 | Self::LoadPluginStatus { .. }
                 | Self::LoadInboxSummary { .. }
@@ -3571,6 +3586,10 @@ impl TuiEffect {
                     result: Box::new(result),
                 }
             }
+            Self::PeekWorkspace(request) => TuiEffectResult::WorkspacePeeked {
+                result: request.load(&client).await,
+                request,
+            },
             Self::LoadSessionChildren {
                 parent_id,
                 after,

@@ -3608,6 +3608,10 @@ pub fn apply_effect_result_with_frontend(
                 chat.app.set_status(message.to_owned());
             }
         }
+        TuiEffectResult::WorkspacePeeked { request, result } => {
+            let root = chat.attached_session_id();
+            chat.app.finish_workspace_preview(root, &request, result);
+        }
         TuiEffectResult::SessionChildrenLoaded {
             parent_id,
             generation,

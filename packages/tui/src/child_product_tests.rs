@@ -1,4 +1,7 @@
 //! Product-boundary child monitor tests: canonical event, projection, render and input routing.
+#[path = "workspace_preview_tests.rs"]
+mod workspace_preview_tests;
+
 use super::tests::root_test_model_with_history;
 use bcode_session_models::SessionId;
 use bmux_keyboard::{KeyCode, KeyStroke};

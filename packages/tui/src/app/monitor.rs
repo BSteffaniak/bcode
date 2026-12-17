@@ -191,6 +191,7 @@ impl BmuxApp {
 
     /// Move through the full loaded projection, skipping group headings.
     pub fn move_monitor_selection(&mut self, down: bool) {
+        self.clear_workspace_preview();
         let view = self.monitor_tree();
         let index = if down {
             (view.selected + 1).min(view.rows.len().saturating_sub(1))
@@ -227,6 +228,7 @@ impl BmuxApp {
     }
 
     fn reveal_monitor_session(&mut self, session_id: SessionId) {
+        self.clear_workspace_preview();
         self.monitor.anchor = Some(session_id);
         if self.monitor.tree {
             self.reveal_monitor_ancestors(session_id);
@@ -251,6 +253,7 @@ impl BmuxApp {
 
     /// Toggle the ordinal header in the filtered projection, not a row index.
     pub fn monitor_toggle_group(&mut self, index: usize) {
+        self.clear_workspace_preview();
         let view = self.monitor_tree();
         let Some(&(group, offset, _, hidden)) = view.headers.get(index) else {
             return;
@@ -279,6 +282,7 @@ impl BmuxApp {
 
     /// Search loaded titles, identities, groups and normalized operations locally.
     pub fn monitor_set_filter(&mut self, filter: String) {
+        self.clear_workspace_preview();
         if self.monitor.anchor.is_none() {
             self.monitor.anchor = self.selected_monitor_session();
         }

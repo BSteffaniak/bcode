@@ -395,6 +395,16 @@ enum FocusedInputOwner {
 }
 
 impl BcodeRuntimeModel {
+    /// Request the selected monitor row's latest output without opening it.
+    pub(crate) fn peek_workspace_session(&mut self) {
+        if let Some(root) = self.chat.attached_session_id()
+            && let Some(request) = self.chat.app.begin_workspace_preview(root)
+        {
+            self.chat
+                .replace_effect(super::effects::TuiEffect::PeekWorkspace(request));
+        }
+    }
+
     /// Compose the transient interaction exactly once before the owner's ordinary input.
     fn compose_focused_input_event(&mut self, event: &Event) -> bmux_tui::event::EventOutcome {
         if let Event::Key(stroke) = event {
