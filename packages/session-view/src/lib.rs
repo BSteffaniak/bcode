@@ -1067,9 +1067,7 @@ const fn refused_steering_label(
     match refusal {
         Some(SteeringRefusal::NoRunningTurn) => "Follow-up · nothing was running to steer",
         Some(SteeringRefusal::TurnEnding) => "Follow-up · next turn, this one was ending",
-        Some(SteeringRefusal::TurnStarting) => {
-            "Follow-up · after this turn, it was still starting"
-        }
+        Some(SteeringRefusal::TurnStarting) => "Follow-up · after this turn, it was still starting",
         Some(SteeringRefusal::TurnNotSteerable) => {
             "Follow-up · after this turn, it can't take steering"
         }
@@ -1634,6 +1632,14 @@ fn terminal_interaction_without_request(
         status_detail: interaction_status_detail(resolution),
         resolved: true,
         resolution: Some(resolution.clone()),
+    }
+}
+
+/// The derived ending of an exchange whose invocation finished without resolving it.
+fn invocation_ended_resolution() -> bcode_session_models::ToolExchangeResolution {
+    bcode_session_models::ToolExchangeResolution::Failed {
+        code: "invocation_ended".to_owned(),
+        message: "The tool invocation ended before this interaction was resolved.".to_owned(),
     }
 }
 
@@ -6223,7 +6229,18 @@ impl SessionView {
         {
             return Ok(());
         }
-        self.apply_observed_event_bounded(event, retained, limits)
+        self.apply_observed_event_bounded(event, retained, limits)?;
+        // The event itself is applied; each derived ending is atomic, and one the
+        // retention budget refuses leaves that exchange as the canonical events show it.
+        for resolution in self.exchanges_ended_by(event) {
+            if self
+                .apply_exchange_resolution_bounded(event, &resolution, retained, limits)
+                .is_err()
+            {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn apply_child_metadata_bounded(
@@ -10933,8 +10950,89 @@ impl SessionView {
     }
 
     /// Apply one durable session event.
-    #[allow(clippy::too_many_lines)]
     pub fn apply_event(&mut self, event: &SessionEvent) {
+        self.apply_event_unrestricted(event);
+        for resolution in self.exchanges_ended_by(event) {
+            self.apply_exchange_resolution(event, &resolution);
+        }
+    }
+
+    fn apply_exchange_resolution(
+        &mut self,
+        event: &SessionEvent,
+        resolution: &bcode_session_models::ToolExchangeResolutionEvent,
+    ) {
+        self.snapshot.active_exchanges.remove(&format!(
+            "{}:{}",
+            resolution.invocation_id, resolution.exchange_id
+        ));
+        if self
+            .terminal_interactions
+            .contains_key(&resolution.exchange_id)
+        {
+            return;
+        }
+        self.terminal_interactions.insert(
+            resolution.exchange_id.clone(),
+            resolution.resolution.clone(),
+        );
+        self.resolve_interaction_item(
+            &resolution.exchange_id,
+            &resolution.resolution,
+            event.sequence,
+            Some(event.timestamp_ms),
+        );
+    }
+
+    /// Exchanges still unresolved when their own invocation ends. Nothing can answer
+    /// them any more (for example when the resolution could not be recorded, as in a
+    /// failed turn), so they end with the invocation instead of staying pending. The
+    /// first terminal state stays: a resolution recorded earlier is never replaced.
+    fn exchanges_ended_by(
+        &self,
+        event: &SessionEvent,
+    ) -> Vec<bcode_session_models::ToolExchangeResolutionEvent> {
+        use bcode_session_models::ToolInvocationLifecycleStage as Stage;
+        let (invocation_id, resolution) = match &event.kind {
+            SessionEventKind::ToolInvocationLifecycle { event: lifecycle }
+                if lifecycle.stage == Stage::Cancelled =>
+            {
+                (
+                    &lifecycle.invocation_id,
+                    bcode_session_models::ToolExchangeResolution::Cancelled,
+                )
+            }
+            SessionEventKind::ToolInvocationLifecycle { event: lifecycle }
+                if matches!(lifecycle.stage, Stage::Completed | Stage::Failed) =>
+            {
+                (&lifecycle.invocation_id, invocation_ended_resolution())
+            }
+            SessionEventKind::ToolInvocationResultRecorded { record } => {
+                (&record.invocation_id, invocation_ended_resolution())
+            }
+            _ => return Vec::new(),
+        };
+        self.snapshot
+            .active_exchanges
+            .values()
+            .filter(|request| {
+                request.invocation_id == *invocation_id
+                    && !self
+                        .terminal_interactions
+                        .contains_key(&request.exchange_id)
+            })
+            .map(
+                |request| bcode_session_models::ToolExchangeResolutionEvent {
+                    invocation_id: request.invocation_id.clone(),
+                    exchange_id: request.exchange_id.clone(),
+                    resolution: resolution.clone(),
+                },
+            )
+            .collect()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_event_unrestricted(&mut self, event: &SessionEvent) {
         self.snapshot.session_id = Some(event.session_id);
         if event.sequence != 0 {
             if self
@@ -11888,26 +11986,7 @@ impl SessionView {
                 );
             }
             SessionEventKind::ToolExchangeResolved { event: resolution } => {
-                self.snapshot.active_exchanges.remove(&format!(
-                    "{}:{}",
-                    resolution.invocation_id, resolution.exchange_id
-                ));
-                if self
-                    .terminal_interactions
-                    .contains_key(&resolution.exchange_id)
-                {
-                    return;
-                }
-                self.terminal_interactions.insert(
-                    resolution.exchange_id.clone(),
-                    resolution.resolution.clone(),
-                );
-                self.resolve_interaction_item(
-                    &resolution.exchange_id,
-                    &resolution.resolution,
-                    event.sequence,
-                    Some(event.timestamp_ms),
-                );
+                self.apply_exchange_resolution(event, resolution);
             }
             SessionEventKind::ToolContribution {
                 event: contribution,
@@ -20996,6 +21075,188 @@ mod tests {
         assert!(first.active_invocations.is_empty());
         assert!(first.contributions.is_empty());
         assert_eq!(first.latest_sequence, Some(12));
+    }
+
+    fn exchange_ending_history(
+        session_id: SessionId,
+        resolution: Option<bcode_session_models::ToolExchangeResolution>,
+        stage: bcode_session_models::ToolInvocationLifecycleStage,
+    ) -> Vec<SessionEvent> {
+        let mut history = vec![event(
+            session_id,
+            9,
+            SessionEventKind::ToolExchangeRequested {
+                request: bcode_session_models::ToolExchangeRequest {
+                    invocation_id: "call".to_owned(),
+                    exchange_id: "question".to_owned(),
+                    producer_id: "future.producer".to_owned(),
+                    schema: "future.question/schema".to_owned(),
+                    schema_version: 1,
+                    payload: serde_json::json!({"opaque_question": true}),
+                    response_policy: bcode_session_models::ToolExchangeResponsePolicy::Required,
+                },
+            },
+        )];
+        if let Some(resolution) = resolution {
+            history.push(event(
+                session_id,
+                10,
+                SessionEventKind::ToolExchangeResolved {
+                    event: bcode_session_models::ToolExchangeResolutionEvent {
+                        invocation_id: "call".to_owned(),
+                        exchange_id: "question".to_owned(),
+                        resolution,
+                    },
+                },
+            ));
+        }
+        history.push(event(
+            session_id,
+            11,
+            SessionEventKind::ToolInvocationLifecycle {
+                event: bcode_session_models::ToolInvocationLifecycleEvent {
+                    invocation_id: "call".to_owned(),
+                    sequence: 11,
+                    stage,
+                    message: None,
+                    metadata: serde_json::Value::Null,
+                },
+            },
+        ));
+        history
+    }
+
+    fn bounded_view_of(history: &[SessionEvent]) -> SessionView {
+        let limits = bcode_session_view_models::retention::ObservationRetentionLimits {
+            scalar_capacity_bytes: usize::MAX,
+            collection_entries: usize::MAX,
+            value_nodes: usize::MAX,
+            depth: usize::MAX,
+            copies: usize::MAX,
+        };
+        let mut view = SessionView::new();
+        let mut ledger = view.observation_retention_usage(limits).unwrap();
+        for event in history {
+            view.apply_event_bounded(event, &mut ledger, limits)
+                .unwrap();
+        }
+        view
+    }
+
+    fn question_interaction(view: &SessionView) -> &InteractionViewSummary {
+        view.snapshot()
+            .interactions
+            .iter()
+            .find(|interaction| interaction.interaction_id == "question")
+            .expect("question interaction")
+    }
+
+    #[test]
+    fn exchange_unresolved_when_its_invocation_ends_is_no_longer_pending() {
+        use bcode_session_models::{ToolExchangeResolution, ToolInvocationLifecycleStage};
+        let session_id = SessionId::new();
+        for (stage, expected) in [
+            (
+                ToolInvocationLifecycleStage::Completed,
+                ToolExchangeResolution::Failed {
+                    code: "invocation_ended".to_owned(),
+                    message: "The tool invocation ended before this interaction was resolved."
+                        .to_owned(),
+                },
+            ),
+            (
+                ToolInvocationLifecycleStage::Failed,
+                ToolExchangeResolution::Failed {
+                    code: "invocation_ended".to_owned(),
+                    message: "The tool invocation ended before this interaction was resolved."
+                        .to_owned(),
+                },
+            ),
+            (
+                ToolInvocationLifecycleStage::Cancelled,
+                ToolExchangeResolution::Cancelled,
+            ),
+        ] {
+            let mut history = exchange_ending_history(session_id, None, stage);
+            let mut view = SessionView::new();
+            view.apply_history(&history);
+            assert!(view.snapshot().active_exchanges.is_empty(), "{stage:?}");
+            let interaction = question_interaction(&view);
+            assert!(interaction.resolved, "{stage:?}");
+            assert_eq!(interaction.resolution.as_ref(), Some(&expected));
+            let bounded = bounded_view_of(&history);
+            assert_eq!(
+                bounded.snapshot().interactions,
+                view.snapshot().interactions,
+                "{stage:?}"
+            );
+            assert!(bounded.snapshot().active_exchanges.is_empty(), "{stage:?}");
+
+            // A stale resolution delivered later cannot reopen or replace the ending.
+            history.push(event(
+                session_id,
+                12,
+                SessionEventKind::ToolExchangeResolved {
+                    event: bcode_session_models::ToolExchangeResolutionEvent {
+                        invocation_id: "call".to_owned(),
+                        exchange_id: "question".to_owned(),
+                        resolution: ToolExchangeResolution::Responded {
+                            payload: serde_json::json!({"late": true}),
+                        },
+                    },
+                },
+            ));
+            view.apply_event(history.last().expect("late resolution"));
+            assert_eq!(
+                question_interaction(&view).resolution.as_ref(),
+                Some(&expected)
+            );
+            assert!(view.snapshot().active_exchanges.is_empty());
+        }
+    }
+
+    #[test]
+    fn invocation_ending_keeps_the_recorded_exchange_resolution() {
+        use bcode_session_models::{ToolExchangeResolution, ToolInvocationLifecycleStage};
+        let answer = ToolExchangeResolution::Responded {
+            payload: serde_json::json!({"opaque_answer": 42}),
+        };
+        let history = exchange_ending_history(
+            SessionId::new(),
+            Some(answer.clone()),
+            ToolInvocationLifecycleStage::Completed,
+        );
+        let mut view = SessionView::new();
+        view.apply_history(&history);
+        assert!(view.snapshot().active_exchanges.is_empty());
+        assert_eq!(
+            question_interaction(&view).resolution.as_ref(),
+            Some(&answer)
+        );
+        let bounded = bounded_view_of(&history);
+        assert_eq!(
+            bounded.snapshot().interactions,
+            view.snapshot().interactions
+        );
+        assert!(bounded.snapshot().active_exchanges.is_empty());
+    }
+
+    #[test]
+    fn exchange_of_a_running_invocation_stays_pending() {
+        let session_id = SessionId::new();
+        let history = exchange_ending_history(
+            session_id,
+            None,
+            bcode_session_models::ToolInvocationLifecycleStage::Waiting,
+        );
+        let mut view = SessionView::new();
+        view.apply_history(&history);
+        assert!(
+            view.snapshot()
+                .active_exchanges
+                .contains_key("call:question")
+        );
+        assert!(!question_interaction(&view).resolved);
     }
 
     #[test]
