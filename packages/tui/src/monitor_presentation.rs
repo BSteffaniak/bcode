@@ -387,7 +387,7 @@ pub fn paint_with_context(
     )
 }
 
-fn list_styles(theme: MonitorStyles) -> SelectableListStyles {
+const fn list_styles(theme: MonitorStyles) -> SelectableListStyles {
     use bmux_tui::prelude::Modifier;
     use bmux_tui_components::scrollbar::ScrollbarStyles;
     let track = theme.raised.patch(theme.muted);

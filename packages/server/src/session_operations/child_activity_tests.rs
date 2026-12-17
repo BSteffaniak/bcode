@@ -521,7 +521,7 @@ async fn assert_settled_children(
         "{:?}",
         page.issues
     );
-    assert!(page.issues.is_empty());
+    assert_eq!(page.issues, [] as [String; 0]);
     assert_eq!(page.own.states, [SessionActivityState::Idle]);
     assert!(!page.own.evidence.unwrap().counts_complete);
     assert_eq!(page.descendants.len(), 27, "issues: {:?}", page.issues);
@@ -536,7 +536,10 @@ async fn assert_settled_children(
     assert!(state.session_runtimes.lock().await.is_empty());
     for &id in children.iter().chain([&parent_id]) {
         assert!(!state.sessions.session_is_owned(id).await);
-        assert!(state.runtime_work.active_for_session(id).await.is_empty());
+        assert_eq!(
+            state.runtime_work.active_for_session(id).await,
+            [] as [bcode_session_models::RuntimeWorkSnapshot; 0]
+        );
     }
 }
 

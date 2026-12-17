@@ -5921,7 +5921,6 @@ async fn initialize_current_storage_contract(db: &dyn Database) -> SessionDbResu
     Ok(())
 }
 
-#[cfg(test)]
 async fn validate_all_projection_checkpoints_at_tail(
     db: &dyn Database,
     expected: Option<u64>,

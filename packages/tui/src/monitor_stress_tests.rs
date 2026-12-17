@@ -103,13 +103,14 @@ fn entire_loaded_tree_remains_available_at_the_navigation_boundary() {
         app.move_monitor_selection(true);
     }
     let (view, context) = app.monitor_frame();
-    assert!(context.groups.is_empty());
+    assert_eq!(context.groups, [] as [(usize, String); 0]);
     assert_eq!(view.rows.len(), count);
     assert_eq!(view.selected, Some(count - 1));
     assert_selected(&app, view.rows[count - 1].session_id);
     assert!(view.rows[..count - 1].iter().all(|row| !row.last_sibling));
     assert!(view.rows[count - 1].last_sibling);
     let lines = app.child_panel_rows();
+    drop(app);
     assert_eq!(
         lines.iter().filter(|line| line.contains("worker-")).count(),
         count

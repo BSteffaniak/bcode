@@ -2421,7 +2421,7 @@ fn resolve_states(states: &mut Vec<SessionActivityState>, recorded: Option<Sessi
 
 /// Work that still counts toward active child limits and overrides recorded outcomes.
 #[must_use]
-pub(crate) const fn is_live_activity(state: SessionActivityState) -> bool {
+pub const fn is_live_activity(state: SessionActivityState) -> bool {
     use SessionActivityState as Status;
     matches!(
         state,
@@ -2463,7 +2463,7 @@ fn recorded_outcomes_are_independent_of_count_coverage_but_yield_to_live_work() 
 
 /// Live work wins over history. `None` permits local observations alone;
 /// `Some(Unknown)` means history could not rule out newer work.
-pub(crate) async fn resolved_activity(
+pub async fn resolved_activity(
     state: &ServerState,
     summary: &SessionSummary,
     recorded: Option<SessionActivityState>,
