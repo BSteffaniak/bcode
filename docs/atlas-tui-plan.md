@@ -531,7 +531,9 @@ Bcode-managed worktree.
 * **M6: plugin extension points**, plus the side-gallery and external-graph placement policies.
   * Done in the core: contracts, host plumbing and the worktree provider. Rendering of plugin nodes and decorations is the renderer's part.
 * **M7: hardening.**
-  * Performance budgets for paint, index and picture cache with many sessions.
+  * Performance budgets for paint, index and picture cache with many sessions (see
+    [Scale budgets](#scale-budgets)), robustness against deleted, damaged and restarting
+    sources, and a cheap first attach.
   * The full rendering test matrix from `AGENTS.md`: zero and tiny widths, CJK, emoji, combining marks, resize during a flight, and agreement between clipping, hits and selection at every band.
   * Decide whether Atlas becomes the default.
 
@@ -732,6 +734,50 @@ The band renderers live in `bands/` and are reached through one dispatch point,
 * Inline child slots hold still while the camera moves, so a flight's target does not move
   as its parent reflows at the sizes the flight passes through; they are measured again once
   the camera rests.
+
+### Scale budgets
+
+Per-frame work follows what the viewport shows legibly, not the catalog's size. The scale tests
+(`scale_tests.rs`: about 2,000 sessions in 40 zones, a 12-level child chain and a 150-child
+fan-out, flown through, zoomed and resized from 1x1 to 1000x300 cells) bound work counters
+(`Atlas::work`), never wall-clock time:
+
+* **Layout.** One layout per change of the graph's *structure revision* (sessions, summaries,
+  parent links, spawn anchors, plugin nodes, the activity states filters read) or of the view.
+  Glances, probes, outlines and activity that leaves the states unchanged never lay out. Camera
+  motion, flights, zoom sweeps and resizes lay out zero times. A change of measured inline
+  slots places only that parent's children (`LayoutEngine::place_children`), and slot
+  measurements within half a screen cell of the previous one are ignored.
+* **Planning.** Nodes too small for any band above `Point` are not planned (they draw from
+  catalog data): at most 1,024 planned nodes per frame, drawn and flight target together, in
+  the scale world (1 at fit-all, about 530 at worst mid-flight, about
+  150 over the wide parent).
+* **Plugin planning.** At most one whole-graph scan per structure revision; a grouper's root
+  scan is skipped once every root is grouped.
+* **Paint.** A panel drawn larger than 2,048 cells on a side draws its frame without laying
+  out content, and oversized item and zone rectangles are cut to the viewport plus 8 cells
+  before painting, so magnification costs what the viewport shows. A locked camera anchors at
+  the locked frame.
+* **Follows.** Open window follows never exceed the residency budget (one live follow plus
+  the granted condensed windows); zoom sweeps over the wide parent stay within it.
+* **Memory.** The graph keeps at most 4,096 sessions (LRU, never evicting what is shown or
+  its ancestors); outlines keep 8 milestones per session; the picture cache is the BMUX
+  terminal's (32 MiB by default).
+* **Diagnostics.** `BCODE_ATLAS_LOG=<file>` records launch, attach and slow-frame timings
+  (frames over 50 ms report where their time went).
+
+### Robustness
+
+* A session that leaves the catalog while shown (deleted, or reported absent by a glance) is
+  removed; a snapped or flown-to panel that goes away lands the camera in a surviving
+  ancestor.
+* A session whose state cannot be read (a glance failure, or a window that fails to attach)
+  shows the reason in its status row instead of loading forever.
+* A catalog change without a delta re-reads the catalog's first page; the daemon going away
+  mid-flight or while snapped leaves feeds dormant and the flight lands.
+* The selected panel shows a non-owning window first: attaching its live feed activates the
+  session in the daemon, which can take seconds for a large or cold session, and the live
+  feed's first snapshot replaces the preview.
 
 ### Sending and dormancy
 

@@ -66,6 +66,10 @@ again, then announces `DaemonEvent::Shutdown { reason: Idle }` to every connecte
 exits. A request that arrives during the reservation is refused before it has any effect, with
 `daemon_stopping`; the client sends it again, to the new daemon or to this one if it stayed.
 
+The setting is read from `bcode.toml` in the configuration directory when the daemon starts. A
+running daemon keeps the value it started with, and frontends such as `bcode-atlas` reuse a
+running daemon, so stop it (`bcode server stop`) after changing the setting.
+
 ## Dormant clients
 
 `bcode_client` tracks the daemon's **presence**, shared by every clone of a client: *live*, or
