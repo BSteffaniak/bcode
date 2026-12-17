@@ -6,11 +6,15 @@ use std::collections::BTreeMap;
 
 use bcode_keymap::{KeymapAction, KeymapError, KeymapRegistry};
 use bmux_keyboard::KeyStroke;
+use bmux_tui_components::plane::Heading;
 
 /// Scope active while the composer has the keyboard.
 pub const PANEL_SCOPE: &str = "atlas.panel";
 /// Scope active while the dock (a pending permission or question) has the keyboard.
 pub const DOCK_SCOPE: &str = "atlas.dock";
+/// Scope of plane navigation chords, checked before the composer's: only keys bound here
+/// leave the composer.
+pub const PLANE_SCOPE: &str = "atlas.plane";
 /// Prefix of every Atlas scope.
 pub const SCOPE_PREFIX: &str = "atlas.";
 
@@ -53,6 +57,22 @@ pub enum Action {
     Dismiss,
     /// Type an answer in the composer.
     TypeAnswer,
+    /// Select the nearest panel toward a heading.
+    Navigate(Heading),
+    /// Zoom in around the selection.
+    ZoomIn,
+    /// Zoom out around the selection.
+    ZoomOut,
+    /// Fit every session in view.
+    FitAll,
+    /// Fly to the selection and open it.
+    Snap,
+    /// Open the parent (Esc), recursively; at the top, its zone, then everything.
+    Parent,
+    /// Search sessions and fly to one.
+    Search,
+    /// The view settings.
+    Settings,
 }
 
 const ACTIONS: &[(&str, &str, Action, &str, &[&str])] = &[
@@ -211,6 +231,90 @@ const ACTIONS: &[(&str, &str, Action, &str, &[&str])] = &[
         "Scroll down a page",
         &["pagedown"],
     ),
+    (
+        "atlas.quit",
+        PLANE_SCOPE,
+        Action::Quit,
+        "Quit Atlas",
+        &["ctrl+d"],
+    ),
+    (
+        "atlas.plane.left",
+        PLANE_SCOPE,
+        Action::Navigate(Heading::Left),
+        "Select the panel to the left",
+        &["alt+left"],
+    ),
+    (
+        "atlas.plane.right",
+        PLANE_SCOPE,
+        Action::Navigate(Heading::Right),
+        "Select the panel to the right",
+        &["alt+right"],
+    ),
+    (
+        "atlas.plane.up",
+        PLANE_SCOPE,
+        Action::Navigate(Heading::Up),
+        "Select the panel above",
+        &["alt+up"],
+    ),
+    (
+        "atlas.plane.down",
+        PLANE_SCOPE,
+        Action::Navigate(Heading::Down),
+        "Select the panel below",
+        &["alt+down"],
+    ),
+    (
+        "atlas.plane.zoomIn",
+        PLANE_SCOPE,
+        Action::ZoomIn,
+        "Zoom in",
+        &["alt+="],
+    ),
+    (
+        "atlas.plane.zoomOut",
+        PLANE_SCOPE,
+        Action::ZoomOut,
+        "Zoom out",
+        &["alt+-"],
+    ),
+    (
+        "atlas.plane.fit",
+        PLANE_SCOPE,
+        Action::FitAll,
+        "Fit everything",
+        &["alt+0"],
+    ),
+    (
+        "atlas.plane.snap",
+        PLANE_SCOPE,
+        Action::Snap,
+        "Fly to the selection and open it",
+        &["alt+enter"],
+    ),
+    (
+        "atlas.plane.parent",
+        PLANE_SCOPE,
+        Action::Parent,
+        "Open the parent",
+        &["esc"],
+    ),
+    (
+        "atlas.plane.search",
+        PLANE_SCOPE,
+        Action::Search,
+        "Search sessions",
+        &["/", "alt+/"],
+    ),
+    (
+        "atlas.plane.settings",
+        PLANE_SCOPE,
+        Action::Settings,
+        "View settings",
+        &["alt+v"],
+    ),
 ];
 
 /// The Atlas keymap: the shared registry plus the mapping of its action ids to [`Action`]s.
@@ -311,6 +415,39 @@ mod tests {
         assert_eq!(keymap.action(PANEL_SCOPE, ctrl('q')), Some(Action::Quit));
         assert_eq!(keymap.action(PANEL_SCOPE, ctrl('d')), None);
         assert_eq!(keymap.key(PANEL_SCOPE, "atlas.quit"), Some("ctrl+q"));
+    }
+
+    #[test]
+    fn plane_chords_resolve_and_rebind() {
+        let alt = |key| {
+            KeyStroke::with_modifiers(
+                key,
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::NONE
+                },
+            )
+        };
+        let keymap = AtlasKeymap::default();
+        assert_eq!(
+            keymap.action(PLANE_SCOPE, alt(KeyCode::Left)),
+            Some(Action::Navigate(Heading::Left))
+        );
+        assert_eq!(
+            keymap.action(PLANE_SCOPE, alt(KeyCode::Char('0'))),
+            Some(Action::FitAll)
+        );
+        assert_eq!(
+            keymap.action(PLANE_SCOPE, KeyStroke::simple(KeyCode::Escape)),
+            Some(Action::Parent)
+        );
+        let rebound = AtlasKeymap::new(BTreeMap::from([(
+            PLANE_SCOPE.to_owned(),
+            BTreeMap::from([("ctrl+g".to_owned(), "atlas.plane.fit".to_owned())]),
+        )]))
+        .expect("keymap");
+        assert_eq!(rebound.action(PLANE_SCOPE, ctrl('g')), Some(Action::FitAll));
+        assert_eq!(rebound.action(PLANE_SCOPE, alt(KeyCode::Char('0'))), None);
     }
 
     #[test]

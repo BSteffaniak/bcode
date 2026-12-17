@@ -18,7 +18,8 @@ use bcode_client::{BcodeClient, ClientConnection, ClientError};
 use bcode_ipc::Event as BcodeEvent;
 use bcode_session_models::{
     ProjectionWindowAnchor, ProjectionWindowDirection, ProjectionWindowLimits,
-    ProjectionWindowRequest, ProjectionWindowTarget, SessionId, SessionProjectionKind,
+    ProjectionWindowRequest, ProjectionWindowTarget, SessionEventKind, SessionId,
+    SessionProjectionKind,
 };
 use bcode_session_view::SessionView;
 use bcode_session_view::follow::{load_pending_interactions, permission_views};
@@ -71,6 +72,34 @@ pub enum FeedUpdate {
         /// Human-readable failure.
         message: String,
     },
+    /// Children the session spawned, each with the canonical sequence of its link event in
+    /// this session (where it sits inline in the transcript).
+    Children(Vec<(SessionId, u64)>),
+    /// The daemon stopped while idle (`true`), or the feed is attached again (`false`).
+    /// Dormancy is not a failure: the next real work starts a daemon and the feed resumes.
+    Dormant(bool),
+}
+
+/// The children linked by `events` of `session_id`, with their link sequences.
+fn child_links<'a>(
+    session_id: SessionId,
+    events: impl IntoIterator<Item = &'a bcode_session_models::SessionEvent>,
+) -> Vec<(SessionId, u64)> {
+    events
+        .into_iter()
+        .filter(|event| event.session_id == session_id)
+        .filter_map(|event| match &event.kind {
+            SessionEventKind::SessionChildLinked { child_id }
+            | SessionEventKind::SessionChildPublished { child_id, .. } => {
+                Some((*child_id, event.sequence))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn report_children(sink: &FeedSink, children: Vec<(SessionId, u64)>) -> bool {
+    children.is_empty() || sink(FeedUpdate::Children(children))
 }
 
 /// Starts the daemon again before real work when it went away (daemons are disposable: an idle
@@ -148,10 +177,15 @@ pub async fn run_feed(
                 let Some(command) = command else { return };
                 match command {
                     FeedCommand::LoadOlder => {
-                        let error = load_older(&client, session_id, &mut view, &mut window_items)
-                            .await
-                            .err();
-                        if !emit(&sink, &view) || !sink(FeedUpdate::PageSettled { error }) {
+                        let mut found = Vec::new();
+                        let error =
+                            load_older(&client, session_id, &mut view, &mut window_items, &mut found)
+                                .await
+                                .err();
+                        if !report_children(&sink, found)
+                            || !emit(&sink, &view)
+                            || !sink(FeedUpdate::PageSettled { error })
+                        {
                             return;
                         }
                     }
@@ -173,8 +207,28 @@ pub async fn run_feed(
                     }
                     // A failed connection, or a daemon going away: reattach. A daemon that stopped
                     // while idle stays stopped until real work (a send) starts it again.
-                    Ok(Ok(BcodeEvent::DaemonShutdown { .. }) | Err(_)) => true,
+                    Ok(Ok(BcodeEvent::DaemonShutdown { .. }) | Err(_)) => {
+                        // Dormant, not failing: wait quietly for the daemon to be live again
+                        // (the client sends nothing meanwhile), unless the panel goes away.
+                        if !sink(FeedUpdate::Dormant(true)) {
+                            return;
+                        }
+                        tokio::select! {
+                            () = client.daemon_live() => {}
+                            command = commands.recv() => {
+                                if command.is_none() {
+                                    return;
+                                }
+                            }
+                        }
+                        true
+                    }
                     Ok(Ok(event)) => {
+                        if let BcodeEvent::Session(event) = &event
+                            && !report_children(&sink, child_links(session_id, [event]))
+                        {
+                            return;
+                        }
                         if apply(&mut view, session_id, event) && !emit(&sink, &view) {
                             return;
                         }
@@ -182,10 +236,6 @@ pub async fn run_feed(
                     }
                 };
                 if resync {
-                    view.set_connection_status(SessionConnectionViewStatus::Reconnecting);
-                    if !emit(&sink, &view) {
-                        return;
-                    }
                     let Some((next_connection, next_view)) =
                         reattach(&client, session_id, window_items, &sink).await
                     else {
@@ -193,7 +243,7 @@ pub async fn run_feed(
                     };
                     connection = next_connection;
                     view = next_view;
-                    if !emit(&sink, &view) {
+                    if !emit(&sink, &view) || !sink(FeedUpdate::Dormant(false)) {
                         return;
                     }
                 }
@@ -298,6 +348,7 @@ async fn attach(
     };
     let mut view = SessionView::new();
     view.replace_history_window(&attached.history);
+    let _ = report_children(sink, child_links(session_id, &attached.history));
     let runtime = attached.runtime_selection;
     view.set_session_summary(attached.session);
     view.set_runtime_selection(
@@ -347,6 +398,7 @@ async fn load_older(
     session_id: SessionId,
     view: &mut SessionView,
     window_items: &mut usize,
+    found: &mut Vec<(SessionId, u64)>,
 ) -> Result<(), String> {
     let transcript = &view.snapshot().transcript;
     if !transcript.has_older_history {
@@ -377,6 +429,7 @@ async fn load_older(
         // Events without a canonical sequence (the session's creation record) never enter a
         // resident window.
         page.events.retain(|event| event.sequence != 0);
+        let children = child_links(session_id, &page.events);
         match view.prepend_history_page(&page.events) {
             Ok(_) => {
                 let first = page
@@ -386,6 +439,7 @@ async fn load_older(
                     .or_else(|| view.window_first_sequence());
                 view.set_history_window_metadata(first, end, page.window.has_older, has_newer);
                 *window_items = window_items.saturating_add(page.window.transcript_items.len());
+                *found = children;
                 return Ok(());
             }
             Err(WindowOpError::UnalignedBoundary) => {}
@@ -400,6 +454,7 @@ async fn load_older(
         .session_projection_history_page(session_id, latest_window(wider))
         .await
         .map_err(|error| error.to_string())?;
+    *found = child_links(session_id, &page.events);
     view.replace_history_window(&page.events);
     view.set_history_window_metadata(
         page.window.source_range.map(|range| range.start_sequence),

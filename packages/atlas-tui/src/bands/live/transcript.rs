@@ -5,18 +5,19 @@
 //! and clipping are BMUX's ([`TextBlock`], the Markdown renderer, the virtual list).
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
+use bcode_session_models::SessionId;
 use bcode_session_view_models::{
     ChatMessageView, ReasoningContentAvailability, TextFormat, ToolInvocationView,
     ToolInvocationViewStatus, ToolResultView, TranscriptViewItem, TranscriptViewItemKind,
 };
 use bmux_markdown::MarkdownTheme;
 use bmux_tui::component::Element;
-use bmux_tui::composition::{Column, TextBlock};
+use bmux_tui::composition::{Column, SizeBox, TextBlock};
 use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span, Text, TextWrap};
 use bmux_tui_components::virtual_list::{ListPosition, VirtualItemSource, VirtualListState};
@@ -44,6 +45,9 @@ pub struct TranscriptUi {
     pub toggled: BTreeSet<String>,
     /// Item toggles pressed during the last event routing, drained by the panel.
     pub pressed: RefCell<Vec<String>>,
+    /// Rows reserved after an item for the inline child cards it spawned, per child, in screen
+    /// rows at the size the transcript is drawn.
+    reserved: BTreeMap<String, Vec<(SessionId, u64)>>,
 }
 
 impl Default for TranscriptUi {
@@ -55,6 +59,7 @@ impl Default for TranscriptUi {
             markdown: RefCell::new(MarkdownCache::default()),
             toggled: BTreeSet::new(),
             pressed: RefCell::new(Vec::new()),
+            reserved: BTreeMap::new(),
         }
     }
 }
@@ -95,6 +100,42 @@ impl TranscriptUi {
         Some(top..top.saturating_add(height))
     }
 
+    /// The child slots reserved after item `key`, in order.
+    #[must_use]
+    pub fn reserved(&self, key: &str) -> &[(SessionId, u64)] {
+        self.reserved.get(key).map_or(&[][..], Vec::as_slice)
+    }
+
+    /// Rows reserved after item `key` in total.
+    #[must_use]
+    pub fn reserved_rows(&self, key: &str) -> u64 {
+        self.reserved(key).iter().map(|(_, rows)| *rows).sum()
+    }
+
+    /// Replace the child slots reserved after items; items whose reservation changed are
+    /// measured again.
+    pub fn set_reserved(&mut self, reserved: BTreeMap<String, Vec<(SessionId, u64)>>) {
+        if reserved == self.reserved {
+            return;
+        }
+        let changed: BTreeSet<String> = reserved
+            .iter()
+            .filter(|(key, rows)| self.reserved.get(*key) != Some(*rows))
+            .map(|(key, _)| key.clone())
+            .chain(
+                self.reserved
+                    .keys()
+                    .filter(|key| !reserved.contains_key(*key))
+                    .cloned(),
+            )
+            .collect();
+        self.reserved = reserved;
+        let list = self.list.get_mut();
+        for key in changed {
+            list.invalidate(&key);
+        }
+    }
+
     /// Forget presentation state of items that left the resident window.
     pub fn retain(&mut self, resident: &BTreeSet<&str>) {
         self.markdown.get_mut().retain(|key| resident.contains(key));
@@ -125,11 +166,23 @@ impl VirtualItemSource<String> for TranscriptSource<'_> {
         item.revision.hash(&mut hasher);
         item.streaming.hash(&mut hasher);
         self.ui.toggled.contains(item.id.get()).hash(&mut hasher);
+        self.ui.reserved_rows(item.id.get()).hash(&mut hasher);
         hasher.finish()
     }
 
     fn build(&self, index: usize) -> Element<'_> {
-        build_item(&self.items[index], self)
+        let item = &self.items[index];
+        let element = build_item(item, self);
+        let rows = self.ui.reserved_rows(item.id.get());
+        if rows == 0 {
+            return element;
+        }
+        // The rows a spawned child's card is drawn over, inline where it was spawned.
+        Element::new(
+            Column::new()
+                .child_element(element)
+                .child(SizeBox::new(TextBlock::new("")).height(rows)),
+        )
     }
 
     fn always_reconcile(&self) -> bool {

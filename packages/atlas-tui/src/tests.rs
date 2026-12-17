@@ -22,15 +22,27 @@ use bmux_tui::snapshot::{check_snapshot, frame_snapshot};
 use bmux_tui::style::Modifier;
 use serde_json::json;
 
+use std::time::Instant;
+
+use bcode_atlas::coordinator::Command;
+use bcode_atlas::plugins::PluginTask;
+use bcode_atlas::source::SourceCapabilities;
+use bcode_atlas_models::AtlasViewState;
+use bcode_session_models::{SessionDiscoveryScope, SessionSummary, SessionTitleSource};
+
 use crate::app::{AppMessage, Atlas, Host};
 use crate::feed::{FeedCommand, FeedUpdate};
 use crate::keymap::AtlasKeymap;
 use crate::panel::{Dispatch, Focus, PanelId};
+use crate::world::World;
 
 #[derive(Default)]
-struct RecordingHost {
-    dispatched: RefCell<Vec<Dispatch>>,
-    feeds: RefCell<Vec<FeedCommand>>,
+pub struct RecordingHost {
+    pub dispatched: RefCell<Vec<Dispatch>>,
+    pub feeds: RefCell<Vec<FeedCommand>>,
+    pub followed: RefCell<Vec<(PanelId, SessionId)>>,
+    pub unfollowed: RefCell<Vec<PanelId>>,
+    pub submitted: RefCell<Vec<Command>>,
 }
 
 impl Host for RecordingHost {
@@ -41,6 +53,57 @@ impl Host for RecordingHost {
     fn feed(&self, _panel: PanelId, command: FeedCommand) {
         self.feeds.borrow_mut().push(command);
     }
+
+    fn follow(&self, panel: PanelId, session: SessionId) {
+        self.followed.borrow_mut().push((panel, session));
+    }
+
+    fn unfollow(&self, panel: PanelId) {
+        self.unfollowed.borrow_mut().push(panel);
+    }
+
+    fn submit(&self, commands: Vec<Command>) {
+        self.submitted.borrow_mut().extend(commands);
+    }
+
+    fn plugin_tasks(&self, _tasks: Vec<PluginTask>) {}
+}
+
+/// The instant tests start at.
+pub fn now() -> Instant {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(Instant::now)
+}
+
+/// A catalog row of `id` (child of `parent`) created at `created`.
+pub fn summary(id: SessionId, parent: Option<SessionId>, created: u64) -> SessionSummary {
+    SessionSummary {
+        parent_id: parent,
+        id,
+        name: Some(format!("session {created}")),
+        explicit_name: None,
+        derived_title: None,
+        automatic_title: None,
+        automatic_title_source_sequence: None,
+        title_source: SessionTitleSource::default(),
+        client_count: 0,
+        created_at_ms: created,
+        updated_at_ms: created,
+        working_directory: "/repo".into(),
+        import: None,
+        execution: None,
+        location: None,
+        origin: None,
+    }
+}
+
+/// An empty world over the current daemon's limits.
+pub fn world() -> World {
+    World::new(
+        AtlasViewState::default(),
+        SessionDiscoveryScope::AllWorkingDirectories,
+        SourceCapabilities::CURRENT_DAEMON,
+    )
 }
 
 fn session_id() -> SessionId {
@@ -111,8 +174,13 @@ fn tool(id: &str, sequence: u64, command: &str) -> TranscriptViewItem {
 }
 
 fn atlas_with(snapshot: SessionViewSnapshot) -> (Atlas<RecordingHost>, PanelId) {
-    let mut atlas = Atlas::new(RecordingHost::default(), AtlasKeymap::default());
-    let panel = atlas.open(session_id());
+    let mut atlas = Atlas::new(
+        RecordingHost::default(),
+        AtlasKeymap::default(),
+        world(),
+        now(),
+    );
+    let panel = atlas.open(session_id(), Some(summary(session_id(), None, 1)));
     let _ = atlas.handle_message(AppMessage::Feed {
         panel,
         update: FeedUpdate::Snapshot(Box::new(snapshot)),
@@ -165,7 +233,7 @@ fn ctrl(character: char) -> Event {
 
 fn type_text(atlas: &mut Atlas<RecordingHost>, text: &str) {
     for character in text.chars() {
-        let _ = atlas.handle_event(&key(KeyCode::Char(character)));
+        let _ = atlas.handle_event(&key(KeyCode::Char(character)), now());
     }
 }
 
@@ -174,7 +242,7 @@ fn click(atlas: &mut Atlas<RecordingHost>, point: Point) {
         MouseEventKind::Down(MouseButton::Left),
         MouseEventKind::Up(MouseButton::Left),
     ] {
-        let _ = atlas.handle_event(&Event::Mouse(MouseEvent::new(kind, point)));
+        let _ = atlas.handle_event(&Event::Mouse(MouseEvent::new(kind, point)), now());
     }
 }
 
@@ -347,7 +415,7 @@ fn enter_sends_and_steers_a_running_turn() {
     let (mut atlas, panel) = atlas_with(conversation());
     let _ = paint(&mut atlas, 60, 20);
     type_text(&mut atlas, "hello");
-    let _ = atlas.handle_event(&key(KeyCode::Enter));
+    let _ = atlas.handle_event(&key(KeyCode::Enter), now());
     let mut running = conversation();
     running.runtime.active_turn_id = Some("turn-1".to_owned());
     let _ = atlas.handle_message(AppMessage::Feed {
@@ -355,17 +423,24 @@ fn enter_sends_and_steers_a_running_turn() {
         update: FeedUpdate::Snapshot(Box::new(running)),
     });
     type_text(&mut atlas, "faster");
-    let _ = atlas.handle_event(&key(KeyCode::Enter));
+    let _ = atlas.handle_event(&key(KeyCode::Enter), now());
     let placements: Vec<_> = atlas
         .host()
         .dispatched
         .borrow()
         .iter()
-        .map(|dispatch| match &dispatch.action {
-            SessionViewAction::SubmitMessage {
-                text, placement, ..
-            } => (text.clone(), *placement),
-            other => panic!("unexpected {other:?}"),
+        .map(|dispatch| {
+            // A send first captures a managed target, with the ordinary submission ready.
+            assert!(matches!(
+                dispatch.native.as_deref(),
+                Some(SessionViewAction::SubmitMessage { .. })
+            ));
+            match &dispatch.action {
+                SessionViewAction::PrepareComposerSubmission {
+                    text, placement, ..
+                } => (text.clone(), *placement),
+                other => panic!("unexpected {other:?}"),
+            }
         })
         .collect();
     assert_eq!(
@@ -382,7 +457,7 @@ fn enter_sends_and_steers_a_running_turn() {
 fn ctrl_j_adds_a_line_instead_of_sending() {
     let (mut atlas, panel) = atlas_with(conversation());
     type_text(&mut atlas, "one");
-    let _ = atlas.handle_event(&ctrl('j'));
+    let _ = atlas.handle_event(&ctrl('j'), now());
     type_text(&mut atlas, "two");
     assert_eq!(
         atlas.panel(panel).expect("panel").composer_text(),
@@ -397,22 +472,22 @@ fn ctrl_c_clears_then_cancels_and_ctrl_d_quits() {
     running.runtime.active_turn_id = Some("turn-1".to_owned());
     let (mut atlas, panel) = atlas_with(running);
     type_text(&mut atlas, "draft");
-    let _ = atlas.handle_event(&ctrl('c'));
+    let _ = atlas.handle_event(&ctrl('c'), now());
     assert_eq!(atlas.panel(panel).expect("panel").composer_text(), "");
     assert_eq!(atlas.host().dispatched.borrow().len(), 0);
-    let _ = atlas.handle_event(&ctrl('c'));
+    let _ = atlas.handle_event(&ctrl('c'), now());
     assert!(matches!(
         atlas.host().dispatched.borrow()[0].action,
         SessionViewAction::CancelTurn { .. }
     ));
-    assert!(atlas.handle_event(&ctrl('d')).quit);
+    assert!(atlas.handle_event(&ctrl('d'), now()).quit);
 }
 
 #[test]
 fn a_failed_send_restores_the_draft() {
     let (mut atlas, panel) = atlas_with(conversation());
     type_text(&mut atlas, "retry me");
-    let _ = atlas.handle_event(&key(KeyCode::Enter));
+    let _ = atlas.handle_event(&key(KeyCode::Enter), now());
     let _ = atlas.handle_message(AppMessage::Settled {
         panel,
         label: "send",
@@ -459,7 +534,7 @@ fn a_pending_permission_takes_the_keyboard_and_is_approved_with_y() {
     assert_eq!(atlas.panel(panel).expect("panel").focus, Focus::Dock);
     let text = paint(&mut atlas, 60, 20).rows.join("\n");
     assert!(text.contains("Allow shell? rm -rf build"), "{text}");
-    let _ = atlas.handle_event(&key(KeyCode::Char('y')));
+    let _ = atlas.handle_event(&key(KeyCode::Char('y')), now());
     match &atlas.host().dispatched.borrow()[0].action {
         SessionViewAction::ResolvePermission {
             permission_id,
@@ -469,7 +544,7 @@ fn a_pending_permission_takes_the_keyboard_and_is_approved_with_y() {
         other => panic!("unexpected {other:?}"),
     }
     // A key the dock does not bind goes to the composer.
-    let _ = atlas.handle_event(&key(KeyCode::Char('x')));
+    let _ = atlas.handle_event(&key(KeyCode::Char('x')), now());
     assert_eq!(atlas.panel(panel).expect("panel").composer_text(), "x");
 }
 
@@ -510,8 +585,8 @@ fn a_question_is_answered_from_the_dock() {
     let text = paint(&mut atlas, 60, 20).rows.join("\n");
     assert!(text.contains("Deploy where?"), "{text}");
     assert!(text.contains("2. Production"), "{text}");
-    let _ = atlas.handle_event(&key(KeyCode::Char('2')));
-    let _ = atlas.handle_event(&key(KeyCode::Enter));
+    let _ = atlas.handle_event(&key(KeyCode::Char('2')), now());
+    let _ = atlas.handle_event(&key(KeyCode::Enter), now());
     let dispatched = atlas.host().dispatched.borrow();
     let dispatch = &dispatched[0];
     assert!(
@@ -568,7 +643,7 @@ fn nearing_the_top_of_loaded_history_asks_for_one_older_page() {
     });
     let _ = atlas.request_pages();
     assert_eq!(atlas.host().feeds.borrow().len(), 2);
-    let _ = atlas.handle_event(&key(KeyCode::PageUp));
+    let _ = atlas.handle_event(&key(KeyCode::PageUp), now());
     assert_eq!(atlas.host().feeds.borrow().len(), 3);
     // A failed page is not retried until the reader scrolls up again.
     let _ = atlas.handle_message(AppMessage::Feed {
@@ -580,7 +655,7 @@ fn nearing_the_top_of_loaded_history_asks_for_one_older_page() {
     let _ = atlas.request_pages();
     assert_eq!(atlas.host().feeds.borrow().len(), 3);
     assert!(!atlas.panel(panel).expect("panel").paging);
-    let _ = atlas.handle_event(&key(KeyCode::PageUp));
+    let _ = atlas.handle_event(&key(KeyCode::PageUp), now());
     assert_eq!(atlas.host().feeds.borrow().len(), 4);
 }
 

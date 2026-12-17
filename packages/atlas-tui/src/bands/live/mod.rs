@@ -32,11 +32,39 @@ pub const COMPOSER_ID: &str = "atlas.composer";
 /// Logical lines of an interaction's request shown by the generic dock (a preview limit).
 const GENERIC_DETAIL_LINES: usize = 6;
 
-/// A session panel drawn at the `Live` band.
+/// A session panel's transcript and composer.
+///
+/// At `Live` both are drawn; at `Condensed` only the transcript (`composer` off); the floating
+/// composer strip draws the status, dock and composer only ([`Self::strip`]).
 pub struct LiveBand<'a> {
+    /// The panel.
     pub panel: &'a SessionPanel,
+    /// Styles.
     pub theme: &'a AtlasTheme,
+    /// Keys, for hints.
     pub keymap: &'a AtlasKeymap,
+    /// Draw the status line, the dock and the composer below the transcript.
+    pub composer: bool,
+    /// Draw the transcript.
+    pub transcript: bool,
+}
+
+impl<'a> LiveBand<'a> {
+    /// The floating composer strip of a panel whose band draws no composer.
+    #[must_use]
+    pub const fn strip(
+        panel: &'a SessionPanel,
+        theme: &'a AtlasTheme,
+        keymap: &'a AtlasKeymap,
+    ) -> Self {
+        Self {
+            panel,
+            theme,
+            keymap,
+            composer: true,
+            transcript: false,
+        }
+    }
 }
 
 impl LiveBand<'_> {
@@ -74,13 +102,20 @@ impl LiveBand<'_> {
                     .chrome(VirtualListChrome::interactive().wheel_rows(3)),
             ),
         };
-        let mut column = Column::new()
-            .flex(Flex::from_element(1, transcript))
-            .child(Rule {
+        let mut column = Column::new();
+        if self.transcript {
+            column = column.flex(Flex::from_element(1, transcript));
+        }
+        if !self.composer {
+            return column;
+        }
+        if self.transcript {
+            column = column.child(Rule {
                 symbol: "─",
                 style: theme.muted,
-            })
-            .child(self.status());
+            });
+        }
+        column = column.child(self.status());
         if let Some(dock) = self.dock() {
             column = column.child_element(dock);
         }
@@ -128,7 +163,9 @@ impl LiveBand<'_> {
                     theme.tool_failed,
                 ));
             }
-            if snapshot.connection_status == SessionConnectionViewStatus::Reconnecting {
+            if self.panel.dormant {
+                spans.push(Span::styled(" · daemon asleep", theme.muted));
+            } else if snapshot.connection_status == SessionConnectionViewStatus::Reconnecting {
                 spans.push(Span::styled(" · reconnecting", theme.attention));
             }
             if let Some(model) = runtime

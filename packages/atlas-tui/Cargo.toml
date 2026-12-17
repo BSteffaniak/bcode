@@ -15,10 +15,11 @@ name = "bcode-atlas"
 path = "src/main.rs"
 
 [dependencies]
-bcode_atlas = { workspace = true }
+bcode_atlas = { workspace = true, features = ["client"] }
 bcode_atlas_models = { workspace = true }
 bcode_client = { workspace = true }
 bcode_config = { workspace = true }
+bcode_config_layers = { workspace = true }
 bcode_daemon_lifecycle = { workspace = true }
 bcode_ipc = { workspace = true }
 bcode_keymap = { workspace = true }
@@ -27,6 +28,7 @@ bcode_plugin_sdk = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_session_view = { workspace = true, features = ["client"] }
 bcode_session_view_models = { workspace = true }
+bmux_color = { workspace = true }
 bmux_keyboard = { workspace = true }
 bmux_markdown = { workspace = true }
 bmux_text_edit = { workspace = true }

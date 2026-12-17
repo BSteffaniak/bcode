@@ -1,36 +1,79 @@
-//! The Atlas application state: session panels on a BMUX plane.
+//! The Atlas application: every session on one zoomable plane of nested frames.
 //!
-//! Every frame paints one [`Plane`] whose items are session panels. In this milestone one panel
-//! is snapped: locked to the viewport ([`ViewportLock`]) and painted at the `Live` band, so it
-//! reads as an ordinary chat at native 1:1 cells. Pointer input reaches panels through the
-//! plane's [`LiveInput`], over exactly the layouts the plane painted; the keyboard goes to the
-//! selected panel's composer (or its dock), as on every zoom level of the full plane.
+//! Each frame of the render loop:
+//!
+//! 1. The world lays out again when the graph or the view changed, and the frame stack takes
+//!    the layout's frames (one per panel, nested through their transforms).
+//! 2. The snap's lock follows the snapped panel's morphing rectangle, and the stack re-roots
+//!    the camera into whatever frame it is now in.
+//! 3. The frames the camera (and its flight target) sees are flattened into anchor
+//!    coordinates; the residency planner assigns each node a band and a data tier, and the
+//!    coordinator's commands go to the host (window follows become panel feeds).
+//! 4. The plane paints every node at its band through [`crate::bands::content`], zones
+//!    behind, connectors between, and the snapped panel's subtree on top.
+//! 5. Inline child slots are measured from the transcript rows just painted.
+//!
+//! Input: typing goes to the selected session's composer at any zoom (with a floating
+//! composer strip when its band draws none); plane navigation uses modifier chords from the
+//! `atlas.plane` keymap scope; the mouse selects, snaps, drags titles (pinning), resizes
+//! edges, pans the background, scrolls transcripts and zooms elsewhere.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use bcode_session_models::SessionId;
-use bmux_tui::event::Event;
-use bmux_tui::geometry::Rect;
-use bmux_tui::paint::PaintCx;
+use bcode_atlas::coordinator::{Command, Completion};
+use bcode_atlas::graph::WorldUpdate;
+use bcode_atlas::plugins::{PluginCompletion, PluginTask, PluginTaskInput};
+use bcode_atlas_models::plugin::PanelDecoration;
+use bcode_atlas_models::{
+    ChildPlacementPolicy, DataTier, DetailBand, FrameId as AtlasFrame, NodeId, PinnedPlacement,
+    Point as ModelPoint, Rect as ModelRect, Size as ModelSize,
+};
+use bcode_session_models::{SessionId, SessionSummary};
+use bmux_keyboard::{KeyCode, KeyStroke};
+use bmux_tui::component::{Component, Constraints, LayoutCx};
+use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+use bmux_tui::geometry::{Point, Rect};
+use bmux_tui::paint::{LocalRect, PaintCx};
+use bmux_tui::style::Style;
+use bmux_tui::text::{Line, Span};
 use bmux_tui_components::plane::{
-    ItemContent, ItemId, LiveInput, Plane, PlaneIndex, PlaneItem, PlaneItems, PlaneOptions,
-    PlanePaint, PlaneState, PlaneStyles, WorldRect,
+    ActivityClock, Connector, ConnectorInk, EditOutcome, EditResponse, FrameId, FrameStack,
+    FrameStackConfig, FrameView, Heading, ItemBounds, ItemContent, ItemEmphasis, ItemId, LiveInput,
+    OverviewConfig, Plane, PlaneConfig, PlaneController, PlaneEditor, PlaneEditorConfig,
+    PlaneEditorStyles, PlaneIndex, PlaneInputContext, PlaneItem, PlaneItems, PlaneMotion,
+    PlaneOptions, PlaneOutcome, PlanePaint, PlaneState, PlaneStyles, ResizeConfig, WorldBounds,
+    WorldRect, WorldTransform, Zone, ZoomControl, ZoomLimits,
 };
 
-use crate::bands::Band;
 use crate::bands::live::LiveBand;
-use crate::camera::ViewportLock;
+use crate::bands::{
+    self, AdapterVisual, BandData, Cached, ChildRef, Motion, PluginData, SessionData,
+};
 use crate::feed::{FeedCommand, FeedUpdate};
-use crate::keymap::AtlasKeymap;
+use crate::keymap::{Action, AtlasKeymap, DOCK_SCOPE, PANEL_SCOPE, PLANE_SCOPE};
+use crate::overlay::{Overlay, SearchHit, Setting};
 use crate::panel::{Dispatch, Effect, PanelId, SessionPanel};
+use crate::snap::{Snap, viewport_shaped};
 use crate::theme::AtlasTheme;
+use crate::world::{DrawnZone, ROOT, World};
 
-/// Where a panel's daemon work runs: the client runtime in production, a recorder in tests.
+/// Where daemon work runs: the client runtime in production, a recorder in tests.
 pub trait Host {
     /// Run `dispatch` for `panel`; its settlement comes back as [`AppMessage::Settled`].
     fn dispatch(&self, panel: PanelId, dispatch: Dispatch);
     /// Send `command` to `panel`'s feed.
     fn feed(&self, panel: PanelId, command: FeedCommand);
+    /// Start following `session` for `panel` (a window follow).
+    fn follow(&self, panel: PanelId, session: SessionId);
+    /// Stop following `panel`'s session.
+    fn unfollow(&self, panel: PanelId);
+    /// Run coordinator commands (other than window follows); completions come back as
+    /// [`AppMessage::Completion`].
+    fn submit(&self, commands: Vec<Command>);
+    /// Run plugin tasks; completions come back as [`AppMessage::Plugin`].
+    fn plugin_tasks(&self, tasks: Vec<PluginTask>);
 }
 
 /// What the client runtime reports to the application.
@@ -52,6 +95,10 @@ pub enum AppMessage {
         /// Why it failed, when it did.
         error: Option<String>,
     },
+    /// A coordinator command completed.
+    Completion(Box<Completion>),
+    /// A plugin task completed.
+    Plugin(Box<PluginCompletion>),
 }
 
 /// What handling an input or message asks of the runtime.
@@ -61,101 +108,383 @@ pub struct Outcome {
     pub redraw: bool,
     /// Leave Atlas.
     pub quit: bool,
+    /// When the next animation frame is due.
+    pub next_frame: Option<Instant>,
 }
 
-/// The session panels as plane items.
-pub struct PanelItems<'a> {
-    panels: &'a BTreeMap<PanelId, SessionPanel>,
-    rects: &'a BTreeMap<PanelId, WorldRect>,
-    theme: &'a AtlasTheme,
-    keymap: &'a AtlasKeymap,
-}
+impl Outcome {
+    const REDRAW: Self = Self {
+        redraw: true,
+        quit: false,
+        next_frame: None,
+    };
 
-impl PanelItems<'_> {
-    fn panel(&self, id: ItemId) -> Option<(&SessionPanel, WorldRect)> {
-        let key = PanelId(id.0);
-        Some((self.panels.get(&key)?, *self.rects.get(&key)?))
+    fn merge(self, other: Self) -> Self {
+        Self {
+            redraw: self.redraw || other.redraw,
+            quit: self.quit || other.quit,
+            next_frame: match (self.next_frame, other.next_frame) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+
+    const fn animate(next_frame: Option<Instant>) -> Self {
+        Self {
+            redraw: true,
+            quit: false,
+            next_frame,
+        }
     }
 }
 
-impl PlaneItems for PanelItems<'_> {
+/// Time between animation frames.
+pub const FRAME: Duration = Duration::from_millis(16);
+/// Rows a wheel notch scrolls a transcript.
+const WHEEL_ROWS: i64 = 3;
+/// Hit-region prefix of the plane.
+const HIT_PREFIX: &str = "atlas.plane";
+
+/// One node drawn this frame.
+#[derive(Debug, Clone)]
+struct Entry {
+    node: NodeId,
+    frame: FrameId,
+    /// Its drawn rectangle, in anchor coordinates.
+    rect: WorldRect,
+    /// Its band, after falling back to what resident data supports.
+    band: DetailBand,
+    /// Screen cells per panel cell.
+    zoom: f64,
+}
+
+/// What a press grabbed for authoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grab {
+    /// A panel's title row: the panel moves (and is pinned).
+    Title,
+    /// A resize handle.
+    Handle,
+}
+
+/// The nodes as plane items.
+struct Board<'a> {
+    entries: &'a BTreeMap<ItemId, Entry>,
+    world: &'a World,
+    panels: &'a BTreeMap<PanelId, SessionPanel>,
+    decorations: BTreeMap<SessionId, Vec<(&'a str, &'a PanelDecoration)>>,
+    children: BTreeMap<SessionId, Vec<ChildRef<'a>>>,
+    theme: &'a AtlasTheme,
+    keymap: &'a AtlasKeymap,
+    motion: Motion,
+}
+
+impl Board<'_> {
+    fn panel(&self, node: &NodeId) -> Option<&SessionPanel> {
+        self.world
+            .ids
+            .get(node)
+            .and_then(|id| self.panels.get(&PanelId(id)))
+    }
+
+    /// The tier the plan wants for `node` (what its bands show as loading).
+    fn wanted(&self, node: &NodeId) -> DataTier {
+        self.world
+            .plan
+            .nodes
+            .get(node)
+            .map_or(DataTier::Catalog, |plan| plan.wanted)
+    }
+
+    /// What `node`'s bands draw, from the graph's cached tiers and its followed window.
+    fn data<'b>(&'b self, node: &'b NodeId) -> Option<BandData<'b>> {
+        match node {
+            NodeId::Session(id) => {
+                let wanted = self.wanted(node);
+                let session = self.world.graph.session(*id).map_or_else(
+                    || SessionData::empty(*id, wanted),
+                    |session| SessionData::from_node(session, wanted),
+                );
+                let view = self.panel(node).and_then(|panel| panel.snapshot.as_deref());
+                let session = session
+                    .with_view(Cached::of(view, wanted >= DataTier::Window))
+                    .with_decorations(self.decorations.get(id).map_or(&[][..], Vec::as_slice))
+                    .with_children(self.children.get(id).map_or(&[][..], Vec::as_slice));
+                Some(BandData::session(session, self.theme, self.motion))
+            }
+            NodeId::Plugin(key) => {
+                let plugin = self.world.graph.plugin_node(key)?;
+                Some(BandData::plugin(
+                    PluginData {
+                        key,
+                        node: plugin,
+                        adapter: AdapterVisual::Unavailable,
+                    },
+                    self.theme,
+                    self.motion,
+                ))
+            }
+            NodeId::Zone(_) => None,
+        }
+    }
+
+    fn title(&self, node: &NodeId) -> String {
+        match node {
+            NodeId::Session(id) => self
+                .world
+                .graph
+                .session(*id)
+                .and_then(|session| session.summary.title().map(str::to_owned))
+                .or_else(|| {
+                    self.panel(node)
+                        .and_then(|panel| panel.snapshot.as_ref())
+                        .and_then(|snapshot| snapshot.title.clone())
+                })
+                .unwrap_or_else(|| short_id(&id.to_string())),
+            NodeId::Plugin(key) => self.world.graph.plugin_node(key).map_or_else(
+                || key.key.clone(),
+                |plugin| plugin.presentation.title.clone(),
+            ),
+            NodeId::Zone(zone) => zone.leaf().unwrap_or("all").to_owned(),
+        }
+    }
+}
+
+/// The first eight characters of an id.
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+impl PlaneItems for Board<'_> {
     fn item(&self, id: ItemId) -> Option<PlaneItem<'_>> {
-        let (panel, rect) = self.panel(id)?;
-        let title = panel
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.title.clone())
-            .unwrap_or_else(|| panel.session_id.to_string());
-        Some(PlaneItem::new(id, rect, title))
+        let entry = self.entries.get(&id)?;
+        let mut item = PlaneItem::new(id, entry.rect, self.title(&entry.node));
+        if let Some(data) = self.data(&entry.node) {
+            item.tone = bands::point_tone(&data);
+        }
+        // Panels stay plain: an emphasised item is drawn over the others, and a panel's
+        // nested panels must stay on top of it. The selection shows through `focused`.
+        item.emphasis = ItemEmphasis::default();
+        Some(item)
     }
 
     fn content(&self, id: ItemId) -> Option<ItemContent<'_>> {
-        let (panel, rect) = self.panel(id)?;
-        match Band::for_screen(rect.width, rect.height, 1.0) {
-            Band::Live => Some(
+        let entry = self.entries.get(&id)?;
+        if entry.band == DetailBand::Point {
+            return None;
+        }
+        if entry.band == DetailBand::Live
+            && let Some(panel) = self
+                .panel(&entry.node)
+                .filter(|panel| panel.snapshot.is_some())
+        {
+            return Some(
                 ItemContent::component(LiveBand {
                     panel,
                     theme: self.theme,
                     keymap: self.keymap,
+                    composer: true,
+                    transcript: true,
                 })
                 .framed(false),
-            ),
+            );
         }
+        let data = self.data(&entry.node)?;
+        Some(bands::band_content(entry.band, &data))
+    }
+}
+
+/// The band a node is drawn at: `Live` needs its followed window (and draws as `Condensed`
+/// until it arrives); every other band draws from whatever is resident.
+const fn drawable(band: DetailBand, window: bool) -> DetailBand {
+    match band {
+        DetailBand::Live if !window => DetailBand::Condensed,
+        band => band,
+    }
+}
+
+/// The board over the parts of the application it reads (borrowed apart from the camera and
+/// input state the paint and routing change).
+fn board<'a>(
+    entries: &'a BTreeMap<ItemId, Entry>,
+    world: &'a World,
+    panels: &'a BTreeMap<PanelId, SessionPanel>,
+    theme: &'a AtlasTheme,
+    keymap: &'a AtlasKeymap,
+    motion: Motion,
+) -> Board<'a> {
+    let mut decorations = BTreeMap::new();
+    let mut children = BTreeMap::new();
+    for entry in entries.values() {
+        if let Some(session) = entry.node.session_id() {
+            let found = world.plugins.decorations(session);
+            if !found.is_empty() {
+                decorations.insert(session, found);
+            }
+            if entry.band >= DetailBand::Condensed {
+                let refs: Vec<ChildRef<'a>> = world
+                    .graph
+                    .children_of(session)
+                    .into_iter()
+                    .filter_map(|child| world.graph.session(child))
+                    .map(|child| ChildRef {
+                        data: SessionData::from_node(child, DataTier::Glance),
+                        anchor: child.spawn_anchor,
+                    })
+                    .collect();
+                if !refs.is_empty() {
+                    children.insert(session, refs);
+                }
+            }
+        }
+    }
+    Board {
+        entries,
+        world,
+        panels,
+        decorations,
+        children,
+        theme,
+        keymap,
+        motion,
     }
 }
 
 /// The application.
 pub struct Atlas<H> {
     host: H,
+    world: World,
     panels: BTreeMap<PanelId, SessionPanel>,
-    rects: BTreeMap<PanelId, WorldRect>,
-    selected: Option<PanelId>,
-    next_panel: u64,
+    followed: BTreeSet<PanelId>,
+    selected: Option<NodeId>,
+    pending_snap: Option<NodeId>,
+    stack: FrameStack,
     plane: PlaneState,
-    index: PlaneIndex,
-    lock: ViewportLock,
+    controller: PlaneController,
+    editor: PlaneEditor,
+    editing: bool,
     live: LiveInput,
+    snap: Snap,
     painted: Option<PlanePaint>,
+    index: PlaneIndex,
+    window: Vec<FrameView>,
+    target_window: Vec<FrameView>,
+    entries: BTreeMap<ItemId, Entry>,
+    zones: Vec<DrawnZone>,
+    links: Vec<(ItemId, ItemId)>,
+    preview: Option<(ItemId, WorldRect)>,
+    overlay: Option<Overlay>,
     styles: PlaneStyles,
     theme: AtlasTheme,
     keymap: AtlasKeymap,
+    epoch: Instant,
+    now: Instant,
+    viewport: Rect,
+    state_path: Option<PathBuf>,
+    fitted_zone: bool,
+    notice: Option<String>,
 }
 
 impl<H: Host> Atlas<H> {
-    /// An empty plane whose daemon work runs on `host`.
+    /// A plane over `world` whose daemon work runs on `host`, at `now`.
     #[must_use]
-    pub fn new(host: H, keymap: AtlasKeymap) -> Self {
+    pub fn new(host: H, keymap: AtlasKeymap, world: World, now: Instant) -> Self {
+        let config = PlaneConfig {
+            zoom: ZoomLimits {
+                min: 0.002,
+                max: 60.0,
+            },
+            motion: PlaneMotion {
+                rate: 11.0,
+                ..PlaneMotion::DEFAULT
+            },
+            ..PlaneConfig::DEFAULT
+        };
+        let editor = PlaneEditor::new(PlaneEditorConfig {
+            move_items: true,
+            connect: false,
+            resize: Some(ResizeConfig {
+                min_width: 12.0,
+                min_height: 4.0,
+                aspect: None,
+                edges: true,
+            }),
+            ..PlaneEditorConfig::DEFAULT
+        });
         Self {
             host,
+            world,
             panels: BTreeMap::new(),
-            rects: BTreeMap::new(),
+            followed: BTreeSet::new(),
             selected: None,
-            next_panel: 1,
-            plane: PlaneState::default(),
-            index: PlaneIndex::new(64.0),
-            lock: ViewportLock::default(),
+            pending_snap: None,
+            stack: FrameStack::new(
+                FrameStackConfig::DEFAULT,
+                FrameId(ROOT),
+                WorldRect::new(0.0, 0.0, 120.0, 40.0),
+            ),
+            plane: PlaneState::new(config),
+            controller: PlaneController::default(),
+            editor,
+            editing: false,
             live: LiveInput::default(),
+            snap: Snap::default(),
             painted: None,
+            index: PlaneIndex::new(64.0),
+            window: Vec::new(),
+            target_window: Vec::new(),
+            entries: BTreeMap::new(),
+            zones: Vec::new(),
+            links: Vec::new(),
+            preview: None,
+            overlay: None,
             styles: PlaneStyles::default(),
             theme: AtlasTheme::default(),
             keymap,
+            epoch: now,
+            now,
+            viewport: Rect::default(),
+            state_path: None,
+            fitted_zone: false,
+            notice: None,
         }
     }
 
-    /// Add a panel for `session_id` and snap it (select it and lock it to the viewport).
-    pub fn open(&mut self, session_id: SessionId) -> PanelId {
-        let id = PanelId(self.next_panel);
-        self.next_panel += 1;
-        self.panels.insert(id, SessionPanel::new(id, session_id));
-        self.selected = Some(id);
-        let _ = self.live.focus(Some(ItemId(id.0)));
-        id
+    /// Save view state (pins, sizes, named views) to `path` after each change.
+    #[must_use]
+    pub fn with_state_path(mut self, path: Option<PathBuf>) -> Self {
+        self.state_path = path;
+        self
+    }
+
+    /// Open `session` (with its catalog row when known): select it and snap to it at once as
+    /// soon as it is laid out.
+    pub fn open(&mut self, session: SessionId, summary: Option<SessionSummary>) -> PanelId {
+        if let Some(summary) = summary {
+            self.world.apply(WorldUpdate::Known(Box::new(summary)));
+        }
+        let node = NodeId::Session(session);
+        self.selected = Some(node.clone());
+        self.pending_snap = Some(node);
+        self.ensure_panel(session)
     }
 
     /// The host daemon work runs on.
     #[must_use]
     pub const fn host(&self) -> &H {
         &self.host
+    }
+
+    /// The world.
+    #[must_use]
+    pub const fn world(&self) -> &World {
+        &self.world
+    }
+
+    /// The world, to change it (tests and the runtime apply data directly).
+    pub const fn world_mut(&mut self) -> &mut World {
+        &mut self.world
     }
 
     /// The panel `id`.
@@ -169,10 +498,28 @@ impl<H: Host> Atlas<H> {
         self.panels.get_mut(&id)
     }
 
-    /// The selected panel.
+    /// The panel of `session`, when it has one.
     #[must_use]
-    pub const fn selected(&self) -> Option<PanelId> {
-        self.selected
+    pub fn panel_of(&self, session: SessionId) -> Option<PanelId> {
+        self.world
+            .ids
+            .get(&NodeId::Session(session))
+            .map(PanelId)
+            .filter(|id| self.panels.contains_key(id))
+    }
+
+    /// The selected node.
+    #[must_use]
+    pub const fn selected(&self) -> Option<&NodeId> {
+        self.selected.as_ref()
+    }
+
+    /// The snapped node (flying there or arrived).
+    #[must_use]
+    pub fn snapped(&self) -> Option<&NodeId> {
+        self.snap
+            .snapped()
+            .and_then(|frame| self.world.ids.node(frame.0))
     }
 
     /// What the last paint reported.
@@ -187,51 +534,1024 @@ impl<H: Host> Atlas<H> {
         &self.plane
     }
 
-    /// Paint the plane into `viewport`.
-    pub fn render(&mut self, cx: &mut PaintCx<'_, '_>, viewport: Rect) {
-        if let Some(selected) = self.selected
-            && !self.lock.is_locked_to(viewport)
-        {
-            let rect = self.lock.fill(&mut self.plane, viewport);
-            self.rects.insert(selected, rect);
-            self.index = PlaneIndex::from_items([(ItemId(selected.0), rect)]);
-        }
-        let items = PanelItems {
-            panels: &self.panels,
-            rects: &self.rects,
-            theme: &self.theme,
-            keymap: &self.keymap,
-        };
-        let options = PlaneOptions {
-            overview: None,
-            zoom_control: None,
-            ..PlaneOptions::DEFAULT
-        };
-        let plane = Plane::new(&items, &self.index, self.styles)
-            .options(options)
-            .hit_prefix("atlas.plane")
-            .focused(self.selected.map(|id| ItemId(id.0)));
-        self.painted = Some(plane.paint(cx, &mut self.plane, viewport));
+    /// The frame stack.
+    #[must_use]
+    pub const fn stack(&self) -> &FrameStack {
+        &self.stack
     }
 
-    /// Handle one terminal event.
-    pub fn handle_event(&mut self, event: &Event) -> Outcome {
-        let outcome = match event {
-            Event::Key(_) | Event::Paste(_) => self.keyboard(event),
-            Event::Mouse(_) => self.pointer(event),
-            Event::Resize(_) => Outcome {
-                redraw: true,
-                quit: false,
+    /// The band `node` was drawn at in the last frame.
+    #[must_use]
+    pub fn drawn_band(&self, node: &NodeId) -> Option<DetailBand> {
+        self.entries
+            .values()
+            .find(|entry| entry.node == *node)
+            .map(|entry| entry.band)
+    }
+
+    /// The rectangle `node` was drawn at in the last frame, in screen cells: `(x, y, width,
+    /// height)`.
+    #[must_use]
+    pub fn drawn_rect(&self, node: &NodeId) -> Option<(f64, f64, f64, f64)> {
+        let entry = self.entries.values().find(|entry| entry.node == *node)?;
+        let (x, y) = self.plane.to_screen(entry.rect.x, entry.rect.y);
+        let (right, bottom) = self
+            .plane
+            .to_screen(entry.rect.right(), entry.rect.bottom());
+        Some((x, y, right - x, bottom - y))
+    }
+
+    /// The open overlay (search or view settings).
+    #[must_use]
+    pub const fn overlay(&self) -> Option<&Overlay> {
+        self.overlay.as_ref()
+    }
+
+    fn motion(&self) -> Motion {
+        Motion {
+            clock: ActivityClock::default(),
+            since: self.epoch,
+            now: self.now,
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.now.saturating_duration_since(self.epoch).as_millis()).unwrap_or(0)
+    }
+
+    fn wall_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
+    }
+
+    fn ensure_panel(&mut self, session: SessionId) -> PanelId {
+        let id = self.world.ids.panel(session);
+        self.panels
+            .entry(id)
+            .or_insert_with(|| SessionPanel::new(id, session));
+        id
+    }
+
+    fn item_of(&self, node: &NodeId) -> Option<ItemId> {
+        self.world.ids.get(node).map(ItemId)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Frame loop
+
+    /// Paint the plane into `viewport`.
+    pub fn render(&mut self, cx: &mut PaintCx<'_, '_>, viewport: Rect) {
+        self.viewport = viewport;
+        self.sync();
+        self.paint_plane(cx, viewport);
+        self.measure_slots();
+        self.paint_chrome(cx, viewport);
+    }
+
+    /// Bring layout, frames, camera, plan and entries up to date for the current viewport.
+    fn sync(&mut self) {
+        let viewport = self.viewport;
+        let now = self.now;
+        self.plane.set_viewport(viewport);
+        if self.world.relayout(Self::wall_ms()) {
+            if let Some(map) = self.world.sync_frames(&mut self.stack, &mut self.plane) {
+                self.rebase(&map);
+            }
+            if let Some(frame) = self.snap.snapped()
+                && self.stack.frame(frame).is_none()
+            {
+                self.snap.forget(frame);
+            }
+        }
+        if let Some(node) = self.pending_snap.clone()
+            && let Some(id) = self.world.ids.get(&node)
+            && self.stack.frame(FrameId(id)).is_some()
+            && viewport.width > 0
+        {
+            self.pending_snap = None;
+            let bounds = self.natural_bounds(&node);
+            self.snap.snap_now(
+                &mut self.stack,
+                &mut self.plane,
+                FrameId(id),
+                bounds,
+                viewport,
+            );
+        }
+        let _ = self
+            .snap
+            .follow(&mut self.stack, &mut self.plane, viewport, now);
+        if let Some(map) = self.stack.update(&mut self.plane) {
+            self.rebase(&map);
+        }
+        self.stack
+            .window(self.plane.camera(), viewport, &mut self.window);
+        self.replan();
+        self.build_entries();
+    }
+
+    fn rebase(&mut self, map: &WorldTransform) {
+        self.controller.rebase(map);
+        if let Some((_, rect)) = self.preview.as_mut() {
+            *rect = map.apply_rect(rect);
+        }
+    }
+
+    fn natural_bounds(&self, node: &NodeId) -> WorldRect {
+        let natural = self.world.natural(node);
+        WorldRect::new(0.0, 0.0, natural.width, natural.height)
+    }
+
+    fn replan(&mut self) {
+        let now_ms = self.now_ms();
+        let selected = self.selected.clone();
+        let resident = |node: &NodeId| -> Option<DataTier> {
+            let panel = self
+                .world
+                .ids
+                .get(node)
+                .and_then(|id| self.panels.get(&PanelId(id)))?;
+            panel.snapshot.as_ref()?;
+            Some(if selected.as_ref() == Some(node) {
+                DataTier::Live
+            } else {
+                DataTier::Window
+            })
+        };
+        let mut nodes = Vec::new();
+        let mut seen = BTreeSet::new();
+        self.world
+            .plan_nodes(&self.window, &resident, &mut seen, &mut nodes);
+        let target = self.plane.is_animating().then(|| self.plane.target());
+        if let Some(target) = target {
+            // Target-aware prefetch: what the flight will show when it lands.
+            self.stack
+                .window(target, self.viewport, &mut self.target_window);
+            self.world
+                .plan_nodes(&self.target_window, &resident, &mut seen, &mut nodes);
+        }
+        let commands = self.world.replan(
+            &nodes,
+            self.plane.camera(),
+            target,
+            self.viewport,
+            selected.as_ref(),
+            now_ms,
+        );
+        self.route_commands(commands);
+        let visible: Vec<SessionId> = nodes
+            .iter()
+            .filter(|node| self.world.band(&node.id) >= DetailBand::Label)
+            .filter_map(|node| node.id.session_id())
+            .collect();
+        let grouping = self.world.view().settings.grouping.clone();
+        let tasks = self.world.plugins.tasks(
+            now_ms,
+            &PluginTaskInput {
+                graph: &self.world.graph,
+                grouping: &grouping,
+                visible: &visible,
             },
+        );
+        if !tasks.is_empty() {
+            self.host.plugin_tasks(tasks);
+        }
+    }
+
+    fn route_commands(&mut self, commands: Vec<Command>) {
+        let mut rest = Vec::new();
+        for command in commands {
+            match command {
+                Command::OpenWindow { session, .. } => {
+                    let panel = self.ensure_panel(session);
+                    if self.followed.insert(panel) {
+                        self.host.follow(panel, session);
+                    }
+                }
+                Command::CloseWindow { session } => {
+                    let panel = self.world.ids.panel(session);
+                    if self.followed.remove(&panel) {
+                        self.host.unfollow(panel);
+                    }
+                    self.drop_panel(panel);
+                }
+                other => rest.push(other),
+            }
+        }
+        if !rest.is_empty() {
+            self.host.submit(rest);
+        }
+    }
+
+    /// Forget a panel nobody shows or types into.
+    fn drop_panel(&mut self, panel: PanelId) {
+        let selected = self
+            .selected
+            .as_ref()
+            .is_some_and(|node| self.world.ids.get(node) == Some(panel.0));
+        let typed = self
+            .panels
+            .get(&panel)
+            .is_some_and(|state| !state.composer_text().is_empty());
+        if self.followed.contains(&panel) {
+            return;
+        }
+        if selected || typed {
+            if let Some(state) = self.panels.get_mut(&panel) {
+                state.snapshot = None;
+            }
+        } else {
+            self.panels.remove(&panel);
+        }
+    }
+
+    fn build_entries(&mut self) {
+        let now = self.now;
+        self.entries.clear();
+        let snapped = self.snap.snapped();
+        let mut on_top = Vec::new();
+        let mut order = Vec::new();
+        for view in &self.window {
+            if view.id.0 == ROOT {
+                continue;
+            }
+            let Some(node) = self.world.ids.node(view.id.0).cloned() else {
+                continue;
+            };
+            let natural = self.world.natural(&node);
+            let bounds = WorldRect::new(0.0, 0.0, natural.width, natural.height);
+            let local = self.snap.rect(view.id, bounds, now);
+            let mut rect = view.to_anchor.apply_rect(&local);
+            let id = ItemId(view.id.0);
+            if let Some((preview, preview_rect)) = self.preview
+                && preview == id
+            {
+                rect = preview_rect;
+            }
+            let planned = self.world.band(&node);
+            let followed = self
+                .panels
+                .get(&PanelId(view.id.0))
+                .is_some_and(|panel| panel.snapshot.is_some());
+            let band = drawable(planned, followed);
+            let lifted = snapped.is_some_and(|snapped| self.descends(view.id, snapped))
+                || self.snap.morphing(view.id);
+            if lifted {
+                on_top.push(id);
+            } else {
+                order.push(id);
+            }
+            self.entries.insert(
+                id,
+                Entry {
+                    node,
+                    frame: view.id,
+                    rect,
+                    band,
+                    zoom: view.zoom,
+                },
+            );
+        }
+        order.extend(on_top);
+        self.index = PlaneIndex::from_items(
+            order
+                .iter()
+                .filter_map(|id| self.entries.get(id).map(|entry| (*id, entry.rect))),
+        );
+        let root = self
+            .window
+            .iter()
+            .find(|view| view.id.0 == ROOT)
+            .map(|view| view.to_anchor)
+            .or_else(|| self.stack.to_anchor(FrameId(ROOT)));
+        self.zones = root.map_or_else(Vec::new, |map| self.world.zones(&map));
+        self.links = self
+            .world
+            .layout
+            .connections
+            .iter()
+            .filter_map(|link| Some((self.item_of(&link.from)?, self.item_of(&link.to)?)))
+            .filter(|(from, to)| self.entries.contains_key(from) && self.entries.contains_key(to))
+            .collect();
+    }
+
+    /// Whether `frame` is `ancestor` or nested in it.
+    fn descends(&self, mut frame: FrameId, ancestor: FrameId) -> bool {
+        for _ in 0..512 {
+            if frame == ancestor {
+                return true;
+            }
+            match self.stack.frame(frame).and_then(|f| f.parent) {
+                Some(parent) => frame = parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn paint_plane(&mut self, cx: &mut PaintCx<'_, '_>, viewport: Rect) {
+        let chrome = self.world.view().settings.chrome;
+        let snapped = self.plane.is_lock_engaged();
+        let options = PlaneOptions {
+            overview: (chrome.overview && !snapped).then_some(OverviewConfig::DEFAULT),
+            zoom_control: (chrome.zoom_slider && !snapped).then_some(ZoomControl::DEFAULT),
+            ..PlaneOptions::DEFAULT
+        };
+        let zones: Vec<Zone<'_>> = self
+            .zones
+            .iter()
+            .map(|zone| {
+                Zone::new(
+                    zone.key.depth().saturating_sub(1),
+                    zone.outer,
+                    zone.label.as_str(),
+                    vec![WorldBounds::union_of([zone.rect])],
+                    zone.count,
+                )
+            })
+            .collect();
+        let routes: Vec<[(f64, f64); 2]> = self
+            .links
+            .iter()
+            .filter_map(|(from, to)| {
+                let from = self.entries.get(from)?.rect;
+                let to = self.entries.get(to)?.rect;
+                Some([
+                    (from.right(), from.height.mul_add(0.5, from.y)),
+                    (to.x, to.height.mul_add(0.5, to.y)),
+                ])
+            })
+            .collect();
+        let ink = ConnectorInk::new(1, bmux_color::Rgb::new(110, 115, 135));
+        let bounds = |rect: WorldRect| ItemBounds::new(rect.x, rect.y, rect.width, rect.height);
+        let connectors: Vec<Connector<'_>> = self
+            .links
+            .iter()
+            .zip(&routes)
+            .filter_map(|((from, to), points)| {
+                Some(Connector::new(
+                    points,
+                    bounds(self.entries.get(from)?.rect),
+                    bounds(self.entries.get(to)?.rect),
+                    ink,
+                ))
+            })
+            .collect();
+        let focused = self.selected.as_ref().and_then(|node| self.item_of(node));
+        let board = board(
+            &self.entries,
+            &self.world,
+            &self.panels,
+            &self.theme,
+            &self.keymap,
+            self.motion(),
+        );
+        let plane = Plane::new(&board, &self.index, self.styles)
+            .options(options)
+            .zones(&zones)
+            .connectors(&connectors)
+            .hit_prefix(HIT_PREFIX)
+            .focused(focused)
+            .grabbing(self.controller.is_pressed())
+            .dragging(
+                self.controller
+                    .gesture()
+                    .is_some_and(|gesture| gesture.moved),
+            );
+        let painted = plane.paint(cx, &mut self.plane, viewport);
+        drop(board);
+        self.painted = Some(painted);
+        if !self.plane.is_lock_engaged() {
+            let context = PlaneInputContext::new(&self.index).expanded(
+                self.painted
+                    .as_ref()
+                    .map_or(&[][..], |painted| painted.expanded.as_slice()),
+            );
+            self.editor.paint(
+                cx,
+                &self.plane,
+                &context,
+                self.controller.hover(),
+                &PlaneEditorStyles::from_palette(&self.styles.palette),
+                HIT_PREFIX,
+            );
+        }
+    }
+
+    /// Measure inline child slots from the transcript rows just painted: each child sits in
+    /// the rows its parent reserved after the spawning item, converted to the parent's cells.
+    #[allow(clippy::too_many_lines)]
+    fn measure_slots(&mut self) {
+        if self.world.view().settings.child_placement != ChildPlacementPolicy::InlineAtSpawn {
+            return;
+        }
+        let Some(painted) = self.painted.as_ref() else {
+            return;
+        };
+        let mut slots = self.world.slots.clone();
+        let mut reserve: BTreeMap<PanelId, BTreeMap<String, Vec<(SessionId, u64)>>> =
+            BTreeMap::new();
+        for live in &painted.live {
+            let Some(entry) = self.entries.get(&live.id) else {
+                continue;
+            };
+            let Some(parent) = entry.node.session_id() else {
+                continue;
+            };
+            let panel_id = PanelId(live.id.0);
+            let Some(panel) = self.panels.get(&panel_id) else {
+                continue;
+            };
+            let Some(snapshot) = panel.snapshot.as_ref() else {
+                continue;
+            };
+            let children = self.world.graph.children_of(parent);
+            if children.is_empty() {
+                continue;
+            }
+            let Some(resolved) = panel.transcript.list.borrow().resolved() else {
+                continue;
+            };
+            let Some(view) = self.window.iter().find(|view| view.id == entry.frame) else {
+                continue;
+            };
+            let to_local = view.to_anchor.inverse();
+            let mut wanted: BTreeMap<String, Vec<(SessionId, u64)>> = BTreeMap::new();
+            for child in children {
+                let Some(anchor) = self
+                    .world
+                    .graph
+                    .session(child)
+                    .and_then(|node| node.spawn_anchor)
+                else {
+                    continue;
+                };
+                let Some(item) = snapshot
+                    .transcript
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|item| item.sequence.is_some_and(|sequence| sequence <= anchor))
+                else {
+                    continue;
+                };
+                let key = item.id.get().to_owned();
+                let height = self.world.inline_slot_height(child) * entry.zoom;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let rows = height.ceil().max(1.0) as u64;
+                wanted.entry(key.clone()).or_default().push((child, rows));
+                let Some(range) = panel.transcript.item_rows(&key) else {
+                    continue;
+                };
+                let reserved = panel.transcript.reserved(&key);
+                let Some(own) = reserved
+                    .iter()
+                    .find(|(id, _)| *id == child)
+                    .map(|(_, rows)| *rows)
+                else {
+                    continue;
+                };
+                let before: u64 = reserved
+                    .iter()
+                    .take_while(|(id, _)| *id != child)
+                    .map(|(_, rows)| *rows)
+                    .sum();
+                let total: u64 = reserved.iter().map(|(_, rows)| *rows).sum();
+                let top = range.end.saturating_sub(total) + before;
+                // Rows relative to the transcript's top row, kept inside the visible rows (a
+                // card scrolled out of view sticks to the edge it left by).
+                let visible = resolved.viewport_height.max(1);
+                let own = own.min(visible);
+                #[allow(clippy::cast_precision_loss)]
+                let relative = (top as f64 - resolved.top_offset as f64)
+                    .clamp(0.0, visible.saturating_sub(own) as f64);
+                #[allow(clippy::cast_precision_loss)]
+                let own = own as f64;
+                let screen_x = f64::from(live.x) + 2.0;
+                #[allow(clippy::cast_precision_loss)]
+                let screen_y = live.y as f64 + relative;
+                let width = (f64::from(live.size.width) - 3.0).max(1.0);
+                let (wx, wy) = self.plane.to_world(screen_x, screen_y);
+                let (wr, wb) = self.plane.to_world(screen_x + width, screen_y + own);
+                let (lx, ly) = to_local.apply(wx, wy);
+                let (lr, lb) = to_local.apply(wr, wb);
+                slots.insert(
+                    (parent, child),
+                    ModelRect::new(lx, ly, (lr - lx).max(0.5), (lb - ly).max(0.5)),
+                );
+            }
+            reserve.insert(panel_id, wanted);
+        }
+        self.measure_condensed_slots(&mut slots);
+        for (panel, wanted) in reserve {
+            if let Some(panel) = self.panels.get_mut(&panel) {
+                panel.transcript.set_reserved(wanted);
+            }
+        }
+        let _ = self.world.set_slots(slots);
+    }
+
+    /// Slots of children nested in panels drawn at `Condensed`, from the band's own layout at
+    /// the content size it was painted at.
+    fn measure_condensed_slots(&self, slots: &mut BTreeMap<(SessionId, SessionId), ModelRect>) {
+        let board = board(
+            &self.entries,
+            &self.world,
+            &self.panels,
+            &self.theme,
+            &self.keymap,
+            self.motion(),
+        );
+        for entry in self.entries.values() {
+            if entry.band != DetailBand::Condensed {
+                continue;
+            }
+            let Some(parent) = entry.node.session_id() else {
+                continue;
+            };
+            let Some(view) = self.window.iter().find(|view| view.id == entry.frame) else {
+                continue;
+            };
+            let Some(data) = board.data(&entry.node) else {
+                continue;
+            };
+            // The framed content: the item's cells less its one-cell border.
+            let (x, y) = self.plane.to_screen(entry.rect.x, entry.rect.y);
+            let (right, bottom) = self
+                .plane
+                .to_screen(entry.rect.right(), entry.rect.bottom());
+            let (x, y) = (x.round() + 1.0, y.round() + 1.0);
+            let (width, height) = (right.round() - 1.0 - x, bottom.round() - 1.0 - y);
+            if width < 1.0 || height < 1.0 || width > 4096.0 || height > 4096.0 {
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let size = bmux_tui::geometry::Size::new(width as u16, height as u16);
+            let to_local = view.to_anchor.inverse();
+            for slot in bands::condensed_child_slots(&data, size) {
+                #[allow(clippy::cast_precision_loss)]
+                let (sx, sy, sw, sh) = (
+                    x + slot.x as f64,
+                    y + slot.y as f64,
+                    slot.width as f64,
+                    slot.height as f64,
+                );
+                let (wx, wy) = self.plane.to_world(sx, sy);
+                let (wr, wb) = self.plane.to_world(sx + sw, sy + sh);
+                let (lx, ly) = to_local.apply(wx, wy);
+                let (lr, lb) = to_local.apply(wr, wb);
+                slots.insert(
+                    (parent, slot.child),
+                    ModelRect::new(lx, ly, (lr - lx).max(0.5), (lb - ly).max(0.5)),
+                );
+            }
+        }
+    }
+
+    fn paint_chrome(&self, cx: &mut PaintCx<'_, '_>, viewport: Rect) {
+        self.paint_composer_strip(cx, viewport);
+        if let Some(overlay) = &self.overlay {
+            overlay.paint(cx, viewport, &self.theme, &self.styles);
+        } else if !self.plane.is_lock_engaged() {
+            self.paint_hints(cx, viewport);
+        }
+    }
+
+    /// Whether the selected session's band draws its own composer.
+    fn composer_drawn(&self) -> bool {
+        let Some(node) = &self.selected else {
+            return true;
+        };
+        if !node.is_session() {
+            return true;
+        }
+        self.item_of(node)
+            .and_then(|id| self.entries.get(&id))
+            .is_some_and(|entry| entry.band == DetailBand::Live)
+    }
+
+    fn composer_strip_rect(&self, viewport: Rect) -> Option<(Rect, PanelId)> {
+        if self.composer_drawn() || viewport.height < 4 || viewport.width < 8 {
+            return None;
+        }
+        let session = self.selected.as_ref()?.session_id()?;
+        let panel_id = self.panel_of(session)?;
+        let panel = self.panels.get(&panel_id)?;
+        let width = viewport.width.saturating_sub(4).max(1);
+        let band = LiveBand::strip(panel, &self.theme, &self.keymap);
+        let layout = band.layout(
+            Constraints::for_width(u64::from(width)),
+            &mut LayoutCx::new(),
+        );
+        let height = u16::try_from(layout.size.height)
+            .unwrap_or(u16::MAX)
+            .saturating_add(1)
+            .min(viewport.height / 2)
+            .max(2);
+        Some((
+            Rect::new(
+                viewport.x + 2,
+                viewport.bottom().saturating_sub(height + 1),
+                width,
+                height,
+            ),
+            panel_id,
+        ))
+    }
+
+    fn paint_composer_strip(&self, cx: &mut PaintCx<'_, '_>, viewport: Rect) {
+        let Some((area, panel_id)) = self.composer_strip_rect(viewport) else {
+            return;
+        };
+        let Some(panel) = self.panels.get(&panel_id) else {
+            return;
+        };
+        let background = Style::new().bg(self.styles.palette.surface);
+        cx.fill(LocalRect::terminal(area), " ", background);
+        let title = self
+            .world
+            .graph
+            .session(panel.session_id)
+            .and_then(|node| node.summary.title().map(str::to_owned))
+            .unwrap_or_else(|| short_id(&panel.session_id.to_string()));
+        cx.write_line(
+            LocalRect::new(i32::from(area.x), i64::from(area.y), area.width, 1),
+            &Line::from_spans(vec![
+                Span::styled("✎ ", self.theme.prompt),
+                Span::styled(title, self.theme.prompt),
+            ]),
+        );
+        let body = Rect::new(
+            area.x,
+            area.y + 1,
+            area.width,
+            area.height.saturating_sub(1),
+        );
+        cx.paint_component(&LiveBand::strip(panel, &self.theme, &self.keymap), body);
+    }
+
+    fn paint_hints(&self, cx: &mut PaintCx<'_, '_>, viewport: Rect) {
+        if viewport.height < 3 || self.composer_strip_rect(viewport).is_some() {
+            return;
+        }
+        let key = |id: &str| self.keymap.key(PLANE_SCOPE, id).unwrap_or("-").to_owned();
+        let mut spans = Vec::new();
+        for (id, label) in [
+            ("atlas.plane.snap", "open"),
+            ("atlas.plane.parent", "out"),
+            ("atlas.plane.fit", "fit all"),
+            ("atlas.plane.search", "search"),
+            ("atlas.plane.settings", "view"),
+        ] {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", self.theme.muted));
+            }
+            spans.push(Span::styled(key(id), self.theme.prompt));
+            spans.push(Span::styled(format!(" {label}"), self.theme.muted));
+        }
+        spans.push(Span::styled(
+            format!("   {}  {:.0}%", self.world.view_name(), self.zoom_percent()),
+            self.theme.muted,
+        ));
+        if let Some(notice) = &self.notice {
+            spans.push(Span::styled(format!("  {notice}"), self.theme.attention));
+        }
+        cx.write_line(
+            LocalRect::new(
+                i32::from(viewport.x) + 1,
+                i64::from(viewport.bottom()) - 1,
+                viewport.width.saturating_sub(2),
+                1,
+            ),
+            &Line::from_spans(spans),
+        );
+    }
+
+    /// The zoom in the selected (else anchor) panel's cells, as a percentage.
+    fn zoom_percent(&self) -> f64 {
+        let zoom = self
+            .selected
+            .as_ref()
+            .and_then(|node| self.item_of(node))
+            .and_then(|id| self.entries.get(&id))
+            .map_or_else(|| self.plane.camera().zoom, |entry| entry.zoom);
+        zoom * 100.0
+    }
+
+    /// An animation frame fired at `now`: step the camera and the morphs. Returns when the
+    /// next one is due.
+    pub fn frame(&mut self, now: Instant) -> Outcome {
+        self.now = now;
+        let camera = self.controller.frame(&mut self.plane, now);
+        let morphing = self.snap.advance(now);
+        let moving = (morphing || self.plane.is_animating()).then(|| now + FRAME);
+        Outcome {
+            redraw: true,
+            quit: false,
+            next_frame: [camera, moving].into_iter().flatten().min(),
+        }
+    }
+
+    /// Whether anything still animates.
+    #[must_use]
+    pub fn animating(&self) -> bool {
+        self.plane.is_animating() || self.controller.frame_scheduled()
+    }
+
+    /// A periodic tick at `now` (spinners, retries and refreshes).
+    pub const fn tick(&mut self, now: Instant) -> Outcome {
+        self.now = now;
+        Outcome::REDRAW
+    }
+
+    fn kick(&mut self) -> Option<Instant> {
+        let camera = self.controller.kick(&self.plane, self.now);
+        let morphing = self.snap.advance(self.now) || self.plane.is_animating();
+        [camera, morphing.then(|| self.now + FRAME)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Snap and navigation
+
+    /// Fly to `node`, morph it to the viewport and lock there; select it.
+    pub fn snap_to(&mut self, node: &NodeId) -> Outcome {
+        let Some(id) = self.world.ids.get(node) else {
+            return Outcome::default();
+        };
+        self.select(node);
+        let bounds = self.natural_bounds(node);
+        if !self.snap.snap(
+            &mut self.stack,
+            &mut self.plane,
+            FrameId(id),
+            bounds,
+            self.viewport,
+            self.now,
+        ) {
+            self.pending_snap = Some(node.clone());
+            return Outcome::REDRAW;
+        }
+        self.fitted_zone = false;
+        Outcome::animate(self.kick())
+    }
+
+    fn select(&mut self, node: &NodeId) {
+        if self.selected.as_ref() == Some(node) {
+            return;
+        }
+        let previous = self.selected.replace(node.clone());
+        if let Some(session) = node.session_id() {
+            self.ensure_panel(session);
+            let _ = self.live.focus(self.item_of(node));
+        }
+        if let Some(previous) = previous.and_then(|node| node.session_id()) {
+            let panel = self.world.ids.panel(previous);
+            self.drop_panel(panel);
+        }
+    }
+
+    /// Esc: snap the parent of the snapped (else selected) panel; at the top, frame its zone,
+    /// then the whole world.
+    pub fn zoom_to_parent(&mut self) -> Outcome {
+        let from = self.snapped().cloned().or_else(|| self.selected.clone());
+        let parent = from.as_ref().and_then(|node| {
+            let id = self.world.ids.get(node)?;
+            let parent = self.stack.frame(FrameId(id))?.parent?;
+            if parent.0 == ROOT {
+                return None;
+            }
+            self.world.ids.node(parent.0).cloned()
+        });
+        if let Some(parent) = parent {
+            return self.snap_to(&parent);
+        }
+        self.snap.release(&mut self.plane, self.now);
+        let zone = from.as_ref().and_then(|node| self.zone_rect(node));
+        match zone {
+            Some(rect) if !self.fitted_zone => {
+                self.fitted_zone = true;
+                self.plane.frame(WorldBounds::union_of([rect]));
+            }
+            _ => {
+                self.fitted_zone = false;
+                self.fit_all();
+            }
+        }
+        Outcome::animate(self.kick())
+    }
+
+    /// The anchor-space rectangle of the innermost zone containing `node`.
+    fn zone_rect(&self, node: &NodeId) -> Option<WorldRect> {
+        let id = self.world.ids.get(node)?;
+        let rect = self
+            .stack
+            .rect_in_anchor(FrameId(id), &self.natural_bounds(node))?;
+        let (cx, cy) = rect.center();
+        self.zones
+            .iter()
+            .filter(|zone| {
+                cx >= zone.rect.x
+                    && cx <= zone.rect.right()
+                    && cy >= zone.rect.y
+                    && cy <= zone.rect.bottom()
+            })
+            .max_by_key(|zone| zone.key.depth())
+            .map(|zone| zone.rect)
+    }
+
+    fn fit_all(&mut self) {
+        let root = self.world.root_bounds();
+        if let Some(rect) = self.stack.rect_in_anchor(FrameId(ROOT), &root) {
+            self.plane.frame(WorldBounds::union_of([rect]));
+        }
+    }
+
+    /// Select the spatial neighbour of the selection toward `heading`.
+    fn navigate(&mut self, heading: Heading) -> Outcome {
+        let from = self
+            .selected
+            .as_ref()
+            .and_then(|node| self.item_of(node))
+            .filter(|id| self.index.contains(*id));
+        let next = self.controller.move_selection(
+            &self.plane,
+            &self.index,
+            from,
+            heading,
+            &BTreeSet::new(),
+        );
+        let Some(next) = next else {
+            return Outcome::default();
+        };
+        let Some(node) = self.entries.get(&next).map(|entry| entry.node.clone()) else {
+            return Outcome::default();
+        };
+        if self.snap.snapped().is_some() {
+            return self.snap_to(&node);
+        }
+        self.select(&node);
+        let frame = self
+            .controller
+            .reveal(&mut self.plane, &self.index, next, self.now);
+        Outcome::animate(frame)
+    }
+
+    /// After a manual zoom in: snap magnetically onto the panel whose fill zoom the camera
+    /// is heading close to.
+    fn magnetize(&mut self, at: Option<(f64, f64)>) -> Option<Outcome> {
+        let settings = self.world.view().settings.snap;
+        if !settings.magnetism || self.snap.snapped().is_some() {
+            return None;
+        }
+        let target = self.plane.target();
+        let center = self.plane.center();
+        let (sx, sy) = at.unwrap_or(center);
+        let (wx, wy) = (
+            target.x + (sx - center.0) / target.zoom,
+            target.y + (sy - center.1) / target.zoom,
+        );
+        let candidate = self
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.node.is_session()
+                    && wx >= entry.rect.x
+                    && wx <= entry.rect.right()
+                    && wy >= entry.rect.y
+                    && wy <= entry.rect.bottom()
+            })
+            .min_by(|a, b| a.rect.width.total_cmp(&b.rect.width))?;
+        let view = self.window.iter().find(|view| view.id == candidate.frame)?;
+        let bounds = self.natural_bounds(&candidate.node);
+        let shaped = view
+            .to_anchor
+            .apply_rect(&viewport_shaped(bounds, self.viewport));
+        let fill = self.plane.fill_camera(&shaped).zoom;
+        let distance = (target.zoom / fill).ln().abs();
+        if distance > settings.magnet_threshold {
+            return None;
+        }
+        let node = candidate.node.clone();
+        Some(self.snap_to(&node))
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Input
+
+    /// Handle one terminal event at `now`.
+    pub fn handle_event(&mut self, event: &Event, now: Instant) -> Outcome {
+        self.now = now;
+        let outcome = match event {
+            Event::Key(stroke) => self.key(*stroke, event),
+            Event::Paste(_) => self.type_into_selection(event),
+            Event::Mouse(mouse) => self.pointer(mouse, event),
+            Event::Resize(_) => Outcome::REDRAW,
             _ => Outcome::default(),
         };
         self.after_input(outcome)
     }
 
-    fn keyboard(&mut self, event: &Event) -> Outcome {
-        let Some(id) = self.selected else {
+    fn key(&mut self, stroke: KeyStroke, event: &Event) -> Outcome {
+        if self.overlay.is_some() {
+            return self.overlay_key(stroke, event);
+        }
+        if stroke.key == KeyCode::Escape && self.editor.cancel().is_some() {
+            self.preview = None;
+            self.editing = false;
+            return Outcome::REDRAW;
+        }
+        if let Some(action) = self.keymap.action(PLANE_SCOPE, stroke) {
+            let printable = matches!(stroke.key, KeyCode::Char(_))
+                && !stroke.modifiers.alt
+                && !stroke.modifiers.ctrl;
+            let panel = self.selected_panel();
+            let composing = panel.is_some_and(|panel| !panel.composer_text().is_empty());
+            let dock = panel.is_some_and(|panel| panel.scope() == DOCK_SCOPE);
+            let dock_owns = dock && action == Action::Parent;
+            if (!printable || !composing) && !dock_owns {
+                return self.plane_action(action);
+            }
+        }
+        self.type_into_selection(event)
+    }
+
+    fn selected_panel(&self) -> Option<&SessionPanel> {
+        let session = self.selected.as_ref()?.session_id()?;
+        self.panels.get(&self.panel_of(session)?)
+    }
+
+    fn plane_action(&mut self, action: Action) -> Outcome {
+        let now = self.now;
+        match action {
+            Action::Quit => Outcome {
+                quit: true,
+                ..Outcome::default()
+            },
+            Action::Navigate(heading) => self.navigate(heading),
+            Action::ZoomIn | Action::ZoomOut => {
+                self.snap.release(&mut self.plane, now);
+                let selected = self.selected.as_ref().and_then(|node| self.item_of(node));
+                let response = if action == Action::ZoomIn {
+                    self.controller
+                        .zoom_in(&mut self.plane, &self.index, selected, now)
+                } else {
+                    self.controller
+                        .zoom_out(&mut self.plane, &self.index, selected, now)
+                };
+                if action == Action::ZoomIn
+                    && let Some(outcome) = self.magnetize(None)
+                {
+                    return outcome;
+                }
+                Outcome::animate(response.next_frame.or_else(|| self.kick()))
+            }
+            Action::FitAll => {
+                self.snap.release(&mut self.plane, now);
+                self.fit_all();
+                Outcome::animate(self.kick())
+            }
+            Action::Snap => self
+                .selected
+                .clone()
+                .map_or_else(Outcome::default, |node| self.snap_to(&node)),
+            Action::Parent => self.zoom_to_parent(),
+            Action::Search => {
+                self.overlay = Some(Overlay::search());
+                self.refresh_search();
+                Outcome::REDRAW
+            }
+            Action::Settings => {
+                let mut overlay = Overlay::settings();
+                if let Overlay::Settings(settings) = &mut overlay {
+                    settings.describe(&self.world);
+                }
+                self.overlay = Some(overlay);
+                Outcome::REDRAW
+            }
+            _ => Outcome::default(),
+        }
+    }
+
+    /// Keys and pastes go to the selected session's composer (or its dock).
+    fn type_into_selection(&mut self, event: &Event) -> Outcome {
+        let Some(session) = self.selected.as_ref().and_then(NodeId::session_id) else {
+            if let Event::Key(stroke) = event
+                && self.keymap.action(PANEL_SCOPE, *stroke) == Some(Action::Quit)
+            {
+                return Outcome {
+                    quit: true,
+                    ..Outcome::default()
+                };
+            }
             return Outcome::default();
         };
+        let id = self.ensure_panel(session);
         let rows = self.transcript_rows(id);
         let Some(panel) = self.panels.get_mut(&id) else {
             return Outcome::default();
@@ -240,33 +1560,290 @@ impl<H: Host> Atlas<H> {
         self.run_effects(id, handled.effects, handled.redraw)
     }
 
-    fn pointer(&mut self, event: &Event) -> Outcome {
-        let Some(painted) = self.painted.as_ref() else {
+    #[allow(clippy::too_many_lines)]
+    fn pointer(&mut self, mouse: &MouseEvent, event: &Event) -> Outcome {
+        let now = self.now;
+        if self.overlay.is_some() {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.overlay = None;
+                return Outcome::REDRAW;
+            }
             return Outcome::default();
-        };
-        let items = PanelItems {
-            panels: &self.panels,
-            rects: &self.rects,
-            theme: &self.theme,
-            keymap: &self.keymap,
-        };
-        let routing = self.live.route(event, &items, painted);
-        let mut redraw = routing.needs_redraw();
-        if let Some(item) = routing.item
-            && let Some(panel) = self.panels.get_mut(&PanelId(item.0))
+        }
+        if let Some((strip, _)) = self.composer_strip_rect(self.viewport)
+            && strip.contains(mouse.position)
         {
-            redraw |= panel.transcript.drain_pressed();
-            if routing.consumed() {
-                redraw = true;
+            return Outcome::default();
+        }
+        let wheel = matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        );
+        if wheel
+            && !mouse.modifiers.ctrl
+            && !mouse.modifiers.shift
+            && let Some(outcome) = self.scroll_transcript(mouse)
+        {
+            return outcome;
+        }
+        if !self.editing && !self.controller.is_pressed() && !wheel {
+            let routed = {
+                let board = board(
+                    &self.entries,
+                    &self.world,
+                    &self.panels,
+                    &self.theme,
+                    &self.keymap,
+                    self.motion(),
+                );
+                let live = &mut self.live;
+                self.painted
+                    .as_ref()
+                    .map(|painted| live.route(event, &board, painted))
+            };
+            if let Some(routing) = routed
+                && let Some(item) = routing.item
+            {
+                let mut redraw = routing.needs_redraw();
+                if let Some(panel) = self.panels.get_mut(&PanelId(item.0)) {
+                    redraw |= panel.transcript.drain_pressed();
+                }
+                if routing.consumed() {
+                    if matches!(mouse.kind, MouseEventKind::Down(_))
+                        && let Some(node) = self.entries.get(&item).map(|e| e.node.clone())
+                    {
+                        self.select(&node);
+                    }
+                    return Outcome::REDRAW;
+                }
+                if redraw {
+                    return Outcome::REDRAW;
+                }
             }
         }
-        Outcome {
-            redraw,
-            quit: false,
+        let selected = self.selected.as_ref().and_then(|node| self.item_of(node));
+        let expanded = self
+            .painted
+            .as_ref()
+            .map(|painted| painted.expanded.clone())
+            .unwrap_or_default();
+        let context = PlaneInputContext::new(&self.index)
+            .expanded(&expanded)
+            .selected(selected);
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            let grab = if self.plane.is_lock_engaged() {
+                None
+            } else {
+                self.grabs_edit(mouse.position, &context)
+            };
+            self.editing = grab.is_some();
+            // A title row drags the panel; its edge is a resize handle only at the corners.
+            if let Some(resize) = self.editor.config.resize.as_mut() {
+                resize.edges = grab != Some(Grab::Title);
+            }
+        }
+        let mut next = None;
+        let mut edit = None;
+        let outcome = if self.editing {
+            let response = self.editor.handle_mouse(
+                mouse,
+                &mut self.plane,
+                &mut self.controller,
+                &context,
+                now,
+            );
+            if matches!(mouse.kind, MouseEventKind::Up(_)) {
+                self.editing = false;
+            }
+            match response {
+                EditResponse::Edit(outcome) => {
+                    edit = Some(outcome);
+                    PlaneOutcome::Redraw
+                }
+                EditResponse::Plane(response) => {
+                    next = response.next_frame;
+                    response.outcome
+                }
+            }
+        } else {
+            let response = self
+                .controller
+                .handle_mouse(mouse, &mut self.plane, &context, now);
+            next = response.next_frame;
+            response.outcome
+        };
+        if let Some(edit) = edit {
+            self.edited(edit);
+        }
+        let mut result = Outcome::animate(next);
+        result.redraw = outcome.needs_redraw();
+        match outcome {
+            PlaneOutcome::Click { item, .. } => {
+                if let Some(node) = self.entries.get(&item).map(|entry| entry.node.clone()) {
+                    if self.world.view().settings.snap.single_click_snaps {
+                        return self.snap_to(&node);
+                    }
+                    self.select(&node);
+                    result.redraw = true;
+                }
+            }
+            PlaneOutcome::Activate(item) => {
+                if let Some(node) = self.entries.get(&item).map(|entry| entry.node.clone()) {
+                    return self.snap_to(&node);
+                }
+            }
+            _ => {}
+        }
+        if wheel
+            && mouse.kind == MouseEventKind::ScrollUp
+            && let Some(outcome) = self.magnetize(Some((
+                f64::from(mouse.position.x) + 0.5,
+                f64::from(mouse.position.y) + 0.5,
+            )))
+        {
+            return outcome;
+        }
+        // A manual pan or zoom released the lock: the snapped panel eases back.
+        if self.snap.snapped().is_some() && self.plane.locked().is_none() {
+            self.snap.release(&mut self.plane, now);
+            result = result.merge(Outcome::animate(self.kick()));
+        }
+        result
+    }
+
+    /// The authoring gesture a left press at `point` starts: dragging a panel by its title
+    /// row, or resizing the hovered panel from a corner or edge handle.
+    fn grabs_edit(&self, point: Point, context: &PlaneInputContext<'_>) -> Option<Grab> {
+        let handle = self
+            .controller
+            .hover()
+            .and_then(|hovered| self.editor.handles(&self.plane, context, hovered))
+            .and_then(|handles| handles.handle_at(point));
+        if handle.is_some_and(bmux_tui_components::plane::ResizeHandle::is_corner) {
+            return Some(Grab::Handle);
+        }
+        let title = self
+            .plane
+            .item_at(&self.index, point.x, point.y)
+            .and_then(|item| self.entries.get(&item))
+            .filter(|entry| entry.band >= DetailBand::Label)
+            .is_some_and(|entry| {
+                let (_, top) = self.plane.to_screen(entry.rect.x, entry.rect.y);
+                let row = f64::from(point.y);
+                row >= top.floor() && row <= top.ceil()
+            });
+        if title {
+            return Some(Grab::Title);
+        }
+        handle.map(|_| Grab::Handle)
+    }
+
+    /// A wheel notch over a panel drawing a transcript scrolls it.
+    fn scroll_transcript(&mut self, mouse: &MouseEvent) -> Option<Outcome> {
+        let item = self
+            .plane
+            .item_at(&self.index, mouse.position.x, mouse.position.y)?;
+        let entry = self.entries.get(&item)?;
+        if !matches!(entry.band, DetailBand::Live | DetailBand::Condensed) {
+            return None;
+        }
+        let panel = self.panels.get_mut(&PanelId(item.0))?;
+        panel.snapshot.as_ref()?;
+        let rows = panel
+            .transcript
+            .list
+            .borrow()
+            .resolved()
+            .map_or(1, |resolved| resolved.viewport_height);
+        let delta = if mouse.kind == MouseEventKind::ScrollUp {
+            panel.paging_failed = false;
+            -WHEEL_ROWS
+        } else {
+            WHEEL_ROWS
+        };
+        let _ = panel.transcript.list.get_mut().scroll_by(delta, rows);
+        Some(Outcome::REDRAW)
+    }
+
+    /// An authoring gesture: previews while dragging, pins and sizes when dropped.
+    fn edited(&mut self, edit: EditOutcome) {
+        match edit {
+            EditOutcome::Moving { item, x, y } => {
+                if let Some(entry) = self.entries.get(&item) {
+                    self.preview = Some((
+                        item,
+                        WorldRect::new(x, y, entry.rect.width, entry.rect.height),
+                    ));
+                }
+            }
+            EditOutcome::Resizing { item, rect, .. } => self.preview = Some((item, rect)),
+            EditOutcome::Moved { item, x, y } => {
+                self.preview = None;
+                if let Some(entry) = self.entries.get(&item).cloned() {
+                    let rect = WorldRect::new(x, y, entry.rect.width, entry.rect.height);
+                    self.commit_edit(&entry, rect, false);
+                }
+            }
+            EditOutcome::Resized { item, rect } => {
+                self.preview = None;
+                if let Some(entry) = self.entries.get(&item).cloned() {
+                    self.commit_edit(&entry, rect, true);
+                }
+            }
+            EditOutcome::Cancelled => self.preview = None,
+            EditOutcome::Connecting { .. } | EditOutcome::Connected { .. } => {}
         }
     }
 
-    /// Rows of the selected transcript's viewport, from its last layout.
+    /// Pin `entry`'s node at `rect` (anchor coordinates) in its containing frame, and store
+    /// its size when `resized`. Saved with the active view.
+    fn commit_edit(&mut self, entry: &Entry, rect: WorldRect, resized: bool) {
+        let Some(parent) = self.stack.frame(entry.frame).and_then(|frame| frame.parent) else {
+            return;
+        };
+        let Some(map) = self.stack.between(self.stack.anchor(), parent) else {
+            return;
+        };
+        let local = map.apply_rect(&rect);
+        let policy = self.world.view().settings.child_placement;
+        let frame = if parent.0 == ROOT {
+            AtlasFrame::Root
+        } else {
+            match self.world.ids.node(parent.0) {
+                Some(node) => AtlasFrame::Node(node.clone()),
+                None => return,
+            }
+        };
+        let inline = parent.0 != ROOT && policy == ChildPlacementPolicy::InlineAtSpawn;
+        let node = entry.node.clone();
+        let view = self.world.view_mut();
+        if resized {
+            view.set_size(
+                node.clone(),
+                policy,
+                Some(ModelSize::new(local.width, local.height)),
+            );
+        }
+        if !(inline && resized) {
+            view.set_pin(PinnedPlacement {
+                node,
+                policy,
+                frame,
+                position: ModelPoint::new(local.x, local.y),
+            });
+        }
+        self.save_views();
+    }
+
+    fn save_views(&mut self) {
+        if let Some(path) = &self.state_path
+            && let Err(error) = bcode_atlas::persistence::save_view_state(path, &self.world.views)
+        {
+            self.notice = Some(format!("view not saved: {error}"));
+        }
+    }
+
+    /// Rows of `id`'s transcript viewport, from its last layout.
     fn transcript_rows(&self, id: PanelId) -> u64 {
         self.panels
             .get(&id)
@@ -280,7 +1857,7 @@ impl<H: Host> Atlas<H> {
     fn run_effects(&self, id: PanelId, effects: Vec<Effect>, redraw: bool) -> Outcome {
         let mut outcome = Outcome {
             redraw,
-            quit: false,
+            ..Outcome::default()
         };
         for effect in effects {
             match effect {
@@ -293,18 +1870,14 @@ impl<H: Host> Atlas<H> {
     }
 
     fn after_input(&mut self, outcome: Outcome) -> Outcome {
-        let page = self.request_pages();
-        Outcome {
-            redraw: outcome.redraw || page.redraw,
-            quit: outcome.quit,
-        }
+        outcome.merge(self.request_pages())
     }
 
     /// Ask for older pages where a reader nears the top of the loaded history. Call after each
     /// committed frame too: a resize or a short window can reveal the top without input.
     pub fn request_pages(&mut self) -> Outcome {
         let mut redraw = false;
-        let ids: Vec<PanelId> = self.panels.keys().copied().collect();
+        let ids: Vec<PanelId> = self.followed.iter().copied().collect();
         for id in ids {
             if let Some(effect) = self.panels.get_mut(&id).and_then(SessionPanel::wants_older) {
                 redraw = true;
@@ -313,35 +1886,125 @@ impl<H: Host> Atlas<H> {
         }
         Outcome {
             redraw,
-            quit: false,
+            ..Outcome::default()
         }
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Overlays
+
+    fn overlay_key(&mut self, stroke: KeyStroke, event: &Event) -> Outcome {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return Outcome::default();
+        };
+        match overlay {
+            Overlay::Search(search) => match stroke.key {
+                KeyCode::Escape => self.overlay = None,
+                KeyCode::Up => search.cursor = search.cursor.saturating_sub(1),
+                KeyCode::Down => {
+                    search.cursor = (search.cursor + 1).min(search.hits.len().saturating_sub(1));
+                }
+                KeyCode::Enter => {
+                    let hit = search.hits.get(search.cursor).map(|hit| hit.node.clone());
+                    self.overlay = None;
+                    if let Some(node) = hit {
+                        return self.snap_to(&node);
+                    }
+                }
+                _ => {
+                    if search.edit(event) {
+                        self.refresh_search();
+                    }
+                }
+            },
+            Overlay::Settings(settings) => match stroke.key {
+                KeyCode::Escape => self.overlay = None,
+                KeyCode::Up => settings.cursor = settings.cursor.saturating_sub(1),
+                KeyCode::Down => {
+                    settings.cursor = (settings.cursor + 1).min(Setting::ALL.len() - 1);
+                }
+                KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right => {
+                    let setting = Setting::ALL[settings.cursor];
+                    self.apply_setting(setting, true);
+                }
+                KeyCode::Left => {
+                    let setting = Setting::ALL[settings.cursor];
+                    self.apply_setting(setting, false);
+                }
+                _ => {}
+            },
+        }
+        if let Some(Overlay::Settings(settings)) = self.overlay.as_mut() {
+            settings.describe(&self.world);
+        }
+        Outcome::REDRAW
+    }
+
+    fn refresh_search(&mut self) {
+        let Some(Overlay::Search(search)) = self.overlay.as_mut() else {
+            return;
+        };
+        let query = search.query().to_lowercase();
+        let mut hits: Vec<SearchHit> = self
+            .world
+            .graph
+            .sessions()
+            .filter(|node| {
+                self.world
+                    .layout
+                    .nodes
+                    .contains_key(&NodeId::Session(node.id()))
+            })
+            .filter_map(|node| {
+                let title = node
+                    .summary
+                    .title()
+                    .map_or_else(|| short_id(&node.id().to_string()), str::to_owned);
+                let directory = node.summary.working_directory.display().to_string();
+                let haystack = format!("{title} {directory} {}", node.id()).to_lowercase();
+                (query.is_empty() || haystack.contains(&query)).then(|| SearchHit {
+                    node: NodeId::Session(node.id()),
+                    title,
+                    detail: directory,
+                    updated: node.summary.updated_at_ms,
+                })
+            })
+            .collect();
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.updated));
+        hits.truncate(12);
+        search.cursor = search.cursor.min(hits.len().saturating_sub(1));
+        search.hits = hits;
+    }
+
+    fn apply_setting(&mut self, setting: Setting, forward: bool) {
+        let presets: Vec<(String, bcode_atlas_models::ViewSettings)> = self
+            .world
+            .plugins
+            .view_presets()
+            .into_iter()
+            .map(|(_, preset)| (preset.label.clone(), preset.settings.clone()))
+            .collect();
+        if setting.apply(&mut self.world, forward, &presets) {
+            self.world.rearrange();
+            self.world.slots.clear();
+            self.snap.release(&mut self.plane, self.now);
+            for panel in self.panels.values_mut() {
+                panel.transcript.set_reserved(BTreeMap::new());
+            }
+        }
+        self.save_views();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Messages
+
     /// Handle one message from the client runtime.
     pub fn handle_message(&mut self, message: AppMessage) -> Outcome {
-        let (id, effects) = match message {
+        match message {
             AppMessage::Feed { panel, update } => {
-                let Some(state) = self.panels.get_mut(&panel) else {
-                    return Outcome::default();
-                };
-                let effects = match update {
-                    FeedUpdate::Snapshot(snapshot) => state.apply_snapshot(snapshot),
-                    FeedUpdate::Draft(draft) => {
-                        if state.composer_text().is_empty() {
-                            state.set_composer_text(&draft);
-                        }
-                        Vec::new()
-                    }
-                    FeedUpdate::PageSettled { error } => {
-                        state.page_settled(error);
-                        Vec::new()
-                    }
-                    FeedUpdate::Failed { message } => {
-                        state.failed = Some(message);
-                        Vec::new()
-                    }
-                };
-                (panel, effects)
+                let effects = self.feed_update(panel, update);
+                let outcome = self.run_effects(panel, effects, true);
+                self.after_input(outcome)
             }
             AppMessage::Settled {
                 panel,
@@ -351,10 +2014,106 @@ impl<H: Host> Atlas<H> {
                 if let Some(state) = self.panels.get_mut(&panel) {
                     state.action_settled(label, error);
                 }
-                (panel, Vec::new())
+                Outcome::REDRAW
             }
-        };
-        let outcome = self.run_effects(id, effects, true);
-        self.after_input(outcome)
+            AppMessage::Completion(completion) => {
+                let step = self.world.coordinator.complete(*completion, self.now_ms());
+                self.apply_step(step);
+                Outcome::REDRAW
+            }
+            AppMessage::Plugin(completion) => {
+                let now_ms = self.now_ms();
+                self.world
+                    .plugins
+                    .complete(*completion, now_ms, &mut self.world.graph);
+                Outcome::REDRAW
+            }
+        }
+    }
+
+    fn feed_update(&mut self, panel: PanelId, update: FeedUpdate) -> Vec<Effect> {
+        let now_ms = self.now_ms();
+        let session = self.world.ids.session(panel);
+        match update {
+            FeedUpdate::Snapshot(snapshot) => {
+                let first = self
+                    .panels
+                    .get(&panel)
+                    .is_some_and(|state| state.snapshot.is_none());
+                if first && let Some(session) = session {
+                    let step = self.world.coordinator.complete(
+                        Completion::WindowOpened {
+                            session,
+                            result: Ok(()),
+                        },
+                        now_ms,
+                    );
+                    self.apply_step(step);
+                }
+                self.panels
+                    .get_mut(&panel)
+                    .map_or_else(Vec::new, |state| state.apply_snapshot(snapshot))
+            }
+            FeedUpdate::Draft(draft) => {
+                if let Some(state) = self.panels.get_mut(&panel)
+                    && state.composer_text().is_empty()
+                {
+                    state.set_composer_text(&draft);
+                }
+                Vec::new()
+            }
+            FeedUpdate::PageSettled { error } => {
+                if let Some(state) = self.panels.get_mut(&panel) {
+                    state.page_settled(error);
+                }
+                Vec::new()
+            }
+            FeedUpdate::Failed { message } => {
+                if let Some(session) = session {
+                    let step = self.world.coordinator.complete(
+                        Completion::WindowOpened {
+                            session,
+                            result: Err(bcode_atlas::source::SourceError::failed(
+                                "feed",
+                                message.clone(),
+                            )),
+                        },
+                        now_ms,
+                    );
+                    self.apply_step(step);
+                }
+                self.followed.remove(&panel);
+                if let Some(state) = self.panels.get_mut(&panel) {
+                    state.failed = Some(message);
+                }
+                Vec::new()
+            }
+            FeedUpdate::Children(children) => {
+                if let Some(parent) = session {
+                    for (child, anchor) in children {
+                        self.world.apply(WorldUpdate::ChildSpawned {
+                            parent,
+                            child: None,
+                            child_id: child,
+                            anchor: Some(anchor),
+                        });
+                    }
+                }
+                Vec::new()
+            }
+            FeedUpdate::Dormant(dormant) => {
+                if let Some(state) = self.panels.get_mut(&panel) {
+                    state.dormant = dormant;
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn apply_step(&mut self, step: bcode_atlas::coordinator::Step) {
+        for update in step.updates {
+            self.world.apply(update);
+        }
+        self.route_commands(step.commands);
     }
 }

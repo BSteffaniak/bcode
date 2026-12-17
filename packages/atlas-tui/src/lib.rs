@@ -4,17 +4,21 @@
 
 //! Atlas: a zoomable session plane terminal frontend for Bcode.
 //!
-//! The interface is a BMUX plane whose items are session panels. A selected panel snaps to the
-//! viewport and is drawn at the `Live` band: a transcript renderer built over the shared
-//! `SessionView` projection, and a composer whose input becomes renderer-neutral
-//! `SessionViewAction`s. See `docs/atlas-tui-plan.md`.
+//! The interface is one BMUX plane of nested frames: every session in the catalog is a panel,
+//! grouped into zones, with its child sessions nested inside it (inline where they were
+//! spawned, by default). A selected panel snaps to the viewport and is drawn at the `Live`
+//! band: a transcript renderer built over the shared `SessionView` projection, and a composer
+//! whose input becomes renderer-neutral `SessionViewAction`s. Zoomed out, panels draw at
+//! smaller bands from tiered, budgeted data. See `docs/atlas-tui-plan.md`.
 //!
 //! Module map:
 //!
 //! * [`launch`]: command line, daemon targeting, the session to open.
+//! * [`world`]: the renderer-neutral core (`bcode_atlas`) mapped onto plane frames and items.
+//! * [`app`]: the render loop, snapping, input routing.
+//! * [`snap`]: flying to a panel, morphing it to the viewport and locking at 1:1 cells.
+//! * [`overlay`]: search-to-fly and the view settings.
 //! * [`feed`]: following a session with a pageable, bounded resident window.
-//! * [`app`]: the plane of session panels, input routing.
-//! * [`camera`]: the camera lock seam (a panel exactly filling the viewport).
 //! * [`panel`]: one session's presentation state and its input handling.
 //! * [`bands`]: per-zoom renderers; [`bands::live`] is the transcript and composer.
 //! * [`interaction`]: answering permissions' sibling, interactive questions.
@@ -23,15 +27,19 @@
 
 pub mod app;
 pub mod bands;
-pub mod camera;
 pub mod feed;
 pub mod interaction;
 pub mod keymap;
 pub mod launch;
+pub mod overlay;
 pub mod panel;
 pub mod runtime;
+pub mod snap;
 pub mod theme;
+pub mod world;
 
+#[cfg(test)]
+mod plane_tests;
 #[cfg(test)]
 mod tests;
 
@@ -59,11 +67,28 @@ pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
         .enable_all()
         .thread_name("bcode-atlas-client")
         .build()?;
-    let (client, session_id) = tasks.block_on(async {
+    let (client, session_id, summary) = tasks.block_on(async {
         let client = launch::connect(&executable, state.root.as_deref()).await?;
         let session = launch::session(&client, args.session.as_deref()).await?;
-        Ok::<_, LaunchError>((client, session))
+        let summary = client.session_summary(session).await.ok();
+        Ok::<_, LaunchError>((client, session, summary))
     })?;
+    let state_path =
+        bcode_atlas::persistence::view_state_path(&bcode_config_layers::ProcessConfigEnvironment);
+    let views = match bcode_atlas::persistence::load_view_state(&state_path) {
+        Ok(bcode_atlas::persistence::LoadedViewState::Current(views)) => Some(views),
+        Ok(bcode_atlas::persistence::LoadedViewState::Missing) => {
+            Some(bcode_atlas_models::AtlasViewState::default())
+        }
+        // A newer build's state is kept as it is: this run neither reads nor overwrites it.
+        Ok(bcode_atlas::persistence::LoadedViewState::Unsupported { .. }) | Err(_) => None,
+    };
+    let source = bcode_atlas::client_source::ClientDataSource::new(client.clone());
+    let world = world::World::new(
+        views.clone().unwrap_or_default(),
+        bcode_session_models::SessionDiscoveryScope::AllWorkingDirectories,
+        bcode_atlas::source::AtlasDataSource::capabilities(&source),
+    );
     let keymap = keymap::AtlasKeymap::new(keymap::configured_overrides())
         .map_err(|error| LaunchError::Usage(format!("invalid Atlas keybindings: {error}")))?;
     let revive: feed::Revive = {
@@ -89,10 +114,15 @@ pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
         writer,
         size,
         tasks.handle().clone(),
-        client,
-        session_id,
-        keymap,
-        Some(revive),
+        runtime::Launch {
+            client,
+            session_id,
+            summary,
+            keymap,
+            revive: Some(revive),
+            world,
+            state_path: views.is_some().then_some(state_path),
+        },
     ));
     let restored = guard.leave().map(|_| ());
     tasks.shutdown_timeout(Duration::from_secs(1));

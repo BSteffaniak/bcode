@@ -2,7 +2,9 @@
 
 Status: in progress. The renderer-neutral crates `bcode_atlas_models`
 (`packages/atlas/models/`) and `bcode_atlas` (`packages/atlas/`) implement milestone M1; see
-[Renderer-neutral core](#renderer-neutral-core). The plugin extension points of milestone M6 are in place in the core; see
+[Renderer-neutral core](#renderer-neutral-core). The `bcode-atlas` terminal frontend
+(`packages/atlas-tui/`) implements M2 to M4 on top of it; see
+[Terminal frontend](#terminal-frontend). The plugin extension points of milestone M6 are in place in the core; see
 [Plugin extension points](#plugin-extension-points-m6). The binary name is still a proposal.
 
 Atlas is a new terminal frontend for Bcode, built from scratch and not derived
@@ -404,7 +406,9 @@ these contracts as they land in M5.
 
 ## BMUX upstream work
 
-All of this is generic and is developed with `scripts/bmux-dev.sh`:
+All of this is generic and is developed with `scripts/bmux-dev.sh`. It has landed in
+`bmux_tui_components::plane` (`FrameStack`, `PlaneState::{rebase, lock, set_lock_rect,
+fill_camera, visible_from}`, `ItemLift`, `PlaneEditor` resize handles):
 
 * `PlaneState::rebase`, plus a motion-equivariance test, and an optional `FrameStack`. See core design §1.
 * A camera **lock**: follow a world rect exactly across viewport resizes.
@@ -500,8 +504,10 @@ Bcode-managed worktree.
 * **M3: zoom and recursion.**
   * All six bands, inline child slots, click-to-fly, snap, morph, lock, Esc to the parent, and lazy child loading.
   * Exit: a parent with nested grandchildren can be navigated live while agents run.
+  * Implemented in `packages/atlas-tui` (see [Terminal frontend](#terminal-frontend)); the bands below `Live` use placeholder renderers until their purpose-built ones land.
 * **M4: whole catalog.**
   * Zones and grouping, named views, pins and resizes persisted to user state, the overview, and search-to-fly.
+  * Implemented in `packages/atlas-tui`.
 * **M5: daemon contracts.**
   * Multiplexed subscriptions, glance batches, catalog deltas and the subtree probe. Atlas switches over to them, and its budgets are raised.
 * **M6: plugin extension points**, plus the side-gallery and external-graph placement policies.
@@ -518,9 +524,170 @@ Bcode-managed worktree.
 * Precision tests: round-trip 20 nested levels through re-root, and check that the camera stays steady to the cell.
 * Integration tests against the fake provider plugin and a real daemon: spawn children while a flight is in progress, resize while snapped, and simulate a daemon restart mid-follow.
 
+## Terminal frontend
+
+`packages/atlas-tui` (crate `bcode_atlas_tui`) drives the renderer-neutral core from the
+BMUX runtime.
+
+### World, frames and items
+
+* `world::World` owns the `WorldGraph`, the `LayoutEngine` and its layout, the persisted
+  `AtlasViewState`, `AtlasPlugins`, the `Coordinator` and the last `TierPlan`.
+* Every node gets a small stable number (`world::Ids`). It is the node's plane `ItemId`, its
+  `FrameId` in the BMUX `FrameStack` and, for sessions, its `PanelId`. The root frame (zones
+  and top-level panels) is number 0.
+* After each relayout, `World::sync_frames` mirrors the layout's frames into the stack,
+  parents first. A panel's frame has the natural extent `(0, 0, natural)` in its own cells and
+  its layout transform as placement. Frames that left the layout are removed; when the anchor
+  was among them, the camera is rebased into the nearest surviving ancestor.
+* Each frame the stack's window (anchor plus two ancestors, descendants down to one cell) is
+  flattened into one `PlaneIndex`. The snapped panel's subtree is indexed last, so it paints
+  on top of its neighbours while it morphs.
+* Zones are drawn as plane `Zone`s from the layout's zone rectangles in the root frame;
+  external-graph connections are drawn as plane connectors.
+
+### Render loop
+
+`Atlas::render` runs, in order:
+
+1. relayout when the graph revision or the view changed, and sync frames;
+2. `Snap::follow`, which moves the lock to the snapped panel's morphing rectangle;
+3. `FrameStack::update` (re-root, rebasing the controller and any drag preview);
+4. `FrameStack::window` for the drawn camera, and again for `PlaneState::target()` while a
+   flight runs, so the planner sees what the flight lands on (target-aware prefetch);
+5. `planner::plan` and `Coordinator::reconcile`. `OpenWindow` and `CloseWindow` become panel
+   feeds (`Host::follow` and `Host::unfollow`); every other command goes to the
+   `AtlasDriver`, which runs on the client runtime, and its completions come back as
+   `AppMessage::Completion`. A feed's first snapshot completes the coordinator's window; a
+   failed attachment completes it with an error so it backs off;
+6. paint every node at its band, then the editor's handles, the floating composer strip and
+   the popups;
+7. measure inline child slots from the transcript rows just painted.
+
+### Bands
+
+The band dispatch lives in `bands/mod.rs`:
+
+```rust
+pub struct BandData<'a> {
+    pub node: &'a NodeId,
+    pub session: Option<&'a SessionNode>,     // catalog, activity, glance, outline, children
+    pub panel: Option<&'a SessionPanel>,      // followed window and presentation state
+    pub plugin_node: Option<&'a PluginNode>,
+    pub decorations: &'a [(&'a str, &'a PanelDecoration)],
+    pub tier: DataTier,                       // best tier resident
+    pub children: &'a [SessionId],
+    pub selected: bool,
+    pub theme: &'a AtlasTheme,
+    pub keymap: &'a AtlasKeymap,
+    pub now_ms: u64,
+}
+
+pub fn content(band: DetailBand, data: BandData<'_>) -> ItemContent<'_>;
+pub fn paint_band(band: DetailBand, data: &BandData<'_>, cx: &mut PaintCx<'_, '_>, size: Size);
+pub fn drawable(band: DetailBand, tier: DataTier) -> DetailBand;
+```
+
+* The planner chooses each node's band from its on-screen size, with hysteresis. `drawable`
+  keeps the bands up to `Outline` (which draw from whatever is resident, at least the catalog
+  row) and drops `Condensed` and `Live` to `Outline` until a window arrives, so nothing
+  draws blank.
+* `content` returns the interactive transcript and composer (`bands::live::LiveBand`) for
+  `Live`, the same transcript without the composer for `Condensed` once a window is
+  resident, and otherwise a painter over the on-screen size that calls `paint_band`.
+  Content is always repainted at the size it gets (never a scaled picture), so text stays
+  crisp at every zoom. `Point` is drawn by the plane itself as a dot.
+* Until the purpose-built renderers land, `paint_band` uses `bands/placeholder.rs`: one
+  clipped row per fact.
+
+### Inline child slots
+
+* A parent's feed reports the children its event stream links (`SessionChildLinked` and
+  `SessionChildPublished`), with the link event's sequence. These become
+  `WorldUpdate::ChildSpawned` anchors.
+* When the parent draws a transcript, the item at or before the anchor reserves rows for the
+  child's card: `LayoutEngine::inline_slot_height` cells, times the panel's on-screen scale.
+  `TranscriptUi::set_reserved` invalidates only the items whose reservation changed.
+* After the paint, `TranscriptUi::item_rows` gives the spawning item's measured rows in the
+  same virtual-list index that painted it. The reserved rows are mapped through the camera and
+  the parent frame's inverse transform into parent cells, and become the `ChildSlotProvider`
+  slot the next layout uses. A slot scrolled out of the transcript's view sticks to the edge
+  it left by.
+* Children without a measured slot (the parent draws no transcript, or the spawning item is
+  not resident) use the layout's deterministic fallback.
+
+### Snap
+
+`snap::Snap` follows the BMUX `plane_nested` pattern.
+
+* Snapping a panel morphs its drawn rectangle, in its own cells, from where it is drawn to the
+  viewport-sized rectangle centred on its natural extent, over 280 ms.
+* `FrameStack::lock` flies the camera there. Every frame `FrameStack::set_lock_rect` moves the
+  lock to the morph's current rectangle, so the camera and the morph arrive together and the
+  flight re-roots through every frame it passes.
+* Once arrived, the panel fills the viewport at one cell per cell and draws `Live`, and its
+  composer takes the keyboard. A terminal resize re-derives the rectangle and re-places the
+  camera exactly, without animation; a resize mid-flight re-aims it.
+* Any manual pan or zoom releases the lock. The panel then eases back to its natural extent.
+* Magnetic snap: after a manual zoom in, the panel under the pointer snaps when the target
+  zoom is within `SnapSettings::magnet_threshold` (log distance) of its fill zoom.
+* Esc snaps the parent of the snapped (else selected) panel, recursively. At the top it
+  frames the panel's innermost zone, then the whole world.
+
+### Input
+
+* Keys first match the `atlas.plane` scope; everything else goes to the selected session's
+  composer (or its dock), at any zoom. Plane chords bound to unmodified characters (`/`) only
+  fire while the composer is empty; Esc stays with a focused dock.
+* Default chords:
+  * Alt+arrows select the spatial neighbour (snapped, they fly to it).
+  * Alt+= and Alt+- zoom.
+  * Alt+0 fits everything.
+  * Alt+Enter flies to the selection and snaps it.
+  * Esc zooms to the parent.
+  * `/` or Alt+/ searches.
+  * Alt+V opens the view settings.
+  * Ctrl+D quits.
+* When the selected session's band draws no composer, a floating composer strip (status, dock
+  and composer) is drawn at the bottom of the viewport.
+* Mouse:
+  * A click selects. A second click on the selection (or a single click, as a view setting)
+    snaps.
+  * Over a `Live` or `Condensed` panel the wheel scrolls its transcript; elsewhere it zooms.
+    Ctrl+wheel always zooms.
+  * Dragging a panel's title row moves it and pins it. Dragging a corner or edge of the
+    hovered panel resizes it. Pins and sizes are stored per view and per placement policy
+    (`PinnedPlacement` in the containing frame's cells) and saved at once. An inline child's
+    resize only changes its slot height.
+  * Dragging the background pans.
+  * Clicks inside a `Live` panel reach its components through `LiveInput`.
+
+### Catalog, views and settings
+
+* The coordinator reads every catalog page (bounded pages, bounded by the graph's session
+  limit) and groups the sessions into zones.
+* The view settings popup (Alt+V) switches the named view (built-in "All sessions",
+  "Worktrees", "By day" and "Failures", saved views, and plugin presets), the grouping
+  (including plugin groupers), the child placement policy, the idle and failure filters,
+  magnetism, click-to-snap, the overview and the zoom slider, and resets the view's pins and
+  sizes. Changes are saved to the view state file.
+* The overview (minimap) and the zoom slider are BMUX plane options, hidden while snapped.
+
+### Sending and dormancy
+
+* A send first runs `PrepareComposerSubmission`. A managed (external-harness) session answers
+  with its envelope, which is sent with `SubmitManagedMessage`; any other session runs the
+  ordinary `SubmitMessage` with the same submission id. Steering a running managed turn
+  passes the active turn as the expected native turn.
+* When the daemon stops while idle, feeds report `Dormant` and wait on
+  `BcodeClient::daemon_live` without reconnecting. The panel's status says "daemon asleep",
+  not "reconnecting". The data driver holds its commands and plugin tasks wait while the
+  client is dormant. A send revives the daemon (the launch's `server start`), and everything
+  resumes on its own.
+
 ## Running Atlas
 
-Milestone M2 ships the `bcode-atlas` executable (crate `bcode_atlas_tui`,
+Milestones M2 to M4 ship the `bcode-atlas` executable (crate `bcode_atlas_tui`,
 `packages/atlas-tui`). It is a separate binary that attaches to the daemon of
 your installed Bcode, so build or install `bcode` as usual first.
 
@@ -552,9 +719,16 @@ bcode-atlas --bcode /path/to/bcode        # pick the Bcode whose daemon to use
   * Permissions: `y` approves once, `a` approves and remembers, `n` denies.
   * Questions: `1`–`9` or Space select a choice, and Enter sends. `c` types an
     answer in the composer, and `d` dismisses.
+* **Plane.** Atlas opens the session snapped. Esc zooms out to its parent, its
+  zone and then every session; Alt+arrows, Alt+=/Alt+-, Alt+0, `/` and Alt+V
+  navigate (see [Input](#input)).
 * **Rebinding.** Every key is rebindable under
-  `[tui.keybindings.scopes."atlas.panel"]` and `[...."atlas.dock"]`, using the
-  same action ids as the defaults (for example `atlas.quit`).
+  `[tui.keybindings.scopes."atlas.plane"]`, `[...."atlas.panel"]` and
+  `[...."atlas.dock"]`, using the same action ids as the defaults (for example
+  `atlas.quit` or `atlas.plane.fit`).
+* **Another protocol.** When the targeted Bcode speaks another IPC protocol
+  version than Atlas, Atlas names both versions and starts nothing; update Bcode
+  or pass `--bcode` to a matching build.
 * **History.** Atlas attaches to a bounded window and loads older pages as you
   scroll toward its top. While you follow the tail, it trims the oldest turns
   again.

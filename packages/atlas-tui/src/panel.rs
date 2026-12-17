@@ -59,6 +59,10 @@ pub struct Dispatch {
     pub adapter: Option<PluginInteractionAdapterCapability>,
     /// What the user asked for, for status and errors.
     pub label: &'static str,
+    /// For a send prepared with `PrepareComposerSubmission`: the ordinary submission to run
+    /// when the session has no managed (external-harness) target. A managed target runs the
+    /// prepared `SubmitManagedMessage` instead.
+    pub native: Option<Box<SessionViewAction>>,
 }
 
 /// What handling input asks of the host.
@@ -102,6 +106,8 @@ impl Handled {
 }
 
 /// One session on the plane.
+// Independent presentation flags of one panel, not states of one machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 pub struct SessionPanel {
     /// Panel identity.
@@ -135,6 +141,8 @@ pub struct SessionPanel {
     pub last_submitted: Option<String>,
     /// The feed could not attach.
     pub failed: Option<String>,
+    /// The daemon stopped while idle; the feed reattaches when real work starts one again.
+    pub dormant: bool,
 }
 
 impl SessionPanel {
@@ -159,6 +167,7 @@ impl SessionPanel {
             paging_baseline: 0,
             last_submitted: None,
             failed: None,
+            dormant: false,
         }
     }
 
@@ -364,17 +373,36 @@ impl SessionPanel {
         self.set_composer_text("");
         self.last_submitted = Some(text.clone());
         self.notice = None;
+        let submission_id = uuid::Uuid::new_v4().to_string();
+        let native = SessionViewAction::SubmitMessage {
+            submission_id: SubmissionId(submission_id.clone()),
+            session_id: Some(self.session_id),
+            launch_working_directory: None,
+            text: text.clone(),
+            placement,
+            execution: Box::new(TurnExecutionOptions::default()),
+        };
+        // Capture a managed (external-harness) target first: such a session takes the prepared
+        // envelope; any other runs the ordinary submission.
+        let expected_native_turn_id = (placement == PromptPlacementView::Steering)
+            .then(|| {
+                self.snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.runtime.active_turn_id.clone())
+            })
+            .flatten();
         Handled::effect(Effect::Dispatch(Box::new(Dispatch {
-            action: SessionViewAction::SubmitMessage {
-                submission_id: SubmissionId(uuid::Uuid::new_v4().to_string()),
-                session_id: Some(self.session_id),
-                launch_working_directory: None,
+            action: SessionViewAction::PrepareComposerSubmission {
+                session_id: self.session_id,
+                attempt_id: submission_id.clone(),
+                submission_id,
                 text,
                 placement,
-                execution: Box::new(TurnExecutionOptions::default()),
+                expected_native_turn_id,
             },
             adapter: None,
             label: "send",
+            native: Some(Box::new(native)),
         })))
     }
 
@@ -396,6 +424,7 @@ impl SessionPanel {
             },
             adapter,
             label: "answer",
+            native: None,
         })))
     }
 
@@ -422,6 +451,7 @@ impl SessionPanel {
             },
             adapter: None,
             label: if approved { "approve" } else { "deny" },
+            native: None,
         })))
     }
 
@@ -444,6 +474,7 @@ impl SessionPanel {
                         },
                         adapter: None,
                         label: "cancel",
+                        native: None,
                     })));
                 }
                 Handled::default()
@@ -538,6 +569,14 @@ impl SessionPanel {
                 };
                 self.resolve_interaction(id, resolution)
             }
+            Action::Navigate(_)
+            | Action::ZoomIn
+            | Action::ZoomOut
+            | Action::FitAll
+            | Action::Snap
+            | Action::Parent
+            | Action::Search
+            | Action::Settings => Handled::default(),
             Action::TypeAnswer => {
                 if matches!(self.pending(), Some(Pending::Interaction(_))) {
                     self.typing_answer = true;
