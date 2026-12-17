@@ -61,6 +61,7 @@ pub use launch::{AtlasArgs, LaunchError};
 /// * The Bcode daemon cannot be reached or started, or the session cannot be opened.
 /// * Terminal failures.
 pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
+    init_log();
     if let Some(path) = &args.path {
         std::env::set_current_dir(path)
             .map_err(|error| LaunchError::Usage(format!("{}: {error}", path.display())))?;
@@ -71,10 +72,18 @@ pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
         .enable_all()
         .thread_name("bcode-atlas-client")
         .build()?;
+    let started = std::time::Instant::now();
     let (client, session_id, summary) = tasks.block_on(async {
         let client = launch::connect(&executable, state.root.as_deref()).await?;
+        let connected_us = started.elapsed().as_micros();
         let session = launch::session(&client, args.session.as_deref()).await?;
         let summary = client.session_summary(session).await.ok();
+        tracing::debug!(
+            target: "bcode_atlas_tui::launch",
+            connected_us,
+            elapsed_us = started.elapsed().as_micros(),
+            "daemon connected and session resolved"
+        );
         Ok::<_, LaunchError>((client, session, summary))
     })?;
     let state_path =
@@ -89,6 +98,11 @@ pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
     };
     let source = bcode_atlas::client_source::ClientDataSource::new(client.clone());
     let (world, windows) = tasks.block_on(negotiate(&client, &source, views.clone()));
+    tracing::debug!(
+        target: "bcode_atlas_tui::launch",
+        elapsed_us = started.elapsed().as_micros(),
+        "connections negotiated"
+    );
     let keymap = keymap::AtlasKeymap::new(keymap::configured_overrides())
         .map_err(|error| LaunchError::Usage(format!("invalid Atlas keybindings: {error}")))?;
     let revive: feed::Revive = {
@@ -132,6 +146,42 @@ pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
     restored?;
     drop(state);
     Ok(())
+}
+
+/// The file Atlas writes its diagnostics to, when set.
+pub const LOG_ENV: &str = "BCODE_ATLAS_LOG";
+
+/// Directives of the diagnostics filter (`tracing` syntax); timings of the launch, attachments
+/// and frames by default.
+pub const LOG_FILTER_ENV: &str = "BCODE_ATLAS_LOG_FILTER";
+
+/// Write diagnostics to the file named by [`LOG_ENV`]. Atlas owns the terminal, so it never
+/// logs to it; without the variable nothing is recorded.
+fn init_log() {
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let Some(path) = std::env::var_os(LOG_ENV) else {
+        return;
+    };
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    let filter = std::env::var(LOG_FILTER_ENV).unwrap_or_else(|_| {
+        "bcode_atlas_tui=debug,bcode_atlas=debug,bcode_client::startup=debug".to_owned()
+    });
+    let filter = tracing_subscriber::EnvFilter::try_new(filter)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off"));
+    let file = std::sync::Mutex::new(file);
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(file)
+        .finish()
+        .try_init();
 }
 
 /// Negotiate the multiplexed connections with the daemon and build the world over what it

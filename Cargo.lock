@@ -1735,6 +1735,8 @@ dependencies = [
  "serde_json",
  "switchy_async",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

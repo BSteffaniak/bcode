@@ -493,8 +493,19 @@ impl Host for ClientHost {
             .insert(panel, commands);
         let tasks = self.inner.tasks.clone();
         let key = MessageKey::new(format!("atlas.feed.{}.snapshot", panel.0));
+        let requested = Instant::now();
+        let first = std::sync::atomic::AtomicBool::new(true);
         let sink: FeedSink = Arc::new(move |update| {
             let snapshot = matches!(update, FeedUpdate::Snapshot(_));
+            if snapshot && first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                tracing::debug!(
+                    target: "bcode_atlas_tui::attach",
+                    %session_id,
+                    live,
+                    elapsed_us = requested.elapsed().as_micros(),
+                    "first snapshot of a followed panel"
+                );
+            }
             let message = Message::App(AppMessage::Feed { panel, update });
             if snapshot {
                 handle.send_latest(key.clone(), message).is_ok()

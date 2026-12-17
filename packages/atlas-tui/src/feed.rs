@@ -331,7 +331,9 @@ async fn attach(
     first: bool,
     sink: &FeedSink,
 ) -> Result<(ClientConnection, SessionView), ClientError> {
+    let started = std::time::Instant::now();
     let mut connection = client.connect("bcode-atlas").await?;
+    let connected_us = started.elapsed().as_micros();
     let attached = match connection
         .attach_session_projection_window_with_input_history(session_id, request.clone())
         .await
@@ -346,6 +348,7 @@ async fn attach(
         }
         other => other?,
     };
+    let attached_us = started.elapsed().as_micros();
     let mut view = SessionView::new();
     view.replace_history_window(&attached.history);
     let _ = report_children(sink, child_links(session_id, &attached.history));
@@ -385,6 +388,16 @@ async fn attach(
         view.set_pending_interactions(interactions);
     }
     view.set_connection_status(SessionConnectionViewStatus::Attached);
+    tracing::debug!(
+        target: "bcode_atlas_tui::attach",
+        %session_id,
+        first,
+        events = attached.history.len(),
+        connected_us,
+        attached_us,
+        elapsed_us = started.elapsed().as_micros(),
+        "live feed attached"
+    );
     if first && let Some(draft) = attached.draft.filter(|draft| !draft.is_empty()) {
         sink(FeedUpdate::Draft(draft));
     }
