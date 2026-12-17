@@ -26,7 +26,7 @@ use bcode_session_models::{
 use bcode_skill_models::SkillId;
 use std::path::PathBuf;
 
-/// Requests owned by the `SessionLifecycle` dispatcher (42 variants).
+/// Requests owned by the `SessionLifecycle` dispatcher (43 variants).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionLifecycleRequest {
     OpenSessionActivityWatch {
@@ -118,6 +118,9 @@ pub enum SessionLifecycleRequest {
     },
     SessionGlance {
         request: bcode_session_models::SessionGlanceRequest,
+    },
+    SessionSubtreeProbe {
+        request: bcode_session_models::SessionSubtreeProbeRequest,
     },
     ReconcileSessionChildren {
         parent_id: SessionId,
@@ -874,6 +877,11 @@ impl RoutedRequest {
                 Self::SessionLifecycle(Box::new(SessionLifecycleRequest::SessionActivity {
                     session_id,
                     query,
+                }))
+            }
+            Request::SessionSubtreeProbe { request } => {
+                Self::SessionLifecycle(Box::new(SessionLifecycleRequest::SessionSubtreeProbe {
+                    request,
                 }))
             }
             Request::SessionGlance { request } => {

@@ -102,3 +102,40 @@ pub struct SessionCatalogChange {
   only within one connection lifetime. After a reconnect to a replacement daemon, whose
   revisions restart, the first change reports `changed: None`. `next_revision` and
   `next_snapshot` keep their revision-only behavior.
+
+## Bounded subtree probe
+
+A probe returns, for each requested session, enough state for a collapsed panel to show
+rolled-up activity without recursion.
+
+```rust
+BcodeClient::probe_session_subtrees(&self, session_ids: Vec<SessionId>, rollup_limit: usize)
+    -> Result<SessionSubtreeProbeBatch, ClientError>
+SessionApplication::session_subtree_probe(&self, request: SessionSubtreeProbeRequest)
+    -> Result<SessionSubtreeProbeBatch, SessionApplicationFailure>
+```
+
+* **Request.** One to `MAX_SESSION_SUBTREE_PROBE_BATCH` (32) distinct session ids, and a
+  `rollup_limit` in `1..=MAX_SESSION_SUBTREE_PROBE_ROLLUP` (64). Typical use is probing the
+  children returned by one `query_child_sessions` page.
+* **Result.** `SessionSubtreeProbeBatch { entries, observed_at_ms }` in request order. Each
+  entry's `probe` is a `Result`. Absent, damaged and foreign-location sessions fail per entry
+  and never fail the batch.
+* **Per session (`SessionSubtreeProbe`).**
+  * `activity` is the session's own activity, resolved with recorded outcomes like an
+    activity page.
+  * `rollup` (`SessionChildRollup`) covers the session's direct children, read from its
+    relationship index (at most `rollup_limit` of them). It reports `observed`, and how many
+    are `running`, `queued`, `waiting` (permission or input), `failed` (failed or
+    interrupted), `idle` and `unknown`. Activity states are concurrent, so one child can count
+    in several categories. Child activity comes from in-memory observations only, so a
+    nonresident child counts as `unknown` rather than a guessed outcome. `more` means the
+    counts are lower bounds. `complete: false` means the index cannot be trusted.
+  * `has_descendants` is `Some(true)` when the session has an indexed child, `Some(false)`
+    when its trustworthy index is empty, and `None` when the index cannot be trusted.
+* **Boundedness.** The roll-up aggregates over one level: the probed session's direct
+  children. Nothing deeper is read at request time, and no subtree aggregates are maintained,
+  so nothing can go stale. Deeper state is discovered by probing the next level, which keeps
+  recursion client-driven with no limit on depth or tree size. Work per request is at most
+  32 cached summary reads, 32 recorded-outcome reads, 32 index pages and
+  `32 × rollup_limit` in-memory activity observations. Child storage is never opened.

@@ -159,7 +159,8 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// Version 70 adds session model revision reads and checked model writes.
 /// Version 71 adds bounded session glance batches and glance scopes on activity watches.
 /// Version 72 adds bounded changed-session deltas to catalog update events.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 72;
+/// Version 73 adds bounded one-level subtree probe batches.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 73;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -1529,6 +1530,10 @@ pub enum Request {
     SessionGlance {
         request: bcode_session_models::SessionGlanceRequest,
     },
+    /// Read bounded one-level subtree probes for up to 32 sessions.
+    SessionSubtreeProbe {
+        request: bcode_session_models::SessionSubtreeProbeRequest,
+    },
 }
 
 /// Server stop request policy.
@@ -2498,6 +2503,10 @@ pub enum ResponsePayload {
     /// Bounded glances in request order; per-session failures stay in their entries.
     SessionGlance {
         batch: Box<bcode_session_models::SessionGlanceBatch>,
+    },
+    /// Bounded one-level subtree probes in request order.
+    SessionSubtreeProbe {
+        batch: Box<bcode_session_models::SessionSubtreeProbeBatch>,
     },
 }
 
@@ -3948,7 +3957,7 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 72);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 73);
         assert_ne!(ProtocolVersion(69), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(66), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(65), ProtocolVersion::current());

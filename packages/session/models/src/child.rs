@@ -165,6 +165,133 @@ pub struct SessionActivityPage {
     pub issues: Vec<String>,
 }
 
+/// Maximum sessions probed in one subtree-probe batch.
+pub const MAX_SESSION_SUBTREE_PROBE_BATCH: usize = 32;
+/// Maximum direct children examined per probed session for its roll-up.
+pub const MAX_SESSION_SUBTREE_PROBE_ROLLUP: usize = 64;
+
+/// Probe several sessions, each with a bounded one-level roll-up of its direct children.
+///
+/// Recursion stays client-driven: a roll-up covers only the probed session's direct children,
+/// read from its relationship index, and never descends further.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSubtreeProbeRequest {
+    /// Distinct sessions, between one and [`MAX_SESSION_SUBTREE_PROBE_BATCH`].
+    pub session_ids: Vec<SessionId>,
+    /// Children examined per session, between one and [`MAX_SESSION_SUBTREE_PROBE_ROLLUP`].
+    pub rollup_limit: usize,
+}
+
+impl SessionSubtreeProbeRequest {
+    /// Validate bounds before storage access.
+    ///
+    /// # Errors
+    /// Returns a message when the batch is empty, too large or repeats a session, or the
+    /// roll-up limit is out of range.
+    pub fn validate(&self) -> Result<(), String> {
+        let distinct = self
+            .session_ids
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if !(1..=MAX_SESSION_SUBTREE_PROBE_BATCH).contains(&self.session_ids.len())
+            || distinct != self.session_ids.len()
+            || !(1..=MAX_SESSION_SUBTREE_PROBE_ROLLUP).contains(&self.rollup_limit)
+        {
+            return Err(format!(
+                "subtree probe requires 1..={MAX_SESSION_SUBTREE_PROBE_BATCH} distinct sessions and 1..={MAX_SESSION_SUBTREE_PROBE_ROLLUP} roll-up entries"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Activity roll-up over one session's direct children.
+///
+/// Each count is the number of examined children exhibiting that state. Activity states are
+/// concurrent facts, so one child can contribute to several counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionChildRollup {
+    /// Children examined.
+    pub observed: u32,
+    /// Children with executing work.
+    pub running: u32,
+    /// Children with queued work.
+    pub queued: u32,
+    /// Children waiting for a permission decision or user input.
+    pub waiting: u32,
+    /// Children with an observed failure or interruption.
+    pub failed: u32,
+    /// Children verified idle.
+    pub idle: u32,
+    /// Children whose state cannot be verified.
+    pub unknown: u32,
+    /// More children exist beyond the examined window; counts are lower bounds.
+    pub more: bool,
+    /// Whether the child's relationship index is trustworthy.
+    pub complete: bool,
+}
+
+impl SessionChildRollup {
+    /// Add one examined child's concurrent activity states.
+    pub fn add(&mut self, states: &[SessionActivityState]) {
+        use SessionActivityState as State;
+        self.observed = self.observed.saturating_add(1);
+        let has = |wanted: &[State]| states.iter().any(|state| wanted.contains(state));
+        for (count, wanted) in [
+            (&mut self.running, &[State::Running][..]),
+            (&mut self.queued, &[State::Queued][..]),
+            (
+                &mut self.waiting,
+                &[State::PermissionWait, State::InputWait][..],
+            ),
+            (&mut self.failed, &[State::Failed, State::Interrupted][..]),
+            (&mut self.idle, &[State::Idle][..]),
+            (&mut self.unknown, &[State::Unknown][..]),
+        ] {
+            if has(wanted) {
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// One probed session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSubtreeProbe {
+    /// Probed session.
+    pub session_id: SessionId,
+    /// Immutable direct parent, when verified.
+    pub parent_id: Option<SessionId>,
+    /// The session's own activity.
+    pub activity: SessionActivity,
+    /// Whether the session has any children: `Some(true)` when one is indexed, `Some(false)`
+    /// when its trustworthy index is empty, and `None` when the index cannot be trusted.
+    pub has_descendants: Option<bool>,
+    /// Roll-up over the session's direct children, including their count.
+    pub rollup: SessionChildRollup,
+    /// Reasons parts of this probe are degraded.
+    pub issues: Vec<String>,
+}
+
+/// One requested probe; failures are per session and never fail the batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSubtreeProbeEntry {
+    /// Requested session.
+    pub session_id: SessionId,
+    /// The probe, or a normalized failure such as an absent or damaged session.
+    pub probe: Result<SessionSubtreeProbe, crate::application::SessionApplicationFailure>,
+}
+
+/// Probes in request order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSubtreeProbeBatch {
+    /// One entry per requested session, in request order.
+    pub entries: Vec<SessionSubtreeProbeEntry>,
+    /// Observation wall-clock timestamp, not an execution generation.
+    pub observed_at_ms: u64,
+}
+
 /// Result of explicit relationship maintenance; canonical parent checkpoint is authoritative.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionChildReconciliation {

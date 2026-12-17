@@ -1126,3 +1126,85 @@ fn glance_scopes_are_validated() {
         .is_ok()
     );
 }
+
+#[tokio::test]
+async fn subtree_probes_roll_up_direct_children_only() {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
+    let parent = sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap();
+    let state = Arc::new(crate::tests::test_server_state(sessions));
+    let child = |parent_id| {
+        Box::pin(state.sessions.create_child_session(
+            bcode_session_models::SessionChildCreateRequest {
+                child_id: SessionId::new(),
+                parent_id,
+                name: None,
+                working_directory: root.path().to_path_buf(),
+            },
+        ))
+    };
+    let middle = child(parent.id).await.unwrap();
+    let leaf = child(middle.id).await.unwrap();
+    let probe = |id| crate::session_subtree_probe::probe(&state, id, 8);
+    let top = probe(parent.id).await.probe.unwrap();
+    assert_eq!(top.has_descendants, Some(true));
+    assert_eq!(top.rollup.observed, 1);
+    assert!(!top.rollup.more);
+    // The roll-up never reaches the grandchild: only the probed session's children count.
+    assert_eq!(top.rollup.unknown + top.rollup.idle, 1);
+    let between = probe(middle.id).await.probe.unwrap();
+    assert_eq!(between.parent_id, Some(parent.id));
+    assert_eq!(between.has_descendants, Some(true));
+    assert_eq!(between.rollup.observed, 1);
+    let bottom = probe(leaf.id).await.probe.unwrap();
+    assert_eq!(bottom.rollup.observed, 0);
+    assert_ne!(bottom.has_descendants, Some(true));
+    let missing = probe(SessionId::new()).await;
+    assert_eq!(missing.probe.unwrap_err().code, "session_not_found");
+    let idle = state.session_runtimes.lock().await.is_empty();
+    drop(state);
+    assert!(idle);
+}
+
+#[test]
+fn subtree_probe_requests_are_bounded() {
+    use bcode_session_models::{
+        MAX_SESSION_SUBTREE_PROBE_BATCH, MAX_SESSION_SUBTREE_PROBE_ROLLUP,
+        SessionSubtreeProbeRequest as Request,
+    };
+    let id = SessionId::new();
+    let request = |session_ids: Vec<SessionId>, rollup_limit| Request {
+        session_ids,
+        rollup_limit,
+    };
+    assert!(request(vec![id], 1).validate().is_ok());
+    assert!(request(vec![], 1).validate().is_err());
+    assert!(request(vec![id, id], 1).validate().is_err());
+    assert!(request(vec![id], 0).validate().is_err());
+    assert!(
+        request(vec![id], MAX_SESSION_SUBTREE_PROBE_ROLLUP + 1)
+            .validate()
+            .is_err()
+    );
+    let many = (0..=MAX_SESSION_SUBTREE_PROBE_BATCH)
+        .map(|_| SessionId::new())
+        .collect();
+    assert!(request(many, 1).validate().is_err());
+}
+
+#[test]
+fn rollups_count_concurrent_states_per_child() {
+    let mut rollup = bcode_session_models::SessionChildRollup::default();
+    rollup.add(&[State::Running, State::PermissionWait]);
+    rollup.add(&[State::Unknown]);
+    rollup.add(&[State::Failed]);
+    assert_eq!(rollup.observed, 3);
+    assert_eq!(rollup.running, 1);
+    assert_eq!(rollup.waiting, 1);
+    assert_eq!(rollup.unknown, 1);
+    assert_eq!(rollup.failed, 1);
+    assert_eq!(rollup.idle, 0);
+}

@@ -695,6 +695,19 @@ pub trait SessionApplication: Sync {
         request: crate::SessionGlanceRequest,
     ) -> impl Future<Output = Result<crate::SessionGlanceBatch, SessionApplicationFailure>> + Send;
 
+    /// Probe up to 32 distinct sessions, each with a one-level roll-up of its direct children.
+    ///
+    /// A roll-up never reads below the probed session's direct children; deeper levels are
+    /// probed by the caller one level at a time. Absent, damaged, or foreign-location sessions
+    /// produce per-entry failures, never a batch failure.
+    /// # Errors
+    /// Rejects empty, oversized, or duplicate requests, invalid roll-up limits, and stopped
+    /// applications.
+    fn session_subtree_probe(
+        &self,
+        request: crate::SessionSubtreeProbeRequest,
+    ) -> impl Future<Output = Result<crate::SessionSubtreeProbeBatch, SessionApplicationFailure>> + Send;
+
     /// Read bounded activity for a canonical session and its direct children.
     /// # Errors
     /// Rejects invalid budgets or unavailable canonical metadata.

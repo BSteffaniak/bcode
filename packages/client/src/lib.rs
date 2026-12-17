@@ -1668,6 +1668,17 @@ impl bcode_session_models::SessionApplication for BcodeClient {
             .await
             .map_err(session_application_failure)
     }
+    async fn session_subtree_probe(
+        &self,
+        request: bcode_session_models::SessionSubtreeProbeRequest,
+    ) -> Result<
+        bcode_session_models::SessionSubtreeProbeBatch,
+        bcode_session_models::SessionApplicationFailure,
+    > {
+        Self::probe_session_subtrees(self, request.session_ids, request.rollup_limit)
+            .await
+            .map_err(session_application_failure)
+    }
     async fn session_glance(
         &self,
         request: bcode_session_models::SessionGlanceRequest,
@@ -3831,6 +3842,34 @@ impl BcodeClient {
             .await?
         {
             ResponsePayload::SessionGlance { batch } => Ok(*batch),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Probe up to [`bcode_session_models::MAX_SESSION_SUBTREE_PROBE_BATCH`] distinct
+    /// sessions, each with a roll-up over at most `rollup_limit` direct children.
+    ///
+    /// Probe deeper levels one at a time; the daemon never reads below the probed sessions'
+    /// direct children. Entries are returned in request order with per-session failures.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon is unavailable or rejects an empty, oversized, or
+    /// duplicate request or an invalid roll-up limit.
+    pub async fn probe_session_subtrees(
+        &self,
+        session_ids: Vec<SessionId>,
+        rollup_limit: usize,
+    ) -> Result<bcode_session_models::SessionSubtreeProbeBatch, ClientError> {
+        let request = bcode_session_models::SessionSubtreeProbeRequest {
+            session_ids,
+            rollup_limit,
+        };
+        request.validate().map_err(ClientError::Protocol)?;
+        match self
+            .send_request(Request::SessionSubtreeProbe { request })
+            .await?
+        {
+            ResponsePayload::SessionSubtreeProbe { batch } => Ok(*batch),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

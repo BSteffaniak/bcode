@@ -1251,6 +1251,37 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         Ok(session_operations::cancel_derivation(self.state, operation_id).await)
     }
 
+    async fn session_subtree_probe(
+        &self,
+        request: bcode_session_models::SessionSubtreeProbeRequest,
+    ) -> Result<bcode_session_models::SessionSubtreeProbeBatch, SessionApplicationFailure> {
+        self.require_running()?;
+        request
+            .validate()
+            .map_err(|message| failure("session_subtree_probe_invalid_request", &message))?;
+        let mut entries = Vec::with_capacity(request.session_ids.len());
+        for session_id in request.session_ids {
+            entries.push(match self.selected_location(session_id).await {
+                Ok(()) => {
+                    super::session_subtree_probe::probe(
+                        self.state,
+                        session_id,
+                        request.rollup_limit,
+                    )
+                    .await
+                }
+                Err(error) => bcode_session_models::SessionSubtreeProbeEntry {
+                    session_id,
+                    probe: Err(error),
+                },
+            });
+        }
+        Ok(bcode_session_models::SessionSubtreeProbeBatch {
+            entries,
+            observed_at_ms: super::current_time_ms(),
+        })
+    }
+
     async fn session_glance(
         &self,
         request: bcode_session_models::SessionGlanceRequest,

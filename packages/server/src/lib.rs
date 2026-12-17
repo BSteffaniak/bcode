@@ -86,6 +86,7 @@ mod services_application;
 mod session_activity;
 mod session_feed_publisher;
 mod session_glance;
+mod session_subtree_probe;
 mod steering_redirect;
 mod tool_argument_repetition;
 use activity_changes::{ActivityChanges, ActivityCounter, ActivityMutex};
@@ -5919,6 +5920,7 @@ const fn request_kind(request: &Request) -> &'static str {
         Request::SessionProgressSnapshot { .. } => "session_progress_snapshot",
         Request::SessionActivity { .. } => "session_activity",
         Request::SessionGlance { .. } => "session_glance",
+        Request::SessionSubtreeProbe { .. } => "session_subtree_probe",
         Request::ReconcileSessionChildren { .. } => "reconcile_session_children",
         Request::SessionChildren { .. } => "session_children",
         Request::ListSessionsWithScope { .. } => "list_sessions_with_scope",
@@ -7039,6 +7041,21 @@ fn handle_request_inner<'a>(
             let response = result.map_or_else(
                 |error| Response::Err(ErrorResponse::new(error.code, error.message)),
                 |page| Response::Ok(ResponsePayload::SessionActivity { page }),
+            );
+            send_response(writer, request_id, response).await
+        }),
+        SessionLifecycleRequest::SessionSubtreeProbe { request } => Box::pin(async move {
+            let result = Box::pin(
+                SessionApplicationHandle::new(state, client_id).session_subtree_probe(request),
+            )
+            .await;
+            let response = result.map_or_else(
+                |error| Response::Err(ErrorResponse::new(error.code, error.message)),
+                |batch| {
+                    Response::Ok(ResponsePayload::SessionSubtreeProbe {
+                        batch: Box::new(batch),
+                    })
+                },
             );
             send_response(writer, request_id, response).await
         }),

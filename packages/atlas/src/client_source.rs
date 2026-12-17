@@ -14,7 +14,7 @@ use bcode_session_models::{
 };
 
 use crate::source::{
-    AtlasDataSource, CatalogChange, SessionGlance, SourceCapabilities, SourceError,
+    AtlasDataSource, CatalogChange, SessionGlance, SourceCapabilities, SourceError, SubtreeProbe,
 };
 
 fn client_error(error: &ClientError) -> SourceError {
@@ -44,6 +44,7 @@ impl ClientDataSource {
             capabilities: SourceCapabilities {
                 glance_batch: Some(bcode_session_models::MAX_SESSION_GLANCE_BATCH),
                 catalog_deltas: true,
+                subtree_probe: Some(bcode_session_models::MAX_SESSION_SUBTREE_PROBE_BATCH),
                 ..SourceCapabilities::CURRENT_DAEMON
             },
         }
@@ -121,6 +122,26 @@ impl AtlasDataSource for ClientDataSource {
             .into_iter()
             .filter_map(|entry| entry.glance.ok())
             .map(|glance| glance_from_daemon(glance, observed_at_ms))
+            .collect())
+    }
+
+    async fn probe_subtrees(
+        &self,
+        sessions: Vec<SessionId>,
+    ) -> Result<Vec<SubtreeProbe>, SourceError> {
+        let batch = self
+            .client
+            .probe_session_subtrees(
+                sessions,
+                bcode_session_models::MAX_SESSION_SUBTREE_PROBE_ROLLUP,
+            )
+            .await
+            .map_err(|error| client_error(&error))?;
+        Ok(batch
+            .entries
+            .into_iter()
+            .filter_map(|entry| entry.probe.ok())
+            .map(subtree_from_daemon)
             .collect())
     }
 
@@ -223,5 +244,34 @@ fn glance_from_daemon(
         child_count: (!glance.children.more).then_some(u64::from(glance.children.observed)),
         pending_interactions: Some(glance.pending_interactions),
         observed_at_ms,
+    }
+}
+
+/// Map a daemon probe onto Atlas's subtree roll-up.
+///
+/// The daemon rolls up one level only, so a probe covers the whole subtree just when the
+/// session has no children at all.
+fn subtree_from_daemon(probe: bcode_session_models::SessionSubtreeProbe) -> SubtreeProbe {
+    use bcode_session_models::SessionActivityState as State;
+    let rollup = probe.rollup;
+    let mut states = probe.activity.states;
+    for (count, state) in [
+        (rollup.running, State::Running),
+        (rollup.queued, State::Queued),
+        (rollup.waiting, State::PermissionWait),
+        (rollup.failed, State::Failed),
+        (rollup.idle, State::Idle),
+        (rollup.unknown, State::Unknown),
+    ] {
+        if count > 0 && !states.contains(&state) {
+            states.push(state);
+        }
+    }
+    SubtreeProbe {
+        session_id: probe.session_id,
+        child_count: (!rollup.more).then_some(u64::from(rollup.observed)),
+        has_descendants: probe.has_descendants,
+        aggregate_states: states,
+        complete: rollup.complete && !rollup.more && rollup.observed == 0,
     }
 }
