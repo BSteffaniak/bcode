@@ -90,13 +90,19 @@ impl DaemonTarget {
         {
             return Err(DaemonTargetError::InvalidSelection);
         }
-        let artifact = probe_artifact(&executable).await?;
-        if super::executable_sha256(&executable)
-            .map_err(|_| DaemonTargetError::IdentityUnavailable)?
-            != expected_sha256
-        {
-            return Err(DaemonTargetError::IdentityUnavailable);
-        }
+        let artifact = if let Some(artifact) = probed_artifact(&expected_sha256) {
+            artifact
+        } else {
+            let artifact = probe_artifact(&executable, location.root()).await?;
+            if super::executable_sha256(&executable)
+                .map_err(|_| DaemonTargetError::IdentityUnavailable)?
+                != expected_sha256
+            {
+                return Err(DaemonTargetError::IdentityUnavailable);
+            }
+            remember_probed_artifact(&expected_sha256, &artifact);
+            artifact
+        };
         if let Some(daemon) = foreign_protocol(location.root(), &artifact) {
             return Err(DaemonTargetError::ProtocolMismatch {
                 daemon,
@@ -275,9 +281,57 @@ fn foreign_protocol(state_dir: &std::path::Path, artifact: &ArtifactId) -> Optio
     foreign
 }
 
-async fn probe_artifact(executable: &std::path::Path) -> Result<ArtifactId, DaemonTargetError> {
+/// Identities executables answered for their exact bytes in this process, by SHA-256.
+///
+/// An executable's `artifact-id` answer is a function of its bytes alone (an embedded
+/// producer identity, or a raw build's own digest), so bytes verified to have a digest
+/// that was probed before answer the same again. Live handshakes still check the
+/// artifact and digest the serving daemon reports.
+static PROBED_ARTIFACTS: std::sync::Mutex<std::collections::BTreeMap<String, ArtifactId>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Probed identities this process remembers; more are dropped.
+const PROBED_ARTIFACT_LIMIT: usize = 16;
+
+fn probed_artifact(sha256: &str) -> Option<ArtifactId> {
+    PROBED_ARTIFACTS.lock().ok()?.get(sha256).cloned()
+}
+
+fn remember_probed_artifact(sha256: &str, artifact: &ArtifactId) {
+    if let Ok(mut probed) = PROBED_ARTIFACTS.lock() {
+        probed.insert(sha256.to_owned(), artifact.clone());
+        while probed.len() > PROBED_ARTIFACT_LIMIT {
+            probed.pop_first();
+        }
+    }
+}
+
+/// Ask `executable` for its artifact identity. It runs with `state_root` as its state
+/// directory, so it reuses the executable digest this process just verified there
+/// instead of hashing itself again.
+async fn probe_artifact(
+    executable: &std::path::Path,
+    state_root: &std::path::Path,
+) -> Result<ArtifactId, DaemonTargetError> {
+    let started = std::time::Instant::now();
+    let result = run_artifact_probe(executable, state_root).await;
+    tracing::debug!(
+        target: "bcode_daemon_lifecycle::startup",
+        phase = "artifact_identity_probe",
+        elapsed_us = started.elapsed().as_micros(),
+        success = result.is_ok(),
+        "executable identity probed"
+    );
+    result
+}
+
+async fn run_artifact_probe(
+    executable: &std::path::Path,
+    state_root: &std::path::Path,
+) -> Result<ArtifactId, DaemonTargetError> {
     let mut child = tokio::process::Command::new(executable)
         .arg("artifact-id")
+        .env(bcode_config::BCODE_STATE_DIR_ENV, state_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -491,7 +545,7 @@ mod tests {
             std::fs::write(&executable, script).unwrap();
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(
-                probe_artifact(&executable).await,
+                probe_artifact(&executable, directory.path()).await,
                 Err(DaemonTargetError::IdentityUnavailable)
             );
         }
@@ -510,5 +564,181 @@ mod tests {
             .await,
             Err(DaemonTargetError::InvalidSelection)
         ));
+    }
+
+    /// Answers every `Hello` on `listener` with `status`.
+    async fn answer_hellos(listener: bcode_ipc::LocalIpcListener, status: DaemonStatus) {
+        loop {
+            let Ok(mut stream) = listener.accept().await else {
+                return;
+            };
+            let envelope = bcode_ipc::recv_envelope(&mut stream).await.unwrap();
+            assert!(matches!(
+                bcode_ipc::decode_request(&envelope.payload).unwrap(),
+                bcode_ipc::Request::Hello { .. }
+            ));
+            let response = bcode_ipc::Response::Ok(bcode_ipc::ResponsePayload::Hello {
+                protocol_version: bcode_ipc::ProtocolVersion::current(),
+                client_id: bcode_session_models::ClientId::new(),
+                daemon: status.clone(),
+            });
+            bcode_ipc::send_envelope(
+                &mut stream,
+                &bcode_ipc::response_envelope(envelope.request_id, &response).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// A daemon record for `executable` in this process's state directory, and the listener
+    /// and status of the daemon it names.
+    fn registered_daemon(
+        directory: &std::path::Path,
+        executable: &std::path::Path,
+    ) -> (
+        StateLocation,
+        PathBuf,
+        String,
+        bcode_ipc::LocalIpcListener,
+        DaemonStatus,
+    ) {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let state_root = bcode_config::default_state_dir();
+        let location = bcode_config::resolve_state_location_set(
+            &bcode_config::StateConfig::default(),
+            &bcode_config::StateLocationSelection {
+                root: Some(state_root),
+                profile: None,
+            },
+        )
+        .unwrap()
+        .primary()
+        .clone();
+        let config_directory = directory.join("config");
+        std::fs::create_dir(&config_directory).unwrap();
+        let artifact = ArtifactId::parse("cost-test-artifact").unwrap();
+        let scope = bcode_config::runtime_scope_id(location.root(), &config_directory);
+        let socket_directory = directory.join("ipc");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&socket_directory)
+            .unwrap();
+        let endpoint = IpcEndpoint::unix_socket(socket_directory.join("cost.sock"));
+        let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
+
+        let digest = super::super::executable_sha256(executable).unwrap();
+        let mut record = super::super::DaemonRecord::current_with_digest(
+            &endpoint,
+            directory.join("daemon.log"),
+            Some(executable.to_path_buf()),
+            Some(digest.clone()),
+            "cost-instance".into(),
+        )
+        .unwrap();
+        record.storage_writer_epoch = Some(bcode_ipc::CURRENT_SESSION_STORAGE_WRITER_EPOCH);
+        record.artifact_id = Some(artifact.clone());
+        record.namespace = bcode_ipc::daemon_namespace_for(&artifact);
+        record.build_fingerprint = "cost-build".into();
+        record.state_location_id = Some(scope.clone());
+        super::super::write_record(location.root(), &record).unwrap();
+        let status = DaemonStatus {
+            namespace: record.namespace.clone(),
+            protocol_version: record.protocol_version,
+            artifact_id: Some(artifact),
+            build_fingerprint: record.build_fingerprint.clone(),
+            executable_digest: Some(digest.clone()),
+            storage_writer_epoch: record.storage_writer_epoch,
+            state_location_id: Some(scope),
+            session_event_schema_version: Some(
+                bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            ),
+            pid: record.pid,
+            instance_id: record.instance_id.clone(),
+            started_at_unix_ms: record.started_at_unix_ms,
+        };
+        (location, config_directory, digest, listener, status)
+    }
+
+    /// Launch cost regression: attaching repeatedly to a running daemon hashes the selected
+    /// executable once and runs its identity probe once per process, however many times the
+    /// target is verified and used; changed bytes are still hashed again.
+    #[tokio::test]
+    async fn repeated_verification_hashes_and_probes_the_executable_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD: &str = "BCODE_TARGET_COST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Digests are reused through process-wide state and the state directory, so the
+            // fixture runs alone in a process whose state directory is its own.
+            let state = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "target::tests::repeated_verification_hashes_and_probes_the_executable_once",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(bcode_config::BCODE_STATE_DIR_ENV, state.path())
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "isolated verification-cost fixture failed"
+            );
+            return;
+        }
+        let directory = tempfile::Builder::new()
+            .prefix("bct-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let probes = directory.path().join("probes");
+        let executable = directory.path().join("bcode");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\necho probe >> '{}'\nprintf 'cost-test-artifact\\n'\n",
+                probes.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Digests are reused only for files whose last change is safely in the past.
+        std::thread::sleep(Duration::from_millis(2_100));
+        let probe_count =
+            || std::fs::read_to_string(&probes).map_or(0, |text| text.lines().count());
+
+        let (location, config_directory, digest, listener, status) =
+            registered_daemon(directory.path(), &executable);
+        let server = tokio::spawn(answer_hellos(listener, status.clone()));
+
+        let verify = || {
+            DaemonTarget::verify(
+                executable.clone(),
+                digest.clone(),
+                location.clone(),
+                config_directory.clone(),
+            )
+        };
+        for _ in 0..3 {
+            let target = verify().await.unwrap();
+            target.verify_status(&status).unwrap();
+            target.verify_executable().unwrap();
+        }
+        assert_eq!(probe_count(), 1, "one identity probe per process");
+        assert_eq!(
+            super::super::digest_cache::computed_on_this_thread(),
+            1,
+            "one executable hash per process"
+        );
+
+        // The same bytes written again are a change the file system reports: hashed afresh,
+        // still matching, and still never probed again for an identity already answered.
+        let bytes = std::fs::read(&executable).unwrap();
+        std::fs::write(&executable, bytes).unwrap();
+        verify().await.unwrap();
+        assert!(super::super::digest_cache::computed_on_this_thread() > 1);
+        assert_eq!(probe_count(), 1);
+        server.abort();
     }
 }

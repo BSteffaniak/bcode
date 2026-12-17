@@ -837,7 +837,9 @@ fn validate_cli_execution_mode(
 /// Uses the canonical root parser, including global options, without resolving configuration,
 /// opening state, or discovering plugins. Other commands, invalid syntax, and flags requesting
 /// execution or onboarding retain ordinary startup handling. Raw builds still derive identity
-/// from final executable bytes; no advertised or cached replacement identity is accepted.
+/// from final executable bytes, read from the retained executable handle; the lifecycle's
+/// executable digest cache may supply the digest of exactly those bytes, as it does for every
+/// other process start. No advertised replacement identity is accepted.
 ///
 /// # Errors
 /// Returns an error if writing or flushing the identity fails.
@@ -860,8 +862,13 @@ fn is_artifact_id_probe(arguments: impl IntoIterator<Item = std::ffi::OsString>)
 }
 
 fn write_artifact_id() -> Result<(), CliError> {
+    // The retained bootstrap resolves a raw build's identity from its own bytes, reusing a
+    // digest verified for exactly these bytes instead of hashing a large executable per probe.
+    let artifact = bcode_daemon_lifecycle::initialize_artifact_bootstrap()?
+        .artifact_id()
+        .clone();
     let mut output = std::io::stdout().lock();
-    writeln!(output, "{}", bcode_ipc::ArtifactId::current())?;
+    writeln!(output, "{artifact}")?;
     output.flush()?;
     Ok(())
 }

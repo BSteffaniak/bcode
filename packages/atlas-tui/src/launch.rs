@@ -196,7 +196,12 @@ async fn verified(executable: &Path) -> Result<bcode_client::InstalledBcode, Ins
 pub async fn start_daemon(executable: &Path, state_root: Option<&Path>) -> Result<(), LaunchError> {
     let mut command = tokio::process::Command::new(executable);
     if let Some(root) = state_root {
-        command.arg("--state-root").arg(root);
+        // The environment selects the same root for the executable's start-up, before it
+        // reads its arguments, so it reuses the executable digest cached there.
+        command
+            .env(bcode_config::BCODE_STATE_DIR_ENV, root)
+            .arg("--state-root")
+            .arg(root);
     }
     let output = command
         .args(["server", "start"])
