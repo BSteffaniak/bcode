@@ -109,39 +109,93 @@ pub fn child_activity_summary<'a>(
     format!("children: {}", parts.join(" · "))
 }
 
-/// Combine a watch's loaded windows without retaining observations from an older
-/// delivery. Continuations never claim whole-scope completeness on their own.
-#[must_use]
-pub fn combine_activity_windows(
-    mut pages: Vec<SessionActivityPage>,
-) -> Option<SessionActivityPage> {
-    if pages.is_empty() {
-        return None;
-    }
-    let mut page = pages.remove(0);
-    let partial = page.next_after.is_some()
-        || pages.iter().any(|window| {
-            window.coverage != SessionActivityCoverage::Complete || window.next_after.is_some()
-        });
-    let mut observations = std::collections::BTreeMap::new();
-    for window in std::iter::once(&page).chain(pages.iter()) {
-        for activity in &window.descendants {
-            let entry = observations
-                .entry(activity.session_id)
-                .or_insert_with(|| (window.observed_at_ms, activity.clone()));
-            if window.observed_at_ms >= entry.0 {
-                *entry = (window.observed_at_ms, activity.clone());
-            }
+// Equal wall-clock timestamps do not order concurrent facts. Keep one bounded
+// snapshot per session, taking maxima rather than adding overlapping counts.
+fn merge_observation(
+    current: &mut SessionActivity,
+    time: &mut u64,
+    incoming: SessionActivity,
+    observed_at_ms: u64,
+) {
+    match observed_at_ms.cmp(time) {
+        std::cmp::Ordering::Less => return,
+        std::cmp::Ordering::Greater => {
+            *current = incoming;
+            *time = observed_at_ms;
+            return;
         }
+        std::cmp::Ordering::Equal => {}
+    }
+    current.parent_id = current.parent_id.or(incoming.parent_id);
+    for state in incoming.states {
+        if !current.states.contains(&state) {
+            current.states.push(state);
+        }
+    }
+    let Some(other) = incoming.evidence else {
+        return;
+    };
+    let Some(evidence) = &mut current.evidence else {
+        current.evidence = Some(other);
+        return;
+    };
+    evidence.running = evidence.running.max(other.running);
+    evidence.queued = evidence.queued.max(other.queued);
+    evidence.permission_waits = evidence.permission_waits.max(other.permission_waits);
+    evidence.input_waits = evidence.input_waits.max(other.input_waits);
+    evidence.counts_complete &= other.counts_complete;
+    if other.observed_event_sequence > evidence.observed_event_sequence
+        || (other.observed_event_sequence == evidence.observed_event_sequence
+            && evidence.current_operation.is_none())
+    {
+        evidence.observed_event_sequence = other.observed_event_sequence;
+        evidence.current_operation = other.current_operation;
+    }
+}
+
+/// Combine a watch's loaded windows in cursor order, keeping the newest facts
+/// per session. Continuations never claim whole-scope completeness on their own.
+#[must_use]
+pub fn combine_activity_windows(pages: Vec<SessionActivityPage>) -> Option<SessionActivityPage> {
+    use std::collections::btree_map::Entry;
+
+    let mut pages = pages.into_iter();
+    let mut page = pages.next()?;
+    let mut partial = page.next_after.is_some();
+    let mut observations = std::collections::BTreeMap::new();
+    let mut record =
+        |activity: SessionActivity, time: u64| match observations.entry(activity.session_id) {
+            Entry::Vacant(entry) => {
+                entry.insert((time, activity));
+            }
+            Entry::Occupied(mut entry) => {
+                let (old_time, current) = entry.get_mut();
+                merge_observation(current, old_time, activity, time);
+            }
+        };
+    for activity in page.descendants.drain(..) {
+        record(activity, page.observed_at_ms);
     }
     for window in pages {
-        // Callers supply windows in cursor order, not observation-time order.
-        // A terminal continuation must clear the previous page's cursor.
-        page.next_after = window.next_after;
-        if window.observed_at_ms >= page.observed_at_ms {
-            page.own = window.own;
-            page.observed_at_ms = window.observed_at_ms;
+        partial |=
+            window.coverage != SessionActivityCoverage::Complete || window.next_after.is_some();
+        // Own-only observations carry no pagination information. Callers mark
+        // terminal continuations partial even when they return no children.
+        if !window.descendants.is_empty()
+            || window.next_after.is_some()
+            || window.coverage == SessionActivityCoverage::Partial
+        {
+            page.next_after = window.next_after;
         }
+        for activity in window.descendants {
+            record(activity, window.observed_at_ms);
+        }
+        merge_observation(
+            &mut page.own,
+            &mut page.observed_at_ms,
+            window.own,
+            window.observed_at_ms,
+        );
         page.issues.extend(window.issues);
         if window.coverage == SessionActivityCoverage::Degraded {
             page.coverage = SessionActivityCoverage::Degraded;
@@ -287,6 +341,52 @@ mod window_tests {
             let combined = combine_activity_windows(pages).unwrap();
             assert_eq!(combined.coverage, Coverage::Partial);
             assert_eq!(combined.next_after, Some(child));
+        }
+    }
+
+    #[test]
+    fn empty_terminal_continuation_clears_cursor_even_when_observed_earlier() {
+        let root = SessionId::new();
+        let child = SessionId::new();
+        let mut first = window(root, 20, &[(child, State::Queued)]);
+        first.next_after = Some(child);
+        first.coverage = Coverage::Partial;
+        let mut terminal = window(root, 10, &[]);
+        terminal.coverage = Coverage::Partial;
+        let combined = combine_activity_windows(vec![first, terminal]).unwrap();
+        assert_eq!(combined.next_after, None);
+        assert_eq!(combined.coverage, Coverage::Partial);
+        assert_eq!(combined.descendants.len(), 1);
+    }
+
+    #[test]
+    fn overlapping_counts_take_maxima_and_keep_the_latest_checkpoint() {
+        let root = SessionId::new();
+        let mut first = window(root, 10, &[]);
+        first.own.states = vec![State::Running, State::Queued];
+        first.own.evidence = Some(SessionActivityEvidence {
+            running: 2,
+            queued: 1,
+            permission_waits: 0,
+            input_waits: 0,
+            counts_complete: false,
+            observed_event_sequence: Some(7),
+            current_operation: Some("review".to_owned()),
+        });
+        let mut second = first.clone();
+        let evidence = second.own.evidence.as_mut().unwrap();
+        evidence.running = 1;
+        evidence.queued = 3;
+        evidence.counts_complete = true;
+        evidence.observed_event_sequence = Some(8);
+        evidence.current_operation = Some("verify".to_owned());
+        for pages in [vec![first.clone(), second.clone()], vec![second, first]] {
+            let combined = combine_activity_windows(pages).unwrap();
+            let evidence = combined.own.evidence.unwrap();
+            assert_eq!((evidence.running, evidence.queued), (2, 3));
+            assert!(!evidence.counts_complete);
+            assert_eq!(evidence.observed_event_sequence, Some(8));
+            assert_eq!(evidence.current_operation.as_deref(), Some("verify"));
         }
     }
 
