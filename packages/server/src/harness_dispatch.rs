@@ -3027,40 +3027,42 @@ async fn delegated_read_invocation(
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NativeHandoffReply {
-    schema_version: u16,
-    request_id: String,
-    handoff: bcode_ipc::harness::ManagedNativeLoginPlan,
-}
-
 async fn selected_handoff_plan(
     state: &Arc<crate::ServerState>,
     session_id: SessionId,
     instance: &bcode_harness_models::HarnessInstance,
     interface_id: &str,
     namespace: &bcode_provider_auth_models::managed::AuthNamespace,
-) -> Result<bcode_ipc::harness::ManagedNativeLoginPlan, ErrorResponse> {
-    let declared = state
-        .plugins
-        .registry()
-        .manifests()
-        .get(&instance.plugin_id)
-        .is_some_and(|manifest| {
-            manifest
-                .services
-                .iter()
-                .any(|service| service.interface_id == interface_id)
-        });
+) -> Result<bcode_harness_models::HarnessLoginPlan, ErrorResponse> {
+    type Endpoint = bcode_harness_models::terminal_auth_contract::client::PrepareLoginEndpoint;
+    let interface = bcode_harness_models::terminal_auth_contract::INTERFACE_ID;
+    let interface = interface.as_str();
+    let declared = interface_id == interface
+        && state
+            .plugins
+            .registry()
+            .manifests()
+            .get(&instance.plugin_id)
+            .is_some_and(|manifest| {
+                manifest
+                    .services
+                    .iter()
+                    .any(|service| service.interface_id == interface)
+            });
     if !declared {
         return Err(failure(ManagedHarnessError::Unsupported));
     }
     // Only the selected enabled plugin can prepare this read-only extension. There is no
     // daemon subprocess launch, arbitrary method forwarding, or inferred vendor argument list.
-    let request_id = format!("handoff:{}", uuid::Uuid::new_v4());
-    let payload = serde_json::to_vec(
-        &serde_json::json!({"schema_version":1,"request_id":request_id,"instance":instance}),
+    let request = bcode_harness_models::HarnessLoginRequest {
+        schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+        request_id: format!("handoff:{}", uuid::Uuid::new_v4()),
+        instance: instance.clone(),
+    };
+    let service_request = bcode_plugin_sdk::endpoint_request::<Endpoint>(
+        &bcode_harness_models::terminal_auth_contract::client::PrepareLoginRequest {
+            request: request.clone(),
+        },
     )
     .map_err(|_| failure(ManagedHarnessError::Invalid))?;
     let view = crate::harness::configuration_views::for_session(state, session_id)
@@ -3070,9 +3072,9 @@ async fn selected_handoff_plan(
         std::time::Duration::from_secs(30),
         view.invoke_service_with_bridge_scoped(
             &instance.plugin_id,
-            interface_id,
-            "prepare_login",
-            payload,
+            &service_request.interface_id,
+            &service_request.operation,
+            service_request.payload,
             bcode_plugin::PluginInvocationScope::Global,
             None,
         ),
@@ -3081,25 +3083,18 @@ async fn selected_handoff_plan(
     .map_err(|_| failure(ManagedHarnessError::Deadline))?
     .map_err(|_| failure(ManagedHarnessError::Unavailable))?;
     drop(view);
-    if response.error.is_some()
-        || response.payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES
-    {
+    if response.payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
         return Err(failure(ManagedHarnessError::Invalid));
     }
-    let reply: NativeHandoffReply = serde_json::from_slice(&response.payload)
+    let reply = bcode_plugin_sdk::decode_endpoint_response::<Endpoint>(&response)
         .map_err(|_| failure(ManagedHarnessError::Invalid))?;
     reply
-        .handoff
-        .validate()
+        .validate_for(&request)
         .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-    if reply.schema_version != 1
-        || reply.request_id != request_id
-        || reply.handoff.namespace != *namespace
-        || reply.handoff.executable != std::path::Path::new(&instance.executable)
-    {
+    if reply.plan.namespace != *namespace || reply.plan.executable != instance.executable {
         return Err(failure(ManagedHarnessError::Conflict));
     }
-    Ok(reply.handoff)
+    Ok(reply.plan)
 }
 
 fn terminal_fence_path(
@@ -3184,8 +3179,8 @@ async fn terminal_admission(
 ) -> Result<
     (
         ManagedAuthAdmission,
-        crate::harness::HarnessAuthMethodEvidence,
-        bcode_ipc::harness::ManagedNativeLoginPlan,
+        bcode_harness_models::HarnessLoginMethod,
+        bcode_harness_models::HarnessLoginPlan,
     ),
     ErrorResponse,
 > {
@@ -3225,10 +3220,7 @@ async fn terminal_admission(
     {
         return Err(failure(ManagedHarnessError::StaleOwner));
     }
-    let method = serde_json::from_value(
-        serde_json::to_value(&plan.method).map_err(|_| failure(ManagedHarnessError::Invalid))?,
-    )
-    .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+    let method = plan.method.clone();
     crate::harness::CanonicalManagedAdmission::bind_client_terminal_preparation(
         &mut current,
         &method,
@@ -3351,7 +3343,7 @@ async fn issue_terminal_plan(
     auth: &crate::harness_auth::HarnessAuthService,
     authority: &AuthAuthority,
     input: &bcode_ipc::harness::ManagedSessionHandoffRequest,
-    handoff: &bcode_ipc::harness::ManagedNativeLoginPlan,
+    handoff: &bcode_harness_models::HarnessLoginPlan,
 ) -> Result<ManagedSessionResponse, ErrorResponse> {
     let interaction = auth
         .sensitive_interaction(

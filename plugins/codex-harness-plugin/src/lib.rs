@@ -323,7 +323,7 @@ impl PluginState {
             if interface == bcode_harness_models::recovery_contract::INTERFACE_ID.as_str() {
                 return self.recovery_service(context);
             }
-            if interface == bcode_harness_models::TERMINAL_AUTH_INTERFACE_ID {
+            if interface == bcode_harness_models::terminal_auth_contract::INTERFACE_ID.as_str() {
                 return terminal_auth::prepare_login_service(context);
             }
             if interface == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str() {

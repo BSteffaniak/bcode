@@ -372,7 +372,7 @@ impl SensitiveHarnessAuthRequest {
     pub fn from_client_terminal_invocation(
         command: bcode_provider_auth::managed::ManagedAuthCommand,
         instance: bcode_harness_models::HarnessInstance,
-        method: &super::HarnessAuthMethodEvidence,
+        method: &bcode_harness_models::HarnessLoginMethod,
     ) -> Result<(Self, crate::harness_auth::HarnessAuthInvocation), ManagedHarnessError> {
         if command.preparation
             != bcode_provider_auth_models::managed::AuthPreparationMode::ClientTerminal
@@ -384,7 +384,7 @@ impl SensitiveHarnessAuthRequest {
         let request = invocation
             .take_request()
             .ok_or(ManagedHarnessError::Conflict)?;
-        method.validate_client_terminal(&request.instance)?;
+        super::validate_client_terminal(method, &request.instance)?;
         let bcode_harness_models::HarnessRequestKind::AuthBegin { request: flow } = &request.kind
         else {
             return Err(ManagedHarnessError::Unsupported);

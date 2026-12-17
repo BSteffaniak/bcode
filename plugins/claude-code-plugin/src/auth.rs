@@ -1,91 +1,5 @@
 //! Native auth inspection and explicit terminal handoff. No credential-store reads.
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-/// Plugin-owned, read-only native-login plan extension; not an authentication mutation.
-pub const NATIVE_HANDOFF_INTERFACE_ID: &str = "bcode.claude-code.handoff/v1";
-/// Operation returning an explicit namespace-bound plan for user-authorized client execution.
-pub const NATIVE_HANDOFF_OPERATION: &str = "prepare_login";
-
-/// Bounded namespace selection for a non-executing native login handoff plan.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeLoginHandoffRequest {
-    /// Must equal one; unknown contract versions fail closed.
-    pub schema_version: u16,
-    /// Correlation identity, never execution authorization.
-    pub request_id: String,
-    /// Must match an enabled resolved plugin instance exactly.
-    pub instance: HarnessInstance,
-}
-
-/// Correlated handoff plan. Never enters canonical session history or model context.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NativeLoginHandoffResponse {
-    /// Independently versioned plugin extension envelope.
-    pub schema_version: u16,
-    /// Exact request correlation.
-    pub request_id: String,
-    /// Direct-execution plan; no shell command or secret material.
-    pub handoff: NativeLoginHandoffData,
-}
-
-/// Supported execution surface, not proof of namespace reservation or login inactivity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NativeLoginExecution {
-    /// Explicitly authorized client terminal owns the native child and its reap.
-    ClientTerminal,
-}
-
-/// Native CLI observation of other login processes in this credential namespace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NativeLoginInactivity {
-    /// Native auth status has no login-process enumeration or inactivity evidence.
-    Unknown,
-}
-
-/// Plugin-selected method evidence for the exact verified executable and namespace.
-/// This is capability evidence, never a bearer grant or process-inactivity proof.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeLoginMethodEvidence {
-    /// Fixed method accepted by this plugin; never selected by client input.
-    pub method_id: String,
-    /// Support for terminal handoff delivery only, not daemon-native login recovery.
-    pub support: bcode_harness_models::HarnessSupportLevel,
-    /// Native CLI retains credentials; no host vault enrollment.
-    pub custody: bcode_provider_auth_models::managed::AuthCustodyMode,
-    /// Required execution surface. Daemon stdio is never supported.
-    pub execution: NativeLoginExecution,
-    /// Independent of credential readiness and in-memory flow registration.
-    pub native_inactivity: NativeLoginInactivity,
-}
-
-/// Non-secret execution plan for a client-owned native terminal, never daemon stdio.
-///
-/// Consumers must verify the selected executable version before explicit execution,
-/// preserve the environment policy, and reinspect native auth status after exit.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NativeLoginHandoffData {
-    /// Independently evolving plugin-owned plan schema.
-    pub schema_version: u16,
-    /// Bound native credential namespace; not an account token.
-    pub namespace: bcode_provider_auth_models::managed::AuthNamespace,
-    /// Explicit method/surface evidence; omission in older plans is not support evidence.
-    pub method: NativeLoginMethodEvidence,
-    /// Explicit executable, never resolved from PATH by the consumer.
-    pub executable: std::path::PathBuf,
-    /// Exact version that the consumer must verify before launching.
-    pub expected_version: String,
-    /// Explicit working directory for the client terminal process.
-    pub working_directory: std::path::PathBuf,
-    /// Fixed arguments; execute directly, never interpolate into a shell command.
-    pub arguments: Vec<String>,
-    /// Complete allowlisted process environment. Clear ambient environment first.
-    pub environment: BTreeMap<String, String>,
-}
 
 /// Prepare namespace-specific login handoff data without launching or reading credentials.
 ///
@@ -95,7 +9,7 @@ pub struct NativeLoginHandoffData {
 pub fn native_login_handoff_data(
     instance: &HarnessInstance,
     options: &LaunchOptions,
-) -> Result<NativeLoginHandoffData, HarnessFailure> {
+) -> Result<HarnessLoginPlan, HarnessFailure> {
     instance
         .validate()
         .map_err(|_| HarnessFailure::InvalidRequest)?;
@@ -109,6 +23,7 @@ pub fn native_login_handoff_data(
         || instance.auth.credential_namespace != instance.config_namespace
         || !options.executable.is_absolute()
         || !options.cwd.is_absolute()
+        || options.cwd.to_str().is_none()
         || !options.config_directory.is_absolute()
         || options.expected_version.is_empty()
         || options.expected_version.len() > 256
@@ -149,19 +64,23 @@ pub fn native_login_handoff_data(
             instance.config_namespace.clone(),
         );
     }
-    Ok(NativeLoginHandoffData {
-        schema_version: 1,
+    Ok(HarnessLoginPlan {
+        schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
         namespace: namespace(instance),
-        method: NativeLoginMethodEvidence {
+        method: HarnessLoginMethod {
             method_id: "native-login".into(),
             support: bcode_harness_models::HarnessSupportLevel::Supported,
             custody: AuthCustodyMode::NativeManaged,
-            execution: NativeLoginExecution::ClientTerminal,
-            native_inactivity: NativeLoginInactivity::Unknown,
+            execution: HarnessLoginExecution::ClientTerminal,
+            native_inactivity: HarnessNativeLoginState::Unknown,
         },
-        executable: options.executable.clone(),
+        executable: instance.executable.clone(),
         expected_version: options.expected_version.clone(),
-        working_directory: options.cwd.clone(),
+        working_directory: options
+            .cwd
+            .to_str()
+            .ok_or(HarnessFailure::Policy)?
+            .to_owned(),
         arguments: vec!["auth".into(), "login".into()],
         environment,
     })
@@ -169,7 +88,8 @@ pub fn native_login_handoff_data(
 
 use bcode_claude_code::{LaunchOptions, NativeAuthSupport};
 use bcode_harness_models::{
-    HarnessAuthCustody, HarnessAuthStep, HarnessFailure, HarnessInstance, HarnessRequest,
+    HarnessAuthCustody, HarnessAuthStep, HarnessFailure, HarnessInstance, HarnessLoginExecution,
+    HarnessLoginMethod, HarnessLoginPlan, HarnessNativeLoginState, HarnessRequest,
     HarnessRequestKind, HarnessServiceResponseKind, MAX_HARNESS_TEXT_BYTES,
 };
 use bcode_provider_auth_models::managed::{

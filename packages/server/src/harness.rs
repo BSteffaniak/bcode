@@ -72,8 +72,8 @@ pub use application::ManagedHarnessApplication;
 pub(crate) use application::drain_delegated_observations;
 pub use assistance::ParentAssistanceAuthorization;
 pub use auth_inspection::{
-    HarnessAuthAdmissionEvidence, HarnessAuthExecution, HarnessAuthMethodEvidence,
-    HarnessNativeLoginState, InspectedHarnessAuth,
+    HarnessAuthAdmissionEvidence, HarnessNativeLoginState, InspectedHarnessAuth,
+    validate_client_terminal,
 };
 pub use canonical::CanonicalHarnessStore;
 pub use history::canonical_history;

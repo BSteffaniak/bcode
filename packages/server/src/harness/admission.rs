@@ -500,11 +500,11 @@ impl CanonicalManagedAdmission {
     /// Rejects wrong execution mode, unsupported method, custody or positive active-login evidence.
     pub fn bind_client_terminal_preparation(
         admission: &mut crate::harness_dispatch::ManagedAuthAdmission,
-        method: &super::HarnessAuthMethodEvidence,
+        method: &bcode_harness_models::HarnessLoginMethod,
     ) -> Result<(), ManagedHarnessError> {
         admission.fresh_begin_authorized = false;
         admission.scope.method.clear();
-        method.validate_client_terminal(&admission.instance)?;
+        super::validate_client_terminal(method, &admission.instance)?;
         if admission.scope.namespace.plugin_id != admission.instance.plugin_id
             || admission.scope.namespace.credential_namespace
                 != admission.instance.auth.credential_namespace

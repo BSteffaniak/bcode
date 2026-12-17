@@ -538,6 +538,10 @@ impl ProductRegistrations {
                 bcode_harness_models::tool_queue_contract::INTERFACE_ID,
                 bcode_harness_models::tool_queue_contract::SERVICE_CONTRACT,
             ),
+            (
+                bcode_harness_models::terminal_auth_contract::INTERFACE_ID,
+                bcode_harness_models::terminal_auth_contract::SERVICE_CONTRACT,
+            ),
         ] {
             contracts.push(ProductServiceContract::new(
                 interface_id,

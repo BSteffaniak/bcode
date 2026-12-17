@@ -15,7 +15,7 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
   * `harness-models/v1` — `agy models` discovery and exact selected open;
   * `harness-recovery/v1` — exact resume preflight (`session/resume`) and physical process
     release evidence;
-  * `bcode.harness.terminal-auth/v1` — client-terminal `agy acp --login` preparation;
+  * `harness-terminal-auth/v1` — client-terminal `agy acp --login` preparation;
   * `harness-tool-queue/v1` — host-issued ordinary-tool queue backed by a per-session
     ephemeral loopback (`127.0.0.1:0`) Bearer-authenticated Streamable HTTP MCP server
     (`bcode-tools` at `/mcp`, passed via ACP `mcpServers`). `[managed_tools]` declares

@@ -29,7 +29,7 @@ name         = "Antigravity recovery evidence"
 [[services]]
 class        = "query"
 description  = "Namespace-bound client-terminal agy acp --login plan; declaration is not readiness or permission"
-interface_id = "bcode.harness.terminal-auth/v1"
+interface_id = "harness-terminal-auth/v1"
 name         = "Antigravity native terminal login preparation"
 
 [[services]]

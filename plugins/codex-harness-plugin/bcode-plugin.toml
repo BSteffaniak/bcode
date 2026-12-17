@@ -29,7 +29,7 @@ name         = "Codex recovery evidence"
 [[services]]
 class        = "query"
 description  = "Namespace-bound client-terminal codex login plan; declaration is not readiness or permission"
-interface_id = "bcode.harness.terminal-auth/v1"
+interface_id = "harness-terminal-auth/v1"
 name         = "Codex native terminal login preparation"
 
 [[services]]

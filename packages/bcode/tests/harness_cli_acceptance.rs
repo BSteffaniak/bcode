@@ -1817,7 +1817,7 @@ fn client_terminal_handoff_is_offline_one_shot_and_history_clean() {
         &request,
         serde_json::to_vec(&json!({
             "session_id":SESSION,"instance_id":"offline-claude",
-            "interface_id":"bcode.claude-code.handoff/v1"
+            "interface_id":"harness-terminal-auth/v1"
         }))
         .unwrap(),
     )
@@ -2227,7 +2227,7 @@ async fn terminal_claim_probe() {
         .unwrap();
     terminal_completion_matrix(&mut owner, &mut waiter).await;
     let prepare = json!({"session_id":PROBE_SESSION,"instance_id":"offline-claude",
-        "interface_id":"bcode.claude-code.handoff/v1"});
+        "interface_id":"harness-terminal-auth/v1"});
     terminal_probe_stage("owner:prepare");
     let first = terminal_auth_call(&mut owner, Op::AuthPrepare, &prepare)
         .await
@@ -2276,7 +2276,7 @@ async fn terminal_claim_probe() {
         .await
         .unwrap();
     terminal_probe_stage("owner:validate_plan");
-    let validated: bcode_ipc::harness::ManagedNativeLoginPlan =
+    let validated: bcode_harness_models::HarnessLoginPlan =
         serde_json::from_value(plan.clone()).unwrap();
     validated.validate().unwrap();
     assert_eq!(plan["method"]["execution"], "client_terminal");
@@ -2405,7 +2405,7 @@ async fn terminal_completion_case(
 ) {
     use bcode_ipc::harness::ManagedSessionOperation as Op;
     let prepare = json!({"session_id":PROBE_SESSION,"instance_id":"offline-claude",
-        "interface_id":"bcode.claude-code.handoff/v1"});
+        "interface_id":"harness-terminal-auth/v1"});
     let first = terminal_auth_call(owner, Op::AuthPrepare, &prepare)
         .await
         .unwrap();
@@ -2520,7 +2520,7 @@ async fn assert_terminal_claim_denials(
 #[cfg(all(unix, feature = "daemon-client"))]
 async fn execute_terminal_fixture_plan(plan: Value, native: &Path) -> std::process::ExitStatus {
     terminal_probe_stage("completion:descriptor_decode");
-    let plan: bcode_ipc::harness::ManagedNativeLoginPlan = serde_json::from_value(plan).unwrap();
+    let plan: bcode_harness_models::HarnessLoginPlan = serde_json::from_value(plan).unwrap();
     plan.validate().unwrap();
     terminal_probe_stage("completion:descriptor_verify");
     let digest = verify_terminal_fixture_plan(&plan, native).await;
@@ -2575,13 +2575,13 @@ sys.exit(code if code >= 0 else 128 - code)
 
 #[cfg(all(unix, feature = "daemon-client"))]
 async fn verify_terminal_fixture_plan(
-    plan: &bcode_ipc::harness::ManagedNativeLoginPlan,
+    plan: &bcode_harness_models::HarnessLoginPlan,
     native: &Path,
 ) -> String {
     let root = std::env::current_dir().unwrap();
     terminal_probe_stage("completion:descriptor_binding");
-    assert_eq!(plan.executable, root.join("offline-claude"));
-    assert_eq!(plan.working_directory, native);
+    assert_eq!(Path::new(&plan.executable), root.join("offline-claude"));
+    assert_eq!(Path::new(&plan.working_directory), native);
     assert_eq!(
         plan.namespace.credential_namespace,
         native.to_str().unwrap()
@@ -2595,7 +2595,7 @@ async fn verify_terminal_fixture_plan(
     assert_eq!(plan.method.method_id, "native-login");
     assert!(matches!(
         plan.method.execution,
-        bcode_ipc::harness::ManagedNativeLoginExecution::ClientTerminal
+        bcode_harness_models::HarnessLoginExecution::ClientTerminal
     ));
     assert_eq!(plan.expected_version, "2.1.308");
     let digest = bcode_daemon_lifecycle::executable_sha256(&plan.executable).unwrap();

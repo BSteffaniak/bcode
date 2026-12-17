@@ -28,14 +28,8 @@ name         = "Claude Code model selection"
 
 [[services]]
 class        = "query"
-description  = "Explicit namespace-bound client-terminal plan; never launches native login in the daemon"
-interface_id = "bcode.claude-code.handoff/v1"
-name         = "Claude Code native login handoff plan"
-
-[[services]]
-class        = "query"
 description  = "Generic namespace-bound client-terminal authentication preparation; declaration is not readiness or permission"
-interface_id = "bcode.harness.terminal-auth/v1"
+interface_id = "harness-terminal-auth/v1"
 name         = "Native terminal authentication preparation"
 
 [[services]]

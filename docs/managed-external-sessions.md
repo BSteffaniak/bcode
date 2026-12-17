@@ -395,12 +395,13 @@ callback or login mutation. Sensitive URLs, codes and input never enter ordinary
 session history, model context or tool traces. Readiness status,
 refresh and remote verification are distinct operations.
 
-Plugins may explicitly declare the query service `bcode.harness.terminal-auth/v1`
-(`TERMINAL_AUTH_INTERFACE_ID`). Its `prepare_login` operation accepts the existing
-schema-one `{schema_version, request_id, instance}` request and returns
-`{schema_version, request_id, handoff}`, using the existing verified native login plan.
-The owning plugin interprets configuration; the host validates correlation, namespace,
-executable, custody and current admission before issuing the plan.
+Plugins may explicitly declare the query service `harness-terminal-auth/v1`
+(`terminal_auth_contract`, declared in `packages/harness/models/bpdl/harness.bpdl`). Its
+`prepare_login` operation takes a `harness-login-request` (`schema_version`, `request_id`,
+`instance`) and returns a `harness-login-reply` carrying the verified native login plan
+(`harness-login-plan`); failures are the call's service error. The owning plugin interprets
+configuration; the host validates correlation, namespace, executable, custody and current
+admission before issuing the plan.
 
 `ManagedSessionCommandHandle::terminal_auth_interface()` returns `Option<String>`
 from the enabled service metadata for the canonically bound plugin only. Exactly one
@@ -409,8 +410,7 @@ matching declaration is required; duplicates fail closed and absent declarations
 programs. Callers must explicitly yield terminal ownership and obtain consent before
 `ManagedSessionAuthFlow::terminal_handoff(interface_id)`. Reaping the exact child and
 host reinspection remain mandatory; successful exit is not authentication readiness.
-Claude additionally retains `bcode.claude-code.handoff/v1` for existing explicit clients;
-generic discovery never derives or falls back to a vendor-specific interface.
+Discovery never derives or falls back to a vendor-specific interface.
 
 Claude configuration selection consistently scopes status, login, execution and
 resume through the same native configuration directory. Native login handoff belongs
@@ -623,7 +623,7 @@ cargo test -p bcode_antigravity_harness_plugin --test native_subscription -- --i
 ```
 
 Antigravity speaks ACP over stdio (`agy acp --stdio --disable-telemetry`), uses native Google OAuth
-via `agy acp --login` (`bcode.harness.terminal-auth/v1`), discovers models via `agy models`, and
+via `agy acp --login` (`harness-terminal-auth/v1`), discovers models via `agy models`, and
 completes foreground turns at `SubmissionTerminal`. Losing the native process reports a
 completeness gap without inventing a terminal outcome. See
 `plugins/antigravity-harness-plugin/README.md`.

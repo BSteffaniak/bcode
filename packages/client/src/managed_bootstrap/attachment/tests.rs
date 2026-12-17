@@ -37,12 +37,13 @@ fn terminal_auth_discovery_requires_unique_exact_bound_plugin_declaration() {
             name: None,
             description: None,
         };
-    let generic = bcode_harness_models::TERMINAL_AUTH_INTERFACE_ID;
+    let generic = bcode_harness_models::terminal_auth_contract::INTERFACE_ID;
+    let generic = generic.as_str();
     assert_eq!(select_terminal_auth_interface("owner", &[]).unwrap(), None);
     let unrelated = [
         service("foreign", generic),
         service("owner", "vendor.handoff/v1"),
-        service("owner", "bcode.harness.terminal-auth/v2"),
+        service("owner", "harness-terminal-auth/v2"),
     ];
     assert_eq!(
         select_terminal_auth_interface("owner", &unrelated).unwrap(),

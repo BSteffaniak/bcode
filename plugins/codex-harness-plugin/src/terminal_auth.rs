@@ -1,30 +1,27 @@
-//! Optional `bcode.harness.terminal-auth/v1` preparation: a namespace-bound plan for the
+//! Optional `harness-terminal-auth/v1` preparation: a namespace-bound plan for the
 //! client to run `codex login` in its own terminal. Nothing is launched in the daemon, and a
 //! prepared plan is neither readiness nor permission; the host reinspects status afterwards.
 use crate::config::Config;
 use crate::transport::CodexError;
 use crate::{AUTH_PROVIDER_ID, PLUGIN_ID};
-use bcode_harness_models::{HarnessAuthCustody, HarnessInstance, MAX_HARNESS_ID_BYTES};
+use bcode_harness_models::terminal_auth_contract::client::{
+    PrepareLoginEndpoint, PrepareLoginRequest,
+};
+use bcode_harness_models::{
+    HARNESS_SCHEMA_VERSION, HarnessAuthCustody, HarnessInstance, HarnessLoginExecution,
+    HarnessLoginMethod, HarnessLoginPlan, HarnessLoginReply, HarnessNativeLoginState,
+    HarnessSupportLevel, MAX_HARNESS_ID_BYTES,
+};
 use bcode_plugin_sdk::prelude::{NativeServiceContext, ServiceResponse};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
+use bcode_provider_auth_models::managed::{AuthCustodyMode, AuthNamespace};
 use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Auth method id for the client-terminal native login.
 pub const NATIVE_LOGIN_METHOD: &str = "native-login";
-/// Service operation name shared by every terminal-auth producer.
-const PREPARE_LOGIN_OPERATION: &str = "prepare_login";
 /// Environment the client terminal may pass to native login; never credentials.
 const ALLOWED_ENVIRONMENT: [&str; 7] = ["HOME", "USER", "PATH", "TMPDIR", "LANG", "LC_ALL", "TERM"];
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrepareLoginRequest {
-    schema_version: u16,
-    request_id: String,
-    instance: HarnessInstance,
-}
 
 /// Build the client-terminal login plan for an exact native-custody instance.
 ///
@@ -35,7 +32,7 @@ pub fn login_plan(
     instance: &HarnessInstance,
     expected_version: &str,
     environment: impl IntoIterator<Item = (String, String)>,
-) -> Result<Value, CodexError> {
+) -> Result<HarnessLoginPlan, CodexError> {
     instance.validate().map_err(|_| CodexError::Configuration)?;
     if instance.plugin_id != PLUGIN_ID
         || instance.auth.provider_id != AUTH_PROVIDER_ID
@@ -58,35 +55,53 @@ pub fn login_plan(
         })
         .collect();
     env.insert("CODEX_HOME".into(), instance.config_namespace.clone());
-    Ok(json!({
-        "schema_version": 1,
-        "namespace": {"plugin_id": PLUGIN_ID, "credential_namespace": instance.auth.credential_namespace},
-        "method": {"method_id": NATIVE_LOGIN_METHOD, "support": "supported", "custody": "native_managed",
-            "execution": "client_terminal", "native_inactivity": "unknown"},
-        "executable": instance.executable,
-        "expected_version": expected_version,
-        "working_directory": instance.config_namespace,
-        "arguments": ["login"],
-        "environment": env,
-    }))
+    Ok(client_terminal_plan(
+        instance,
+        expected_version,
+        vec!["login".into()],
+        env,
+    ))
+}
+
+/// A client-terminal plan running `arguments` in the instance's exact namespace.
+fn client_terminal_plan(
+    instance: &HarnessInstance,
+    expected_version: &str,
+    arguments: Vec<String>,
+    environment: BTreeMap<String, String>,
+) -> HarnessLoginPlan {
+    HarnessLoginPlan {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        namespace: AuthNamespace {
+            plugin_id: PLUGIN_ID.into(),
+            credential_namespace: instance.auth.credential_namespace.clone(),
+        },
+        method: HarnessLoginMethod {
+            method_id: NATIVE_LOGIN_METHOD.into(),
+            support: HarnessSupportLevel::Supported,
+            custody: AuthCustodyMode::NativeManaged,
+            execution: HarnessLoginExecution::ClientTerminal,
+            native_inactivity: HarnessNativeLoginState::Unknown,
+        },
+        executable: instance.executable.clone(),
+        expected_version: expected_version.to_owned(),
+        working_directory: instance.config_namespace.clone(),
+        arguments,
+        environment,
+    }
 }
 
 /// Serve `prepare_login` for the generic terminal-auth interface.
 pub fn prepare_login_service(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.operation != PREPARE_LOGIN_OPERATION
-        || context.request.payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES
-    {
-        return ServiceResponse::error("invalid_request", "Unsupported or oversized login request");
+    if context.request.payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
+        return ServiceResponse::error("invalid_request", "Oversized login request");
     }
-    let Ok(request) = context.request.payload_json::<PrepareLoginRequest>() else {
-        return ServiceResponse::error("invalid_request", "Invalid login preparation request");
-    };
-    if request.schema_version != 1
-        || request.request_id.is_empty()
-        || request.request_id.len() > MAX_HARNESS_ID_BYTES
-        || request.request_id.trim() != request.request_id
-        || request.request_id.chars().any(char::is_control)
-    {
+    let PrepareLoginRequest { request } =
+        match decode_endpoint_request::<PrepareLoginEndpoint>(&context.request) {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
+    if request.validate().is_err() {
         return ServiceResponse::error("invalid_request", "Invalid login request identity");
     }
     let plan = Config::from_context(context)
@@ -112,16 +127,17 @@ pub fn prepare_login_service(context: &NativeServiceContext) -> ServiceResponse 
                 }),
             )
         });
-    let Ok(handoff) = plan else {
+    let Ok(plan) = plan else {
         return ServiceResponse::error(
             "policy",
             "Native login selection unsupported or mismatched",
         );
     };
-    ServiceResponse::json(&json!({
-        "schema_version": 1, "request_id": request.request_id, "handoff": handoff,
-    }))
-    .unwrap_or_else(|_| ServiceResponse::error("invalid_response", "Login plan encoding failed"))
+    endpoint_response::<PrepareLoginEndpoint>(&HarnessLoginReply {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: request.request_id,
+        plan,
+    })
 }
 
 #[cfg(test)]
@@ -155,15 +171,13 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(plan["arguments"], json!(["login"]));
-        assert_eq!(plan["environment"]["CODEX_HOME"], "/home/user/.codex");
-        assert_eq!(plan["environment"]["HOME"], "/home/user");
-        assert!(plan["environment"].get("OPENAI_API_KEY").is_none());
-        assert_eq!(plan["method"]["execution"], "client_terminal");
-        assert_eq!(
-            plan["namespace"]["credential_namespace"],
-            "/home/user/.codex"
-        );
+        plan.validate().unwrap();
+        assert_eq!(plan.arguments, ["login"]);
+        assert_eq!(plan.environment["CODEX_HOME"], "/home/user/.codex");
+        assert_eq!(plan.environment["HOME"], "/home/user");
+        assert!(!plan.environment.contains_key("OPENAI_API_KEY"));
+        assert_eq!(plan.method.execution, HarnessLoginExecution::ClientTerminal);
+        assert_eq!(plan.namespace.credential_namespace, "/home/user/.codex");
         assert_eq!(
             login_plan(&instance(HarnessAuthCustody::VaultManaged), "0.164.0", []),
             Err(CodexError::Configuration)

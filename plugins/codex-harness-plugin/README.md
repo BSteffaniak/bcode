@@ -17,7 +17,7 @@ contract, not a model provider. Verified against the installed Codex CLI `0.164.
     `prepare_candidate`);
   * `harness-models/v1` — native `model/list` discovery and exact selected open;
   * `harness-recovery/v1` — exact resume preflight and physical release evidence;
-  * `bcode.harness.terminal-auth/v1` — client-terminal `codex login` preparation;
+  * `harness-terminal-auth/v1` — client-terminal `codex login` preparation;
   * `harness-tool-queue/v1` — host-issued ordinary-tool queue for bridged Bcode tools
     advertised via `thread/start` `dynamicTools` and executed on `item/tool/call` (ephemeral
     inspection/auth threads remain `no_mcp`-isolated with no bridged tools). `[managed_tools]`
@@ -154,7 +154,7 @@ needs no OpenAI login. Scoped vault-key delivery requires effective
 `cli_auth_credentials_store=ephemeral` and explicit uncustomized OpenAI provider selection.
 Local readiness never means remote verification.
 
-The plugin declares `bcode.harness.terminal-auth/v1`: `prepare_login` returns a client-terminal
+The plugin declares `harness-terminal-auth/v1`: `prepare_login` returns a client-terminal
 plan running `<executable> login` with `CODEX_HOME` set to the instance namespace and only
 non-secret environment (`HOME`, `USER`, `PATH`, `TMPDIR`, `LANG`, `LC_ALL`, `TERM`). The
 matching `native-login` auth method only reinspects readiness on begin/continue (a fresh

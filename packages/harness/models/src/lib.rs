@@ -22,6 +22,7 @@ pub use delegation::*;
 mod model_selection;
 pub use model_selection::*;
 mod service;
+mod terminal_auth;
 mod tool_invocation;
 mod tool_queue;
 pub use lifecycle::*;
@@ -85,20 +86,18 @@ pub use bpdl::harness_recovery::{
     HarnessRecoveryRequest, HarnessRecoveryRequestKind, HarnessRecoveryResponse,
     HarnessRecoveryResponseKind,
 };
+/// Interface identity, operations and endpoints of `harness-terminal-auth/v1`.
+pub use bpdl::harness_terminal_auth as terminal_auth_contract;
+pub use bpdl::harness_terminal_auth::{
+    HarnessLoginExecution, HarnessLoginMethod, HarnessLoginPlan, HarnessLoginReply,
+    HarnessLoginRequest,
+};
 /// Interface identity, operations and endpoints of `harness-tool-queue/v1`.
 pub use bpdl::harness_tool_queue as tool_queue_contract;
 pub use bpdl::harness_tool_queue::{
     ManagedToolOperation, ManagedToolOutcome, ManagedToolQueueRequest, ManagedToolQueueResponse,
     ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
 };
-
-/// Optional plugin-declared native terminal authentication preparation service.
-///
-/// `prepare_login` accepts the existing schema-one request identity and selected instance,
-/// and returns its correlated namespace-bound verified native login plan. Declaration alone
-/// establishes neither readiness nor permission. Execution uses the managed auth caller's
-/// prepare/handoff/reaped/reinspection lifecycle, never generic UI service invocation.
-pub const TERMINAL_AUTH_INTERFACE_ID: &str = "bcode.harness.terminal-auth/v1";
 
 /// Current envelope schema; other versions are rejected, not coerced.
 /// Vendor observation namespace for generic native context events.

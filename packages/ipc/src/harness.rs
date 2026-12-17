@@ -847,92 +847,6 @@ pub struct ManagedSessionHandoffRequest {
     pub interface_id: String,
 }
 
-/// Supported non-launching native login preparation method.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManagedNativeLoginMethod {
-    pub method_id: String,
-    pub support: bcode_harness_models::HarnessSupportLevel,
-    pub custody: bcode_provider_auth_models::managed::AuthCustodyMode,
-    pub execution: ManagedNativeLoginExecution,
-    pub native_inactivity: ManagedNativeLoginInactivity,
-}
-
-/// Explicit client-owned launch surface.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ManagedNativeLoginExecution {
-    ClientTerminal,
-}
-
-/// Native activity evidence, independent of preparation permission.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ManagedNativeLoginInactivity {
-    Inactive,
-    Active,
-    Unknown,
-}
-
-/// Native terminal execution plan returned by the admitted plugin extension. No shell is used.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManagedNativeLoginPlan {
-    pub schema_version: u16,
-    pub namespace: bcode_provider_auth_models::managed::AuthNamespace,
-    pub method: ManagedNativeLoginMethod,
-    pub executable: std::path::PathBuf,
-    pub expected_version: String,
-    pub working_directory: std::path::PathBuf,
-    pub arguments: Vec<String>,
-    pub environment: std::collections::BTreeMap<String, String>,
-}
-impl ManagedNativeLoginPlan {
-    /// Check bounded direct-execution shape; host admission must additionally bind namespace.
-    /// # Errors
-    /// Rejects unsupported versions, relative paths, invalid environment and excessive data.
-    pub fn validate(&self) -> Result<(), &'static str> {
-        if self.schema_version != 1
-            || self.method.method_id.is_empty()
-            || self.method.method_id.len() > bcode_harness_models::MAX_HARNESS_ID_BYTES
-            || self.method.method_id.trim() != self.method.method_id
-            || self.method.method_id.chars().any(char::is_control)
-            || self.method.support != bcode_harness_models::HarnessSupportLevel::Supported
-            || self.method.custody
-                != bcode_provider_auth_models::managed::AuthCustodyMode::NativeManaged
-            || matches!(
-                self.method.native_inactivity,
-                ManagedNativeLoginInactivity::Active
-            )
-            || !self.namespace.is_valid()
-            || !self.executable.is_absolute()
-            || !self.working_directory.is_absolute()
-            || self.expected_version.is_empty()
-            || self.expected_version.len() > 256
-            || self.expected_version.chars().any(char::is_control)
-            || self.arguments.is_empty()
-            || self.arguments.len() > 32
-            || self.environment.len() > 32
-            || self
-                .arguments
-                .iter()
-                .any(|arg| arg.len() > 4096 || arg.chars().any(char::is_control))
-            || self.environment.iter().any(|(key, value)| {
-                key.is_empty()
-                    || key.len() > 128
-                    || !key
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                    || value.len() > 16384
-                    || value.contains('\0')
-            })
-        {
-            return Err("invalid native login plan");
-        }
-        Ok(())
-    }
-}
-
 /// Redacted debug output also applies to sensitive authentication responses.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedSessionResponse {
@@ -1102,45 +1016,6 @@ mod tests {
         assert!(
             matches!(decoded.kind, HarnessServiceResponseKind::Prepared { response: value } if value == prepared)
         );
-    }
-
-    #[test]
-    fn native_login_plan_is_explicit_bounded_and_never_a_shell_string() {
-        let mut plan = ManagedNativeLoginPlan {
-            schema_version: 1,
-            namespace: bcode_provider_auth_models::managed::AuthNamespace {
-                plugin_id: "native".into(),
-                credential_namespace: "/isolated/config".into(),
-            },
-            method: ManagedNativeLoginMethod {
-                method_id: "native-login".into(),
-                support: bcode_harness_models::HarnessSupportLevel::Supported,
-                custody: bcode_provider_auth_models::managed::AuthCustodyMode::NativeManaged,
-                execution: ManagedNativeLoginExecution::ClientTerminal,
-                native_inactivity: ManagedNativeLoginInactivity::Unknown,
-            },
-            executable: "/explicit/native".into(),
-            expected_version: "1.2.3".into(),
-            working_directory: "/isolated/workspace".into(),
-            arguments: vec!["auth".into(), "login".into()],
-            environment: std::collections::BTreeMap::from([(
-                "NATIVE_CONFIG_DIR".into(),
-                "/isolated/config".into(),
-            )]),
-        };
-        assert!(plan.validate().is_ok());
-        plan.method.native_inactivity = ManagedNativeLoginInactivity::Active;
-        assert!(plan.validate().is_err());
-        plan.method.native_inactivity = ManagedNativeLoginInactivity::Unknown;
-        plan.method.support = bcode_harness_models::HarnessSupportLevel::Unsupported;
-        assert!(plan.validate().is_err());
-        plan.method.support = bcode_harness_models::HarnessSupportLevel::Supported;
-        plan.executable = "native".into();
-        assert!(plan.validate().is_err());
-        plan.executable = "/explicit/native".into();
-        plan.environment
-            .insert("INVALID=KEY".into(), "value".into());
-        assert!(plan.validate().is_err());
     }
 
     #[test]

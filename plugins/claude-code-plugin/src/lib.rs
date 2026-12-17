@@ -18,11 +18,7 @@ mod recovery;
 mod retention;
 mod tool_bridge;
 pub use attribution::RetainedAttribution;
-pub use auth::{
-    NATIVE_HANDOFF_INTERFACE_ID, NATIVE_HANDOFF_OPERATION, NativeLoginExecution,
-    NativeLoginHandoffData, NativeLoginHandoffRequest, NativeLoginHandoffResponse,
-    NativeLoginInactivity, NativeLoginMethodEvidence, native_login_handoff_data,
-};
+pub use auth::native_login_handoff_data;
 #[cfg(test)]
 mod tests;
 
@@ -685,10 +681,8 @@ impl PluginState {
             return self.tool_queue_service(context);
         }
         if context.plugin_id == PLUGIN_ID
-            && matches!(
-                context.request.interface_id.as_str(),
-                NATIVE_HANDOFF_INTERFACE_ID | bcode_harness_models::TERMINAL_AUTH_INTERFACE_ID
-            )
+            && context.request.interface_id
+                == bcode_harness_models::terminal_auth_contract::INTERFACE_ID.as_str()
         {
             return prepare_handoff(context);
         }
@@ -2009,24 +2003,18 @@ fn open_response(target: &HarnessSessionTarget) -> HarnessServiceResponseKind {
     }
 }
 fn prepare_handoff(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.operation != NATIVE_HANDOFF_OPERATION
-        || context.request.payload.len() > MAX_HARNESS_WIRE_BYTES
-    {
-        return ServiceResponse::error(
-            "invalid_request",
-            "Unsupported or oversized handoff request",
-        );
-    }
-    let Ok(request) = context.request.payload_json::<NativeLoginHandoffRequest>() else {
-        return ServiceResponse::error("invalid_request", "Invalid handoff request");
+    use bcode_harness_models::terminal_auth_contract::client::{
+        PrepareLoginEndpoint, PrepareLoginRequest,
     };
-    if request.schema_version != 1
-        || request.instance.validate().is_err()
-        || request.request_id.is_empty()
-        || request.request_id.len() > MAX_HARNESS_ID_BYTES
-        || request.request_id.trim() != request.request_id
-        || request.request_id.chars().any(char::is_control)
-    {
+    if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
+        return ServiceResponse::error("invalid_request", "Oversized handoff request");
+    }
+    let PrepareLoginRequest { request } =
+        match bcode_plugin_sdk::decode_endpoint_request::<PrepareLoginEndpoint>(&context.request) {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
+    if request.validate().is_err() {
         return ServiceResponse::error("invalid_request", "Invalid handoff identity or version");
     }
     let Ok(config) = context.config::<Config>() else {
@@ -2038,21 +2026,19 @@ fn prepare_handoff(context: &NativeServiceContext) -> ServiceResponse {
     let result = selected
         .options(&request.instance, selected.config_directory.clone(), None)
         .and_then(|options| native_login_handoff_data(&request.instance, &options));
-    let Ok(handoff) = result else {
+    let Ok(plan) = result else {
         return ServiceResponse::error(
             "policy",
             "Native handoff selection unsupported or mismatched",
         );
     };
-    let response = NativeLoginHandoffResponse {
-        schema_version: 1,
-        request_id: request.request_id,
-        handoff,
-    };
-    match serde_json::to_vec(&response) {
-        Ok(payload) if payload.len() <= MAX_HARNESS_WIRE_BYTES => ServiceResponse::ok(payload),
-        _ => ServiceResponse::error("bounds_exceeded", "Native handoff plan exceeds wire bounds"),
-    }
+    bcode_plugin_sdk::endpoint_response::<PrepareLoginEndpoint>(
+        &bcode_harness_models::HarnessLoginReply {
+            schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+            request_id: request.request_id,
+            plan,
+        },
+    )
 }
 
 /// Native-account readiness of an instance with a connected live process.

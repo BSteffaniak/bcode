@@ -1548,6 +1548,7 @@ dependencies = [
  "bcode_daemon_lifecycle",
  "bcode_eval",
  "bcode_fake_provider_plugin",
+ "bcode_harness_models",
  "bcode_hello_plugin",
  "bcode_ipc",
  "bcode_metrics",

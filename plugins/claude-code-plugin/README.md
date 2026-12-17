@@ -117,10 +117,9 @@ interrupts and tool-queue drains are never queued behind it.
   Host must persist Prepared before submission and confirmation before target
   promotion. End-to-end create/resume behavior remains unvalidated.
 * Public `native_login_handoff_data(instance, options)` returns a versioned,
-  namespace-bound direct-execution plan. Manifest-declared plugin extension
-  `bcode.claude-code.handoff/v1`, operation `prepare_login`, accepts
-  `NativeLoginHandoffRequest` and returns `NativeLoginHandoffResponse` without
-  starting a runtime or process. Lane 11 must route this plan to a user-authorized
+  namespace-bound direct-execution plan (`HarnessLoginPlan`). The plugin serves it
+  through `harness-terminal-auth/v1`, operation `prepare_login`, without starting a
+  runtime or process. Lane 11 must route this plan to a user-authorized
   client terminal, verify exact version, clear ambient environment and use the
   plan's complete allowlisted environment, then reinspect native status.
   The shared `NativeHandoff` interaction still carries only a request ID; this

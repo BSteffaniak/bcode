@@ -1,8 +1,9 @@
 //! Explicit native terminal login lifecycle on the existing sealed auth caller connection.
 use super::{ManagedSessionAuthFlow, invalid};
 use crate::ClientError;
+use bcode_harness_models::HarnessLoginPlan;
 use bcode_ipc::harness::{
-    ManagedNativeLoginPlan, ManagedSessionHandoffRequest, ManagedSessionOperation as Op,
+    ManagedSessionHandoffRequest, ManagedSessionOperation as Op,
     ManagedSessionPrepareHandoffRequest,
 };
 use bcode_provider_auth_models::managed::{
@@ -90,7 +91,7 @@ impl ManagedSessionAuthFlow {
     async fn prepare_terminal(
         &mut self,
         interface_id: String,
-    ) -> Result<(ManagedSessionHandoffRequest, ManagedNativeLoginPlan), ClientError> {
+    ) -> Result<(ManagedSessionHandoffRequest, HarnessLoginPlan), ClientError> {
         if interface_id.is_empty()
             || interface_id.len() > 256
             || interface_id.chars().any(char::is_control)
@@ -137,7 +138,7 @@ impl ManagedSessionAuthFlow {
         }
         self.revision = Some(revision);
         selection.interaction_id = interaction.request_id().to_owned();
-        let plan: ManagedNativeLoginPlan = self
+        let plan: HarnessLoginPlan = self
             .exchange(
                 Op::AuthHandoff,
                 serde_json::to_string(&selection).map_err(|_| invalid())?,
@@ -170,7 +171,7 @@ fn require_acknowledged(value: &serde_json::Value) -> Result<(), ClientError> {
     Ok(())
 }
 
-async fn verify_executable(plan: &ManagedNativeLoginPlan) -> Result<(), ClientError> {
+async fn verify_executable(plan: &HarnessLoginPlan) -> Result<(), ClientError> {
     use tokio::io::AsyncReadExt as _;
     let mut child = tokio::process::Command::new(&plan.executable)
         .arg("--version")

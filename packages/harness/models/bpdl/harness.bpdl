@@ -1043,3 +1043,75 @@ interface harness-tool-queue {
     /// Revoke the binding.
     command revoke(request: managed-tool-queue-request) -> managed-tool-queue-response;
 }
+
+/// Optional native terminal login preparation: a namespace-bound plan for the
+/// client to run the native login in its own terminal. Nothing is launched in
+/// the daemon, and neither declaration nor a prepared plan establishes
+/// readiness or permission; the host reinspects auth status afterwards.
+@capability(HARNESS)
+@interface-version(1)
+interface harness-terminal-auth {
+    /// Host-admitted preparation for the selected instance's exact namespace.
+    @strict
+    record harness-login-request {
+        schema_version: u16,
+        /// Correlation identity, never execution authorization.
+        request_id: string,
+        /// Must match an enabled resolved plugin instance exactly.
+        instance: harness.harness-instance,
+    }
+
+    /// Execution surface of a native login. Daemon stdio is never supported.
+    enum harness-login-execution {
+        /// An explicitly authorized client terminal owns the native child and its reap.
+        client_terminal,
+    }
+
+    /// Plugin-selected method evidence for the exact executable and namespace:
+    /// capability evidence, never a bearer grant or proof of login inactivity.
+    @strict
+    record harness-login-method {
+        /// Fixed method accepted by the plugin; never selected by client input.
+        method_id: string,
+        /// Support for terminal delivery only, not daemon-native login recovery.
+        support: harness.harness-support-level,
+        /// The native CLI keeps its credentials; no host vault enrollment.
+        custody: auth.auth-custody-mode,
+        execution: harness-login-execution,
+        /// Independent of credential readiness.
+        native_inactivity: harness.harness-native-login-state,
+    }
+
+    /// Non-secret direct-execution plan for a client-owned terminal. No shell is
+    /// used: consumers verify the executable's version first, run the arguments
+    /// directly with exactly this environment, and reinspect auth status after exit.
+    @strict
+    record harness-login-plan {
+        schema_version: u16,
+        /// Bound native credential namespace; not an account token.
+        namespace: auth.auth-namespace,
+        method: harness-login-method,
+        /// Absolute executable, never resolved from a search path by the consumer.
+        executable: string,
+        /// Exact version the consumer verifies before launching.
+        expected_version: string,
+        /// Absolute working directory of the client terminal process.
+        working_directory: string,
+        /// Fixed arguments, never interpolated into a shell command.
+        arguments: list<string>,
+        /// Complete allowlisted environment; the ambient environment is cleared first.
+        environment: map<string, string>,
+    }
+
+    /// Correlated plan. Never enters canonical session history or model context.
+    /// Failures are the call's service error.
+    @strict
+    record harness-login-reply {
+        schema_version: u16,
+        request_id: string,
+        plan: harness-login-plan,
+    }
+
+    /// Prepare a client-terminal login plan without launching or reading credentials.
+    query prepare_login(request: harness-login-request) -> harness-login-reply;
+}

@@ -3,68 +3,42 @@
 //! This read-only auth-status extension is transient, bounded and never canonical session data.
 //! Missing evidence preserves ordinary status readability but cannot authorize a new login.
 use super::ManagedHarnessError;
-use bcode_harness_models::HarnessInstance;
+use bcode_harness_models::{HarnessInstance, HarnessLoginExecution, HarnessLoginMethod};
 use bcode_provider_auth_models::managed::{AuthReadiness, ManagedAuthStatus};
-use serde::{Deserialize, Serialize};
 
 pub use bcode_harness_models::{HarnessAuthAdmissionEvidence, HarnessNativeLoginState};
 
-/// Plugin-declared execution boundary. Terminal preparation is not native inactivity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessAuthExecution {
-    /// Begin can perform native login effects and requires positive inactivity evidence.
-    NativeProtocol,
-    /// Begin prepares only; an explicit client owns any later launch and reap.
-    ClientTerminal,
-}
-
-/// Typed method evidence from the selected plugin's bounded, namespace-bound handoff plan.
-/// Capability evidence alone never reserves a namespace or authorizes native execution.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessAuthMethodEvidence {
-    /// Exact plugin-selected method, not caller input.
-    pub method_id: String,
-    /// Only positive Supported evidence qualifies for preparation.
-    pub support: bcode_harness_models::HarnessSupportLevel,
-    /// Exact credential custody.
-    pub custody: bcode_provider_auth_models::managed::AuthCustodyMode,
-    /// Typed execution boundary, independent of plugin identity.
-    pub execution: HarnessAuthExecution,
-    /// Independent native activity observation; Unknown is never upgraded to Inactive.
-    pub native_inactivity: HarnessNativeLoginState,
-}
-
-impl HarnessAuthMethodEvidence {
-    /// Validate non-launching preparation capability. Namespace reservation, prior-issued
-    /// claims and explicit client launch/reap fencing remain mandatory dispatch checks.
-    /// # Errors
-    /// Rejects unsupported/constrained capability, daemon execution, active login or wrong custody.
-    pub fn validate_client_terminal(
-        &self,
-        instance: &HarnessInstance,
-    ) -> Result<(), ManagedHarnessError> {
-        use bcode_provider_auth_models::managed::AuthCustodyMode;
-        if self.support != bcode_harness_models::HarnessSupportLevel::Supported
-            || self.execution != HarnessAuthExecution::ClientTerminal
-            || self.custody != AuthCustodyMode::NativeManaged
-            || instance.auth.custody != self.custody
-        {
-            return Err(ManagedHarnessError::Unsupported);
-        }
-        if self.native_inactivity == HarnessNativeLoginState::Active {
-            return Err(ManagedHarnessError::Uncertain);
-        }
-        if self.method_id.trim().is_empty()
-            || self.method_id.trim() != self.method_id
-            || self.method_id.len() > bcode_harness_models::MAX_HARNESS_ID_BYTES
-            || self.method_id.chars().any(char::is_control)
-        {
-            return Err(ManagedHarnessError::Invalid);
-        }
-        Ok(())
+/// Validate a plugin's terminal login method as non-launching preparation capability.
+///
+/// Namespace reservation, prior-issued claims and explicit client launch/reap fencing remain
+/// mandatory dispatch checks.
+///
+/// # Errors
+///
+/// Rejects unsupported/constrained capability, active login or wrong custody.
+pub fn validate_client_terminal(
+    method: &HarnessLoginMethod,
+    instance: &HarnessInstance,
+) -> Result<(), ManagedHarnessError> {
+    use bcode_provider_auth_models::managed::AuthCustodyMode;
+    if method.support != bcode_harness_models::HarnessSupportLevel::Supported
+        || method.execution != HarnessLoginExecution::ClientTerminal
+        || method.custody != AuthCustodyMode::NativeManaged
+        || instance.auth.custody != method.custody
+    {
+        return Err(ManagedHarnessError::Unsupported);
     }
+    if method.native_inactivity == HarnessNativeLoginState::Active {
+        return Err(ManagedHarnessError::Uncertain);
+    }
+    if method.method_id.trim().is_empty()
+        || method.method_id.trim() != method.method_id
+        || method.method_id.len() > bcode_harness_models::MAX_HARNESS_ID_BYTES
+        || method.method_id.chars().any(char::is_control)
+    {
+        return Err(ManagedHarnessError::Invalid);
+    }
+    Ok(())
 }
 
 /// Read-only inspected status plus optional native admission evidence.
@@ -198,32 +172,29 @@ mod tests {
     fn terminal_preparation_does_not_assert_native_inactivity() {
         use bcode_provider_auth_models::managed::AuthCustodyMode;
         let (evidence, status) = fixture();
-        let mut method = HarnessAuthMethodEvidence {
+        let mut method = HarnessLoginMethod {
             method_id: evidence.method_id.clone(),
             support: bcode_harness_models::HarnessSupportLevel::Supported,
             custody: AuthCustodyMode::NativeManaged,
-            execution: HarnessAuthExecution::ClientTerminal,
+            execution: HarnessLoginExecution::ClientTerminal,
             native_inactivity: HarnessNativeLoginState::Unknown,
         };
-        assert_eq!(method.validate_client_terminal(&evidence.instance), Ok(()));
+        assert_eq!(
+            validate_client_terminal(&method, &evidence.instance),
+            Ok(())
+        );
         let mut native = evidence;
         native.native_login = HarnessNativeLoginState::Unknown;
         assert!(!native.permits_fresh_begin(&status));
-        method.execution = HarnessAuthExecution::NativeProtocol;
-        assert_eq!(
-            method.validate_client_terminal(&native.instance),
-            Err(ManagedHarnessError::Unsupported)
-        );
-        method.execution = HarnessAuthExecution::ClientTerminal;
         method.native_inactivity = HarnessNativeLoginState::Active;
         assert_eq!(
-            method.validate_client_terminal(&native.instance),
+            validate_client_terminal(&method, &native.instance),
             Err(ManagedHarnessError::Uncertain)
         );
         method.native_inactivity = HarnessNativeLoginState::Unknown;
         method.support = bcode_harness_models::HarnessSupportLevel::Constrained;
         assert_eq!(
-            method.validate_client_terminal(&native.instance),
+            validate_client_terminal(&method, &native.instance),
             Err(ManagedHarnessError::Unsupported)
         );
     }

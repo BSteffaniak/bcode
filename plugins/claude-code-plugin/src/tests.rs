@@ -1130,18 +1130,19 @@ fn oversized_or_malformed_requests_do_not_start_a_runtime() {
     }
 }
 #[test]
-fn terminal_auth_alias_preserves_legacy_preparation_validation_without_starting_runtime() {
-    for interface in [
-        NATIVE_HANDOFF_INTERFACE_ID,
-        bcode_harness_models::TERMINAL_AUTH_INTERFACE_ID,
-    ] {
-        for (operation, payload) in [
-            (NATIVE_HANDOFF_OPERATION, b"not-json".to_vec()),
+fn terminal_auth_refuses_malformed_preparation_without_starting_runtime() {
+    let interface = bcode_harness_models::terminal_auth_contract::INTERFACE_ID;
+    let operation = bcode_harness_models::terminal_auth_contract::OP_PREPARE_LOGIN;
+    let (interface, operation) = (interface.as_str(), operation.as_str());
+    {
+        for (operation, payload, code) in [
+            (operation, b"not-json".to_vec(), "invalid_request"),
             (
-                NATIVE_HANDOFF_OPERATION,
+                operation,
                 vec![b'x'; MAX_HARNESS_WIRE_BYTES + 1],
+                "invalid_request",
             ),
-            ("launch", b"{}".to_vec()),
+            ("launch", b"{}".to_vec(), "unsupported_operation"),
         ] {
             let mut plugin = PluginState::default();
             let context = NativeServiceContext {
@@ -1158,7 +1159,7 @@ fn terminal_auth_alias_preserves_legacy_preparation_validation_without_starting_
                 transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
             };
             let response = plugin.invoke_service(&context);
-            assert_eq!(response.error.unwrap().code, "invalid_request");
+            assert_eq!(response.error.unwrap().code, code);
             assert!(plugin.runtime.is_none());
             assert!(plugin.processes.is_empty());
         }
@@ -1219,18 +1220,22 @@ fn handoff_is_explicit_namespace_specific_and_nonexecuting() {
     );
     assert_eq!(
         handoff.method.execution,
-        NativeLoginExecution::ClientTerminal
+        bcode_harness_models::HarnessLoginExecution::ClientTerminal
     );
     assert_eq!(
         handoff.method.native_inactivity,
-        NativeLoginInactivity::Unknown
+        bcode_harness_models::HarnessNativeLoginState::Unknown
     );
-    let decoded: NativeLoginHandoffData =
+    let decoded: bcode_harness_models::HarnessLoginPlan =
         serde_json::from_value(serde_json::to_value(&handoff).unwrap()).unwrap();
     assert_eq!(decoded, handoff);
     assert_eq!(handoff.environment["CLAUDE_CONFIG_DIR"], "/isolated/claude");
     assert_eq!(handoff.namespace.credential_namespace, "/isolated/claude");
-    assert_eq!(handoff.executable, options.executable);
+    assert_eq!(
+        std::path::Path::new(&handoff.executable),
+        options.executable
+    );
+    assert_eq!(handoff.working_directory, "/workspace");
     // The default namespace signs in to the same credential-store entry launches read.
     let mut default_instance = instance.clone();
     default_instance.config_namespace = "/synthetic/home/.claude".into();

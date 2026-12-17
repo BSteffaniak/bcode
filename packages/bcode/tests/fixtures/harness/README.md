@@ -161,7 +161,7 @@ new terminal coverage remains unexecuted by this lane.
 `app`, `daemon-client`, and `static-bundled-claude-code-plugin`. It uses the real
 `harness auth handoff --request <file> --execute` CLI, not daemon stdio or an
 invented auth-login command. The request selects the enabled plugin's declared
-`bcode.claude-code.handoff/v1` extension. That generic extension supplies actual
+`harness-terminal-auth/v1` service. That generic service supplies actual
 `native-login`/`client_terminal` capability evidence with native inactivity still
 `unknown`; the fixture never asserts inactivity. The explicit offline executable
 reports version `2.1.308` and simulates `auth login` only in `terminal_auth` mode.
