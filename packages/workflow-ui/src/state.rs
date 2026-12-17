@@ -400,6 +400,7 @@ impl Author {
                 move_items: true,
                 connect: true,
                 flow: ConnectorFlow::LeftToRight,
+                resize: None,
             }),
             cursor: ListCursor::default(),
         }

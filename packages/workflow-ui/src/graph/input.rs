@@ -130,6 +130,8 @@ impl GraphView {
             EditResponse::Edit(
                 EditOutcome::Moving { .. }
                 | EditOutcome::Connecting { .. }
+                | EditOutcome::Resizing { .. }
+                | EditOutcome::Resized { .. }
                 | EditOutcome::Cancelled,
             ) => PlaneEvent::Redraw,
         }
