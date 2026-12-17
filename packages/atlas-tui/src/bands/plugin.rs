@@ -7,11 +7,15 @@
 //!
 //! [`NodePresentation::at_band`]: bcode_atlas_models::plugin::NodePresentation::at_band
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use bcode_atlas_models::DetailBand;
-use bcode_atlas_models::plugin::{AtlasBadge, BandPresentation};
+
+use bcode_atlas_models::plugin::{AtlasBadge, BandPresentation, NodeVisualDeclaration};
 use bcode_plugin_models::tui_visual::{
-    SerializedTuiColor, SerializedTuiModifier, SerializedTuiRow, SerializedTuiSpan,
-    SerializedTuiStyleRole,
+    PLUGIN_TUI_VISUAL_CONTEXT_VERSION, RenderTuiVisualRequest, SerializedTuiColor,
+    SerializedTuiModifier, SerializedTuiRow, SerializedTuiSpan, SerializedTuiStyleRole,
+    SerializedTuiVisualContext, TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
 };
 use bmux_tui::style::{Color, Modifier, Style};
 use bmux_tui::text::{Line, Span};
@@ -204,4 +208,43 @@ pub fn plugin_band<'a>(band: DetailBand, plugin: &PluginData<'a>, data: &BandDat
         }
     }
     rows
+}
+
+/// The `bcode.tui-visual-adapter/v1` `render` request for `node`'s rich visual.
+///
+/// It is drawn `width` cells wide by the adapter `adapter_id`: the contributing plugin's
+/// matching `[[visual_adapters]]` entry for `declaration.schema`.
+///
+/// `None` when the node carries no visual payload. The caller invokes the adapter off the
+/// render path, validates the answer and passes its rows as [`AdapterVisual::Ready`]; a
+/// missing adapter or a failed call is [`AdapterVisual::Failed`], and the band falls back to
+/// the generic presentation.
+#[must_use]
+pub fn adapter_request(
+    node: &PluginData<'_>,
+    declaration: &NodeVisualDeclaration,
+    adapter_id: &str,
+    width: u16,
+    theme: &AtlasTheme,
+) -> Option<RenderTuiVisualRequest> {
+    let payload = node.node.visual.clone()?;
+    let mut hasher = DefaultHasher::new();
+    theme.hash(&mut hasher);
+    Some(RenderTuiVisualRequest {
+        version: TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
+        adapter_id: adapter_id.to_owned(),
+        invocation_id: format!("atlas:{}/{}", node.key.plugin, node.key.key),
+        schema: declaration.schema.clone(),
+        schema_version: declaration.schema_version,
+        payload,
+        context: SerializedTuiVisualContext {
+            width,
+            diff_layout: "unified".to_owned(),
+            working_directory: None,
+            theme_fingerprint: hasher.finish(),
+            context_version: PLUGIN_TUI_VISUAL_CONTEXT_VERSION,
+            presentation: None,
+            streaming_live: None,
+        },
+    })
 }

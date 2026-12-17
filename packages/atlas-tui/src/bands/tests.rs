@@ -979,3 +979,32 @@ fn styled_badge_spans_keep_their_role_colour() {
         assert_eq!(badge.style.fg, Some(Color::Red));
     }
 }
+
+#[test]
+fn the_adapter_request_carries_the_node_visual_and_the_declared_schema() {
+    let node = plugin_node();
+    let key = node.node_key("worktree");
+    let declaration = bcode_atlas_models::plugin::NodeVisualDeclaration {
+        schema: "worktree.graph".to_owned(),
+        schema_version: 2,
+    };
+    let plugin = |node| PluginData {
+        key: &key,
+        node,
+        adapter: AdapterVisual::Pending,
+    };
+    assert!(
+        super::plugin::adapter_request(&plugin(&node), &declaration, "graph", 40, theme())
+            .is_none()
+    );
+    let mut node = plugin_node();
+    node.visual = Some(json!({ "commits": 3 }));
+    let request =
+        super::plugin::adapter_request(&plugin(&node), &declaration, "graph", 40, theme())
+            .expect("request");
+    assert_eq!(request.schema, "worktree.graph");
+    assert_eq!(request.schema_version, 2);
+    assert_eq!(request.adapter_id, "graph");
+    assert_eq!(request.payload, json!({ "commits": 3 }));
+    assert_eq!(request.context.width, 40);
+}
