@@ -444,6 +444,7 @@ fn control_defaults<'a>(scope: &str, id: &str, defaults: Vec<&'a str>) -> Option
                 | "setup_auth"
                 | "setup_auth_terminal"
                 | "model_switcher"
+                | "monitor"
                 | "command_palette"
                 | "working_directory"
                 | "worktree_create"
@@ -711,6 +712,30 @@ fn register_monitor_keys(
             "monitor",
             "tui.monitor.filter",
             "Cycle monitor filter",
+            vec!["c"],
+        ),
+        (
+            "monitor",
+            "tui.monitor.expand",
+            "Toggle expanded monitor",
+            vec!["e"],
+        ),
+        (
+            "monitor",
+            "tui.monitor.peek",
+            "Preview selected session",
+            vec!["space"],
+        ),
+        (
+            "monitor",
+            "tui.monitor.review",
+            "Review selected request",
+            vec!["a"],
+        ),
+        (
+            "monitor",
+            "tui.monitor.followUp",
+            "Follow up on selected session",
             vec!["f"],
         ),
         (
@@ -788,8 +813,26 @@ fn register_monitor_actions(
         (
             "chat",
             "tui.monitor.toggle",
-            "Toggle child monitor",
+            "Toggle session quick switcher",
             vec!["ctrl+g"],
+        ),
+        (
+            "chat",
+            "tui.monitor.toggleSidebar",
+            "Toggle passive sidebar",
+            vec!["ctrl+shift+g"],
+        ),
+        (
+            "chat",
+            "tui.monitor.focusSidebar",
+            "Focus session sidebar",
+            vec!["alt+g"],
+        ),
+        (
+            "chat",
+            "tui.session.previous",
+            "Open previous session",
+            vec!["alt+o"],
         ),
         (
             "chat",
@@ -1772,6 +1815,30 @@ mod tests {
 
     fn default_keymap() -> BmuxKeyMap {
         BmuxKeyMap::from_config(&TuiConfig::default())
+    }
+
+    #[test]
+    fn workspace_bindings_preserve_editor_and_picker_shortcuts() {
+        let keymap = default_keymap();
+        for (scope, key, action) in [
+            ("chat", "ctrl+g", "tui.monitor.toggle"),
+            ("chat", "ctrl+shift+g", "tui.monitor.toggleSidebar"),
+            ("chat", "alt+g", "tui.monitor.focusSidebar"),
+            ("chat", "alt+o", "tui.session.previous"),
+            ("chat", "alt+backspace", "tui.editor.deleteWordBackward"),
+            ("session_search", "alt+g", "tui.search.migrate"),
+            ("monitor", "e", "tui.monitor.expand"),
+            ("monitor", "space", "tui.monitor.peek"),
+            ("monitor", "a", "tui.monitor.review"),
+            ("monitor", "f", "tui.monitor.followUp"),
+            ("monitor", "c", "tui.monitor.filter"),
+        ] {
+            assert_eq!(
+                keymap.action(scope, parse_key_stroke(key).unwrap()),
+                Some(action),
+                "{scope}: {key}"
+            );
+        }
     }
 
     #[test]

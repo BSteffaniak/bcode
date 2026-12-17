@@ -394,6 +394,13 @@ enum FocusedInputOwner {
     InteractiveSurface,
 }
 
+enum WorkspaceShortcut {
+    QuickSwitcher,
+    ToggleSidebar,
+    FocusSidebar,
+    PreviousSession,
+}
+
 impl BcodeRuntimeModel {
     /// Request the selected monitor row's latest output without opening it.
     pub(crate) fn peek_workspace_session(&mut self) {
@@ -1835,10 +1842,25 @@ impl BcodeRuntimeModel {
         self.chat.app.monitor_set_filter(query);
     }
 
+    fn workspace_shortcut(&self, stroke: bmux_keyboard::KeyStroke) -> Option<WorkspaceShortcut> {
+        match self.settings.keymap().action("chat", stroke)? {
+            "tui.monitor.toggle" => Some(WorkspaceShortcut::QuickSwitcher),
+            "tui.monitor.toggleSidebar" => Some(WorkspaceShortcut::ToggleSidebar),
+            "tui.monitor.focusSidebar" => Some(WorkspaceShortcut::FocusSidebar),
+            "tui.session.previous" => Some(WorkspaceShortcut::PreviousSession),
+            _ => None,
+        }
+    }
+
+    fn leave_workspace(&mut self) {
+        self.chat.app.clear_workspace_preview();
+        self.chat.app.release_child_panel_focus();
+    }
+
     fn monitor_search_key(&mut self, stroke: bmux_keyboard::KeyStroke) {
         use bmux_keyboard::KeyCode;
         match self.settings.keymap().action("monitor", stroke) {
-            Some("tui.control.cancel") => self.chat.app.release_child_panel_focus(),
+            Some("tui.control.cancel") => self.leave_workspace(),
             Some("tui.control.submit") => self.chat.app.monitor_set_searching(false),
             Some("tui.monitor.backspace") => {
                 let mut query = self.chat.app.monitor_filter().to_owned();
@@ -2335,9 +2357,25 @@ impl BcodeRuntimeModel {
                     return super::invalidation::UiInvalidation::Structural;
                 }
                 if !self.loop_state.modal_foreground()
-                    && self.settings.keymap().action("chat", stroke) == Some("tui.monitor.toggle")
+                    && let Some(shortcut) = self.workspace_shortcut(stroke)
                 {
-                    self.chat.app.toggle_child_panel();
+                    match shortcut {
+                        WorkspaceShortcut::QuickSwitcher => self.chat.app.toggle_child_panel(),
+                        WorkspaceShortcut::ToggleSidebar => self.chat.app.toggle_sidebar(),
+                        WorkspaceShortcut::FocusSidebar => self.chat.app.focus_sidebar(),
+                        WorkspaceShortcut::PreviousSession => {
+                            if let Some(session_id) = self.chat.app.previous_session_id() {
+                                super::session_flow::start_switch_session(
+                                    &mut self.chat,
+                                    session_id,
+                                    super::history_flow::initial_transcript_window_request(
+                                        self.committed_area,
+                                    ),
+                                );
+                            }
+                            return super::invalidation::UiInvalidation::Structural;
+                        }
+                    }
                     if !self.chat.app.child_panel_focused() {
                         return super::invalidation::UiInvalidation::Structural;
                     }
@@ -2367,7 +2405,14 @@ impl BcodeRuntimeModel {
                     }
                     let action = self.settings.keymap().action("monitor", stroke);
                     match action {
-                        Some("tui.monitor.pin") => self.chat.app.monitor_toggle_pin(),
+                        Some("tui.monitor.pin") => {
+                            self.chat.app.monitor_toggle_pin();
+                            self.leave_workspace();
+                        }
+                        Some("tui.monitor.expand") => self.chat.app.toggle_monitor_expanded(),
+                        Some("tui.monitor.peek") => self.peek_workspace_session(),
+                        Some("tui.monitor.review") => self.review_workspace_request(),
+                        Some("tui.monitor.followUp") => self.follow_up_workspace_session(),
                         Some("tui.monitor.search") => self.chat.app.monitor_set_searching(true),
                         Some("tui.monitor.tree") => {
                             self.chat.app.monitor_toggle_tree();
@@ -2433,7 +2478,7 @@ impl BcodeRuntimeModel {
                                 );
                             }
                         }
-                        Some("tui.control.cancel") => self.chat.app.release_child_panel_focus(),
+                        Some("tui.control.cancel") => self.leave_workspace(),
                         _ => {
                             let Some(index) = action
                                 .and_then(|id| id.strip_prefix("tui.monitor.group"))
@@ -4724,8 +4769,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                     && match &event {
                         Event::Key(stroke) => {
                             self.chat.app.child_panel_focused()
-                                || self.settings.keymap().action("chat", *stroke)
-                                    == Some("tui.monitor.toggle")
+                                || self.workspace_shortcut(*stroke).is_some()
                         }
                         Event::Paste(_) => self.chat.app.child_panel_focused(),
                         _ => false,
@@ -9437,6 +9481,8 @@ mod tests {
             "MONITOR · q composer · v pin · enter open"
         );
         model.route_terminal_event(key("v"));
+        assert!(!model.chat.app.child_panel_focused());
+        model.route_terminal_event(key("ctrl+y"));
         assert!(model.chat.app.monitor_frame().0.footer.contains("v unpin"));
         model.route_terminal_event(key("q"));
         assert_eq!(
@@ -9444,6 +9490,42 @@ mod tests {
             "COMPOSER · ctrl+y focus · click selects"
         );
         drop(model);
+    }
+
+    #[tokio::test]
+    async fn workspace_shortcuts_respect_modal_ownership_and_search_input() {
+        use bmux_tui::event::Event;
+        use bmux_tui_runtime::{Program, RuntimeEvent};
+
+        let mut config = bcode_config::TuiConfig::default();
+        config
+            .keybindings
+            .chat
+            .insert("alt+j".into(), "tui.monitor.focusSidebar".into());
+        let mut model = root_test_model_with_tui_config(&config);
+        let key = |name| {
+            RuntimeEvent::Terminal(Event::Key(bmux_keyboard::parse_key_stroke(name).unwrap()))
+        };
+        model.loop_state.open_command_palette(&mut model.chat);
+        for stroke in ["ctrl+g", "ctrl+shift+g", "alt+j", "alt+o"] {
+            model.update(key(stroke)).unwrap();
+            assert!(model.loop_state.modal_foreground());
+            assert!(!model.chat.app.child_panel_open());
+        }
+        model.update(key("escape")).unwrap();
+        model.update(key("ctrl+shift+g")).unwrap();
+        assert!(model.chat.app.child_panel_open());
+        assert!(!model.chat.app.child_panel_focused());
+        model.update(key("x")).unwrap();
+        model.update(key("alt+j")).unwrap();
+        assert!(model.chat.app.child_panel_focused());
+        for stroke in ["/", "e", "space", "a", "f", "p"] {
+            model.update(key(stroke)).unwrap();
+        }
+        assert_eq!(model.chat.app.monitor_filter(), "e afp");
+        model.update(key("escape")).unwrap();
+        assert!(!model.chat.app.child_panel_focused());
+        assert_eq!(model.chat.app.composer().text(), "x");
     }
 
     #[tokio::test]
@@ -9465,7 +9547,10 @@ mod tests {
         assert!(!model.chat.app.child_panel_open());
         assert_eq!(model.chat.app.composer().text(), "draft");
         model.chat.app.open_child_panel();
-        for ch in ['p', '/', 'p'] {
+        model.route_terminal_event(key(KeyCode::Char('p')));
+        assert!(!model.chat.app.child_panel_focused());
+        model.chat.app.open_child_panel();
+        for ch in ['/', 'p'] {
             model.route_terminal_event(key(KeyCode::Char(ch)));
         }
         let context = model.chat.app.monitor_context();

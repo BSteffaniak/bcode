@@ -727,7 +727,6 @@ async fn monitor_journey_pin_refocus_title_search_tree_and_reopen() {
     assert!(!model.chat.app.monitor_context().tree);
     key(&mut model, "p");
     assert!(model.chat.app.monitor_pinned());
-    key(&mut model, "escape");
     assert!(model.chat.app.child_panel_open());
     assert!(!model.chat.app.child_panel_focused());
     let pinned = screen(&mut model);
