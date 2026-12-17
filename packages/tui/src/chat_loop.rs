@@ -3667,12 +3667,23 @@ pub fn apply_effect_result_with_frontend(
             apply_session_open_progress(chat, &snapshot);
         }
         TuiEffectResult::SessionOpened { session_id, result } => {
-            if result.is_ok()
-                && let Some(stream) = &mut loop_state.artifact_stream
-            {
+            if chat.opening_session_id() != Some(session_id) {
+                if let Some(parent) = frontend.as_deref_mut() {
+                    parent.recovery_required();
+                }
+                if let Ok((_, task)) = *result {
+                    task.abort();
+                }
+                return;
+            }
+            let successful = result
+                .as_ref()
+                .as_ref()
+                .is_ok_and(|(attached, _)| attached.session.id == session_id);
+            if successful && let Some(stream) = &mut loop_state.artifact_stream {
                 stream.retain_session(Some(session_id));
             }
-            if let Ok((attached, _)) = result.as_ref() {
+            if successful && let Ok((attached, _)) = result.as_ref() {
                 let presentation = chat.app.plugin_presentation();
                 for event in &attached.history {
                     if let Some(stream) = &mut loop_state.artifact_stream {
@@ -3700,19 +3711,8 @@ pub fn apply_effect_result_with_frontend(
                 }
             }
             if frontend.is_some() {
-                if chat.opening_session_id() != Some(session_id) {
-                    if let Some(parent) = frontend.as_deref_mut() {
-                        parent.recovery_required();
-                    }
-                    if let Ok((_, task)) = *result {
-                        task.abort();
-                    }
-                    return;
-                }
                 session_flow::complete_switch_session_state(chat, session_id, *result);
-                if chat.attached_session_id() == Some(session_id)
-                    && let Some(parent) = frontend.as_deref_mut()
-                {
+                if successful && let Some(parent) = frontend.as_deref_mut() {
                     let follow_ups = [
                         TuiEffect::LoadSessionStatus { session_id },
                         TuiEffect::ListPermissions,
@@ -3736,7 +3736,11 @@ pub fn apply_effect_result_with_frontend(
             } else {
                 session_flow::complete_switch_session(chat, session_id, *result);
             }
-            if frontend.is_none() && chat.attached_session_id() == Some(session_id) {
+            draft_autosave.reset_for_session_change();
+            if !successful {
+                return;
+            }
+            if frontend.is_none() {
                 chat.replace_effect(TuiEffect::LoadChildActivity {
                     session_id,
                     after: None,
@@ -6105,6 +6109,12 @@ pub fn start_cancel_turn(chat: &mut ActiveChat, _loop_state: &mut ChatLoopState)
 }
 
 pub fn start_draft_save(chat: &mut ActiveChat, draft_autosave: &mut DraftAutosave) {
+    // An in-flight editor is neither a launch-directory draft nor an attached
+    // session. Completion re-arms the timer for the committed identity.
+    if chat.opening_session_id().is_some() {
+        draft_autosave.mark_save_started();
+        return;
+    }
     let Some((scope, text)) = draft_autosave.pending_save(chat) else {
         return;
     };
@@ -7107,7 +7117,7 @@ fn absorb_session_stream_update(
             absorb_bcode_event(chat, loop_state, *event)
         }
         history_flow::SessionStreamUpdate::ResyncStarted { session_id }
-            if chat.viewing_session_id() == Some(session_id) =>
+            if chat.attached_session_id() == Some(session_id) =>
         {
             if let Some(telemetry) = &mut loop_state.telemetry {
                 telemetry.add_counter("tui.session_view.resync_started_total", 1);
@@ -7121,13 +7131,13 @@ fn absorb_session_stream_update(
         history_flow::SessionStreamUpdate::Resynchronized {
             session_id,
             attached,
-        } if chat.viewing_session_id() == Some(session_id) => {
+        } if chat.attached_session_id() == Some(session_id) => {
             chat.mark_attached(session_id);
             apply_session_stream_resynchronization(chat, loop_state, &attached);
             true
         }
         history_flow::SessionStreamUpdate::ManagedOwnershipLost { session_id }
-            if chat.viewing_session_id() == Some(session_id) =>
+            if chat.attached_session_id() == Some(session_id) =>
         {
             chat.mark_stream_detached(session_id);
             chat.app.set_status(

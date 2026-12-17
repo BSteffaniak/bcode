@@ -405,11 +405,8 @@ pub fn prepare_switch_session(
     next_session_id: SessionId,
     anchor_sequence: Option<u64>,
 ) {
-    if let Some(event_task) = chat.event_task.take() {
-        event_task.abort();
-    }
-    while chat.event_receiver.try_recv().is_ok() {}
-    let draft_text = chat.app.composer().text().to_owned();
+    // Do not retire the live origin until a matching replacement succeeds.
+    let attachment = chat.app.rollback_open().unwrap_or(chat.attachment);
     chat.attachment = ChatSessionAttachment::Opening {
         session_id: next_session_id,
         anchor_sequence,
@@ -427,9 +424,7 @@ pub fn prepare_switch_session(
     chat.app
         .take_same_session_reasoning_state_from(&previous_app);
     chat.agents.refresh_app_agent_metadata(&mut chat.app);
-    if !draft_text.is_empty() {
-        chat.app.replace_composer_with(&draft_text);
-    }
+    chat.app.stage_open(previous_app, attachment);
     chat.app.set_status("Opening session…".to_owned());
 }
 
@@ -439,7 +434,10 @@ pub fn complete_switch_session(
     session_id: SessionId,
     result: Result<(AttachedSessionHistory, JoinHandle<()>), TuiError>,
 ) {
-    let matching = chat.opening_session_id() == Some(session_id);
+    let matching = chat.opening_session_id() == Some(session_id)
+        && result
+            .as_ref()
+            .is_ok_and(|(attached, _)| attached.session.id == session_id);
     complete_switch_session_state(chat, session_id, result);
     if matching && chat.attached_session_id() == Some(session_id) {
         chat.replace_effect(super::effects::TuiEffect::LoadSessionStatus { session_id });
@@ -461,12 +459,23 @@ pub fn complete_switch_session_state(
     }
     chat.opening_session_progress = None;
     let anchor_sequence = chat.attachment.opening_anchor_sequence();
+    let result = result.and_then(|(attached, task)| {
+        if attached.session.id != session_id {
+            task.abort();
+            return Err(TuiError::SessionUnavailable {
+                session_id,
+                reason: "attachment identity mismatch".to_owned(),
+            });
+        }
+        Ok((attached, task))
+    });
     match result {
         Ok((attached, next_task)) => {
-            let draft_text = chat.app.composer().text().to_owned();
-            chat.event_task = Some(next_task);
+            if let Some(previous) = chat.event_task.replace(next_task) {
+                previous.abort();
+            }
             chat.mark_attached(session_id);
-            let previous_app = std::mem::replace(
+            let mut previous_app = std::mem::replace(
                 &mut chat.app,
                 BmuxApp::new_with_history(
                     Some(session_id),
@@ -481,15 +490,12 @@ pub fn complete_switch_session_state(
             chat.app
                 .take_same_session_reasoning_state_from(&previous_app);
             chat.agents.refresh_app_agent_metadata(&mut chat.app);
-            if !draft_text.is_empty() {
-                chat.app.replace_composer_with(&draft_text);
-            } else if let Some(draft) = attached.draft {
-                chat.app.replace_composer_with(&draft);
-            }
             chat.app.apply_session_summary(&attached.session);
             chat.app.apply_usage_summary(&attached.usage_summary);
             chat.agents
                 .apply_runtime_selection(&mut chat.app, attached.runtime_selection.clone());
+            chat.app
+                .finish_open(&mut previous_app, attached.draft.as_deref());
             chat.app
                 .set_status("session writable and attached".to_owned());
             if let Some(sequence) = anchor_sequence {
@@ -503,9 +509,16 @@ pub fn complete_switch_session_state(
             }
         }
         Err(error) => {
-            // A failed open must not leave the view holding an identity it cannot serve. Returning
-            // to Draft keeps attachment state and session-scoped dispatch consistent.
-            chat.attachment = ChatSessionAttachment::Draft;
+            chat.attachment = chat
+                .app
+                .rollback_open()
+                .unwrap_or(ChatSessionAttachment::Draft);
+            // Startup may have preselected an ID without ever attaching it.
+            if chat.attachment == ChatSessionAttachment::Draft && chat.app.session_id().is_some() {
+                let failed =
+                    std::mem::replace(&mut chat.app, BmuxApp::new_with_history(None, &[], &[]));
+                chat.app.take_cross_session_state_from(&failed);
+            }
             chat.app.set_status(format!("session open failed: {error}"));
             chat.app
                 .push_ephemeral_system_plain(format!("session open failed: {error}"));
@@ -587,11 +600,13 @@ pub fn switch_to_draft_session(chat: &mut ActiveChat) {
         event_task.abort();
     }
     while chat.event_receiver.try_recv().is_ok() {}
+    let attachment = chat.app.rollback_open().unwrap_or(chat.attachment);
     chat.attachment = ChatSessionAttachment::Draft;
     chat.opening_session_progress = None;
     let current_agent_id = chat.app.current_agent_id().to_owned();
     let previous_app = std::mem::replace(&mut chat.app, BmuxApp::new_with_history(None, &[], &[]));
     chat.app.take_cross_session_state_from(&previous_app);
+    chat.app.commit_navigation(previous_app, attachment);
     chat.app.clear_pending_reasoning_effort_for_session_change();
     chat.agents
         .apply_agent_to_app(&mut chat.app, current_agent_id);

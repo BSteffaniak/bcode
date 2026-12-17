@@ -3,6 +3,7 @@
 mod monitor;
 mod workspace_strip;
 pub(crate) mod workspace_preview;
+mod workspace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -318,6 +319,7 @@ pub struct BmuxApp {
     child_panel_selected: usize,
     monitor: monitor::MonitorState,
     preview: workspace_preview::PreviewState,
+    workspace: workspace::Workspace,
     child_summaries: Vec<bcode_session_models::SessionSummary>,
     child_expanded: BTreeSet<bcode_session_view::navigation::SessionNavigationKey>,
     child_pages: BTreeMap<SessionId, bcode_session_models::SessionActivityPage>,
@@ -533,6 +535,7 @@ impl BmuxApp {
             child_panel_selected: 0,
             monitor: monitor::MonitorState::default(),
             preview: workspace_preview::PreviewState::default(),
+            workspace: workspace::Workspace::default(),
             child_summaries: Vec::new(),
             child_expanded: BTreeSet::new(),
             child_pages: BTreeMap::new(),
@@ -644,6 +647,7 @@ impl BmuxApp {
                 .clone_from(&source.managed_composer.placement);
         }
         self.apply_tui_config(source.tui_config().clone());
+        self.restore_sidebar(source.monitor_pinned(), source.sidebar_width());
         // Dispatch keeps the runtime registry across app reconstruction, including plugin bindings.
         self.set_effective_keymap(source.shared_effective_keymap());
         self.launch_permission_mode = source.launch_permission_mode;

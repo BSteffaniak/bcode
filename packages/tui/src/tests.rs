@@ -2948,7 +2948,7 @@ async fn async_session_open_preserves_typed_draft() {
 }
 
 #[tokio::test]
-async fn async_session_open_initial_state_preserves_existing_draft() {
+async fn async_session_open_isolates_existing_draft_until_rollback() {
     let (sender, receiver) = crate::history_flow::session_stream_channel();
     let session_id = SessionId::new();
     let mut chat = super::session_flow::ActiveChat {
@@ -2969,7 +2969,137 @@ async fn async_session_open_initial_state_preserves_existing_draft() {
         super::session_flow::initial_transcript_window_request(Rect::new(0, 0, 80, 24)),
     );
 
+    assert!(chat.app.composer().is_empty());
+    super::session_flow::complete_switch_session_state(
+        &mut chat,
+        session_id,
+        Err(super::TuiError::SessionUnavailable {
+            session_id,
+            reason: "failed".into(),
+        }),
+    );
+    assert_eq!(chat.app.session_id(), None);
     assert_eq!(chat.app.composer().text(), "draft before opening");
+}
+
+fn finish_workspace_open(chat: &mut crate::session_flow::ActiveChat, id: SessionId, title: &str) {
+    let mut session = session_summary(id);
+    session.name = Some(title.into());
+    session.explicit_name = Some(title.into());
+    super::session_flow::complete_switch_session_state(
+        chat,
+        id,
+        Ok((
+            AttachedSessionHistory {
+                submissions: Vec::new(),
+                session,
+                history: Vec::new(),
+                input_history: Vec::new(),
+                usage_summary: bcode_session_models::SessionUsageSummary::default(),
+                import_warnings: Vec::new(),
+                draft: Some("saved".into()),
+                runtime_selection: bcode_ipc::SessionRuntimeSelection::default(),
+                projection_window: None,
+            },
+            tokio::spawn(async {}),
+        )),
+    );
+}
+
+#[tokio::test]
+async fn workspace_restores_only_the_matching_editor_and_monitor_and_unwinds_cycles() {
+    use crate::session_flow::prepare_switch_session;
+    let a = SessionId::new();
+    let b = SessionId::new();
+    let c = SessionId::new();
+    let mut chat = attached_chat(a);
+    chat.app.apply_session_summary(&session_summary(a));
+    chat.app.restore_sidebar(true, 36);
+    chat.app.replace_composer_with("多行\n👋🏿 e\u{301}!");
+    chat.app.composer_mut().move_cursor(TextMotion::Left);
+    chat.app.extend_composer_selection(TextMotion::Left);
+    let expected = chat.app.composer().edit_state();
+    assert!(expected.selection_anchor.is_some());
+    chat.app.set_pending_agent("plan", Some("#123456".into()));
+    let generation = chat.app.set_pending_reasoning_effort("high".into());
+    chat.app.monitor_set_filter("review".into());
+    chat.app.monitor_toggle_tree();
+    prepare_switch_session(&mut chat, b, None);
+    assert!(chat.app.composer().is_empty());
+    assert_eq!(chat.app.previous_session_id(), None);
+    assert_eq!(chat.app.monitor_filter(), "");
+    finish_workspace_open(&mut chat, b, "Docs");
+    assert_eq!(chat.app.composer().text(), "saved");
+    assert_eq!(chat.app.pending_agent_id(), None);
+    assert_eq!(chat.app.pending_reasoning_effort(), None);
+    assert_eq!(chat.app.previous_session_id(), Some(a));
+    assert_eq!(
+        chat.app.workspace_breadcrumb().as_deref(),
+        Some("Opened session › Docs")
+    );
+    assert!(chat.app.monitor_pinned());
+    assert_eq!(chat.app.sidebar_width(), 36);
+    chat.app.replace_composer_with("");
+    prepare_switch_session(&mut chat, c, None);
+    chat.app.paste_composer_text("typed during attach");
+    finish_workspace_open(&mut chat, c, "Checks");
+    assert_eq!(chat.app.composer().text(), "typed during attach");
+    assert_eq!(chat.app.previous_session_id(), Some(b));
+    prepare_switch_session(&mut chat, b, None);
+    finish_workspace_open(&mut chat, b, "Docs");
+    assert!(chat.app.composer().is_empty());
+    assert_eq!(chat.app.previous_session_id(), Some(a));
+    prepare_switch_session(&mut chat, a, None);
+    finish_workspace_open(&mut chat, a, "Opened session");
+    assert_eq!(chat.app.previous_session_id(), None);
+    assert_eq!(chat.app.workspace_breadcrumb(), None);
+    assert_eq!(chat.app.composer().edit_state(), expected);
+    assert_eq!(chat.app.display_agent_id(), "plan");
+    assert_eq!(chat.app.display_agent_accent(), Some("#123456"));
+    assert_eq!(
+        chat.app.pending_reasoning_effort_generation(),
+        Some(generation)
+    );
+    assert_eq!(chat.app.monitor_filter(), "review");
+    assert!(chat.app.monitor_context().tree);
+}
+
+#[tokio::test]
+async fn superseded_and_failed_opens_preserve_origin_and_do_not_autosave_as_draft() {
+    use crate::session_flow::{complete_switch_session_state, prepare_switch_session};
+    let a = SessionId::new();
+    let b = SessionId::new();
+    let c = SessionId::new();
+    let mut chat = attached_chat(a);
+    chat.app.replace_composer_with("original");
+    chat.app.monitor_set_filter("local".into());
+    prepare_switch_session(&mut chat, b, None);
+    chat.app.paste_composer_text("only b");
+    let mut saves = crate::chat_loop::DraftAutosave::new(".".into(), String::new());
+    saves.mark_dirty_now();
+    crate::chat_loop::start_draft_save(&mut chat, &mut saves);
+    assert!(chat.pending_effects.drain_runtime().0.is_empty());
+    prepare_switch_session(&mut chat, c, None);
+    finish_workspace_open(&mut chat, b, "Late");
+    assert_eq!(chat.opening_session_id(), Some(c));
+    assert!(chat.app.composer().is_empty());
+    complete_switch_session_state(
+        &mut chat,
+        c,
+        Err(super::TuiError::SessionUnavailable {
+            session_id: c,
+            reason: "failed".into(),
+        }),
+    );
+    assert_eq!(chat.attached_session_id(), Some(a));
+    assert_eq!(chat.app.session_id(), Some(a));
+    assert_eq!(chat.app.composer().text(), "original");
+    assert_eq!(chat.app.monitor_filter(), "local");
+    assert_eq!(chat.app.previous_session_id(), None);
+    prepare_switch_session(&mut chat, a, None);
+    finish_workspace_open(&mut chat, a, "Same");
+    assert_eq!(chat.app.composer().text(), "original");
+    assert_eq!(chat.app.previous_session_id(), None);
 }
 
 #[tokio::test]
