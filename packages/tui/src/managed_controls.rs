@@ -93,6 +93,17 @@ pub const fn builtin_support(id: BuiltinCommandId) -> ManagedCommandSupport {
     }
 }
 
+/// The inbox's open command: the one plugin command a managed conversation offers, because the
+/// inbox only lists and answers pending approvals and questions (including those of Bcode tools
+/// bridged into the native agent) and starts no model or plugin work.
+#[must_use]
+pub fn managed_inbox_action() -> bcode_command::CommandAction {
+    bcode_command::CommandAction::Plugin {
+        plugin_id: bcode_inbox_plugin_models::INBOX_PLUGIN_ID.to_owned(),
+        command_id: bcode_inbox_plugin_models::INBOX_OPEN_COMMAND.to_owned(),
+    }
+}
+
 /// Classify a submitted slash command; `None` when the message is not a slash command.
 #[must_use]
 pub fn command_support(message: &str) -> Option<ManagedCommandSupport> {
@@ -100,7 +111,7 @@ pub fn command_support(message: &str) -> Option<ManagedCommandSupport> {
     if MANAGED_NATIVE_PASSTHROUGH_COMMANDS.contains(&name) {
         return Some(ManagedCommandSupport::NativePassthrough);
     }
-    if name == "auth" {
+    if name == "auth" || name == "inbox" {
         return Some(ManagedCommandSupport::Control);
     }
     Some(
@@ -119,6 +130,7 @@ pub fn is_native_passthrough(message: &str) -> bool {
 
 /// Managed-only completions for commands without a usable ordinary registry entry.
 const MANAGED_CONTROL_COMPLETIONS: &[(&str, &str)] = &[
+    ("/inbox", "Answer pending approvals and questions"),
     ("/auth status", "Show native authentication readiness"),
     ("/auth login", "Hand the terminal to the native login flow"),
     ("/native interrupt", "Interrupt the active native turn"),
@@ -731,6 +743,27 @@ mod tests {
         assert!(is_native_passthrough("/compact keep the plan"));
         assert!(!is_native_passthrough("/clear"));
         assert!(!is_native_passthrough("compact"));
+    }
+
+    #[test]
+    fn the_inbox_is_offered_in_managed_conversations() {
+        // Bridged Bcode tools ask through Bcode's approvals, answered from the inbox.
+        assert_eq!(
+            command_support("/inbox"),
+            Some(ManagedCommandSupport::Control)
+        );
+        assert!(
+            managed_slash_completions()
+                .iter()
+                .any(|(command, _)| *command == "/inbox")
+        );
+        assert_eq!(
+            managed_inbox_action(),
+            bcode_command::CommandAction::Plugin {
+                plugin_id: bcode_inbox_plugin_models::INBOX_PLUGIN_ID.into(),
+                command_id: bcode_inbox_plugin_models::INBOX_OPEN_COMMAND.into(),
+            }
+        );
     }
 
     #[test]

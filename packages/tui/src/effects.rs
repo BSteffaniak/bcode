@@ -921,6 +921,16 @@ async fn managed_slash_command(
                     "Managed /thinking controls local transcript display: /thinking [show|hide|toggle|status|mode all|summary|raw]".into(),
                 ));
             }
+            // The inbox lists and answers pending approvals and questions, including those of
+            // Bcode tools bridged into the native agent; it runs no model or plugin work.
+            ["/inbox"] => {
+                return Ok(SlashCommandOutcome::PluginCommand {
+                    action: super::managed_controls::managed_inbox_action(),
+                    execution: bcode_command::CommandExecution::Immediate,
+                    session: bcode_command::CommandSessionRequirement::Optional,
+                    arguments: String::new(),
+                });
+            }
             _ => {}
         }
         match command_support(&message) {
@@ -1099,6 +1109,16 @@ mod managed_model_filter_tests {
         let session_id = bcode_session_models::SessionId::new();
         let hosts = [
             TuiEffect::LoadCommandPalette,
+            // Bridged Bcode tools ask through Bcode's approvals, answered on the host.
+            TuiEffect::ListPermissions,
+            TuiEffect::ResolvePermission {
+                permission_id: "p".into(),
+                approved: true,
+                remember: false,
+                apply_to_batch: false,
+                batch_id: None,
+                remember_scope: None,
+            },
             TuiEffect::DeleteSession { session_id },
             TuiEffect::RenameSession {
                 session_id,
@@ -1119,15 +1139,6 @@ mod managed_model_filter_tests {
                 expected_submission_id: None,
             },
             TuiEffect::CompactContext { session_id },
-            TuiEffect::ListPermissions,
-            TuiEffect::ResolvePermission {
-                permission_id: "p".into(),
-                approved: true,
-                remember: false,
-                apply_to_batch: false,
-                batch_id: None,
-                remember_scope: None,
-            },
             TuiEffect::RespondManagedInteraction {
                 generation: 1,
                 request_id: "r".into(),
@@ -3246,6 +3257,10 @@ impl TuiEffect {
                 // The session's permission bypass is daemon-held; for a managed session the
                 // daemon applies it by answering native approvals.
                 | Self::PermissionMode { .. }
+                // Bcode tools bridged into the native agent ask through Bcode's own approvals,
+                // which the daemon holds and authorizes like any other session's.
+                | Self::ListPermissions
+                | Self::ResolvePermission { .. }
         )
     }
 

@@ -3047,6 +3047,7 @@ impl BcodeRuntimeModel {
                 &request.action,
                 bcode_command::CommandAction::Host { route } if managed_host_route(route)
             )
+            && request.action != super::managed_controls::managed_inbox_action()
         {
             self.chat.app.set_status(
                 "Model and plugin commands are disabled in this managed conversation".into(),
