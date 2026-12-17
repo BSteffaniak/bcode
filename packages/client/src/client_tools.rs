@@ -209,7 +209,8 @@ impl ClientToolProvider {
                 | Event::RuntimeWork(_)
                 | Event::SessionViewResyncRequired { .. }
                 | Event::SessionCatalogUpdated { .. }
-                | Event::DaemonShutdown { .. } => {}
+                | Event::DaemonShutdown { .. }
+                | Event::SessionSubscription(_) => {}
             }
         }
     }
@@ -410,7 +411,8 @@ fn provider_request(event: Event) -> Option<ClientToolRequest> {
         | Event::RuntimeWork(_)
         | Event::SessionViewResyncRequired { .. }
         | Event::SessionCatalogUpdated { .. }
-        | Event::DaemonShutdown { .. } => None,
+        | Event::DaemonShutdown { .. }
+        | Event::SessionSubscription(_) => None,
     }
 }
 

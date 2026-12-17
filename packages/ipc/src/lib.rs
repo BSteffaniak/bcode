@@ -160,7 +160,8 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// Version 71 adds bounded session glance batches and glance scopes on activity watches.
 /// Version 72 adds bounded changed-session deltas to catalog update events.
 /// Version 73 adds bounded one-level subtree probe batches.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 73;
+/// Version 74 adds multiplexed session subscription connections with negotiated budgets.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 74;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -1534,6 +1535,20 @@ pub enum Request {
     SessionSubtreeProbe {
         request: bcode_session_models::SessionSubtreeProbeRequest,
     },
+    /// Make this connection a multiplexed subscription connection with negotiated budgets.
+    OpenSessionSubscriptions {
+        budgets: bcode_session_models::SessionSubscriptionBudgets,
+    },
+    /// Add one subscription. Its deliveries follow the `SessionSubscribed` response as
+    /// [`Event::SessionSubscription`] events.
+    SessionSubscribe {
+        subscription_id: u64,
+        target: bcode_session_models::SessionSubscriptionTarget,
+    },
+    /// Stop one subscription; the response follows its last delivery.
+    SessionUnsubscribe {
+        subscription_id: u64,
+    },
 }
 
 /// Server stop request policy.
@@ -2508,6 +2523,19 @@ pub enum ResponsePayload {
     SessionSubtreeProbe {
         batch: Box<bcode_session_models::SessionSubtreeProbeBatch>,
     },
+    /// Negotiated subscription limits for this connection.
+    SessionSubscriptionsOpened {
+        capabilities: bcode_session_models::SessionSubscriptionCapabilities,
+    },
+    /// The subscription is admitted; its deliveries follow.
+    SessionSubscribed {
+        subscription_id: u64,
+    },
+    /// The subscription is stopped; no delivery for it follows.
+    SessionUnsubscribed {
+        subscription_id: u64,
+        existed: bool,
+    },
 }
 
 /// Stable reasons runtime ownership cannot currently be released.
@@ -2619,6 +2647,41 @@ mod model_catalog_wire_tests {
         assert_eq!(decode_response(&bytes).unwrap(), response);
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(serde_json::from_value::<Response>(json).unwrap(), response);
+    }
+}
+
+/// Delivery carried by [`Event::SessionSubscription`].
+pub type SessionSubscriptionDelivery = bcode_session_models::SessionSubscriptionDelivery<
+    bcode_session_view_models::SessionViewSnapshot,
+>;
+
+/// Semantic snapshots use serde features the typed codec does not encode, so the compact wire
+/// carries them as a self-describing value, as for observation pulls.
+mod subscription_wire {
+    use serde::{Deserialize as _, Serialize as _};
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &super::SessionSubscriptionDelivery,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            return value.serialize(serializer);
+        }
+        serde_json::to_value(value)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Box<super::SessionSubscriptionDelivery>, D::Error> {
+        if deserializer.is_human_readable() {
+            return Box::<super::SessionSubscriptionDelivery>::deserialize(deserializer);
+        }
+        let value = serde_json::Value::deserialize(deserializer)?;
+        serde_json::from_value(value)
+            .map(Box::new)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -2803,6 +2866,8 @@ pub enum Event {
     ClientToolClaimLost {
         session_id: SessionId,
     },
+    /// One delivery for one multiplexed subscription on this connection.
+    SessionSubscription(#[serde(with = "subscription_wire")] Box<SessionSubscriptionDelivery>),
     /// The daemon is stopping; the connection closes after this event. A client goes dormant
     /// and starts a daemon of its build again only for real work (see
     /// `docs/daemon-dormancy.md`).
@@ -3957,7 +4022,7 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 73);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 74);
         assert_ne!(ProtocolVersion(69), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(66), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(65), ProtocolVersion::current());

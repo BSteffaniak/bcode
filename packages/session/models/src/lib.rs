@@ -194,6 +194,10 @@ pub use activity_watch::*;
 pub mod glance;
 pub use glance::*;
 
+/// Multiplexed connection-owned session subscriptions.
+pub mod subscription;
+pub use subscription::*;
+
 pub mod application;
 pub use application::*;
 

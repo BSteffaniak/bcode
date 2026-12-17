@@ -215,6 +215,7 @@ pub fn live_input(session: SessionId, event: &BcodeEvent) -> Option<LiveInput> {
         | BcodeEvent::ClientToolInvocation(_)
         | BcodeEvent::ClientToolCancelled { .. }
         | BcodeEvent::ClientToolClaimLost { .. }
+        | BcodeEvent::SessionSubscription(_)
         | BcodeEvent::DaemonShutdown { .. } => None,
     }
 }

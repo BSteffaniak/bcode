@@ -15,7 +15,9 @@ use tokio::sync::watch;
 
 const MAX_HANDLES: usize = 256;
 const MAX_GROUPS: usize = 128;
-const MAX_BYTES: usize = 262_144;
+/// Largest encoded activity-watch snapshot delivered.
+pub const MAX_DELIVERY_BYTES: usize = 262_144;
+const MAX_BYTES: usize = MAX_DELIVERY_BYTES;
 
 type Projection = Option<Result<ProjectionVersion, Failure>>;
 #[derive(Clone)]

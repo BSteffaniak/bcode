@@ -2548,6 +2548,10 @@ fn decode_scoped_session_list(response: ResponsePayload) -> Result<SessionList, 
 
 mod account_lifecycle;
 mod activity_watch;
+mod session_subscriptions;
+pub use session_subscriptions::{
+    SessionSubscription, SessionSubscriptionDelivery, SessionSubscriptions,
+};
 /// Tools that run in this application's process and are offered to daemon sessions.
 pub mod client_tools;
 pub mod lifecycle;
@@ -2717,6 +2721,7 @@ impl SessionCatalogWatcher {
                 | Event::ClientToolInvocation(_)
                 | Event::ClientToolCancelled { .. }
                 | Event::ClientToolClaimLost { .. }
+                | Event::SessionSubscription(_)
                 | Event::DaemonShutdown { .. } => {}
             }
         }
@@ -2869,6 +2874,7 @@ impl SessionWatcher {
                 | Event::ClientToolInvocation(_)
                 | Event::ClientToolCancelled { .. }
                 | Event::ClientToolClaimLost { .. }
+                | Event::SessionSubscription(_)
                 | Event::DaemonShutdown { .. } => {}
             }
         }
@@ -2910,6 +2916,7 @@ impl RuntimeWorkWatcher {
                 | Event::ClientToolInvocation(_)
                 | Event::ClientToolCancelled { .. }
                 | Event::ClientToolClaimLost { .. }
+                | Event::SessionSubscription(_)
                 | Event::DaemonShutdown { .. } => {}
             }
         }

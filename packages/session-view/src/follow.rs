@@ -9,9 +9,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bcode_client::{BcodeClient, ClientConnection, ClientError};
+use bcode_client::{BcodeClient, ClientConnection, ClientError, SessionSubscriptions};
 use bcode_ipc::{Event as BcodeEvent, PermissionSummary};
-use bcode_session_models::{ProjectionWindowRequest, SessionId, ToolExchangeResponsePolicy};
+use bcode_session_models::{
+    ProjectionWindowRequest, SessionId, SessionObservationEvent, SessionObservationRequest,
+    SessionSubscriptionEnd, SessionSubscriptionPayload, SessionSubscriptionTarget,
+    SessionSubscriptionTier, ToolExchangeResponsePolicy,
+};
 use bcode_session_view_models::{
     InteractionViewState, InteractionViewSummary, PermissionBatchView, PermissionView,
     ReasoningPresentationPolicy, SessionConnectionViewStatus, SessionViewSnapshot,
@@ -121,6 +125,97 @@ pub async fn follow_session_view(
     }
 }
 
+/// Follow a session through one subscription on a multiplexed connection until `sink` closes.
+///
+/// Each window snapshot is delivered as [`SessionViewFollowUpdate::Snapshot`]. When the window
+/// observation ends with a gap or a reached limit, this resubscribes with backoff for a fresh
+/// bounded snapshot. When the first subscription is rejected, or the connection is lost,
+/// `sink` receives [`SessionViewFollowUpdate::Disconnected`] and following stops; the caller
+/// opens a new [`SessionSubscriptions`] connection to continue.
+pub async fn follow_session_view_subscribed(
+    subscriptions: &SessionSubscriptions,
+    tier: SessionSubscriptionTier,
+    request: SessionObservationRequest,
+    sink: &mut impl SessionViewSink,
+) {
+    let mut delay = INITIAL_RECONNECT_DELAY;
+    let mut first = true;
+    loop {
+        let target = SessionSubscriptionTarget::Window {
+            tier,
+            request: request.clone(),
+        };
+        let mut subscription = match subscriptions.subscribe(target).await {
+            Ok(subscription) => subscription,
+            Err(error) if first || subscriptions.is_closed() => {
+                let code = match &error {
+                    ClientError::Server { code, .. } => Some(code.clone()),
+                    _ => None,
+                };
+                let _ = sink
+                    .deliver(SessionViewFollowUpdate::Disconnected {
+                        message: error.to_string(),
+                        code,
+                    })
+                    .await;
+                return;
+            }
+            Err(_) => {
+                if sink.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+                continue;
+            }
+        };
+        first = false;
+        loop {
+            let delivery = match tokio::time::timeout(EVENT_POLL, subscription.recv()).await {
+                Ok(Some(delivery)) => delivery,
+                Ok(None) => break,
+                Err(_) if sink.is_closed() => {
+                    let _ = subscription.unsubscribe().await;
+                    return;
+                }
+                Err(_) => continue,
+            };
+            match delivery.payload {
+                SessionSubscriptionPayload::Window { envelope } => {
+                    if let SessionObservationEvent::Snapshot { snapshot, .. } = envelope.event {
+                        delay = INITIAL_RECONNECT_DELAY;
+                        if !sink
+                            .deliver(SessionViewFollowUpdate::Snapshot(Box::new(snapshot)))
+                            .await
+                        {
+                            let _ = subscription.unsubscribe().await;
+                            return;
+                        }
+                    }
+                }
+                SessionSubscriptionPayload::Ended {
+                    reason: SessionSubscriptionEnd::ConnectionLost,
+                } => {
+                    let _ = sink
+                        .deliver(SessionViewFollowUpdate::Disconnected {
+                            message: "session subscription connection lost".into(),
+                            code: None,
+                        })
+                        .await;
+                    return;
+                }
+                SessionSubscriptionPayload::Ended { .. }
+                | SessionSubscriptionPayload::Activity { .. } => {}
+            }
+        }
+        if sink.is_closed() {
+            return;
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+    }
+}
+
 async fn deliver_snapshot(sink: &mut impl SessionViewSink, view: &SessionView) -> bool {
     sink.deliver(SessionViewFollowUpdate::Snapshot(Box::new(
         view.snapshot().clone(),
@@ -169,6 +264,7 @@ async fn follow_attached(
                     | BcodeEvent::ClientToolInvocation(_)
                     | BcodeEvent::ClientToolCancelled { .. }
                     | BcodeEvent::ClientToolClaimLost { .. }
+                    | BcodeEvent::SessionSubscription(_)
                     | BcodeEvent::DaemonShutdown { .. } => false,
                 };
                 if changed && !deliver_snapshot(sink, &view).await {

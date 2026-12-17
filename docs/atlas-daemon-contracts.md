@@ -139,3 +139,99 @@ SessionApplication::session_subtree_probe(&self, request: SessionSubtreeProbeReq
   recursion client-driven with no limit on depth or tree size. Work per request is at most
   32 cached summary reads, 32 recorded-outcome reads, 32 index pages and
   `32 × rollup_limit` in-memory activity observations. Child storage is never opened.
+
+## Multiplexed session subscriptions
+
+One dedicated connection carries many subscriptions. It replaces opening one connection per
+watched session. The existing per-connection APIs (`watch_session*`, activity watch
+connections, hosted observations) keep working unchanged.
+
+```rust
+BcodeClient::open_session_subscriptions(&self, budgets: SessionSubscriptionBudgets)
+    -> Result<SessionSubscriptions, ClientError>
+SessionSubscriptions::capabilities(&self) -> &SessionSubscriptionCapabilities
+SessionSubscriptions::subscribe(&self, target: SessionSubscriptionTarget)
+    -> Result<SessionSubscription, ClientError>
+SessionSubscriptions::is_closed(&self) -> bool
+SessionSubscriptions::closed(&self)            // resolves when the connection ends
+SessionSubscription::id(&self) -> u64
+SessionSubscription::recv(&mut self) -> Option<SessionSubscriptionDelivery>
+SessionSubscription::unsubscribe(self) -> Result<bool, ClientError>
+bcode_session_view::follow::follow_session_view_subscribed(
+    &SessionSubscriptions, SessionSubscriptionTier, SessionObservationRequest,
+    &mut impl SessionViewSink)
+```
+
+### Targets
+
+* `Activity { scope }` takes a `SessionActivityWatchScope`, so one subscription can cover
+  activity targets, direct-child windows (child events) and glances. It is served by the
+  shared activity-watch projection, so identical scopes share work. Deliveries are
+  `Payload::Activity { delivery }` with the watch's own `Initial`/`Changed`/`Reset`
+  semantics.
+* `Window { tier, request }` takes a `SessionObservationRequest`: the latest bounded transcript
+  window projected into a `SessionViewSnapshot` by the daemon. Deliveries are
+  `Payload::Window { envelope }`. Renderers consume these semantic snapshots and never raw
+  events.
+
+### Budgets and capabilities
+
+`SessionSubscriptionBudgets { live, windows, activity }` requests subscription counts per class.
+The daemon clamps each count to its ceiling and reports the result once, in
+`SessionSubscriptionCapabilities`. Clients read limits from the capabilities and do not hard-code
+them.
+
+| Class | Counted targets | Per-connection ceiling | Snapshot bytes | Update budget |
+| --- | --- | --- | --- | --- |
+| `live` | `Window { tier: Live }` | 8 | 1 MiB | 10,000 |
+| `windows` | `Window { tier: Window }` | 32 | 256 KiB | 10,000 |
+| `activity` | `Activity` | 64 | activity delivery budget (256 KiB) | n/a |
+
+Window subscriptions of both tiers are also bounded across the daemon
+(`daemon_window_subscriptions`, 128). Activity subscriptions are bounded across the daemon by
+the activity-watch admission limits. A subscription beyond a budget is rejected with
+`session_subscription_budget` or `session_subscription_capacity`. A window request beyond its
+tier's limits is rejected with `session_subscription_invalid_window`.
+
+### Ordering and duplicate delivery
+
+* Each subscription has a client-chosen id that is unique among the connection's live
+  subscriptions. Deliveries carry `subscription_id` and a zero-based contiguous `sequence`
+  within that subscription. There is no ordering between subscriptions.
+* The daemon writes the `SessionSubscribed` response before the subscription's first delivery,
+  and the `SessionUnsubscribed` response after its last delivery.
+* The daemon never sends a delivery twice. Every delivery is a complete replacement of the
+  subscription's state, so applying the latest one is always correct.
+* A terminal `Payload::Ended { reason }` is always a subscription's last delivery. A window
+  observation that ends (gap, limit, source closed) first delivers its own `Ended` envelope,
+  then `Ended { SourceEnded }`. A failing activity watch ends with `Ended { Failed { code,
+  message } }`.
+
+### Backpressure, gaps and resynchronization
+
+* **Daemon side.** One task per subscription reads the next state only after the previous
+  delivery was written. Sources therefore coalesce: activity projections keep the latest
+  replacement, and window observations keep their own bounded projection state. No
+  per-subscription queue grows. A delivery that cannot be written within the event-send
+  timeout disconnects the connection, which ends every subscription on it.
+* **Client side.** Each `SessionSubscription` retains at most its latest undelivered
+  replacement and its terminal delivery. A consumer that falls behind skips intermediate
+  replacements, and the `sequence` then jumps. This is not an error because every delivery is
+  a complete replacement.
+* **Gaps.** Continuity that the source cannot coalesce ends the subscription explicitly (for
+  example a window observation's `Gap` or `LimitReached`). Resynchronize by subscribing again,
+  which delivers a fresh bounded snapshot. Nothing is replayed.
+
+### Teardown and daemon restarts
+
+* `unsubscribe` waits for the daemon to stop the subscription. Dropping a `SessionSubscription`
+  unsubscribes in the background. Dropping `SessionSubscriptions` closes the connection.
+* Closing the connection releases every subscription, activity watch and observation it owns.
+  Cancellation on the daemon is observed only while a subscription is waiting for its source,
+  never during a write, so frames are never cut short.
+* When the connection is lost (daemon restart, shutdown announcement or transport failure),
+  every open subscription receives a client-produced `Ended { ConnectionLost }`, and
+  `is_closed` becomes true. Daemons are disposable: open a new `SessionSubscriptions` and
+  subscribe again. Execution is unaffected by any subscription ending.
+* `follow_session_view_subscribed` resubscribes with backoff after a window observation ends,
+  and reports `Disconnected` when the first subscription is rejected or the connection is lost.

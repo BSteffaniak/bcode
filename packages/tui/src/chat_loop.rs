@@ -7334,6 +7334,7 @@ fn absorb_bcode_event(
         | BcodeEvent::ClientToolInvocation(_)
         | BcodeEvent::ClientToolCancelled { .. }
         | BcodeEvent::ClientToolClaimLost { .. }
+        | BcodeEvent::SessionSubscription(_)
         | BcodeEvent::DaemonShutdown { .. } => false,
     }
 }

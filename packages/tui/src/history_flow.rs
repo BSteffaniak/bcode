@@ -494,6 +494,7 @@ fn supersedable_event_key(event: &BcodeEvent) -> Option<SupersedableEventKey> {
         | BcodeEvent::ClientToolInvocation(_)
         | BcodeEvent::ClientToolCancelled { .. }
         | BcodeEvent::ClientToolClaimLost { .. }
+        | BcodeEvent::SessionSubscription(_)
         | BcodeEvent::DaemonShutdown { .. } => None,
     }
 }
@@ -511,6 +512,7 @@ async fn flush_superseded_progress(
         | BcodeEvent::ClientToolInvocation(_)
         | BcodeEvent::ClientToolCancelled { .. }
         | BcodeEvent::ClientToolClaimLost { .. }
+        | BcodeEvent::SessionSubscription(_)
         | BcodeEvent::DaemonShutdown { .. } => 0,
     });
     for event in events {

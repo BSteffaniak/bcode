@@ -65,6 +65,8 @@ mod page_resources;
 mod permission_mode;
 #[cfg(test)]
 mod session_notifications_tests;
+#[cfg(test)]
+mod session_subscriptions_tests;
 pub use command_application::CommandApplicationHandle;
 mod activity_changes;
 mod activity_watch;
@@ -86,6 +88,7 @@ mod services_application;
 mod session_activity;
 mod session_feed_publisher;
 mod session_glance;
+mod session_subscriptions;
 mod session_subtree_probe;
 mod steering_redirect;
 mod tool_argument_repetition;
@@ -491,6 +494,7 @@ pub struct ServerState {
     /// recompute activity watches.
     client_presence: tokio::sync::watch::Sender<u64>,
     activity_watches: activity_watch::ActivityWatchRegistry,
+    session_subscriptions: session_subscriptions::SessionSubscriptionHub,
     model_selection_gates: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
     turn_admission_locks: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
     /// Serializes abandoned-work recovery per session: an attach and a takeover may both
@@ -705,6 +709,7 @@ const fn client_event_kind(event: &Event) -> &'static str {
         Event::RuntimeWork(_) => "runtime_work",
         Event::SessionViewResyncRequired { .. } => "session_view_resync_required",
         Event::SessionCatalogUpdated { .. } => "session_catalog_updated",
+        Event::SessionSubscription(_) => "session_subscription",
         Event::ClientToolInvocation(_) => "client_tool_invocation",
         Event::ClientToolCancelled { .. } => "client_tool_cancelled",
         Event::ClientToolClaimLost { .. } => "client_tool_claim_lost",
@@ -1901,6 +1906,7 @@ impl ServerState {
             )),
             activity_observations: Mutex::new(activity_observations),
             activity_watches: activity_watch::ActivityWatchRegistry::default(),
+            session_subscriptions: session_subscriptions::SessionSubscriptionHub::default(),
             activity_changes: activity_changes.clone(),
             client_presence: tokio::sync::watch::channel(0).0,
             model_selection_gates: Mutex::default(),
@@ -2034,6 +2040,7 @@ impl ServerState {
         let was_connected = self.clients.lock().await.remove(&client_id);
         self.client_info_mut().remove(&client_id);
         self.client_presence_changed();
+        self.session_subscriptions.remove_client(client_id);
         self.activity_watches.remove_client(client_id);
         for check in self
             .model_checks
@@ -2254,6 +2261,7 @@ impl ServerState {
     }
 
     async fn close_client(self: &Arc<Self>, client_id: ClientId) -> Result<(), ServerError> {
+        self.session_subscriptions.remove_client(client_id);
         self.session_observations.remove_client(client_id);
         self.activity_watches.remove_client(client_id);
         self.interaction_controllers
@@ -5921,6 +5929,9 @@ const fn request_kind(request: &Request) -> &'static str {
         Request::SessionActivity { .. } => "session_activity",
         Request::SessionGlance { .. } => "session_glance",
         Request::SessionSubtreeProbe { .. } => "session_subtree_probe",
+        Request::OpenSessionSubscriptions { .. } => "open_session_subscriptions",
+        Request::SessionSubscribe { .. } => "session_subscribe",
+        Request::SessionUnsubscribe { .. } => "session_unsubscribe",
         Request::ReconcileSessionChildren { .. } => "reconcile_session_children",
         Request::SessionChildren { .. } => "session_children",
         Request::ListSessionsWithScope { .. } => "list_sessions_with_scope",
@@ -7058,6 +7069,75 @@ fn handle_request_inner<'a>(
                 },
             );
             send_response(writer, request_id, response).await
+        }),
+        SessionLifecycleRequest::OpenSessionSubscriptions { budgets } => Box::pin(async move {
+            let response = if state.clients.lock().await.contains(&client_id) {
+                state
+                    .session_subscriptions
+                    .open(client_id, writer.clone(), state.metrics.clone(), budgets)
+                    .map_or_else(
+                        |error| Response::Err(ErrorResponse::new(error.code, error.message)),
+                        |capabilities| {
+                            Response::Ok(ResponsePayload::SessionSubscriptionsOpened {
+                                capabilities,
+                            })
+                        },
+                    )
+            } else {
+                Response::Err(ErrorResponse::new(
+                    "session_subscriptions_unauthorized",
+                    "Session subscriptions require a connected caller.",
+                ))
+            };
+            send_response(writer, request_id, response).await
+        }),
+        SessionLifecycleRequest::SessionSubscribe {
+            subscription_id,
+            target,
+        } => Box::pin(async move {
+            match Box::pin(state.session_subscriptions.subscribe(
+                state,
+                client_id,
+                subscription_id,
+                target,
+            ))
+            .await
+            {
+                Ok(start) => {
+                    let sent = send_response(
+                        writer,
+                        request_id,
+                        Response::Ok(ResponsePayload::SessionSubscribed { subscription_id }),
+                    )
+                    .await;
+                    // Deliveries begin only after the acceptance was written.
+                    start.start();
+                    sent
+                }
+                Err(error) => {
+                    send_response(
+                        writer,
+                        request_id,
+                        Response::Err(ErrorResponse::new(error.code, error.message)),
+                    )
+                    .await
+                }
+            }
+        }),
+        SessionLifecycleRequest::SessionUnsubscribe { subscription_id } => Box::pin(async move {
+            let existed = state
+                .session_subscriptions
+                .unsubscribe(client_id, subscription_id)
+                .await;
+            send_response(
+                writer,
+                request_id,
+                Response::Ok(ResponsePayload::SessionUnsubscribed {
+                    subscription_id,
+                    existed,
+                }),
+            )
+            .await
         }),
         SessionLifecycleRequest::SessionGlance { request } => Box::pin(async move {
             let result =

@@ -26,7 +26,7 @@ use bcode_session_models::{
 use bcode_skill_models::SkillId;
 use std::path::PathBuf;
 
-/// Requests owned by the `SessionLifecycle` dispatcher (43 variants).
+/// Requests owned by the `SessionLifecycle` dispatcher (46 variants).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionLifecycleRequest {
     OpenSessionActivityWatch {
@@ -118,6 +118,16 @@ pub enum SessionLifecycleRequest {
     },
     SessionGlance {
         request: bcode_session_models::SessionGlanceRequest,
+    },
+    OpenSessionSubscriptions {
+        budgets: bcode_session_models::SessionSubscriptionBudgets,
+    },
+    SessionSubscribe {
+        subscription_id: u64,
+        target: bcode_session_models::SessionSubscriptionTarget,
+    },
+    SessionUnsubscribe {
+        subscription_id: u64,
     },
     SessionSubtreeProbe {
         request: bcode_session_models::SessionSubtreeProbeRequest,
@@ -882,6 +892,21 @@ impl RoutedRequest {
             Request::SessionSubtreeProbe { request } => {
                 Self::SessionLifecycle(Box::new(SessionLifecycleRequest::SessionSubtreeProbe {
                     request,
+                }))
+            }
+            Request::OpenSessionSubscriptions { budgets } => Self::SessionLifecycle(Box::new(
+                SessionLifecycleRequest::OpenSessionSubscriptions { budgets },
+            )),
+            Request::SessionSubscribe {
+                subscription_id,
+                target,
+            } => Self::SessionLifecycle(Box::new(SessionLifecycleRequest::SessionSubscribe {
+                subscription_id,
+                target,
+            })),
+            Request::SessionUnsubscribe { subscription_id } => {
+                Self::SessionLifecycle(Box::new(SessionLifecycleRequest::SessionUnsubscribe {
+                    subscription_id,
                 }))
             }
             Request::SessionGlance { request } => {
