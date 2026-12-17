@@ -1,0 +1,19 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Build-script generation of Bcode's BPDL service contracts"
+edition     = { workspace = true }
+keywords    = ["bcode", "bpdl", "codegen", "contracts"]
+license     = { workspace = true }
+name        = "bcode_bpdl_build"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bmux_plugin_schema = { workspace = true }
+serde_json         = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []

@@ -32,8 +32,7 @@ toml                         = { workspace = true, features = ["display"] }
 tempfile = { workspace = true }
 
 [build-dependencies]
-bmux_plugin_schema = { workspace = true }
-serde_json         = { workspace = true }
+bcode_bpdl_build = { workspace = true }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
@@ -44,6 +43,6 @@ dynamic-frontend = []
 fail-on-warnings = []
 
 [package.metadata.cargo-machete]
-# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc`; build.rs itself uses
-# `bmux_plugin_schema`. Machete cannot trace build scripts or OUT_DIR.
-ignored = ["bmux_ipc", "bmux_plugin_schema"]
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc`; machete cannot
+# trace OUT_DIR.
+ignored = ["bmux_ipc"]

@@ -1,50 +1,5 @@
-//! Generate the SDK-owned host-failure observer contract from its BPDL declaration.
+//! Generate the host-failure observer contract from its BPDL declaration.
 
 fn main() {
-    let schema_path = "bpdl/host-failure.bpdl";
-    println!("cargo:rerun-if-changed={schema_path}");
-    let source = std::fs::read_to_string(schema_path).expect("read host-failure contract");
-    let schema = bmux_plugin_schema::compile(&source).expect("compile host-failure contract");
-    let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    std::fs::write(
-        output.join("host_failure.rs"),
-        with_service_packages(bmux_plugin_schema::codegen_rust::emit(&schema), [&schema]),
-    )
-    .expect("write generated host-failure contract");
-}
-
-/// Append `SERVICE_PACKAGES` to the generated module: the contract's lowered BPDL
-/// packages (its own first, then its imports) without documentation, from which a
-/// plugin manifest declares the schema JSON callers are bridged through.
-fn with_service_packages<'a>(
-    mut generated: String,
-    schemas: impl IntoIterator<Item = &'a bmux_plugin_schema::ast::Schema>,
-) -> String {
-    fn without_docs(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(fields) => {
-                for (key, field) in fields.iter_mut() {
-                    if key == "docs" {
-                        *field = serde_json::Value::Array(Vec::new());
-                    } else {
-                        without_docs(field);
-                    }
-                }
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(without_docs),
-            _ => {}
-        }
-    }
-    let packages: Vec<_> = schemas
-        .into_iter()
-        .map(bmux_plugin_schema::ir::lower)
-        .collect();
-    let mut packages = serde_json::to_value(packages).expect("lowered contract serializes");
-    without_docs(&mut packages);
-    generated.push_str(&format!(
-        "\n/// The contract's lowered BPDL packages, its own first, without documentation.\n\
-         pub const SERVICE_PACKAGES: &str = {:?};\n",
-        packages.to_string()
-    ));
-    generated
+    bcode_bpdl_build::generate("bpdl/host-failure.bpdl", "host_failure.rs");
 }

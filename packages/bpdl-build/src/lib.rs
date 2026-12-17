@@ -1,0 +1,165 @@
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+
+//! Build-script generation of Bcode's BPDL service contracts.
+//!
+//! A contract crate's `build.rs` calls [`generate`] with its schema and the file to write
+//! into `OUT_DIR`. Imports resolve through [`IMPORTABLE`], transitively: each imported
+//! schema is compiled against its own imports, and the generated module's
+//! `SERVICE_PACKAGES` carries every package the contract reaches.
+//!
+//! Panics are the error channel: a build script fails the build by panicking.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use bmux_plugin_schema::ast::Schema;
+use bmux_plugin_schema::codegen_rust::{ImportInfo, ImportMap};
+
+/// BPDL packages other contracts import: package id, schema path from the workspace root,
+/// and the Rust path of the module its owning crate generates it into.
+pub const IMPORTABLE: &[(&str, &str, &str)] = &[
+    (
+        "bcode.model_provider",
+        "packages/model/bpdl/model-provider.bpdl",
+        "::bcode_model::bpdl",
+    ),
+    (
+        "bcode.provider_auth_managed",
+        "packages/provider-auth/models/bpdl/managed-auth.bpdl",
+        "::bcode_provider_auth_models::managed::bpdl",
+    ),
+    (
+        "bcode.session_import",
+        "packages/session-import/bpdl/session-import.bpdl",
+        "::bcode_session_import::bpdl",
+    ),
+    (
+        "bcode.session_models",
+        "packages/session/models/bpdl/provider-output.bpdl",
+        "::bcode_session_models::bpdl",
+    ),
+    (
+        "bcode.tool",
+        "packages/tool/bpdl/tool.bpdl",
+        "::bcode_tool::bpdl",
+    ),
+];
+
+/// Generate the contract at `schema_path` (relative to the calling crate) into
+/// `OUT_DIR/<output>`.
+///
+/// A native build gets the full emission (types, identity, clients and provider traits);
+/// a browser (`wasm32`) build gets the data types and identity alone, which need no plugin
+/// SDK. Both end with `SERVICE_PACKAGES`: the lowered BPDL packages the contract reaches,
+/// its own first, without documentation, from which a plugin declares the schema JSON
+/// callers are bridged through.
+///
+/// # Panics
+///
+/// When a schema cannot be read or does not compile, an import is not in [`IMPORTABLE`],
+/// or the output cannot be written.
+pub fn generate(schema_path: &str, output: &str) {
+    let mut resolver = Resolver::default();
+    let (schema, imports) = resolver.load(Path::new(schema_path));
+    let browser =
+        std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|architecture| architecture == "wasm32");
+    let mut generated = if browser {
+        bmux_plugin_schema::codegen_rust::emit_types(&schema, &imports)
+    } else {
+        bmux_plugin_schema::codegen_rust::emit_with_imports(&schema, &imports)
+    };
+    let packages =
+        std::iter::once(&schema).chain(resolver.reached.iter().map(|(_, schema)| schema));
+    let _ = write!(
+        generated,
+        "\n/// The contract's lowered BPDL packages, its own first, without documentation.\n\
+         pub const SERVICE_PACKAGES: &str = {:?};\n",
+        service_packages(packages)
+    );
+    let directory = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
+    std::fs::write(directory.join(output), generated)
+        .unwrap_or_else(|error| panic!("write generated {output}: {error}"));
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Compiles schemas with their imports, remembering every imported package once, in the
+/// order first reached.
+#[derive(Default)]
+struct Resolver {
+    reached: Vec<(String, Schema)>,
+}
+
+impl Resolver {
+    /// Compile the schema at `path` against its imports, and the import map its code is
+    /// generated with.
+    fn load(&mut self, path: &Path) -> (Schema, ImportMap) {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let source = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        let declared = bmux_plugin_schema::compile(&source)
+            .unwrap_or_else(|error| panic!("compile {}: {error}", path.display()));
+        let mut schemas = BTreeMap::new();
+        let mut imports = ImportMap::new();
+        for import in &declared.imports {
+            let (package, crate_path) = self.import(&import.plugin_id);
+            schemas.insert(import.alias.clone(), package.clone());
+            imports.insert(
+                import.alias.clone(),
+                ImportInfo {
+                    crate_path: crate_path.to_owned(),
+                    schema: package,
+                },
+            );
+        }
+        let schema = bmux_plugin_schema::compile_with_imports(&source, &schemas)
+            .unwrap_or_else(|error| panic!("compile {}: {error}", path.display()));
+        (schema, imports)
+    }
+
+    fn import(&mut self, package: &str) -> (Schema, &'static str) {
+        let Some((_, path, crate_path)) = IMPORTABLE.iter().find(|(id, _, _)| *id == package)
+        else {
+            panic!(
+                "BPDL package {package} is not importable; add it to bcode_bpdl_build::IMPORTABLE"
+            )
+        };
+        if let Some((_, schema)) = self.reached.iter().find(|(id, _)| id == package) {
+            return (schema.clone(), crate_path);
+        }
+        let (schema, _) = self.load(&workspace_root().join(path));
+        self.reached.push((package.to_owned(), schema.clone()));
+        (schema, crate_path)
+    }
+}
+
+/// The lowered packages as JSON, documentation removed.
+fn service_packages<'a>(schemas: impl IntoIterator<Item = &'a Schema>) -> String {
+    fn without_docs(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (key, field) in fields.iter_mut() {
+                    if key == "docs" {
+                        *field = serde_json::Value::Array(Vec::new());
+                    } else {
+                        without_docs(field);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(without_docs),
+            _ => {}
+        }
+    }
+    let packages: Vec<_> = schemas
+        .into_iter()
+        .map(bmux_plugin_schema::ir::lower)
+        .collect();
+    let mut packages = serde_json::to_value(packages).expect("lowered packages serialize");
+    without_docs(&mut packages);
+    packages.to_string()
+}

@@ -22,8 +22,7 @@ switchy_uuid         = { workspace = true, features = ["serde", "uuid"] }
 thiserror            = { workspace = true }
 
 [build-dependencies]
-bmux_plugin_schema = { workspace = true }
-serde_json         = { workspace = true }
+bcode_bpdl_build = { workspace = true }
 
 [features]
 default          = []
@@ -32,4 +31,4 @@ fail-on-warnings = []
 [package.metadata.cargo-machete]
 # The BPDL code build.rs generates into OUT_DIR references `bmux_ipc` and
 # `bmux_plugin_sdk`; machete cannot trace build scripts or OUT_DIR.
-ignored = ["bmux_ipc", "bmux_plugin_schema", "bmux_plugin_sdk"]
+ignored = ["bmux_ipc", "bmux_plugin_sdk"]

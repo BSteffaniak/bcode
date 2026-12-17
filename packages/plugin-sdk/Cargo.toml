@@ -49,8 +49,7 @@ zeroize = { workspace = true }
 switchy = { workspace = true, features = ["async-tokio"] }
 
 [build-dependencies]
-bmux_plugin_schema = { workspace = true }
-serde_json         = { workspace = true }
+bcode_bpdl_build = { workspace = true }
 
 [dev-dependencies]
 bcode_plugin_sdk = { path = ".", features = ["tui"] }

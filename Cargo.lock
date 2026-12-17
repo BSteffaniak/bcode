@@ -1759,6 +1759,7 @@ dependencies = [
 name = "bcode_auth_broker_provider_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_command",
  "bcode_confined_fs",
  "bcode_model",
@@ -1766,7 +1767,6 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_xray",
  "bmux_ipc",
- "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "clap",
  "reqwest 0.12.28",
@@ -1827,6 +1827,14 @@ dependencies = [
  "switchy_database_connection",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "bcode_bpdl_build"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bmux_plugin_schema",
+ "serde_json",
 ]
 
 [[package]]
@@ -2226,10 +2234,10 @@ dependencies = [
 name = "bcode_command"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_model",
  "bcode_session_models",
  "bmux_ipc",
- "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "clap",
  "serde",
@@ -2772,10 +2780,10 @@ dependencies = [
 name = "bcode_harness_models"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_provider_auth_models",
  "bmux_ipc",
  "bmux_plugin_ident",
- "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "serde",
  "serde_json",
@@ -3021,10 +3029,10 @@ dependencies = [
 name = "bcode_model"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_session_import",
  "bcode_session_models",
  "bmux_ipc",
- "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "serde",
  "serde_json",
@@ -3377,6 +3385,7 @@ name = "bcode_plugin_sdk"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_profile",
+ "bcode_bpdl_build",
  "bcode_command",
  "bcode_harness_models",
  "bcode_keymap",
@@ -3467,13 +3476,12 @@ dependencies = [
 name = "bcode_prompt_profile"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_model",
  "bcode_tool",
  "bmux_ipc",
- "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "serde",
- "serde_json",
  "switchy_uuid",
 ]
 
@@ -3518,9 +3526,9 @@ dependencies = [
 name = "bcode_provider_auth_models"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bmux_ipc",
  "bmux_plugin_ident",
- "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "serde",
  "serde_json",
@@ -3876,12 +3884,11 @@ dependencies = [
 name = "bcode_session_import"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_session_models",
  "bmux_ipc",
- "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -3935,6 +3942,7 @@ dependencies = [
 name = "bcode_session_models"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_harness_models",
  "bcode_model_catalog_models",
  "bcode_page_models",
@@ -3943,7 +3951,6 @@ dependencies = [
  "bcode_tool_models",
  "bmux_ipc",
  "bmux_plugin_ident",
- "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "serde",
  "serde_json",
@@ -4173,10 +4180,10 @@ dependencies = [
 name = "bcode_tool"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_tool_models",
  "bmux_ipc",
  "bmux_plugin_ident",
- "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "serde",
  "serde_json",
@@ -4479,14 +4486,13 @@ dependencies = [
 name = "bcode_vox_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_command",
  "bcode_plugin_sdk",
  "bcode_vox",
  "bmux_ipc",
- "bmux_plugin_schema",
  "bmux_plugin_sdk",
  "serde",
- "serde_json",
 ]
 
 [[package]]

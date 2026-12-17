@@ -82,6 +82,7 @@ members = [
     "packages/prompt-cache",
     "packages/prompt-cache/models",
     "packages/prompt-profile",
+    "packages/bpdl-build",
     "packages/agent-runtime",
     "packages/bcode",
     "packages/build-info",
@@ -276,6 +277,7 @@ bcode_auth_broker_plugin                = { version = "0.0.1-alpha.1", default-f
 bcode_auth_broker_provider_plugin       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/auth-broker-provider-plugin" }
 bcode_bedrock_provider_plugin           = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/bedrock-provider-plugin" }
 bcode_blims_plugin                      = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/blims-plugin" }
+bcode_bpdl_build                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/bpdl-build" }
 bcode_build_info                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/build-info" }
 bcode_bundled_plugins                   = { version = "0.0.1-alpha.1", default-features = false, path = "packages/bundled-plugins" }
 bcode_cli                               = { version = "0.0.1-alpha.1", default-features = false, path = "packages/cli" }
