@@ -4,7 +4,7 @@ version = "0.0.1"
 
 [[services]]
 description  = "Model-scoped system prompt and tool-description profiles"
-interface_id = "bcode.prompt-profile/v1"
+interface_id = "prompt-profile/v1"
 name         = "Prompt Profiles"
 
 [runtime]

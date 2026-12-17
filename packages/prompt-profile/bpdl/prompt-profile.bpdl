@@ -1,0 +1,85 @@
+/// Model-scoped prompt profiles: a provider resolves system-prompt and
+/// tool-description adjustments for one model target. The host composes them
+/// into the model context; a profile grants no authority.
+plugin bcode.prompt_profile version 1;
+
+import model = bcode.model_provider;
+import tool = bcode.tool;
+
+capability PROMPT_PROFILE = bcode.prompt_profile.provider;
+
+/// Resolve the prompt profile for one model target.
+@capability(PROMPT_PROFILE)
+@interface-version(1)
+interface prompt-profile {
+    /// Canonical model facts the host supplies to a profile provider.
+    @strict
+    record prompt-model-target {
+        /// Selected model-provider plugin id.
+        provider_plugin_id: string,
+        /// Catalog provider id used for model resolution.
+        catalog_provider_id: string,
+        /// Stable catalog entry id, when the model is catalog-known.
+        catalog_entry_id: string?,
+        /// Model id requested by the user or configuration.
+        requested_model_id: string?,
+        /// Effective provider-native model id used for this turn.
+        effective_model_id: string,
+        /// Catalog model family, when known.
+        family: string?,
+        /// Catalog API surface, when known.
+        api_surface: model.model-api-surface?,
+    }
+
+    /// The model context a profile is resolved for.
+    @strict
+    record resolve-prompt-profile-request {
+        /// Session receiving the profile.
+        session_id: uuid,
+        /// Active agent profile id.
+        agent_id: string,
+        target: prompt-model-target,
+        /// Model-facing tool catalog available for this turn.
+        @default tools: list<tool.tool-definition>,
+        /// Fully resolved declarative configuration, encoded as TOML by the host.
+        effective_config_toml: string?,
+    }
+
+    /// How override text composes with the existing value.
+    enum text-override-mode {
+        /// Add text after the existing value.
+        @default append,
+        /// Add text before the existing value.
+        prepend,
+        /// Replace the existing value.
+        replace,
+    }
+
+    /// A model-facing tool-description override.
+    @strict
+    record tool-description-override {
+        @default mode: text-override-mode,
+        /// Text composed with the existing description.
+        text: string,
+    }
+
+    /// The resolved profile. Every field may be empty.
+    @strict
+    record prompt-profile-response {
+        /// Highest-precedence system-prompt replacement, when configured.
+        @default system_prompt_replacement: string?,
+        /// System-prompt additions before the stable base, in layer order.
+        @default system_prompt_prepends: list<string>,
+        /// System-prompt additions after the stable base, in layer order.
+        @default system_prompt_appends: list<string>,
+        /// Tool-description overrides keyed by exact tool name.
+        @default tool_description_overrides: map<string, list<tool-description-override>>,
+        /// Profile layers that contributed to this response.
+        @default applied_layers: list<string>,
+        /// Bounded provider diagnostics safe for request tracing.
+        @default diagnostics: list<string>,
+    }
+
+    /// Resolve the prompt profile for one model target.
+    query resolve_prompt_profile(request: resolve-prompt-profile-request) -> prompt-profile-response;
+}

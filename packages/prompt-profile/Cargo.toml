@@ -11,12 +11,30 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
-bcode_model          = { workspace = true }
-bcode_session_models = { workspace = true }
-bcode_tool           = { workspace = true }
-serde                = { workspace = true, features = ["derive", "std"] }
-serde_json           = { workspace = true }
+bcode_model     = { workspace = true }
+bcode_tool      = { workspace = true }
+bmux_ipc        = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
+serde           = { workspace = true, features = ["derive", "std"] }
+switchy_uuid    = { workspace = true, features = ["serde", "uuid"] }
+
+[build-dependencies]
+bmux_plugin_schema = { workspace = true }
+serde_json         = { workspace = true }
 
 [features]
 default          = []
 fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references the crates below; build.rs itself
+# uses `bmux_plugin_schema` and `serde_json`. Machete cannot trace build scripts or OUT_DIR.
+ignored = [
+    "bcode_model",
+    "bcode_tool",
+    "bmux_ipc",
+    "bmux_plugin_schema",
+    "serde",
+    "serde_json",
+    "switchy_uuid",
+]

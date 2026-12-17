@@ -28238,7 +28238,7 @@ async fn resolve_prompt_profile(
         .clone()
         .unwrap_or_else(|| provider_plugin_id.clone());
     let request = bcode_prompt_profile::ResolvePromptProfileRequest {
-        session_id,
+        session_id: session_id.into(),
         agent_id: agent_id.to_string(),
         target: bcode_prompt_profile::PromptModelTarget {
             provider_plugin_id,
@@ -28266,16 +28266,12 @@ async fn resolve_prompt_profile(
                 input_schema: tool.input_schema.clone(),
             })
             .collect(),
-        effective_config_toml: bcode_config::encode_effective_config(config)
-            .ok()
-            .map(Box::new),
+        effective_config_toml: bcode_config::encode_effective_config(config).ok(),
     };
     match state
         .plugins
-        .invoke_service_by_interface_json::<_, bcode_prompt_profile::PromptProfileResponse>(
-            bcode_prompt_profile::PROMPT_PROFILE_INTERFACE_ID,
-            bcode_prompt_profile::OP_RESOLVE_PROMPT_PROFILE,
-            &request,
+        .invoke_endpoint_by_interface::<bcode_prompt_profile::contract::client::ResolvePromptProfileEndpoint>(
+            &bcode_prompt_profile::contract::client::ResolvePromptProfileRequest { request },
         )
         .await
     {

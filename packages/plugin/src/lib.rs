@@ -4918,6 +4918,28 @@ impl PluginRuntimeHost {
         })
     }
 
+    /// Call one operation of a BPDL-generated contract on the unique plugin serving its
+    /// interface.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no single plugin serves the interface, invocation fails, the
+    /// plugin returns a service error, or the request or response does not match the
+    /// endpoint's contract.
+    pub async fn invoke_endpoint_by_interface<E>(
+        &self,
+        request: &E::Request,
+    ) -> Result<E::Response, PluginServiceCallError>
+    where
+        E: bmux_plugin_sdk::TypedServiceEndpoint,
+    {
+        let plugin_id = self
+            .registry
+            .service_registry
+            .unique_provider(E::INTERFACE_ID.as_str())?;
+        self.invoke_endpoint::<E>(plugin_id, request).await
+    }
+
     /// Call one operation of a BPDL-generated contract on a loaded plugin with explicit scope.
     ///
     /// # Errors

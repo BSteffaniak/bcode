@@ -8,9 +8,11 @@ use std::collections::BTreeSet;
 
 use bcode_config::{PromptProfileLayerConfig, PromptProfileTextMode};
 use bcode_plugin_sdk::prelude::*;
+use bcode_prompt_profile::contract::client::{
+    ResolvePromptProfileEndpoint, ResolvePromptProfileRequest as ResolveCall,
+};
 use bcode_prompt_profile::{
-    OP_RESOLVE_PROMPT_PROFILE, PROMPT_PROFILE_INTERFACE_ID, PromptProfileResponse,
-    ResolvePromptProfileRequest, TextOverrideMode, ToolDescriptionOverride,
+    PromptProfileResponse, ResolvePromptProfileRequest, TextOverrideMode, ToolDescriptionOverride,
 };
 
 mod bundled_profiles;
@@ -23,28 +25,14 @@ pub struct PromptProfilePlugin;
 
 impl RustPlugin for PromptProfilePlugin {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != PROMPT_PROFILE_INTERFACE_ID {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported prompt-profile service interface",
-            );
+        match bcode_plugin_sdk::decode_endpoint_request::<ResolvePromptProfileEndpoint>(
+            &context.request,
+        ) {
+            Ok(ResolveCall { request }) => bcode_plugin_sdk::endpoint_response::<
+                ResolvePromptProfileEndpoint,
+            >(&resolve_profile(&request)),
+            Err(response) => response,
         }
-        if context.request.operation != OP_RESOLVE_PROMPT_PROFILE {
-            return ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported prompt-profile operation",
-            );
-        }
-        let request = match context
-            .request
-            .payload_json::<ResolvePromptProfileRequest>()
-        {
-            Ok(request) => request,
-            Err(error) => return ServiceResponse::error("invalid_request", error.to_string()),
-        };
-        ServiceResponse::json(&resolve_profile(&request)).unwrap_or_else(|error| {
-            ServiceResponse::error("serialization_failed", error.to_string())
-        })
     }
 }
 
@@ -170,7 +158,12 @@ bcode_plugin_sdk::define_plugin!(
         }],
         manifest_toml: Some(include_str!("../bcode-plugin.toml").into()),
     },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default(),
+    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            bcode_prompt_profile::contract::INTERFACE_ID,
+            bcode_prompt_profile::contract::SERVICE_CONTRACT,
+            bcode_prompt_profile::bpdl::SERVICE_PACKAGES,
+        )),
 );
 
 #[cfg(test)]
@@ -195,7 +188,7 @@ mod tests {
         config: Option<&bcode_config::BcodeConfig>,
     ) -> ResolvePromptProfileRequest {
         ResolvePromptProfileRequest {
-            session_id: bcode_session_models::SessionId::new(),
+            session_id: bcode_session_models::SessionId::new().into(),
             agent_id: "build".to_string(),
             target: PromptModelTarget {
                 provider_plugin_id: "bcode.bedrock".to_string(),
@@ -212,7 +205,7 @@ mod tests {
                 input_schema: serde_json::json!({}),
             }],
             effective_config_toml: config.map(|config| {
-                Box::new(bcode_config::encode_effective_config(config).expect("encode config"))
+                bcode_config::encode_effective_config(config).expect("encode config")
             }),
         }
     }

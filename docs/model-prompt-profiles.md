@@ -1,7 +1,8 @@
 # Model prompt profiles
 
 Bcode resolves model-scoped system-prompt and tool-description text through the versioned
-`bcode.prompt-profile/v1` plugin interface. The bundled `bcode.prompt-profile` plugin is enabled
+`prompt-profile/v1` plugin interface, declared in `packages/prompt-profile/bpdl/prompt-profile.bpdl`.
+The bundled `bcode.prompt-profile` plugin is enabled
 with the other bundled plugins and remains independently disableable through normal plugin
 selection.
 
