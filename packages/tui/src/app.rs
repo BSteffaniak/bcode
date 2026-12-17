@@ -629,6 +629,8 @@ impl BmuxApp {
                 .clone_from(&source.managed_composer.placement);
         }
         self.apply_tui_config(source.tui_config().clone());
+        // Dispatch keeps the runtime registry across app reconstruction, including plugin bindings.
+        self.set_effective_keymap(source.shared_effective_keymap());
         self.launch_permission_mode = source.launch_permission_mode;
         if self.session_id == source.session_id {
             self.session_permission_mode = source.session_permission_mode;
@@ -1894,43 +1896,50 @@ impl BmuxApp {
     }
 
     fn child_panel_focus_hint(&self) -> String {
-        let hint = |action| self.shortcut_hint("monitor", action);
-        if self.monitor_searching() {
-            format!(
-                "SEARCH · {} done · {} composer · /{}",
-                hint("tui.control.submit"),
-                hint("tui.control.cancel"),
-                self.monitor_filter()
-            )
+        let mut parts = Vec::new();
+        let mut hint = |scope: &str, action: &str, label: &str| {
+            // Monitor dispatch accepts single strokes, after the chat-level shortcuts.
+            let keys = self.effective_keymap.keys_for_action(scope, action);
+            if let Some(key) = keys.into_iter().find(|key| {
+                bmux_keyboard::parse_key_stroke(key).is_ok_and(|stroke| {
+                    scope == "chat"
+                        || !matches!(
+                            self.effective_keymap.action_for_key("chat", stroke),
+                            Some("tui.monitor.toggle" | super::attention::OPEN_INBOX_ACTION)
+                        )
+                })
+            }) {
+                parts.push(format!("{key} {label}"));
+            }
+        };
+        let title = if self.monitor_searching() {
+            hint("monitor", "tui.control.submit", "done");
+            hint("monitor", "tui.control.cancel", "composer");
+            if !self.monitor_filter().is_empty() {
+                parts.push(self.monitor_filter().to_owned());
+            }
+            "SEARCH"
         } else if self.child_panel_focused() {
-            format!(
-                "MONITOR FOCUS · {} composer · {} {} · {} search · {} tree · {} filter · {} attention · {} refresh · {}–{} groups · {} select {} open {} expand {} parent {} more",
-                hint("tui.control.cancel"),
-                hint("tui.monitor.pin"),
+            hint("monitor", "tui.control.cancel", "composer");
+            hint(
+                "monitor",
+                "tui.monitor.pin",
                 if self.monitor_pinned() {
                     "unpin"
                 } else {
                     "pin"
                 },
-                hint("tui.monitor.search"),
-                hint("tui.monitor.tree"),
-                hint("tui.monitor.filter"),
-                hint("tui.monitor.nextAttention"),
-                hint("tui.monitor.refresh"),
-                hint("tui.monitor.group1"),
-                hint("tui.monitor.group9"),
-                hint("tui.control.down"),
-                hint("tui.control.submit"),
-                hint("tui.control.right"),
-                hint("tui.control.left"),
-                hint("tui.monitor.nextPage")
-            )
+            );
+            hint("monitor", "tui.monitor.search", "search");
+            hint("monitor", "tui.control.submit", "open");
+            "MONITOR"
         } else {
-            format!(
-                "COMPOSER FOCUS · {} focus · click selects",
-                self.shortcut_hint("chat", "tui.monitor.toggle")
-            )
-        }
+            hint("chat", "tui.monitor.toggle", "focus");
+            parts.push("click selects".to_owned());
+            "COMPOSER"
+        };
+        parts.insert(0, title.to_owned());
+        parts.join(" · ")
     }
 
     /// Apply canonical session metadata from an attach/list response.

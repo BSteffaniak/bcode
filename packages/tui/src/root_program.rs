@@ -1159,10 +1159,12 @@ impl BcodeRuntimeModel {
 
     #[allow(dead_code)]
     pub fn new(
-        chat: ActiveChat,
+        mut chat: ActiveChat,
         settings: TuiRuntimeSettings,
         mut loop_state: ChatLoopState,
     ) -> Self {
+        chat.app
+            .set_effective_keymap(settings.keymap().shared_registry());
         loop_state
             .set_session_picker_launch_directory(settings.launch_working_directory().to_path_buf());
         loop_state.set_slash_palette_settings(settings.completion_settings());
@@ -9367,6 +9369,70 @@ mod tests {
             assert_eq!(model.chat.app.composer().text(), "draft");
             drop(model);
         }
+    }
+
+    #[tokio::test]
+    async fn monitor_footer_uses_dispatch_defaults_after_session_switch() {
+        use bmux_tui::event::Event;
+        use bmux_tui_runtime::{Program, RuntimeEvent};
+
+        let mut model = root_test_model();
+        crate::session_flow::prepare_switch_session(
+            &mut model.chat,
+            bcode_session_models::SessionId::new(),
+            None,
+        );
+        crate::session_flow::switch_to_draft_session(&mut model.chat);
+        model
+            .update(RuntimeEvent::Terminal(Event::Key(
+                bmux_keyboard::parse_key_stroke("ctrl+g").unwrap(),
+            )))
+            .unwrap();
+        assert_eq!(
+            model.chat.app.monitor_frame().0.footer,
+            "MONITOR · escape composer · p pin · / search · enter open"
+        );
+        model.route_terminal_event(Event::Key(bmux_keyboard::parse_key_stroke("/").unwrap()));
+        assert_eq!(
+            model.chat.app.monitor_frame().0.footer,
+            "SEARCH · enter done · escape composer"
+        );
+        drop(model);
+    }
+
+    #[tokio::test]
+    async fn monitor_footer_tracks_remaps_and_omits_disabled_shortcuts() {
+        let mut config = bcode_config::TuiConfig::default();
+        config
+            .keybindings
+            .chat
+            .insert("ctrl+y".into(), "tui.monitor.toggle".into());
+        config.keybindings.scopes.insert(
+            "monitor".into(),
+            [
+                ("q".into(), "tui.control.cancel".into()),
+                ("v".into(), "tui.monitor.pin".into()),
+                ("/".into(), String::new()),
+            ]
+            .into(),
+        );
+        let mut model = root_test_model_with_tui_config(&config);
+        crate::session_flow::switch_to_draft_session(&mut model.chat);
+        let key =
+            |name| bmux_tui::event::Event::Key(bmux_keyboard::parse_key_stroke(name).unwrap());
+        model.route_terminal_event(key("ctrl+y"));
+        assert_eq!(
+            model.chat.app.monitor_frame().0.footer,
+            "MONITOR · q composer · v pin · enter open"
+        );
+        model.route_terminal_event(key("v"));
+        assert!(model.chat.app.monitor_frame().0.footer.contains("v unpin"));
+        model.route_terminal_event(key("q"));
+        assert_eq!(
+            model.chat.app.monitor_frame().0.footer,
+            "COMPOSER · ctrl+y focus · click selects"
+        );
+        drop(model);
     }
 
     #[tokio::test]
