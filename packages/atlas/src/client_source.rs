@@ -4,7 +4,13 @@
 //! and catalog deltas described in `docs/atlas-daemon-contracts.md`. Contracts not wired here
 //! use the trait's fallbacks.
 
-use bcode_client::{BcodeClient, ClientError, SessionCatalogWatcher, SessionWatcher};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use bcode_client::{
+    BcodeClient, ClientError, SessionCatalogWatcher, SessionSubscription, SessionSubscriptions,
+    SessionWatcher,
+};
 use bcode_session_models::{
     ProjectionWindowRequest, SessionActivityPage, SessionActivityQuery,
     SessionActivityWatchDelivery, SessionActivityWatchHandle, SessionActivityWatchScope,
@@ -14,7 +20,8 @@ use bcode_session_models::{
 };
 
 use crate::source::{
-    AtlasDataSource, CatalogChange, SessionGlance, SourceCapabilities, SourceError, SubtreeProbe,
+    AtlasDataSource, BudgetRequest, CatalogChange, SessionGlance, SourceCapabilities, SourceError,
+    SubtreeProbe,
 };
 
 fn client_error(error: &ClientError) -> SourceError {
@@ -28,25 +35,42 @@ fn application_error(failure: SessionApplicationFailure) -> SourceError {
     }
 }
 
+/// Activity watches carried by one multiplexed subscription connection.
+#[derive(Debug)]
+struct Multiplexed {
+    subscriptions: SessionSubscriptions,
+    watches: Mutex<BTreeMap<SessionId, Arc<futures::lock::Mutex<SessionSubscription>>>>,
+}
+
 /// [`AtlasDataSource`] over a [`BcodeClient`].
+///
+/// After [`AtlasDataSource::negotiate`], activity watches share one multiplexed subscription
+/// connection with the negotiated budget. Without it, or after that connection is lost, each
+/// watch uses its own dedicated connection within today's limits. Projection windows always
+/// use dedicated session watchers.
 #[derive(Debug, Clone)]
 pub struct ClientDataSource {
     client: BcodeClient,
-    capabilities: SourceCapabilities,
+    capabilities: Arc<Mutex<SourceCapabilities>>,
+    multiplexed: Arc<Mutex<Option<Arc<Multiplexed>>>>,
 }
 
+/// Limits without a negotiated subscription connection.
+const DEDICATED: SourceCapabilities = SourceCapabilities {
+    glance_batch: Some(bcode_session_models::MAX_SESSION_GLANCE_BATCH),
+    catalog_deltas: true,
+    subtree_probe: Some(bcode_session_models::MAX_SESSION_SUBTREE_PROBE_BATCH),
+    ..SourceCapabilities::CURRENT_DAEMON
+};
+
 impl ClientDataSource {
-    /// A source over `client` with today's daemon limits.
+    /// A source over `client` with today's dedicated-connection limits.
     #[must_use]
-    pub const fn new(client: BcodeClient) -> Self {
+    pub fn new(client: BcodeClient) -> Self {
         Self {
             client,
-            capabilities: SourceCapabilities {
-                glance_batch: Some(bcode_session_models::MAX_SESSION_GLANCE_BATCH),
-                catalog_deltas: true,
-                subtree_probe: Some(bcode_session_models::MAX_SESSION_SUBTREE_PROBE_BATCH),
-                ..SourceCapabilities::CURRENT_DAEMON
-            },
+            capabilities: Arc::new(Mutex::new(DEDICATED)),
+            multiplexed: Arc::default(),
         }
     }
 
@@ -55,6 +79,52 @@ impl ClientDataSource {
     pub const fn client(&self) -> &BcodeClient {
         &self.client
     }
+
+    /// The live multiplexed connection, forgetting one that was lost.
+    fn multiplexed(&self) -> Option<Arc<Multiplexed>> {
+        let mut multiplexed = self
+            .multiplexed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if multiplexed
+            .as_ref()
+            .is_some_and(|current| current.subscriptions.is_closed())
+        {
+            *multiplexed = None;
+            *self
+                .capabilities
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = DEDICATED;
+        }
+        multiplexed.clone()
+    }
+
+    fn watch(
+        &self,
+        handle: SessionActivityWatchHandle,
+    ) -> Option<Arc<futures::lock::Mutex<SessionSubscription>>> {
+        let multiplexed = self.multiplexed.lock().ok()?.clone()?;
+        let watches = multiplexed
+            .watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        watches.get(&handle.watch_id).cloned()
+    }
+
+    fn forget(&self, handle: SessionActivityWatchHandle) -> bool {
+        self.multiplexed
+            .lock()
+            .ok()
+            .and_then(|multiplexed| multiplexed.clone())
+            .is_some_and(|multiplexed| {
+                multiplexed
+                    .watches
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&handle.watch_id)
+                    .is_some()
+            })
+    }
 }
 
 impl AtlasDataSource for ClientDataSource {
@@ -62,7 +132,45 @@ impl AtlasDataSource for ClientDataSource {
     type CatalogWatch = SessionCatalogWatcher;
 
     fn capabilities(&self) -> SourceCapabilities {
-        self.capabilities
+        *self
+            .capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn negotiate(&self, request: BudgetRequest) -> Result<SourceCapabilities, SourceError> {
+        let dedicated = DEDICATED;
+        let watches = request
+            .activity_targets
+            .div_ceil(dedicated.max_watch_targets)
+            .max(1);
+        let subscriptions = self
+            .client
+            .open_session_subscriptions(bcode_session_models::SessionSubscriptionBudgets {
+                live: 0,
+                windows: 0,
+                activity: u16::try_from(watches).unwrap_or(u16::MAX),
+            })
+            .await
+            .map_err(|error| client_error(&error))?;
+        let granted = SourceCapabilities {
+            max_activity_watches: usize::from(
+                subscriptions.capabilities().activity.max_subscriptions,
+            ),
+            ..dedicated
+        };
+        *self
+            .multiplexed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Multiplexed {
+            subscriptions,
+            watches: Mutex::default(),
+        }));
+        *self
+            .capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = granted;
+        Ok(granted)
     }
 
     async fn list_catalog_page(
@@ -170,24 +278,68 @@ impl AtlasDataSource for ClientDataSource {
         &self,
         scope: SessionActivityWatchScope,
     ) -> Result<SessionActivityWatchHandle, SourceError> {
-        SessionApplication::open_activity_watch(&self.client, scope)
+        let Some(multiplexed) = self.multiplexed() else {
+            return SessionApplication::open_activity_watch(&self.client, scope)
+                .await
+                .map_err(application_error);
+        };
+        let subscription = multiplexed
+            .subscriptions
+            .subscribe(bcode_session_models::SessionSubscriptionTarget::Activity { scope })
             .await
-            .map_err(application_error)
+            .map_err(|error| client_error(&error))?;
+        // A connection-local identity; deliveries are re-labelled with it.
+        let handle = SessionActivityWatchHandle {
+            watch_id: SessionId::new(),
+            epoch: SessionId::new(),
+        };
+        multiplexed
+            .watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                handle.watch_id,
+                Arc::new(futures::lock::Mutex::new(subscription)),
+            );
+        Ok(handle)
     }
 
     async fn pull_activity_watch(
         &self,
         handle: SessionActivityWatchHandle,
     ) -> Result<SessionActivityWatchDelivery, SourceError> {
-        SessionApplication::pull_activity_watch(&self.client, handle)
-            .await
-            .map_err(application_error)
+        let Some(watch) = self.watch(handle) else {
+            return SessionApplication::pull_activity_watch(&self.client, handle)
+                .await
+                .map_err(application_error);
+        };
+        let mut subscription = watch.lock().await;
+        loop {
+            match subscription.recv().await.map(|delivery| delivery.payload) {
+                Some(bcode_session_models::SessionSubscriptionPayload::Activity {
+                    mut delivery,
+                }) => {
+                    delivery.handle = handle;
+                    return Ok(delivery);
+                }
+                Some(bcode_session_models::SessionSubscriptionPayload::Window { .. }) => {}
+                Some(bcode_session_models::SessionSubscriptionPayload::Ended { .. }) | None => {
+                    drop(subscription);
+                    self.forget(handle);
+                    return Err(SourceError::Closed);
+                }
+            }
+        }
     }
 
     async fn close_activity_watch(
         &self,
         handle: SessionActivityWatchHandle,
     ) -> Result<bool, SourceError> {
+        // Dropping the last reference to a multiplexed watch unsubscribes it.
+        if self.forget(handle) {
+            return Ok(true);
+        }
         SessionApplication::close_activity_watch(&self.client, handle)
             .await
             .map_err(application_error)
