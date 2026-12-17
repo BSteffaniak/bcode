@@ -4,6 +4,7 @@
 
 //! Git worktree tool plugin for Bcode.
 
+mod atlas;
 #[cfg(feature = "tui")]
 mod cli;
 #[cfg(feature = "tui")]
@@ -55,6 +56,9 @@ impl RustPlugin for WorktreePlugin {
             _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(&context),
             _ if command_service::is_command_request(&context.request) => {
                 invoke_command_service(&context.request)
+            }
+            _ if atlas::is_atlas_request(&context.request) => {
+                atlas::invoke_atlas_service(&context.request)
             }
             _ => ServiceResponse::error(
                 "unsupported_interface",
