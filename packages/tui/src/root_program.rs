@@ -1866,8 +1866,21 @@ impl BcodeRuntimeModel {
         if self.loop_state.modal_foreground() || !self.chat.app.child_panel_open() {
             return None;
         }
+        // The interaction paints over the chrome even where it registers no hit.
+        if self.loop_state.has_interactive_surface()
+            && self
+                .loop_state
+                .active_interactive_surface_geometry()
+                .is_some_and(|geometry| geometry.destination.contains(mouse.position))
+        {
+            return None;
+        }
         let hit = self.committed_hits.hit_mouse(mouse);
         let key = hit.as_ref().map(|hit| hit.id().as_str());
+        if key == Some(super::inspector::INSPECTOR_HIT_ID) {
+            // An inspector press is not an outside press dismissing the monitor.
+            return None;
+        }
         let action = key.and_then(MonitorAction::from_key);
         if key != Some("child-monitor-panel") && action.is_none() {
             if let MouseEventKind::Down(button) = mouse.kind
@@ -3991,6 +4004,18 @@ fn commit_root_presentation<W: std::io::Write>(
     terminal: &bmux_tui::terminal::Terminal<&mut W>,
     layout: Option<super::render::FrameLayout>,
 ) {
+    // A tiny layout may omit the monitor entirely. Modal backdrops intentionally
+    // hide background hits, so reconcile focus only on a committed chat frame.
+    if program.chat.app.child_panel_focused()
+        && !program.loop_state.modal_foreground()
+        && !terminal
+            .hits()
+            .regions()
+            .iter()
+            .any(|hit| hit.id.as_str() == "child-monitor-panel")
+    {
+        program.chat.app.release_child_panel_focus();
+    }
     program.synchronize_composer_interaction_with_paint(true);
     program.committed_hits = terminal.hits().clone();
     program.committed_selection = terminal.selection().clone();
@@ -4679,6 +4704,22 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 )
                 .into());
             }
+            // Route monitor input before interaction interrupts, completion and plugin input.
+            bmux_tui_runtime::RuntimeEvent::Terminal(event)
+            | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(event))
+                if !self.loop_state.modal_foreground()
+                    && match &event {
+                        Event::Key(stroke) => {
+                            self.chat.app.child_panel_focused()
+                                || self.settings.keymap().action("chat", *stroke)
+                                    == Some("tui.monitor.toggle")
+                        }
+                        Event::Paste(_) => self.chat.app.child_panel_focused(),
+                        _ => false,
+                    } =>
+            {
+                self.route_terminal_event(event)
+            }
             // Capture monitor gestures before completion, inline tools and transcript scrolling.
             bmux_tui_runtime::RuntimeEvent::Terminal(Event::Mouse(mouse))
             | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(
@@ -4796,11 +4837,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                         return Ok(bmux_tui_runtime::Update::redraw());
                     }
                 }
-                // A stale completion must not accept or edit the draft under monitor focus.
-                let monitor_owns = self.chat.app.child_panel_focused()
-                    && !self.loop_state.modal_foreground()
-                    && matches!(event, Event::Key(_) | Event::Paste(_));
-                let outcome = if transcript_focus_owns || monitor_owns {
+                let outcome = if transcript_focus_owns {
                     bmux_tui::event::EventOutcome::Ignored
                 } else {
                     self.compose_focused_input_event(&event)
@@ -9193,6 +9230,140 @@ mod tests {
                 .unwrap()
                 .contains("Completed operation")
         );
+    }
+
+    #[tokio::test]
+    async fn monitor_owns_input_above_question_but_below_permission() {
+        use bmux_tui::event::Event;
+        use bmux_tui::geometry::Rect;
+        use bmux_tui_runtime::{Program, RuntimeEvent};
+
+        let mut model = root_test_model();
+        let mut config = model.chat.app.tui_config().clone();
+        config.interactions.placement = bcode_config::TuiInteractionPlacement::Pinned;
+        model.chat.app.apply_tui_config(config);
+        let surface = question_surface_with_questions_for_root_test(
+            model.settings.keymap(),
+            serde_json::json!([{
+                "header": null, "question": "Path", "options": [],
+                "control": "radio", "selection_mode": "single", "custom": true,
+                "custom_mode": "additional", "required": true
+            }]),
+        )
+        .await;
+        model
+            .loop_state
+            .install_interactive_surface_for_test(surface);
+        let mut bytes = Vec::new();
+        let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 80, 30));
+        paint_focused_owner_for_root_test(&mut model, &mut terminal);
+        let key = |name| {
+            RuntimeEvent::Terminal(Event::Key(bmux_keyboard::parse_key_stroke(name).unwrap()))
+        };
+        for stroke in ["ctrl+g", "/", "x"] {
+            model.update(key(stroke)).unwrap();
+        }
+        model
+            .update(RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(
+                Event::Paste("子".into()),
+            )))
+            .unwrap();
+        assert_eq!(model.chat.app.monitor_filter(), "x子");
+        model.update(key("escape")).unwrap();
+        assert!(!model.chat.app.child_panel_open());
+        model.update(key("a")).unwrap();
+        paint_focused_owner_for_root_test(&mut model, &mut terminal);
+        assert_eq!(
+            model
+                .loop_state
+                .interactive_focused_text_field()
+                .unwrap()
+                .document
+                .text,
+            "a"
+        );
+
+        model.chat.app.open_child_panel();
+        model.loop_state.permission_dialog = Some(
+            super::super::permission_dialog::PermissionDialogState::new(sample_batch_permission())
+                .with_batch_remaining(5),
+        );
+        model.update(key("escape")).unwrap();
+        assert!(
+            model
+                .loop_state
+                .permission_dialog
+                .as_ref()
+                .unwrap()
+                .pending_decline()
+                .is_some()
+        );
+        assert!(model.chat.app.child_panel_focused());
+    }
+
+    #[tokio::test]
+    async fn monitor_defers_mouse_to_inspector_and_interaction_above_it() {
+        use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
+        use bmux_tui::geometry::{Point, Rect};
+        use bmux_tui::hit::HitRegion;
+
+        let mut model = root_test_model();
+        model.chat.app.open_child_panel();
+        let area = Rect::new(2, 3, 10, 4);
+        let press = MouseEvent::new(MouseEventKind::Down(MouseButton::Left), Point::new(3, 4));
+        model
+            .committed_hits
+            .push(HitRegion::new(crate::inspector::INSPECTOR_HIT_ID, area));
+        assert!(model.route_monitor_mouse(press).is_none());
+        assert!(model.chat.app.child_panel_focused());
+
+        model.chat.app.monitor_toggle_pin();
+        model.chat.app.release_child_panel_focus();
+        model.committed_hits = bmux_tui::hit::HitMap::default()
+            .with_region(HitRegion::new("child-monitor-panel", area));
+        let surface = question_surface_for_root_test(model.settings.keymap()).await;
+        model
+            .loop_state
+            .install_interactive_surface_for_test(surface);
+        model
+            .loop_state
+            .set_interactive_surface_geometry_for_test(Some(
+                crate::chat_loop::InteractiveSurfaceGeometry {
+                    placement: crate::chat_loop::InteractiveSurfacePlacement::Transcript,
+                    logical_height: area.height,
+                    visible_logical_offset: 0,
+                    destination: area,
+                },
+            ));
+        assert!(model.route_monitor_mouse(press).is_none());
+        assert!(!model.chat.app.child_panel_focused());
+        assert!(model.monitor_press.is_none());
+    }
+
+    #[tokio::test]
+    async fn monitor_releases_invisible_focus_on_tiny_frame_without_losing_pin() {
+        use bmux_tui::geometry::Rect;
+        use bmux_tui_runtime::{Program, RuntimeEvent};
+
+        for pinned in [false, true] {
+            let mut model = root_test_model();
+            model.chat.app.open_child_panel();
+            if pinned {
+                model.chat.app.monitor_toggle_pin();
+            }
+            let mut bytes = Vec::new();
+            let mut terminal =
+                bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 80, 3));
+            paint_focused_owner_for_root_test(&mut model, &mut terminal);
+            assert!(!model.chat.app.child_panel_focused());
+            assert_eq!(model.chat.app.child_panel_open(), pinned);
+            model
+                .update(RuntimeEvent::Terminal(bmux_tui::event::Event::Paste(
+                    "draft".into(),
+                )))
+                .unwrap();
+            assert_eq!(model.chat.app.composer().text(), "draft");
+        }
     }
 
     #[tokio::test]
