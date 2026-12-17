@@ -162,6 +162,7 @@ use bmux_tui::composition::TextBlock;
 use bmux_tui::frame::Frame;
 use bmux_tui::geometry::Rect;
 use bmux_tui::hit::{HitRegion, HitRole};
+use bmux_tui::layout::{Direction, Split, centered, split_trailing};
 use bmux_tui::paint::{LocalRect, PaintCx};
 use bmux_tui::prelude::{Line, Span, Style};
 #[cfg(test)]
@@ -359,6 +360,7 @@ pub struct FrameLayout {
     monitor_focused: bool,
     activity: Rect,
     status: Rect,
+    workspace_strip: Rect,
     composer: Rect,
     composer_content: Rect,
 }
@@ -383,6 +385,12 @@ impl FrameLayout {
         self.activity
     }
 
+    /// Workspace mouse target directly above the composer, empty when not shown.
+    #[must_use]
+    pub const fn workspace_strip(self) -> Rect {
+        self.workspace_strip
+    }
+
     /// Return the composer panel area.
     #[must_use]
     pub const fn composer(self) -> Rect {
@@ -396,26 +404,35 @@ pub fn transcript_area_for_frame(app: &BmuxApp, area: Rect) -> Rect {
     if area.is_empty() {
         return area;
     }
-    let body = screen_rows(app, area).body;
-    if app.child_panel_open() && app.monitor_pinned() {
-        body.inset(bmux_tui::geometry::Insets::new(
-            0,
-            0,
-            monitor_height(body, true),
-            0,
-        ))
-    } else {
-        body
-    }
+    screen_rows(app, chat_columns(app, area).first).body
 }
 
-/// The full-width rows of one frame: header, transcript body, status line, and composer.
+fn chat_columns(app: &BmuxApp, area: Rect) -> Split {
+    split_sidebar(area, app.monitor_pinned(), app.sidebar_width())
+}
+
+fn split_sidebar(area: Rect, pinned: bool, requested: u16) -> Split {
+    let width = if !pinned || area.width < 90 {
+        0
+    } else {
+        let preferred = if requested == 0 {
+            (area.width / 4).clamp(32, 38)
+        } else {
+            requested
+        };
+        preferred.min(area.width.saturating_sub(64))
+    };
+    split_trailing(area, Direction::Horizontal, width)
+}
+
+/// The rows of the chat column, measured after reserving the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScreenRows {
     header: Rect,
     body: Rect,
     activity: Rect,
     status: Rect,
+    workspace_strip: Rect,
     composer: Rect,
 }
 
@@ -424,17 +441,23 @@ struct ScreenRows {
 /// and, while busy, an activity row above them when the theme gives activity its own row.
 /// The body takes the rows in between.
 fn screen_rows(app: &BmuxApp, area: Rect) -> ScreenRows {
+    chat_rows(app, area, app.workspace_strip(area.width).is_some())
+}
+
+fn chat_rows(app: &BmuxApp, area: Rect, show_strip: bool) -> ScreenRows {
     let chrome = TuiTheme::for_app(app);
     let header_height = u16::from(chrome.header.is_shown()).min(area.height);
     let header = Rect::new(area.x, area.y, area.width, header_height);
     let top = header.bottom();
-    let composer_height = composer_height(app, area);
+    let composer_height = composer_height(app, area).min(area.height.saturating_sub(header_height));
     let status_height = queue_status_height(app, area.width).min(
         area.bottom()
             .saturating_sub(composer_height)
             .saturating_sub(top),
     );
-    let bottom_height = composer_height.saturating_add(status_height);
+    let strip_height =
+        u16::from(area.height > header_height + composer_height + status_height && show_strip);
+    let bottom_height = composer_height + status_height + strip_height;
     let bottom_y = area.bottom().saturating_sub(bottom_height).max(top);
     let activity_height = u16::from(
         app.presented_theme().unit_chrome.activity.placement
@@ -448,20 +471,27 @@ fn screen_rows(app: &BmuxApp, area: Rect) -> ScreenRows {
         area.width,
         activity_height,
     );
-    let (status_y, composer_y) = match chrome.status.placement {
+    let (status_y, strip_y) = match chrome.status.placement {
         bcode_tui_theme::chrome::StatusPlacement::AboveComposer => {
             (bottom_y, bottom_y.saturating_add(status_height))
         }
-        bcode_tui_theme::chrome::StatusPlacement::BelowComposer => {
-            (bottom_y.saturating_add(composer_height), bottom_y)
-        }
+        bcode_tui_theme::chrome::StatusPlacement::BelowComposer => (
+            bottom_y.saturating_add(strip_height + composer_height),
+            bottom_y,
+        ),
     };
     ScreenRows {
         header,
         body: Rect::new(area.x, top, area.width, activity.y.saturating_sub(top)),
         activity,
         status: Rect::new(area.x, status_y, area.width, status_height),
-        composer: Rect::new(area.x, composer_y, area.width, composer_height),
+        workspace_strip: Rect::new(area.x, strip_y, area.width, strip_height),
+        composer: Rect::new(
+            area.x,
+            strip_y.saturating_add(strip_height),
+            area.width,
+            composer_height,
+        ),
     }
 }
 
@@ -623,6 +653,14 @@ pub fn render_prepared_damage_with(
     if intersects(layout.header) {
         render_header_damage(app, layout.header, frame, &theme);
     }
+    let strip = layout.workspace_strip();
+    if !strip.is_empty() && intersects(strip) {
+        let row = LocalRect::terminal(strip);
+        frame.fill(row, " ", app.presented_theme().canvas);
+        if let Some(line) = app.workspace_strip(strip.width) {
+            frame.write_line(row, &line);
+        }
+    }
     if intersects(layout.composer) {
         frame.fill(
             LocalRect::terminal(layout.composer),
@@ -723,6 +761,7 @@ impl FrameLayout {
                 body,
                 activity: empty,
                 status: empty,
+                workspace_strip: empty,
                 composer: empty,
                 ..self
             },
@@ -730,35 +769,17 @@ impl FrameLayout {
         )
     }
 
-    /// Resolve after other docks so the monitor never covers their controls. Stable viewport
-    /// budgets keep live tree updates from resizing the transcript or moving the popover.
+    /// A switcher or management view moves the single monitor paint target into
+    /// the chat body. Never reclaim the reserved column or cover a chat dock.
     fn with_monitor(mut self, app: &BmuxApp) -> Self {
-        if app.child_panel_open() {
-            self.monitor_focused = app.child_panel_focused();
-            self.place_monitor(app.monitor_pinned());
+        self.monitor_focused = app.child_panel_focused();
+        if app.monitor_expanded()
+            || app.monitor_overlay()
+            || (self.monitor.is_empty() && self.monitor_focused)
+        {
+            self.monitor = monitor_overlay(self.body, app.monitor_expanded());
         }
         self
-    }
-
-    fn place_monitor(&mut self, pinned: bool) {
-        use bmux_tui::geometry::Insets;
-
-        let height = monitor_height(self.body, pinned);
-        if height == 0 {
-            return;
-        }
-        let (reserved, area) = self.with_bottom_dock(height);
-        if pinned {
-            self.body = reserved.body;
-            self.monitor = area;
-        } else {
-            let gutter = match area.width {
-                0..=49 => 0,
-                50..=105 => 1,
-                width => (width.saturating_sub(132) / 2).max(2),
-            };
-            self.monitor = area.inset(Insets::new(0, gutter, 0, gutter));
-        }
     }
 
     /// A stationary popover must not scroll with the transcript behind it.
@@ -794,21 +815,27 @@ fn frame_layout(app: &BmuxApp, area: Rect) -> Option<FrameLayout> {
         return None;
     }
 
+    let Split {
+        first: area,
+        second: monitor,
+    } = chat_columns(app, area);
     let ScreenRows {
         header,
         body,
         activity,
         status,
+        workspace_strip,
         composer,
     } = screen_rows(app, area);
     Some(FrameLayout {
         area,
         header,
         body,
-        monitor: Rect::default(),
+        monitor,
         monitor_focused: false,
         activity,
         status,
+        workspace_strip,
         composer,
         composer_content: composer_content_area(composer, &TuiTheme::for_app(app)),
     })
@@ -1058,16 +1085,23 @@ fn short_session_id(session_id: &str) -> String {
     format!("#{}", session_id.chars().take(8).collect::<String>())
 }
 
-/// Leave at least one transcript row and enough space for a framed monitor item.
-fn monitor_height(body: Rect, pinned: bool) -> u16 {
+/// Keep a sliver of transcript visible even on a constrained terminal.
+fn monitor_overlay(body: Rect, expanded: bool) -> Rect {
     if body.width < 3 || body.height < 4 {
-        return 0;
+        return Rect::default();
     }
-    if pinned {
-        (body.height / 2).clamp(3, 18)
+    let (width, height) = if expanded {
+        (
+            body.width.saturating_sub(4).max(3),
+            body.height.saturating_sub(2).max(3),
+        )
     } else {
-        body.height
-    }
+        (
+            body.width.saturating_sub(4).clamp(3, 64),
+            body.height.saturating_sub(2).clamp(3, 14),
+        )
+    };
+    centered(body, bmux_tui::geometry::Size::new(width, height))
 }
 
 fn render_status(

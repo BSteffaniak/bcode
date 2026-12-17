@@ -369,29 +369,78 @@ fn a_status_message_too_long_for_the_line_is_shown_shortened_not_dropped() {
 }
 
 #[test]
-fn popover_preserves_transcript_and_pinned_monitor_docks_above_other_controls() {
-    let app = app_with(|_| {});
-    for (width, height) in [(2, 24), (80, 6), (40, 16), (120, 30), (200, 60)] {
-        let base = frame_layout(&app, Rect::new(2, 3, width, height)).unwrap();
-        let (normal, dock) = base.with_bottom_dock(2);
-        let mut floating = normal;
-        floating.place_monitor(false);
-        let mut pinned = normal;
-        pinned.place_monitor(true);
-        assert_eq!(floating.body, normal.body);
-        assert!(!pinned.monitor_overlays_body());
-        if width < 3 || normal.body.height < 4 {
-            assert!(floating.monitor.is_empty() && pinned.monitor.is_empty());
-            continue;
-        }
-        assert!(floating.monitor_overlays_body());
-        assert_eq!(floating.monitor.bottom(), dock.y);
-        assert_eq!(pinned.monitor.bottom(), dock.y);
-        assert_eq!(pinned.body.bottom(), pinned.monitor.y);
-        assert_eq!(pinned.monitor.width, normal.body.width);
-        assert!(pinned.body.height > 0);
+fn sidebar_reserves_chat_before_measuring_chrome_and_docks() {
+    let mut app = app_with(|_| {});
+    app.open_child_panel();
+    if !app.monitor_pinned() {
+        app.monitor_toggle_pin();
     }
-    drop(app);
+    app.release_child_panel_focus();
+    for (width, reserved) in [(89, 0), (90, 26), (100, 32), (144, 36), (200, 38), (80, 0)] {
+        let area = Rect::new(2, 3, width, 30);
+        let layout = prepare_frame(&mut app, area).unwrap();
+        let chat = Rect::new(2, 3, width - reserved, 30);
+        assert_eq!(layout.monitor, Rect::new(chat.right(), 3, reserved, 30));
+        assert!(!layout.monitor_overlays_body());
+        assert_eq!(layout.body, transcript_area_for_frame(&app, area));
+        for row in [layout.header, layout.body, layout.status, layout.composer] {
+            assert_eq!((row.x, row.width), (chat.x, chat.width));
+        }
+        assert_eq!(layout.composer_content, app.composer_content_area());
+        let (_, dock) = layout.with_bottom_dock(2);
+        let (takeover, dialog) = layout.with_takeover_dock(5);
+        assert_eq!(dock.right(), chat.right());
+        assert_eq!(dialog.right(), chat.right());
+        assert!(takeover.workspace_strip().is_empty());
+    }
+}
+
+#[test]
+fn sidebar_preference_and_centered_overlays_respect_chat_bounds() {
+    let area = Rect::new(2, 3, 160, 40);
+    assert_eq!(split_sidebar(area, false, 48).first, area);
+    assert_eq!(split_sidebar(area, true, u16::MAX).first.width, 64);
+    let columns = split_sidebar(area, true, 48);
+    assert_eq!(columns.second.width, 48);
+    let body = columns.first;
+    assert_eq!(monitor_overlay(body, false), Rect::new(26, 16, 64, 14));
+    assert_eq!(monitor_overlay(body, true), Rect::new(4, 4, 108, 38));
+    for width in 0..=5 {
+        for height in 0..=6 {
+            let tiny = Rect::new(2, 3, width, height);
+            for expanded in [false, true] {
+                let panel = monitor_overlay(tiny, expanded);
+                assert_eq!(panel.is_empty(), width < 3 || height < 4);
+                assert!(panel.is_empty() || panel.intersection(tiny) == panel);
+            }
+        }
+    }
+}
+
+#[test]
+fn workspace_strip_abuts_composer_for_either_status_placement() {
+    for placement in [
+        StatusPlacement::AboveComposer,
+        StatusPlacement::BelowComposer,
+    ] {
+        let app = app_with(|chrome| chrome.status.placement = placement);
+        let chat = Rect::new(2, 3, 72, 24);
+        let normal = chat_rows(&app, chat, false);
+        let rows = chat_rows(&app, chat, true);
+        assert!(normal.workspace_strip.is_empty());
+        assert_eq!(
+            rows.workspace_strip,
+            Rect::new(2, rows.composer.y - 1, 72, 1)
+        );
+        assert!(rows.workspace_strip.intersection(rows.status).is_empty());
+        assert_eq!(rows.composer, normal.composer);
+        assert_eq!(rows.body.height + 1, normal.body.height);
+        assert!(
+            chat_rows(&app, Rect::new(0, 0, 72, 1), true)
+                .workspace_strip
+                .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -399,7 +448,7 @@ fn focused_monitor_hides_composer_cursor_and_occludes_only_covered_hits() {
     let mut app = app_with(|_| {});
     app.open_child_panel();
     app.wake_cursor();
-    let area = Rect::new(0, 0, 100, 30);
+    let area = Rect::new(0, 0, 80, 30);
     let layout = prepare_frame(&mut app, area).unwrap();
     assert!(layout.monitor_overlays_body());
     let mut buffer = Buffer::empty(area);
