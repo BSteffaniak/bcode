@@ -21,6 +21,9 @@ pub type ManagedSessionTask<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, ManagedHarnessError>> + Send + 'a>>;
 type Task<'a, T> = ManagedSessionTask<'a, T>;
 
+/// Observations per page of the daemon's watch over a delegated child.
+const DELEGATED_WATCH_PAGE_LIMIT: u16 = 64;
+
 /// Identity retained by the daemon bridge, never decoded from a plugin payload.
 #[derive(Debug, Clone)]
 pub enum ManagedCaller {
@@ -1075,6 +1078,25 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             )
             .map_err(|_| ManagedHarnessError::Invalid)?;
             let failed_submit_scope = self.admit_tool_queue(&state, caller, &owner, &call).await?;
+            // A parent's tool call submitting to its child: the child runs in the background,
+            // so the daemon watches it once the submission is accepted.
+            let delegated_watch = match (caller, &call.harness.kind) {
+                (
+                    ManagedCaller::Invocation {
+                        session_id: parent, ..
+                    },
+                    HarnessRequestKind::Submit { .. },
+                ) if *parent != owner.session_id => Some((
+                    *parent,
+                    bcode_ipc::harness::ManagedSessionPollRequest {
+                        session_id: owner.session_id,
+                        instance_id: call.harness.instance.instance_id.clone(),
+                        generation: owner.generation,
+                        limit: DELEGATED_WATCH_PAGE_LIMIT,
+                    },
+                )),
+                _ => None,
+            };
             let operation = call.harness.kind.operation();
             let release_mutation = match &call.harness.kind {
                 HarnessRequestKind::Close { request: control } => Some(control.mutation_id.clone()),
@@ -1089,6 +1111,12 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             .await;
             self.record_explicit_release(&state, &owner, release_mutation, &result)
                 .await;
+            if result.is_ok()
+                && let Some((parent, query)) = delegated_watch
+            {
+                self.watches
+                    .start_delegated(Arc::downgrade(&state), parent, query);
+            }
             if let Err(error) = &result {
                 log_admitted_failure(operation, *error, failed_submit_scope.is_some());
                 if let Some(scope) = failed_submit_scope {

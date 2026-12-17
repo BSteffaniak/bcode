@@ -13,6 +13,15 @@
 //! record that it ended, and the session would look busy forever. When the watch ends with no
 //! client and no live native work, the daemon releases the session's native transport, so an
 //! idle native process never outlives its last client; reopening the session resumes it.
+//!
+//! A managed child that a parent session's tool call opened or continued (`harness.delegate`,
+//! `harness.continue`) usually has no attached client, yet it must keep running in the
+//! background: its native output, its approvals and its bridged Bcode tool calls are processed
+//! only while it is observed. The daemon therefore watches such a child itself under the
+//! parent's delegating authority until its native work settles. Approvals the agent's policy
+//! decides (including an inherited bypass) are answered under that authority. The idle
+//! transport is kept, so the parent can continue the child; a client attaching to the child
+//! replaces the delegated watch with its own.
 #[cfg(test)]
 #[path = "observation_watch_tests.rs"]
 mod tests;
@@ -46,6 +55,8 @@ type WatchKey = SessionId;
 struct Watch {
     generation: u64,
     cancellation: CancellationToken,
+    /// Driven for a delegating parent rather than an attached client.
+    delegated: bool,
 }
 
 /// Live attachment watches, one per session.
@@ -78,7 +89,10 @@ impl ObservationWatches {
                 return;
             };
             if let Some(existing) = live.get(&key) {
-                if existing.generation == query.generation && !existing.cancellation.is_cancelled()
+                // An attached client takes over from the daemon's delegated watch.
+                if existing.generation == query.generation
+                    && !existing.cancellation.is_cancelled()
+                    && !existing.delegated
                 {
                     return;
                 }
@@ -91,6 +105,7 @@ impl ObservationWatches {
             let watch = Arc::new(Watch {
                 generation: query.generation,
                 cancellation: CancellationToken::new(),
+                delegated: false,
             });
             live.insert(key, Arc::clone(&watch));
             watch
@@ -100,6 +115,55 @@ impl ObservationWatches {
         tokio::spawn(async move {
             let stopped = drive(&state, client, &query, &watch, &long_waits).await;
             tracing::debug!(target: "bcode_server::harness", category = stopped, "managed observation watch stopped");
+            if let Ok(mut live) = live.lock()
+                && live
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &watch))
+            {
+                live.remove(&key);
+            }
+        });
+    }
+
+    /// Watch `query`'s session, a managed child that `parent`'s tool call just opened or
+    /// continued, until its native work settles. Any live watch of the session (an attached
+    /// client's, or an earlier delegated one) is kept.
+    pub fn start_delegated(
+        &self,
+        state: Weak<ServerState>,
+        parent: SessionId,
+        query: ManagedSessionPollRequest,
+    ) {
+        let key = query.session_id;
+        let watch = {
+            let Ok(mut live) = self.live.lock() else {
+                return;
+            };
+            if live.get(&key).is_some_and(|existing| {
+                existing.generation == query.generation && !existing.cancellation.is_cancelled()
+            }) {
+                return;
+            }
+            if let Some(existing) = live.get(&key) {
+                existing.cancellation.cancel();
+            }
+            if !live.contains_key(&key) && live.len() >= MAX_WATCHES {
+                tracing::warn!(target: "bcode_server::harness", category = "capacity", "delegated observation watch rejected");
+                return;
+            }
+            let watch = Arc::new(Watch {
+                generation: query.generation,
+                cancellation: CancellationToken::new(),
+                delegated: true,
+            });
+            live.insert(key, Arc::clone(&watch));
+            watch
+        };
+        let live = Arc::clone(&self.live);
+        let long_waits = Arc::clone(&self.long_waits);
+        tokio::spawn(async move {
+            let stopped = drive_delegated(&state, parent, &query, &watch, &long_waits).await;
+            tracing::debug!(target: "bcode_server::harness", category = stopped, "delegated observation watch stopped");
             if let Ok(mut live) = live.lock()
                 && live
                     .get(&key)
@@ -273,6 +337,87 @@ async fn drive(
             Err(error) => {
                 if consecutive_failures.is_multiple_of(FAILURE_WARN_INTERVAL) {
                     tracing::warn!(target: "bcode_server::harness", category = %error, consecutive_failures = consecutive_failures + 1, "managed observation watch page failed; native output is not being recorded");
+                }
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                delay = (delay * 2).clamp(MIN_FAILURE_BACKOFF, MAX_FAILURE_BACKOFF);
+            }
+        }
+    }
+}
+
+/// Observe a delegated child as the daemon, answering policy-decided approvals under the
+/// parent's delegating authority, until its native work settles. The first page always runs, so
+/// a submission whose busy evidence is not committed yet is still observed.
+async fn drive_delegated(
+    state: &Weak<ServerState>,
+    parent: SessionId,
+    query: &ManagedSessionPollRequest,
+    watch: &Watch,
+    long_waits: &Arc<tokio::sync::Semaphore>,
+) -> &'static str {
+    let caller = crate::harness_dispatch::ManagedCaller::ParentDelegation { parent };
+    let mut delay = Duration::ZERO;
+    let mut consecutive_failures: u32 = 0;
+    let mut first = true;
+    loop {
+        if !delay.is_zero() {
+            tokio::select! {
+                biased;
+                () = watch.cancellation.cancelled() => return "cancelled",
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+        if watch.cancellation.is_cancelled() {
+            return "cancelled";
+        }
+        let Some(live) = state.upgrade() else {
+            return "state_unavailable";
+        };
+        if live
+            .shutdown_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return "shutdown";
+        }
+        let Some(backend) = live.managed_sessions.get().cloned() else {
+            return "backend_unavailable";
+        };
+        drop(live);
+        // The idle transport is kept: the parent continues the child through it.
+        if !first && !backend.native_session_busy(query.session_id) {
+            return "settled";
+        }
+        first = false;
+        let permit = Arc::clone(long_waits).try_acquire_owned().ok();
+        let wait = if permit.is_some() {
+            WATCH_WAIT_MILLIS
+        } else {
+            0
+        };
+        let started = Instant::now();
+        let result = backend.poll_owned_observations(query, wait).await;
+        drop(permit);
+        match result {
+            Ok(progress) => {
+                consecutive_failures = 0;
+                let waited =
+                    wait > 0 && started.elapsed() >= Duration::from_millis(u64::from(wait / 2));
+                delay = next_delay(progress, waited, delay);
+                if backend
+                    .apply_agent_policy(&caller, query.session_id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    delay = Duration::ZERO;
+                }
+            }
+            Err(error) if terminal(error) => {
+                tracing::debug!(target: "bcode_server::harness", category = %error, "delegated observation watch stopped by a failed page");
+                return "owner_changed";
+            }
+            Err(error) => {
+                if consecutive_failures.is_multiple_of(FAILURE_WARN_INTERVAL) {
+                    tracing::warn!(target: "bcode_server::harness", category = %error, consecutive_failures = consecutive_failures + 1, "delegated observation watch page failed; the child's native output is not being recorded");
                 }
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 delay = (delay * 2).clamp(MIN_FAILURE_BACKOFF, MAX_FAILURE_BACKOFF);

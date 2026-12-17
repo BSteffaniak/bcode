@@ -440,6 +440,15 @@ Long holds occupy a shared plugin invocation slot, so only a bounded number of s
 at once; others use short pages with backoff. Explicit `observe` callers that pass their own
 cursor are unaffected; a watch is attachment-scoped, not an always-on ingester.
 
+A delegated child is the exception. When a parent session's tool call opens or continues a
+managed child (`harness.delegate`, `harness.continue`) and the submission is accepted, the
+daemon watches the child itself, under the parent's delegating authority, until its native work
+settles. Its native output, its approvals and its bridged Bcode tool calls are processed while
+the parent does other work. Approvals the agent's policy decides, including an inherited
+bypass, are answered under that authority; the rest wait for the user in the parent's view. The
+idle native process is kept so the parent can continue the child, and a client attaching to the
+child takes over the watch.
+
 ## Presentation
 
 SessionView owns renderer-neutral external-session semantics. Clients render

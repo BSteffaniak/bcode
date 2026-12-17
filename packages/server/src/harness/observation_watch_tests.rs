@@ -67,6 +67,8 @@ mod drive {
         owned_pages: std::sync::atomic::AtomicUsize,
         /// Effects (agent policy, queued input) run for a client.
         effects: std::sync::atomic::AtomicUsize,
+        /// Agent-policy answers run under a parent's delegating authority.
+        delegated_effects: std::sync::atomic::AtomicUsize,
         /// Idle native transports released, by session and generation.
         released: Mutex<Vec<(SessionId, u64)>>,
     }
@@ -134,11 +136,15 @@ mod drive {
         }
         fn apply_agent_policy<'a>(
             &'a self,
-            _caller: &'a ManagedCaller,
+            caller: &'a ManagedCaller,
             _session_id: SessionId,
         ) -> ManagedSessionTask<'a, bool> {
-            self.effects
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let counter = if matches!(caller, ManagedCaller::ParentDelegation { .. }) {
+                &self.delegated_effects
+            } else {
+                &self.effects
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { Ok(false) })
         }
     }
@@ -319,5 +325,55 @@ mod drive {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         until(|| live(&watches) == 0).await;
         assert_eq!(backend.released.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_delegated_child_is_observed_for_its_parent_until_its_work_settles() {
+        let (state, backend, query) = fixture(Vec::new());
+        backend
+            .busy
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let watches = ObservationWatches::default();
+        let parent = SessionId::new();
+        watches.start_delegated(Arc::downgrade(&state), parent, query.clone());
+        // Nobody is attached: the daemon observes and answers policy-decided approvals under
+        // the parent's delegating authority.
+        until(|| {
+            backend
+                .delegated_effects
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 3
+        })
+        .await;
+        assert!(
+            backend
+                .owned_pages
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 3
+        );
+        assert_eq!(backend.effects.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Repeating the start keeps the one watch.
+        watches.start_delegated(Arc::downgrade(&state), parent, query.clone());
+        assert_eq!(live(&watches), 1);
+        // The child settles: the watch stops and keeps the idle transport for a continuation.
+        backend
+            .busy
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        until(|| live(&watches) == 0).await;
+        assert!(backend.released.lock().unwrap().is_empty());
+
+        // An attached client takes over a delegated watch.
+        backend
+            .busy
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        watches.start_delegated(Arc::downgrade(&state), parent, query.clone());
+        until(|| live(&watches) == 1).await;
+        let client = ClientId::new();
+        connect(&state, client, Some(query.session_id)).await;
+        backend.script.lock().unwrap().push_back(Ok(1));
+        watches.start(Arc::downgrade(&state), client, query);
+        until(|| backend.effects.load(std::sync::atomic::Ordering::SeqCst) >= 1).await;
+        watches.shutdown();
+        drop(state);
     }
 }
