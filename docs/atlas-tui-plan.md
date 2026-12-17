@@ -667,7 +667,9 @@ The band renderers live in `bands/` and are reached through one dispatch point,
 * Magnetic snap: after a manual zoom in, the panel under the pointer snaps when the target
   zoom is within `SnapSettings::magnet_threshold` (log distance) of its fill zoom.
 * Esc snaps the parent of the snapped (else selected) panel, recursively. At the top it
-  frames the panel's innermost zone, then the whole world.
+  frames the panel's innermost zone, then the whole world. The framing is re-derived every
+  frame from the current layout, frames and viewport, so relayouts, re-roots and resizes
+  during or after the flight keep it exact, until a manual camera change ends it.
 
 ### Input
 

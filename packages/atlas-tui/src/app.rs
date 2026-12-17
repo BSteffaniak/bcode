@@ -48,7 +48,7 @@ use bmux_tui_components::plane::{
     FrameStackConfig, FrameView, Heading, ItemBounds, ItemContent, ItemEmphasis, ItemId, LiveInput,
     OverviewConfig, Plane, PlaneConfig, PlaneController, PlaneEditor, PlaneEditorConfig,
     PlaneEditorStyles, PlaneIndex, PlaneInputContext, PlaneItem, PlaneItems, PlaneMotion,
-    PlaneOptions, PlaneOutcome, PlanePaint, PlaneState, PlaneStyles, ResizeConfig, ScreenSize,
+    PlaneCamera, PlaneOptions, PlaneOutcome, PlanePaint, PlaneState, PlaneStyles, ResizeConfig, ScreenSize,
     WorldBounds, WorldRect, WorldTransform, Zone, ZoomControl, ZoomLimits,
 };
 
@@ -541,6 +541,9 @@ pub struct Atlas<H> {
     viewport: Rect,
     state_path: Option<PathBuf>,
     fitted_zone: bool,
+    /// What Esc at the top framed, re-aimed as layout and viewport change until the camera is
+    /// moved some other way.
+    framing: Option<Framing>,
     notice: Option<String>,
     visuals: Visuals,
     /// What each drawn item showed last frame.
@@ -559,6 +562,31 @@ pub struct Atlas<H> {
     /// The press a selection gesture armed, replayed as an ordinary click when it stays one.
     armed: Option<MouseEvent>,
     timings: FrameTimings,
+}
+
+/// What an Esc at the top frames.
+#[derive(Debug, Clone, PartialEq)]
+enum FramingScope {
+    /// The innermost zone holding a node.
+    Zone(NodeId),
+    /// The whole world.
+    All,
+}
+
+/// An Esc framing in effect, and the target it last set (in anchor coordinates).
+#[derive(Debug, Clone, PartialEq)]
+struct Framing {
+    scope: FramingScope,
+    target: PlaneCamera,
+}
+
+/// Whether two cameras agree up to floating-point rounding (relative to their scale).
+fn same_camera(a: PlaneCamera, b: PlaneCamera) -> bool {
+    let close = |x: f64, y: f64, scale: f64| (x - y).abs() <= 1e-9 * scale.max(1.0);
+    let span = 1.0 / a.zoom.min(b.zoom).max(f64::MIN_POSITIVE);
+    close(a.zoom, b.zoom, a.zoom.abs().max(b.zoom.abs()))
+        && close(a.x, b.x, a.x.abs().max(span))
+        && close(a.y, b.y, a.y.abs().max(span))
 }
 
 impl<H: Host> Atlas<H> {
@@ -627,6 +655,7 @@ impl<H: Host> Atlas<H> {
             viewport: Rect::default(),
             state_path: None,
             fitted_zone: false,
+            framing: None,
             notice: None,
             visuals: Visuals::new(),
             shown: BTreeMap::new(),
@@ -760,6 +789,16 @@ impl<H: Host> Atlas<H> {
             plugin_graph_scans: self.world.plugins.graph_scans(),
             timings: self.timings,
         }
+    }
+
+    /// The screen rectangle `(x, y, width, height)` of the innermost zone holding `node`, as
+    /// last painted.
+    #[cfg(test)]
+    pub(crate) fn drawn_zone(&self, node: &NodeId) -> Option<(f64, f64, f64, f64)> {
+        let rect = self.zone_rect(node)?;
+        let (x, y) = self.plane.to_screen(rect.x, rect.y);
+        let (right, bottom) = self.plane.to_screen(rect.right(), rect.bottom());
+        Some((x, y, right - x, bottom - y))
     }
 
     /// The open overlay (search or view settings).
@@ -901,7 +940,39 @@ impl<H: Host> Atlas<H> {
         self.timings.camera = windowed - laid_out;
         self.timings.plan = planned - windowed;
         self.timings.entries = planned.elapsed();
+        self.reframe();
         self.request_visuals();
+    }
+
+    /// Keep an Esc framing exact: re-derive the framed rectangle from this frame's layout,
+    /// frames and viewport, and re-aim the camera when it moved. A target that no longer is the
+    /// one the framing set means the camera was moved some other way; the framing then ends.
+    fn reframe(&mut self) {
+        let Some(framing) = self.framing.clone() else {
+            return;
+        };
+        if !same_camera(self.plane.target(), framing.target) {
+            self.framing = None;
+            return;
+        }
+        let rect = match &framing.scope {
+            FramingScope::Zone(node) => self.zone_rect(node),
+            FramingScope::All => self.root_rect(),
+        };
+        let Some(rect) = rect else {
+            return;
+        };
+        let bounds = WorldBounds::union_of([rect]);
+        let (x, y) = bounds.center();
+        let wanted = PlaneCamera::new(x, y, self.plane.fit_zoom(bounds));
+        if same_camera(wanted, framing.target) {
+            return;
+        }
+        self.plane.frame(bounds);
+        self.framing = Some(Framing {
+            target: self.plane.target(),
+            ..framing
+        });
     }
 
     /// Ask for the rich visuals of plugin nodes drawn at a band that shows them, at their
@@ -944,6 +1015,9 @@ impl<H: Host> Atlas<H> {
 
     fn rebase(&mut self, map: &WorldTransform) {
         self.controller.rebase(map);
+        if let Some(framing) = self.framing.as_mut() {
+            framing.target = framing.target.mapped(map);
+        }
         if let Some((_, rect)) = self.preview.as_mut() {
             *rect = map.apply_rect(rect);
         }
@@ -1899,17 +1973,25 @@ impl<H: Host> Atlas<H> {
             return self.snap_to(&parent);
         }
         self.snap.release(&mut self.plane, self.now);
-        let zone = from.as_ref().and_then(|node| self.zone_rect(node));
-        match zone {
-            Some(rect) if !self.fitted_zone => {
+        let zone = from
+            .as_ref()
+            .and_then(|node| Some((node.clone(), self.zone_rect(node)?)));
+        let scope = match zone {
+            Some((node, rect)) if !self.fitted_zone => {
                 self.fitted_zone = true;
                 self.plane.frame(WorldBounds::union_of([rect]));
+                FramingScope::Zone(node)
             }
             _ => {
                 self.fitted_zone = false;
                 self.fit_all();
+                FramingScope::All
             }
-        }
+        };
+        self.framing = Some(Framing {
+            scope,
+            target: self.plane.target(),
+        });
         Outcome::animate(self.kick())
     }
 
@@ -1933,10 +2015,15 @@ impl<H: Host> Atlas<H> {
     }
 
     fn fit_all(&mut self) {
-        let root = self.world.root_bounds();
-        if let Some(rect) = self.stack.rect_in_anchor(FrameId(ROOT), &root) {
+        if let Some(rect) = self.root_rect() {
             self.plane.frame(WorldBounds::union_of([rect]));
         }
+    }
+
+    /// The whole world's extent in the anchor's coordinates.
+    fn root_rect(&self) -> Option<WorldRect> {
+        self.stack
+            .rect_in_anchor(FrameId(ROOT), &self.world.root_bounds())
     }
 
     /// Select the spatial neighbour of the selection toward `heading`.

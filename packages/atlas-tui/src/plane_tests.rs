@@ -460,3 +460,110 @@ fn changed_bands_crossfade_and_the_crossfade_ends() {
     assert!(faded, "a band that changed crossfades");
     assert!(!atlas.fading(), "the crossfade ends");
 }
+
+/// Whether `node`'s zone lies wholly inside `area` and fills it along one axis (less the fit
+/// margin): framed, neither cropped nor left small.
+fn zone_framed(atlas: &Atlas<RecordingHost>, n: u128, area: Rect) -> Result<(), String> {
+    let (x, y, width, height) = atlas.drawn_zone(&node(n)).ok_or("no zone")?;
+    let eps = 1e-3;
+    let inside = x >= -eps
+        && y >= -eps
+        && x + width <= f64::from(area.width) + eps
+        && y + height <= f64::from(area.height) + eps;
+    let margin = atlas.plane().config.fit_margin;
+    let fits = width >= f64::from(area.width.saturating_sub(margin.columns)) - 1.0
+        || height >= f64::from(area.height.saturating_sub(margin.rows)) - 1.0;
+    if inside && fits {
+        Ok(())
+    } else {
+        Err(format!("zone drawn at {:?}", (x, y, width, height)))
+    }
+}
+
+/// A change that relayouts the world: a new top-level session, a new child of the root, a
+/// grandchild deeper down, or a terminal resize.
+#[derive(Debug, Clone, Copy)]
+enum Disturbance {
+    TopLevel,
+    RootChild,
+    DeepChild,
+    Resize,
+}
+
+fn disturb(atlas: &mut Atlas<RecordingHost>, what: Disturbance, serial: &mut u128, area: &mut Rect) {
+    *serial += 1;
+    let session = 100 + *serial;
+    let parent = match what {
+        Disturbance::TopLevel => None,
+        Disturbance::RootChild => Some(id(ROOT)),
+        Disturbance::DeepChild => Some(id(GRANDCHILD)),
+        Disturbance::Resize => {
+            *area = if area.width == AREA.width {
+                Rect::new(0, 0, 110, 36)
+            } else {
+                AREA
+            };
+            return;
+        }
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let created = 10 + *serial as u64;
+    atlas
+        .world_mut()
+        .apply(WorldUpdate::Known(Box::new(summary(id(session), parent, created))));
+}
+
+#[test]
+fn esc_chains_frame_the_zone_exactly_whatever_relayouts_happen_mid_flight() {
+    let kinds = [
+        Disturbance::TopLevel,
+        Disturbance::RootChild,
+        Disturbance::DeepChild,
+        Disturbance::Resize,
+    ];
+    let mut failures = Vec::new();
+    for kind in kinds {
+        for delay in [0_usize, 1, 2, 4, 8, 16] {
+            let mut atlas = nested();
+            let mut area = AREA;
+            let mut serial = 0;
+            let mut at = settle(&mut atlas, area, now());
+            let _ = atlas.snap_to(&node(GRANDCHILD));
+            at = settle(&mut atlas, area, at);
+            // Esc up through the child and the root to the zone, disturbing each flight.
+            for _ in 0..3 {
+                let _ = atlas.handle_event(&key(KeyCode::Escape), at);
+                for _ in 0..delay {
+                    let _ = paint(&mut atlas, area);
+                    at += FRAME;
+                    let _ = atlas.frame(at);
+                }
+                disturb(&mut atlas, kind, &mut serial, &mut area);
+                at = settle(&mut atlas, area, at);
+            }
+            assert_eq!(atlas.snapped(), None, "{kind:?} after {delay}");
+            if let Err(error) = zone_framed(&atlas, ROOT, area) {
+                failures.push(format!("{kind:?} after {delay} frames: {error}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn a_manual_camera_change_ends_the_esc_framing() {
+    let mut atlas = nested();
+    let mut area = AREA;
+    let mut serial = 0;
+    let mut at = settle(&mut atlas, area, now());
+    let _ = atlas.handle_event(&key(KeyCode::Escape), at);
+    at = settle(&mut atlas, area, at);
+    assert!(zone_framed(&atlas, ROOT, area).is_ok());
+    let _ = atlas.handle_event(&alt(KeyCode::Char('=')), at);
+    at = settle(&mut atlas, area, at);
+    let (anchor, camera) = (atlas.stack().anchor(), atlas.plane().camera());
+    disturb(&mut atlas, Disturbance::RootChild, &mut serial, &mut area);
+    let _ = settle(&mut atlas, area, at);
+    assert_eq!(atlas.stack().anchor(), anchor);
+    assert_eq!(atlas.plane().camera(), camera, "the camera stays where the user put it");
+}

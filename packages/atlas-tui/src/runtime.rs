@@ -759,8 +759,9 @@ impl AtlasProgram {
         let area = cx.area();
         self.atlas
             .render(cx, Rect::new(0, 0, area.width, area.height));
-        // A crossfade started by this paint needs the frames that finish it.
-        if self.atlas.fading() {
+        // A crossfade started by this paint, or a camera re-aimed by it, needs the frames
+        // that finish it.
+        if self.atlas.animating() {
             let host = self.atlas.host();
             host.schedule(FRAME_TIMER, host.now() + crate::app::FRAME);
         }
