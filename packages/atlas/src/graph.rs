@@ -222,6 +222,23 @@ pub enum WorldUpdate {
     },
 }
 
+impl WorldUpdate {
+    /// Whether the update always changes what a layout reads (sessions, summaries, parent
+    /// links or spawn anchors). Activity and glances change it only when activity states
+    /// move, which [`WorldGraph::apply`] checks per session.
+    #[must_use]
+    pub const fn is_structural(&self) -> bool {
+        match self {
+            Self::CatalogPage { .. }
+            | Self::ChildPage { .. }
+            | Self::ChildSpawned { .. }
+            | Self::Known(_) => true,
+            Self::CatalogChanged { removed, .. } => !removed.is_empty(),
+            Self::Activity(_) | Self::Glances(_) | Self::Probes(_) | Self::Outline { .. } => false,
+        }
+    }
+}
+
 /// Sessions Atlas knows about, with bounded memory and stable identities.
 #[derive(Debug, Clone, Default)]
 pub struct WorldGraph {
@@ -233,6 +250,7 @@ pub struct WorldGraph {
     plugin_nodes: BTreeMap<PluginNodeKey, PluginNode>,
     tick: u64,
     revision: u64,
+    structure_revision: u64,
 }
 
 impl WorldGraph {
@@ -255,6 +273,16 @@ impl WorldGraph {
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Incremented when anything a layout reads changes: the resident sessions, their
+    /// summaries and parent links, spawn anchors, plugin nodes, and the activity states view
+    /// filters read. Glances, probes, outlines and activity details that leave the states
+    /// unchanged do not move it, so renderers lay out again only when the arrangement can
+    /// change.
+    #[must_use]
+    pub const fn structure_revision(&self) -> u64 {
+        self.structure_revision
     }
 
     /// Catalog discovery progress.
@@ -341,6 +369,7 @@ impl WorldGraph {
         self.plugin_nodes.retain(|key, _| key.plugin != plugin);
         self.plugin_nodes.extend(fresh);
         self.revision += 1;
+        self.structure_revision += 1;
     }
 
     /// Forget every node contributed by `plugin` (for example after it was disabled).
@@ -349,6 +378,7 @@ impl WorldGraph {
         self.plugin_nodes.retain(|key, _| key.plugin != plugin);
         if self.plugin_nodes.len() != before {
             self.revision += 1;
+            self.structure_revision += 1;
         }
     }
 
@@ -414,6 +444,9 @@ impl WorldGraph {
     pub fn apply(&mut self, update: WorldUpdate) -> Vec<SessionId> {
         self.tick += 1;
         self.revision += 1;
+        if update.is_structural() {
+            self.structure_revision += 1;
+        }
         match update {
             WorldUpdate::CatalogPage { page, first } => self.apply_catalog_page(*page, first),
             WorldUpdate::CatalogChanged {
@@ -457,17 +490,16 @@ impl WorldGraph {
             WorldUpdate::Activity(page) => {
                 let observed = page.observed_at_ms;
                 for activity in std::iter::once(page.own).chain(page.descendants) {
-                    if let Some(node) = self.sessions.get_mut(&activity.session_id) {
+                    let id = activity.session_id;
+                    self.observe(id, |node| {
                         node.activity = Some(activity);
                         node.activity_observed_at_ms = Some(observed);
-                    }
+                    });
                 }
             }
             WorldUpdate::Glances(glances) => {
                 for glance in glances {
-                    if let Some(node) = self.sessions.get_mut(&glance.session_id) {
-                        node.glance = Some(glance);
-                    }
+                    self.observe(glance.session_id, |node| node.glance = Some(glance));
                 }
             }
             WorldUpdate::Probes(probes) => {
@@ -481,34 +513,52 @@ impl WorldGraph {
                 session,
                 page,
                 read_at_ms,
-            } => {
-                let max = self.limits.max_outline_milestones;
-                if let Some(node) = self.sessions.get_mut(&session) {
-                    let outline = node.outline.get_or_insert(SessionOutline {
-                        milestones: Vec::new(),
-                        next_after_sequence: None,
-                        caught_up: false,
-                        read_at_ms,
-                    });
-                    let last = outline.milestones.last().map(|entry| entry.event_sequence);
-                    outline.milestones.extend(
-                        page.milestones
-                            .into_iter()
-                            .filter(|entry| last.is_none_or(|last| entry.event_sequence > last)),
-                    );
-                    let excess = outline.milestones.len().saturating_sub(max);
-                    outline.milestones.drain(..excess);
-                    outline.caught_up = page.next_after_sequence.is_none();
-                    if let Some(next) = page.next_after_sequence {
-                        outline.next_after_sequence = Some(next);
-                    } else if let Some(last) = outline.milestones.last() {
-                        outline.next_after_sequence = Some(last.event_sequence);
-                    }
-                    outline.read_at_ms = read_at_ms;
-                }
+            } => self.apply_outline(session, page, read_at_ms),
+        }
+        let evicted = self.evict();
+        if !evicted.is_empty() {
+            self.structure_revision += 1;
+        }
+        evicted
+    }
+
+    fn apply_outline(&mut self, session: SessionId, page: SessionMilestonePage, read_at_ms: u64) {
+        let max = self.limits.max_outline_milestones;
+        if let Some(node) = self.sessions.get_mut(&session) {
+            let outline = node.outline.get_or_insert(SessionOutline {
+                milestones: Vec::new(),
+                next_after_sequence: None,
+                caught_up: false,
+                read_at_ms,
+            });
+            let last = outline.milestones.last().map(|entry| entry.event_sequence);
+            outline.milestones.extend(
+                page.milestones
+                    .into_iter()
+                    .filter(|entry| last.is_none_or(|last| entry.event_sequence > last)),
+            );
+            let excess = outline.milestones.len().saturating_sub(max);
+            outline.milestones.drain(..excess);
+            outline.caught_up = page.next_after_sequence.is_none();
+            if let Some(next) = page.next_after_sequence {
+                outline.next_after_sequence = Some(next);
+            } else if let Some(last) = outline.milestones.last() {
+                outline.next_after_sequence = Some(last.event_sequence);
+            }
+            outline.read_at_ms = read_at_ms;
+        }
+    }
+
+    /// Change resident session `id` with `change`, moving the structure revision when its
+    /// activity states (which view filters read) changed.
+    fn observe(&mut self, id: SessionId, change: impl FnOnce(&mut SessionNode)) {
+        if let Some(node) = self.sessions.get_mut(&id) {
+            let before = node.states().to_vec();
+            change(node);
+            if node.states() != before.as_slice() {
+                self.structure_revision += 1;
             }
         }
-        self.evict()
     }
 
     fn apply_catalog_page(&mut self, page: SessionCatalogPage, first: bool) {
@@ -789,6 +839,54 @@ pub(crate) mod tests {
         assert_eq!(
             graph.session(id).unwrap().states(),
             &[SessionActivityState::Running]
+        );
+    }
+
+    #[test]
+    fn only_layout_facts_move_the_structure_revision() {
+        let [id] = ids(1).try_into().unwrap();
+        let mut graph = WorldGraph::new(GraphLimits::default());
+        graph.apply(WorldUpdate::CatalogPage {
+            page: catalog_page(vec![summary(id, None, 1)]),
+            first: true,
+        });
+        let activity = |states: Vec<SessionActivityState>, observed_at_ms| {
+            WorldUpdate::Activity(SessionActivityPage {
+                own: SessionActivity {
+                    session_id: id,
+                    parent_id: None,
+                    states,
+                    evidence: None,
+                },
+                descendants: Vec::new(),
+                next_after: None,
+                coverage: SessionActivityCoverage::Complete,
+                observed_at_ms,
+                issues: Vec::new(),
+            })
+        };
+        let structure = graph.structure_revision();
+        graph.apply(activity(vec![SessionActivityState::Running], 10));
+        assert_eq!(graph.structure_revision(), structure + 1, "states changed");
+        let revision = graph.revision();
+        graph.apply(activity(vec![SessionActivityState::Running], 20));
+        assert_eq!(graph.structure_revision(), structure + 1, "same states");
+        assert!(graph.revision() > revision, "the data still changed");
+        graph.apply(WorldUpdate::CatalogChanged {
+            revision: 2,
+            changed: Some(vec![id]),
+            removed: Vec::new(),
+        });
+        assert_eq!(
+            graph.structure_revision(),
+            structure + 1,
+            "only marked stale"
+        );
+        graph.apply(WorldUpdate::Known(Box::new(summary(id, None, 1))));
+        assert_eq!(
+            graph.structure_revision(),
+            structure + 2,
+            "summary replaced"
         );
     }
 }

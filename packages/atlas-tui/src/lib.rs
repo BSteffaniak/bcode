@@ -42,6 +42,8 @@ pub mod world;
 #[cfg(test)]
 mod plane_tests;
 #[cfg(test)]
+mod scale_tests;
+#[cfg(test)]
 mod tests;
 
 use std::io;

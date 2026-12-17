@@ -682,7 +682,6 @@ impl LayoutEngine {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn nest_children(
         &self,
         input: &LayoutInput<'_>,
@@ -695,6 +694,71 @@ impl LayoutEngine {
         if !seen.insert(parent.clone()) {
             return;
         }
+        let children = Self::children(input, plugin_children, parent, |child| {
+            visible.contains(&child)
+        });
+        for child in self.place(input, parent, children, layout) {
+            self.nest_children(input, visible, plugin_children, &child, layout, seen);
+        }
+    }
+
+    /// Place `parent`'s direct children again in `layout`, which already holds them, after
+    /// only their measured slots changed: the rest of the layout (the parent and every node
+    /// outside its subtree) cannot depend on those slots, so this is the same result as a
+    /// whole layout pass for a fraction of its work. A child whose natural size changed with
+    /// its slot has its own children placed again too. Returns every node placed.
+    pub fn place_children(
+        &self,
+        input: &LayoutInput<'_>,
+        parent: &NodeId,
+        layout: &mut Layout,
+    ) -> Vec<NodeId> {
+        if !layout.nodes.contains_key(parent) {
+            return Vec::new();
+        }
+        let plugin_children = plugin_children(input);
+        let parent_frame = FrameId::Node(parent.clone());
+        let placed: BTreeSet<SessionId> = layout
+            .nodes
+            .iter()
+            .filter(|(_, placement)| placement.frame == parent_frame)
+            .filter_map(|(node, _)| node.session_id())
+            .collect();
+        let children = Self::children(input, &plugin_children, parent, |child| {
+            placed.contains(&child)
+        });
+        let before: Vec<Option<Size>> = children
+            .iter()
+            .map(|child| {
+                layout
+                    .frames
+                    .get(&FrameId::Node(child.clone()))
+                    .map(|frame| frame.natural)
+            })
+            .collect();
+        let children = self.place(input, parent, children, layout);
+        // A slot shapes its child's natural size, which its own children are placed in.
+        let mut placed_all = children.clone();
+        for (child, before) in children.iter().zip(before) {
+            let after = layout
+                .frames
+                .get(&FrameId::Node(child.clone()))
+                .map(|frame| frame.natural);
+            if after != before {
+                placed_all.extend(self.place_children(input, child, layout));
+            }
+        }
+        placed_all
+    }
+
+    /// `parent`'s direct children in placement order: its sessions passing `visible` (unless
+    /// children are drawn as an external graph), then its plugin nodes.
+    fn children(
+        input: &LayoutInput<'_>,
+        plugin_children: &PluginChildren,
+        parent: &NodeId,
+        visible: impl Fn(SessionId) -> bool,
+    ) -> Vec<NodeId> {
         let policy = input.view.settings.child_placement;
         let mut children: Vec<NodeId> = Vec::new();
         if let NodeId::Session(session) = parent
@@ -705,7 +769,7 @@ impl LayoutEngine {
                     .graph
                     .children_of(*session)
                     .into_iter()
-                    .filter(|child| visible.contains(child))
+                    .filter(|child| visible(*child))
                     .map(NodeId::Session),
             );
         }
@@ -717,12 +781,25 @@ impl LayoutEngine {
                 .cloned()
                 .map(NodeId::Plugin),
         );
+        children
+    }
+
+    /// Place `children` inside `parent`'s frame (pins, then measured slots, then the
+    /// deterministic fallback grid); returns them in order.
+    fn place(
+        &self,
+        input: &LayoutInput<'_>,
+        parent: &NodeId,
+        children: Vec<NodeId>,
+        layout: &mut Layout,
+    ) -> Vec<NodeId> {
         if children.is_empty() {
-            return;
+            return children;
         }
+        let policy = input.view.settings.child_placement;
         let parent_frame = FrameId::Node(parent.clone());
         let Some(parent_size) = layout.frames.get(&parent_frame).map(|frame| frame.natural) else {
-            return;
+            return Vec::new();
         };
         let config = self.config;
         let measured = |child: &NodeId| match (parent, child) {
@@ -754,12 +831,17 @@ impl LayoutEngine {
             .into_iter()
             .zip(fallback)
             .collect::<BTreeMap<_, _>>();
-        for child in children {
-            let (slot, source) = match input.view.pin(&child, policy) {
+        let depth = layout
+            .frames
+            .get(&parent_frame)
+            .map_or(0, |frame| frame.depth)
+            + 1;
+        for child in &children {
+            let (slot, source) = match input.view.pin(child, policy) {
                 Some(pin) if pin.frame == parent_frame => {
                     let size = input
                         .view
-                        .size(&child, policy)
+                        .size(child, policy)
                         .unwrap_or_else(|| Size::new(region.width, config.inline_slot_height));
                     (
                         Rect::from_origin_size(pin.position, size),
@@ -775,8 +857,8 @@ impl LayoutEngine {
                     } else {
                         PlacementSource::Auto
                     };
-                    measured(&child).map_or_else(
-                        || (fallback.remove(&child).unwrap_or_default(), fallback_source),
+                    measured(child).map_or_else(
+                        || (fallback.remove(child).unwrap_or_default(), fallback_source),
                         |slot| (slot, PlacementSource::Measured),
                     )
                 }
@@ -784,17 +866,12 @@ impl LayoutEngine {
             // A measured or pinned slot shapes its child; fallback grid slots already have the
             // panel's aspect.
             let natural = if matches!(source, PlacementSource::Measured | PlacementSource::Pinned) {
-                self.nested_natural(&child, slot)
+                self.nested_natural(child, slot)
             } else {
-                self.natural_size(&child)
+                self.natural_size(child)
             };
             let transform = FrameTransform::fit(natural, slot);
             let fitted = transform.apply_rect(Rect::from_origin_size(Point::default(), natural));
-            let depth = layout
-                .frames
-                .get(&parent_frame)
-                .map_or(0, |frame| frame.depth)
-                + 1;
             layout.frames.insert(
                 FrameId::Node(child.clone()),
                 Frame {
@@ -812,8 +889,8 @@ impl LayoutEngine {
                     source,
                 },
             );
-            self.nest_children(input, visible, plugin_children, &child, layout, seen);
         }
+        children
     }
 
     /// The natural size of a child nested in `slot`.

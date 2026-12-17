@@ -107,6 +107,49 @@ pub struct DrawnZone {
     pub outer: usize,
 }
 
+/// A zone of the current layout, in root-frame coordinates (computed once per layout).
+#[derive(Debug, Clone, PartialEq)]
+struct LaidOutZone {
+    key: ZoneKey,
+    label: String,
+    rect: Rect,
+    count: usize,
+    outer: usize,
+}
+
+/// Work counters: how often the expensive steps ran and how much they touched. Regression
+/// checks bound these rather than wall-clock time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkStats {
+    /// Layout passes.
+    pub relayouts: u64,
+    /// Nodes placed by the last layout.
+    pub laid_out_nodes: usize,
+    /// Passes that placed only the children of parents whose measured slots changed.
+    pub child_placements: u64,
+    /// Frame syncs into the frame stack (one per layout).
+    pub frame_syncs: u64,
+    /// Planning passes.
+    pub plans: u64,
+    /// Nodes the last planning pass considered.
+    pub planned_nodes: usize,
+    /// Most nodes any planning pass considered.
+    pub max_planned_nodes: usize,
+    /// Nodes the last plan keeps (wanted, granted or warm).
+    pub plan_size: usize,
+}
+
+/// What [`World::relayout`] changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Relayout {
+    /// Nothing.
+    None,
+    /// The whole layout.
+    Full,
+    /// Only these children's placements in their parents.
+    Children(Vec<NodeId>),
+}
+
 /// The world and its plan.
 pub struct World {
     /// Sessions known so far.
@@ -129,6 +172,11 @@ pub struct World {
     laid_out: Option<(u64, u64)>,
     view_revision: u64,
     frames: BTreeSet<u64>,
+    zones: Vec<LaidOutZone>,
+    /// Parents whose children's slots changed since the last layout.
+    renest: BTreeSet<SessionId>,
+    /// Work counters.
+    pub stats: WorkStats,
 }
 
 impl World {
@@ -171,6 +219,9 @@ impl World {
             laid_out: None,
             view_revision: 0,
             frames: BTreeSet::new(),
+            zones: Vec::new(),
+            renest: BTreeSet::new(),
+            stats: WorkStats::default(),
         }
     }
 
@@ -228,36 +279,89 @@ impl World {
         self.engine.inline_slot_height(self.view(), child)
     }
 
+    /// Lay out again on the next frame (for example after plugin groupings changed).
+    pub const fn invalidate_layout(&mut self) {
+        self.view_revision += 1;
+    }
+
     /// Apply one update to the graph.
     pub fn apply(&mut self, update: WorldUpdate) {
         let _ = self.graph.apply(update);
     }
 
     /// Replace the measured inline slots; returns whether any changed.
-    pub fn set_slots(&mut self, slots: BTreeMap<(SessionId, SessionId), Rect>) -> bool {
-        let changed = slots.len() != self.slots.len()
-            || slots.iter().any(|(key, rect)| {
-                self.slots.get(key).is_none_or(|old| {
-                    (old.x - rect.x).abs() > 0.01
-                        || (old.y - rect.y).abs() > 0.01
-                        || (old.width - rect.width).abs() > 0.01
-                        || (old.height - rect.height).abs() > 0.01
-                })
-            });
-        if changed {
-            self.slots = slots;
-            self.view_revision += 1;
+    ///
+    /// A slot that moved by no more than its parent's `tolerance` (in parent cells; half a
+    /// screen cell at the zoom it was measured at) keeps its previous rectangle: measurements
+    /// are quantized to screen cells, so smaller differences are noise that would only lay
+    /// the children out again. Parents whose slots changed have their children placed again
+    /// on the next [`Self::relayout`], without a whole layout pass.
+    pub fn set_slots(
+        &mut self,
+        mut slots: BTreeMap<(SessionId, SessionId), Rect>,
+        tolerance: &dyn Fn(SessionId) -> f64,
+    ) -> bool {
+        let mut changed = BTreeSet::new();
+        for (key, rect) in &mut slots {
+            let tolerance = tolerance(key.0).max(0.01);
+            match self.slots.get(key) {
+                Some(old)
+                    if (old.x - rect.x).abs() <= tolerance
+                        && (old.y - rect.y).abs() <= tolerance
+                        && (old.width - rect.width).abs() <= tolerance
+                        && (old.height - rect.height).abs() <= tolerance =>
+                {
+                    *rect = *old;
+                }
+                _ => {
+                    changed.insert(key.0);
+                }
+            }
         }
-        changed
-    }
-
-    /// Lay out again when the graph or the view changed; returns whether it did.
-    pub fn relayout(&mut self, now_ms: u64) -> bool {
-        let key = (self.graph.revision(), self.view_revision);
-        if self.laid_out == Some(key) {
+        changed.extend(
+            self.slots
+                .keys()
+                .filter(|key| !slots.contains_key(key))
+                .map(|key| key.0),
+        );
+        if changed.is_empty() {
             return false;
         }
+        self.slots = slots;
+        self.renest.extend(changed);
+        true
+    }
+
+    /// Lay out again when the graph's structure or the view changed, or place the children
+    /// of parents whose measured slots changed; returns what changed.
+    pub fn relayout(&mut self, now_ms: u64) -> Relayout {
+        let key = (self.graph.structure_revision(), self.view_revision);
+        if self.laid_out == Some(key) {
+            if self.renest.is_empty() {
+                return Relayout::None;
+            }
+            let parents = std::mem::take(&mut self.renest);
+            let view = self.view().clone();
+            let input = LayoutInput {
+                graph: &self.graph,
+                view: &view,
+                slots: &self.slots,
+                plugins: &self.plugins,
+                now_ms,
+            };
+            let mut children = Vec::new();
+            for parent in parents {
+                children.extend(self.engine.place_children(
+                    &input,
+                    &NodeId::Session(parent),
+                    &mut self.layout,
+                ));
+            }
+            self.stats.child_placements += 1;
+            return Relayout::Children(children);
+        }
         self.laid_out = Some(key);
+        self.renest.clear();
         let view = self
             .views
             .active()
@@ -274,7 +378,10 @@ impl World {
         for node in self.layout.nodes.keys() {
             let _ = self.ids.id(node);
         }
-        true
+        self.zones = self.laid_out_zones();
+        self.stats.relayouts += 1;
+        self.stats.laid_out_nodes = self.layout.nodes.len();
+        Relayout::Full
     }
 
     /// The extent of the root frame: every zone and top-level node.
@@ -296,6 +403,7 @@ impl World {
         stack: &mut FrameStack,
         state: &mut PlaneState,
     ) -> Option<WorldTransform> {
+        self.stats.frame_syncs += 1;
         let _ = stack.set_frame(FrameId(ROOT), Frame::root(self.root_bounds()));
         let mut frames: Vec<(&AtlasFrame, &bcode_atlas::layout::Frame)> = self
             .layout
@@ -347,28 +455,65 @@ impl World {
         map
     }
 
-    /// The zones to draw, in anchor coordinates through `to_anchor` (the root frame's
-    /// transform into the anchor).
-    #[must_use]
-    pub fn zones(&self, to_anchor: &WorldTransform) -> Vec<DrawnZone> {
-        let members: Vec<Rect> = self
+    /// Move the frames of `children` (placed again by [`Self::relayout`]) in `stack`.
+    pub fn sync_children(&self, stack: &mut FrameStack, children: &[NodeId]) {
+        for child in children {
+            let Some(frame) = self.layout.frames.get(&AtlasFrame::Node(child.clone())) else {
+                continue;
+            };
+            let parent = match frame.parent.as_ref() {
+                None | Some(AtlasFrame::Root) => ROOT,
+                Some(AtlasFrame::Node(parent)) => match self.ids.get(parent) {
+                    Some(parent) => parent,
+                    None => continue,
+                },
+            };
+            let (Some(number), transform) = (self.ids.get(child), frame.transform) else {
+                continue;
+            };
+            if !(transform.scale.is_finite() && transform.scale > 0.0) {
+                continue;
+            }
+            let placement = WorldTransform::new(
+                transform.scale,
+                transform.translate_x,
+                transform.translate_y,
+            );
+            let bounds = WorldRect::new(0.0, 0.0, frame.natural.width, frame.natural.height);
+            let _ = stack.set_frame(
+                FrameId(number),
+                Frame::nested(FrameId(parent), placement, bounds),
+            );
+        }
+    }
+
+    /// The zones of the current layout with their member counts, in root-frame coordinates.
+    /// Members are counted once per layout, sorting member centres by `x` so each zone counts
+    /// only the members within its horizontal extent.
+    fn laid_out_zones(&self) -> Vec<LaidOutZone> {
+        let mut members: Vec<(f64, f64)> = self
             .layout
             .nodes
             .iter()
             .filter(|(node, placement)| {
                 placement.frame == AtlasFrame::Root && !matches!(node, NodeId::Zone(_))
             })
-            .map(|(_, placement)| placement.rect)
-            .collect();
-        let outers: Vec<&String> = self
-            .layout
-            .nodes
-            .keys()
-            .filter_map(|node| match node {
-                NodeId::Zone(key) if key.depth() == 1 => key.0.first(),
-                _ => None,
+            .map(|(_, placement)| {
+                let center = placement.rect.center();
+                (center.x, center.y)
             })
             .collect();
+        members.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut outers: Vec<&String> = Vec::new();
+        for node in self.layout.nodes.keys() {
+            if let NodeId::Zone(key) = node
+                && key.depth() == 1
+                && let Some(first) = key.0.first()
+                && !outers.contains(&first)
+            {
+                outers.push(first);
+            }
+        }
         self.layout
             .nodes
             .iter()
@@ -376,24 +521,50 @@ impl World {
                 let NodeId::Zone(key) = node else {
                     return None;
                 };
+                let rect = placement.rect;
                 let outer = key
                     .0
                     .first()
                     .and_then(|first| outers.iter().position(|outer| *outer == first))
                     .unwrap_or(0);
                 let label = key.leaf().map_or("all", zone_label).to_owned();
-                Some(DrawnZone {
+                let start = members.partition_point(|(x, _)| *x < rect.x);
+                let count = members[start..]
+                    .iter()
+                    .take_while(|(x, _)| *x <= rect.x + rect.width)
+                    .filter(|(x, y)| rect.contains(bcode_atlas_models::Point::new(*x, *y)))
+                    .count();
+                Some(LaidOutZone {
                     key: key.clone(),
                     label,
-                    rect: to_anchor.apply_rect(&world_rect(placement.rect)),
-                    count: members
-                        .iter()
-                        .filter(|member| placement.rect.contains(member.center()))
-                        .count(),
+                    rect,
+                    count,
                     outer,
                 })
             })
             .collect()
+    }
+
+    /// The zones to draw, in anchor coordinates through `to_anchor` (the root frame's
+    /// transform into the anchor), into `out`.
+    pub fn zones_into(&self, to_anchor: &WorldTransform, out: &mut Vec<DrawnZone>) {
+        out.clear();
+        out.extend(self.zones.iter().map(|zone| DrawnZone {
+            key: zone.key.clone(),
+            label: zone.label.clone(),
+            rect: to_anchor.apply_rect(&world_rect(zone.rect)),
+            count: zone.count,
+            outer: zone.outer,
+        }));
+    }
+
+    /// The zones to draw, in anchor coordinates through `to_anchor` (the root frame's
+    /// transform into the anchor).
+    #[must_use]
+    pub fn zones(&self, to_anchor: &WorldTransform) -> Vec<DrawnZone> {
+        let mut out = Vec::new();
+        self.zones_into(to_anchor, &mut out);
+        out
     }
 
     /// The node owning plane frame `frame`.
@@ -402,22 +573,40 @@ impl World {
         self.ids.node(frame.0)
     }
 
-    /// The planner's nodes for the frames in `window` (anchor coordinates), skipping frames in
-    /// `seen`.
+    /// The planner's nodes for the frames in `window` (anchor coordinates, drawn at `zoom`
+    /// screen cells per unit), skipping frames in `seen`.
+    ///
+    /// Nodes too small on screen for any band above `Point` are drawn as points from catalog
+    /// data, so they are left out (unless `keep` names them, for the selection): zoomed out
+    /// over thousands of sessions, planning follows what is legible rather than the catalog's
+    /// size.
     pub fn plan_nodes(
         &self,
         window: &[FrameView],
+        zoom: f64,
+        keep: Option<&NodeId>,
         resident: &dyn Fn(&NodeId) -> Option<DataTier>,
         seen: &mut BTreeSet<u64>,
         out: &mut Vec<PlanNode>,
     ) {
+        // The smallest size any band above `Point` admits, even with hysteresis in its favour.
+        let bands = &self.view().settings.bands;
+        let slack = 1.0 - bands.hysteresis.clamp(0.0, 0.9);
+        let legible = |rect: WorldRect| {
+            rect.width * zoom >= bands.label.min_width * slack
+                && rect.height * zoom >= bands.label.min_height * slack
+        };
         for view in window {
-            if view.id.0 == ROOT || !seen.insert(view.id.0) {
+            if view.id.0 == ROOT || seen.contains(&view.id.0) {
                 continue;
             }
             let Some(node) = self.ids.node(view.id.0) else {
                 continue;
             };
+            if keep != Some(node) && !legible(view.rect) {
+                continue;
+            }
+            seen.insert(view.id.0);
             let cached = self.graph.cached_tier(node);
             let cached = resident(node).map_or(cached, |tier| tier.max(cached));
             out.push(PlanNode {
@@ -460,6 +649,10 @@ impl World {
             now_ms,
         };
         self.plan = plan(&input);
+        self.stats.plans += 1;
+        self.stats.planned_nodes = nodes.len();
+        self.stats.max_planned_nodes = self.stats.max_planned_nodes.max(nodes.len());
+        self.stats.plan_size = self.plan.nodes.len();
         let protected: Vec<SessionId> = nodes
             .iter()
             .filter_map(|node| node.id.session_id())

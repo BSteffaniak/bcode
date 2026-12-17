@@ -311,6 +311,23 @@ pub struct AtlasPlugins {
     /// notification invalidates them, and the oldest are evicted beyond the bound.
     decorated_at: BTreeMap<(String, SessionId), u64>,
     revision: u64,
+    roots: RootsMemo,
+}
+
+/// Root sessions and their working directories, derived once per graph structure revision so
+/// planning a frame never scans the whole graph.
+#[derive(Debug, Clone, Default)]
+struct RootsMemo {
+    /// The graph structure revision these were derived at.
+    revision: Option<u64>,
+    /// Root sessions in ID order.
+    roots: Vec<SessionId>,
+    /// The most recently updated roots' distinct working directories, newest first.
+    directories: Vec<PathBuf>,
+    /// Graph scans so far.
+    scans: u64,
+    /// Per grouper, the cache size at which every root was found grouped (at `revision`).
+    grouped: BTreeMap<String, usize>,
 }
 
 impl AtlasPlugins {
@@ -499,6 +516,7 @@ impl AtlasPlugins {
             self.groups.retain(|qualified, _| {
                 split_qualified_id(qualified).is_none_or(|(owner, _)| owner != plugin)
             });
+            self.roots.grouped.clear();
             self.revision += 1;
         }
         if has(SCOPE_DECORATIONS) {
@@ -518,7 +536,8 @@ impl AtlasPlugins {
     pub fn tasks(&mut self, now_ms: u64, input: &PluginTaskInput<'_>) -> Vec<PluginTask> {
         let mut tasks = Vec::new();
         let limits = self.limits;
-        let scope = node_scope(input);
+        self.refresh_roots(input.graph);
+        let scope = node_scope(&self.roots.directories, input);
         let plugins: Vec<String> = self.providers.keys().cloned().collect();
         for plugin in plugins {
             let provider = &self.providers[&plugin];
@@ -564,6 +583,10 @@ impl AtlasPlugins {
                     continue;
                 }
                 let subjects = self.group_subjects(&qualified, input);
+                if subjects.is_empty() {
+                    let cached = self.groups.get(&qualified).map_or(0, BTreeMap::len);
+                    self.roots.grouped.insert(qualified.clone(), cached);
+                }
                 if !subjects.is_empty() {
                     self.start(
                         &mut tasks,
@@ -585,16 +608,56 @@ impl AtlasPlugins {
         tasks
     }
 
+    /// Whole-graph scans made to plan tasks (at most one per graph structure revision).
+    #[must_use]
+    pub const fn graph_scans(&self) -> u64 {
+        self.roots.scans
+    }
+
+    fn refresh_roots(&mut self, graph: &WorldGraph) {
+        let revision = graph.structure_revision();
+        if self.roots.revision == Some(revision) {
+            return;
+        }
+        let roots = graph.roots();
+        let mut recent: Vec<(u64, &PathBuf)> = roots
+            .iter()
+            .filter_map(|id| graph.session(*id))
+            .map(|node| (node.summary.updated_at_ms, &node.summary.working_directory))
+            .collect();
+        recent.sort_unstable_by(|left, right| right.cmp(left));
+        let mut directories = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (_, directory) in recent {
+            if directories.len() == MAX_SCOPE_ENTRIES {
+                break;
+            }
+            if seen.insert(directory) {
+                directories.push(directory.clone());
+            }
+        }
+        self.roots.revision = Some(revision);
+        self.roots.roots = roots;
+        self.roots.directories = directories;
+        self.roots.grouped.clear();
+        self.roots.scans += 1;
+    }
+
     fn group_subjects(&self, qualified: &str, input: &PluginTaskInput<'_>) -> Vec<SessionSubject> {
         let cached = self.groups.get(qualified);
         let batch = self.limits.subject_batch.clamp(1, MAX_SUBJECTS);
-        let roots: BTreeSet<SessionId> = input.graph.roots().into_iter().collect();
+        let roots = &self.roots.roots;
+        // Every root was grouped at this structure revision and nothing left the cache since:
+        // only visible sessions can need a group, and they are roots already grouped.
+        if self.roots.grouped.get(qualified).copied() == Some(cached.map_or(0, BTreeMap::len)) {
+            return Vec::new();
+        }
         let mut seen = BTreeSet::new();
         input
             .visible
             .iter()
             .copied()
-            .filter(|id| roots.contains(id))
+            .filter(|id| roots.binary_search(id).is_ok())
             .chain(roots.iter().copied())
             .filter(|id| seen.insert(*id))
             .filter(|id| cached.is_none_or(|cached| !cached.contains_key(id)))
@@ -891,32 +954,9 @@ fn subject(summary: &SessionSummary) -> SessionSubject {
 
 /// The scope plugins list nodes for: the most recently updated working directories of
 /// top-level sessions and the visible sessions, each bounded.
-fn node_scope(input: &PluginTaskInput<'_>) -> NodeScope {
-    let mut roots: Vec<(u64, PathBuf)> = input
-        .graph
-        .roots()
-        .into_iter()
-        .filter_map(|id| input.graph.session(id))
-        .map(|node| {
-            (
-                node.summary.updated_at_ms,
-                node.summary.working_directory.clone(),
-            )
-        })
-        .collect();
-    roots.sort_unstable_by(|left, right| right.cmp(left));
-    let mut directories = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (_, directory) in roots {
-        if directories.len() == MAX_SCOPE_ENTRIES {
-            break;
-        }
-        if seen.insert(directory.clone()) {
-            directories.push(directory);
-        }
-    }
+fn node_scope(directories: &[PathBuf], input: &PluginTaskInput<'_>) -> NodeScope {
     let mut scope = NodeScope {
-        working_directories: directories,
+        working_directories: directories.to_vec(),
         sessions: input
             .visible
             .iter()

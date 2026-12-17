@@ -64,7 +64,7 @@ use crate::panel::{Dispatch, Effect, PanelId, SessionPanel};
 use crate::snap::{Snap, viewport_shaped};
 use crate::theme::AtlasTheme;
 use crate::visuals::{VisualRequest, Visuals};
-use crate::world::{DrawnZone, ROOT, World};
+use crate::world::{DrawnZone, ROOT, Relayout, World};
 
 /// Where daemon work runs: the client runtime in production, a recorder in tests.
 pub trait Host {
@@ -186,6 +186,41 @@ struct Entry {
     fade: Option<CellBlend>,
     /// Drawn as a picture of its band at its natural size, scaled (while the camera moves).
     thumbnail: bool,
+    /// Whether it is drawn larger than [`MAX_CONTENT_CELLS`] on a side, so its content is not
+    /// laid out (see [`MAX_CONTENT_CELLS`]).
+    oversized: bool,
+}
+
+/// The longest side, in screen cells, at which a panel's content is laid out and painted.
+///
+/// Band content is laid out at the size it is drawn, so its cost grows with that size: zoomed
+/// far into a panel (or passing through one during a flight) it would be millions of cells.
+/// Larger panels draw their frame alone, and keep the child slots measured before.
+pub const MAX_CONTENT_CELLS: f64 = 2_048.0;
+
+/// Cells kept around the viewport when an oversized rectangle is cut down to what is visible.
+const CLAMP_MARGIN_CELLS: f64 = 8.0;
+
+/// `rect` cut down to `view` grown by `margin` on every side, when it is larger than
+/// [`MAX_CONTENT_CELLS`] at `zoom` (screen cells per unit).
+///
+/// Every edge within the margin stays where it is, and the others move to just outside the
+/// viewport, so what is drawn (fill, frame, label) is unchanged while its cost follows the
+/// viewport instead of the magnification: zoomed deep into a tree, ancestors and zones would
+/// otherwise be painted millions of cells across.
+fn clamp_to_view(rect: WorldRect, view: WorldBounds, zoom: f64) -> WorldRect {
+    if rect.width.max(rect.height) * zoom <= MAX_CONTENT_CELLS || zoom.is_nan() || zoom <= 0.0 {
+        return rect;
+    }
+    let margin = CLAMP_MARGIN_CELLS / zoom;
+    let left = rect.x.max(view.min_x - margin);
+    let top = rect.y.max(view.min_y - margin);
+    let right = rect.right().min(view.max_x + margin);
+    let bottom = rect.bottom().min(view.max_y + margin);
+    if right <= left || bottom <= top {
+        return rect;
+    }
+    WorldRect::new(left, top, right - left, bottom - top)
 }
 
 /// What a drawn item shows, compared frame to frame: a change starts a crossfade.
@@ -317,7 +352,7 @@ impl PlaneItems for Board<'_> {
 
     fn content(&self, id: ItemId) -> Option<ItemContent<'_>> {
         let entry = self.entries.get(&id)?;
-        if entry.band == DetailBand::Point {
+        if entry.band == DetailBand::Point || entry.oversized {
             return None;
         }
         if entry.band == DetailBand::Live
@@ -420,6 +455,49 @@ fn board<'a>(
     }
 }
 
+/// A frame slower than this is logged with where its time went.
+const SLOW_FRAME: Duration = Duration::from_millis(50);
+
+/// Work counters of an [`Atlas`]; regression checks bound these rather than wall-clock time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameWork {
+    /// The world's counters.
+    pub world: crate::world::WorkStats,
+    /// Frames in the last frame-stack window.
+    pub window_frames: usize,
+    /// Items in the last plane index.
+    pub indexed_items: usize,
+    /// Whole-graph scans made to plan plugin tasks.
+    pub plugin_graph_scans: u64,
+    /// Where the last frame's time went (diagnostics only; checks never bound it).
+    pub timings: FrameTimings,
+}
+
+/// Where one frame's time went.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameTimings {
+    /// Layout and frame sync, when either ran.
+    pub layout: Duration,
+    /// Snap, frame-stack update and windows.
+    pub camera: Duration,
+    /// Residency planning and command routing.
+    pub plan: Duration,
+    /// Plane entries and index.
+    pub entries: Duration,
+    /// Painting the plane.
+    pub paint: Duration,
+    /// Measuring inline child slots and painting chrome.
+    pub after: Duration,
+}
+
+impl FrameTimings {
+    /// The whole frame.
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        self.layout + self.camera + self.plan + self.entries + self.paint + self.after
+    }
+}
+
 /// The application.
 pub struct Atlas<H> {
     host: H,
@@ -471,6 +549,7 @@ pub struct Atlas<H> {
     scene: SelectionScene,
     /// The press a selection gesture armed, replayed as an ordinary click when it stays one.
     armed: Option<MouseEvent>,
+    timings: FrameTimings,
 }
 
 impl<H: Host> Atlas<H> {
@@ -548,6 +627,7 @@ impl<H: Host> Atlas<H> {
             selection: SelectionController::new(),
             scene: SelectionScene::default(),
             armed: None,
+            timings: FrameTimings::default(),
         }
     }
 
@@ -661,6 +741,18 @@ impl<H: Host> Atlas<H> {
         Some((x, y, right - x, bottom - y))
     }
 
+    /// Work counters: the world's, and what the last frame indexed.
+    #[must_use]
+    pub const fn work(&self) -> FrameWork {
+        FrameWork {
+            world: self.world.stats,
+            window_frames: self.window.len(),
+            indexed_items: self.index.len(),
+            plugin_graph_scans: self.world.plugins.graph_scans(),
+            timings: self.timings,
+        }
+    }
+
     /// The open overlay (search or view settings).
     #[must_use]
     pub const fn overlay(&self) -> Option<&Overlay> {
@@ -706,6 +798,7 @@ impl<H: Host> Atlas<H> {
     pub fn render(&mut self, cx: &mut PaintCx<'_, '_>, viewport: Rect) {
         self.viewport = viewport;
         self.sync();
+        let started = Instant::now();
         self.paint_plane(cx, viewport);
         // The selection resolves against exactly the geometry this frame registered.
         let scene = cx.selection().clone();
@@ -714,23 +807,46 @@ impl<H: Host> Atlas<H> {
             cx.paint_selection(&snapshot, Style::new().add_modifier(Modifier::REVERSED));
         }
         self.scene = scene;
+        let painted = Instant::now();
         self.measure_slots();
         self.paint_chrome(cx, viewport);
+        self.timings.paint = painted - started;
+        self.timings.after = painted.elapsed();
+        let total = self.timings.total();
+        if total > SLOW_FRAME {
+            tracing::debug!(
+                target: "bcode_atlas_tui::frame",
+                total_us = total.as_micros(),
+                layout_us = self.timings.layout.as_micros(),
+                camera_us = self.timings.camera.as_micros(),
+                plan_us = self.timings.plan.as_micros(),
+                entries_us = self.timings.entries.as_micros(),
+                paint_us = self.timings.paint.as_micros(),
+                after_us = self.timings.after.as_micros(),
+                indexed = self.index.len(),
+                "slow frame"
+            );
+        }
     }
 
     /// Bring layout, frames, camera, plan and entries up to date for the current viewport.
     fn sync(&mut self) {
         let viewport = self.viewport;
         let now = self.now;
+        let started = Instant::now();
         self.plane.set_viewport(viewport);
-        if self.world.relayout(Self::wall_ms()) {
-            if let Some(map) = self.world.sync_frames(&mut self.stack, &mut self.plane) {
-                self.rebase(&map);
-            }
-            if let Some(frame) = self.snap.snapped()
-                && self.stack.frame(frame).is_none()
-            {
-                self.snap.forget(frame);
+        match self.world.relayout(Self::wall_ms()) {
+            Relayout::None => {}
+            Relayout::Children(children) => self.world.sync_children(&mut self.stack, &children),
+            Relayout::Full => {
+                if let Some(map) = self.world.sync_frames(&mut self.stack, &mut self.plane) {
+                    self.rebase(&map);
+                }
+                if let Some(frame) = self.snap.snapped()
+                    && self.stack.frame(frame).is_none()
+                {
+                    self.snap.forget(frame);
+                }
             }
         }
         if let Some(node) = self.pending_snap.clone()
@@ -748,16 +864,34 @@ impl<H: Host> Atlas<H> {
                 viewport,
             );
         }
+        let laid_out = Instant::now();
         let _ = self
             .snap
             .follow(&mut self.stack, &mut self.plane, viewport, now);
         if let Some(map) = self.stack.update(&mut self.plane) {
             self.rebase(&map);
         }
+        // A camera resting on a locked panel draws from that panel's frame. Re-rooting
+        // follows the camera's centre with a margin, so a jump (a resize re-placing a lock
+        // deep in the tree) can leave the anchor at a neighbour whose content would then be
+        // drawn magnified thousands of times.
+        if let Some((frame, _)) = self.stack.locked()
+            && frame != self.stack.anchor()
+            && !self.plane.is_animating()
+            && let Some(map) = self.stack.set_anchor(frame, &mut self.plane)
+        {
+            self.rebase(&map);
+        }
         self.stack
             .window(self.plane.camera(), viewport, &mut self.window);
+        let windowed = Instant::now();
         self.replan();
+        let planned = Instant::now();
         self.build_entries();
+        self.timings.layout = laid_out - started;
+        self.timings.camera = windowed - laid_out;
+        self.timings.plan = planned - windowed;
+        self.timings.entries = planned.elapsed();
         self.request_visuals();
     }
 
@@ -858,16 +992,28 @@ impl<H: Host> Atlas<H> {
         let mut nodes = Vec::new();
         let mut seen = BTreeSet::new();
         let drawn = self.morphed(&self.window, false);
-        self.world
-            .plan_nodes(&drawn, &resident, &mut seen, &mut nodes);
+        self.world.plan_nodes(
+            &drawn,
+            self.plane.camera().zoom,
+            selected.as_ref(),
+            &resident,
+            &mut seen,
+            &mut nodes,
+        );
         let target = self.plane.is_animating().then(|| self.plane.target());
         if let Some(target) = target {
             // Target-aware prefetch: what the flight will show when it lands.
             self.stack
                 .window(target, self.viewport, &mut self.target_window);
             let landing = self.morphed(&self.target_window, true);
-            self.world
-                .plan_nodes(&landing, &resident, &mut seen, &mut nodes);
+            self.world.plan_nodes(
+                &landing,
+                target.zoom,
+                selected.as_ref(),
+                &resident,
+                &mut seen,
+                &mut nodes,
+            );
         }
         let commands = self.world.replan(
             &nodes,
@@ -953,6 +1099,8 @@ impl<H: Host> Atlas<H> {
 
     fn build_entries(&mut self) {
         let now = self.now;
+        let camera = self.plane.camera();
+        let visible = camera.visible_world(self.viewport);
         self.entries.clear();
         let snapped = self.snap.snapped();
         let moving = self.plane.is_animating();
@@ -969,6 +1117,7 @@ impl<H: Host> Atlas<H> {
             let natural = self.world.natural(&node);
             let bounds = WorldRect::new(0.0, 0.0, natural.width, natural.height);
             let local = self.snap.rect(view.id, bounds, now);
+            let oversized = local.width.max(local.height) * view.zoom > MAX_CONTENT_CELLS;
             let mut rect = view.to_anchor.apply_rect(&local);
             rect = self.carried(view.id, rect);
             let id = ItemId(view.id.0);
@@ -977,6 +1126,7 @@ impl<H: Host> Atlas<H> {
             {
                 rect = preview_rect;
             }
+            let rect = clamp_to_view(rect, visible, camera.zoom);
             let planned = self.world.band(&node);
             let followed = self
                 .panels
@@ -1001,6 +1151,7 @@ impl<H: Host> Atlas<H> {
                     zoom: view.zoom,
                     fade,
                     thumbnail,
+                    oversized,
                 },
             );
         }
@@ -1025,7 +1176,13 @@ impl<H: Host> Atlas<H> {
             .find(|view| view.id.0 == ROOT)
             .map(|view| view.to_anchor)
             .or_else(|| self.stack.to_anchor(FrameId(ROOT)));
-        self.zones = root.map_or_else(Vec::new, |map| self.world.zones(&map));
+        match root {
+            Some(map) => self.world.zones_into(&map, &mut self.zones),
+            None => self.zones.clear(),
+        }
+        for zone in &mut self.zones {
+            zone.rect = clamp_to_view(zone.rect, visible, camera.zoom);
+        }
         self.links = self
             .world
             .layout
@@ -1251,6 +1408,8 @@ impl<H: Host> Atlas<H> {
         // Only what was measured this frame: a parent that no longer draws its transcript (or
         // its condensed band) gives its children back to the layout's fallback.
         let mut slots = BTreeMap::new();
+        // Half a screen cell in each parent's cells: measurement noise below it is ignored.
+        let mut tolerance: BTreeMap<SessionId, f64> = BTreeMap::new();
         let mut reserve: BTreeMap<PanelId, BTreeMap<String, Vec<(SessionId, u64)>>> =
             BTreeMap::new();
         for live in &painted.live {
@@ -1283,6 +1442,7 @@ impl<H: Host> Atlas<H> {
                 continue;
             };
             let to_local = view.to_anchor.inverse();
+            tolerance.insert(parent, 0.5 / view.zoom.max(f64::MIN_POSITIVE));
             let mut wanted: BTreeMap<String, Vec<(SessionId, u64)>> = BTreeMap::new();
             for child in children {
                 // A child whose spawn is not known yet sits after the transcript, as the
@@ -1355,7 +1515,7 @@ impl<H: Host> Atlas<H> {
             }
             reserve.insert(panel_id, wanted);
         }
-        self.measure_condensed_slots(&mut slots);
+        self.measure_condensed_slots(&mut slots, &mut tolerance);
         // Where each parent was drawn when its children's slots were measured, so its children
         // move with it while it morphs (until the next measurement at rest).
         let parents: BTreeSet<FrameId> = slots
@@ -1375,12 +1535,18 @@ impl<H: Host> Atlas<H> {
                 panel.transcript.set_reserved(wanted);
             }
         }
-        let _ = self.world.set_slots(slots);
+        let _ = self.world.set_slots(slots, &|parent| {
+            tolerance.get(&parent).copied().unwrap_or(0.0)
+        });
     }
 
     /// Slots of children nested in panels drawn at `Condensed`, from the band's own layout at
     /// the content size it was painted at.
-    fn measure_condensed_slots(&self, slots: &mut BTreeMap<(SessionId, SessionId), ModelRect>) {
+    fn measure_condensed_slots(
+        &self,
+        slots: &mut BTreeMap<(SessionId, SessionId), ModelRect>,
+        tolerance: &mut BTreeMap<SessionId, f64>,
+    ) {
         let board = board(
             &self.entries,
             &self.world,
@@ -1410,12 +1576,24 @@ impl<H: Host> Atlas<H> {
                 .to_screen(entry.rect.right(), entry.rect.bottom());
             let (x, y) = (x.round() + 1.0, y.round() + 1.0);
             let (width, height) = (right.round() - 1.0 - x, bottom.round() - 1.0 - y);
-            if width < 1.0 || height < 1.0 || width > 4096.0 || height > 4096.0 {
+            if entry.oversized {
+                // Its content is not drawn at this size: its children keep their slots.
+                slots.extend(
+                    self.world
+                        .slots
+                        .range((parent, SessionId(uuid::Uuid::nil()))..)
+                        .take_while(|((owner, _), _)| *owner == parent)
+                        .map(|(key, rect)| (*key, *rect)),
+                );
+                continue;
+            }
+            if width < 1.0 || height < 1.0 {
                 continue;
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let size = bmux_tui::geometry::Size::new(width as u16, height as u16);
             let to_local = view.to_anchor.inverse();
+            tolerance.insert(parent, 0.5 / view.zoom.max(f64::MIN_POSITIVE));
             for slot in bands::condensed_child_slots(&data, size) {
                 #[allow(clippy::cast_precision_loss)]
                 let (sx, sy, sw, sh) = (
@@ -2534,6 +2712,14 @@ impl<H: Host> Atlas<H> {
             }
             AppMessage::Plugin(completion) => {
                 let now_ms = self.now_ms();
+                // Groupings and provider descriptions place sessions; decorations do not
+                // (node changes move the graph's own structure revision).
+                if matches!(
+                    completion.task,
+                    PluginTask::Describe { .. } | PluginTask::Group { .. }
+                ) {
+                    self.world.invalidate_layout();
+                }
                 self.world
                     .plugins
                     .complete(*completion, now_ms, &mut self.world.graph);
@@ -2543,6 +2729,8 @@ impl<H: Host> Atlas<H> {
                 Outcome::REDRAW
             }
             AppMessage::PluginNotifications(snapshot) => {
+                // Providers may have come or gone, and with them groupers.
+                self.world.invalidate_layout();
                 self.world
                     .plugins
                     .apply_notifications(&snapshot, &mut self.world.graph);
