@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "packages/path-display",
+    "packages/atlas",
     "packages/atlas/models",
     "packages/harness/models",
     "packages/claude-code",
@@ -267,6 +268,7 @@ bcode_agent_policy                      = { version = "0.0.1-alpha.1", default-f
 bcode_agent_policy_models               = { version = "0.0.1-alpha.1", default-features = false, path = "packages/agent-policy/models" }
 bcode_agent_profile                     = { version = "0.0.1-alpha.1", default-features = false, path = "packages/agent-profile" }
 bcode_agent_runtime                     = { version = "0.0.1-alpha.1", default-features = false, path = "packages/agent-runtime" }
+bcode_atlas                             = { version = "0.0.1-alpha.1", default-features = false, path = "packages/atlas" }
 bcode_atlas_models                      = { version = "0.0.1-alpha.1", default-features = false, path = "packages/atlas/models" }
 bcode_auth_broker_plugin                = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/auth-broker-plugin" }
 bcode_auth_broker_provider_plugin       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/auth-broker-provider-plugin" }

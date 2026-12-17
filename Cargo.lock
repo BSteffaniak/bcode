@@ -1676,6 +1676,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_atlas"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_atlas_models",
+ "bcode_client",
+ "bcode_config_layers",
+ "bcode_session_models",
+ "bmux_arrange",
+ "futures 0.3.34",
+ "proptest",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 1.2.2+spec-1.1.0",
+]
+
+[[package]]
 name = "bcode_atlas_models"
 version = "0.0.1-alpha.1"
 dependencies = [

@@ -1,7 +1,8 @@
 # Atlas: a zoomable session plane TUI
 
-Status: proposed plan. Working name "Atlas" (crate and binary names below are
-proposals and can change before the first crate lands).
+Status: in progress. The renderer-neutral crates `bcode_atlas_models`
+(`packages/atlas/models/`) and `bcode_atlas` (`packages/atlas/`) implement milestone M1; see
+[Renderer-neutral core](#renderer-neutral-core). The binary name is still a proposal.
 
 Atlas is a new terminal frontend for Bcode, built from scratch and not derived
 from the current TUI. The whole interface is one infinitely zoomable plane built
@@ -248,6 +249,124 @@ Named views ("All projects", "This project tree", "Failures") hold a
 through the existing state-location mechanisms, never to declarative
 configuration (per the invariant). Defaults may come from declarative
 configuration.
+
+The view state is stored in the interactive state file (`tui.toml` in the state
+directory, or `$BCODE_TUI_STATE`) under `[apps.atlas.view_state]`, beside the
+appearance choices other frontends keep under `[apps.<app>.theme]`. It carries a
+`version`: a version this build does not know is surfaced and never overwritten,
+and keys a newer build added within the same version are preserved on save at the
+state, view and settings levels.
+
+## Renderer-neutral core
+
+`bcode_atlas_models` holds portable leaf types: `NodeId` (session, zone path or
+plugin key), `FrameId` (root, or the frame a node's panel owns), `FrameTransform`
+(uniform scale plus translation, with exact composition and inversion), `Rect`,
+`DetailBand` with `BandThresholds` (on-screen width and height per band, a native
+scale for `Live`, and fractional hysteresis), `DataTier`, `ViewSettings`,
+`NamedView`, `PinnedPlacement`, `NodeSizeOverride` and the versioned
+`AtlasViewState`. It depends only on `bcode_session_models` and `serde`.
+
+`bcode_atlas` holds the behaviour. Everything in it is deterministic and works in
+world units; the camera and its re-rooting stay in the renderer and BMUX.
+
+* **World graph** (`graph`). Built from catalog pages, direct-child pages, spawn
+  notifications (`ChildSpawned`, with the spawning event sequence as the inline
+  anchor), activity observations, glances, subtree probes and milestone pages.
+  Children are discovered one level and one page at a time. Memory is bounded by
+  `GraphLimits::max_sessions`: least recently touched sessions that are neither
+  protected (visible, pinned, selected and their ancestors) nor parents of
+  resident children are evicted. Node identities derive from session IDs and
+  grouping paths, so eviction never changes them.
+* **Grouping** (`grouping`). Project (a `.bcode/worktrees/<name>` checkout folds
+  into its repository), working directory, worktree (`main` for the primary
+  checkout), UTC day, week or month, and plugin strategies through a
+  `PluginGrouper` trait. Levels nest outermost first. Filters never hide a
+  session for a fact that has not been observed.
+* **Layout** (`layout`). Produces a `Frame` per coordinate frame (root plus one
+  per session panel, each with its transform into its parent frame) and a
+  `NodePlacement` per node in its containing frame. Zones sit side by side and
+  remember each member's grid slot, so later data never moves placed nodes; a
+  pin or size override in the active view wins, and `LayoutEngine::reset`
+  compacts. Child policies:
+  * Inline at spawn: the renderer implements `ChildSlotProvider` from its
+    measured transcript rows and reserves `LayoutEngine::inline_slot_height`
+    for each child. Unmeasured children use a deterministic grid in the lower
+    part of the panel body.
+  * Side gallery: a grid in the right part of the panel body.
+  * External graph: children are root-frame siblings arranged per zone with
+    `bmux_arrange` (pure and terminal-independent), with parent-to-child
+    connections and pins passed as arrangement hints.
+
+  Nested panels fit their slot uniformly (`FrameTransform::fit`). Twenty nested
+  levels round-trip through composed transforms in the tests.
+* **Residency planner** (`planner::plan`). Pure. Inputs: drawn camera, optional
+  target camera, velocity (predicted ahead by `lookahead_s`), nodes with their
+  rects in the camera's frame and their resident tier, the selection, budgets,
+  and the previous plan. Bands map to tiers (`Point → catalog`, `Label →
+  activity`, `Card → glance`, `Outline → outline`, `Condensed → window`,
+  `Live → live`); only the selected node may be live. Grants go in priority
+  order (drawn, target, predicted; then larger on-screen area; then nearer the
+  camera centre; then node ID), stepping down when a budget is spent. Earlier
+  grants stay warm, most recently wanted first, within the remaining budget and
+  `warm_retention_ms`. Every drawn node gets a `draw` tier from resident data,
+  never less than the catalog row. Property tests cover budgets, drawability,
+  determinism and size priority.
+* **Data source** (`source::AtlasDataSource`). One async method per daemon
+  operation, plus optional methods with fallbacks for the M5 contracts. The
+  `client` feature adds `ClientDataSource` over `BcodeClient`; `fake` provides
+  an in-memory source that enforces the same limits and records high-water
+  marks.
+* **Coordinator** (`coordinator`). A synchronous state machine: `reconcile`
+  turns a plan into `Command`s and `complete` turns a `Completion` into
+  `WorldUpdate`s and follow-ups. `driver::AtlasDriver` runs commands
+  concurrently and owns the resources they create (catalog subscription,
+  activity watch handles, window follows that the renderer pumps through
+  `window_mut`). Failures back off by `retry_after_ms`.
+* **Persistence** (`persistence`). Loads and saves `AtlasViewState` as
+  described in section 8.
+
+### Tier sources with today's daemon
+
+| Tier | Source today | Source with the M5 contracts |
+| --- | --- | --- |
+| catalog | catalog pages; the first page is re-read on each catalog revision | catalog deltas mark changed sessions stale |
+| activity | activity watches, sharded at 16 targets and 8 child windows per watch, at most 64 watches | multiplexed subscriptions |
+| glance | activity-watch evidence (state, current operation); runtime fields unknown | glance batches, refreshed per `glance_refresh_ms` |
+| outline | milestone pages read forward from the last cursor, keeping the newest entries | unchanged |
+| window, live | projection-window follows, at most 8 per client, tail-anchored | negotiated window budgets |
+| child counts | direct-child pages | subtree probes per child page |
+
+Milestone pages are publication-ordered from an exclusive cursor and have no
+"latest" anchor, so an outline catches up in bounded pages (up to
+`outline_catch_up_pages` per refresh). Message previews for the `Outline` band come
+from a window follow when one is resident; the outline tier itself does not open
+one, so it does not spend the scarce window budget.
+
+### Daemon contract slots
+
+`SourceCapabilities` reports limits and optional contracts, and
+`AtlasDataSource::negotiate` lets a source grant budgets. When the daemon work
+lands, a source sets:
+
+* `glance_batch: Some(n)` and implements `glance_batch`: the coordinator stops
+  using activity watches for glance-tier nodes and batches them instead.
+* `catalog_deltas: true` and returns `CatalogChange::changed`/`removed`: changed
+  sessions are marked stale and removed ones leave the graph.
+* `subtree_probe: Some(n)` and implements `probe_subtrees`: each child page is
+  followed by a probe of the children it returned.
+* Larger `max_windows`, `max_activity_watches` and per-watch limits from
+  negotiation: the coordinator clamps to whatever the source reports.
+
+### Driving the core from a render loop
+
+1. Await driver completions with the renderer's other events; pass each to
+   `Coordinator::complete` and apply its updates to the graph.
+2. When the graph revision or the view changes, run `LayoutEngine::layout`.
+3. Flatten the frames around the camera's anchor frame (BMUX's frame stack) into
+   `PlanNode`s and run `plan` with the drawn and target cameras.
+4. Run `Coordinator::reconcile` and submit its commands to the driver.
+5. Draw each node at its band from its `draw` tier.
 
 ## Daemon and IPC work
 

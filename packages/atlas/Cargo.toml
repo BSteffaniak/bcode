@@ -1,0 +1,35 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Renderer-neutral world graph, layout, residency planning and data coordination for the Bcode Atlas session plane"
+edition     = { workspace = true }
+keywords    = ["atlas", "bcode", "session", "zoom"]
+license     = { workspace = true }
+name        = "bcode_atlas"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_atlas_models   = { workspace = true }
+bcode_client         = { workspace = true, optional = true }
+bcode_config_layers  = { workspace = true }
+bcode_session_models = { workspace = true }
+bmux_arrange         = { workspace = true }
+futures              = { workspace = true, features = ["std"] }
+serde                = { workspace = true, features = ["derive", "std"] }
+thiserror            = { workspace = true, features = ["std"] }
+toml                 = { workspace = true }
+
+[dev-dependencies]
+futures  = { workspace = true, features = ["executor", "std"] }
+proptest = { workspace = true }
+tempfile = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []
+
+# The real data source over the daemon client. Native frontends enable it; portable
+# consumers (tests, a future browser frontend) use the trait and the fake source.
+client = ["dep:bcode_client"]

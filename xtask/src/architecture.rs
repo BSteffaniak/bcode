@@ -317,12 +317,15 @@ pub fn check(target: &str) -> Result<()> {
             failures.push(format!("portable SHA-2: {}", path.join(" -> ")));
         }
     }
-    for (package, directory) in [
-        ("bcode_session_view", "packages/session-view"),
-        ("bcode_hyperchad", "packages/hyperchad"),
-        ("bcode_hyperchad_ui", "packages/hyperchad/ui"),
+    for (package, directory, features) in [
+        ("bcode_session_view", "packages/session-view", ""),
+        ("bcode_hyperchad", "packages/hyperchad", ""),
+        ("bcode_hyperchad_ui", "packages/hyperchad/ui", ""),
+        // Atlas's world graph, layout and planner stay renderer-neutral, including its
+        // daemon-backed data source.
+        ("bcode_atlas", "packages/atlas", "client"),
     ] {
-        let portable = profile_graph(target, package, directory, "")?;
+        let portable = profile_graph(target, package, directory, features)?;
         if let Some(path) = portable.path(portable.root(package)?, terminal) {
             failures.push(format!("portable presentation: {}", path.join(" -> ")));
         }
