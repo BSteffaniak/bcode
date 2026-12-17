@@ -2,7 +2,8 @@
 //!
 //! A connection opens one subscription session with negotiated per-class budgets, then adds
 //! and removes subscriptions by client-chosen id. Each subscription is pumped by one task that
-//! reads its source (an activity watch or a semantic window observation) and writes deliveries
+//! reads its source (an activity watch, a semantic window observation or a plugin notification
+//! feed) and writes deliveries
 //! as connection events. A pump reads the next state only after the previous delivery was
 //! written, so sources coalesce and nothing queues without bound. A write that cannot complete
 //! within the event-send timeout disconnects the client, which ends every subscription.
@@ -60,6 +61,7 @@ impl Connection {
             Class::Live => self.granted.live,
             Class::Window => self.granted.windows,
             Class::Activity => self.granted.activity,
+            Class::Plugin => self.granted.plugins,
         };
         self.count(class) < usize::from(granted)
     }
@@ -83,6 +85,11 @@ impl std::fmt::Debug for SessionSubscriptionHub {
 enum Source {
     Activity(ActivityGuard),
     Window(Box<session_observation::SessionObservation>),
+    Plugin(crate::plugin_notifications::PluginNotificationSubscriber),
+}
+
+const fn is_window(class: Class) -> bool {
+    matches!(class, Class::Live | Class::Window)
 }
 
 /// Releases the activity watch when its pump stops for any reason.
@@ -139,8 +146,11 @@ impl SessionSubscriptionHub {
         requested: Budgets,
     ) -> Result<Capabilities, Failure> {
         let granted = requested.granted();
-        let capabilities =
-            Capabilities::for_budgets(granted, crate::activity_watch::MAX_DELIVERY_BYTES);
+        let capabilities = Capabilities::for_budgets(
+            granted,
+            crate::activity_watch::MAX_DELIVERY_BYTES,
+            crate::plugin_notifications::MAX_SNAPSHOT_BYTES,
+        );
         let mut connections = self.lock()?;
         if connections.contains_key(&client_id) {
             return Err(failure(
@@ -192,7 +202,7 @@ impl SessionSubscriptionHub {
                 "The negotiated budget for this subscription class is exhausted.",
             ));
         }
-        if class != Class::Activity
+        if is_window(class)
             && Self::window_count(connections)
                 >= bcode_session_models::MAX_DAEMON_WINDOW_SUBSCRIPTIONS
         {
@@ -263,6 +273,11 @@ impl SessionSubscriptionHub {
                     })?;
                 Source::Window(Box::new(observation))
             }
+            Target::PluginNotifications { interface_id } => Source::Plugin(
+                state
+                    .plugin_notifications
+                    .subscribe(&state.plugins, &interface_id)?,
+            ),
         })
     }
 
@@ -279,7 +294,7 @@ impl SessionSubscriptionHub {
         let mut connections = self.lock()?;
         let admitted = connections.get(&client_id).is_some_and(|connection| {
             !connection.subscriptions.contains_key(&id) && connection.admit(class)
-        }) && (class == Class::Activity
+        }) && (!is_window(class)
             || Self::window_count(&connections)
                 < bcode_session_models::MAX_DAEMON_WINDOW_SUBSCRIPTIONS);
         let Some(connection) = connections.get_mut(&client_id).filter(|_| admitted) else {
@@ -404,6 +419,9 @@ async fn next(state: &Weak<ServerState>, owner: ClientId, source: &mut Source) -
                 reason: End::SourceEnded,
             }),
         },
+        Source::Plugin(subscriber) => Next::Deliver(Payload::PluginNotifications {
+            snapshot: subscriber.next().await,
+        }),
     }
 }
 

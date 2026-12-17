@@ -168,6 +168,7 @@ async fn negotiate(
                 live: 0,
                 windows: u16::try_from(CONDENSED_WINDOWS).unwrap_or(u16::MAX),
                 activity: 0,
+                plugins: 0,
             })
             .await
             .ok();

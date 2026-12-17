@@ -1,10 +1,10 @@
 //! Multiplexed, connection-owned session subscriptions.
 //!
 //! One dedicated connection carries many subscriptions: activity, glance and child-window
-//! watches, and bounded semantic window observations. Budgets are negotiated when the
-//! connection opens its subscription session and are reported in
-//! [`SessionSubscriptionCapabilities`], separately for live windows, condensed windows and
-//! activity watches.
+//! watches, bounded semantic window observations, and plugin service change notifications.
+//! Budgets are negotiated when the connection opens its subscription session and are reported
+//! in [`SessionSubscriptionCapabilities`], separately for live windows, condensed windows,
+//! activity watches and plugin notifications.
 //!
 //! Every delivery is a complete bounded replacement of the subscription's state. Deliveries for
 //! one subscription are ordered and carry a contiguous per-subscription sequence starting at
@@ -16,6 +16,7 @@
 
 use crate::observation::{SessionObservationEnvelope, SessionObservationRequest};
 use crate::{SessionActivityWatchDelivery, SessionActivityWatchScope};
+use bcode_plugin_models::notification::PluginNotificationSnapshot;
 use serde::{Deserialize, Serialize};
 
 /// Hard ceiling for live-window subscriptions on one connection.
@@ -24,6 +25,8 @@ pub const MAX_LIVE_SESSION_SUBSCRIPTIONS: u16 = 8;
 pub const MAX_WINDOW_SESSION_SUBSCRIPTIONS: u16 = 32;
 /// Hard ceiling for activity and glance subscriptions on one connection.
 pub const MAX_ACTIVITY_SESSION_SUBSCRIPTIONS: u16 = 64;
+/// Hard ceiling for plugin notification subscriptions on one connection.
+pub const MAX_PLUGIN_NOTIFICATION_SUBSCRIPTIONS: u16 = 8;
 /// Hard ceiling for live and condensed window subscriptions across one daemon.
 pub const MAX_DAEMON_WINDOW_SUBSCRIPTIONS: usize = 128;
 /// Largest encoded snapshot a live-window subscription may request.
@@ -42,6 +45,9 @@ pub struct SessionSubscriptionBudgets {
     pub windows: u16,
     /// Activity, glance and child-window watch subscriptions.
     pub activity: u16,
+    /// Plugin service notification subscriptions.
+    #[serde(default)]
+    pub plugins: u16,
 }
 
 impl SessionSubscriptionBudgets {
@@ -52,6 +58,7 @@ impl SessionSubscriptionBudgets {
             live: MAX_LIVE_SESSION_SUBSCRIPTIONS,
             windows: MAX_WINDOW_SESSION_SUBSCRIPTIONS,
             activity: MAX_ACTIVITY_SESSION_SUBSCRIPTIONS,
+            plugins: MAX_PLUGIN_NOTIFICATION_SUBSCRIPTIONS,
         }
     }
 
@@ -63,12 +70,13 @@ impl SessionSubscriptionBudgets {
             live: self.live.min(maximum.live),
             windows: self.windows.min(maximum.windows),
             activity: self.activity.min(maximum.activity),
+            plugins: self.plugins.min(maximum.plugins),
         }
     }
 }
 
 /// Limits that apply to one subscription class on this connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSubscriptionClassLimits {
     /// Concurrent subscriptions granted for this class.
     pub max_subscriptions: u16,
@@ -88,6 +96,9 @@ pub struct SessionSubscriptionCapabilities {
     pub windows: SessionSubscriptionClassLimits,
     /// Activity, glance and child-window watch limits.
     pub activity: SessionSubscriptionClassLimits,
+    /// Plugin notification limits; `max_snapshot_bytes` bounds one encoded snapshot.
+    #[serde(default)]
+    pub plugins: SessionSubscriptionClassLimits,
     /// Window subscriptions of either kind are also bounded across the daemon; admission
     /// beyond this shared ceiling is rejected even within the per-connection budget.
     pub daemon_window_subscriptions: usize,
@@ -96,7 +107,11 @@ pub struct SessionSubscriptionCapabilities {
 impl SessionSubscriptionCapabilities {
     /// Capabilities for granted budgets.
     #[must_use]
-    pub const fn for_budgets(granted: SessionSubscriptionBudgets, activity_bytes: usize) -> Self {
+    pub const fn for_budgets(
+        granted: SessionSubscriptionBudgets,
+        activity_bytes: usize,
+        plugin_bytes: usize,
+    ) -> Self {
         Self {
             live: SessionSubscriptionClassLimits {
                 max_subscriptions: granted.live,
@@ -111,6 +126,11 @@ impl SessionSubscriptionCapabilities {
             activity: SessionSubscriptionClassLimits {
                 max_subscriptions: granted.activity,
                 max_snapshot_bytes: activity_bytes,
+                max_updates: 0,
+            },
+            plugins: SessionSubscriptionClassLimits {
+                max_subscriptions: granted.plugins,
+                max_snapshot_bytes: plugin_bytes,
                 max_updates: 0,
             },
             daemon_window_subscriptions: MAX_DAEMON_WINDOW_SUBSCRIPTIONS,
@@ -144,6 +164,12 @@ pub enum SessionSubscriptionTarget {
         /// Same request as a dedicated session observation, within the tier's limits.
         request: SessionObservationRequest,
     },
+    /// Change notifications pushed by every loaded provider of one plugin service interface,
+    /// together with the provider list itself.
+    PluginNotifications {
+        /// The service interface, such as `bcode.atlas/v1`.
+        interface_id: String,
+    },
 }
 
 impl SessionSubscriptionTarget {
@@ -152,6 +178,7 @@ impl SessionSubscriptionTarget {
     pub const fn class(&self) -> SessionSubscriptionClass {
         match self {
             Self::Activity { .. } => SessionSubscriptionClass::Activity,
+            Self::PluginNotifications { .. } => SessionSubscriptionClass::Plugin,
             Self::Window {
                 tier: SessionSubscriptionTier::Live,
                 ..
@@ -174,6 +201,8 @@ pub enum SessionSubscriptionClass {
     Window,
     /// Activity, glance and child-window watches.
     Activity,
+    /// Plugin service notifications.
+    Plugin,
 }
 
 /// Why a subscription stopped. A terminal delivery is always the subscription's last.
@@ -208,6 +237,13 @@ pub enum SessionSubscriptionPayload<W> {
     Window {
         /// The observation envelope.
         envelope: SessionObservationEnvelope<W>,
+    },
+    /// Complete replacement of a plugin interface's notification state. Each provider entry's
+    /// scopes are relative to the entry previously delivered on this subscription (see
+    /// [`bcode_plugin_models::notification`]).
+    PluginNotifications {
+        /// The interface's providers and their stream states.
+        snapshot: PluginNotificationSnapshot,
     },
     /// Terminal delivery; nothing follows for this subscription.
     Ended {
@@ -245,14 +281,17 @@ mod tests {
             live: u16::MAX,
             windows: 3,
             activity: u16::MAX,
+            plugins: 2,
         }
         .granted();
         assert_eq!(granted.live, MAX_LIVE_SESSION_SUBSCRIPTIONS);
         assert_eq!(granted.windows, 3);
         assert_eq!(granted.activity, MAX_ACTIVITY_SESSION_SUBSCRIPTIONS);
-        let capabilities = SessionSubscriptionCapabilities::for_budgets(granted, 1024);
+        let capabilities = SessionSubscriptionCapabilities::for_budgets(granted, 1024, 2048);
         assert_eq!(capabilities.windows.max_subscriptions, 3);
         assert_eq!(capabilities.activity.max_snapshot_bytes, 1024);
+        assert_eq!(capabilities.plugins.max_subscriptions, 2);
+        assert_eq!(capabilities.plugins.max_snapshot_bytes, 2048);
     }
 
     #[test]

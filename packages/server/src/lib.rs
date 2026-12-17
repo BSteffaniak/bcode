@@ -76,6 +76,7 @@ pub mod harness_auth;
 pub mod harness_dispatch;
 mod orphan_recovery;
 mod plugin_context;
+mod plugin_notifications;
 mod plugin_operations;
 mod provider_accounts;
 mod provider_retry_recovery;
@@ -495,6 +496,7 @@ pub struct ServerState {
     client_presence: tokio::sync::watch::Sender<u64>,
     activity_watches: activity_watch::ActivityWatchRegistry,
     session_subscriptions: session_subscriptions::SessionSubscriptionHub,
+    plugin_notifications: Arc<plugin_notifications::PluginNotificationHub>,
     model_selection_gates: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
     turn_admission_locks: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
     /// Serializes abandoned-work recovery per session: an attach and a takeover may both
@@ -1907,6 +1909,7 @@ impl ServerState {
             activity_observations: Mutex::new(activity_observations),
             activity_watches: activity_watch::ActivityWatchRegistry::default(),
             session_subscriptions: session_subscriptions::SessionSubscriptionHub::default(),
+            plugin_notifications: Arc::default(),
             activity_changes: activity_changes.clone(),
             client_presence: tokio::sync::watch::channel(0).0,
             model_selection_gates: Mutex::default(),

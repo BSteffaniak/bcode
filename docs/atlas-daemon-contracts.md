@@ -173,10 +173,15 @@ bcode_session_view::follow::follow_session_view_subscribed(
   window projected into a `SessionViewSnapshot` by the daemon. Deliveries are
   `Payload::Window { envelope }`. Renderers consume these semantic snapshots and never raw
   events.
+* `PluginNotifications { interface_id }` carries the change notifications every loaded
+  provider of one plugin service interface pushes (see
+  [Plugin notifications](#plugin-notifications)). Deliveries are
+  `Payload::PluginNotifications { snapshot }`.
 
 ### Budgets and capabilities
 
-`SessionSubscriptionBudgets { live, windows, activity }` requests subscription counts per class.
+`SessionSubscriptionBudgets { live, windows, activity, plugins }` requests subscription counts
+per class.
 The daemon clamps each count to its ceiling and reports the result once, in
 `SessionSubscriptionCapabilities`. Clients read limits from the capabilities and do not hard-code
 them.
@@ -186,6 +191,7 @@ them.
 | `live` | `Window { tier: Live }` | 8 | 1 MiB | 10,000 |
 | `windows` | `Window { tier: Window }` | 32 | 256 KiB | 10,000 |
 | `activity` | `Activity` | 64 | activity delivery budget (256 KiB) | n/a |
+| `plugins` | `PluginNotifications` | 8 | 256 KiB | n/a |
 
 Window subscriptions of both tiers are also bounded across the daemon
 (`daemon_window_subscriptions`, 128). Activity subscriptions are bounded across the daemon by
@@ -235,6 +241,37 @@ tier's limits is rejected with `session_subscription_invalid_window`.
   subscribe again. Execution is unaffected by any subscription ending.
 * `follow_session_view_subscribed` resubscribes with backoff after a window observation ends,
   and reports `Disconnected` when the first subscription is rejected or the connection is lost.
+
+### Plugin notifications
+
+A `PluginNotifications { interface_id }` subscription pushes plugin-contributed data changes,
+so a client such as Atlas never polls plugins. The plugin side and the consumer rules are in
+[Plugin change notifications](plugins.md#plugin-change-notifications).
+
+* **Sources.** The first subscription to an interface opens one notification stream per loaded
+  provider of it; later subscriptions share them, and the last one to leave cancels them. A
+  stream that fails is reopened with back-off (1 s doubling to 60 s) under a new stream
+  identity. A provider that does not implement the watch is reported `Unsupported` and is not
+  retried.
+* **Deliveries.** The first delivery is immediate. Each one is a complete
+  `PluginNotificationSnapshot`: every provider (at most 64) with `stream`, `status`
+  (`Starting`, `Live`, `Unsupported` or `Unavailable { code, message }`), the contiguous
+  `sequence` of notifications received on that stream, the provider's latest opaque
+  `revision`, and the `scopes` changed after `since_sequence`, the sequence this subscription
+  was last sent for that stream. Scopes widen to `None` ("everything") when the daemon's
+  64-notification log no longer reaches back, when a notification was unscoped, or when the
+  snapshot would exceed its byte budget.
+* **Coalescing and duplicates.** Provider streams fold notifications into shared state and
+  wake subscribers; each pump builds its snapshot only after the previous delivery was written,
+  so a slow subscriber receives fewer, wider deltas. A repeated delivery is harmless: an
+  unchanged `sequence` means nothing to re-read.
+* **Gaps.** A consumer that skipped a delivery (the client keeps only the latest), or that sees
+  a new `stream` for a provider, re-reads that provider in full. Provider additions and
+  removals are visible as entries appearing and disappearing. The plugin set is pinned when the
+  daemon starts, so enabling, disabling or upgrading a plugin arrives as a daemon replacement:
+  the subscription ends with `ConnectionLost`, and the first snapshot after resubscribing
+  resynchronizes every provider once. Stream identities are seeded from the daemon's start
+  time, so a replacement daemon's streams never match ones already applied.
 
 ## Latest milestones
 

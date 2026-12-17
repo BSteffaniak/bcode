@@ -150,6 +150,7 @@ impl AtlasDataSource for ClientDataSource {
                 live: 0,
                 windows: 0,
                 activity: u16::try_from(watches).unwrap_or(u16::MAX),
+                plugins: 0,
             })
             .await
             .map_err(|error| client_error(&error))?;
@@ -322,7 +323,12 @@ impl AtlasDataSource for ClientDataSource {
                     delivery.handle = handle;
                     return Ok(delivery);
                 }
-                Some(bcode_session_models::SessionSubscriptionPayload::Window { .. }) => {}
+                Some(
+                    bcode_session_models::SessionSubscriptionPayload::Window { .. }
+                    | bcode_session_models::SessionSubscriptionPayload::PluginNotifications {
+                        ..
+                    },
+                ) => {}
                 Some(bcode_session_models::SessionSubscriptionPayload::Ended { .. }) | None => {
                     drop(subscription);
                     self.forget(handle);

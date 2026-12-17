@@ -126,6 +126,7 @@ async fn one_connection_carries_budgeted_activity_glance_and_window_subscription
             live: 0,
             windows: 1,
             activity: 2,
+            plugins: 0,
         })
         .await
         .expect("subscriptions");
@@ -298,4 +299,200 @@ async fn a_lost_daemon_ends_every_subscription_and_a_replacement_serves_new_ones
     assert_eq!(delivery.sequence, 0);
     assert!(matches!(delivery.payload, Payload::Activity { .. }));
     replacement.kill();
+}
+
+mod plugin_notifications {
+    use super::*;
+    use bcode_plugin_models::notification::{
+        OP_WATCH_NOTIFICATIONS, PluginNotificationChange, PluginNotificationSnapshot,
+        PluginNotificationStatus,
+    };
+    use bcode_plugin_sdk::notifications::NotificationFeed;
+    use bcode_plugin_sdk::{NativeServiceContext, ServiceResponse};
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const INTERFACE: &str = "test.notifying/v1";
+    const NOTIFIER: &str = "test.notifier";
+    const SILENT: &str = "test.silent";
+
+    static FEED: LazyLock<NotificationFeed> = LazyLock::new(NotificationFeed::new);
+    static OPEN_WATCHES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Serves the notification watch from a shared feed.
+    #[derive(Default)]
+    struct Notifier;
+
+    impl bcode_plugin_sdk::RustPlugin for Notifier {}
+
+    impl bcode_plugin_sdk::ConcurrentRustPlugin for Notifier {
+        fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
+            if context.request.operation != OP_WATCH_NOTIFICATIONS {
+                return ServiceResponse::error("unsupported_operation", "unsupported");
+            }
+            OPEN_WATCHES.fetch_add(1, Ordering::SeqCst);
+            let response = FEED.serve(&context);
+            OPEN_WATCHES.fetch_sub(1, Ordering::SeqCst);
+            response
+        }
+    }
+
+    /// Declares the interface but pushes nothing.
+    #[derive(Default)]
+    struct Silent;
+
+    impl bcode_plugin_sdk::RustPlugin for Silent {}
+
+    fn manifest(id: &str, concurrency: &str) -> &'static str {
+        Box::leak(
+            format!(
+                "id = \"{id}\"\nname = \"Notification test\"\nversion = \"0.0.1\"\n\n\
+                 [[services]]\ninterface_id = \"{INTERFACE}\"\nname = \"Notifying\"\n\n\
+                 [concurrency]\ntype = \"{concurrency}\"\n\n\
+                 [runtime]\ntype = \"native\"\nlibrary = \"libnotification_test.dylib\"\n\
+                 abi_version = 5\n"
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    fn notifier_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
+        bcode_plugin_sdk::definition::concurrent_plugin_definition_from_manifest::<Notifier>(
+            manifest(NOTIFIER, "concurrent"),
+            bcode_plugin_sdk::definition::ProductRegistrations::default(),
+        )
+        .expect("notifier definition")
+    }
+
+    fn silent_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
+        bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<Silent>(
+            manifest(SILENT, "exclusive"),
+            bcode_plugin_sdk::definition::ProductRegistrations::default(),
+        )
+        .expect("silent definition")
+    }
+
+    fn state() -> Arc<ServerState> {
+        let plugins = crate::tests::load_test_plugins(
+            &bcode_plugin::PluginSelection::all_enabled(),
+            &[
+                bcode_plugin::StaticBundledPlugin::from_definition(
+                    manifest(NOTIFIER, "concurrent"),
+                    notifier_definition,
+                ),
+                bcode_plugin::StaticBundledPlugin::from_definition(
+                    manifest(SILENT, "exclusive"),
+                    silent_definition,
+                ),
+            ],
+        )
+        .expect("test plugins");
+        Arc::new(crate::tests::test_server_state_with_plugins(
+            SessionManager::default(),
+            plugins,
+        ))
+    }
+
+    /// The next snapshot satisfying `done`.
+    async fn snapshot_until(
+        subscription: &mut bcode_client::SessionSubscription,
+        done: impl Fn(&PluginNotificationSnapshot) -> bool,
+    ) -> (u64, PluginNotificationSnapshot) {
+        loop {
+            let delivery = next(subscription).await;
+            let Payload::PluginNotifications { snapshot } = delivery.payload else {
+                panic!(
+                    "expected a notification snapshot, got {:?}",
+                    delivery.payload
+                );
+            };
+            if done(&snapshot) {
+                return (delivery.sequence, snapshot);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn providers_push_coalesced_changes_and_the_last_subscriber_stops_their_streams() {
+        let socket_dir = crate::tests::test_socket_dir().expect("IPC socket directory");
+        let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket_dir.path().join("notify.sock"));
+        let state = state();
+        let daemon = Daemon::start(&endpoint, Arc::clone(&state));
+        let client = bcode_client::BcodeClient::new(endpoint);
+        let subscriptions = client
+            .open_session_subscriptions(Budgets {
+                plugins: 1,
+                ..Budgets::default()
+            })
+            .await
+            .expect("subscriptions");
+        assert_eq!(subscriptions.capabilities().plugins.max_subscriptions, 1);
+        let target = Target::PluginNotifications {
+            interface_id: INTERFACE.into(),
+        };
+        let mut watched = subscriptions.subscribe(target.clone()).await.unwrap();
+        let rejected = subscriptions.subscribe(target).await.unwrap_err();
+        assert_eq!(server_code(&rejected), "session_subscription_budget");
+
+        // Both providers are listed; one streams, the exclusive one cannot.
+        let (_, live) = snapshot_until(&mut watched, |snapshot| {
+            snapshot.provider(NOTIFIER).map(|provider| &provider.status)
+                == Some(&PluginNotificationStatus::Live)
+                && snapshot.provider(SILENT).map(|provider| &provider.status)
+                    == Some(&PluginNotificationStatus::Unsupported)
+        })
+        .await;
+        assert_eq!(live.interface_id, INTERFACE);
+        assert_eq!(live.providers.len(), 2);
+        let applied = live.provider(NOTIFIER).unwrap();
+        let applied = (applied.stream, applied.sequence);
+        assert_eq!(OPEN_WATCHES.load(Ordering::SeqCst), 1);
+
+        // A change arrives as a scoped delta relative to what this subscriber applied.
+        FEED.notify(["nodes"]);
+        let (_, changed) = snapshot_until(&mut watched, |snapshot| {
+            snapshot
+                .provider(NOTIFIER)
+                .is_some_and(|provider| provider.sequence > applied.1)
+        })
+        .await;
+        let provider = changed.provider(NOTIFIER).unwrap();
+        assert_eq!(
+            provider.change_since(Some(applied)),
+            PluginNotificationChange::Scopes(vec!["nodes".into()])
+        );
+
+        // The last subscriber leaving cancels the provider's watch.
+        assert!(watched.unsubscribe().await.unwrap());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while OPEN_WATCHES.load(Ordering::SeqCst) != 0
+                || state.plugin_notifications.feed_count() != 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("watch cancelled");
+
+        // A lost daemon ends the subscription; a new one starts from a fresh snapshot.
+        let mut watched = subscriptions
+            .subscribe(Target::PluginNotifications {
+                interface_id: INTERFACE.into(),
+            })
+            .await
+            .unwrap();
+        let (sequence, _) = snapshot_until(&mut watched, |_| true).await;
+        assert_eq!(sequence, 0);
+        // The daemon's state owns the connection's writer; a crash releases both.
+        drop(state);
+        daemon.kill();
+        loop {
+            let delivery = next(&mut watched).await;
+            if let Payload::Ended { reason } = delivery.payload {
+                assert_eq!(reason, End::ConnectionLost);
+                break;
+            }
+        }
+    }
 }

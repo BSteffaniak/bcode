@@ -205,7 +205,8 @@ pub async fn follow_session_view_subscribed(
                     return;
                 }
                 SessionSubscriptionPayload::Ended { .. }
-                | SessionSubscriptionPayload::Activity { .. } => {}
+                | SessionSubscriptionPayload::Activity { .. }
+                | SessionSubscriptionPayload::PluginNotifications { .. } => {}
             }
         }
         if sink.is_closed() {

@@ -105,6 +105,7 @@ async fn window_subscriptions(
                 live: 0,
                 windows: inner.window_budget,
                 activity: 0,
+                plugins: 0,
             })
             .await?,
     );
