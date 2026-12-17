@@ -493,11 +493,11 @@ decorations are removed at once; failures keep the last good data and back off
   `AtlasPlugins::decorations`: the first badge at `Label`, every badge at `Card`,
   and the status line from `Outline` up.
 * **Rich adapter hook (optional).** When the node's kind declares a
-  `NodeVisualDeclaration { schema, schema_version }`, a terminal renderer may
-  render `PluginNode::visual` through the plugin's matching `[[visual_adapters]]`
-  entry with the existing `bcode.tui-visual-adapter/v1` `render` operation at
-  `Condensed` and `Live`. If the adapter is missing or fails, it falls back to the
-  generic presentation.
+  `NodeVisualDeclaration { schema, schema_version, adapter }`, a terminal renderer may
+  render `PluginNode::visual` through the plugin's own `[[visual_adapters]]` entry
+  `adapter` with the existing `bcode.tui-visual-adapter/v1` `render` operation at
+  `Condensed` and `Live`. If the declaration names no adapter, or the adapter is missing
+  or fails, it falls back to the generic presentation.
 * **Activation.** On snap or Enter, after flying to the node, the renderer acts on
   `PluginNode::activation`, resolving commands and surfaces only against the
   contributing plugin's own declarations.
@@ -598,6 +598,21 @@ The band renderers live in `bands/` and are reached through one dispatch point,
   pending tiers, so nothing draws blank. `Point` is the plane's dot in `point_tone`.
 * Band content declares a revision, so the plane records each band's picture once per
   revision and replays it while panning, and is repainted at its on-screen size.
+* **Seamless zoom.** While the camera moves, a panel keeps the most detailed band it was
+  drawn at (`Live` excepted) instead of stepping down the ladder at every size it passes.
+  Below half its natural size that band is drawn as its cached picture at the natural size,
+  scaled through the plane's thumbnail level, so it shrinks and grows continuously; larger,
+  it reflows and stays legible. Once the camera rests, the panel settles on its planned band.
+* **Crossfade.** A panel whose band, loaded tier or window changes (data arriving, a band
+  settling, the snapped panel going live) fades in over 220 ms: a BMUX `CellBlend` moves its
+  painted foregrounds toward the background after it paints (`widgets::Faded`), so
+  symbols, geometry, hit regions and selection stay the content's own.
+* **Plugin visuals.** A plugin node drawn at `Condensed` or `Live` whose kind names a visual
+  adapter is rendered by the producing plugin's `bcode.tui-visual-adapter/v1` service off the
+  render path (`visuals::Visuals`, `Host::render_visual`). The answer is validated and
+  cached per node and revision (payload, adapter, width and theme); a stale answer stays
+  drawn while the next renders, a failure falls back to the generic presentation until the
+  payload changes, and at most 4 renders run and 256 nodes stay cached.
 
 ### Inline child slots
 
@@ -608,8 +623,17 @@ The band renderers live in `bands/` and are reached through one dispatch point,
   `SessionChildPublished`), with the link event's sequence. These become
   `WorldUpdate::ChildSpawned` anchors.
 * When the parent draws its `Live` transcript, the item at or before the anchor reserves rows for the
-  child's card: `LayoutEngine::inline_slot_height` cells, times the panel's on-screen scale.
-  `TranscriptUi::set_reserved` invalidates only the items whose reservation changed.
+  child's card: `LayoutEngine::inline_slot_height` cells, times the panel's on-screen scale,
+  and at least `width / INLINE_SLOT_ASPECT` rows. `TranscriptUi::set_reserved` invalidates
+  only the items whose reservation changed.
+* **Slot shape.** A child in a measured or pinned slot takes the slot's shape at the panel
+  width (its natural height is the slot's aspect, kept between `width / INLINE_SLOT_ASPECT`
+  and four panel heights), so it fills the slot exactly and the parent's placeholder never
+  shows beside it. Condensed slots are at least `width / INLINE_SLOT_ASPECT` rows; one that
+  does not fit the band's remaining rows narrows to keep that shape rather than flattening.
+* While a parent morphs to or from the viewport, its nested children are carried along
+  (moved with its drawn origin and shrunk when it narrows) until their slots are measured
+  again at rest.
 * After the paint, `TranscriptUi::item_rows` gives the spawning item's measured rows in the
   same virtual-list index that painted it. The reserved rows are mapped through the camera and
   the parent frame's inverse transform into parent cells, and become the `ChildSlotProvider`
@@ -624,6 +648,13 @@ The band renderers live in `bands/` and are reached through one dispatch point,
 
 * Snapping a panel morphs its drawn rectangle, in its own cells, from where it is drawn to the
   viewport-sized rectangle centred on its natural extent, over 280 ms.
+* Flights converge exponentially (rate 11) with the camera's log-zoom speed capped at 10 per
+  second (`PlaneMotion::max_log_zoom_speed`): short moves are unchanged, and a dive through
+  fourteen nested levels glides for about two seconds instead of jumping most of the way in
+  its first frame.
+* A morphing panel is planned at the larger of its natural extent and the rectangle it is
+  drawn at (and, for the flight's target, lands at), so a flat nested child goes live and
+  prefetches its window when snapped.
 * `FrameStack::lock` flies the camera there. Every frame `FrameStack::set_lock_rect` moves the
   lock to the morph's current rectangle, so the camera and the morph arrive together and the
   flight re-roots through every frame it passes.
@@ -649,6 +680,7 @@ The band renderers live in `bands/` and are reached through one dispatch point,
   * Esc zooms to the parent.
   * `/` or Alt+/ searches.
   * Alt+V opens the view settings.
+  * Alt+C copies the selected transcript text, else the composer's selection.
   * Ctrl+D quits.
 * When the selected session's band draws no composer, a floating composer strip (status, dock
   and composer) is drawn at the bottom of the viewport.
@@ -663,6 +695,16 @@ The band renderers live in `bands/` and are reached through one dispatch point,
     resize only changes its slot height.
   * Dragging the background pans.
   * Clicks inside a `Live` panel reach its components through `LiveInput`.
+  * The dock's lines, choices and buttons are press regions laid out with it: a click
+    focuses the dock, selects a choice, or approves, denies, sends or dismisses; a click on
+    the composer gives it the keyboard. The floating composer strip routes clicks through
+    the layout it is painted from. The dock takes the keyboard only for a new request.
+  * **Selection.** A `Live` transcript is one BMUX selection scope; message rows register
+    their painted graphemes. A drag selects (highlighted from the frame's own selection
+    scene, so highlight, hit regions and text agree), and the release copies it to the
+    clipboard with OSC 52 (`bmux_tui::clipboard`). A press that stays a click acts as one. A
+    drag in the composer selects with its own editing state and the release copies too.
+    Selection covers the rows on screen.
 
 ### Catalog, views and settings
 
@@ -731,13 +773,17 @@ bcode-atlas --bcode /path/to/bcode        # pick the Bcode whose daemon to use
   the composer, or cancels the running turn when the composer is empty.
   Ctrl+D quits. PageUp/PageDown scroll, and Ctrl+Home/Ctrl+End jump to the top
   or to the followed tail. Ctrl+O expands or collapses tool calls, and a click
-  on one toggles it.
+  on one toggles it. Drag over transcript text (or in the composer) to select
+  it; releasing copies it to the clipboard (OSC 52), and Alt+C copies again.
 * **Requests.** A pending permission or question appears in the dock above the
-  composer and takes the keyboard while the composer is empty. Tab moves
-  between the dock and the composer.
-  * Permissions: `y` approves once, `a` approves and remembers, `n` denies.
-  * Questions: `1`–`9` or Space select a choice, and Enter sends. `c` types an
-    answer in the composer, and `d` dismisses.
+  composer and takes the keyboard when it arrives while the composer is empty.
+  Tab (or Esc) moves between the dock and the composer, and a click on either
+  takes the keyboard. A request from a nested session can be answered from that
+  session's panel.
+  * Permissions: `y` approves once, `a` approves and remembers, `n` denies;
+    the buttons in the dock do the same on a click.
+  * Questions: `1`–`9`, Space or a click select a choice, and Enter sends. `c`
+    types an answer in the composer, and `d` dismisses.
 * **Plane.** Atlas opens the session snapped. Esc zooms out to its parent, its
   zone and then every session; Alt+arrows, Alt+=/Alt+-, Alt+0, `/` and Alt+V
   navigate (see [Input](#input)).
