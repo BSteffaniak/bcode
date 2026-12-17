@@ -1475,7 +1475,11 @@ impl BmuxApp {
                 activity.push(target.clone());
             }
         }
-        Some(SessionActivityWatchScope { activity, children })
+        Some(SessionActivityWatchScope {
+            activity,
+            children,
+            glance: Vec::new(),
+        })
     }
 
     /// Navigation identity fences A -> B -> A, including otherwise identical scopes.

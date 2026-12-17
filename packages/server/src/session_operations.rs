@@ -2469,8 +2469,48 @@ pub async fn resolved_activity(
     recorded: Option<SessionActivityState>,
     issues: &mut Vec<String>,
 ) -> bcode_session_models::SessionActivity {
+    resolved_activity_by_id(state, summary.id, summary.parent_id, recorded, issues).await
+}
+
+/// Own activity for sessions known by id, with one bounded recorded-outcome lookup.
+///
+/// Without `recorded`, only local observations are used: a nonresident session then reports
+/// `Unknown` rather than a guessed outcome.
+pub async fn activities_by_id(
+    state: &ServerState,
+    sessions: &[(
+        bcode_session_models::SessionId,
+        Option<bcode_session_models::SessionId>,
+    )],
+    use_recorded: bool,
+    issues: &mut Vec<String>,
+) -> Vec<bcode_session_models::SessionActivity> {
+    let ids = sessions.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    let recorded = if use_recorded {
+        state.sessions.recorded_activity(&ids).await
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let missing = use_recorded
+        .then(|| state.sessions.session_store_root())
+        .flatten()
+        .map(|_| SessionActivityState::Unknown);
+    let mut activities = Vec::with_capacity(sessions.len());
+    for &(id, parent_id) in sessions {
+        let status = recorded.get(&id).copied().or(missing);
+        activities.push(resolved_activity_by_id(state, id, parent_id, status, issues).await);
+    }
+    activities
+}
+
+async fn resolved_activity_by_id(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+    parent_id: Option<bcode_session_models::SessionId>,
+    recorded: Option<SessionActivityState>,
+    issues: &mut Vec<String>,
+) -> bcode_session_models::SessionActivity {
     use bcode_session_models::SessionActivityState as Status;
-    let session_id = summary.id;
     let runtime = state
         .session_runtimes
         .lock()
@@ -2562,7 +2602,7 @@ pub async fn resolved_activity(
     resolve_states(&mut states, recorded);
     bcode_session_models::SessionActivity {
         session_id,
-        parent_id: summary.parent_id,
+        parent_id,
         states,
         evidence: Some(evidence),
     }

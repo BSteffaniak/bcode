@@ -3646,6 +3646,7 @@ impl BcodeRuntimeModel {
             .unwrap_or(SessionActivityWatchScope {
                 activity: Vec::new(),
                 children: Vec::new(),
+                glance: Vec::new(),
             });
         // Keep every selected loaded window. Admission partitions the combined demand;
         // a picker never silently evicts a monitor window.

@@ -166,6 +166,7 @@ fn watch_snapshot(
                 })
             })
             .collect(),
+        glance: Vec::new(),
     }
 }
 

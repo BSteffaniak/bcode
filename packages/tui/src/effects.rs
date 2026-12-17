@@ -102,6 +102,7 @@ pub fn activity_watch_batches(
     let mut batch = SessionActivityWatchScope {
         activity: Vec::new(),
         children: Vec::new(),
+        glance: Vec::new(),
     };
     let mut budget = 0;
     for target in &scope.activity {
@@ -111,6 +112,7 @@ pub fn activity_watch_batches(
             batch = SessionActivityWatchScope {
                 activity: Vec::new(),
                 children: Vec::new(),
+                glance: Vec::new(),
             };
             budget = 0;
         }
@@ -123,6 +125,7 @@ pub fn activity_watch_batches(
             batch = SessionActivityWatchScope {
                 activity: Vec::new(),
                 children: Vec::new(),
+                glance: Vec::new(),
             };
             budget = 0;
         }
@@ -209,6 +212,7 @@ pub async fn run_activity_watches(
         .map(|batch| SessionActivityWatchSnapshot {
             activity: batch.activity.iter().map(|_| Err(unknown())).collect(),
             children: batch.children.iter().map(|_| Err(unknown())).collect(),
+            glance: Vec::new(),
         })
         .collect();
     while let Some((index, result)) = receiver.recv().await {
@@ -233,10 +237,12 @@ pub async fn run_activity_watches(
                     })
                 })
                 .collect(),
+            glance: Vec::new(),
         });
         let mut snapshot = SessionActivityWatchSnapshot {
             activity: Vec::new(),
             children: Vec::new(),
+            glance: Vec::new(),
         };
         for value in &latest {
             snapshot.activity.extend(value.activity.clone());
@@ -291,6 +297,7 @@ mod activity_watch_lifetime_tests {
                 bcode_session_models::SessionActivityWatchScope {
                     activity: Vec::new(),
                     children: Vec::new(),
+                    glance: Vec::new(),
                 },
                 pending_gate,
             )

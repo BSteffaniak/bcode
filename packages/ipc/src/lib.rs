@@ -157,7 +157,8 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// Version 69 adds the runtime session permission mode: reading and setting it, and its live
 /// change event.
 /// Version 70 adds session model revision reads and checked model writes.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 70;
+/// Version 71 adds bounded session glance batches and glance scopes on activity watches.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 71;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -1523,6 +1524,10 @@ pub enum Request {
         session_id: SessionId,
         mode: bcode_session_models::TurnPermissionMode,
     },
+    /// Read bounded card-band glances for up to 64 distinct sessions.
+    SessionGlance {
+        request: bcode_session_models::SessionGlanceRequest,
+    },
 }
 
 /// Server stop request policy.
@@ -2488,6 +2493,10 @@ pub enum ResponsePayload {
     /// A session's runtime permission mode, now in effect.
     SessionPermissionMode {
         mode: bcode_session_models::TurnPermissionMode,
+    },
+    /// Bounded glances in request order; per-session failures stay in their entries.
+    SessionGlance {
+        batch: Box<bcode_session_models::SessionGlanceBatch>,
     },
 }
 
@@ -3934,7 +3943,7 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 70);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 71);
         assert_ne!(ProtocolVersion(69), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(66), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(65), ProtocolVersion::current());

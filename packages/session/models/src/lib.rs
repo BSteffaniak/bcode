@@ -173,6 +173,10 @@ pub use durable_interaction::*;
 pub mod activity_watch;
 pub use activity_watch::*;
 
+/// Bounded card-band session glances.
+pub mod glance;
+pub use glance::*;
+
 pub mod application;
 pub use application::*;
 

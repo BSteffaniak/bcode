@@ -453,6 +453,7 @@ impl AtlasDataSource for FakeDataSource {
                 let scope = watch.scope.clone().unwrap_or(SessionActivityWatchScope {
                     activity: Vec::new(),
                     children: Vec::new(),
+                    glance: Vec::new(),
                 });
                 SessionActivityWatchSnapshot {
                     activity: scope
@@ -472,6 +473,7 @@ impl AtlasDataSource for FakeDataSource {
                             })
                         })
                         .collect(),
+                    glance: Vec::new(),
                 }
             };
             let watch = guard

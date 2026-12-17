@@ -97,7 +97,14 @@ fn closed() -> Failure {
 }
 
 pub fn validate(scope: &Scope) -> Result<(), Failure> {
-    let count = scope.activity.len() + scope.children.len();
+    if !scope.glance.is_empty() && bcode_session_models::validate_glance_ids(&scope.glance).is_err()
+    {
+        return Err(failure(
+            "activity_watch_invalid_scope",
+            "Glance scope requires distinct sessions, at most 64.",
+        ));
+    }
+    let count = scope.activity.len() + scope.children.len() + scope.glance.len();
     let mut budget = 0usize;
     let valid = count > 0
         && scope.activity.len() <= 16
@@ -116,7 +123,7 @@ pub fn validate(scope: &Scope) -> Result<(), Failure> {
     } else {
         Err(failure(
             "activity_watch_invalid_scope",
-            "Watch requires 1..16 activity targets, at most 8 child windows, and at most 512 total candidates (1..128 per window).",
+            "Watch requires at least one target, at most 16 activity targets, at most 8 child windows, and at most 512 total candidates (1..128 per window).",
         ))
     }
 }
@@ -353,7 +360,12 @@ async fn snapshot(state: &ServerState, scope: &Scope) -> Snapshot {
                 }),
         );
     }
-    Snapshot { activity, children }
+    let glance = crate::session_glance::glance_entries(state, &scope.glance).await;
+    Snapshot {
+        activity,
+        children,
+        glance,
+    }
 }
 fn semantic_equal(left: &Snapshot, right: &Snapshot) -> bool {
     // Checkpoints and wall-clock observation times describe evidence freshness, not
@@ -382,6 +394,16 @@ fn semantic_equal(left: &Snapshot, right: &Snapshot) -> bool {
                 summary.updated_at_ms = 0;
             }
         }
+        for glance in snapshot
+            .glance
+            .iter_mut()
+            .filter_map(|entry| entry.glance.as_mut().ok())
+        {
+            glance.updated_at_ms = 0;
+            if let Some(evidence) = &mut glance.activity.evidence {
+                evidence.observed_event_sequence = None;
+            }
+        }
     }
     left == right
 }
@@ -391,6 +413,19 @@ fn mutation_relevant(
     snapshot: Option<&Snapshot>,
     mutation: &bcode_session::SessionMutationCommitted,
 ) -> bool {
+    // Committed messages and usage change a watched glance's preview and totals; streaming
+    // deltas never do, because previews read only committed transcript items.
+    if scope.glance.contains(&mutation.session_id)
+        && matches!(
+            mutation.event.kind,
+            bcode_session_models::SessionEventKind::AssistantMessage { .. }
+                | bcode_session_models::SessionEventKind::AssistantResponseSegment { .. }
+                | bcode_session_models::SessionEventKind::PositionedAssistantResponseSegment { .. }
+                | bcode_session_models::SessionEventKind::ModelUsage { .. }
+        )
+    {
+        return true;
+    }
     // Streaming content cannot change activity or relationship windows. The
     // evidence reducer keeps its independent canonical feed for contiguous coverage.
     if matches!(
@@ -432,6 +467,7 @@ fn mutation_relevant(
 fn relevant(scope: &Scope, snapshot: Option<&Snapshot>, id: SessionId) -> bool {
     scope.activity.iter().any(|target| target.session_id == id)
         || scope.children.iter().any(|query| query.parent_id == id)
+        || scope.glance.contains(&id)
         || snapshot.is_some_and(|snapshot| {
             snapshot
                 .activity

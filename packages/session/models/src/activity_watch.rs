@@ -15,12 +15,16 @@ pub struct SessionActivityTarget {
 }
 
 /// Loaded frontend scope. Change scope by closing and opening a new watch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionActivityWatchScope {
     /// At most 16 selected activity queries.
     pub activity: Vec<SessionActivityTarget>,
     /// At most 8 loaded direct-child windows.
     pub children: Vec<SessionChildQuery>,
+    /// Distinct sessions whose card-band glances are watched, at most
+    /// [`crate::MAX_SESSION_GLANCE_BATCH`].
+    #[serde(default)]
+    pub glance: Vec<SessionId>,
 }
 
 /// Host-bound observation identity, not execution authority or a reconnect checkpoint.
@@ -33,12 +37,15 @@ pub struct SessionActivityWatchHandle {
 }
 
 /// Complete bounded replacement for precisely the requested scope, in request order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionActivityWatchSnapshot {
     /// Query failures remain explicit; unknown does not mean idle or absent.
     pub activity: Vec<Result<SessionActivityPage, crate::application::SessionApplicationFailure>>,
     /// Loaded relationship windows, independently of activity queries.
     pub children: Vec<Result<SessionChildPage, crate::application::SessionApplicationFailure>>,
+    /// Glances for the watched sessions, in scope order. Per-session failures stay explicit.
+    #[serde(default)]
+    pub glance: Vec<crate::SessionGlanceEntry>,
 }
 
 /// Why a complete replacement is delivered.

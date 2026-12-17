@@ -80,6 +80,7 @@ fn watch_errors_and_older_replacements_keep_the_accepted_observation() {
             SessionActivityWatchSnapshot {
                 activity: vec![result],
                 children: vec![Err(failure.clone())],
+                glance: Vec::new(),
             },
         );
         assert_eq!(app.child_activity.as_ref(), Some(&accepted));
@@ -140,6 +141,7 @@ fn degraded_watch_advances_healthy_rows_without_refreshing_unavailable_siblings(
             code: "activity_watch_pending".into(),
             message: "pending".into(),
         })],
+        glance: Vec::new(),
     };
     app.apply_child_watch_snapshot(&scope, snapshot.clone());
     app.monitor_refresh.pending.insert((true, root), None);

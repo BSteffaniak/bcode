@@ -240,23 +240,15 @@ impl SessionManager {
         }
     }
 
-    /// Read a bounded indexed child window without owning sessions or replaying history.
-    ///
-    /// Unresolved publication and damaged projection coverage remain explicit.
-    /// # Errors
-    /// Rejects invalid query limits and unavailable parent metadata; individual child failures are page issues.
-    pub async fn query_child_sessions(
+    /// Up to `limit + 1` indexed direct-child candidates with index coverage and any issue.
+    async fn child_candidates(
         &self,
-        query: SessionChildQuery,
-    ) -> Result<SessionChildPage, SessionError> {
-        if !(1..=128).contains(&query.limit) {
-            return Err(invalid("child query limit must be between 1 and 128"));
-        }
-        self.session_summary_non_owning(query.parent_id).await?;
+        query: &SessionChildQuery,
+    ) -> (Vec<SessionId>, bool, Option<String>) {
         let mut index_issue = None;
         let coverage;
         let candidates = if let Some(store) = &self.store {
-            let result = self.observed_child_index(store, &query).await;
+            let result = self.observed_child_index(store, query).await;
             if let Ok((ids, complete)) = result {
                 coverage = complete;
                 if !complete {
@@ -296,6 +288,49 @@ impl SessionManager {
             }
             selected
         };
+        (candidates, coverage, index_issue)
+    }
+
+    /// Read only the parent's direct-child index: no child metadata is opened or verified.
+    ///
+    /// This is the bounded counting primitive used by glances and subtree probes. Candidates
+    /// are unverified relationship receipts; `complete` reports whether the parent index is
+    /// trustworthy, independently of pagination. The caller has already verified the parent.
+    ///
+    /// # Errors
+    /// Rejects query limits outside one to 128.
+    pub async fn direct_child_ids(
+        &self,
+        query: SessionChildQuery,
+    ) -> Result<bcode_session_models::SessionChildIdPage, SessionError> {
+        if !(1..=128).contains(&query.limit) {
+            return Err(invalid("child query limit must be between 1 and 128"));
+        }
+        let (mut ids, complete, issue) = self.child_candidates(&query).await;
+        let next_after = (ids.len() > query.limit).then(|| ids[query.limit - 1]);
+        ids.truncate(query.limit);
+        Ok(bcode_session_models::SessionChildIdPage {
+            child_ids: ids,
+            next_after,
+            complete,
+            issues: issue.into_iter().collect(),
+        })
+    }
+
+    /// Read a bounded indexed child window without owning sessions or replaying history.
+    ///
+    /// Unresolved publication and damaged projection coverage remain explicit.
+    /// # Errors
+    /// Rejects invalid query limits and unavailable parent metadata; individual child failures are page issues.
+    pub async fn query_child_sessions(
+        &self,
+        query: SessionChildQuery,
+    ) -> Result<SessionChildPage, SessionError> {
+        if !(1..=128).contains(&query.limit) {
+            return Err(invalid("child query limit must be between 1 and 128"));
+        }
+        self.session_summary_non_owning(query.parent_id).await?;
+        let (candidates, coverage, index_issue) = self.child_candidates(&query).await;
         let has_more = candidates.len() > query.limit;
         let mut page = SessionChildPage {
             children: Vec::new(),

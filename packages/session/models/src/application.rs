@@ -684,6 +684,17 @@ pub trait SessionApplication: Sync {
         handle: crate::SessionActivityWatchHandle,
     ) -> impl Future<Output = Result<bool, SessionApplicationFailure>> + Send;
 
+    /// Read bounded card-band glances for up to 64 distinct sessions, in request order.
+    ///
+    /// Glances are served from derived state; nothing is replayed or repaired. Absent,
+    /// damaged, or unauthorized sessions produce per-entry failures, never a batch failure.
+    /// # Errors
+    /// Rejects empty, oversized, or duplicate requests and stopped applications.
+    fn session_glance(
+        &self,
+        request: crate::SessionGlanceRequest,
+    ) -> impl Future<Output = Result<crate::SessionGlanceBatch, SessionApplicationFailure>> + Send;
+
     /// Read bounded activity for a canonical session and its direct children.
     /// # Errors
     /// Rejects invalid budgets or unavailable canonical metadata.

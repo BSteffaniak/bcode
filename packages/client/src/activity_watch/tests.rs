@@ -117,6 +117,7 @@ impl Server {
             .open_activity_watch(Scope {
                 activity: Vec::new(),
                 children: Vec::new(),
+                glance: Vec::new(),
             })
             .await
             .unwrap()
@@ -165,6 +166,7 @@ fn delivery_payload(handle: Handle, sequence: u64, wrong_epoch: bool) -> crate::
         snapshot: SessionActivityWatchSnapshot {
             activity: Vec::new(),
             children: Vec::new(),
+            glance: Vec::new(),
         },
     };
     crate::ResponsePayload::SessionActivityWatchUpdated {
@@ -345,6 +347,7 @@ async fn cancelled_open_discards_connection_and_pending_reservation() {
             .open_activity_watch(Scope {
                 activity: Vec::new(),
                 children: Vec::new(),
+                glance: Vec::new(),
             })
             .await
     });

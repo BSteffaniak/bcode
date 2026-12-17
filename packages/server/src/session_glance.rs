@@ -1,0 +1,133 @@
+//! Bounded card-band glances served from derived state and in-memory observations.
+//!
+//! Each glance reads the session's cached non-owning summary, the in-memory activity
+//! observation, the session owner's maintained projections (model, usage, latest message) and
+//! one bounded page of the parent's direct-child index. Nothing is replayed or repaired; a
+//! damaged session yields a per-entry failure or degraded coverage and never fails the batch.
+
+use crate::ServerState;
+use bcode_session_models::{
+    MAX_SESSION_GLANCE_CHILD_PROBE, SessionActivityCoverage, SessionChildQuery, SessionGlance,
+    SessionGlanceChildren, SessionGlanceEntry, SessionGlanceModel, SessionId,
+    application::SessionApplicationFailure as Failure,
+};
+
+fn failure(code: &str, message: &str) -> Failure {
+    Failure {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+/// Glance one session. Absent or unreadable sessions return a normalized failure.
+pub async fn glance(state: &ServerState, session_id: SessionId) -> Result<SessionGlance, Failure> {
+    let summary = state
+        .sessions
+        .session_summary_non_owning(session_id)
+        .await
+        .map_err(|error| match error {
+            bcode_session::SessionError::NotFound(_) => {
+                failure("session_not_found", "Session was not found.")
+            }
+            _ => failure(
+                "session_glance_unavailable",
+                "Session metadata is damaged or unavailable; explicit maintenance may be required.",
+            ),
+        })?;
+    let mut issues = Vec::new();
+    let activity = crate::session_operations::activities_by_id(
+        state,
+        &[(session_id, summary.parent_id)],
+        true,
+        &mut issues,
+    )
+    .await
+    .remove(0);
+    let projection = state
+        .sessions
+        .session_glance_projection(session_id)
+        .await
+        .ok();
+    match &projection {
+        Some(projection) => issues.extend(projection.issues.iter().cloned()),
+        None => issues.push("session projections are unavailable".into()),
+    }
+    let children = if let Ok(page) = state
+        .sessions
+        .direct_child_ids(SessionChildQuery {
+            parent_id: session_id,
+            after: None,
+            limit: MAX_SESSION_GLANCE_CHILD_PROBE,
+        })
+        .await
+    {
+        issues.extend(page.issues);
+        SessionGlanceChildren {
+            observed: u32::try_from(page.child_ids.len()).unwrap_or(u32::MAX),
+            more: page.next_after.is_some(),
+            complete: page.complete,
+        }
+    } else {
+        issues.push("child index is unavailable".into());
+        SessionGlanceChildren::default()
+    };
+    let pending_interactions = activity.evidence.as_ref().map_or(0, |evidence| {
+        evidence
+            .permission_waits
+            .saturating_add(evidence.input_waits)
+    });
+    let (model, usage, preview) = projection.map_or((None, None, None), |projection| {
+        let model = projection.model_id.map(|model_id| SessionGlanceModel {
+            display_name: state.startup_config.model_selection_display_name(
+                projection.provider_plugin_id.as_deref(),
+                Some(&model_id),
+                None,
+            ),
+            provider_plugin_id: projection.provider_plugin_id,
+            model_id,
+        });
+        (model, projection.usage, projection.preview)
+    });
+    Ok(SessionGlance {
+        session_id,
+        parent_id: summary.parent_id,
+        title: summary.title().map(ToOwned::to_owned),
+        updated_at_ms: summary.updated_at_ms,
+        activity,
+        model,
+        usage,
+        preview,
+        children,
+        pending_interactions,
+        coverage: if issues.is_empty() {
+            SessionActivityCoverage::Complete
+        } else {
+            SessionActivityCoverage::Degraded
+        },
+        issues,
+    })
+}
+
+/// Glance each session in order. Per-session failures stay in their entries.
+pub async fn glance_entries(state: &ServerState, ids: &[SessionId]) -> Vec<SessionGlanceEntry> {
+    let mut entries = Vec::with_capacity(ids.len());
+    for &session_id in ids {
+        entries.push(SessionGlanceEntry {
+            session_id,
+            glance: glance(state, session_id).await,
+        });
+    }
+    entries
+}
+
+/// One bounded batch in request order.
+#[cfg(test)]
+pub async fn glance_batch(
+    state: &ServerState,
+    ids: &[SessionId],
+) -> bcode_session_models::SessionGlanceBatch {
+    bcode_session_models::SessionGlanceBatch {
+        entries: glance_entries(state, ids).await,
+        observed_at_ms: crate::current_time_ms(),
+    }
+}

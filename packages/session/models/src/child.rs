@@ -42,6 +42,22 @@ pub struct SessionChildPage {
     pub issues: Vec<String>,
 }
 
+/// Unverified direct-child ids read from the parent's relationship index only.
+///
+/// No child metadata is opened, so ids are relationship receipts rather than verified
+/// summaries. Used for bounded counting; use [`SessionChildPage`] for verified children.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionChildIdPage {
+    /// Indexed children in id order.
+    pub child_ids: Vec<SessionId>,
+    /// Last returned id when further candidates remain.
+    pub next_after: Option<SessionId>,
+    /// Whether the parent index is trustworthy, independently of pagination.
+    pub complete: bool,
+    /// Reasons the index could not be trusted.
+    pub issues: Vec<String>,
+}
+
 /// Relationship scope requested for activity observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

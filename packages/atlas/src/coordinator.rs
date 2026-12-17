@@ -559,6 +559,7 @@ impl Coordinator {
                     .iter()
                     .map(|parent_id| self.child_query(*parent_id, None))
                     .collect(),
+                glance: Vec::new(),
             };
             self.shards.insert(
                 key,

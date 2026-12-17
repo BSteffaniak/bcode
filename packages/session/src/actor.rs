@@ -1279,6 +1279,14 @@ impl SessionHandle {
             .await?
     }
 
+    /// Read the bounded card-band projection without changing ownership.
+    pub(crate) async fn glance_projection(
+        &self,
+    ) -> Result<bcode_session_models::SessionGlanceProjection, SessionError> {
+        self.send(|reply| SessionCommand::GlanceProjection { reply })
+            .await?
+    }
+
     pub async fn commit_compaction_checkpoint(
         &self,
         request: crate::CompactionCheckpointCommit,
@@ -1805,6 +1813,9 @@ enum SessionCommand {
     UsagePage {
         query: bcode_session_models::SessionUsageQuery,
         reply: oneshot::Sender<Result<bcode_session_models::SessionUsagePage, SessionError>>,
+    },
+    GlanceProjection {
+        reply: oneshot::Sender<Result<bcode_session_models::SessionGlanceProjection, SessionError>>,
     },
     TurnReceipt {
         producer: String,
@@ -2985,6 +2996,10 @@ impl SessionActor {
             }),
             SessionCommand::HistoryAround { query, reply } => Box::pin(async move {
                 let _ = reply.send(self.history_around(query).await);
+                false
+            }),
+            SessionCommand::GlanceProjection { reply } => Box::pin(async move {
+                let _ = reply.send(self.glance_projection().await);
                 false
             }),
             SessionCommand::UsagePage { query, reply } => Box::pin(async move {
@@ -5868,6 +5883,28 @@ impl SessionActor {
             )
             .await?,
         ))
+    }
+
+    async fn glance_projection(
+        &mut self,
+    ) -> Result<bcode_session_models::SessionGlanceProjection, SessionError> {
+        if let Some(db) = self.existing_session_db().await? {
+            return db.glance_projection().await.map_err(SessionError::from);
+        }
+        if self.store.is_some() {
+            return Err(SessionError::DbUnavailable(self.state.summary.id));
+        }
+        Ok(bcode_session_models::SessionGlanceProjection {
+            provider_plugin_id: self.state.current_provider.clone(),
+            model_id: self.state.current_model.clone(),
+            usage: Some(crate::glance::glance_usage(&self.memory_usage)),
+            preview: self
+                .state
+                .events
+                .as_deref()
+                .and_then(crate::glance::preview_from_events),
+            issues: Vec::new(),
+        })
     }
 
     async fn session_usage_summary(

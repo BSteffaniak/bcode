@@ -491,6 +491,9 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         for query in &scope.children {
             self.selected_location(query.parent_id).await?;
         }
+        for &session_id in &scope.glance {
+            self.selected_location(session_id).await?;
+        }
         let clients = self.state.clients.lock().await;
         if !clients.contains(&self.client_id) {
             return Err(failure(
@@ -1246,6 +1249,28 @@ impl SessionApplication for SessionApplicationHandle<'_> {
     ) -> Result<bool, SessionApplicationFailure> {
         self.require_running()?;
         Ok(session_operations::cancel_derivation(self.state, operation_id).await)
+    }
+
+    async fn session_glance(
+        &self,
+        request: bcode_session_models::SessionGlanceRequest,
+    ) -> Result<bcode_session_models::SessionGlanceBatch, SessionApplicationFailure> {
+        self.require_running()?;
+        request
+            .validate()
+            .map_err(|message| failure("session_glance_invalid_request", &message))?;
+        let mut entries = Vec::with_capacity(request.session_ids.len());
+        for session_id in request.session_ids {
+            let glance = match self.selected_location(session_id).await {
+                Ok(()) => super::session_glance::glance(self.state, session_id).await,
+                Err(error) => Err(error),
+            };
+            entries.push(bcode_session_models::SessionGlanceEntry { session_id, glance });
+        }
+        Ok(bcode_session_models::SessionGlanceBatch {
+            entries,
+            observed_at_ms: super::current_time_ms(),
+        })
     }
 
     async fn session_activity(

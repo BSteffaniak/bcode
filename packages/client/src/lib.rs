@@ -1668,6 +1668,17 @@ impl bcode_session_models::SessionApplication for BcodeClient {
             .await
             .map_err(session_application_failure)
     }
+    async fn session_glance(
+        &self,
+        request: bcode_session_models::SessionGlanceRequest,
+    ) -> Result<
+        bcode_session_models::SessionGlanceBatch,
+        bcode_session_models::SessionApplicationFailure,
+    > {
+        Self::session_glance(self, request.session_ids)
+            .await
+            .map_err(session_application_failure)
+    }
     async fn session_activity(
         &self,
         session_id: SessionId,
@@ -3742,6 +3753,31 @@ impl BcodeClient {
             .await?
         {
             ResponsePayload::SessionActivity { page } => Ok(page),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Read bounded card-band glances for up to
+    /// [`bcode_session_models::MAX_SESSION_GLANCE_BATCH`] distinct sessions.
+    ///
+    /// Entries are returned in request order. Absent, damaged, or foreign-location sessions
+    /// yield per-entry failures; degraded fields are reported in each glance's `issues`.
+    /// Nothing is attached, loaded, or replayed.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon is unavailable or rejects an empty, oversized, or
+    /// duplicate request.
+    pub async fn session_glance(
+        &self,
+        session_ids: Vec<SessionId>,
+    ) -> Result<bcode_session_models::SessionGlanceBatch, ClientError> {
+        let request = bcode_session_models::SessionGlanceRequest { session_ids };
+        request.validate().map_err(ClientError::Protocol)?;
+        match self
+            .send_request(Request::SessionGlance { request })
+            .await?
+        {
+            ResponsePayload::SessionGlance { batch } => Ok(*batch),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

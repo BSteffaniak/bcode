@@ -372,7 +372,9 @@ lands, a source sets:
 ## Daemon and IPC work
 
 Every new contract is bounded, paged and non-mutating, as the
-session-persistence invariants require.
+session-persistence invariants require. The implemented contracts, their client APIs,
+limits and delivery semantics are specified in
+[`atlas-daemon-contracts.md`](atlas-daemon-contracts.md).
 
 1. **Multiplexed session subscriptions.** One connection carries many
    subscriptions: window follows, activity and child events. This replaces

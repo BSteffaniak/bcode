@@ -29,6 +29,7 @@ fn scope(id: SessionId) -> Scope {
             },
         }],
         children: vec![],
+        glance: Vec::new(),
     }
 }
 async fn pull(state: &ServerState, owner: ClientId, handle: Handle) -> Delivery {
@@ -662,6 +663,7 @@ async fn loaded_child_window_tracks_relationship_and_metadata_without_recursive_
             after: None,
             limit: 1,
         }],
+        glance: Vec::new(),
     };
     let handle = state.activity_watches.open(&state, owner, scope).unwrap();
     assert_eq!(
@@ -972,4 +974,155 @@ async fn mutable_bindings_read_queries_do_not_publish_activity_invalidations() {
     assert_eq!(guard.get(&id), Some(&2));
     drop(guard);
     assert!(notifications.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn glance_batch_reads_derived_state_and_isolates_missing_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
+    let parent = sessions
+        .create_session(Some("parent".into()), root.path().to_path_buf())
+        .await
+        .unwrap();
+    let state = Arc::new(crate::tests::test_server_state(sessions));
+    state
+        .sessions
+        .append_model_changed(
+            parent.id,
+            "bcode.fake-provider".into(),
+            "fake-model".into(),
+            bcode_session_models::ModelSelectionSource::default(),
+        )
+        .await
+        .unwrap();
+    let long = "é".repeat(bcode_session_models::MAX_SESSION_GLANCE_PREVIEW_BYTES);
+    state
+        .sessions
+        .append_assistant_message(parent.id, long)
+        .await
+        .unwrap();
+    Box::pin(state.sessions.create_child_session(
+        bcode_session_models::SessionChildCreateRequest {
+            child_id: SessionId::new(),
+            parent_id: parent.id,
+            name: Some("child".into()),
+            working_directory: root.path().to_path_buf(),
+        },
+    ))
+    .await
+    .unwrap();
+    let missing = SessionId::new();
+    let batch = crate::session_glance::glance_batch(&state, &[missing, parent.id]).await;
+    assert_eq!(batch.entries[0].session_id, missing);
+    assert_eq!(
+        batch.entries[0].glance.as_ref().unwrap_err().code,
+        "session_not_found"
+    );
+    let glance = batch.entries[1].glance.as_ref().unwrap();
+    assert_eq!(glance.title.as_deref(), Some("parent"));
+    let model = glance.model.as_ref().unwrap();
+    assert_eq!(model.model_id, "fake-model");
+    assert_eq!(
+        model.provider_plugin_id.as_deref(),
+        Some("bcode.fake-provider")
+    );
+    let preview = glance.preview.as_ref().unwrap();
+    assert_eq!(
+        preview.role,
+        bcode_session_models::SessionGlancePreviewRole::Assistant
+    );
+    assert!(preview.truncated);
+    assert!(preview.text.len() <= bcode_session_models::MAX_SESSION_GLANCE_PREVIEW_BYTES);
+    assert!(glance.usage.is_some());
+    assert_eq!(glance.children.observed, 1);
+    assert!(!glance.children.more);
+    assert_eq!(glance.pending_interactions, 0);
+    // A glance is a non-owning read: it does not load a runtime for the session.
+    let idle = state.session_runtimes.lock().await.is_empty();
+    drop(state);
+    assert!(idle);
+}
+
+#[tokio::test]
+async fn glance_watch_scope_pushes_committed_previews() {
+    let (state, id, owner) = fixture().await;
+    let handle = state
+        .activity_watches
+        .open(
+            &state,
+            owner,
+            Scope {
+                glance: vec![id],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+    let initial = pull(&state, owner, handle).await;
+    assert_eq!(initial.update, Update::Initial);
+    assert!(
+        initial.snapshot.glance[0]
+            .glance
+            .as_ref()
+            .unwrap()
+            .preview
+            .is_none()
+    );
+    state
+        .sessions
+        .append_assistant_delta(id, "partial".into())
+        .await
+        .unwrap();
+    state
+        .sessions
+        .append_assistant_message(id, "final answer".into())
+        .await
+        .unwrap();
+    loop {
+        let changed = pull(&state, owner, handle).await;
+        assert_ne!(changed.update, Update::Initial);
+        let preview = changed.snapshot.glance[0]
+            .glance
+            .as_ref()
+            .unwrap()
+            .preview
+            .clone();
+        // Previews read committed transcript items only, never streaming deltas.
+        assert_ne!(
+            preview.as_ref().map(|preview| preview.text.as_str()),
+            Some("partial")
+        );
+        if preview.is_some_and(|preview| preview.text == "final answer") {
+            break;
+        }
+    }
+    assert!(state.activity_watches.close(owner, handle));
+}
+
+#[test]
+fn glance_scopes_are_validated() {
+    let id = SessionId::new();
+    assert!(
+        validate(&Scope {
+            glance: vec![id, id],
+            ..Scope::default()
+        })
+        .is_err()
+    );
+    assert!(validate(&Scope::default()).is_err());
+    assert!(
+        validate(&Scope {
+            glance: (0..=bcode_session_models::MAX_SESSION_GLANCE_BATCH)
+                .map(|_| SessionId::new())
+                .collect(),
+            ..Scope::default()
+        })
+        .is_err()
+    );
+    assert!(
+        validate(&Scope {
+            glance: vec![id],
+            ..Scope::default()
+        })
+        .is_ok()
+    );
 }
