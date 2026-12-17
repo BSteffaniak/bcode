@@ -237,9 +237,10 @@ const CLAMP_MARGIN_CELLS: f64 = 8.0;
 /// [`MAX_CONTENT_CELLS`] at `zoom` (screen cells per unit).
 ///
 /// Every edge within the margin stays where it is, and the others move to just outside the
-/// viewport, so what is drawn (fill, frame, label) is unchanged while its cost follows the
-/// viewport instead of the magnification: zoomed deep into a tree, ancestors and zones would
-/// otherwise be painted millions of cells across.
+/// viewport, so what is drawn (fill, frame) is unchanged. BMUX paints an item only where it
+/// meets the viewport, so this is no longer about painting cost: it keeps the screen geometry
+/// the plane derives from these rectangles (cell offsets, centred zone labels, the spatial index)
+/// near the viewport, far from where `f64` cells saturate when zoomed deep into a tree.
 fn clamp_to_view(rect: WorldRect, view: WorldBounds, zoom: f64) -> WorldRect {
     if rect.width.max(rect.height) * zoom <= MAX_CONTENT_CELLS || zoom.is_nan() || zoom <= 0.0 {
         return rect;
