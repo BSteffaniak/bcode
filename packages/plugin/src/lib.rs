@@ -9,6 +9,7 @@ pub mod harness;
 pub mod interaction_controller;
 mod invocation_callbacks;
 mod json_service;
+mod notification_stream;
 mod preload;
 pub mod presentation;
 mod shared_activation;
@@ -39,6 +40,7 @@ pub use bcode_provider_auth_models::{
 };
 pub use bmux_plugin::ARTIFACT_RECEIPT_FILE;
 pub use json_service::{JsonServiceCall, JsonServiceSchemas};
+pub use notification_stream::{MAX_NOTIFICATION_STREAMS, PluginNotificationStream};
 pub use preload::{check_manifest_before_load, check_registered_plugin_before_load};
 pub use presentation::{PluginPresentationDeclaration, PluginToolPresentationMetadata};
 
@@ -1852,6 +1854,9 @@ impl LoadedPlugin {
 /// Plugin discovery/loading errors.
 #[derive(Debug, Error)]
 pub enum PluginLoadError {
+    /// The plugin cannot serve a notification stream for the requested interface.
+    #[error("plugin '{plugin_id}' cannot serve a notification stream: {reason}")]
+    NotificationStreamUnsupported { plugin_id: String, reason: String },
     /// The selected invocation bridge cannot be used by the plugin executor.
     #[error("plugin '{plugin_id}' does not support asynchronous invocation bridges")]
     UnsupportedAsyncBridge { plugin_id: String },
@@ -4061,6 +4066,7 @@ pub struct PluginRuntimeHost {
     auth_provider_registry: Arc<AuthProviderRegistry>,
     resources: Arc<PluginResourceLimiter>,
     query_resources: Arc<PluginResourceLimiter>,
+    notification_streams: Arc<notification_stream::NotificationStreams>,
     metrics: bcode_metrics::MetricsRegistry,
 }
 
@@ -4267,6 +4273,24 @@ impl PluginRuntimeHost {
         scope: &PluginInvocationScope,
         class: PluginInvocationClass,
     ) -> Result<PluginResourcePermit, PluginLoadError> {
+        // Operation metadata classification survives service-wide policy overrides.
+        // Query/control capacity is bounded independently of long-running work;
+        // the plugin's declared concurrency limit still applies to both lanes.
+        let resources = match class {
+            PluginInvocationClass::Query | PluginInvocationClass::Control => &self.query_resources,
+            _ => &self.resources,
+        };
+        self.acquire_service_resources_in(executor, scope, class, resources)
+            .await
+    }
+
+    async fn acquire_service_resources_in(
+        &self,
+        executor: &PluginExecutorHandle,
+        scope: &PluginInvocationScope,
+        class: PluginInvocationClass,
+        resources: &PluginResourceLimiter,
+    ) -> Result<PluginResourcePermit, PluginLoadError> {
         // Admission reserves the full resource set without holding partial permits
         // across waits; plugin shutdown also cancels any queued acquisition.
         let closed = executor.admission_closed.notified();
@@ -4284,16 +4308,7 @@ impl PluginRuntimeHost {
         let result = tokio::select! {
             biased;
             () = closed => Err(PluginLoadError::PluginNotLoaded(executor.manifest.id.clone())),
-            result = async {
-                // Operation metadata classification survives service-wide policy overrides.
-                // Query/control capacity is bounded independently of long-running work;
-                // the plugin's declared concurrency limit still applies to both lanes.
-                let resources = match class {
-                    PluginInvocationClass::Query | PluginInvocationClass::Control => &self.query_resources,
-                    _ => &self.resources,
-                };
-                resources.acquire_with_plugin(scope, executor.service_admission.as_ref()).await
-            } => result,
+            result = resources.acquire_with_plugin(scope, executor.service_admission.as_ref()) => result,
         };
         queued.dispatched = result.is_ok();
         result
@@ -5375,6 +5390,7 @@ impl PluginRuntimeHost {
     ) -> impl std::future::Future<Output = Result<(), PluginLoadError>> + Send + '_ {
         self.resources.close();
         self.query_resources.close();
+        self.notification_streams.close();
         for dispatcher in self.event_dispatchers.values() {
             dispatcher.shutdown.send_replace(true);
         }
@@ -5482,6 +5498,7 @@ impl From<PluginHost> for PluginRuntimeHost {
             auth_provider_registry: Arc::new(auth_provider_registry),
             resources: Arc::default(),
             query_resources: Arc::default(),
+            notification_streams: Arc::default(),
             metrics: bcode_metrics::MetricsRegistry::disabled(),
         }
     }
