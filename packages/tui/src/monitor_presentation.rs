@@ -498,7 +498,7 @@ fn monitor_header(
             if context.tree {
                 "  · Tree"
             } else {
-                "  · List"
+                "  · Activity"
             },
             theme.muted,
         ));
@@ -561,7 +561,7 @@ fn prepare_items(
     let overview =
         budget > minimum && (budget >= 5 || (presentation.error.is_some() && budget >= 3));
     let root = budget >= 7 && budget > minimum + usize::from(overview);
-    items.extend(context_items(presentation, context, root, overview, theme));
+    items.extend(context_items(presentation, root, overview, theme));
     budget -= usize::from(root) + usize::from(overview);
     let mut details = Vec::new();
     if !wide
@@ -586,7 +586,7 @@ fn prepare_items(
     if show_more {
         items.push(SelectableListItem::rich(
             "child-monitor-more",
-            Line::from_spans(vec![Span::styled("+ Load more", theme.info)]),
+            Line::from_spans(vec![Span::styled("↓ Load more", theme.info)]),
         ));
     }
     if used < budget && (footer || !details.is_empty()) {
@@ -967,7 +967,7 @@ fn paint_details(
         )]));
     }
     let detail = Surface::new(TextBlock::new(Text::from_lines(lines)).wrap(TextWrap::Word))
-        .border(Border::ascii().style(theme.border))
+        .border(Border::rounded().style(theme.border))
         .background(theme.raised)
         .content_style(theme.text);
     let layout = detail.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
@@ -1081,7 +1081,6 @@ fn split_areas(
 
 fn context_items(
     presentation: &MonitorPresentation,
-    context: &MonitorContext,
     show_root: bool,
     show_overview: bool,
     theme: MonitorStyles,
@@ -1096,10 +1095,7 @@ fn context_items(
     };
     let mut items = Vec::new();
     if show_root {
-        let parent = context.current_session.map_or_else(
-            || presentation.parent_title.clone(),
-            |id| format!("{} · {id}", presentation.parent_title),
-        );
+        let parent = &presentation.parent_title;
         items.push(chrome(format!("Current  · {parent}"), theme.text));
     }
     if show_overview {
