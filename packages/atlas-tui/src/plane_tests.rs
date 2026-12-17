@@ -1,6 +1,7 @@
 //! Behaviour tests of the whole plane: nested frames, flights, snap and lock, resizes, Esc
 //! chains, wheel routing, pins, typing at any zoom, prefetch and search.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use bcode_atlas::graph::WorldUpdate;
@@ -490,7 +491,12 @@ enum Disturbance {
     Resize,
 }
 
-fn disturb(atlas: &mut Atlas<RecordingHost>, what: Disturbance, serial: &mut u128, area: &mut Rect) {
+fn disturb(
+    atlas: &mut Atlas<RecordingHost>,
+    what: Disturbance,
+    serial: &mut u128,
+    area: &mut Rect,
+) {
     *serial += 1;
     let session = 100 + *serial;
     let parent = match what {
@@ -508,9 +514,11 @@ fn disturb(atlas: &mut Atlas<RecordingHost>, what: Disturbance, serial: &mut u12
     };
     #[allow(clippy::cast_possible_truncation)]
     let created = 10 + *serial as u64;
-    atlas
-        .world_mut()
-        .apply(WorldUpdate::Known(Box::new(summary(id(session), parent, created))));
+    atlas.world_mut().apply(WorldUpdate::Known(Box::new(summary(
+        id(session),
+        parent,
+        created,
+    ))));
 }
 
 #[test]
@@ -565,5 +573,100 @@ fn a_manual_camera_change_ends_the_esc_framing() {
     disturb(&mut atlas, Disturbance::RootChild, &mut serial, &mut area);
     let _ = settle(&mut atlas, area, at);
     assert_eq!(atlas.stack().anchor(), anchor);
-    assert_eq!(atlas.plane().camera(), camera, "the camera stays where the user put it");
+    assert_eq!(
+        atlas.plane().camera(),
+        camera,
+        "the camera stays where the user put it"
+    );
+}
+
+/// The cells (columns, rows) `band` needs at least, below its hysteresis, give or take the
+/// frame the plan lags a moving panel by.
+fn band_floor(band: DetailBand) -> (f64, f64) {
+    let thresholds = bcode_atlas_models::BandThresholds::default();
+    let keep = (1.0 - thresholds.hysteresis) * 0.9;
+    let floor = match band {
+        DetailBand::Live | DetailBand::Condensed => thresholds.condensed,
+        DetailBand::Outline => thresholds.outline,
+        DetailBand::Card => thresholds.card,
+        DetailBand::Label => thresholds.label,
+        DetailBand::Point => return (0.0, 0.0),
+    };
+    (floor.min_width * keep, floor.min_height * keep)
+}
+
+#[test]
+fn panels_shrinking_in_a_flight_step_down_to_legible_bands() {
+    let mut atlas = nested();
+    let panel = atlas.panel_of(id(ROOT)).expect("panel");
+    let _ = atlas.handle_message(AppMessage::Feed {
+        panel,
+        update: FeedUpdate::Snapshot(long_snapshot()),
+    });
+    let mut at = settle(&mut atlas, AREA, now());
+    assert_eq!(atlas.drawn_band(&node(ROOT)), Some(DetailBand::Live));
+    // A long zoom out: the root shrinks from the whole viewport to a few cells.
+    for _ in 0..6 {
+        let _ = atlas.handle_event(&alt(KeyCode::Char('-')), at);
+    }
+    let mut seen = BTreeSet::new();
+    let dump = std::env::var_os("ATLAS_DUMP_FRAMES").is_some();
+    for step in 0..400 {
+        let rows = paint(&mut atlas, AREA);
+        for n in [ROOT, CHILD, GRANDCHILD, OTHER] {
+            let (Some(band), Some((x, y, width, height))) =
+                (atlas.drawn_band(&node(n)), atlas.drawn_rect(&node(n)))
+            else {
+                continue;
+            };
+            // Inline children are carried with their morphing parent until their slots are
+            // measured again; the band floor holds for panels placed on their own.
+            let (min_width, min_height) = if matches!(n, ROOT | OTHER) {
+                band_floor(band)
+            } else {
+                (0.0, 0.0)
+            };
+            assert!(
+                width + 1e-6 >= min_width && height + 1e-6 >= min_height,
+                "frame {step}: session {n} drawn {band:?} at {width:.1}x{height:.1}"
+            );
+            if n == ROOT {
+                seen.insert(band);
+                if dump {
+                    eprintln!("frame {step}: {band:?} {width:.1}x{height:.1}");
+                }
+            }
+            // Whatever the band, the transcript's words are drawn whole, never resampled.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (top, bottom) = (y.max(0.0) as usize, (y + height).max(0.0) as usize);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (left, right) = (x.max(0.0) as usize, (x + width).max(0.0) as usize);
+            for row in rows.iter().take(bottom.min(rows.len())).skip(top) {
+                let inside: String = row
+                    .chars()
+                    .skip(left)
+                    .take(right.saturating_sub(left))
+                    .collect();
+                for word in inside.split_whitespace() {
+                    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+                    assert!(
+                        !word.starts_with("mes") || word.len() < 4 || word.starts_with("mess"),
+                        "frame {step}: garbled {word:?} in {inside:?}"
+                    );
+                }
+            }
+        }
+        if dump && step % 4 == 0 {
+            eprintln!("{}", rows.join("\n"));
+        }
+        at += FRAME;
+        let outcome = atlas.frame(at);
+        if outcome.next_frame.is_none() && !atlas.animating() {
+            break;
+        }
+    }
+    assert!(
+        seen.contains(&DetailBand::Outline) || seen.contains(&DetailBand::Card),
+        "the root stepped down through the lower bands: {seen:?}"
+    );
 }

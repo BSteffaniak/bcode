@@ -178,11 +178,12 @@ hysteresis.
 | `Live` | the full transcript and composer, interactive | projection-window follow plus composer state |
 
 Each band is a dedicated renderer, implemented as the panel's `ItemContent`
-body or summary painter. While zooming, a band is drawn with the plane's
-thumbnail resampling of the band above it when that band's picture is already
-cached. This gives a continuous zoom feel between band switches. Bands never
-re-measure text independently; they compose BMUX text and layout primitives
-according to `docs/tui-rendering.md`.
+body or summary painter. While zooming, every band is drawn reflowed at the size
+it is drawn, and a panel steps between the purpose-built bands with a crossfade.
+Session text is never drawn as a resampled picture: cell resampling drops columns
+and rows, so a shrunken transcript cannot be read. Bands never re-measure text
+independently; they compose BMUX text and layout primitives according to
+`docs/tui-rendering.md`.
 
 ### 5. Residency planner: load on demand that feels preloaded
 
@@ -600,11 +601,12 @@ The band renderers live in `bands/` and are reached through one dispatch point,
   pending tiers, so nothing draws blank. `Point` is the plane's dot in `point_tone`.
 * Band content declares a revision, so the plane records each band's picture once per
   revision and replays it while panning, and is repainted at its on-screen size.
-* **Seamless zoom.** While the camera moves, a panel keeps the most detailed band it was
-  drawn at (`Live` excepted) instead of stepping down the ladder at every size it passes.
-  Below half its natural size that band is drawn as its cached picture at the natural size,
-  scaled through the plane's thumbnail level, so it shrinks and grows continuously; larger,
-  it reflows and stays legible. Once the camera rests, the panel settles on its planned band.
+* **Seamless zoom.** While the camera moves, a panel is drawn at the band the planner picks
+  for its on-screen size (with the thresholds' hysteresis), reflowed at that size: a panel
+  shrinking in a flight steps down `Condensed → Outline → Card → Label`, and one growing
+  steps up, each step crossfading. A panel that is neither snapped nor nested in the
+  snapped panel draws `Condensed` instead of `Live` while the camera moves. No band is drawn
+  as a resampled picture of a more detailed one.
 * **Crossfade.** A panel whose band, loaded tier or window changes (data arriving, a band
   settling, the snapped panel going live) fades in over 220 ms: a BMUX `CellBlend` moves its
   painted foregrounds toward the background after it paints (`widgets::Faded`), so

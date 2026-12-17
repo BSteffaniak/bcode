@@ -46,9 +46,9 @@ use bmux_tui::text::{Line, Span};
 use bmux_tui_components::plane::{
     ActivityClock, Connector, ConnectorInk, EditOutcome, EditResponse, FrameId, FrameStack,
     FrameStackConfig, FrameView, Heading, ItemBounds, ItemContent, ItemEmphasis, ItemId, LiveInput,
-    OverviewConfig, Plane, PlaneConfig, PlaneController, PlaneEditor, PlaneEditorConfig,
-    PlaneEditorStyles, PlaneIndex, PlaneInputContext, PlaneItem, PlaneItems, PlaneMotion,
-    PlaneCamera, PlaneOptions, PlaneOutcome, PlanePaint, PlaneState, PlaneStyles, ResizeConfig, ScreenSize,
+    OverviewConfig, Plane, PlaneCamera, PlaneConfig, PlaneController, PlaneEditor,
+    PlaneEditorConfig, PlaneEditorStyles, PlaneIndex, PlaneInputContext, PlaneItem, PlaneItems,
+    PlaneMotion, PlaneOptions, PlaneOutcome, PlanePaint, PlaneState, PlaneStyles, ResizeConfig,
     WorldBounds, WorldRect, WorldTransform, Zone, ZoomControl, ZoomLimits,
 };
 
@@ -184,8 +184,6 @@ struct Entry {
     zoom: f64,
     /// The crossfade drawn over it, while one runs.
     fade: Option<CellBlend>,
-    /// Drawn as a picture of its band at its natural size, scaled (while the camera moves).
-    thumbnail: bool,
     /// Whether it is drawn larger than [`MAX_CONTENT_CELLS`] on a side, so its content is not
     /// laid out (see [`MAX_CONTENT_CELLS`]).
     oversized: bool,
@@ -227,13 +225,10 @@ fn clamp_to_view(rect: WorldRect, view: WorldBounds, zoom: f64) -> WorldRect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Shown {
     band: DetailBand,
-    thumbnail: bool,
     tier: DataTier,
     window: bool,
 }
 
-/// Share of its natural size under which a held band is drawn as its scaled picture.
-const THUMBNAIL_BELOW: f64 = 0.5;
 /// How long a crossfade runs.
 const FADE: Duration = Duration::from_millis(220);
 /// How far toward the background a crossfade starts.
@@ -383,18 +378,7 @@ impl PlaneItems for Board<'_> {
             return Some(content.framed(false));
         }
         let data = self.data(&entry.node)?;
-        let content = bands::faded_band_content(entry.band, &data, entry.fade);
-        if entry.thumbnail {
-            // Below half its natural size, the band is a scaled picture of itself there: it
-            // shrinks and grows continuously instead of reflowing (and dropping rows) at every
-            // size it passes. Larger, it reflows, which keeps its text legible.
-            let natural = self.world.natural(&entry.node);
-            return Some(content.readable(ScreenSize::new(
-                natural.width.mul_add(THUMBNAIL_BELOW, -2.0).max(1.0),
-                natural.height.mul_add(THUMBNAIL_BELOW, -2.0).max(1.0),
-            )));
-        }
-        Some(content)
+        Some(bands::faded_band_content(entry.band, &data, entry.fade))
     }
 }
 
@@ -550,8 +534,6 @@ pub struct Atlas<H> {
     shown: BTreeMap<ItemId, Shown>,
     /// Crossfades in progress, by start.
     fades: BTreeMap<ItemId, Instant>,
-    /// Bands held while the camera moves.
-    held: BTreeMap<ItemId, DetailBand>,
     /// Where each parent with measured child slots was drawn (its own coordinates) when they
     /// were measured.
     slot_origins: BTreeMap<FrameId, WorldRect>,
@@ -660,7 +642,6 @@ impl<H: Host> Atlas<H> {
             visuals: Visuals::new(),
             shown: BTreeMap::new(),
             fades: BTreeMap::new(),
-            held: BTreeMap::new(),
             slot_origins: BTreeMap::new(),
             selection: SelectionController::new(),
             scene: SelectionScene::default(),
@@ -1186,7 +1167,6 @@ impl<H: Host> Atlas<H> {
         let visible = camera.visible_world(self.viewport);
         self.entries.clear();
         let snapped = self.snap.snapped();
-        let moving = self.plane.is_animating();
         let mut on_top = Vec::new();
         let mut order = Vec::new();
         let window = std::mem::take(&mut self.window);
@@ -1218,7 +1198,7 @@ impl<H: Host> Atlas<H> {
             let band = drawable(planned, followed);
             let lifted = snapped.is_some_and(|snapped| self.descends(view.id, snapped))
                 || self.snap.morphing(view.id);
-            let (band, thumbnail, fade) = self.presentation(id, &node, band, lifted, followed);
+            let (band, fade) = self.presentation(id, &node, band, lifted, followed);
             if lifted {
                 on_top.push(id);
             } else {
@@ -1233,13 +1213,9 @@ impl<H: Host> Atlas<H> {
                     band,
                     zoom: view.zoom,
                     fade,
-                    thumbnail,
                     oversized,
                 },
             );
-        }
-        if !moving {
-            self.held.clear();
         }
         let entries = &self.entries;
         self.shown.retain(|id, _| entries.contains_key(id));
@@ -1276,11 +1252,15 @@ impl<H: Host> Atlas<H> {
             .collect();
     }
 
-    /// How item `id` (`node`, planned at `band`) is presented this frame: while the camera
-    /// moves a panel keeps the most detailed band it was drawn at and is drawn as that band's
-    /// picture, scaled, so no band pops in or out mid-flight; at rest it settles on its planned
-    /// band. Returns the band, whether it is drawn as a picture, and the crossfade running
-    /// over it.
+    /// How item `id` (`node`, planned at `band`) is presented this frame, and the crossfade
+    /// running over it.
+    ///
+    /// Every band is drawn reflowed at the size it is drawn, moving or not: the planner picks
+    /// the purpose-built band for that size (with hysteresis), so a panel shrinking in a flight
+    /// steps down `Condensed → Outline → Card → Label` instead of being drawn as a resampled
+    /// picture of a transcript, whose text cannot be read. A band change crossfades, at rest
+    /// and mid-flight alike. `Live` needs a resting camera or a lifted panel (the snapped panel
+    /// and its subtree); others moving past draw `Condensed`.
     fn presentation(
         &mut self,
         id: ItemId,
@@ -1288,31 +1268,18 @@ impl<H: Host> Atlas<H> {
         mut band: DetailBand,
         lifted: bool,
         followed: bool,
-    ) -> (DetailBand, bool, Option<CellBlend>) {
+    ) -> (DetailBand, Option<CellBlend>) {
         let now = self.now;
-        let moving = self.plane.is_animating();
-        let mut thumbnail = false;
-        let holding = moving && !lifted && band != DetailBand::Live;
-        if holding {
-            let held = self.held.entry(id).or_insert(band);
-            if *held == DetailBand::Live {
-                *held = DetailBand::Condensed;
-            }
-            band = band.max(*held);
-            *held = band;
-            thumbnail = band >= DetailBand::Card;
+        if band == DetailBand::Live && !lifted && self.plane.is_animating() {
+            band = DetailBand::Condensed;
         }
         let shown = Shown {
             band,
-            thumbnail,
             tier: self.world.graph.cached_tier(node),
             window: followed,
         };
-        // A held panel settles (and fades) when the camera rests; a lifted one (the snapped
-        // panel and its subtree) crossfades whenever its band changes.
         if let Some(previous) = self.shown.insert(id, shown)
             && previous != shown
-            && !holding
         {
             self.fades.insert(id, now);
         }
@@ -1321,7 +1288,7 @@ impl<H: Host> Atlas<H> {
             let left = 1.0 - elapsed / FADE.as_secs_f64();
             (left > 0.0).then(|| fade_blend(FADE_START * left * left, &self.styles, &self.theme))
         });
-        (band, thumbnail, fade)
+        (band, fade)
     }
 
     /// `rect` (frame `frame`'s, in anchor coordinates) carried along by each ancestor that
