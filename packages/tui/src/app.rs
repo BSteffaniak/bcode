@@ -1604,9 +1604,9 @@ impl BmuxApp {
 
     pub(crate) fn toggle_sidebar(&mut self) {
         self.child_panel.pinned = !self.monitor_pinned();
-        if self.monitor_pinned() {
+        if self.monitor_pinned() && !self.monitor_overlay() {
             self.request_monitor_refresh();
-        } else if !self.monitor_overlay() {
+        } else if !self.monitor_pinned() && !self.monitor_overlay() {
             self.release_child_panel_focus();
         }
     }
