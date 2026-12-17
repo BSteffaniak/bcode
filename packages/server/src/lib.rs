@@ -30135,6 +30135,9 @@ struct ServerAuthorizationCoordinator<'a> {
     /// Exact tool names pre-approved for this turn at admission
     /// ([`bcode_session_models::TurnExecutionOptions::pre_approved_tools`]).
     pre_approved_tools: &'a [String],
+    /// Where approvals surface when the session has no Bcode turn of its own carrying a route:
+    /// a managed harness child's bridged tools ask in the delegating parent's view.
+    interaction_route: Option<&'a bcode_session_models::ExecutionInteractionRoute>,
 }
 
 impl<'a> ServerAuthorizationCoordinator<'a> {
@@ -30157,6 +30160,7 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             permission_mode,
             agent_id,
             pre_approved_tools: &[],
+            interaction_route: None,
         }
     }
 
@@ -30411,6 +30415,7 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             producer_plugin_id,
             self.cancel_state,
             policy_context,
+            self.interaction_route,
         )
         .await
         {
@@ -33775,13 +33780,16 @@ async fn request_tool_permission(
         Some(producer_plugin_id),
         cancel_state,
         policy_context,
+        None,
     )
     .await
     .is_ok()
 }
 
 /// Ask for permission for one call; `producer_plugin_id` is `None` for client-provided tools.
-#[allow(clippy::too_many_lines)]
+/// `fallback_route` is where the request surfaces when the session's current turn carries no
+/// route of its own (a managed harness child has no Bcode turn).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn request_tool_permission_from(
     state: &ServerState,
     session_id: SessionId,
@@ -33790,6 +33798,7 @@ async fn request_tool_permission_from(
     producer_plugin_id: Option<&str>,
     cancel_state: &TurnCancelState,
     policy_context: PermissionPolicyContext,
+    fallback_route: Option<&bcode_session_models::ExecutionInteractionRoute>,
 ) -> Result<(), interaction_operations::PermissionDenial> {
     use interaction_operations::PermissionDenial;
     if cancel_state.is_cancelled() {
@@ -33804,7 +33813,7 @@ async fn request_tool_permission_from(
         .unwrap_or(session_agent_selection(state, session_id).await);
     let pending = PendingPermission {
         summary: PermissionSummary {
-            interaction_route: None,
+            interaction_route: fallback_route.cloned(),
             permission_id: permission_id.clone(),
             session_id,
             tool_call_id: call.id.clone(),
@@ -58135,6 +58144,62 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_without_a_turn_asks_where_the_daemon_routes_it() {
+        // A managed harness child has no Bcode turn: its bridged tools' approvals carry the
+        // delegating parent's route, and that route is honored. Without one, nothing routes.
+        let sessions = SessionManager::default();
+        let child = sessions
+            .create_session(None, test_working_directory())
+            .await
+            .unwrap()
+            .id;
+        let parent = sessions
+            .create_session(None, test_working_directory())
+            .await
+            .unwrap()
+            .id;
+        let state = Arc::new(test_server_state(sessions));
+        let route = bcode_session_models::ExecutionInteractionRoute {
+            version: 1,
+            destination_session_id: parent,
+        };
+        let event = |id: &str| SessionEventKind::PermissionRequested {
+            permission_id: id.into(),
+            tool_call_id: format!("{id}-call"),
+            producer_plugin_id: None,
+            tool_name: "example.tool".into(),
+            arguments_json: "{}".into(),
+            batch: None,
+            policy_source: None,
+            policy_reason: None,
+            owner: None,
+        };
+        let mut routed = pending_permission_for_batch("routed", child, 0, "unused");
+        routed.summary.batch = None;
+        routed.summary.interaction_route = Some(route.clone());
+        interaction_operations::register_pending_permission(&state, &routed, event("routed"))
+            .await
+            .unwrap();
+        let mut plain = pending_permission_for_batch("plain", child, 1, "unused");
+        plain.summary.batch = None;
+        interaction_operations::register_pending_permission(&state, &plain, event("plain"))
+            .await
+            .unwrap();
+        let listed = interaction_operations::list_permissions(&state).await;
+        drop(state);
+        let find = |id: &str| {
+            listed
+                .iter()
+                .find(|permission| permission.permission_id == id)
+                .unwrap()
+        };
+        assert_eq!(find("routed").interaction_route, Some(route));
+        assert!(find("routed").is_addressed_to(parent));
+        assert_eq!(find("plain").interaction_route, None);
+        assert!(!find("plain").is_addressed_to(parent));
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn routed_permission_keeps_source_authority_and_resolves_once() {

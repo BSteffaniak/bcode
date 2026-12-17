@@ -1406,10 +1406,13 @@ pub async fn register_pending_permission(
         None
     };
     let mut routed = pending.clone();
+    // The current turn's route wins; a daemon-supplied fallback serves sessions without a
+    // Bcode turn of their own, such as a managed harness child asking in its parent's view.
     routed.summary.interaction_route = state
         .session_current_turn(pending.summary.session_id)
         .await
-        .and_then(|turn| turn.interaction_route);
+        .and_then(|turn| turn.interaction_route)
+        .or_else(|| pending.summary.interaction_route.clone());
     // Canonical append notifies subscribers. Fence immediate list/resolve calls until
     // persistence and registration complete, without exposing an unpersisted request.
     let mut permissions = state.pending_permissions.lock().await;
@@ -3816,6 +3819,7 @@ mod permission_denial_tests {
                 Some("bcode.harness"),
                 &cancel,
                 context(),
+                None,
             )
         }));
         let resolve = async {
@@ -3854,6 +3858,7 @@ mod permission_denial_tests {
             Some("bcode.harness"),
             &cancel,
             context(),
+            None,
         );
         let interrupt = async {
             pending_id(&state, "cancelled").await;
@@ -3880,6 +3885,7 @@ mod permission_denial_tests {
                 Some("bcode.harness"),
                 &live,
                 batched,
+                None,
             )
             .await,
             Err(PermissionDenial::NotPresented)
