@@ -133,8 +133,25 @@ Regression coverage counts work rather than time: a lifecycle test verifies and 
 explicit target three times, then requires exactly one identity probe and one executable
 hash in the process, and a fresh hash (but no new probe) after the file changes.
 
-Unaddressed here: a new session on a debug daemon takes about 3 s in `create_session`,
-which is server-side work and not part of attaching.
+Follow-up findings (same host and builds):
+
+* **Every non-daemon CLI command hashed its executable.** Tracing initialization opened the
+  daemon log, whose name includes the artifact identity, before the executable bootstrap had
+  resolved it, so a raw build hashed itself without digest reuse. The CLI now bootstraps
+  first. `bcode server status` against a running debug daemon fell from 3.3-6.0 s to
+  0.12-0.19 s; `server start` launched by Atlas no longer hashes its executable.
+* **New sessions were fsync-bound, not debug-bound.** Creating a session database applied
+  each schema migration as its own commit, with tracking-row updates: about 240 WAL flushes
+  at ~9 ms each, ~2.3 s of a ~2.9 s `create_session`, independent of build profile. A new
+  database now applies its migrations in one transaction (all or none), so
+  `create_session` takes ~0.4 s and a warm Atlas launch reaches its first frame in
+  0.8-0.95 s, down from 2.8-3.3 s. A release build pays the same flushes, so the saving is not
+  specific to debug builds (estimated from the flush count; not measured in release).
+* **A brand-new state directory** used to hash the executable in the client, the probe and
+  the launcher. The installed-Bcode client now creates the state root (as it already did the
+  configuration directory) before verifying the executable, so its digest is recorded where
+  the probe and the start command look. A first launch now hashes the source once and the
+  published image once.
 
 ## Environment
 
