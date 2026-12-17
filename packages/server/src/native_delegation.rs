@@ -686,15 +686,10 @@ async fn depth_within(
 }
 
 fn is_active(states: &[SessionActivityState]) -> bool {
-    states.iter().any(|state| {
-        matches!(
-            state,
-            SessionActivityState::Running
-                | SessionActivityState::Queued
-                | SessionActivityState::PermissionWait
-                | SessionActivityState::InputWait
-        )
-    })
+    states
+        .iter()
+        .copied()
+        .any(crate::session_operations::is_live_activity)
 }
 
 /// Count active direct children of `parent` together with in-flight reservations, stopping once
@@ -1932,16 +1927,15 @@ async fn latest_turn(
     Ok(latest)
 }
 
-/// Status implied by the latest recorded turn when live activity cannot be verified.
-const fn recorded_status(latest: &LatestTurn) -> Option<NativeChildStatus> {
+/// Reuse the result preview's history tail rather than reading the child twice.
+const fn recorded_status(latest: &LatestTurn) -> Option<SessionActivityState> {
     if latest.pending_work {
         return None;
     }
     match latest.outcome {
-        Some(ModelTurnOutcome::Completed) => Some(NativeChildStatus::Settled),
-        Some(ModelTurnOutcome::Cancelled) => Some(NativeChildStatus::Interrupted),
-        Some(ModelTurnOutcome::ProviderUnavailable) => Some(NativeChildStatus::FailedTransient),
-        Some(_) => Some(NativeChildStatus::Failed),
+        Some(ModelTurnOutcome::Completed) => Some(SessionActivityState::Settled),
+        Some(ModelTurnOutcome::Cancelled) => Some(SessionActivityState::Interrupted),
+        Some(_) => Some(SessionActivityState::Failed),
         None => None,
     }
 }
@@ -2181,38 +2175,24 @@ async fn summarize_with_outcome(
     state: &ServerState,
     child: &SessionSummary,
 ) -> (NativeChildSummary, Option<(String, ChildOutcome)>) {
-    let activity = crate::session_operations::activity(
+    let mut issue = None;
+    let latest = latest_turn(state, child.id).await.unwrap_or_else(|_| {
+        issue = Some("history could not be read".to_owned());
+        LatestTurn::default()
+    });
+    let activity = crate::session_operations::resolved_activity(
         state,
-        child.id,
-        SessionActivityQuery {
-            scope: SessionActivityScope::Own,
-            after: None,
-            limit: 1,
-        },
+        child,
+        recorded_status(&latest),
+        &mut Vec::new(),
     )
     .await;
-    let mut issue = activity
-        .is_err()
-        .then(|| "activity could not be observed".to_owned());
-    let observed = activity.map(|page| page.own.states).unwrap_or_default();
     let pending = pending_interactions(state, child.id).await;
-    let mut status = if pending.is_empty() {
-        NativeChildStatus::from_states(&observed)
+    let status = if pending.is_empty() {
+        refine_failure(NativeChildStatus::from_states(&activity.states), &latest)
     } else {
         NativeChildStatus::NeedsAttention
     };
-    let latest = latest_turn(state, child.id).await.unwrap_or_else(|_| {
-        issue.get_or_insert_with(|| "history could not be read".to_owned());
-        LatestTurn::default()
-    });
-    // A settled child's scheduler may already be released, leaving live activity
-    // unverifiable; its recorded turn outcome is then the best available evidence.
-    if status == NativeChildStatus::Unknown
-        && let Some(recorded) = recorded_status(&latest)
-    {
-        status = recorded;
-    }
-    status = refine_failure(status, &latest);
     let outcome = match status {
         NativeChildStatus::NeedsAttention => state
             .session_current_turn(child.id)
@@ -2396,7 +2376,10 @@ mod tests {
             segment("t1", 0, "older"),
         ]);
         assert_eq!(latest.text.as_deref(), Some("first|second"));
-        assert_eq!(recorded_status(&latest), Some(NativeChildStatus::Settled));
+        assert_eq!(
+            recorded_status(&latest),
+            Some(SessionActivityState::Settled)
+        );
 
         let cancelled = fold(vec![SessionEventKind::ModelTurnFinished {
             turn_id: "t".into(),
@@ -2405,8 +2388,26 @@ mod tests {
         }]);
         assert_eq!(
             recorded_status(&cancelled),
-            Some(NativeChildStatus::Interrupted)
+            Some(SessionActivityState::Interrupted)
         );
+    }
+
+    #[test]
+    fn newer_admission_prevents_reporting_a_previous_outcome() {
+        let latest = fold(vec![
+            SessionEventKind::UserMessage {
+                client_id: ClientId::new(),
+                text: "continue".into(),
+                admission: TurnAdmissionMetadata::default(),
+            },
+            SessionEventKind::ModelTurnFinished {
+                turn_id: "previous".into(),
+                outcome: ModelTurnOutcome::Completed,
+                message: None,
+            },
+        ]);
+        assert_eq!(recorded_status(&latest), None);
+        assert!(latest.pending_work);
     }
 
     #[test]
@@ -2453,10 +2454,7 @@ mod tests {
             },
         ));
         // An unavailable account is recorded while the turn prepares its request: transient.
-        assert_eq!(
-            recorded_status(&latest),
-            Some(NativeChildStatus::FailedTransient)
-        );
+        assert_eq!(recorded_status(&latest), Some(SessionActivityState::Failed));
         assert_eq!(
             latest.failure.as_deref(),
             Some("session account selection changed or unavailable")
@@ -2472,7 +2470,10 @@ mod tests {
                 message: Some("model request failed".into()),
             },
         );
-        assert_eq!(recorded_status(&errored), Some(NativeChildStatus::Failed));
+        assert_eq!(
+            recorded_status(&errored),
+            Some(SessionActivityState::Failed)
+        );
         assert_eq!(errored.failure.as_deref(), Some("model request failed"));
         let mut completed = LatestTurn::default();
         completed.observe(
@@ -2573,7 +2574,7 @@ mod tests {
         }]);
         assert_eq!(
             recorded_status(&unavailable),
-            Some(NativeChildStatus::FailedTransient)
+            Some(SessionActivityState::Failed)
         );
         assert_eq!(
             refine_failure(NativeChildStatus::Failed, &unavailable),

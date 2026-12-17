@@ -51,7 +51,7 @@ pub async fn working_document(
 }
 
 use bcode_session_models::SessionCatalogStatus;
-use bcode_session_models::SessionSummary;
+use bcode_session_models::{SessionActivityState, SessionSummary};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -2351,8 +2351,7 @@ pub async fn activity(
         .session_summary_non_owning(session_id)
         .await?;
     let mut issues = Vec::new();
-    let own = observe_activity(state, &summary, &mut issues).await;
-    let mut descendants = Vec::new();
+    let mut children = Vec::new();
     let mut next_after = None;
     let mut coverage = Coverage::Complete;
     if query.scope == SessionActivityScope::DirectChildren {
@@ -2376,9 +2375,26 @@ pub async fn activity(
         if !page.complete {
             issues.push("child discovery is incomplete or degraded".into());
         }
-        for child in page.children {
-            descendants.push(observe_activity(state, &child, &mut issues).await);
-        }
+        children = page.children;
+    }
+    // One bounded lookup for exactly this page. Sample live work afterwards so
+    // admissions during the lookup take precedence over an older outcome.
+    let ids = std::iter::once(session_id)
+        .chain(children.iter().map(|child| child.id))
+        .collect::<Vec<_>>();
+    let recorded = state.sessions.recorded_activity(&ids).await;
+    let own = resolved_activity(
+        state,
+        &summary,
+        recorded.get(&session_id).copied(),
+        &mut issues,
+    )
+    .await;
+    let mut descendants = Vec::with_capacity(children.len());
+    for child in &children {
+        descendants.push(
+            resolved_activity(state, child, recorded.get(&child.id).copied(), &mut issues).await,
+        );
     }
     if !issues.is_empty() {
         coverage = Coverage::Degraded;
@@ -2391,6 +2407,65 @@ pub async fn activity(
         observed_at_ms: super::current_time_ms(),
         issues,
     })
+}
+
+/// Resolve live work against a bounded canonical observation. Missing records
+/// may mean newer work is pending, not that an idle scheduler finished it.
+/// Count completeness remains separate in the evidence and page coverage.
+pub(crate) async fn resolved_activity(
+    state: &ServerState,
+    summary: &SessionSummary,
+    recorded: Option<SessionActivityState>,
+    issues: &mut Vec<String>,
+) -> bcode_session_models::SessionActivity {
+    let mut activity = observe_activity(state, summary, issues).await;
+    resolve_states(&mut activity.states, recorded);
+    activity
+}
+
+fn resolve_states(states: &mut Vec<SessionActivityState>, recorded: Option<SessionActivityState>) {
+    states.retain(|state| is_live_activity(*state));
+    if states.is_empty() {
+        states.push(recorded.unwrap_or(SessionActivityState::Unknown));
+    }
+}
+
+/// Work that still counts toward active child limits and overrides recorded outcomes.
+#[must_use]
+pub(crate) const fn is_live_activity(state: SessionActivityState) -> bool {
+    use SessionActivityState as Status;
+    matches!(
+        state,
+        Status::Running | Status::Queued | Status::PermissionWait | Status::InputWait
+    )
+}
+
+#[test]
+fn recorded_outcomes_are_independent_of_count_coverage_but_yield_to_live_work() {
+    use SessionActivityState as Status;
+    for recorded in [
+        Status::Settled,
+        Status::Failed,
+        Status::Interrupted,
+        Status::Idle,
+    ] {
+        let mut states = vec![Status::Unknown];
+        resolve_states(&mut states, Some(recorded));
+        assert_eq!(states, [recorded]);
+        for live in [
+            Status::Running,
+            Status::Queued,
+            Status::PermissionWait,
+            Status::InputWait,
+        ] {
+            let mut states = vec![live, Status::Unknown];
+            resolve_states(&mut states, Some(recorded));
+            assert_eq!(states, [live]);
+        }
+    }
+    let mut states = vec![Status::Idle];
+    resolve_states(&mut states, None);
+    assert_eq!(states, [Status::Unknown]);
 }
 
 async fn observe_activity(
