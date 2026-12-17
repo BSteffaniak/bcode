@@ -794,7 +794,11 @@ fn monitor_rows_with_pending_inbox_items_carry_a_needs_you_badge() {
         .expect("child row");
     assert!(row.contains("Needs you"), "{row}");
 
-    let narrow = render_rows(&mut app, 40);
+    // The switcher can still fit the full badge on a 40-column terminal.
+    // Pin a narrow sidebar to exercise the compact form alongside chat.
+    app.monitor_toggle_pin();
+    app.set_sidebar_width(24);
+    let narrow = render_rows(&mut app, 100);
     let row = narrow
         .lines()
         .find(|line| line.contains("◆"))
@@ -803,6 +807,10 @@ fn monitor_rows_with_pending_inbox_items_carry_a_needs_you_badge() {
 
     // An unavailable inbox removes the badge.
     assert!(app.absorb_inbox_summary(Err("inbox disabled".to_owned())));
+    let cleared = render_rows(&mut app, 100);
+    assert!(cleared.contains("blocked worker"), "{cleared}");
+    assert!(!cleared.contains('◆'), "{cleared}");
+    app.open_child_panel();
     assert!(!render_rows(&mut app, 100).contains("Needs you"));
     drop(app);
 }

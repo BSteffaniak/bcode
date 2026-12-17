@@ -9754,7 +9754,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             model.chat.app.monitor_frame().0.footer,
-            "MONITOR · escape composer · p pin · / search · enter open"
+            "SWITCHER · escape composer · p show sidebar · / search · enter open"
         );
         model.route_terminal_event(Event::Key(bmux_keyboard::parse_key_stroke("/").unwrap()));
         assert_eq!(
@@ -9787,16 +9787,21 @@ mod tests {
         model.route_terminal_event(key("ctrl+y"));
         assert_eq!(
             model.chat.app.monitor_frame().0.footer,
-            "MONITOR · q composer · v pin · enter open"
+            "SWITCHER · q composer · v show sidebar · enter open"
         );
         model.route_terminal_event(key("v"));
         assert!(!model.chat.app.child_panel_focused());
+        assert!(model.chat.app.monitor_pinned());
         model.route_terminal_event(key("ctrl+y"));
-        assert!(model.chat.app.monitor_frame().0.footer.contains("v unpin"));
-        model.route_terminal_event(key("q"));
         assert_eq!(
             model.chat.app.monitor_frame().0.footer,
-            "COMPOSER · ctrl+y focus · click selects"
+            "SWITCHER · q composer · v hide sidebar · enter open"
+        );
+        model.route_terminal_event(key("q"));
+        assert!(model.chat.app.monitor_pinned());
+        assert_eq!(
+            model.chat.app.monitor_frame().0.footer,
+            "COMPOSER · ctrl+y switcher · click selects"
         );
         drop(model);
     }

@@ -306,7 +306,8 @@ pub struct MonitorDescendantBadge {
     pub attention: usize,
 }
 
-/// Paint a bounded panel and return its real visible row/chevron/action geometry.
+/// Paint a standalone tree overlay and return its visible row/chevron/action geometry.
+/// Use [`paint_with_context`] for the borderless sidebar.
 /// Empty/tiny rectangles degrade through BMUX without invisible hit targets.
 #[must_use]
 pub fn paint(
@@ -319,6 +320,7 @@ pub fn paint(
     paint_with_context(
         presentation,
         &MonitorContext {
+            overlay: true,
             tree: true,
             ..MonitorContext::default()
         },
