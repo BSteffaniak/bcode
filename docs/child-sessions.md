@@ -36,7 +36,9 @@ Press `Esc` to return to the composer without changing your draft. The monitor h
 unless you pin it with `p`. Press `p` again to unpin it.
 
 The default **Activity** view groups sessions by status: **Attention**, **Running**,
-**Queued**, **Failed**, **Idle**, and **Unavailable**. Only Idle and Unavailable start collapsed.
+**Queued**, **Failed**, **Settled**, **Idle**, and **Unavailable**. Only Idle and Unavailable start collapsed.
+The list uses the available height. When it overflows, the scrollbar represents
+the loaded, filtered list, not sessions that have yet to be discovered.
 Rows show the session title first. Unavailable activity means the monitor lacks a
 reliable observation, not that the session is idle.
 
@@ -70,7 +72,9 @@ Hierarchy is explored incrementally, including loaded collapsed coordinators. Co
 
 Running, queued, permission wait, input wait, idle, failed, interrupted, and unknown are normalized observations; multiple facts may coexist. Idle does not mean accepted or completed, and an idle coordinator can have active descendants. Assignment acceptance remains orchestration-owned.
 
-Own-session evidence counts do not claim subtree totals. Nonresident sessions, event gaps, evicted evidence, and unobserved descendants remain unknown, partial, or degraded. Activity pages are timestamped observations, not durable subscriptions or reconnect checkpoints. Monitoring installs no scheduler and acquires no execution authority.
+**Settled** means the latest recorded turn completed with no newer pending work. It is not assignment acceptance. A later turn, queue entry, or request for input takes precedence. A released scheduler alone is neither evidence of failure nor proof of completion.
+
+Own-session evidence counts do not claim subtree totals. A recorded outcome may remain available even when live counts are incomplete. Missing evidence, event gaps and unobserved descendants can still cause partial coverage; a degraded child does not invalidate healthy siblings. Activity pages are timestamped observations, not durable subscriptions or reconnect checkpoints. Monitoring installs no scheduler and acquires no execution authority.
 
 ## Activity watches
 

@@ -1101,7 +1101,7 @@ fn context_items(
     if show_overview {
         let overview = presentation.error.as_ref().map_or_else(
             || presentation.overview.clone(),
-            |error| format!("stale/degraded · {error} · {}", presentation.overview),
+            |_| format!("Partial update · {}", presentation.overview),
         );
         items.push(chrome(
             overview,
