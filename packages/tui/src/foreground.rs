@@ -13,6 +13,7 @@ pub enum Foreground {
     AuthPool,
     Model,
     Skill,
+    ChildFollowUp,
     WorkingDirectory,
     Worktree,
     Permission,

@@ -67,6 +67,7 @@ pub use quick_onboarding::{
     run_quick_onboarding_in_shell,
 };
 pub mod browser_presentation;
+mod child_follow_up;
 pub(crate) mod composer_interaction;
 pub(crate) mod composer_interaction_render;
 mod interactive_history;

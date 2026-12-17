@@ -455,6 +455,7 @@ pub struct ChatLoopState {
     pub(crate) model_switcher_work: Vec<super::model_switcher_host::Work>,
     auth_pool_picker: Option<super::auth_pool_picker::AuthPoolPickerApp>,
     skill_picker: Option<super::skill_picker::SkillPickerApp>,
+    pub(crate) child_follow_up: Option<super::child_follow_up::Dialog>,
     working_directory_dialog: Option<super::working_directory_dialog::WorkingDirectoryDialog>,
     worktree_create_dialog: Option<super::wt_create_dialog::WorktreeCreateDialog>,
     pub(super) interactive_surface: Option<InteractiveSurfaceState>,
@@ -560,6 +561,7 @@ impl ChatLoopState {
             model_switcher_work: Vec::new(),
             auth_pool_picker: None,
             skill_picker: None,
+            child_follow_up: None,
             working_directory_dialog: None,
             worktree_create_dialog: None,
             interactive_surface: None,
@@ -628,6 +630,7 @@ impl ChatLoopState {
         self.model_switcher = None;
         self.auth_pool_picker = None;
         self.skill_picker = None;
+        self.child_follow_up = None;
         self.working_directory_dialog = None;
         self.worktree_create_dialog = None;
         self.session_picker = None;
@@ -2494,6 +2497,7 @@ impl ChatLoopState {
             (self.auth_pool_picker.is_some(), Foreground::AuthPool),
             (self.model_switcher.is_some(), Foreground::Model),
             (self.skill_picker.is_some(), Foreground::Skill),
+            (self.child_follow_up.is_some(), Foreground::ChildFollowUp),
             (
                 self.working_directory_dialog.is_some(),
                 Foreground::WorkingDirectory,
@@ -3082,6 +3086,7 @@ impl ChatLoopState {
             Some(Foreground::AuthPool) => BcodeRuntimeScreen::AuthPool,
             Some(Foreground::Model) => BcodeRuntimeScreen::ModelPicker,
             Some(Foreground::Skill) => BcodeRuntimeScreen::SkillPicker,
+            Some(Foreground::ChildFollowUp) => BcodeRuntimeScreen::ChildFollowUp,
             Some(Foreground::WorkingDirectory) => BcodeRuntimeScreen::WorkingDirectory,
             Some(Foreground::Worktree) => BcodeRuntimeScreen::WorktreeCreate,
             Some(Foreground::Permission) => BcodeRuntimeScreen::Permission,
@@ -6653,6 +6658,11 @@ fn paint_launch_dialogs(
     theme: &render::TuiTheme,
     effective: &BmuxKeyMap,
 ) {
+    if let Some(dialog) = &mut loop_state.child_follow_up
+        && foreground == Some(super::foreground::Foreground::ChildFollowUp)
+    {
+        dialog.paint(frame, theme, effective);
+    }
     if let Some(dialog) = &mut loop_state.working_directory_dialog
         && foreground == Some(super::foreground::Foreground::WorkingDirectory)
     {

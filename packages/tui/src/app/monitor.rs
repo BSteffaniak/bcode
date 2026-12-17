@@ -183,10 +183,14 @@ impl BmuxApp {
 
     /// Selected loaded identity, never a heading or a filtered-out row.
     pub fn selected_monitor_session(&self) -> Option<SessionId> {
+        self.selected_monitor_summary().map(|summary| summary.id)
+    }
+
+    /// The selected row's discovery metadata, never a grant to mutate it.
+    pub(crate) fn selected_monitor_summary(&self) -> Option<&bcode_session_models::SessionSummary> {
         let view = self.monitor_tree();
-        view.rows
-            .get(view.selected)
-            .map(|r| self.child_summaries[r.source_index].id)
+        self.child_summaries
+            .get(view.rows.get(view.selected)?.source_index)
     }
 
     /// Move through the full loaded projection, skipping group headings.

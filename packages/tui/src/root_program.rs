@@ -82,6 +82,11 @@ pub enum BcodeRuntimeMessage {
         terminal: bool,
         error: Option<bcode_plugin_sdk::interaction_application::InteractionControllerError>,
     },
+    /// Acceptance of a user-authored follow-up, correlated independently of the composer.
+    ChildFollowUpFinished {
+        submission_id: bcode_session_models::SubmissionId,
+        result: Result<(), &'static str>,
+    },
     /// Completed inline interactive surface resolution request.
     InteractiveSurfaceResolved(Result<bool, bcode_client::ClientError>),
     /// Due Bcode-owned semantic invalidations.
@@ -129,6 +134,7 @@ impl BcodeRuntimeMessage {
             | Self::PageBridgeMessages(_)
             | Self::FrontendEffectCompleted { .. }
             | Self::InteractiveSurfaceOpened(_)
+            | Self::ChildFollowUpFinished { .. }
             | Self::InteractiveSurfaceResolved(_)
             | Self::NativeDurableChanged { .. }
             | Self::Invalidations(_)
@@ -2181,6 +2187,10 @@ impl BcodeRuntimeModel {
             }
             return super::invalidation::UiInvalidation::Structural;
         }
+        if self.loop_state.foreground() == Some(super::foreground::Foreground::ChildFollowUp) {
+            self.handle_child_follow_up(&event);
+            return super::invalidation::UiInvalidation::Structural;
+        }
         if self.loop_state.has_working_directory_dialog() {
             match self
                 .loop_state
@@ -3463,6 +3473,7 @@ impl BcodeRuntimeModel {
     }
 
     fn handle_session_changed(&mut self) {
+        self.loop_state.child_follow_up = None;
         self.canonical_interaction = None;
         self.composer_field.reset();
         self.reset_shell_selection();
@@ -3483,6 +3494,7 @@ impl BcodeRuntimeModel {
             &self.settings,
         );
         let (mut commands, notes) = self.loop_state.take_pending_effects(&mut self.chat, handle);
+        commands.extend(self.take_child_follow_up_command());
         commands.extend(super::model_switcher_host::commands(
             &mut self.loop_state,
             handle,
@@ -4773,6 +4785,22 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 )
                 .into());
             }
+            bmux_tui_runtime::RuntimeEvent::Message(
+                BcodeRuntimeMessage::ChildFollowUpFinished {
+                    submission_id,
+                    result,
+                },
+            ) => {
+                self.finish_child_follow_up(&submission_id, result);
+                super::invalidation::UiInvalidation::Structural
+            }
+            bmux_tui_runtime::RuntimeEvent::Terminal(event)
+            | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(event))
+                if self.loop_state.foreground()
+                    == Some(super::foreground::Foreground::ChildFollowUp) =>
+            {
+                self.route_terminal_event(event)
+            }
             // Route monitor input before interaction interrupts, completion and plugin input.
             bmux_tui_runtime::RuntimeEvent::Terminal(event)
             | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(event))
@@ -5722,6 +5750,8 @@ pub enum BcodeRuntimeScreen {
     ModelPicker,
     /// Skill selection and invocation flow.
     SkillPicker,
+    /// Destination-labelled child follow-up.
+    ChildFollowUp,
     /// Session working-directory change flow.
     WorkingDirectory,
     /// Worktree creation flow.
@@ -5758,6 +5788,10 @@ mod tests {
     use bcode_session_models::SessionId;
     use std::collections::{BTreeMap, VecDeque};
     use std::convert::Infallible;
+
+    mod child_follow_up_tests {
+        include!("child_follow_up_tests.rs");
+    }
 
     fn assert_runtime_message_is_send<T: Send + 'static>() {}
 

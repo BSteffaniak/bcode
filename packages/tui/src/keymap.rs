@@ -446,6 +446,7 @@ fn control_defaults<'a>(scope: &str, id: &str, defaults: Vec<&'a str>) -> Option
                 | "model_switcher"
                 | "monitor"
                 | "command_palette"
+                | "child_follow_up"
                 | "working_directory"
                 | "worktree_create"
                 | "session_rename"
@@ -579,6 +580,7 @@ fn register_control_actions(
         "setup",
         "onboarding",
         "quick_onboarding",
+        "child_follow_up",
         "working_directory",
         "worktree_create",
         "streaming_configurator",
@@ -971,6 +973,7 @@ fn register_form_editor_actions(
         "setup_settings",
         "setup_auth",
         "command_palette",
+        "child_follow_up",
         "working_directory",
         "worktree_create",
         "session_rename",
