@@ -224,6 +224,81 @@ async fn follow_window(
     }
 }
 
+/// Forwards a window's snapshots to a panel whose live feed is still attaching, until the live
+/// feed delivers its own (or ends). Failures stay silent: the live feed reports its own.
+struct PreviewSink {
+    sink: FeedSink,
+    /// Set (under the lock) once the live feed delivered a snapshot.
+    attached: Arc<Mutex<bool>>,
+    /// The live feed's command channel; closed once the panel is no longer followed.
+    feed: Option<mpsc::UnboundedSender<FeedCommand>>,
+}
+
+impl PreviewSink {
+    fn attached(&self) -> bool {
+        *self
+            .attached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl SessionViewSink for PreviewSink {
+    fn deliver(
+        &mut self,
+        update: SessionViewFollowUpdate,
+    ) -> impl std::future::Future<Output = bool> + Send {
+        let delivered = match update {
+            SessionViewFollowUpdate::Snapshot(snapshot) => {
+                // Checked and sent under the lock, so no preview lands after the live feed's
+                // first snapshot.
+                let attached = self
+                    .attached
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                !*attached && (self.sink)(FeedUpdate::Snapshot(snapshot))
+            }
+            SessionViewFollowUpdate::Disconnected { .. } => false,
+        };
+        std::future::ready(delivered)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.attached()
+            || self
+                .feed
+                .as_ref()
+                .is_none_or(mpsc::UnboundedSender::is_closed)
+    }
+}
+
+/// Show `session_id`'s latest window from the multiplexed connection until its live feed
+/// attaches. Without a free window subscription there is no preview, only the live attach.
+async fn preview_window(inner: Arc<HostInner>, session_id: SessionId, mut sink: PreviewSink) {
+    let Ok(subscriptions) = window_subscriptions(&inner).await else {
+        return;
+    };
+    if sink.is_closed() {
+        return;
+    }
+    let mut window = crate::feed::latest_window(CONDENSED_ITEMS);
+    window.limits.max_bytes = CONDENSED_BYTES;
+    let request = SessionObservationRequest {
+        schema_version: SESSION_OBSERVATION_SCHEMA_VERSION,
+        session_id,
+        window,
+        max_updates: MAX_HOSTED_OBSERVATION_UPDATES,
+        max_snapshot_bytes: CONDENSED_BYTES,
+    };
+    follow_session_view_subscribed(
+        &subscriptions,
+        SessionSubscriptionTier::Window,
+        request,
+        &mut sink,
+    )
+    .await;
+}
+
 /// Longest wait for a revived daemon to take a request.
 const REVIVE_WAIT: Duration = Duration::from_secs(20);
 /// Pause between attempts to reach a reviving daemon.
@@ -514,11 +589,48 @@ impl Host for ClientHost {
             }
         });
         if live {
+            // Attaching a live feed activates the session in the daemon, which can take
+            // seconds for a large or cold session. A non-owning window shows the panel
+            // meanwhile, until the live feed's first snapshot replaces it.
+            let attached = Arc::new(Mutex::new(false));
+            let live_sink: FeedSink = {
+                let attached = Arc::clone(&attached);
+                let sink = Arc::clone(&sink);
+                Arc::new(move |update| {
+                    // Set and sent under the lock (see `PreviewSink::deliver`).
+                    let mut attached = attached
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if matches!(update, FeedUpdate::Snapshot(_)) {
+                        *attached = true;
+                    }
+                    let delivered = sink(update);
+                    drop(attached);
+                    delivered
+                })
+            };
+            drop(
+                self.inner.tasks.spawn(preview_window(
+                    Arc::clone(&self.inner),
+                    session_id,
+                    PreviewSink {
+                        sink,
+                        attached,
+                        feed: self
+                            .inner
+                            .feeds
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&panel)
+                            .cloned(),
+                    },
+                )),
+            );
             drop(self.inner.tasks.spawn(run_feed(
                 self.inner.client.clone(),
                 session_id,
                 receiver,
-                sink,
+                live_sink,
             )));
         } else {
             drop(self.inner.tasks.spawn(follow_window(

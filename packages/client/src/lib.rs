@@ -7538,6 +7538,8 @@ impl ClientConnection {
                 return Err(ClientError::Protocol("submission hydration window exceeds 256 identities; request a smaller history window".to_owned()));
             }
         }
+        let started = std::time::Instant::now();
+        let count = ids.len();
         let mut records = Vec::with_capacity(ids.len());
         for id in ids {
             let record = self.get_submission(session_id, id).await?.ok_or_else(|| {
@@ -7547,6 +7549,13 @@ impl ClientConnection {
             })?;
             records.push(record);
         }
+        tracing::debug!(
+            target: "bcode_client::attach",
+            %session_id,
+            count,
+            elapsed_us = started.elapsed().as_micros(),
+            "submissions hydrated"
+        );
         Ok(records)
     }
 
