@@ -280,6 +280,38 @@ async fn old_watch_scope_cannot_overwrite_new_navigation_even_back_to_same_sessi
     drop(model);
 }
 
+/// Each window reports every session under its one canonical parent, as the daemon
+/// does: the leaf belongs to the branch in both windows, and the root window also
+/// reports the branch itself. The generic fixture names the window's own session as
+/// the leaf's parent; with two windows those claims contradict each other, and the
+/// window applied last (decided by random session ids) would win.
+fn report_canonical_parents(
+    scope: &bcode_session_models::SessionActivityWatchScope,
+    snapshot: &mut bcode_session_models::SessionActivityWatchSnapshot,
+    root: SessionId,
+    branch: SessionId,
+) {
+    for (target, page) in scope.activity.iter().zip(&mut snapshot.activity) {
+        let page = page.as_mut().unwrap();
+        for descendant in &mut page.descendants {
+            descendant.parent_id = Some(branch);
+        }
+        if target.session_id == branch {
+            page.own.parent_id = Some(root);
+        } else if target.session_id == root {
+            page.descendants.insert(
+                0,
+                bcode_session_models::SessionActivity {
+                    session_id: branch,
+                    parent_id: Some(root),
+                    states: vec![bcode_session_models::SessionActivityState::Idle],
+                    evidence: None,
+                },
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn expanded_and_collapsed_loaded_branch_receives_push_and_reconnect_resnapshot() {
     use bcode_session_models::{
@@ -312,6 +344,7 @@ async fn expanded_and_collapsed_loaded_branch_receives_push_and_reconnect_resnap
         SessionActivityState::Idle,
     ] {
         let mut snapshot = watch_snapshot(&scope, leaf, state);
+        report_canonical_parents(&scope, &mut snapshot, root, branch);
         for (query, page) in scope.children.iter().zip(&mut snapshot.children) {
             if query.parent_id == root {
                 page.as_mut().unwrap().children.push(branch_summary.clone());
