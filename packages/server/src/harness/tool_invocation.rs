@@ -101,6 +101,8 @@ impl Grant {
         }
         match &self.caller {
             ManagedCaller::Client(client) => self.check_bootstrap(state, *client).await?,
+            // Re-admitted below against the child's recorded parent and workspace.
+            ManagedCaller::ParentDelegation { .. } => {}
             ManagedCaller::Invocation { .. } => return Err(()),
         }
         let hold = self.check_owner(state).await?;
@@ -380,7 +382,9 @@ pub(super) async fn build_bridged_tool_advertisements(
     caller: &ManagedCaller,
     call: &ManagedSessionCall,
 ) -> Vec<ManagedToolAdvertisement> {
-    if matches!(caller, ManagedCaller::Invocation { .. }) {
+    // A parent's tool call opening its child advertises under the parent's delegating
+    // authority, which the child's tool grant will use; advertisements carry no authority.
+    if super::tool_queue::grant_caller(caller, call).is_none() {
         return Vec::new();
     }
     let plugin_id = &call.harness.instance.plugin_id;
@@ -401,10 +405,7 @@ pub(super) async fn build_bridged_tool_advertisements(
     let Ok(session_id) = super::admission::target(call) else {
         return Vec::new();
     };
-    let ceiling = match caller {
-        ManagedCaller::Client(_) => TurnExecutionOptions::default(),
-        ManagedCaller::Invocation { .. } => return Vec::new(),
-    };
+    let ceiling = TurnExecutionOptions::default();
     let agent_id = ceiling
         .agent_profile
         .clone()
@@ -495,8 +496,10 @@ impl ManagedToolBridge {
     /// Issue a live endpoint under the already host-admitted execution policy ceiling.
     /// `caller`, `ceiling` and cancellation must come from the daemon's authenticated admission,
     /// not the request payload. Client callers may carry session-scoped `Bypass` (narrowed at once
-    /// if the session steps out via `cancellation.revoke_bypass()`); invocation callers never
-    /// receive bypass. Invocation parentage is not accepted as bootstrap authority.
+    /// if the session steps out via `cancellation.revoke_bypass()`); a parent's delegating
+    /// authority carries the parent's inherited mode the same way. Invocation callers never
+    /// receive a grant: a grant outlives the invocation, so the daemon converts an admitted
+    /// parent invocation into [`ManagedCaller::ParentDelegation`] first.
     /// # Errors
     /// Rejects missing bootstrap, stale owners, wrong producer, unsupported policy and receipt mismatch.
     pub async fn issue(
@@ -521,7 +524,7 @@ impl ManagedToolBridge {
         let permission_mode_allowed = matches!(
             (&caller, ceiling.permission_mode),
             (
-                ManagedCaller::Client(_),
+                ManagedCaller::Client(_) | ManagedCaller::ParentDelegation { .. },
                 bcode_session_models::TurnPermissionMode::Enforce
                     | bcode_session_models::TurnPermissionMode::Bypass
             )
@@ -1042,6 +1045,7 @@ impl InvocationRunner {
                             &catalog,
                             &ServerAuthorizationCoordinator {
                                 allow_user_questions: self.grant.ceiling.allow_user_questions,
+                                interaction_route: self.grant.ceiling.interaction_route.as_ref(),
                                 ..ServerAuthorizationCoordinator::new(
                                     &self.state,
                                     self.grant.owner.session_id,

@@ -574,6 +574,30 @@ async fn apply_child_mode(
     }
 }
 
+/// Give `child`, a managed harness child a tool call of `parent` just opened or continued, the
+/// parent's current permission mode under [`SessionDelegationPermissions::Inherit`]: bypass
+/// only while the parent bypasses, otherwise enforce. The child is linked to the parent like a
+/// native delegated child, so stepping the parent out of bypass steps the child out too.
+/// Returns the child's resulting mode.
+pub async fn inherit_permission_mode(
+    state: &ServerState,
+    parent: SessionId,
+    child: SessionId,
+) -> TurnPermissionMode {
+    let parent_bypasses =
+        crate::permission_mode::current(state, parent) == TurnPermissionMode::Bypass;
+    let mode = child_permission_mode(SessionDelegationPermissions::Inherit, parent_bypasses);
+    apply_child_mode(
+        state,
+        parent,
+        child,
+        SessionDelegationPermissions::Inherit,
+        mode,
+    )
+    .await;
+    mode
+}
+
 /// Children whose runtime bypass is inherited from `parent`.
 pub fn inherited_children(state: &ServerState, parent: SessionId) -> Vec<SessionId> {
     state

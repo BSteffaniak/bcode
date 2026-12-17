@@ -579,6 +579,7 @@ pub(super) async fn for_caller(
     match caller {
         ManagedCaller::Client(client) => for_client(state, *client).await,
         ManagedCaller::Invocation { session_id, .. } => for_session(state, *session_id).await,
+        ManagedCaller::ParentDelegation { parent } => for_session(state, *parent).await,
     }
 }
 

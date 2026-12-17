@@ -143,6 +143,10 @@ impl ToolQueueHost {
         // Open has only Configured state here: no native prepared target exists yet.
         // The inert SDK server is installed at native launch; issue authority only on a
         // fresh authorized Submit, after ordinary Open canonically publishes its target.
+        let Some(caller) = grant_caller(caller, call) else {
+            return Ok(None);
+        };
+        let caller = &caller;
         if !queue_eligible(state, caller, call) {
             return Ok(None);
         }
@@ -156,9 +160,10 @@ impl ToolQueueHost {
             .ok_or(ManagedHarnessError::StaleOwner)?;
         let principal = match caller {
             ManagedCaller::Client(client) => format!("client:{client}"),
+            ManagedCaller::ParentDelegation { parent } => format!("parent:{parent}"),
             ManagedCaller::Invocation { .. } => return Ok(None),
         };
-        let ceiling = admitted_ceiling(state, caller, call)?;
+        let ceiling = admitted_ceiling(state, caller, call).await?;
         let mut live = self.live.lock().await;
         if let Some(existing) = live.get(&session) {
             if existing.principal == principal
@@ -313,9 +318,31 @@ impl ToolQueueHost {
     }
 }
 
+/// The authority a bridged tool grant for `call` runs under: a client's own, or, when an
+/// admitted tool call of a managed child's parent submits to that child (`harness.delegate`,
+/// `harness.continue`), the parent's delegating authority. A grant outlives the parent's tool
+/// call, so it never carries the invocation itself. `None` when no grant may be issued.
+pub(super) fn grant_caller(
+    caller: &ManagedCaller,
+    call: &ManagedSessionCall,
+) -> Option<ManagedCaller> {
+    match caller {
+        ManagedCaller::Client(_) => Some(caller.clone()),
+        ManagedCaller::Invocation { session_id, .. } => {
+            let target = super::admission::target(call).ok()?;
+            (target != *session_id).then_some(ManagedCaller::ParentDelegation {
+                parent: *session_id,
+            })
+        }
+        ManagedCaller::ParentDelegation { .. } => None,
+    }
+}
+
 fn queue_eligible(state: &ServerState, caller: &ManagedCaller, call: &ManagedSessionCall) -> bool {
-    matches!(caller, ManagedCaller::Client(_))
-        && matches!(call.harness.kind, HarnessRequestKind::Submit { .. })
+    matches!(
+        caller,
+        ManagedCaller::Client(_) | ManagedCaller::ParentDelegation { .. }
+    ) && matches!(call.harness.kind, HarnessRequestKind::Submit { .. })
         && state
             .plugins
             .registry()
@@ -329,22 +356,32 @@ fn queue_eligible(state: &ServerState, caller: &ManagedCaller, call: &ManagedSes
             })
 }
 
-fn admitted_ceiling(
+async fn admitted_ceiling(
     state: &ServerState,
     caller: &ManagedCaller,
     call: &ManagedSessionCall,
 ) -> Result<TurnExecutionOptions, ManagedHarnessError> {
+    let session = super::admission::target(call)?;
+    let mut options = TurnExecutionOptions::default();
     match caller {
         ManagedCaller::Client(_) => {
-            let session = super::admission::target(call)?;
-            let mut options = TurnExecutionOptions::default();
             if crate::permission_mode::current(state, session) == TurnPermissionMode::Bypass {
                 options.permission_mode = TurnPermissionMode::Bypass;
             }
-            Ok(options)
         }
-        ManagedCaller::Invocation { .. } => Err(ManagedHarnessError::Unsupported),
+        ManagedCaller::ParentDelegation { parent } => {
+            // The child inherits the parent's mode, as a native delegated child does, and its
+            // approvals surface in the parent's view.
+            options.permission_mode =
+                crate::native_delegation::inherit_permission_mode(state, *parent, session).await;
+            options.interaction_route = Some(bcode_session_models::ExecutionInteractionRoute {
+                version: 1,
+                destination_session_id: *parent,
+            });
+        }
+        ManagedCaller::Invocation { .. } => return Err(ManagedHarnessError::Unsupported),
     }
+    Ok(options)
 }
 
 async fn queue_call(

@@ -130,7 +130,9 @@ pub async fn discover(
             }
             Some(*client_id)
         }
-        ManagedCaller::Invocation { .. } => return Err(ManagedHarnessError::Unsupported),
+        ManagedCaller::Invocation { .. } | ManagedCaller::ParentDelegation { .. } => {
+            return Err(ManagedHarnessError::Unsupported);
+        }
     };
     let provider_target = match request.provider_plugin_id.clone() {
         Some(provider) => Some((client_id.ok_or(ManagedHarnessError::Unsupported)?, provider)),

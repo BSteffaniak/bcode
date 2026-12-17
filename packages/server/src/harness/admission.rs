@@ -695,6 +695,23 @@ impl CanonicalManagedAdmission {
                     .map_err(|_| ManagedHarnessError::Storage)?
                     .working_directory
             }
+            ManagedCaller::ParentDelegation { parent } => {
+                // Derived by the daemon from an admitted invocation of the child's parent; it
+                // never creates and never addresses the parent itself. The child's immutable
+                // canonical parent must still be `parent`, and the child must be managed. The
+                // workspace is the parent's, exactly as for delegated invocation control, so a
+                // child moved to another workspace loses the authority.
+                if creating || *parent == target {
+                    return Err(ManagedHarnessError::StaleOwner);
+                }
+                Self::delegated_child(&state, *parent, target).await?;
+                state
+                    .sessions
+                    .session_summary(*parent)
+                    .await
+                    .map_err(|_| ManagedHarnessError::StaleOwner)?
+                    .working_directory
+            }
         };
         canonical_directory(&cwd).await
     }
@@ -855,6 +872,8 @@ impl CanonicalManagedAdmission {
             return Err(ManagedHarnessError::StaleOwner);
         }
         match caller {
+            // Delegating authority covers an existing child's tool grant, never creation.
+            ManagedCaller::ParentDelegation { .. } => return Err(ManagedHarnessError::StaleOwner),
             ManagedCaller::Invocation {
                 session_id: source, ..
             } if request.parent_session_id != Some(*source) => {
@@ -921,6 +940,8 @@ impl CanonicalManagedAdmission {
             return Err(ManagedHarnessError::Invalid);
         }
         match caller {
+            // Delegating authority covers an existing child's tool grant, never creation.
+            ManagedCaller::ParentDelegation { .. } => return Err(ManagedHarnessError::StaleOwner),
             ManagedCaller::Invocation {
                 session_id: source, ..
             } if parent_id != Some(*source) => {

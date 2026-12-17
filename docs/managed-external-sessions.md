@@ -273,6 +273,24 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
   (`revoke_tool_queue_bypass`), before its next tool call. Runtime bypass lives only in daemon
   memory and resets to `Enforce` on daemon restart. `Workflow` callers remain `Enforce` and
   cannot be issued a `Bypass` bridge.
+* **Delegated harness children.** When a parent session's tool call opens or continues its
+  managed child (`harness.delegate`, `harness.continue`), the child's bridged tools are
+  advertised and granted under the parent's *delegating authority*, a daemon-only caller
+  derived from the admitted invocation and never decoded from a request. The grant does not
+  carry the invocation, so the child keeps its tools after the parent's tool call returns.
+  Every tool call re-admits it against the child's immutable canonical parent and the parent's
+  workspace. A session's tool call addressing that same session is not delegation and gets no
+  grant.
+  * The child inherits the parent's mode, as a native delegated child does: bypass while the
+    parent bypasses, enforce otherwise. It is linked to the parent, so stepping the parent out
+    of bypass steps the child out too.
+  * Approvals for the child's bridged tools surface in the parent's view (the grant carries the
+    parent's interaction route, used when the child has no Bcode turn of its own).
+  * A client that attaches to the child and submits replaces the grant with its own.
+* **Codex keeps a thread's tool list.** Codex accepts `dynamicTools` only on `thread/start` and
+  stores them with the thread, so a resumed thread keeps the bridged tools it was created with.
+  `[harness.tools]` or plugin changes reach a Codex conversation's tool list only in a new
+  thread; the host still authorizes each call against current policy.
 * **Harness-aware `<bcode-agent>` instructions.** When composing the `<bcode-agent>` block for
   a managed conversation, Bcode passes the authoritative list of bridged canonical tools to the
   agent-profile service so guidance for Bcode-only tools (`ocr.extract`, `harness.delegate`) is

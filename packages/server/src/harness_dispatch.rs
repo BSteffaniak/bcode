@@ -32,6 +32,13 @@ pub enum ManagedCaller {
         plugin_id: String,
         invocation_id: String,
     },
+    /// The delegating authority of `parent` over its managed child, after a parent tool call
+    /// opened or continued that child. The daemon derives it only from an admitted
+    /// [`Self::Invocation`] of the child's immutable canonical parent; it is never decoded
+    /// from a request. It authorizes only the child's bridged Bcode tool grant, re-admitted on
+    /// every call against the child's recorded parent and workspace, so the child keeps its
+    /// tools after the parent's tool call returns. Every other operation refuses it.
+    ParentDelegation { parent: SessionId },
 }
 
 /// A current canonical lease retained through native auth dispatch and response handling.
@@ -1734,7 +1741,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 ManagedCaller::Client(client) => Some(
                     crate::harness::ManagedHarnessApplication::new(state, *client, &self.runtime),
                 ),
-                ManagedCaller::Invocation { .. } => None,
+                ManagedCaller::Invocation { .. } | ManagedCaller::ParentDelegation { .. } => None,
             };
         let request_id = call.harness.request_id;
         let result = match call.harness.kind {
@@ -2726,7 +2733,7 @@ async fn dispatch_request(
                 }
             }
             ManagedCaller::Invocation { session_id, .. } if session_id == query.session_id => {}
-            ManagedCaller::Invocation { .. } => {
+            ManagedCaller::Invocation { .. } | ManagedCaller::ParentDelegation { .. } => {
                 return Err(failure(ManagedHarnessError::StaleOwner));
             }
         }
@@ -2837,7 +2844,9 @@ pub(crate) async fn invocation(
             plugin_id,
             invocation_id,
         } => (session_id, plugin_id, invocation_id),
-        ManagedCaller::Client(_) => return R::Unsupported,
+        ManagedCaller::Client(_) | ManagedCaller::ParentDelegation { .. } => {
+            return R::Unsupported;
+        }
     };
     if &request.invocation_id != invocation_id {
         return R::Failed {

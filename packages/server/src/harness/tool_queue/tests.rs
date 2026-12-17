@@ -524,7 +524,7 @@ async fn confirmed_grant_journey(
         Arc::clone(state),
         caller.clone(),
         copy,
-        admitted_ceiling(state, caller, submit).unwrap(),
+        admitted_ceiling(state, caller, submit).await.unwrap(),
         Arc::clone(&cancellation),
     )
     .await
@@ -1094,4 +1094,231 @@ async fn queue_bypass_widens_only_at_next_submit_and_narrows_immediately_on_step
 
     host.shutdown().await;
     assert!(!host.has_live_queue(session));
+}
+
+/// A managed child of a Bcode parent session, opened by a client, ready for tool grants.
+async fn delegated_queue_fixture() -> (
+    tempfile::TempDir,
+    Arc<ServerState>,
+    SessionId,
+    SessionId,
+    HarnessInstance,
+    HarnessSessionTarget,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
+        root.path(),
+        bcode_metrics::MetricsRegistry::disabled(),
+        bcode_session::lease::SessionLeaseOwnerContext {
+            build_fingerprint: Some("bypass-queue".into()),
+            daemon_instance_id: Some("bypass-daemon".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let state = bypass_queue_server(sessions);
+    let client = bcode_session_models::ClientId::new();
+    state
+        .set_client_runtime_context(
+            client,
+            Some(bcode_ipc::ClientRuntimeContext {
+                working_directory: Some(root.path().into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let parent = state
+        .sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    let child = SessionId::new();
+    let instance = HarnessInstance {
+        instance_id: "bypass-native".into(),
+        plugin_id: "test.bypass-queue".into(),
+        executable: "/not-executed".into(),
+        config_namespace: "/fixture".into(),
+        auth: HarnessAuthBinding {
+            provider_id: "native".into(),
+            profile: "native".into(),
+            credential_namespace: "/fixture".into(),
+            custody: HarnessAuthCustody::NativeManaged,
+        },
+    };
+    let open_call = ManagedSessionCall {
+        session_id: Some(child),
+        parent_session_id: Some(parent.to_string()),
+        assistance_destination_session_id: None,
+        harness: HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "open-child".into(),
+            instance: instance.clone(),
+            kind: HarnessRequestKind::Open(HarnessOpenRequest {
+                context: None,
+                open_id: "open-child".into(),
+                session_id: child.to_string(),
+                generation: 1,
+                working_directory: root.path().to_str().unwrap().into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            }),
+        },
+    };
+    crate::harness_dispatch::dispatch(
+        &state,
+        ManagedCaller::Client(client),
+        bcode_ipc::ManagedSessionRequest {
+            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
+            operation: bcode_ipc::harness::ManagedSessionOperation::Start,
+            request_json: serde_json::to_string(&open_call).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let target = state
+        .sessions
+        .session_external_harness_state(child)
+        .await
+        .unwrap()
+        .unwrap()
+        .target
+        .unwrap();
+    (root, state, parent, child, instance, target)
+}
+
+#[tokio::test]
+async fn parent_tool_calls_give_children_inherited_tool_grants_that_outlive_the_call() {
+    let (root, state, parent, child, instance, target) = Box::pin(delegated_queue_fixture()).await;
+    let submit_call = |id: &str| ManagedSessionCall {
+        session_id: Some(child),
+        parent_session_id: None,
+        assistance_destination_session_id: None,
+        harness: HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: id.into(),
+            instance: instance.clone(),
+            kind: HarnessRequestKind::Submit {
+                target: target.clone(),
+                submission: HarnessSubmission {
+                    submission_id: id.into(),
+                    attempt_id: format!("{id}-attempt"),
+                    session_id: child.to_string(),
+                    generation: 1,
+                    text: "delegated work".into(),
+                    placement: HarnessPlacement::NextTurn,
+                },
+            },
+        },
+    };
+    let invocation = |session_id| ManagedCaller::Invocation {
+        session_id,
+        plugin_id: "bcode.harness".into(),
+        invocation_id: "delegate-call".into(),
+    };
+    let host = ToolQueueHost::default();
+    let live = |host: &ToolQueueHost| {
+        host.live
+            .try_lock()
+            .unwrap()
+            .get(&child)
+            .map(|entry| (entry.principal.clone(), entry.admitted_permission_mode))
+            .unwrap()
+    };
+
+    // The parent's tool call installs a grant under the parent's delegating authority; it is
+    // not tied to the (no longer active) invocation, so the child keeps its tools afterwards.
+    host.install(&state, &invocation(parent), &submit_call("sub-1"))
+        .await
+        .unwrap()
+        .expect("delegated grant installed");
+    assert_eq!(
+        live(&host),
+        (format!("parent:{parent}"), TurnPermissionMode::Enforce)
+    );
+
+    // A parent in bypass hands its children bypass at their next submission.
+    crate::permission_mode::set(&state, parent, TurnPermissionMode::Bypass).await;
+    host.install(&state, &invocation(parent), &submit_call("sub-2"))
+        .await
+        .unwrap()
+        .expect("inherited bypass grant installed");
+    assert_eq!(live(&host).1, TurnPermissionMode::Bypass);
+    assert_eq!(
+        crate::permission_mode::current(&state, child),
+        TurnPermissionMode::Bypass
+    );
+
+    // Stepping the parent out of bypass steps the inheriting child out with it.
+    crate::permission_mode::set(&state, parent, TurnPermissionMode::Enforce).await;
+    assert_eq!(
+        crate::permission_mode::current(&state, child),
+        TurnPermissionMode::Enforce
+    );
+
+    // An unrelated session's tool call gets no authority over the child.
+    let stranger = state
+        .sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    assert!(
+        host.install(&state, &invocation(stranger), &submit_call("sub-3"))
+            .await
+            .is_err()
+    );
+    // A tool call addressing its own session is not delegation.
+    assert_eq!(
+        grant_caller(&invocation(child), &submit_call("sub-4")).map(|_| ()),
+        None
+    );
+    drop(state);
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn parent_tool_calls_opening_children_advertise_bridged_tools() {
+    let (root, state, parent, child, instance, _target) = Box::pin(delegated_queue_fixture()).await;
+    let invocation = |session_id| ManagedCaller::Invocation {
+        session_id,
+        plugin_id: "bcode.harness".into(),
+        invocation_id: "delegate-call".into(),
+    };
+    let resume = ManagedSessionCall {
+        session_id: Some(child),
+        parent_session_id: None,
+        assistance_destination_session_id: None,
+        harness: HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "resume-child".into(),
+            instance,
+            kind: HarnessRequestKind::Open(HarnessOpenRequest {
+                context: None,
+                open_id: "resume-child".into(),
+                session_id: child.to_string(),
+                generation: 1,
+                working_directory: root.path().to_str().unwrap().into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            }),
+        },
+    };
+    let advertised = super::super::tool_invocation::build_bridged_tool_advertisements(
+        &state,
+        &invocation(parent),
+        &resume,
+    )
+    .await;
+    assert_ne!(advertised.len(), 0);
+    let own = super::super::tool_invocation::build_bridged_tool_advertisements(
+        &state,
+        &invocation(child),
+        &resume,
+    )
+    .await;
+    assert_eq!(own.len(), 0);
+    drop(state);
 }
