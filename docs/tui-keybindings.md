@@ -54,7 +54,7 @@ conflicting defaults are rejected, and a configured key displaces prefix-related
 The git client (`bcode git`) registers its actions in `git.*` scopes; see
 [the git client documentation](git-ui.md#keybindings) for the scope order and default keys.
 
-The session monitor toggle (`tui.monitor.toggle`) defaults to `Ctrl+G` in chat.
+The [conversation workspace](#conversation-workspace) quick switcher defaults to `Ctrl+G` in chat.
 The inbox (`tui.inbox.open`) defaults to `Alt+I` in chat; see [the inbox](inbox.md#notifications).
 Global session search (`tui.session.search`) is unbound by default, remains configurable, and
 appears in effective action discovery.
@@ -216,21 +216,41 @@ excludes those scan providers. Search previews remain derived results; opening o
 corresponding canonical session location. Canonical migration and search indexing remain visibly
 separate operations.
 
+## Conversation workspace
+
+| Chat default | Action | Binding ID |
+| --- | --- | --- |
+| `Ctrl+G` | Toggle the quick switcher, even with a pinned sidebar | `tui.monitor.toggle` |
+| `Ctrl+Shift+G` | Show or hide the passive sidebar | `tui.monitor.toggleSidebar` |
+| `Alt+G` | Focus the pinned sidebar | `tui.monitor.focusSidebar` |
+| `Alt+O` | Switch to the previous session, if available | `tui.session.previous` |
+
+The activity strip doesn't take keyboard focus. With the sidebar passive, the wheel
+over it moves the selection while typing still goes to chat. Where available, drag
+the sidebar divider to resize it. See the [session monitor](child-sessions.md#session-monitor)
+for preview limits, unread counts and child permissions.
+
+| Monitor default | Action with list focus (`monitor` scope) |
+| --- | --- |
+| `Up` / `Down` | Select a row |
+| `Space` | Preview recent output without switching (`tui.monitor.peek`) |
+| `Enter` / `Left` | Open the selection / the attached session's parent, if available |
+| `e` | Switch between expanded management and the quick switcher (`tui.monitor.expand`) |
+| `p` / `Esc` | Toggle pinning and return to chat / return without changing pinning |
+| `n` | Jump to the next session needing attention |
+| `a` | Review an available inline approval (`tui.monitor.review`); responding requires authority |
+| `f` | Compose a child follow-up (`tui.monitor.followUp`); review before confirming |
+| `/` / `c` | Edit the text filter / cycle quick filters (`tui.monitor.filter`) |
+| `t` / `Right` | Switch Activity/Tree views / toggle a tree branch |
+| `r` / `Alt+N` | Refresh / load the next child page when available |
+
+While editing the filter, `Enter` returns to the list rather than opening a session.
+
 ## Command palette and slash commands
 
 `Ctrl+F` opens the command palette in the normal chat scope. Type to filter and press `Enter` to run a command. Plugins can contribute commands and complete TUI surfaces to the same palette.
 
-`Ctrl+G` (`tui.monitor.toggle`) opens or refocuses the [session monitor](child-sessions.md#session-monitor)
-from chat. `/monitor` also opens or refocuses it. The default view groups sessions by
-activity. Press `t` to switch between Activity and Tree, `/` to filter, `f` to cycle
-quick filters, `n` to jump to the next session needing attention, or `r` to refresh.
-Press `p` to pin or unpin the monitor. `Esc` returns to the composer, hiding the
-monitor unless it's pinned.
-
-In the `monitor` keymap scope, `Up`/`Down` select a row, `Right` toggles a tree
-branch, `Enter` opens the selected session, and `Left` opens the attached session's
-parent when available. The footer shows effective bindings.
-
+`/monitor` opens or refocuses the [quick switcher](#conversation-workspace).
 Global session search (`tui.session.search`) has no default shortcut;
 open `/sessions`, then use the session picker's `Ctrl+F` search route.
 

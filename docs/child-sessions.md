@@ -31,9 +31,29 @@ Confirmed child publication creates a durable parent transcript card with a stab
 
 ### Session monitor
 
-Press `Ctrl+G` in the composer or use `/monitor` to open or refocus the session monitor.
-Press `Esc` to return to the composer without changing your draft. The monitor hides
-unless you pin it with `p`. Press `p` again to unpin it.
+The conversation workspace lets you check on children without leaving the parent draft.
+The **activity strip** summarizes observed sessions even when the monitor is closed.
+Attention means a session needs input or permission; unread counts sessions with
+observed progress since the initial snapshot, not individual messages. These counts
+are independent of list filters. Partial or stale data can leave work unaccounted for.
+
+Press `Ctrl+G` in chat or use `/monitor` to open the **quick switcher**. Select a row
+and press `Space` to preview recent output without switching sessions. A later peek
+can summarize changes since the last successful peek. The preview covers a limited
+history window: a partial comparison can miss intervening events. Press `Enter` to
+open the session, or `Esc` to return to your draft. From chat, `Alt+O` switches to the
+previous session when available, which need not be the current session's parent.
+
+For a **passive sidebar**, press `Ctrl+Shift+G` in chat or `p` in the monitor.
+Both toggle pinning; `p` also returns focus to chat. Wheel over the sidebar to move
+the selection without taking keyboard focus or opening a session. Press `Alt+G` to
+focus the pinned sidebar. `Esc` releases focus without unpinning it. The TUI remembers
+visibility and requested width in interactive state. Where a resize handle is available,
+drag the divider between chat and the sidebar to adjust the width. The sidebar yields
+space to chat and hides below 90 columns without changing the pin preference.
+
+Press `e` with monitor focus to open the **expanded manager** for more detail;
+press `e` again to return to the quick switcher. Neither changes the pin preference.
 
 The default **Activity** view groups sessions by status: **Attention**, **Running**,
 **Queued**, **Failed**, **Settled**, **Idle**, and **Unavailable**. Only Idle and Unavailable start collapsed.
@@ -46,25 +66,28 @@ reliable observation, not that the session is idle.
 | --- | --- |
 | `n` | Jump to the next session needing attention. |
 | `/` | Filter the list by text. |
-| `f` | Cycle through quick filters. |
+| `c` | Cycle through quick filters. |
+| `a` | Review a pending approval inline when available. This key does not grant approval. |
+| `f` | Compose a follow-up for a direct native child in the same state location. |
 | `r` | Refresh the monitor. |
 | `t` | Switch between Activity and Tree. |
 | `Up` / `Down` | Move the selection. |
 | `Right` | Toggle expansion in Tree. |
+| `Alt+N` | Request the next child page when available. |
 | `Enter` | Open the selected session. |
 | `Left` | Open the attached session's parent, if available. |
 
-Clicking a session row selects it and focuses the monitor without opening the session.
-In **Tree**, click a branch's chevron to expand or collapse it. Collapsed branches
-show known descendant activity as partial. Selection follows session identity across
-refreshes. Child navigation preserves the parent's position. The footer shows the
-current keybindings.
+Click a row to select it without opening the session. In **Tree**, click a branch's
+chevron to expand or collapse it. Collapsed branches show known descendant activity
+as partial. The expanded inspector can show the selected session's identity, parent,
+observation age and own-session evidence when space permits.
 
-The inspector shows details such as the selected session's identity, parent,
-observation age, and own-session evidence. Wide panels show it beside the list.
-Narrow or short panels prioritize titles and statuses over secondary details.
-Counts are not subtree totals. Stale observations, incomplete coverage, and
-monitoring failures do not erase accepted evidence.
+**Review and follow-up are separate actions.** An inline decision requires a current
+request and authority to respond. Neither parentage nor seeing an attention badge
+confers that authority. For a follow-up, type in the separate editor, press `Enter`
+to review the child destination and message, then `Enter` again to send as the user.
+`Esc` goes back from review or cancels editing. The parent draft stays separate.
+If acceptance is unconfirmed, inspect the child before retrying.
 
 Hierarchy is explored incrementally, including loaded collapsed coordinators. Continuation cursors and incomplete coverage remain visible; a bounded resident view does not impose a limit on durable tree depth or size.
 
