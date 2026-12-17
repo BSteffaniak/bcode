@@ -131,7 +131,10 @@ lock_path_patched_count() {
 }
 
 locked_bmux_tui_rev() {
-    lock_bmux_sources | awk '$1 == "bmux_tui" { n = split($2, part, "#"); if (n > 1) print part[n]; exit }'
+    # The awk programs downstream of a pipe read all input instead of `exit`ing early: an early
+    # exit can SIGPIPE the producer, which `pipefail` turns into a failure that aborts the script.
+    lock_bmux_sources |
+        awk '!done && $1 == "bmux_tui" { n = split($2, part, "#"); if (n > 1) print part[n]; done = 1 }'
 }
 
 # True when every changed Cargo.lock line is a removed or added BMUX git `source` line.
@@ -247,7 +250,7 @@ override_count() {
 }
 
 override_path() {
-    patch_lines <"${manifest_file}" | awk -v m="# ${marker}" -F"'" 'index($0, m) { print $2; exit }' |
+    patch_lines <"${manifest_file}" | awk -v m="# ${marker}" -F"'" '!done && index($0, m) { print $2; done = 1 }' |
         sed 's|/packages/[^/]*$||'
 }
 

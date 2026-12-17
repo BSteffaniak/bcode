@@ -49,6 +49,9 @@ from the working directory of every invocation, including nested builds below `t
 it would inherit the config patches as unused patches, require a lockfile update, and fail.
 Manifest patches apply only to the Bcode workspace.
 
+`scripts/test-bmux-dev.sh` exercises the script in scratch repositories with a stub `cargo`. Run it
+after changing `bmux-dev.sh`.
+
 ## Guard
 
 `cargo xtask bmux-lock-check` fails when a workspace `bmux_*` patch is not a git patch, or when
