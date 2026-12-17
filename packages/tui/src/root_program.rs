@@ -2063,6 +2063,7 @@ impl BcodeRuntimeModel {
                 ) == 2
                 {
                     self.monitor_click = None;
+                    self.chat.app.mark_workspace_read();
                     super::session_flow::start_switch_session(
                         &mut self.chat,
                         id,
@@ -2599,6 +2600,9 @@ impl BcodeRuntimeModel {
                                 self.chat.app.selected_monitor_session()
                             };
                             if let Some(session_id) = target {
+                                if self.chat.app.selected_monitor_session() == Some(session_id) {
+                                    self.chat.app.mark_workspace_read();
+                                }
                                 super::session_flow::start_switch_session(
                                     &mut self.chat,
                                     session_id,
@@ -4919,7 +4923,9 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(event))
                 if self.loop_state.foreground()
                     == Some(super::foreground::Foreground::ChildFollowUp) =>
-            { self.route_terminal_event(event) }
+            {
+                self.route_terminal_event(event)
+            }
             bmux_tui_runtime::RuntimeEvent::Terminal(event)
             | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(event))
                 if self.loop_state.workspace_review.is_some()

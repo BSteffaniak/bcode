@@ -91,6 +91,7 @@ impl BmuxApp {
             return;
         }
         let text = if let Ok(preview) = result {
+            self.mark_workspace_read();
             if let Some(end) = preview.end {
                 self.preview
                     .cursors

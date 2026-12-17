@@ -1,7 +1,6 @@
 //! Product-boundary child monitor tests: canonical event, projection, render and input routing.
 use super::tests::root_test_model_with_history;
 use bcode_session_models::SessionId;
-use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::event::Event;
 use bmux_tui::geometry::{Point, Rect, Size};
 use bmux_tui::terminal::Terminal;

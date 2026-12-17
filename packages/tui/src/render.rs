@@ -579,6 +579,24 @@ fn paint_child_monitor(
             .layer(1),
     );
     let (presentation, context) = app.monitor_frame();
+    let mut area = area;
+    if area.height >= 9
+        && let Some(text) = app.workspace_preview()
+    {
+        let height = (area.height / 3).min(10);
+        area.height -= height;
+        let preview = Rect::new(area.x, area.y + area.height, area.width, height);
+        frame.fill(LocalRect::terminal(preview), " ", styles.raised);
+        let content = preview.inset(bmux_tui::geometry::Insets::new(0, 1, 0, 1));
+        let component = TextBlock::new(text).style(styles.raised.patch(theme.text));
+        let node = component.layout(Constraints::tight(content.size()), &mut LayoutCx::new());
+        frame.with_child(
+            i32::from(content.x),
+            i64::from(content.y),
+            LocalRect::new(0, 0, content.width, content.height),
+            |cx| component.paint(&node, cx),
+        );
+    }
     for hit in super::monitor_presentation::paint_with_context(
         &presentation,
         &context,
