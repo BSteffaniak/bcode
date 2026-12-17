@@ -17,6 +17,35 @@ pub const BCODE_STATE_DIR_ENV: &str = "BCODE_STATE_DIR";
 pub const BCODE_TUI_STATE_ENV: &str = "BCODE_TUI_STATE";
 /// File name of the interactive TUI state inside the state directory.
 pub const TUI_STATE_FILE_NAME: &str = "tui.toml";
+/// Environment variable naming the user's real state directories, which tests must not use.
+///
+/// A test runner sets it to a path list (see `.config/nextest.toml`). Debug builds panic when a
+/// state directory resolves inside one of them, so a test that forgets to isolate its state
+/// fails instead of writing there.
+pub const BCODE_TEST_FORBIDDEN_STATE_DIRS_ENV: &str = "BCODE_TEST_FORBIDDEN_STATE_DIRS";
+
+/// Panic when a debug build under a test runner resolves the user's real state directory.
+///
+/// The process environment is read directly, whatever environment selected `path`: the runner
+/// marks the whole process tree, including programs a test spawns.
+fn refuse_forbidden_test_state_dir(path: &Path) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Some(forbidden) = std::env::var_os(BCODE_TEST_FORBIDDEN_STATE_DIRS_ENV) else {
+        return;
+    };
+    if let Some(user_state) = std::env::split_paths(&forbidden)
+        .find(|user_state| !user_state.as_os_str().is_empty() && path.starts_with(user_state))
+    {
+        panic!(
+            "test resolved the user's real Bcode state directory {} (inside {}); isolate it with \
+             {BCODE_STATE_DIR_ENV}, XDG_STATE_HOME or HOME",
+            path.display(),
+            user_state.display()
+        );
+    }
+}
 
 /// Bcode's state directory as the environment selects it.
 ///
@@ -28,6 +57,12 @@ pub const TUI_STATE_FILE_NAME: &str = "tui.toml";
 /// * `bcode` in the system temporary directory.
 #[must_use]
 pub fn default_state_dir_with_environment(environment: &impl ConfigEnvironment) -> PathBuf {
+    let path = select_state_dir(environment);
+    refuse_forbidden_test_state_dir(&path);
+    path
+}
+
+fn select_state_dir(environment: &impl ConfigEnvironment) -> PathBuf {
     if let Some(path) = environment
         .var(BCODE_STATE_DIR_ENV)
         .filter(|value| !value.is_empty())

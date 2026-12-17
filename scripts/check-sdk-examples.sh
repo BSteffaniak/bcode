@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Checks own disposable Bcode state: never the user's daemons, images or sessions.
+state_dir="$(mktemp -d "${TMPDIR:-/tmp}/bcode-check-state.XXXXXX")"
+trap 'rm -rf "${state_dir}"' EXIT
+export BCODE_STATE_DIR="${state_dir}"
+
 for example in \
     custom_provider \
     custom_tool \

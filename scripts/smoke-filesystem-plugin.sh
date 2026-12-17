@@ -10,6 +10,7 @@ cleanup() {
     rm -rf "${workdir}"
 }
 trap cleanup EXIT
+export BCODE_STATE_DIR="${workdir}/state"
 
 cd "${root}"
 

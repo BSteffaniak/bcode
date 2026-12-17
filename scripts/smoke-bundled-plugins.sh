@@ -20,6 +20,7 @@ cleanup() {
         "${default_agents_plugin_dir}"
 }
 trap cleanup EXIT
+export BCODE_STATE_DIR="${workdir}/state"
 
 cd "${root}"
 

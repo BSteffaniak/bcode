@@ -1,4 +1,4 @@
-# Setup scripts package the dynamic plugin fixtures (see the end of this file).
+# Setup scripts isolate the user's real state and package the dynamic plugin fixtures.
 experimental = ["setup-scripts"]
 
 # These tests measure wall-clock throughput/latency. Reserve runner capacity so
@@ -6,6 +6,17 @@ experimental = ["setup-scripts"]
 [[profile.default.overrides]]
 filter = '(package(bcode_hyperchad) & test(representative_long_snapshot_render_measurement_stays_bounded)) | (package(bcode_server) & test(slow_client_progress_flood_converges_to_latest_checkpoint_after_reconnect))'
 threads-required = "num-test-threads"
+
+# Tests must never write into the user's real Bcode state. This gives every test a disposable
+# BCODE_STATE_DIR under the target directory and marks the user's state directories forbidden:
+# debug builds panic when a state directory resolves inside one, so a test that escapes the
+# isolation fails loudly (see scripts/nextest-isolate-user-state.py).
+[scripts.setup.isolate-user-state]
+command = "python3 scripts/nextest-isolate-user-state.py"
+
+[[profile.default.scripts]]
+filter = 'all()'
+setup = "isolate-user-state"
 
 # Tests that load packaged dynamic plugins read their artifacts from
 # BCODE_*_ARTIFACT variables. This setup script packages those fixtures with
