@@ -1360,6 +1360,27 @@ impl SessionSurface {
             .semantic
             .snapshot()
             .and_then(|snapshot| snapshot.runtime.active_turn_id.clone());
+        self.commit_question();
+        self.inner.committed_lifecycle_summary = self.inner.lifecycle_summary();
+        self.inner.committed_permission = if self
+            .local
+            .presentation()
+            .hits()
+            .regions()
+            .iter()
+            .any(|region| region.id.as_str().starts_with("bcode-web/permission/"))
+        {
+            self.inner
+                .permission
+                .as_ref()
+                .map(|dialog| dialog.permission().clone())
+        } else {
+            None
+        };
+    }
+
+    /// Commit the question's painted geometry with the frame that shows it.
+    fn commit_question(&mut self) {
         let retain_hidden = self.inner.question.inline_item.is_some()
             && self
                 .inner
@@ -1378,22 +1399,22 @@ impl SessionSurface {
                 && !self.inner.area.is_empty()
                 && self.inner.permission.is_none(),
         );
-        self.inner.committed_lifecycle_summary = self.inner.lifecycle_summary();
-        self.inner.committed_permission = if self
-            .local
-            .presentation()
-            .hits()
-            .regions()
-            .iter()
-            .any(|region| region.id.as_str().starts_with("bcode-web/permission/"))
-        {
-            self.inner
-                .permission
-                .as_ref()
-                .map(|dialog| dialog.permission().clone())
-        } else {
-            None
-        };
+    }
+
+    /// Settle the speculative question after an output attempt. An unchanged frame keeps the
+    /// committed scene, which is exactly what the candidate painted, so the candidate's
+    /// geometry is committed too: restoring the original would keep geometry a resize or
+    /// paint invalidated, and the question would refuse pointer input on an unchanged screen.
+    pub(crate) fn settle_question<E>(
+        &mut self,
+        result: &Result<bool, E>,
+        checkpoint: crate::question::QuestionSurface,
+    ) {
+        match result {
+            Ok(true) => self.commit_output(),
+            Ok(false) => self.commit_question(),
+            Err(_) => self.restore_question(checkpoint),
+        }
     }
 
     pub(crate) fn stage_question(&mut self) -> crate::question::QuestionSurface {
@@ -1422,11 +1443,7 @@ impl SessionSurface {
         let result = self
             .local
             .present(Damage::Full, |cx| inner.paint(cx), output);
-        if matches!(result, Ok(true)) {
-            self.commit_output();
-        } else {
-            self.restore_question(checkpoint);
-        }
+        self.settle_question(&result, checkpoint);
         result
     }
 }

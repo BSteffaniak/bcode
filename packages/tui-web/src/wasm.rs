@@ -231,11 +231,7 @@ impl BrowserSession {
                 .local
                 .present_canvas(&mut canvas, Damage::Full, |cx| inner.paint(cx))
                 .await;
-            if matches!(result, Ok(true)) {
-                surface.commit_output();
-            } else {
-                surface.restore_question(checkpoint);
-            }
+            surface.settle_question(&result, checkpoint);
             surface_slot.borrow_mut().replace(surface);
             canvas_slot.borrow_mut().replace(canvas);
             result.map(JsValue::from)
