@@ -15,7 +15,7 @@ bmux_config_composition = { workspace = true }
 serde                   = { workspace = true, features = ["derive", "std"] }
 tempfile                = { workspace = true }
 thiserror               = { workspace = true, features = ["std"] }
-toml                    = { workspace = true }
+toml                    = { workspace = true, features = ["display"] }
 
 [features]
 default          = []

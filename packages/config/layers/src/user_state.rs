@@ -447,6 +447,120 @@ pub fn save_app_tui_appearance(
     })
 }
 
+fn check_app_section(app: &str, section: &str) -> Result<(), LayersError> {
+    if app.trim().is_empty() || section.trim().is_empty() {
+        return Err(LayersError::Composition {
+            message: "app and section names must not be empty".to_owned(),
+        });
+    }
+    if section == "theme" {
+        return Err(LayersError::Composition {
+            message: format!("[apps.{app}.theme] holds appearance choices; use the appearance API"),
+        });
+    }
+    Ok(())
+}
+
+/// An app's own interactive state section (`[apps.<app>.<section>]`) in the state file at
+/// `path`, read as `T`. A missing file or section saves nothing.
+///
+/// Apps keep presentation choices made interactively here (for example layout pins) rather
+/// than in declarative configuration. The `theme` section is reserved for appearance choices.
+///
+/// # Errors
+///
+/// * [`LayersError::Io`] when the file exists but cannot be read.
+/// * [`LayersError::Composition`] when `app` or `section` is empty or reserved, the file is
+///   not TOML, or the section does not parse as `T`.
+pub fn load_app_state<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    app: &str,
+    section: &str,
+) -> Result<Option<T>, LayersError> {
+    check_app_section(app, section)?;
+    let Some(text) = read_state(path)? else {
+        return Ok(None);
+    };
+    let document = text
+        .parse::<toml::Table>()
+        .map_err(|error| LayersError::Composition {
+            message: format!("{}: failed to parse TUI state: {error}", path.display()),
+        })?;
+    document
+        .get("apps")
+        .and_then(|apps| apps.get(app))
+        .and_then(|entry| entry.get(section))
+        .cloned()
+        .map(|value| {
+            value
+                .try_into::<T>()
+                .map_err(|error: toml::de::Error| LayersError::Composition {
+                    message: format!(
+                        "{}: [apps.{app}.{section}]: {}",
+                        path.display(),
+                        error.message().trim()
+                    ),
+                })
+        })
+        .transpose()
+}
+
+/// Change an app's own state section (`[apps.<app>.<section>]`) in the state file at `path`
+/// in one read and write.
+///
+/// `update` receives the saved section (`None` when absent) and returns the section to save
+/// (`None` removes it), or an error message to abandon the change without writing. Every
+/// other section and key stays as it is, and the file is replaced atomically.
+///
+/// # Errors
+///
+/// * [`LayersError::Io`] when the file cannot be read or written.
+/// * [`LayersError::Composition`] when `app` or `section` is empty or reserved, the file is
+///   not TOML, a section on the way is not a table, the saved section does not parse as `T`,
+///   the updated value is not a table, or `update` abandons the change.
+pub fn update_app_state<T: serde::de::DeserializeOwned + serde::Serialize>(
+    path: &Path,
+    app: &str,
+    section: &str,
+    update: impl FnOnce(Option<T>) -> Result<Option<T>, String>,
+) -> Result<(), LayersError> {
+    check_app_section(app, section)?;
+    edit_state(path, |document| {
+        let not_table = || format!("[apps.{app}] is not a table");
+        let apps =
+            table_entry(document, "apps").ok_or_else(|| "[apps] is not a table".to_owned())?;
+        let entry = table_entry(apps, app).ok_or_else(not_table)?;
+        let prior = entry
+            .get(section)
+            .cloned()
+            .map(|value| {
+                value
+                    .try_into::<T>()
+                    .map_err(|error| format!("[apps.{app}.{section}]: {}", error.message().trim()))
+            })
+            .transpose()?;
+        match update(prior)? {
+            Some(value) => {
+                let value = toml::Value::try_from(&value).map_err(|error| error.to_string())?;
+                if !value.is_table() {
+                    return Err(format!("[apps.{app}.{section}] must be a table"));
+                }
+                entry.insert(section.to_owned(), value);
+            }
+            None => {
+                entry.remove(section);
+            }
+        }
+        if entry.is_empty() {
+            apps.remove(app);
+        }
+        if apps.is_empty() {
+            document.remove("apps");
+        }
+        Ok(())
+    })
+}
+
 /// The table at `key` of `table`, created when absent; `None` when `key` holds another value.
 fn table_entry<'a>(table: &'a mut toml::Table, key: &str) -> Option<&'a mut toml::Table> {
     table
@@ -577,6 +691,53 @@ mod tests {
         assert_eq!(
             default_tui_state_path_with_environment(&explicit_file),
             PathBuf::from("/elsewhere/ui.toml")
+        );
+    }
+
+    #[test]
+    fn app_state_sections_round_trip_beside_appearance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tui.toml");
+        assert!(
+            load_app_state::<toml::Table>(&path, "atlas", "view_state")
+                .expect("missing file")
+                .is_none()
+        );
+        let appearance = SavedTuiAppearance {
+            theme: Some("nord".to_owned()),
+            profile: None,
+        };
+        save_app_tui_appearance(&path, "atlas", Some(&appearance)).expect("save appearance");
+        let values = toml::Table::from_iter([("version".to_owned(), toml::Value::Integer(1))]);
+        update_app_state::<toml::Table>(&path, "atlas", "view_state", |prior| {
+            assert!(prior.is_none());
+            Ok(Some(values.clone()))
+        })
+        .expect("save state");
+        assert_eq!(
+            load_app_state::<toml::Table>(&path, "atlas", "view_state").expect("load"),
+            Some(values)
+        );
+        // An abandoned update writes nothing.
+        assert!(
+            update_app_state::<toml::Table>(&path, "atlas", "view_state", |_| Err(
+                "newer".to_owned()
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            SavedAppAppearance::load(&path, "atlas")
+                .expect("appearance")
+                .app,
+            Some(appearance)
+        );
+        assert!(load_app_state::<toml::Table>(&path, "atlas", "theme").is_err());
+        update_app_state::<toml::Table>(&path, "atlas", "view_state", |_| Ok(None))
+            .expect("remove");
+        assert!(
+            load_app_state::<toml::Table>(&path, "atlas", "view_state")
+                .expect("load")
+                .is_none()
         );
     }
 
