@@ -362,9 +362,16 @@ fn starting_returns_a_handle_log_and_first_output_at_once() {
         let artifacts = fixture.artifacts().to_path_buf();
         let fixture = &fixture;
         scope.spawn(move || {
-            until("the first output is logged", || {
-                some_log_contains(&artifacts, "ready")
-            });
+            // No deadline: however long the supervisor and the shell take to start, starting
+            // waits for them (its supervisor start is bounded) and ends this wait by returning
+            // if they fail.
+            while !some_log_contains(&artifacts, "ready") {
+                if start_returned.try_recv().is_ok() {
+                    clock.release();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
             clock.release();
             // The job runs until the test finishes it, so starting must return without
             // waiting for its exit; if it waits, end the job so the test fails instead of hanging.
@@ -375,10 +382,12 @@ fn starting_returns_a_handle_log_and_first_output_at_once() {
                 fixture.release("finish");
             }
         });
-        let value = fixture.start(&command);
+        let started = fixture.start_in("session-a", &command, LIMITS, &never);
         returned.send(()).unwrap();
-        value
+        started
     });
+    let (value, is_error) = value;
+    assert!(!is_error, "{value}");
     let id = job_id(&value);
     assert_eq!(value["mode"], "background");
     assert_eq!(value["state"], "running");

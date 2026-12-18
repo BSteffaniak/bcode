@@ -193,24 +193,26 @@ fn background_runs_use_the_session_workspace_artifacts_and_host_registration() {
         id: "session-1",
         host: Arc::default(),
     };
-    let started = Instant::now();
+    // The command runs until the test releases its gate, so it is still running when
+    // starting returns, however slowly a loaded machine starts the supervisor and the shell.
+    let gate = session.dir.path().join("finish");
     let (value, is_error) = session.call(
         "call-1",
         "shell.run",
-        json!({"command": "pwd; sleep 1.2; echo finished", "background": true}),
+        json!({
+            "command": format!(
+                "pwd; until [ -e '{}' ]; do sleep 0.01; done; echo finished",
+                gate.display()
+            ),
+            "background": true,
+        }),
     );
     assert!(!is_error, "{value}");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    // Starting returned without waiting for the exit.
+    assert_eq!(value["state"], "running", "{value}");
     let job_id = value["job_id"].as_str().unwrap().to_owned();
-    // Runs in the session's workspace and logs under the session's artifact directory.
-    let workspace = session.dir.path().canonicalize().unwrap();
-    assert!(
-        value["first_output"]
-            .as_str()
-            .unwrap()
-            .contains(workspace.to_str().unwrap()),
-        "{value}"
-    );
+    assert_eq!(status(&job_id), StatusResponse::Running);
+    // Logs under the session's artifact directory.
     assert!(
         value["log_path"]
             .as_str()
@@ -223,6 +225,7 @@ fn background_runs_use_the_session_workspace_artifacts_and_host_registration() {
         vec![("call-1".to_owned(), job_id.clone())]
     );
 
+    std::fs::write(&gate, b"").unwrap();
     // The host follows it until it exits, then collects its notification once.
     let deadline = Instant::now() + Duration::from_secs(20);
     let exited = loop {
@@ -244,7 +247,13 @@ fn background_runs_use_the_session_workspace_artifacts_and_host_registration() {
         json!({"job_id": job_id, "action": "output"}),
     );
     assert!(!is_error, "{output}");
-    assert!(output["output"].as_str().unwrap().ends_with("finished\n"));
+    // It ran in the session's workspace.
+    let workspace = session.dir.path().canonicalize().unwrap();
+    assert_eq!(
+        output["output"],
+        format!("{}\nfinished\n", workspace.display()),
+        "{output}"
+    );
     // Another session's handle lookup finds nothing.
     let other = Session {
         dir: tempfile::tempdir().unwrap(),
