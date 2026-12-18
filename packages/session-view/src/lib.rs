@@ -1953,6 +1953,10 @@ const fn is_cursor_only_observed_event(kind: &SessionEventKind) -> bool {
             | SessionEventKind::MilestonePublicationRequested { .. }
             | SessionEventKind::MilestonePublished { .. }
             | SessionEventKind::MilestoneEvaluationCompleted { .. }
+            // Domain checkpoints behind the tool exchange and turn events the view
+            // projects; the unrestricted reducer only advances its cursor for them.
+            | SessionEventKind::DurableInteractionCommitted { .. }
+            | SessionEventKind::TurnContinuationCommitted { .. }
     )
 }
 
@@ -2909,6 +2913,50 @@ mod text_update_retention_tests {
                 .unwrap()
                 .scalar_capacity_bytes
         );
+    }
+
+    #[test]
+    fn bounded_durable_interaction_checkpoint_advances_cursor_like_unrestricted() {
+        let mut view = SessionView::default();
+        let mut ordinary = view.clone();
+        let mut retained = view.observation_retention_usage(limits()).unwrap();
+        let event = SessionEvent {
+            schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            session_id: SessionId::new(),
+            sequence: 35,
+            timestamp_ms: 0,
+            provenance: None,
+            kind: SessionEventKind::DurableInteractionCommitted {
+                operation: bcode_session_models::DurableInteractionOperation {
+                    version: bcode_session_models::DURABLE_INTERACTION_VERSION,
+                    key: bcode_session_models::DurableInteractionKey {
+                        turn_id: "turn".into(),
+                        invocation_id: "call".into(),
+                        interaction_id: "question".into(),
+                    },
+                    operation_id: "initial".into(),
+                    request_digest: "a".repeat(64),
+                    producer_plugin_id: "bcode.question".into(),
+                    request_event_sequence: 33,
+                    exchange_request_event_sequence: 34,
+                    expected_revision: None,
+                    transition: bcode_session_models::DurableInteractionTransition::Checkpoint {
+                        payload: bcode_session_models::DurableInteractionPayload {
+                            contract_id: "question".into(),
+                            contract_version: 1,
+                            json: "{\"selected\":[]}".into(),
+                        },
+                    },
+                },
+            },
+        };
+        // A session holding a question commits this checkpoint; refusing it would end
+        // every bounded observation of that session with LimitReached.
+        view.apply_event_bounded(&event, &mut retained, limits())
+            .unwrap();
+        ordinary.apply_event(&event);
+        assert_eq!(view.snapshot(), ordinary.snapshot());
+        assert_eq!(view.snapshot().latest_sequence, Some(35));
     }
 
     #[test]
