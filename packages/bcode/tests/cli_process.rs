@@ -389,7 +389,7 @@ fn config_only_starts_daemon_without_parsing_repository_config() {
     .unwrap();
     std::fs::write(root.path().join("bcode.toml"), "invalid TOML !!!").unwrap();
     let log_path = root.path().join("daemon.log");
-    let mut daemon = ForegroundDaemon(
+    let mut daemon = ForegroundDaemon::new(
         isolated_cli(root.path())
             .env(
                 "BCODE_CONFIG_TOML",
@@ -403,29 +403,14 @@ fn config_only_starts_daemon_without_parsing_repository_config() {
             .spawn()
             .expect("start exclusively configured daemon"),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        assert!(
-            daemon.0.try_wait().unwrap().is_none(),
-            "daemon exited: {}",
-            std::fs::read_to_string(&log_path).unwrap()
-        );
-        let output = run_cli_at_root(
+    daemon.wait_until_ready(&log_path, || {
+        run_cli_at_root(
             root.path(),
             &["--config-only", "trusted.toml", "server", "status"],
             Stdio::piped(),
             Stdio::null(),
-        );
-        if output.status.success() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "daemon never became ready: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        )
+    });
     drop(daemon);
     let log = std::fs::read_to_string(&log_path).unwrap();
     assert!(!log.contains("private-daemon-config-canary"));
@@ -476,7 +461,7 @@ fn daemon_admits_sessions_from_clients_selecting_another_config_file() {
     )
     .unwrap();
     let log_path = root.path().join("daemon.log");
-    let mut daemon = ForegroundDaemon(
+    let mut daemon = ForegroundDaemon::new(
         isolated_cli(root.path())
             .env("BCODE_CONFIG", providers.join("daemon.toml"))
             .args(["server", "run"])
@@ -491,24 +476,9 @@ fn daemon_admits_sessions_from_clients_selecting_another_config_file() {
         command.env("BCODE_CONFIG", config).current_dir(&repository);
         run_cli_command(command, arguments, Stdio::piped(), Stdio::null())
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        assert!(
-            daemon.0.try_wait().unwrap().is_none(),
-            "daemon exited: {}",
-            std::fs::read_to_string(&log_path).unwrap()
-        );
-        let output = client(&providers.join("daemon.toml"), &["server", "status"]);
-        if output.status.success() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "daemon never became ready: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    daemon.wait_until_ready(&log_path, || {
+        client(&providers.join("daemon.toml"), &["server", "status"])
+    });
     for config in ["daemon.toml", "client.toml"] {
         let config = providers.join(config);
         let created = client(&config, &["session", "create"]);
@@ -630,18 +600,29 @@ fn run_cli_command_observed(
     // Drain concurrently so output cannot fill a pipe and stall process completion.
     let stdout = child.stdout.take().map(LiveCliCapture::start);
     let stderr = LiveCliCapture::start(child.stderr.take().expect("stderr pipe"));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // No duration limit: the command, or a daemon it waits on, may be slow on a
+    // loaded machine. It fails as hung only once neither it, its output nor any
+    // of the test's long-running processes has progressed for STALL_WINDOW.
+    let pid = child.id();
+    let mut progress = ProgressWatch::new();
     let status = loop {
         if let Some(status) = child.try_wait().expect("poll CLI") {
             break status;
         }
-        if Instant::now() >= deadline {
+        if progress.stalled(|| {
+            let mut readings = long_running_cpu_readings();
+            readings.extend([
+                process_cpu_reading(pid),
+                stdout.as_ref().map(LiveCliCapture::len_reading),
+                Some(stderr.len_reading()),
+            ]);
+            readings
+        }) {
             let kill = child.kill();
             let reaped = child.wait();
             panic!(
-                "CLI exceeded 30 seconds: argument_count={}; pid={}; kill={kill:?}; reaped={reaped:?}; stdout={}; stderr={}; {}",
+                "CLI hung: no progress for {STALL_WINDOW:?}: argument_count={}; pid={pid}; kill={kill:?}; reaped={reaped:?}; stdout={}; stderr={}; {}",
                 arguments.len(),
-                child.id(),
                 stdout
                     .as_ref()
                     .map_or_else(|| "not captured".to_owned(), LiveCliCapture::diagnostic,),
@@ -651,12 +632,16 @@ fn run_cli_command_observed(
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    // The command has exited, so its pipes close as soon as their readers drain
+    // what is buffered, unless a process it started inherited one and keeps it
+    // open. That never ends by waiting, so this bound only catches such a leak.
+    let pipes_closed_by = Instant::now() + Duration::from_secs(30);
     let mut collect = |capture: LiveCliCapture| {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = pipes_closed_by.saturating_duration_since(Instant::now());
         let completed = capture.done.recv_timeout(remaining);
         assert!(
             completed.is_ok(),
-            "CLI output pipe did not close within deadline: status={status}; {}; {}",
+            "CLI output pipe stayed open after the CLI exited: status={status}; {}; {}",
             capture.diagnostic(),
             diagnostic(),
         );
@@ -713,6 +698,15 @@ impl LiveCliCapture {
         let state = self.state.lock().unwrap();
         capture_diagnostic(&state.bytes, state.truncated)
     }
+
+    /// How much has been captured, as a [`ProgressWatch`] reading.
+    fn len_reading(&self) -> String {
+        let (len, truncated) = {
+            let state = self.state.lock().unwrap();
+            (state.bytes.len(), state.truncated)
+        };
+        format!("{len} {truncated}")
+    }
 }
 
 // Never place arbitrary subprocess output in timeout panics: it can contain config
@@ -743,15 +737,168 @@ fn capture_diagnostic(bytes: &[u8], truncated: bool) -> String {
     )
 }
 
+/// A long-running process a test started: a foreground daemon or a watcher.
+///
+/// While it lives, its CPU time counts as progress for a CLI command (see
+/// [`run_cli_command_observed`]): one waiting on a slow daemon is progressing,
+/// not hung.
 struct ForegroundDaemon(std::process::Child);
+
+/// Process ids of the live [`ForegroundDaemon`]s. nextest runs each test in its
+/// own process, so these are this test's processes.
+static LONG_RUNNING_PIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// The foreground server's own readiness event: `bcode_server` logs it at info
+/// level, which a foreground `server run` writes to stderr, once its listener
+/// accepts clients (just before it would notify a launcher).
+const DAEMON_READY_LOG_MARKER: &str = "server ready; accepting clients";
+
+impl ForegroundDaemon {
+    fn new(child: std::process::Child) -> Self {
+        LONG_RUNNING_PIDS.lock().unwrap().push(child.id());
+        Self(child)
+    }
+
+    /// Wait for the daemon's own readiness event in `log_path`, then check the
+    /// IPC handshake once with `probe`.
+    ///
+    /// There is no startup deadline: a loaded machine may take any time to start
+    /// the daemon. The daemon exiting fails at once, with its log; a daemon that
+    /// stops making progress (see [`ProgressWatch`]) before it is ready fails as
+    /// hung. Probing only after the readiness event keeps the probes' own load
+    /// off a starting daemon, and keeps their work from counting as its progress.
+    fn wait_until_ready(&mut self, log_path: &std::path::Path, probe: impl FnOnce() -> Output) {
+        let pid = self.0.id();
+        let mut progress = ProgressWatch::new();
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                panic!(
+                    "daemon exited ({status}) before becoming ready: {}",
+                    std::fs::read_to_string(log_path).unwrap_or_default()
+                );
+            }
+            let log = std::fs::read_to_string(log_path).unwrap_or_default();
+            if log.contains(DAEMON_READY_LOG_MARKER) {
+                break;
+            }
+            assert!(
+                !progress.stalled(|| vec![process_cpu_reading(pid), file_len_reading(log_path)]),
+                "daemon hung during startup: no CPU time used and no log written for {STALL_WINDOW:?}: {log}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let output = probe();
+        assert!(
+            output.status.success(),
+            "daemon logged readiness but refused the IPC handshake: status={} stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
 
 impl Drop for ForegroundDaemon {
     fn drop(&mut self) {
+        let pid = self.0.id();
+        LONG_RUNNING_PIDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|live| *live != pid);
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
             let _ = self.0.kill();
         }
         let _ = self.0.wait();
     }
+}
+
+/// How long everything a wait observes may show no progress at all before the
+/// wait reports a hang.
+///
+/// This bounds stalls, not durations: any CPU time a watched process uses (the
+/// readings resolve 10 ms) or any output it writes restarts the window, so a
+/// slow start on a loaded machine never reaches it. A process that is not
+/// scheduled even once in two minutes is blocked: on a lock, a dead peer, or a
+/// child that never answers. A process spinning without ever finishing still
+/// looks busy; only the test runner's own timeout can tell that from slow work.
+const STALL_WINDOW: Duration = Duration::from_secs(120);
+
+/// Detects when a wait stops seeing progress, sampling at most once a second
+/// (on macOS each CPU reading runs `ps`).
+struct ProgressWatch {
+    readings: Option<Vec<Option<String>>>,
+    changed: Instant,
+    sampled: Option<Instant>,
+}
+
+impl ProgressWatch {
+    fn new() -> Self {
+        Self {
+            readings: None,
+            changed: Instant::now(),
+            sampled: None,
+        }
+    }
+
+    /// Whether `sample`'s readings (CPU times, output lengths, event counts)
+    /// have not changed for [`STALL_WINDOW`].
+    fn stalled(&mut self, sample: impl FnOnce() -> Vec<Option<String>>) -> bool {
+        if self
+            .sampled
+            .is_some_and(|sampled| sampled.elapsed() < Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.sampled = Some(Instant::now());
+        let readings = sample();
+        if self.readings.as_ref() != Some(&readings) {
+            self.readings = Some(readings);
+            self.changed = Instant::now();
+        }
+        self.changed.elapsed() >= STALL_WINDOW
+    }
+}
+
+/// CPU readings of every live [`ForegroundDaemon`].
+fn long_running_cpu_readings() -> Vec<Option<String>> {
+    let pids = LONG_RUNNING_PIDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    pids.into_iter().map(process_cpu_reading).collect()
+}
+
+/// An opaque reading of the CPU time `pid` has used: equal readings mean it used
+/// none in between. `None` once the process is gone or cannot be read.
+fn process_cpu_reading(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        // utime and stime, in clock ticks: fields 14 and 15, after the
+        // parenthesized command name (which may contain spaces).
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        Some(format!("{} {}", fields.get(11)?, fields.get(12)?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Cumulative user and system time, in hundredths of a second on macOS.
+        let output = Command::new("ps")
+            .args(["-o", "time=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+}
+
+fn file_len_reading(path: &std::path::Path) -> Option<String> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.len().to_string())
 }
 
 fn graph_cli_json(root: &std::path::Path, arguments: &[&str]) -> serde_json::Value {
@@ -840,44 +987,27 @@ fn start_graph_test_daemon_with_setup(
     .unwrap();
     setup(&plugins);
     eprintln!("graph fixture phase: daemon_spawn_begin");
-    let log = std::fs::File::create(root.path().join("daemon.log")).unwrap();
-    let mut daemon = ForegroundDaemon(
+    let log_path = root.path().join("daemon.log");
+    let mut daemon = ForegroundDaemon::new(
         isolated_cli(root.path())
             .args(["server", "run"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(log)
+            .stderr(std::fs::File::create(&log_path).unwrap())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        assert!(
-            daemon.0.try_wait().unwrap().is_none(),
-            "daemon exited: {}",
-            std::fs::read_to_string(root.path().join("daemon.log")).unwrap()
-        );
-        // Probe without autostart: `server status` would start a second daemon
-        // (loading every plugin) on each poll while this one is still starting.
-        let status = run_cli_at_root(
+    // Probe without autostart: `server status` would start a second daemon
+    // (loading every plugin) if this one had not bound its endpoint.
+    daemon.wait_until_ready(&log_path, || {
+        run_cli_at_root(
             root.path(),
             &["server", "startup-probe"],
             Stdio::piped(),
             Stdio::null(),
-        );
-        if status.status.success() {
-            eprintln!("graph fixture phase: daemon_status_ready");
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "daemon startup timed out: phase=status_probe status={} stdout={} stderr={}",
-            status.status,
-            String::from_utf8_lossy(&status.stdout),
-            String::from_utf8_lossy(&status.stderr)
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        )
+    });
+    eprintln!("graph fixture phase: daemon_status_ready");
     daemon
 }
 
@@ -2616,7 +2746,7 @@ fn controller_drive_live_question_consumes_canonical_answer() {
         &["session", "create", "controller consumer", "--json"],
     );
     let id = session["id"].as_str().unwrap();
-    let mut watcher = ForegroundDaemon(
+    let mut watcher = ForegroundDaemon::new(
         isolated_cli(root.path())
             .args([
                 "session",
@@ -2634,19 +2764,50 @@ fn controller_drive_live_question_consumes_canonical_answer() {
     );
     let pipe = watcher.0.stdout.take().unwrap();
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    // How many events the watcher has written: the session's own progress.
+    let events = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let observed = std::sync::Arc::clone(&events);
     let reader = std::thread::spawn(move || {
         let mut pipe = std::io::BufReader::new(pipe);
         let mut first = String::new();
         if pipe.read_line(&mut first).is_ok() {
             let _ = sender.send(first);
         }
-        // Only readiness is retained. Drain later events without accumulating an
+        // Only readiness is retained. Count later events without accumulating an
         // unbounded test-owned event queue or blocking the daemon's writer.
-        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        let mut event = Vec::new();
+        while pipe
+            .read_until(b'\n', &mut event)
+            .is_ok_and(|read| read > 0)
+        {
+            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            event.clear();
+        }
     });
-    let first = receiver
-        .recv_timeout(Duration::from_secs(20))
-        .expect("semantic watcher ready snapshot");
+    let watch_log = root.path().join("watch.log");
+    let daemon_log = root.path().join("daemon.log");
+    let mut progress = ProgressWatch::new();
+    let first = loop {
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(first) => break first,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!(
+                "semantic watcher closed before its ready snapshot: {:?}; {}",
+                watcher.0.try_wait(),
+                std::fs::read_to_string(&watch_log).unwrap_or_default()
+            ),
+        }
+        // Nothing else talks to the daemon meanwhile: its and the watcher's CPU
+        // time are their progress towards the snapshot.
+        assert!(
+            !progress.stalled(|| {
+                let mut readings = long_running_cpu_readings();
+                readings.push(file_len_reading(&watch_log));
+                readings
+            }),
+            "semantic watcher hung before its ready snapshot: no progress for {STALL_WINDOW:?}"
+        );
+    };
     let first: serde_json::Value = serde_json::from_str(&first).unwrap();
     assert_eq!(first["type"], "snapshot");
     let prompt = r#"tool-call question {"questions":[{"header":"Pick","question":"Pick one","required":true,"custom":false,"control":"radio","selection_mode":"single","options":[{"label":"One","value":"one","description":"First"},{"label":"Two","value":"two","description":"Second"}]}]}"#;
@@ -2660,7 +2821,9 @@ fn controller_drive_live_question_consumes_canonical_answer() {
             "--dangerously-bypass-all-permissions",
         ],
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // The turn progresses through session events; this test's polls are not
+    // progress (they keep the daemon busy), so only events and logs count.
+    let mut progress = ProgressWatch::new();
     let exchange = loop {
         let pending = graph_cli_json(
             root.path(),
@@ -2670,8 +2833,16 @@ fn controller_drive_live_question_consumes_canonical_answer() {
             break exchange.clone();
         }
         assert!(
-            Instant::now() < deadline,
-            "question exchange never became pending"
+            !progress.stalled(|| vec![
+                Some(
+                    events
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .to_string()
+                ),
+                file_len_reading(&daemon_log),
+                file_len_reading(&watch_log),
+            ]),
+            "question exchange never became pending: the turn made no progress for {STALL_WINDOW:?}"
         );
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -3299,33 +3470,25 @@ fn plugin_command_consumes_live_worktree_append_effect() {
         "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.worktree\", \"bcode.default-agents\"]\n",
     )
     .unwrap();
-    let mut daemon = ForegroundDaemon(
+    let log_path = root.path().join("daemon.log");
+    let mut daemon = ForegroundDaemon::new(
         isolated_cli(root.path())
             .args(["server", "run"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(std::fs::File::create(root.path().join("daemon.log")).unwrap())
+            .stderr(std::fs::File::create(&log_path).unwrap())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        assert!(daemon.0.try_wait().unwrap().is_none(), "daemon exited");
-        // Probe without autostart (see `start_graph_test_daemon_with_setup`).
-        if run_cli_at_root(
+    // Probe without autostart (see `start_graph_test_daemon_with_setup`).
+    daemon.wait_until_ready(&log_path, || {
+        run_cli_at_root(
             root.path(),
             &["server", "startup-probe"],
             Stdio::piped(),
             Stdio::null(),
         )
-        .status
-        .success()
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "daemon startup timed out");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    });
     let directory = root.path().canonicalize().unwrap();
     let request = |command_id: &str, args: serde_json::Value| {
         serde_json::json!({
