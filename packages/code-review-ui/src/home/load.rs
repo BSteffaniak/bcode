@@ -58,7 +58,7 @@ pub async fn list(
 ) -> Result<Vec<ReviewWorkspaceListItem>, String> {
     let response: ListReviewWorkspacesResponse = services
         .call(ListReviewWorkspacesRequest {
-            repo_path: repo,
+            repo_path: repo.display().to_string(),
             include_archived: true,
         })
         .await
@@ -89,7 +89,9 @@ pub async fn state(
     repo: PathBuf,
 ) -> Result<ReviewRepoStateResponse, String> {
     services
-        .call(ReviewRepoStateRequest { repo_path: repo })
+        .call(ReviewRepoStateRequest {
+            repo_path: repo.display().to_string(),
+        })
         .await
         .map_err(|error| error.message)
 }
@@ -234,7 +236,7 @@ pub async fn stats(
         {
             stats.new_commits = true;
         }
-        let index = totals(&services, &repo, source.clone()).await?;
+        let index = totals(&services, std::path::Path::new(&repo), source.clone()).await?;
         stats.files += u64::from(index.total_entries);
         stats.additions += index.total_additions;
         stats.deletions += index.total_deletions;
@@ -249,7 +251,7 @@ async fn totals(
 ) -> Result<ReviewIndexResponse, String> {
     services
         .call(ReviewIndexRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.display().to_string(),
             source,
             cursor: None,
             limit: Some(1),
@@ -288,7 +290,7 @@ pub async fn update(
 pub async fn archive(services: ReviewServices, repo: PathBuf, id: String) -> Result<(), String> {
     let response: ArchiveReviewWorkspaceResponse = services
         .call(ArchiveReviewWorkspaceRequest {
-            repo_path: repo,
+            repo_path: repo.display().to_string(),
             workspace_id: id,
         })
         .await

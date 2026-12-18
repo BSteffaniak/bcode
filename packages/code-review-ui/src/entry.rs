@@ -208,7 +208,7 @@ pub async fn resolve(
     match entry {
         Entry::Home => Err("home is not a review".to_owned()),
         Entry::Workspace { workspace } => Ok(*workspace),
-        Entry::Sources { title, sources } => Ok(transient_workspace(repo, title, sources)),
+        Entry::Sources { title, sources } => Ok(transient_workspace(&repo, title, sources)),
         Entry::PullRequest { reference } => pull_request(&services, repo, &reference).await,
         Entry::Stack { reference } => stack(&services, repo, reference.as_deref()).await,
         Entry::Resume { workspace_id } => resume(&services, &repo, workspace_id).await,
@@ -242,7 +242,7 @@ async fn pull_request(
         |pull| format!("#{number} {}", pull.title),
     );
     Ok(transient_workspace(
-        repo,
+        &repo,
         Some(title),
         vec![ReviewSourceKind::PullRequest {
             provider: route.manifest.id.clone(),
@@ -268,7 +268,7 @@ async fn stack(
     } else {
         let state: ReviewRepoStateResponse = services
             .call(ReviewRepoStateRequest {
-                repo_path: repo.clone(),
+                repo_path: repo.display().to_string(),
             })
             .await
             .map_err(|error| error.message)?;
@@ -316,7 +316,7 @@ async fn stack(
         resolved.stack.layers.len()
     );
     Ok(transient_workspace(
-        repo,
+        &repo,
         Some(title),
         vec![ReviewSourceKind::Stack {
             provider: route.manifest.id.clone(),
@@ -334,7 +334,7 @@ async fn resume(
     let workspace = if let Some(workspace_id) = workspace_id {
         let response: GetReviewWorkspaceResponse = services
             .call(GetReviewWorkspaceRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.display().to_string(),
                 workspace_id: workspace_id.clone(),
             })
             .await
@@ -345,7 +345,7 @@ async fn resume(
     } else {
         let response: ListReviewWorkspacesResponse = services
             .call(ListReviewWorkspacesRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.display().to_string(),
                 include_archived: false,
             })
             .await

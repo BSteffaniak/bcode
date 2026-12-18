@@ -67,10 +67,9 @@ fn worker(role: &str, repo: &Path, state: &Path, run_for: Duration) -> Vec<Strin
     let mut failures = Vec::new();
     let workspace = loop {
         match store.create_workspace(CreateReviewWorkspaceRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.display().to_string(),
             title: Some(format!("{role} review")),
-            sources: ReviewWorkspace::from_target(repo.to_path_buf(), ReviewTarget::LastCommit)
-                .sources,
+            sources: ReviewWorkspace::from_target(repo, ReviewTarget::LastCommit).sources,
             presentation: None,
         }) {
             Ok(response) => break response.workspace,
@@ -90,19 +89,22 @@ fn worker(role: &str, repo: &Path, state: &Path, run_for: Duration) -> Vec<Strin
             &mut failures,
             store
                 .list_workspaces(&ListReviewWorkspacesRequest {
-                    repo_path: repo.to_path_buf(),
+                    repo_path: repo.display().to_string(),
                     include_archived: false,
                 })
                 .map(drop)
                 .map_err(|error| format!("list: {error}")),
         );
         let mut viewed = workspace.clone();
-        viewed.viewed_files.insert(format!("{role}-{round}.txt"));
+        bcode_code_review_models::sorted_set::insert(
+            &mut viewed.viewed_files,
+            format!("{role}-{round}.txt"),
+        );
         record(
             &mut failures,
             store
                 .update_workspace(UpdateReviewWorkspaceRequest {
-                    repo_path: repo.to_path_buf(),
+                    repo_path: repo.display().to_string(),
                     workspace: viewed,
                     base: Some(workspace.clone()),
                 })

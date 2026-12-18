@@ -82,7 +82,7 @@ fn resolve(
 ) -> ResolveReviewSourcesResponse {
     service
         .resolve_sources(&ResolveReviewSourcesRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             sources: vec![source("s", kind)],
             provider_resolutions: Vec::new(),
             browse,
@@ -130,10 +130,9 @@ fn a_folder_lists_its_files_as_they_are_now_including_files_added_later() {
         "untracked files are listed, ignored ones are not"
     );
     assert!(flagged(&entries, "examples/hello-plugin/src/new.rs").has(ReviewIndexFlag::Untracked));
-    assert!(
-        flagged(&entries, "examples/hello-plugin/src/lib.rs")
-            .flags
-            .is_empty()
+    assert_eq!(
+        flagged(&entries, "examples/hello-plugin/src/lib.rs").flags,
+        [] as [bcode_code_review_models::ReviewIndexFlag; 0]
     );
 
     // The same resolved source lists again on every open: a file added since appears.
@@ -254,7 +253,7 @@ fn the_repository_lists_untracked_files_and_a_long_listing_is_cut_with_its_count
     );
     let page = service
         .index_get(&ReviewIndexRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             source: cut.sources[0].clone(),
             cursor: None,
             limit: Some(100),
@@ -281,7 +280,7 @@ fn the_repository_lists_untracked_files_and_a_long_listing_is_cut_with_its_count
 fn counted(service: &ReviewData, repo: &Path, include: Vec<PathSelector>, ignored: bool) -> u32 {
     service
         .paths_resolve(&ReviewPathsResolveRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             include,
             exclude: Vec::new(),
             include_ignored: ignored,
@@ -420,7 +419,7 @@ fn the_path_index_lists_folders_with_counts_searches_and_counts_selectors() {
     let list = |dir: &str, include_ignored: bool| {
         service
             .paths_list(&ReviewPathsListRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.to_path_buf().display().to_string(),
                 dir: dir.into(),
                 include_ignored,
                 refresh: true,
@@ -465,7 +464,7 @@ fn the_path_index_lists_folders_with_counts_searches_and_counts_selectors() {
     let search = |query: &str| {
         service
             .paths_search(&ReviewPathsSearchRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.to_path_buf().display().to_string(),
                 query: query.into(),
                 include_ignored: false,
                 refresh: false,
@@ -487,7 +486,7 @@ fn the_path_index_lists_folders_with_counts_searches_and_counts_selectors() {
 
     let counts = service
         .paths_resolve(&ReviewPathsResolveRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             include: vec![
                 folder(HELLO),
                 PathSelector::Glob {
@@ -517,7 +516,7 @@ fn the_path_index_lists_folders_with_counts_searches_and_counts_selectors() {
 fn find(service: &ReviewData, repo: &Path, query: &str, ignored: bool) -> ReviewPathsFindResponse {
     service
         .paths_find(&ReviewPathsFindRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             query: query.into(),
             kinds: Vec::new(),
             include_ignored: ignored,
@@ -605,7 +604,7 @@ fn find_paths_flags_a_best_match_that_only_partly_matches_the_name() {
 fn marks(service: &ReviewData, repo: &Path, paths: &[&str]) -> Vec<ReviewWorktreeFileMarks> {
     service
         .worktree_marks(&ReviewWorktreeMarksRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             paths: paths.iter().map(|path| (*path).to_owned()).collect(),
         })
         .expect("marks")
@@ -785,7 +784,7 @@ fn ignored_folders_are_counted_when_ignored_files_are_shown() {
         &service,
         repo,
         file_set(vec![folder(HELLO)], Vec::new()),
-        shown,
+        shown.clone(),
     );
     let listed = full_index(&service, repo, &response.sources[0]).len();
     assert_eq!(

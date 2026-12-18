@@ -5,7 +5,7 @@
 //! * A publisher that declares a review-source provider (`pull_request_provider`) publishes
 //!   that provider's pull-request sources one pull request at a time: a pull request or stack
 //!   layer source publishes its threads to its own pull request; a whole-stack source maps each
-//!   line comment through `review.stack.attribution` to the layer that introduced (or removed)
+//!   line comment through `stack-attribution` to the layer that introduced (or removed)
 //!   its line and publishes it to that layer's pull request at the line's number in the layer's
 //!   own diff. A comment no single layer accounts for (a context line, or a range across
 //!   layers) falls back to the top pull request's review summary, as do review-level comments.

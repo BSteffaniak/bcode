@@ -1,4 +1,4 @@
-//! Whole-stack layer attribution (`review.stack.attribution`).
+//! Whole-stack layer attribution (`stack-attribution`).
 //!
 //! A whole-stack review shows one diff from the stack's base (the merge base of the trunk and
 //! the top layer) to the top layer's head. To label hunks and to publish a comment to the right

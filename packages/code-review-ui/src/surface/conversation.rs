@@ -449,7 +449,7 @@ impl ReviewSurface {
             } = snapshot;
             let saved = services
                 .call(bcode_code_review_models::SaveReviewConversationRequest {
-                    repo_path: scope.repo_path,
+                    repo_path: scope.repo_path.display().to_string(),
                     target: scope.target,
                     scope: scope.scope,
                     snapshot: bcode_code_review_models::ReviewConversationSnapshot {

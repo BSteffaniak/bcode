@@ -10,7 +10,7 @@
 //!   session as a follow-up. Structured commands ask a fixed instruction about the cursor's
 //!   anchor. The latest answer can be copied, turned into a suggested comment, or turned into a
 //!   draft. Suggestions are accepted (a draft at their anchor), refined (asked again in the
-//!   linked session), or rejected; each change is persisted with `review.suggestion.save`.
+//!   linked session), or rejected; each change is persisted with `suggestion-save`.
 //! * **Menus.** `enter` on a thread or an AI answer lists the actions that apply to it;
 //!   `ai_menu` lists the structured AI commands. Both are generated from the manifest keymap,
 //!   so they show each action's effective keys.

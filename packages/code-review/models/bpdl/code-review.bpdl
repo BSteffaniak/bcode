@@ -4,6 +4,7 @@
 plugin bcode.code_review version 1;
 
 capability REVIEW_DISCOVERY = bcode.code_review.discovery;
+capability CODE_REVIEW = bcode.code_review.service;
 
 /// Local evidence about how branches relate, and notes about them.
 ///
@@ -88,4 +89,3210 @@ interface review-discovery {
     /// branches. Failures are the call's service error; callers treat them as
     /// warnings.
     query discover(request: review-discovery-request) -> review-discovery-response;
+}
+
+/// The review's domain model: workspaces and their sources, drafts and threads,
+/// bundles, resolved sources and their indexes, and the records stored with a
+/// review. Every review contract shares these types.
+interface review-model {
+    /// Provider-neutral review bundle.
+    record review-bundle {
+        /// Stable review id for this repository and target.
+        review_id: string,
+        /// Human-readable review title.
+        title: string,
+        /// Repository root.
+        repo_root: string,
+        /// Review target.
+        target: review-target,
+        /// Files in review order.
+        files: list<review-file-summary>,
+        /// Materialized review surfaces in review order.
+        @default surfaces: list<review-surface>,
+        /// Review threads.
+        threads: list<review-bundle-thread>,
+        /// Generated timestamp in milliseconds since Unix epoch.
+        generated_at_ms: u64,
+        /// Pull request this bundle is published to, when the reviewed source is a pull request
+        /// (or one layer of a stack) from a review-source provider. Publishers for that provider
+        /// use it instead of detecting the pull request from the repository.
+        pull_request: review-pull-request-target?,
+    }
+
+    /// Provider-neutral review thread bundle.
+    record review-bundle-thread {
+        /// Thread id.
+        thread_id: string,
+        /// Thread anchor.
+        anchor: draft-anchor,
+        /// Draft comments.
+        comments: list<draft-comment>,
+        /// Linked Bcode session id, when present.
+        session_id: string?,
+        /// Resolution timestamp in milliseconds since Unix epoch, when resolved.
+        resolved_at_ms: u64?,
+        /// Structured selected diff lines.
+        @default selected_lines: list<review-bundle-line>,
+        /// Selected diff lines.
+        selected_diff_lines: list<string>,
+        /// Hunk context.
+        hunk_context: list<string>,
+        /// The thread could not be mapped onto the bundle's diff (for example a whole-stack comment
+        /// on a line no single layer introduced), so a publisher should include it in its summary
+        /// rather than anchor it inline.
+        @default summary_only: bool,
+    }
+
+    /// A provider-neutral selected review line reference.
+    record review-bundle-line {
+        /// File path.
+        file_path: string,
+        /// Line kind.
+        kind: review-line-kind,
+        /// Old file line number, when present.
+        old_line: u32?,
+        /// New file line number, when present.
+        new_line: u32?,
+        /// Rendered diff row.
+        diff_row: u64,
+        /// Line content without diff marker.
+        content: string,
+        /// Surface id that owns this selected line, when known.
+        surface_id: string?,
+        /// Source id that owns this selected line, when known.
+        source_id: string?,
+    }
+
+    /// Diff line kind.
+    enum review-line-kind {
+        /// Context line.
+        context,
+        /// Added line.
+        added,
+        /// Removed line.
+        removed,
+    }
+
+    /// Persisted draft comment.
+    record draft-comment {
+        /// Stable comment id.
+        comment_id: string,
+        /// Stable thread id for comments sharing an anchor.
+        thread_id: string,
+        /// Review anchor.
+        anchor: draft-anchor,
+        /// Markdown comment body.
+        body: string,
+        /// Creation timestamp in milliseconds since Unix epoch.
+        created_at_ms: u64,
+        /// Last update timestamp in milliseconds since Unix epoch.
+        updated_at_ms: u64,
+        /// Linked Bcode session id, when present.
+        session_id: string?,
+        /// Resolution timestamp in milliseconds since Unix epoch, when resolved.
+        resolved_at_ms: u64?,
+        /// Thread kind.
+        @default thread_kind: review-thread-kind,
+        /// Thread severity.
+        @default severity: review-thread-severity,
+    }
+
+    /// Local review thread severity.
+    enum review-thread-severity {
+        /// Informational thread.
+        @default info,
+        /// Minor nit.
+        nit,
+        /// Warning that should be considered before publishing.
+        warning,
+        /// Blocking issue.
+        blocker,
+    }
+
+    /// Local review thread kind.
+    enum review-thread-kind {
+        /// General note.
+        @default note,
+        /// Question to answer before finishing review.
+        question,
+        /// Follow-up task.
+        todo,
+        /// Review finding.
+        finding,
+        /// Review summary.
+        summary,
+    }
+
+    /// A risk, question, suggestion, or note in a section.
+    record finding {
+        /// Id, unique within the version.
+        id: string,
+        /// What it is.
+        kind: finding-kind,
+        /// How severe, as a review thread would say.
+        severity: review-thread-severity?,
+        /// Text.
+        text: string,
+        /// Citation ids.
+        @default citations: list<string>,
+        /// The draft thread it became.
+        drafted_thread_id: string?,
+    }
+
+    /// What a finding is.
+    enum finding-kind {
+        /// Something that may go wrong.
+        risk,
+        /// Something to ask the author.
+        question,
+        /// Something to change.
+        suggestion,
+        /// Something to know.
+        note,
+    }
+
+    /// Persisted draft anchor.
+    record draft-anchor {
+        /// Group this anchor was written against; absent for legacy ungrouped anchors.
+        group: review-group-key?,
+        /// Anchor scope.
+        @default kind: review-anchor-kind,
+        /// File path in the review.
+        file_path: string,
+        /// Rendered diff row.
+        diff_row: u64,
+        /// Start rendered diff row for range comments.
+        start_diff_row: u64?,
+        /// End rendered diff row for range comments.
+        end_diff_row: u64?,
+        /// Start line on old side, when known.
+        old_start: u32?,
+        /// End line on old side, when known.
+        old_end: u32?,
+        /// Start line on new side, when known.
+        new_start: u32?,
+        /// End line on new side, when known.
+        new_end: u32?,
+        /// Old line for single-line anchors, when known.
+        old_line: u32?,
+        /// New line for single-line anchors, when known.
+        new_line: u32?,
+        /// Anchor line kind.
+        line_kind: review-line-kind,
+        /// Whether this anchor points at a file surface line rather than a diff row.
+        @default is_file_anchor: bool,
+        /// Surface id for normalized mixed-surface anchors.
+        surface_id: string?,
+        /// Source id for normalized mixed-surface anchors.
+        source_id: string?,
+        /// Commit the anchored source's head resolved to when the anchor was created, when the head
+        /// was a commit. An anchor whose head differs from the source's current head may point at
+        /// moved lines, so the review shows it as outdated rather than re-attaching it.
+        /// Omitted when absent, so anchors without it serialize (and hash) exactly as before.
+        head_oid: string?,
+        /// Blob of the anchored file side when the anchor was created: the new
+        /// side, or the old side for anchors ending on a removed line, when that side is a blob
+        /// object (working-tree content records none). A line anchor stays exact while the side's
+        /// current blob is the same; the review shows it as outdated once the file's content changed.
+        /// Omitted when absent, so anchors without it serialize (and hash) exactly as before.
+        blob_oid: string?,
+        /// The pull request thread a draft replies to (`provider/repository#number`, a `\u{1}`, and
+        /// the provider's thread id): the draft is held for the next review of that pull request
+        /// instead of starting a thread. Omitted when absent, so other anchors hash as before.
+        reply_to: string?,
+    }
+
+    /// Review thread anchor scope.
+    enum review-anchor-kind {
+        /// Thread applies to the entire review.
+        review,
+        /// Thread applies to a whole file.
+        file,
+        /// Thread applies to a rendered line or range.
+        @default range,
+    }
+
+    /// Identity of one reviewable group, independent of position or label.
+    @tag("kind")
+    variant review-group-key {
+        /// An ordinary source, addressed by its existing id.
+        standalone {
+            /// Canonical workspace source id.
+            source_id: string,
+        },
+        /// One member of a series.
+        member {
+            /// Canonical workspace source id.
+            source_id: string,
+            /// Stable member identity (the full object id for a commit).
+            member: string,
+        },
+        /// The exact aggregate for a series.
+        combined {
+            /// Canonical workspace source id.
+            source_id: string,
+        },
+    }
+
+    /// Normalized reviewable surface produced by workspace sources.
+    record review-surface {
+        /// Stable surface id.
+        id: string,
+        /// Source id that produced this surface.
+        source_id: string,
+        /// Repository-relative path.
+        path: string,
+        /// Surface kind.
+        kind: review-surface-kind,
+        /// Materialized review file, when this is a diff surface.
+        file: review-file?,
+    }
+
+    /// Normalized review surface kind.
+    enum review-surface-kind {
+        /// Diff surface.
+        diff,
+        /// Full-file surface.
+        file,
+    }
+
+    /// Parsed review file.
+    record review-file {
+        /// Old path for deleted/renamed files.
+        old_path: string?,
+        /// New path for added/modified/renamed files.
+        new_path: string?,
+        /// File status.
+        status: review-file-status,
+        /// Added lines.
+        additions: u32,
+        /// Removed lines.
+        deletions: u32,
+        /// Parsed hunks.
+        hunks: list<review-hunk>,
+        /// Whether Git reported a binary patch.
+        is_binary: bool,
+    }
+
+    /// File status in a review.
+    enum review-file-status {
+        /// Modified file.
+        modified,
+        /// Added file.
+        added,
+        /// Deleted file.
+        deleted,
+        /// Renamed file.
+        renamed,
+        /// Copied file.
+        copied,
+        /// Unknown or unsupported status.
+        unknown,
+    }
+
+    /// Unified diff hunk.
+    record review-hunk {
+        /// Old start line.
+        old_start: u32,
+        /// Old line count.
+        old_count: u32,
+        /// New start line.
+        new_start: u32,
+        /// New line count.
+        new_count: u32,
+        /// Optional hunk heading.
+        heading: string?,
+        /// Diff lines in this hunk.
+        lines: list<review-line>,
+    }
+
+    /// A line in a unified diff hunk.
+    record review-line {
+        /// Line kind.
+        kind: review-line-kind,
+        /// Old file line number, when present.
+        old_line: u32?,
+        /// New file line number, when present.
+        new_line: u32?,
+        /// Line content without the leading unified diff marker.
+        content: string,
+    }
+
+    /// Compact file summary for review context.
+    record review-file-summary {
+        /// Display path.
+        path: string,
+        /// File status.
+        status: review-file-status,
+        /// Added lines.
+        additions: u32,
+        /// Removed lines.
+        deletions: u32,
+        /// Hunk count.
+        hunks: u64,
+        /// Whether Git reported a binary patch.
+        is_binary: bool,
+    }
+
+    /// A pull request of a review-source provider, as a publish or import target.
+    record review-pull-request-target {
+        /// Review-source provider id (see `ReviewSourceProviderManifest::id`).
+        provider: string,
+        /// Provider repository identifier.
+        repository: string,
+        /// Pull request number.
+        number: u64,
+    }
+
+    /// Supported local Git review target.
+    @tag("kind")
+    variant review-target {
+        /// Review unstaged working-tree changes.
+        working_tree_unstaged,
+        /// Review staged index changes.
+        index_staged,
+        /// Review both staged and unstaged changes.
+        working_tree_and_index,
+        /// Review the last commit.
+        last_commit,
+        /// Review an explicit commit range.
+        commit_range {
+            /// Base revision.
+            base: string,
+            /// Head revision.
+            head: string,
+            /// Whether to use merge-base `...` semantics.
+            @default merge_base: bool,
+        },
+        /// Review a branch comparison.
+        branch_compare {
+            /// Base branch.
+            base_branch: string,
+            /// Head branch.
+            head_branch: string,
+            /// Whether to use merge-base `...` semantics.
+            @default(true) merge_base: bool,
+        },
+        /// Review the repository as browsable read-only files.
+        repository,
+    }
+
+    /// Request payload for built-in publish operations.
+    record publish-review-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review workspace, when publishing a durable mixed-source workspace.
+        workspace: review-workspace?,
+        /// Review thread anchors excluded by the reviewer from this publish.
+        @default excluded_thread_anchors: list<draft-anchor>,
+        /// Publisher id.
+        publisher_id: string,
+        /// Publisher options.
+        @default options: json,
+    }
+
+    /// Durable review workspace assembled from one or more review sources.
+    record review-workspace {
+        /// Stable workspace id.
+        id: string,
+        /// Human-readable review title.
+        title: string,
+        /// Repository path for the workspace.
+        repo_root: string,
+        /// Sources intentionally included in the review.
+        sources: list<review-source>,
+        /// Created timestamp in milliseconds since Unix epoch, when known.
+        created_at_ms: u64?,
+        /// Updated timestamp in milliseconds since Unix epoch, when known.
+        updated_at_ms: u64?,
+        /// Review file display paths marked viewed.
+        @default viewed_files: list<string>,
+        /// Archived timestamp in milliseconds since Unix epoch, when archived.
+        archived_at_ms: u64?,
+        /// Identity-pinned viewed marks. `viewed_files` stays the authoritative set
+        /// of viewed paths for compatibility; a viewed path without a mark here is a legacy mark of
+        /// unknown identity.
+        @default viewed_marks: list<viewed-mark>,
+        /// Viewed marks scoped by [`ReviewGroupKey::selector`], using canonical paths within each
+        /// group. A mark's presence records viewed membership even if its identities are unknown.
+        /// These marks do not populate the legacy workspace-wide `viewed_files` set.
+        @default group_viewed_marks: map<string, list<viewed-mark>>,
+        /// Threads marked viewed, each pinned to the comments it had then: a comment from someone
+        /// else after that makes the thread unviewed again.
+        @default viewed_threads: list<thread-view-mark>,
+        /// Last resolved revisions per source id, recorded when a review pass completes.
+        @default reviewed_revisions: map<string, reviewed-revision>,
+        /// Review screen presentation state. It is disposable: an unreadable value is dropped
+        /// rather than failing the workspace. It is persisted under the key `presentation_v2`.
+        presentation: review-presentation-state?,
+        /// The stacks the review's stack sources last opened with, so reopening shows them at once
+        /// and confirms them afterwards. Disposable like presentation state: never what a source
+        /// pins.
+        @default stack_snapshots: list<review-stack-snapshot>,
+    }
+
+    /// Revisions a source resolved to when it was last reviewed.
+    record reviewed-revision {
+        /// Base commit id, when the base side was a commit.
+        reviewed_base_oid: string?,
+        /// Head commit id, when the head side was a commit.
+        reviewed_head_oid: string?,
+        /// When the revisions were recorded, in milliseconds since the Unix epoch.
+        recorded_at_ms: u64?,
+    }
+
+    /// Review screen presentation state persisted per workspace (scroll, panels, folds).
+    record review-presentation-state {
+        /// Presentation schema version.
+        schema_version: u16,
+        /// Scroll position by item identity.
+        scroll_anchor: review-scroll-anchor?,
+        /// Layout chosen in the review; `None` follows configuration.
+        layout_mode: review-layout-mode?,
+        /// Panel visibility and sizes.
+        @default panels: review-panel-state,
+        /// Revealed context per file.
+        @default expansions: list<review-file-expansion>,
+        /// Last position in each stack layer of a step-through review, by workspace source id.
+        @default layer_positions: map<string, review-item-key>,
+        /// Grouping choices by series id. Legacy stack preferences apply when absent.
+        @default series_views: map<string, review-series-presentation>,
+        /// Thread ids folded by hand, from before folds recorded their comment count (read as
+        /// [`Self::thread_folds`] without a count).
+        @default collapsed_threads: list<string>,
+        /// Threads folded or opened by hand.
+        @default thread_folds: map<string, thread-fold-mark>,
+        /// Cards (thread ids, and AI answers as `ai:` and the exchange id) shown under their line
+        /// while threads sit behind the comment gutter; the others stand behind their line's marker.
+        @default shown_threads: list<string>,
+        /// Resolved threads are hidden from the document.
+        @default hide_resolved_threads: bool,
+        /// Viewed files are hidden from the file panel.
+        @default hide_viewed_files: bool,
+        /// The file panel lists files flat (`Some(true)`) or as a tree (`Some(false)`); unset
+        /// follows the configured default.
+        flat_files: bool?,
+        /// A step-through stack review shows every layer in one document instead of one layer at a
+        /// time.
+        @default all_stack_layers: bool,
+        /// How a stack review shows its stack; unset reads [`Self::all_stack_layers`] (saved before
+        /// the whole stack could be switched to).
+        stack_view: review-stack-view?,
+        /// The newest conversation activity seen on each pull request (by
+        /// `provider/repository#number`), in milliseconds since the Unix epoch: what arrived after
+        /// it is new.
+        @default conversation_seen: map<string, u64>,
+        /// Files folded to their header by hand, by `source id`, a `\u{1}`, and the path.
+        @default collapsed_files: list<string>,
+        /// Viewed files opened by hand (they would fold by themselves), keyed as `collapsed_files`.
+        @default opened_files: list<string>,
+        /// One-time notices the user dismissed (such as the over-the-layer-limit warning), by tag:
+        /// they are not shown again unless configured to.
+        @default dismissed_notices: list<string>,
+        /// How pull request layers are compared with earlier versions.
+        @default compare: review-compare-choice,
+        /// Whole working-tree files mark their uncommitted changes (`Some(true)`) or not; unset
+        /// follows the configured default.
+        uncommitted_marks: bool?,
+        /// Folder, glob, and repository sources list ignored files (`Some(true)`) or not; unset
+        /// follows the configured default.
+        show_ignored: bool?,
+    }
+
+    /// Scroll position by item identity.
+    record review-scroll-anchor {
+        /// Item at the top of the viewport.
+        item: review-item-key,
+        /// Rows of that item scrolled above the viewport top.
+        @default row_offset: u32,
+    }
+
+    /// Stable identity of one review document item.
+    @tag("kind")
+    variant review-item-key {
+        /// Header of one source.
+        source_header {
+            /// Workspace source id.
+            source_id: string,
+        },
+        /// Header of one file.
+        file_header {
+            /// Workspace source id.
+            source_id: string,
+            /// File display path.
+            path: string,
+            /// Part index for sources that resolve to several parts (see `ResolvedSourcePart`).
+            part: u32?,
+        },
+        /// Header of one hunk, identified by its new-side start line.
+        hunk_header {
+            /// Workspace source id.
+            source_id: string,
+            /// File display path.
+            path: string,
+            /// New-side start line.
+            new_start: u32,
+            /// Part index for sources that resolve to several parts (see `ResolvedSourcePart`).
+            part: u32?,
+        },
+        /// One diff or context line.
+        line {
+            /// Workspace source id.
+            source_id: string,
+            /// File display path.
+            path: string,
+            /// Side the line number refers to.
+            side: review-line-side,
+            /// Line number on that side.
+            line: u32,
+            /// Part index for sources that resolve to several parts (see `ResolvedSourcePart`).
+            part: u32?,
+        },
+        /// A thread.
+        thread {
+            /// Thread id.
+            thread_id: string,
+        },
+    }
+
+    /// Side of a diff line.
+    enum review-line-side {
+        /// Old side.
+        old,
+        /// New side.
+        new,
+    }
+
+    /// Position of one part of a source that resolves to several revision pairs.
+    record resolved-source-part {
+        /// Zero-based part index in source order.
+        index: u32,
+        /// Total parts of this source.
+        count: u32,
+        /// Human-readable part label, such as a short commit id and subject.
+        label: string,
+    }
+
+    /// Panel visibility and sizes.
+    ///
+    /// Sizes chosen by resizing are shares of the review body (parts of [`PANEL_SHARE_SCALE`]), so
+    /// panels keep their proportions when the terminal is resized. Since schema version 2 they and
+    /// the minimized panels are kept in `layout`, a snapshot of the review body's panel
+    /// layout; the per-place `*_share` fields and `*_minimized` flags are schema 1's, read when
+    /// there is no snapshot. State saved before sizes were proportional carries cell counts instead
+    /// (`file_panel_width`, `threads_panel_size`); the review converts them to shares at the body
+    /// size it first lays them out at.
+    record review-panel-state {
+        /// Whether the file panel is visible.
+        @default file_panel_visible: bool?,
+        /// File panel width in columns, from state saved before sizes were proportional.
+        @default file_panel_width: u16?,
+        /// Whether the threads panel is visible.
+        @default threads_panel_visible: bool?,
+        /// Threads panel size in rows or columns (depending on its placement), from state saved
+        /// before sizes were proportional.
+        @default threads_panel_size: u16?,
+        /// File panel width as a share of the body width.
+        @default file_panel_share: u16?,
+        /// Threads panel width, beside the document, as a share of the body width.
+        @default threads_right_share: u16?,
+        /// Threads panel height, under the document, as a share of the body height.
+        @default threads_bottom_share: u16?,
+        /// Whether the guide panel is visible.
+        @default guide_panel_visible: bool?,
+        /// Guide panel width, beside the document, as a share of the body width.
+        @default guide_right_share: u16?,
+        /// Guide panel height, under the document, as a share of the body height.
+        @default guide_bottom_share: u16?,
+        /// The guide panel's outline height, beside the document, as a share of the rows the
+        /// outline and the current section share.
+        @default guide_outline_share: u16?,
+        /// Whether the file panel is minimized to its title row (or a strip, side by side).
+        @default file_panel_minimized: bool?,
+        /// Whether the review document is minimized to its title row (or a strip, side by side).
+        @default review_panel_minimized: bool?,
+        /// Whether the threads panel is minimized to its title row (or a strip, side by side).
+        @default threads_panel_minimized: bool?,
+        /// Whether the guide panel is minimized to its title row (or a strip, side by side).
+        @default guide_panel_minimized: bool?,
+        /// The review assistant's width beside the document, of the body width (parts of
+        /// [`PANEL_SHARE_SCALE`]), when its size is kept per review.
+        @default assistant_right_share: u16?,
+        /// The review assistant's height under the document, of the body height (parts of
+        /// [`PANEL_SHARE_SCALE`]), when its size is kept per review.
+        @default assistant_bottom_share: u16?,
+        /// The review body's panel layout (schema 2): every place a panel can take with its size
+        /// (a share of the body once the user sized it), and the minimized panels. Its shape is the
+        /// review UI's; other readers keep it as it is.
+        @default layout: json?,
+    }
+
+    /// Saved choice for a series. No entry means the source's initial view applies.
+    record review-series-presentation {
+        /// The chosen grouping.
+        view: review-series-view,
+        /// Stable member identity to restore when returning to one-member view.
+        last_member: string?,
+    }
+
+    /// Which groups of a series to display, independently of the comparison baseline.
+    enum review-series-view {
+        /// Only the selected member.
+        one_member,
+        /// Each member as its own diff.
+        all_members,
+        /// One aggregate diff.
+        combined,
+    }
+
+    /// Revealed context of one file.
+    record review-file-expansion {
+        /// Workspace source id.
+        source_id: string,
+        /// File display path.
+        path: string,
+        /// Part index for sources that resolve to several parts (see `ResolvedSourcePart`).
+        part: u32?,
+        /// Revealed new-side line intervals.
+        revealed_new_lines: list<review-line-interval>,
+    }
+
+    /// Inclusive line range in one file.
+    record review-line-interval {
+        /// First line (1-based, inclusive).
+        start: u32,
+        /// Last line (1-based, inclusive).
+        end: u32,
+    }
+
+    /// How a review compares its pull request layers, kept in its presentation state.
+    record review-compare-choice {
+        /// What layers are compared with; `None` follows configuration.
+        @default baseline: review-compare-baseline?,
+        /// Only pull requests with real changes since the baseline are shown.
+        @default only_changed: bool,
+        /// The baseline was chosen as a time this long before now (`1 hour ago`, `yesterday`):
+        /// a reopened review compares with that long before it reopens, and names the choice so.
+        @default ago_ms: u64?,
+    }
+
+    /// What a review compares its pull request layers with (kept in the workspace's presentation
+    /// state, so a reopened review compares the same way; [`Self::LastLooked`] resolves again on
+    /// every open).
+    @tag("kind")
+    variant review-compare-baseline {
+        /// Each layer's version the reviewer last looked at.
+        @default last_looked,
+        /// Each layer's version before the stack's latest push.
+        previous_push,
+        /// Each layer's version at `from_ms` against its version at `to_ms` (`None`: now).
+        between {
+            /// From the versions current then, in milliseconds since the Unix epoch.
+            from_ms: u64,
+            /// To the versions current then; `None` for the current versions.
+            to_ms: u64?,
+        },
+        /// No comparison: the full change.
+        off,
+    }
+
+    /// Diff layout mode.
+    enum review-layout-mode {
+        /// Side-by-side when wide enough, otherwise unified.
+        @default auto,
+        /// Unified diff.
+        unified,
+        /// Side-by-side diff.
+        side_by_side,
+    }
+
+    /// A thread folded or opened by hand, and how many comments it had then.
+    record thread-fold-mark {
+        /// Folded (else opened).
+        folded: bool,
+        /// Comments it had; `None` for a fold kept from before this was recorded.
+        comments: u64?,
+    }
+
+    /// How a stack review shows its stack.
+    enum review-stack-view {
+        /// One pull request at a time.
+        @default one_layer,
+        /// Every pull request in one document.
+        all_layers,
+        /// The whole stack as one diff, labeled by layer.
+        whole,
+    }
+
+    /// A file marked viewed at a specific identity.
+    ///
+    /// Matching rule, in order:
+    ///
+    /// * A mark of unknown identity (a migrated path-only mark, or working-tree content marked
+    /// before its patch id was known; see [`ViewedMark::has_identity`]) matches by path until the
+    /// file's identity is first known; the client then re-records it.
+    /// * Same path and the same old and new blob identities: viewed. Index entries carry blob ids,
+    /// so this needs no hunks.
+    /// * Different blob identities but an equal `patch_id`: still viewed (the patch survived a
+    /// rebase or unrelated commits). Patch ids are compared once hunks are loaded.
+    /// * Otherwise: unviewed.
+    record viewed-mark {
+        /// Display path of the file.
+        path: string,
+        /// Old-side blob identity when marked: an object id, [`VIEWED_ABSENT_SIDE`], or `None` when
+        /// unknown (legacy mark or working-tree content).
+        old_oid: string?,
+        /// New-side blob identity when marked; same encoding as `old_oid`.
+        new_oid: string?,
+        /// Patch identity when marked, when hunks were loaded.
+        patch_id: string?,
+    }
+
+    /// One source of reviewable content in a workspace.
+    record review-source {
+        /// Stable source id within the workspace.
+        id: string,
+        /// Source kind.
+        kind: review-source-kind,
+        /// Human-readable source label.
+        label: string,
+        /// Whether this source is included in the review output.
+        included: bool,
+    }
+
+    /// Supported source kinds for building a review workspace.
+    ///
+    /// A persisted kind this version does not recognize deserializes as
+    /// [`ReviewSourceKind::Unsupported`] and serializes back unchanged, so newer workspaces survive a
+    /// round trip through older code.
+    @tag("kind")
+    variant review-source-kind {
+        /// Unstaged working-tree changes.
+        working_tree_unstaged,
+        /// Staged index changes.
+        index_staged,
+        /// Staged and unstaged working-tree changes together.
+        working_tree_and_index,
+        /// Last commit reachable from `HEAD`.
+        last_commit,
+        /// Specific commit.
+        commit {
+            /// Commit revision.
+            rev: string,
+        },
+        /// Explicit commit range.
+        commit_range {
+            /// Base revision.
+            base: string,
+            /// Head revision.
+            head: string,
+            /// Whether to use merge-base semantics.
+            @default merge_base: bool,
+        },
+        /// Branch comparison.
+        branch_compare {
+            /// Base branch.
+            base_branch: string,
+            /// Head branch.
+            head_branch: string,
+            /// Whether to use merge-base semantics.
+            @default(true) merge_base: bool,
+        },
+        /// Specific repository file.
+        file {
+            /// Repository-relative file path.
+            path: string,
+        },
+        /// Specific repository file range.
+        file_range {
+            /// Repository-relative file path.
+            path: string,
+            /// Start line.
+            start: u32,
+            /// End line.
+            end: u32,
+        },
+        /// Full repository browser context.
+        repository,
+        /// Non-contiguous selection of commits, each reviewed against its first parent.
+        commits {
+            /// Commit revisions in selection order.
+            revs: list<string>,
+        },
+        /// One pull request from a review-source provider.
+        pull_request {
+            /// Review-source provider id.
+            provider: string,
+            /// Provider repository identifier, such as `owner/name`.
+            repository: string,
+            /// Pull request number.
+            number: u64,
+        },
+        /// One layer of a stack: a pull request against its parent layer.
+        stack_layer {
+            /// Review-source provider id.
+            provider: string,
+            /// Provider repository identifier.
+            repository: string,
+            /// Pull request number of the layer.
+            number: u64,
+        },
+        /// A whole stack from trunk to its top pull request.
+        stack {
+            /// Review-source provider id.
+            provider: string,
+            /// Provider repository identifier.
+            repository: string,
+            /// Pull request number of the top layer.
+            top: u64,
+        },
+        /// The current branch against its base (merge-base semantics).
+        current_branch {
+            /// Base revision; `None` auto-detects the upstream, else the default branch.
+            base: string?,
+        },
+        /// Uncommitted changes limited to some directories or files.
+        ///
+        /// A kind of its own rather than paths on the working-tree kinds, so a version that does not
+        /// know it preserves it as [`ReviewSourceKind::Unsupported`] instead of reviewing every
+        /// uncommitted change.
+        working_tree_paths {
+            /// Repository-relative directories or files (at least one).
+            paths: list<string>,
+            /// Whether staged changes are included.
+            @default(true) staged: bool,
+            /// Whether unstaged changes are included.
+            @default(true) unstaged: bool,
+        },
+        /// Files, folders, and globs as they are now, in one source.
+        ///
+        /// A kind of its own so a version that does not know it preserves it as
+        /// [`ReviewSourceKind::Unsupported`] instead of reviewing something else. A repository
+        /// limited to some folders is a set of [`PathSelector::Folder`] selectors.
+        file_set {
+            /// What is reviewed (at least one).
+            include: list<path-selector>,
+            /// Files and folders left out of the folders and globs of `include`.
+            @default exclude: list<path-selector>,
+        },
+        /// A kind this version does not recognize, preserved verbatim.
+        unsupported {
+            /// The unrecognized `kind` tag.
+            unknown_kind: string,
+            /// The original serialized value.
+            raw: json,
+        },
+    }
+
+    /// What a files review selects: a file, lines of a file, a folder, or a glob.
+    @tag("kind")
+    variant path-selector {
+        /// One file (`path`).
+        file {
+            /// Repository-relative file path.
+            path: string,
+        },
+        /// Lines `start..=end` of one file (`path:START-END`).
+        file_range {
+            /// Repository-relative file path.
+            path: string,
+            /// First line (1-based).
+            start: u32,
+            /// Last line (inclusive).
+            end: u32,
+        },
+        /// Every file under a folder, listed when the review resolves (`folder/`).
+        folder {
+            /// Repository-relative folder path, without a trailing `/`.
+            path: string,
+        },
+        /// Every file matching a git glob, listed when the review resolves (`src/**/*.rs`).
+        glob {
+            /// The glob, relative to the repository root.
+            pattern: string,
+        },
+    }
+
+    /// A stack as its provider last resolved or confirmed it, saved with a review.
+    record review-stack-snapshot {
+        /// Provider id.
+        provider: string,
+        /// Provider repository.
+        repository: string,
+        /// The stack.
+        stack: review-stack,
+        /// When its provider resolved or confirmed it, in milliseconds since the Unix epoch.
+        confirmed_at_ms: u64,
+    }
+
+    /// A linear chain of pull requests where each pull request's base branch is the head branch of
+    /// the one below it.
+    record review-stack {
+        /// Branch the bottom layer targets: the default branch for a complete stack.
+        trunk: string,
+        /// Whether `trunk` is the repository's default branch. `false` means the stack is missing a
+        /// layer (for example a closed pull request) or targets another long-lived branch.
+        rooted_at_default_branch: bool,
+        /// Layers from the trunk to the top.
+        layers: list<review-stack-layer>,
+        /// The pull request the stack was resolved for.
+        requested: u64,
+        /// Open pull requests that branch off a layer of the chain without being part of it.
+        @default siblings: list<review-stack-sibling>,
+        /// Human-readable notes: missing layers, guarded cycles, ambiguous branches.
+        @default warnings: list<string>,
+    }
+
+    /// An open pull request that shares a parent layer with the chain but is not part of it.
+    record review-stack-sibling {
+        /// Pull request number of the shared parent layer.
+        parent: u64,
+        /// The sibling pull request.
+        pull: pull-request-summary,
+    }
+
+    /// A pull request as a review source.
+    record pull-request-summary {
+        /// Number within the repository.
+        number: u64,
+        /// Title.
+        title: string,
+        /// Author login, when known.
+        author: string?,
+        /// Branch the changes go into.
+        base_branch: string,
+        /// Branch the changes come from.
+        head_branch: string,
+        /// Commit the head branch points at, as the provider last saw it.
+        head_oid: string,
+        /// Commit the base branch points at, when the provider reports it.
+        base_oid: string?,
+        /// Whether a review is requested from the current user.
+        @default review_requested_from_me: bool,
+        /// Whether the pull request is a draft.
+        @default draft: bool,
+        /// Last update time (RFC 3339), when known.
+        updated: string?,
+        /// Web page, when the provider has one.
+        url: string?,
+    }
+
+    /// One layer of a stack.
+    record review-stack-layer {
+        /// The layer's pull request.
+        pull: pull-request-summary,
+        /// Pull request number of the layer below; `None` for the bottom layer, which targets the
+        /// trunk.
+        parent: u64?,
+    }
+
+    /// A thread marked viewed: what it had when it was marked.
+    record thread-view-mark {
+        /// The review's thread id.
+        thread_id: string,
+        /// The comments it had (their ids).
+        comment_ids: list<string>,
+        /// When it was marked, in milliseconds since the Unix epoch.
+        viewed_at_ms: u64,
+    }
+
+    /// Response payload for `review.thread.get`.
+    record review-thread-response {
+        /// Requested thread, if found.
+        thread: review-thread?,
+        /// Selected diff lines for the thread.
+        selected_lines: list<string>,
+        /// Full hunk context for the thread.
+        hunk_context: list<string>,
+    }
+
+    /// A review thread with its draft comments.
+    record review-thread {
+        /// Thread id.
+        thread_id: string,
+        /// Thread anchor.
+        anchor: draft-anchor,
+        /// Linked Bcode session id, when present.
+        session_id: string?,
+        /// Resolution timestamp in milliseconds since Unix epoch, when resolved.
+        resolved_at_ms: u64?,
+        /// Draft comments in the thread.
+        comments: list<draft-comment>,
+    }
+
+    /// Request payload for `review.thread.get`.
+    record get-review-thread-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped drafts.
+        scope: review-scope?,
+        /// Thread id to fetch, if known.
+        thread_id: string?,
+        /// Thread anchor to fetch, if thread id is not known.
+        anchor: draft-anchor?,
+    }
+
+    /// Stable review scope used for draft persistence and publishing.
+    @tag("kind")
+    variant review-scope {
+        /// Legacy target-scoped review.
+        target {
+            /// Review target.
+            target: review-target,
+        },
+        /// Durable workspace-scoped review.
+        workspace {
+            /// Workspace id.
+            workspace_id: string,
+            /// Fallback target for provider operations.
+            target: review-target,
+        },
+    }
+
+    /// Response payload for `review.comments.list`.
+    record review-comments-response {
+        /// Draft threads in review order.
+        threads: list<review-thread>,
+    }
+
+    /// Response payload for `review.context.get`.
+    record review-context-response {
+        /// Human-readable target label.
+        title: string,
+        /// Repository root resolved by Git.
+        repo_root: string,
+        /// Review target.
+        target: review-target,
+        /// Files in review order.
+        files: list<review-file-summary>,
+        /// Total added lines.
+        additions: u32,
+        /// Total removed lines.
+        deletions: u32,
+        /// Total draft comments.
+        draft_count: u64,
+        /// Total draft threads.
+        thread_count: u64,
+    }
+
+    /// Request payload for review context operations scoped to a target.
+    record review-context-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+    }
+
+    /// Response payload for publish submit.
+    record publish-review-response {
+        /// Publisher id.
+        publisher_id: string,
+        /// Whether submission happened.
+        submitted: bool,
+        /// Output location, when available.
+        output: string?,
+        /// Human-readable result message.
+        message: string,
+    }
+
+    /// Response payload for publish preview.
+    record publish-review-preview-response {
+        /// Publisher id.
+        publisher_id: string,
+        /// Preview content.
+        preview: string,
+    }
+
+    /// Request payload for `publish-bundle-preview` and `publish-bundle-submit`:
+    /// publish a bundle the client built with a built-in publisher.
+    record publish-bundle-request {
+        /// Built-in publisher id.
+        publisher_id: string,
+        /// The bundle.
+        bundle: review-bundle,
+        /// Publisher options.
+        @default options: json,
+    }
+
+    /// Response payload for publisher list.
+    record list-review-publishers-response {
+        /// Available publishers.
+        publishers: list<review-publisher-manifest>,
+    }
+
+    /// Review publisher manifest.
+    record review-publisher-manifest {
+        /// Publisher id.
+        id: string,
+        /// Human-readable label.
+        label: string,
+        /// Human-readable description.
+        description: string,
+        /// Publisher capabilities.
+        capabilities: review-publisher-capabilities,
+        /// JSON-schema-like option description.
+        options_schema: json,
+        /// Optional external plugin route.
+        route: review-publisher-route?,
+        /// Review-source provider whose pull requests this publisher publishes to. A client
+        /// publishing pull-request or stack sources of that provider sends one bundle per pull
+        /// request, with [`ReviewBundle::pull_request`] set.
+        pull_request_provider: string?,
+    }
+
+    /// External publisher route metadata.
+    record review-publisher-route {
+        /// Plugin id for external publisher.
+        plugin_id: string,
+        /// Service interface id.
+        interface_id: string,
+    }
+
+    /// Review publisher capabilities.
+    record review-publisher-capabilities {
+        /// Whether preview is supported.
+        preview: bool,
+        /// Whether submit is supported.
+        submit: bool,
+        /// Whether existing output can be updated.
+        update_existing: bool,
+        /// Whether threaded comments are supported.
+        supports_threads: bool,
+        /// Whether range anchors are supported.
+        supports_ranges: bool,
+        /// Whether inline comments are supported.
+        supports_inline_comments: bool,
+        /// Whether a summary comment is supported.
+        supports_summary_comment: bool,
+    }
+
+    /// Response payload for `review.diff.get`.
+    record review-diff-response {
+        /// Matching file diffs.
+        files: list<review-file-diff>,
+    }
+
+    /// File diff context.
+    record review-file-diff {
+        /// File path.
+        path: string,
+        /// File status.
+        status: review-file-status,
+        /// Rendered diff lines.
+        lines: list<string>,
+    }
+
+    /// Request payload for `review.diff.get`.
+    record get-review-diff-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// File path to fetch, or all files when absent.
+        file_path: string?,
+    }
+
+    /// Response payload for repository file browsing.
+    record repository-file-response {
+        /// Repository-relative file path.
+        file_path: string,
+        /// UTF-8 file content when available.
+        content: string?,
+        /// File size in bytes.
+        size_bytes: u64,
+        /// File modification timestamp in milliseconds since Unix epoch, when available.
+        mtime_ms: u64?,
+        /// Whether the file appears binary.
+        is_binary: bool,
+        /// Optional unavailable reason.
+        unavailable_reason: string?,
+    }
+
+    /// Request payload for repository file browsing.
+    record repository-file-request {
+        /// Repository path where the file should be read.
+        repo_path: string,
+        /// Repository-relative file path.
+        file_path: string,
+    }
+
+    /// Ephemeral review summary.
+    record review-summary {
+        /// Human-readable target label.
+        title: string,
+        /// Repository root resolved by Git.
+        repo_root: string,
+        /// Parsed review files.
+        files: list<review-file>,
+        /// Total added lines.
+        additions: u32,
+        /// Total removed lines.
+        deletions: u32,
+    }
+
+    /// Request payload for [`create_review`].
+    record create-review-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Local Git target to review.
+        target: review-target,
+    }
+
+    /// Response payload for `conversation-get`.
+    record get-review-conversation-response {
+        /// The saved snapshot; `None` when the app never read the review's pull requests.
+        snapshot: review-conversation-snapshot?,
+    }
+
+    /// A review's pull request threads as the review app last read them.
+    record review-conversation-snapshot {
+        /// Threads, in the review's order.
+        @default threads: list<pull-thread-record>,
+        /// Threads left out past [`MAX_SNAPSHOT_THREADS`].
+        @default omitted: u64,
+        /// When the app read them, in milliseconds since the Unix epoch.
+        @default read_at_ms: u64,
+    }
+
+    /// One pull request thread as the review last read and placed it.
+    record pull-thread-record {
+        /// The id agents use ([`pull_thread_ref`]).
+        id: string,
+        /// Provider id.
+        provider: string,
+        /// Provider display name.
+        provider_label: string,
+        /// Provider repository (`owner/name`).
+        repository: string,
+        /// Pull request number.
+        number: u64,
+        /// Where the review shows it (`path:line`, `path`, or `the review`).
+        location: string,
+        /// How it landed there.
+        placement: thread-placement,
+        /// The thread as the forge reported it (its anchor is where it was written).
+        thread: remote-thread,
+    }
+
+    /// How a pull request thread landed on the review.
+    enum thread-placement {
+        /// On the line the forge places it on, in the same diff the review shows.
+        @default exact,
+        /// Carried from the commit it was written on to where that code is now.
+        moved,
+        /// Its code was rewritten or removed since: on the lines that replaced it, or where it was.
+        near,
+        /// Its code could not be followed: on its file.
+        on_file,
+        /// The layer no longer changes its file: on the layer.
+        on_layer,
+    }
+
+    /// An inline thread.
+    record remote-thread {
+        /// Provider identifier (what replies and resolution name).
+        id: string,
+        /// Where it was written.
+        anchor: remote-anchor,
+        /// Resolved.
+        @default resolved: bool,
+        /// The forge considers its code changed since.
+        @default outdated: bool,
+        /// The viewer may reply.
+        @default can_reply: bool,
+        /// The viewer may resolve or reopen it.
+        @default can_resolve: bool,
+        /// Comments, oldest first.
+        comments: list<remote-comment>,
+    }
+
+    /// One comment: on a thread, or in the conversation.
+    record remote-comment {
+        /// Provider identifier.
+        id: string,
+        /// Author.
+        author: participant,
+        /// Body (markdown).
+        body: string,
+        /// When written, in milliseconds since the Unix epoch.
+        created_at_ms: u64?,
+        /// When last edited.
+        updated_at_ms: u64?,
+        /// Web page.
+        url: string?,
+        /// The review it belongs to, when it was part of one.
+        review_id: string?,
+    }
+
+    /// Someone taking part in a conversation.
+    record participant {
+        /// Login or handle.
+        @default login: string,
+        /// Display name, when it differs from the login.
+        @default name: string?,
+        /// Kind.
+        @default kind: participant-kind,
+        /// Web page.
+        @default url: string?,
+        /// Whether this is the viewer.
+        @default is_viewer: bool,
+    }
+
+    /// What kind of participant.
+    enum participant-kind {
+        /// A person.
+        @default user,
+        /// A group of people.
+        team,
+        /// An automation.
+        bot,
+    }
+
+    /// Where an inline thread was written, in the provider's own terms but neutral fields. The
+    /// review maps it onto its current document; providers do no mapping.
+    record remote-anchor {
+        /// File path (the new path for renames).
+        @default path: string,
+        /// Side of the line.
+        @default side: diff-side,
+        /// The line on the pull request's current diff, when the forge still places it there.
+        @default line: u32?,
+        /// First line of a range on the current diff.
+        @default start_line: u32?,
+        /// Side of the range's first line.
+        @default start_side: diff-side?,
+        /// The line as written.
+        @default original_line: u32?,
+        /// First line of the range as written.
+        @default original_start_line: u32?,
+        /// The head commit the comment was written on.
+        @default original_commit_oid: string?,
+        /// The comment is on the file, not a line.
+        @default file_level: bool,
+        /// The diff the comment was written on, ending at its line, as the forge shows it (kept
+        /// when the thread is outdated). Bounded by the provider; a cut is marked on its first
+        /// line.
+        @default diff_hunk: string?,
+    }
+
+    /// Which side of a diff a line is on.
+    enum diff-side {
+        /// The old side (base).
+        old,
+        /// The new side (head).
+        @default new,
+    }
+
+    /// Request payload for `conversation-get`.
+    record get-review-conversation-request {
+        /// Repository path.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope.
+        scope: review-scope?,
+    }
+
+    /// Response payload for `conversation-save`.
+    record save-review-conversation-response {
+        /// Threads saved.
+        saved: u64,
+    }
+
+    /// Request payload for `conversation-save`.
+    record save-review-conversation-request {
+        /// Repository path.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope.
+        scope: review-scope?,
+        /// The threads (bounded when saved).
+        snapshot: review-conversation-snapshot,
+    }
+
+    /// Response after saving an external import snapshot.
+    record save-external-review-import-response {
+        /// Persisted snapshot.
+        record: external-review-import-record,
+    }
+
+    /// Durable provider-neutral external review import snapshot.
+    record external-review-import-record {
+        /// Durable workspace id.
+        workspace_id: string,
+        /// Importer that produced this snapshot.
+        importer_id: string,
+        /// Imported provider-neutral threads.
+        threads: list<external-review-thread>,
+        /// Non-fatal discovery or mapping warnings.
+        @default warnings: list<string>,
+        /// Snapshot update time in milliseconds since Unix epoch.
+        updated_at_ms: u64,
+    }
+
+    /// A provider-neutral externally hosted review thread.
+    record external-review-thread {
+        /// Stable provider identity for the thread.
+        identity: external-review-identity,
+        /// Current remote state.
+        state: external-review-thread-state,
+        /// Mapping to the current local review.
+        mapping: external-review-anchor-mapping,
+        /// Comments ordered from oldest to newest.
+        comments: list<external-review-comment>,
+    }
+
+    /// Provider-neutral state of an externally hosted review thread.
+    enum external-review-thread-state {
+        /// Thread is active remotely.
+        open,
+        /// Thread was resolved remotely.
+        resolved,
+        /// Provider reports that the thread's diff context is outdated.
+        outdated,
+    }
+
+    /// Provider-neutral identity for an external review object.
+    record external-review-identity {
+        /// Provider id, such as `github`.
+        provider_id: string,
+        /// Provider-owned opaque identifier.
+        external_id: string,
+        /// Browser URL, when supplied by the provider.
+        url: string?,
+    }
+
+    /// Provider-neutral mapping from external diff coordinates to a local anchor.
+    record external-review-anchor-mapping {
+        /// Mapping result.
+        status: external-anchor-mapping-status,
+        /// Local anchor when mapping succeeded.
+        anchor: draft-anchor?,
+        /// Human-readable mapping explanation.
+        message: string?,
+    }
+
+    /// Confidence of mapping an external comment to the current local review.
+    enum external-anchor-mapping-status {
+        /// The provider supplied enough current information for an exact mapping.
+        exact,
+        /// The anchor was mapped heuristically and should be reviewed.
+        approximate,
+        /// The external anchor cannot be mapped to the current local review.
+        unmappable,
+    }
+
+    /// A provider-neutral externally hosted review comment.
+    record external-review-comment {
+        /// Stable provider identity for the comment.
+        identity: external-review-identity,
+        /// Stable provider identity for the author, when available.
+        author: external-review-identity?,
+        /// Author display label.
+        author_label: string?,
+        /// Markdown comment body.
+        body: string,
+        /// Creation timestamp in milliseconds since Unix epoch, when available.
+        created_at_ms: u64?,
+        /// Last update timestamp in milliseconds since Unix epoch, when available.
+        updated_at_ms: u64?,
+    }
+
+    /// Request to atomically replace an external import snapshot.
+    record save-external-review-import-request {
+        /// Repository containing the durable workspace.
+        repo_path: string,
+        /// Durable workspace id.
+        workspace_id: string,
+        /// Read-only importer response to persist.
+        import: external-review-import-response,
+    }
+
+    /// Read-only external review import response.
+    record external-review-import-response {
+        /// Importer that produced this response.
+        importer_id: string,
+        /// Imported provider-neutral threads.
+        threads: list<external-review-thread>,
+        /// Non-fatal discovery or mapping warnings.
+        @default warnings: list<string>,
+    }
+
+    /// Response containing durable external import snapshots.
+    record list-external-review-imports-response {
+        /// Snapshots ordered by importer id.
+        records: list<external-review-import-record>,
+    }
+
+    /// Request to list durable external import snapshots.
+    record list-external-review-imports-request {
+        /// Repository containing the durable workspace.
+        repo_path: string,
+        /// Durable workspace id.
+        workspace_id: string,
+    }
+
+    /// Response payload for recording an external publish result.
+    record save-publish-record-response {
+        /// Saved publish record.
+        record: review-publish-record,
+    }
+
+    /// Publish history metadata for a review workspace.
+    record review-publish-record {
+        /// Publish record id.
+        id: string,
+        /// Workspace id, when the publish was tied to a durable workspace.
+        workspace_id: string?,
+        /// Review bundle id/key that was published.
+        review_id: string,
+        /// Publisher id.
+        publisher_id: string,
+        /// Whether submission happened.
+        submitted: bool,
+        /// Provider-neutral review thread anchors included in this publish.
+        @default published_thread_anchors: list<draft-anchor>,
+        /// Output location, when available.
+        output: string?,
+        /// Human-readable result message.
+        message: string,
+        /// Record creation timestamp.
+        created_at_ms: u64,
+    }
+
+    /// Request payload for recording an external publish result.
+    record save-publish-record-request {
+        /// Review workspace that was published.
+        workspace: review-workspace,
+        /// Review bundle id/key that was published.
+        review_id: string,
+        /// Publisher id.
+        publisher_id: string,
+        /// Whether submission happened.
+        submitted: bool,
+        /// Provider-neutral review thread anchors included in this publish.
+        @default published_thread_anchors: list<draft-anchor>,
+        /// Output location, when available.
+        output: string?,
+        /// Human-readable result message.
+        message: string,
+    }
+
+    /// Response payload for listing publish records.
+    record list-publish-records-response {
+        /// Publish records in creation order.
+        records: list<review-publish-record>,
+    }
+
+    /// Request payload for listing publish records for a workspace.
+    record list-publish-records-request {
+        /// Repository path where the workspace lives.
+        repo_path: string,
+        /// Durable workspace id.
+        workspace_id: string,
+    }
+
+    /// Response payload for `suggestion-delete`.
+    record delete-review-suggestion-response {
+        /// Whether a persisted suggestion was deleted.
+        deleted: bool,
+    }
+
+    /// Request payload for `suggestion-delete`.
+    record delete-review-suggestion-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped suggestions.
+        scope: review-scope?,
+        /// Stable suggestion identity to delete.
+        suggestion_id: string,
+    }
+
+    /// Response payload for `suggestion-save`.
+    record save-review-suggestion-response {
+        /// Persisted suggestion.
+        suggestion: review-suggestion,
+    }
+
+    /// Provider-neutral durable AI-suggested review comment.
+    record review-suggestion {
+        /// Stable suggestion id.
+        suggestion_id: string,
+        /// Review anchor.
+        anchor: draft-anchor,
+        /// Suggested Markdown body.
+        body: string,
+        /// Linked Bcode session id that produced the suggestion.
+        session_id: string?,
+        /// Suggestion lifecycle state.
+        status: review-suggestion-status,
+        /// Optional short rationale or provenance.
+        rationale: string?,
+        /// Creation timestamp in milliseconds since Unix epoch.
+        created_at_ms: u64,
+        /// Last update timestamp in milliseconds since Unix epoch.
+        updated_at_ms: u64,
+    }
+
+    /// Durable AI-suggested review comment lifecycle.
+    enum review-suggestion-status {
+        /// Suggested but not yet accepted or rejected.
+        suggested,
+        /// A refinement request is in progress.
+        refining,
+        /// Accepted into a normal draft comment.
+        accepted,
+        /// Rejected by the reviewer and retained for audit/undo visibility.
+        rejected,
+    }
+
+    /// Request payload for `suggestion-save`.
+    record save-review-suggestion-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped suggestions.
+        scope: review-scope?,
+        /// Suggestion to create or update.
+        suggestion: review-suggestion,
+    }
+
+    /// Response payload for `suggestions-list`.
+    record list-review-suggestions-response {
+        /// Persisted suggestions.
+        suggestions: list<review-suggestion>,
+    }
+
+    /// Request payload for `suggestions-list`.
+    record list-review-suggestions-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped suggestions.
+        scope: review-scope?,
+    }
+
+    /// Response payload for `ai-exchange-delete`.
+    record delete-review-ai-exchange-response {
+        /// Whether a persisted exchange was deleted.
+        deleted: bool,
+    }
+
+    /// Request payload for `ai-exchange-delete`.
+    record delete-review-ai-exchange-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped exchanges.
+        scope: review-scope?,
+        /// Stable exchange identity to delete.
+        exchange_id: string,
+    }
+
+    /// Response payload for `ai-exchange-save`.
+    record save-review-ai-exchange-response {
+        /// Persisted exchange.
+        exchange: review-ai-exchange,
+    }
+
+    /// Provider-neutral durable metadata for a non-publishable review AI exchange.
+    record review-ai-exchange {
+        /// Persisted schema version.
+        schema_version: u16,
+        /// Stable exchange identity.
+        exchange_id: string,
+        /// Review anchor the question was asked about, as it was at ask time.
+        anchor: draft-anchor,
+        /// The review thread the question was asked from, when it was: the id the review knows
+        /// the thread by, which survives pushes and reloads.
+        ///
+        /// * A local draft thread: its thread id (`thread-…`).
+        /// * A pull request thread: `remote:`, its pull request key
+        /// (`provider/repository#number`), a `\u{1}`, and the provider's thread id (the
+        /// `remote:` prefix and `DraftAnchor::reply_to`'s form).
+        /// * An imported thread: `external:<importer>:<external id>`.
+        ///
+        /// While that thread is in the review the exchange is shown with it, wherever the thread
+        /// is placed; otherwise at `anchor`. Omitted when absent, so other exchanges serialize as
+        /// before.
+        thread_id: string?,
+        /// Reviewer-authored question shown in the review conversation.
+        question: string,
+        /// Linked Bcode session id, when established.
+        session_id: string?,
+        /// Durable exchange lifecycle.
+        status: review-ai-exchange-status,
+        /// Normalized failure message for the latest failed attempt.
+        error: string?,
+        /// Creation timestamp in milliseconds since Unix epoch.
+        created_at_ms: u64,
+        /// Last update timestamp in milliseconds since Unix epoch.
+        updated_at_ms: u64,
+    }
+
+    /// Durable lifecycle for one reviewer-authored AI exchange.
+    enum review-ai-exchange-status {
+        /// The question is durable but no linked session has been established yet.
+        pending,
+        /// The exchange is linked to a Bcode session.
+        linked,
+        /// The latest attempt to establish or continue the linked session failed.
+        failed,
+    }
+
+    /// Request payload for `ai-exchange-save`.
+    record save-review-ai-exchange-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped exchanges.
+        scope: review-scope?,
+        /// Exchange to create or update.
+        exchange: review-ai-exchange,
+    }
+
+    /// Response payload for `ai-exchanges-list`.
+    record list-review-ai-exchanges-response {
+        /// Persisted, non-publishable AI exchanges.
+        exchanges: list<review-ai-exchange>,
+    }
+
+    /// Request payload for `ai-exchanges-list`.
+    record list-review-ai-exchanges-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped exchanges.
+        scope: review-scope?,
+    }
+
+    /// Response payload for `thread-classify`.
+    record classify-thread-response {
+        /// Updated thread id.
+        thread_id: string,
+    }
+
+    /// Request payload for `thread-classify`: set the kind and severity of the thread at `anchor`
+    /// (created when it does not exist yet, like `thread.resolve`).
+    record classify-thread-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped threads.
+        scope: review-scope?,
+        /// Thread anchor.
+        anchor: draft-anchor,
+        /// Thread kind.
+        thread_kind: review-thread-kind,
+        /// Thread severity.
+        severity: review-thread-severity,
+    }
+
+    /// Response payload for `thread.resolve`.
+    record resolve-thread-response {
+        /// Updated thread id.
+        thread_id: string,
+        /// Resolution timestamp in milliseconds since Unix epoch, when resolved.
+        resolved_at_ms: u64?,
+    }
+
+    /// Request payload for `thread.resolve`.
+    record resolve-thread-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped threads.
+        scope: review-scope?,
+        /// Thread anchor.
+        anchor: draft-anchor,
+        /// Whether the thread should be resolved.
+        resolved: bool,
+    }
+
+    /// Response payload for `thread.link_session`.
+    record link-thread-session-response {
+        /// Linked thread id.
+        thread_id: string,
+    }
+
+    /// Request payload for `thread.link_session`.
+    record link-thread-session-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target for the thread.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped drafts.
+        scope: review-scope?,
+        /// Thread anchor.
+        anchor: draft-anchor,
+        /// Bcode session id.
+        session_id: string,
+    }
+
+    /// Response payload for `draft.update`.
+    record update-draft-response {
+        /// Whether a persisted draft was updated.
+        updated: bool,
+        /// Updated timestamp in milliseconds since Unix epoch, when updated.
+        updated_at_ms: u64?,
+    }
+
+    /// Request payload for `draft.update`.
+    record update-draft-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped drafts.
+        scope: review-scope?,
+        /// Comment id to update.
+        comment_id: string,
+        /// Markdown body.
+        body: string,
+    }
+
+    /// Response payload for `draft.delete`.
+    record delete-draft-response {
+        /// Whether a persisted draft was deleted.
+        deleted: bool,
+    }
+
+    /// Request payload for `draft.delete`.
+    record delete-draft-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped drafts.
+        scope: review-scope?,
+        /// Comment id to delete.
+        comment_id: string,
+    }
+
+    /// Response payload for `draft.save`.
+    record save-draft-response {
+        /// Saved draft comment.
+        draft: draft-comment,
+    }
+
+    /// Request payload for `draft.save`.
+    record save-draft-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Review target.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped drafts.
+        scope: review-scope?,
+        /// Draft anchor.
+        anchor: draft-anchor,
+        /// Markdown body.
+        body: string,
+    }
+
+    /// Response payload for `draft.list`.
+    record list-drafts-response {
+        /// Draft comments.
+        drafts: list<draft-comment>,
+    }
+
+    /// Request payload for `draft.list`.
+    record list-drafts-request {
+        /// Repository path where Git commands should run.
+        repo_path: string,
+        /// Local Git target whose drafts should be listed.
+        target: review-target,
+        /// Review scope, when using durable workspace-scoped drafts.
+        scope: review-scope?,
+    }
+
+    /// Response payload for `workspace-archive`.
+    record archive-review-workspace-response {
+        /// Whether a workspace was archived.
+        archived: bool,
+    }
+
+    /// Request payload for `workspace-archive`.
+    record archive-review-workspace-request {
+        /// Repository path where the workspace lives.
+        repo_path: string,
+        /// Workspace id.
+        workspace_id: string,
+    }
+
+    /// Response payload for `workspace-update`.
+    record update-review-workspace-response {
+        /// Updated workspace.
+        workspace: review-workspace,
+    }
+
+    /// Request payload for `workspace-update`.
+    record update-review-workspace-request {
+        /// Repository path where the workspace lives.
+        repo_path: string,
+        /// Updated workspace.
+        workspace: review-workspace,
+        /// The workspace as the caller last read or wrote it. With a base, only what the caller
+        /// changed from it is written: every other field (and every other file's and thread's viewed
+        /// state) keeps what the store holds now, and a saved review that no longer exists fails
+        /// with [`REVIEW_WORKSPACE_DELETED`] instead of being written again. Without one the whole
+        /// workspace is written, and created when missing.
+        base: review-workspace?,
+    }
+
+    /// Response payload for `workspace-get`.
+    record get-review-workspace-response {
+        /// Requested workspace, when found.
+        workspace: review-workspace?,
+    }
+
+    /// Request payload for `workspace-get`.
+    record get-review-workspace-request {
+        /// Repository path where the workspace lives.
+        repo_path: string,
+        /// Workspace id.
+        workspace_id: string,
+    }
+
+    /// Response payload for `workspace-create`.
+    record create-review-workspace-response {
+        /// Created review workspace.
+        workspace: review-workspace,
+    }
+
+    /// Request payload for `workspace-create`.
+    record create-review-workspace-request {
+        /// Repository path where the review workspace should be created.
+        repo_path: string,
+        /// Optional workspace title.
+        title: string?,
+        /// Initial workspace sources.
+        @default sources: list<review-source>,
+        /// Initial display settings (such as listing ignored files), when chosen at creation.
+        presentation: review-presentation-state?,
+    }
+
+    /// Response payload for `workspace-list`.
+    record list-review-workspaces-response {
+        /// Matching review workspaces.
+        workspaces: list<review-workspace>,
+        /// Matching review workspaces with picker metadata.
+        @default items: list<review-workspace-list-item>,
+    }
+
+    /// Summary metadata for a review workspace picker row.
+    record review-workspace-list-item {
+        /// Review workspace.
+        workspace: review-workspace,
+        /// Number of draft threads associated with this workspace.
+        @default thread_count: u64,
+        /// Number of draft comments associated with this workspace.
+        @default draft_count: u64,
+        /// Most recent publish record associated with this workspace.
+        last_publish: review-publish-record?,
+    }
+
+    /// Request payload for `workspace-list`.
+    record list-review-workspaces-request {
+        /// Repository path whose review workspaces should be listed.
+        repo_path: string,
+        /// Whether archived workspaces should be included.
+        @default include_archived: bool,
+    }
+
+    /// Response payload for `worktree-marks`.
+    record review-worktree-marks-response {
+        /// One entry per requested path, in request order.
+        @default files: list<review-worktree-file-marks>,
+    }
+
+    /// One file's lines changed since `HEAD`.
+    record review-worktree-file-marks {
+        /// Repository-relative path.
+        @default path: string,
+        /// The file is not tracked: all of it is new, and nothing else is marked.
+        @default untracked: bool,
+        /// The file is not in the working tree.
+        @default missing: bool,
+        /// Lines added or changed since `HEAD`, sorted, disjoint.
+        @default added: list<tuple<u32, u32>>,
+        /// Lines removed since `HEAD`, by position.
+        @default removed: list<removed-since>,
+        /// Changed lines with their text at `HEAD`, sorted by line.
+        @default was: list<tuple<u32, string>>,
+        /// Lines added since `HEAD`.
+        @default additions: u32,
+        /// Lines removed since `HEAD`.
+        @default deletions: u32,
+        /// The file is over [`REVIEW_WORKTREE_MARKS_MAX_BYTES`]; nothing is marked.
+        @default too_large: bool,
+        /// The file is binary and its content changed since `HEAD`: no lines are marked.
+        @default binary: bool,
+        /// The path the file had at `HEAD`, when it was renamed (staged) since.
+        @default renamed_from: string?,
+    }
+
+    /// Lines of the baseline's change that the current change no longer has, shown as a marker at
+    /// the new-side position where they were.
+    record removed-since {
+        /// The marker goes before this new-side line (one past the last line: at the end).
+        before_new_line: u32,
+        /// The removed lines' text.
+        lines: list<string>,
+    }
+
+    /// Request payload for `worktree-marks`.
+    record review-worktree-marks-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Repository-relative file paths (at most [`REVIEW_WORKTREE_MARKS_MAX_PATHS`]).
+        paths: list<string>,
+    }
+
+    /// Response payload for `paths-find`.
+    record review-paths-find-response {
+        /// Matches, best first.
+        matches: list<review-path-match>,
+        /// Matches in all.
+        total: u32,
+        /// The two best matches name different paths and score alike: ask the user which.
+        ambiguous: bool,
+        /// The best match only partly matches what was asked (part of a word, or scattered
+        /// letters, as `auth` in `oauth-client`): confirm it with the user before acting on it.
+        @default weak: bool,
+        /// The path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`].
+        @default truncated: bool,
+    }
+
+    /// One `paths-find` match.
+    record review-path-match {
+        /// Repository-relative path; folders and packages end with `/`.
+        path: string,
+        /// What matched.
+        kind: review-path-match-kind,
+        /// The package name, for a package.
+        package: string?,
+        /// The package manifest, for a package.
+        manifest: string?,
+        /// Files under a folder or package now (1 for a file).
+        files: u32,
+        /// How it matched: "package name", "folder name", "file name", "path".
+        matched: string,
+        /// Score out of 100; higher is better.
+        score: u32,
+    }
+
+    /// What `paths-find` looks for.
+    enum review-path-match-kind {
+        /// A folder, by its name.
+        folder,
+        /// A package (`Cargo.toml`, `package.json`, or `pyproject.toml`), by its name.
+        package,
+        /// A file, by its name.
+        file,
+    }
+
+    /// Request payload for `paths-find`.
+    record review-paths-find-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// What the user called it: "the hello plugin", "bcode-git", "Cargo.toml".
+        query: string,
+        /// What to look for; every kind when empty.
+        @default kinds: list<review-path-match-kind>,
+        /// Also search ignored paths.
+        @default include_ignored: bool,
+        /// Matches returned at most ([`REVIEW_PATHS_FIND_DEFAULT_LIMIT`] when unset).
+        limit: u32?,
+    }
+
+    /// Response payload for `paths-resolve`.
+    record review-paths-resolve-response {
+        /// Per include selector, in request order.
+        include: list<review-selector-count>,
+        /// Per exclude selector, in request order (files of the includes it removes).
+        exclude: list<review-selector-count>,
+        /// Files selected after exclusions.
+        total: u32,
+        /// Of `total`, files changed since `HEAD` (untracked files included).
+        @default changed: u32,
+        /// Counts are lower bounds: the path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`], or
+        /// an ignored folder held more than [`REVIEW_FILES_MAX_FILES_LIMIT`] files.
+        @default truncated: bool,
+    }
+
+    /// What one selector selects now.
+    record review-selector-count {
+        /// The selector.
+        selector: path-selector,
+        /// Files it selects now.
+        files: u32,
+        /// What is wrong with it, such as "no such file or folder".
+        error: string?,
+    }
+
+    /// Request payload for `paths-resolve`.
+    record review-paths-resolve-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Selected files, folders, globs, and ranges.
+        include: list<path-selector>,
+        /// Files and folders left out.
+        @default exclude: list<path-selector>,
+        /// Count ignored files too.
+        @default include_ignored: bool,
+        /// Build the path index again instead of reusing a recent one.
+        @default refresh: bool,
+    }
+
+    /// Response payload for `paths-search`.
+    record review-paths-search-response {
+        /// Matching files and folders, best first (a glob's matches are files, in path order).
+        entries: list<review-path-entry>,
+        /// Matches in all.
+        total_matches: u32,
+        /// The query was a glob.
+        @default glob: bool,
+        /// The path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`].
+        @default truncated: bool,
+    }
+
+    /// One file or folder of the path index.
+    record review-path-entry {
+        /// Base name.
+        name: string,
+        /// Repository-relative path; folders end with `/` (the selector syntax).
+        path: string,
+        /// File or folder.
+        kind: review-path-kind,
+        /// Files under a folder now (1 for a file); `None` for an ignored folder, which is not
+        /// listed.
+        files: u32?,
+        /// Files changed since `HEAD` (a file: 1 when it changed), untracked files included.
+        @default changed: u32,
+        /// Tracked, untracked, or ignored.
+        @default status: review-path-status,
+    }
+
+    /// Whether git tracks, ignores, or neither a path.
+    enum review-path-status {
+        /// In the index.
+        @default tracked,
+        /// Neither tracked nor ignored.
+        untracked,
+        /// Ignored (`.gitignore` and the other exclude sources).
+        ignored,
+    }
+
+    /// Whether a path index entry is a file or a folder.
+    enum review-path-kind {
+        /// A file.
+        file,
+        /// A folder.
+        folder,
+    }
+
+    /// Request payload for `paths-search`.
+    record review-paths-search-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Fuzzy text, or a glob when it has `*`, `?` or `[`.
+        query: string,
+        /// Also search ignored files and folders.
+        @default include_ignored: bool,
+        /// Build the path index again instead of reusing a recent one.
+        @default refresh: bool,
+        /// Matches returned at most; clamped to the search maximum.
+        limit: u32?,
+    }
+
+    /// Response payload for `paths-list`.
+    record review-paths-list-response {
+        /// Children, folders first, then by name.
+        entries: list<review-path-entry>,
+        /// Cursor for the next page.
+        next_cursor: string?,
+        /// Children across all pages.
+        total_entries: u32,
+        /// The path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`]; counts are lower bounds.
+        @default truncated: bool,
+    }
+
+    /// Request payload for `paths-list`.
+    record review-paths-list-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Folder whose children are listed (`""` for the root).
+        @default dir: string,
+        /// Also list ignored files and folders.
+        @default include_ignored: bool,
+        /// Build the path index again instead of reusing a recent one.
+        @default refresh: bool,
+        /// Cursor from the previous page.
+        cursor: string?,
+        /// Page size; clamped to the search maximum.
+        limit: u32?,
+    }
+
+    /// Response payload for `versions-keep`.
+    record review-versions-keep-response {
+        /// Refs written.
+        kept: u64,
+        /// Refs removed.
+        released: u64,
+    }
+
+    /// Request payload for `versions-keep`.
+    record review-versions-keep-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Commits to keep under [`LOOK_REF_NAMESPACE`] (those missing locally are skipped).
+        keep: list<string>,
+        /// Commits to stop keeping.
+        @default release: list<string>,
+    }
+
+    /// Response payload for `compare-marks`.
+    record review-compare-marks-response {
+        /// New-side lines new since the baseline, sorted, disjoint.
+        @default new_lines: list<tuple<u32, u32>>,
+        /// Old-side lines of the current diff removed since the baseline (they were unchanged in
+        /// the baseline's change), sorted, disjoint.
+        @default newly_removed: list<tuple<u32, u32>>,
+        /// Lines of the baseline's own change removed since, by position.
+        @default removed_since: list<removed-since>,
+        /// New-side lines new since the baseline that replaced a line there, with that line's text
+        /// in the baseline, sorted by line: the words that changed can be marked.
+        @default was: list<tuple<u32, string>>,
+        /// The file was too large to mark; nothing is marked.
+        @default too_large: bool,
+    }
+
+    /// Request payload for `compare-marks`: one file of a layer compared from `replay`
+    /// (the baseline's change replayed on `fork`) to `head`.
+    record review-compare-marks-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Where the current change starts (the old side of the current diff).
+        fork_oid: string,
+        /// The baseline's change replayed on `fork_oid` (see [`LayerDelta::replay_oid`]).
+        replay_oid: string,
+        /// The current head (the new side).
+        head_oid: string,
+        /// Path on the new side.
+        path: string,
+        /// Path on the old side, for renames.
+        old_path: string?,
+    }
+
+    /// Response payload for `compare-layers`.
+    record review-compare-layers-response {
+        /// One delta per requested pair, in request order.
+        deltas: list<layer-delta>,
+    }
+
+    /// One layer's comparison: what changed between its two versions.
+    record layer-delta {
+        /// The pair compared.
+        pair: layer-pair,
+        /// What it found.
+        kind: delta-kind,
+        /// The commit the comparison starts from: the baseline's change replayed on the new fork
+        /// point ([`DeltaKind::Changed`], [`DeltaKind::RebasedOnly`]), or the baseline's head
+        /// ([`DeltaKind::WithRebase`]). The "only what changed" view diffs from it to the new head.
+        replay_oid: string?,
+        /// Files that differ from the baseline (every other file of the layer is unchanged), sorted
+        /// by path.
+        @default files: list<delta-file>,
+    }
+
+    /// What a layer's comparison found.
+    enum delta-kind {
+        /// Same head as the baseline.
+        unchanged,
+        /// The baseline's change replayed on the new base is exactly the new version.
+        rebased_only,
+        /// The layer's own change differs; [`LayerDelta::files`] says how.
+        changed,
+        /// No baseline: the whole change is new to the reviewer.
+        new_to_you,
+        /// The rebase could not be taken out (a fork point is unknown or the replay conflicts):
+        /// compared head against head.
+        with_rebase,
+        /// The baseline's commits are not in the local repository.
+        unavailable,
+    }
+
+    /// One file of a layer's delta.
+    record delta-file {
+        /// Path (on the new side, or the old side for a file the current change no longer has).
+        path: string,
+        /// How it changed.
+        since: file-since,
+    }
+
+    /// How one file changed since a baseline.
+    @tag("kind")
+    variant file-since {
+        /// The same since the baseline.
+        unchanged,
+        /// Changed since the baseline, by this many lines.
+        changed {
+            /// Lines added since.
+            added: u32,
+            /// Lines removed since.
+            removed: u32,
+        },
+        /// Not part of the baseline's change; part of the current one.
+        new {
+            /// Lines added since.
+            added: u32,
+            /// Lines removed since.
+            removed: u32,
+        },
+        /// Part of the baseline's change; not part of the current one.
+        dropped,
+        /// Replay conflicted here; show the full PR diff, without since-baseline counts.
+        replay_conflict,
+        /// Not known yet (the layer's comparison is still computing).
+        unknown,
+    }
+
+    /// One layer to compare: from a version (`None`: the reviewer never looked) to another.
+    record layer-pair {
+        /// Pull request number.
+        number: u64,
+        /// The baseline version.
+        from: version-point?,
+        /// The version compared with it.
+        to: version-point,
+    }
+
+    /// One version of a layer, as a comparison names it: its head and where its own change starts.
+    record version-point {
+        /// Head commit.
+        head_oid: string,
+        /// Where the version's own change starts, when known.
+        fork_oid: string?,
+    }
+
+    /// Request payload for `compare-layers`.
+    record review-compare-layers-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Layers to compare (at most [`REVIEW_COMPARE_MAX_LAYERS`]).
+        pairs: list<layer-pair>,
+    }
+
+    /// Response payload for `patch-ids-get`.
+    record review-patch-ids-response {
+        /// Diff fingerprint per requested path that has a textual difference (the same identity
+        /// `file-hunks-get` reports). Paths without a difference, and binary files, are
+        /// absent.
+        @default patch_ids: map<string, string>,
+        /// When the head is the working tree: the object id each requested regular file's working
+        /// copy would have if added (`git hash-object`), so its content can be identified without
+        /// reading hunks. Missing files and symbolic links are absent.
+        @default content_ids: map<string, string>,
+    }
+
+    /// Request payload for `patch-ids-get`.
+    record review-patch-ids-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Base side.
+        base: revision-ref,
+        /// Head side.
+        head: revision-ref,
+        /// Repository-relative paths (at most [`REVIEW_PATCH_IDS_MAX_PATHS`]); a renamed file is
+        /// named by either path.
+        paths: list<string>,
+    }
+
+    /// One side of a review: a concrete commit, the index, or the working tree.
+    @tag("kind")
+    variant revision-ref {
+        /// A commit, by full object id.
+        commit {
+            /// Full commit object id.
+            oid: string,
+        },
+        /// The empty tree: the base side of a root commit or of an unborn branch.
+        empty_tree,
+        /// The repository index (staging area).
+        index,
+        /// The working tree on disk.
+        working_tree,
+    }
+
+    /// Response payload for `revisions-compare`.
+    record review-revisions-compare-response {
+        /// Whether the old commit still exists locally.
+        old_exists: bool,
+        /// Whether the old commit is an ancestor of the new one (a fast-forward update).
+        fast_forward: bool,
+        /// Commits reachable from the new commit but not the old one, capped at
+        /// [`REVIEW_REVISIONS_MAX_AHEAD`]; `None` when the old commit is missing.
+        commits_ahead: u32?,
+    }
+
+    /// Request payload for `revisions-compare`.
+    record review-revisions-compare-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Commit reviewed last time (full object id).
+        old_oid: string,
+        /// Commit the source resolves to now (full object id).
+        new_oid: string,
+    }
+
+    /// Response payload for `repo-state`: what review suggestions are derived from.
+    record review-repo-state-response {
+        /// Checked-out branch, or `None` when `HEAD` is detached.
+        @default branch: string?,
+        /// `HEAD` commit, or `None` on an unborn branch.
+        @default head_oid: string?,
+        /// Base the `CurrentBranch` source detects: the upstream, else `origin/HEAD`, else the first
+        /// existing default-branch candidate other than the current branch.
+        @default base: string?,
+        /// Merge base of `base` and `HEAD`.
+        @default merge_base_oid: string?,
+        /// Commits on `HEAD` that are not on `base`, capped at [`REVIEW_REPO_STATE_MAX_AHEAD`].
+        @default ahead: u32?,
+        /// Unstaged changes (index to working tree; untracked files excluded).
+        @default unstaged: review-change-count,
+        /// Staged changes (`HEAD` to index).
+        @default staged: review-change-count,
+    }
+
+    /// Changed files and lines of one working-tree state.
+    record review-change-count {
+        /// Changed files.
+        @default files: u32,
+        /// Added lines.
+        @default additions: u64,
+        /// Removed lines.
+        @default deletions: u64,
+    }
+
+    /// Request payload for `repo-state`.
+    record review-repo-state-request {
+        /// Absolute repository path.
+        repo_path: string,
+    }
+
+    /// Response payload for `stack-attribution`.
+    record review-stack-attribution-response {
+        /// File path.
+        path: string,
+        /// Ranges of the top layer's file (new side of the whole-stack diff) and the layer that last
+        /// wrote each. Lines not listed come from the stack's base unchanged.
+        new_ranges: list<review-stack-line-attribution>,
+        /// Ranges of the base file (old side of the whole-stack diff) and the layer that removed
+        /// each. Lines not listed survive to the top layer.
+        old_ranges: list<review-stack-line-attribution>,
+        /// Whether the file is binary in any layer (no line attribution is possible).
+        @default binary: bool,
+    }
+
+    /// Inclusive line range of one side of a whole-stack diff introduced by one layer.
+    record review-stack-line-attribution {
+        /// First line (1-based, inclusive).
+        start: u32,
+        /// Last line (1-based, inclusive).
+        end: u32,
+        /// Pull request number of the layer that introduced (new side) or removed (old side) the
+        /// lines.
+        layer: u64,
+        /// Where the range starts in that layer's own diff: on the new side, the line in the
+        /// layer's head; on the old side, the line in the head of the layer below (the trunk merge
+        /// base for the bottom layer). Consecutive lines of a range are consecutive there too.
+        /// Absent in answers from services that predate it.
+        layer_line: u32?,
+    }
+
+    /// Request payload for `stack-attribution`.
+    record review-stack-attribution-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// The resolved stack.
+        stack: resolved-review-stack,
+        /// File path at the top layer (or the base path for files deleted by the stack).
+        path: string,
+        /// File path at the stack's base when the stack renamed it.
+        old_path: string?,
+    }
+
+    /// A stack source pinned to local commits, returned by `sources-resolve` for stack and
+    /// stack-layer sources.
+    record resolved-review-stack {
+        /// Workspace source id.
+        source_id: string,
+        /// Trunk branch name.
+        trunk: string,
+        /// Commit of the trunk branch.
+        trunk_oid: string,
+        /// Merge base of the trunk and the top layer: the base of the whole-stack diff.
+        base_oid: string,
+        /// Layers from the trunk up to the reviewed layer (stack-layer sources) or the stack's top
+        /// (stack sources).
+        layers: list<resolved-stack-layer>,
+    }
+
+    /// One layer of a stack pinned to local commits.
+    record resolved-stack-layer {
+        /// Pull request number.
+        number: u64,
+        /// Pull request title.
+        title: string,
+        /// Base commit of the layer's own diff: the merge base of the layer below's head (or the
+        /// trunk for the bottom layer) and this layer's head.
+        base_oid: string,
+        /// Head commit of the layer.
+        head_oid: string,
+        /// Branch the pull request goes into, when the provider reported it.
+        @default base_branch: string,
+        /// Branch the pull request comes from, when the provider reported it.
+        @default head_branch: string,
+    }
+
+    /// Response payload for `files-search`.
+    record review-files-search-response {
+        /// Matching paths, best match first.
+        files: list<review-file-search-entry>,
+        /// Cursor for the next page.
+        next_cursor: string?,
+        /// Total matches across all pages.
+        total_matches: u32,
+    }
+
+    /// One path returned by `files-search`.
+    record review-file-search-entry {
+        /// Repository-relative path.
+        path: string,
+    }
+
+    /// Request payload for `files-search`.
+    record review-files-search-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Case-insensitive fuzzy query; empty matches every path.
+        @default query: string,
+        /// Revision whose tree is searched; defaults to the index (tracked files).
+        revision: revision-ref?,
+        /// Cursor from the previous page.
+        cursor: string?,
+        /// Page size; clamped to [`REVIEW_SEARCH_MAX_PAGE_SIZE`].
+        limit: u32?,
+    }
+
+    /// Response payload for `commits-page`.
+    record review-commits-page-response {
+        /// Commits, newest first.
+        commits: list<review-commit-entry>,
+        /// Cursor for the next page. Pages stay anchored to the commit the first page started from.
+        next_cursor: string?,
+    }
+
+    /// One commit returned by `commits-page`.
+    record review-commit-entry {
+        /// Full commit id.
+        oid: string,
+        /// Abbreviated commit id.
+        short_oid: string,
+        /// Subject line.
+        subject: string,
+        /// Author name.
+        author_name: string,
+        /// Author email.
+        author_email: string,
+        /// Author timestamp in seconds since the Unix epoch.
+        authored_at_s: i64,
+        /// Reference decorations, such as `HEAD -> main` or `tag: v1`.
+        @default refs: list<string>,
+        /// Parent commit ids.
+        @default parents: list<string>,
+    }
+
+    /// Request payload for `commits-page`.
+    record review-commits-page-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Revision to walk from; defaults to `HEAD`. Ignored when `cursor` is set.
+        rev: string?,
+        /// Case-insensitive fixed-string filter on commit messages.
+        query: string?,
+        /// Cursor from the previous page.
+        cursor: string?,
+        /// Page size; clamped to [`REVIEW_SEARCH_MAX_PAGE_SIZE`].
+        limit: u32?,
+    }
+
+    /// Response payload for `refs-search`.
+    record review-refs-search-response {
+        /// Matching references, best match first.
+        refs: list<review-ref-entry>,
+        /// Cursor for the next page.
+        next_cursor: string?,
+        /// Total matches across all pages.
+        total_matches: u32,
+    }
+
+    /// One reference returned by `refs-search`.
+    record review-ref-entry {
+        /// Short name, such as `main` or `origin/main`.
+        name: string,
+        /// Full reference name, such as `refs/heads/main`.
+        full_name: string,
+        /// Reference kind.
+        kind: review-ref-kind,
+        /// Object id the reference points at (the commit for annotated tags).
+        oid: string,
+        /// Subject of the referenced commit.
+        @default subject: string,
+        /// Committer timestamp in seconds since the Unix epoch, when known.
+        committed_at_s: i64?,
+        /// Whether this is the checked-out branch.
+        @default is_head: bool,
+    }
+
+    /// Kind of a repository reference.
+    enum review-ref-kind {
+        /// Local branch (`refs/heads`).
+        branch,
+        /// Remote-tracking branch (`refs/remotes`).
+        remote_branch,
+        /// Tag (`refs/tags`).
+        tag,
+    }
+
+    /// Request payload for `refs-search`.
+    record review-refs-search-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Case-insensitive fuzzy query; empty matches every reference.
+        @default query: string,
+        /// Reference kinds to include; empty includes all kinds.
+        @default kinds: list<review-ref-kind>,
+        /// Cursor from the previous page.
+        cursor: string?,
+        /// Page size; clamped to [`REVIEW_SEARCH_MAX_PAGE_SIZE`].
+        limit: u32?,
+    }
+
+    /// Response payload for `blob-lines-get`.
+    record review-blob-lines-response {
+        /// First returned line (1-based).
+        start_line: u32,
+        /// Returned lines without line terminators or trailing carriage returns. Invalid UTF-8 is
+        /// replaced.
+        lines: list<string>,
+        /// Total lines in the blob.
+        total_lines: u32,
+        /// Whether the content looks binary; no lines are returned for binary content.
+        @default binary: bool,
+    }
+
+    /// Request payload for `blob-lines-get`.
+    record review-blob-lines-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Blob to read.
+        blob: review-blob-selector,
+        /// First line to return (1-based).
+        start_line: u32,
+        /// Lines to return; clamped to [`REVIEW_BLOB_LINES_MAX_COUNT`].
+        count: u32,
+    }
+
+    /// Which blob a `blob-lines-get` request reads.
+    @tag("kind")
+    variant review-blob-selector {
+        /// A blob object by id.
+        object {
+            /// Full or unambiguous object id.
+            oid: string,
+        },
+        /// The file at `path` in `revision` (commit, index, or working tree).
+        revision {
+            /// Revision to read.
+            revision: revision-ref,
+            /// Repository-relative path.
+            path: string,
+        },
+    }
+
+    /// Response payload for `file-hunks-get`.
+    record review-file-hunks-response {
+        /// Workspace source id.
+        source_id: string,
+        /// File path.
+        path: string,
+        /// Parsed hunks with old and new line numbers. Line text excludes the diff marker and any
+        /// trailing carriage return.
+        hunks: list<review-hunk>,
+        /// Whether git treats the content as binary (no hunks are returned).
+        @default binary: bool,
+        /// Present when the hunks were cut at the line budget.
+        truncated: review-hunks-truncation?,
+        /// Stable patch identity: a SHA-256 over the file's changed lines in order (`+`/`-` marker
+        /// plus text, without line numbers or context) and any mode change. It is computed over the
+        /// whole diff even when truncated, and is `None` for binary files and for
+        /// whitespace-ignoring requests.
+        patch_id: string?,
+    }
+
+    /// Truncation marker for a file whose diff exceeds the requested line budget.
+    record review-hunks-truncation {
+        /// Diff lines returned.
+        shown_lines: u32,
+        /// Diff lines in the full file diff.
+        total_lines: u32,
+        /// Hunks returned (the last one may be cut short).
+        shown_hunks: u32,
+        /// Hunks in the full file diff.
+        total_hunks: u32,
+    }
+
+    /// Request payload for `file-hunks-get`.
+    record review-file-hunks-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Resolved source the file belongs to.
+        source: resolved-source,
+        /// File path (new path, or old path for deleted files).
+        path: string,
+        /// Old path for renames and copies.
+        old_path: string?,
+        /// Context lines around each hunk; defaults to [`REVIEW_HUNKS_DEFAULT_CONTEXT`].
+        context_lines: u32?,
+        /// Ignore whitespace changes (`git diff -w`).
+        @default ignore_whitespace: bool,
+        /// Diff-line budget; defaults to [`REVIEW_HUNKS_DEFAULT_MAX_LINES`].
+        max_lines: u32?,
+    }
+
+    /// A workspace source pinned to concrete revisions.
+    record resolved-source {
+        /// Workspace source id this resolution belongs to.
+        source_id: string,
+        /// Base side.
+        base: revision-ref,
+        /// Head side.
+        head: revision-ref,
+        /// Diff or browse mode.
+        @default mode: resolved-source-mode,
+        /// Repository-relative paths the source is limited to; empty means the whole repository.
+        @default paths: list<string>,
+        /// Line range a file-range source is limited to.
+        line_range: review-line-interval?,
+        /// Part position when one source resolves to several revision pairs, such as a
+        /// non-contiguous commit selection.
+        part: resolved-source-part?,
+        /// What a browse source lists, instead of `paths`: selectors, untracked files, and the
+        /// file limit. Absent, a browse source lists the tracked files under `paths`.
+        selection: browse-selection?,
+    }
+
+    /// How a resolved source is reviewed.
+    enum resolved-source-mode {
+        /// Review the difference between `base` and `head`.
+        @default diff,
+        /// Browse whole files at `head` (repository, file, and file-range sources).
+        browse,
+    }
+
+    /// What a browse source lists: selectors instead of [`crate::ResolvedSource::paths`], which
+    /// untracked files, and the file limit.
+    record browse-selection {
+        /// What is listed; empty lists the whole repository.
+        @default include: list<path-selector>,
+        /// Files and folders left out.
+        @default exclude: list<path-selector>,
+        /// Which untracked files are listed.
+        @default untracked: browse-untracked,
+        /// Files listed at most; the listing keeps the first ones in path order.
+        @default(5000) max_files: u32,
+    }
+
+    enum browse-untracked {
+        /// Tracked files only.
+        @default tracked,
+        /// Tracked files and untracked files that are not ignored.
+        unignored,
+        /// Tracked, untracked, and ignored files.
+        all,
+    }
+
+    /// Response payload for `index-get-many`: one outcome per requested source, in request
+    /// order.
+    record review-index-many-response {
+        /// Outcomes.
+        indexes: list<review-index-outcome>,
+    }
+
+    /// One source's answer in a [`ReviewIndexManyResponse`]: its first page or why it failed. One
+    /// failing source never fails the others.
+    record review-index-outcome {
+        /// The source asked about.
+        source_id: string,
+        /// The first page, when listing succeeded (`next_cursor` continues with `index-get`).
+        index: review-index-response?,
+        /// Stable error code, when listing failed.
+        error_code: string?,
+        /// Error message, when listing failed.
+        error_message: string?,
+    }
+
+    /// Response payload for `index-get`.
+    record review-index-response {
+        /// Workspace source id.
+        source_id: string,
+        /// Entries in this page, in git diff order.
+        entries: list<review-index-entry>,
+        /// Cursor for the next page, when more entries remain.
+        next_cursor: string?,
+        /// Total entries across all pages.
+        total_entries: u32,
+        /// Total added lines across all pages.
+        total_additions: u64,
+        /// Total removed lines across all pages.
+        total_deletions: u64,
+        /// Files the source selects when its listing was cut to its file limit (`total_entries`
+        /// is then the limit); see [`crate::listing_truncated_message`].
+        untruncated_entries: u32?,
+    }
+
+    /// One file of a resolved source.
+    record review-index-entry {
+        /// Workspace source id.
+        source_id: string,
+        /// Display path: the new path, or the old path for deleted files.
+        path: string,
+        /// Old path for renames and copies.
+        old_path: string?,
+        /// File status.
+        status: review-file-status,
+        /// Old-side blob.
+        old_blob: review-blob-ref,
+        /// New-side blob.
+        new_blob: review-blob-ref,
+        /// Old file mode (octal, such as `100644`), when the side exists.
+        old_mode: string?,
+        /// New file mode (octal), when the side exists.
+        new_mode: string?,
+        /// Rename or copy similarity percentage.
+        similarity: u8?,
+        /// Added lines (zero for binary files).
+        additions: u32,
+        /// Removed lines (zero for binary files).
+        deletions: u32,
+        /// Content and object-type properties of the entry.
+        @default flags: list<review-index-flag>,
+    }
+
+    /// Property of an index entry.
+    enum review-index-flag {
+        /// Git treats the content as binary.
+        binary,
+        /// Both sides exist and their modes differ.
+        mode_changed,
+        /// Either side is a symbolic link.
+        symlink,
+        /// Either side is a submodule (gitlink).
+        submodule,
+        /// A browse file git does not track (and does not ignore).
+        untracked,
+        /// A browse file git ignores.
+        ignored,
+    }
+
+    /// Blob identity of one side of an index entry.
+    @tag("kind")
+    variant review-blob-ref {
+        /// A blob object (or a gitlink commit id for submodules).
+        object {
+            /// Full object id.
+            oid: string,
+        },
+        /// Working-tree content, which has no object id until it is staged.
+        working_tree,
+        /// The side does not exist (added or deleted files).
+        absent,
+    }
+
+    /// Request payload for `index-get-many`: the first page of each source's file index,
+    /// computed in parallel.
+    record review-index-many-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Resolved sources to list, in the order to answer them.
+        sources: list<resolved-source>,
+        /// Page size of each first page; clamped to [`REVIEW_INDEX_MAX_PAGE_SIZE`].
+        limit: u32?,
+    }
+
+    /// Request payload for `index-get`.
+    record review-index-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Resolved source to list.
+        source: resolved-source,
+        /// Cursor from the previous page; `None` for the first page.
+        cursor: string?,
+        /// Page size; clamped to [`REVIEW_INDEX_MAX_PAGE_SIZE`].
+        limit: u32?,
+    }
+
+    /// Response payload for `sources-token`.
+    record review-sources-token-response {
+        /// Opaque change token. Equal tokens mean the head commit, the index, and (when requested)
+        /// the working tree did not change observably.
+        token: string,
+        /// Current `HEAD` commit id, or `None` on an unborn branch.
+        head_oid: string?,
+    }
+
+    /// Request payload for `sources-token`.
+    record review-sources-token-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Whether the token must also change when unstaged working-tree content changes. This adds
+        /// a `git status` call; set it only when a working-tree source is open.
+        @default include_working_tree: bool,
+    }
+
+    /// Response payload for `sources-resolve`.
+    record resolve-review-sources-response {
+        /// Resolved sources in workspace order. A source may resolve to several parts.
+        sources: list<resolved-source>,
+        /// Per-source diagnostics, for example `provider_required` for pull-request kinds.
+        @default diagnostics: list<review-source-diagnostic>,
+        /// Layer structure of resolved stack and stack-layer sources, for layer labels and
+        /// `stack-attribution`.
+        @default stacks: list<resolved-review-stack>,
+    }
+
+    /// Diagnostic produced while materializing one review source.
+    record review-source-diagnostic {
+        /// Source id that produced this diagnostic.
+        source_id: string,
+        /// Diagnostic severity.
+        severity: review-source-diagnostic-severity,
+        /// Stable diagnostic code.
+        code: string,
+        /// Human-readable diagnostic message.
+        message: string,
+    }
+
+    /// Severity for a source materialization diagnostic.
+    enum review-source-diagnostic-severity {
+        /// Informational diagnostic.
+        info,
+        /// Warning diagnostic.
+        warning,
+        /// Error diagnostic.
+        error,
+    }
+
+    /// Request payload for `sources-resolve`.
+    record resolve-review-sources-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Workspace sources; only included sources are resolved.
+        sources: list<review-source>,
+        /// Provider answers for pull-request, stack-layer, and stack sources, gathered by the client
+        /// over `bcode.review_source/v1`. A provider-backed source without one resolves to a
+        /// `provider_required` diagnostic.
+        @default provider_resolutions: list<review-source-provider-resolution>,
+        /// How folder, glob, file, and repository sources list their files.
+        @default browse: browse-options,
+    }
+
+    /// How browse sources resolve (`sources-resolve`).
+    record browse-options {
+        /// List ignored files in folder, glob, and repository sources.
+        @default include_ignored: bool,
+        /// Files one source lists at most ([`REVIEW_FILES_DEFAULT_MAX_FILES`] when unset).
+        @default max_files: u32?,
+    }
+
+    /// What the client learned from a provider for one provider-backed workspace source.
+    record review-source-provider-resolution {
+        /// Workspace source id.
+        source_id: string,
+        /// Provider answer.
+        outcome: review-source-provider-outcome,
+    }
+
+    /// Provider answer for one workspace source.
+    @tag("kind")
+    variant review-source-provider-outcome {
+        /// The pull requests were fetched (and, for stack kinds, the stack resolved).
+        resolved {
+            /// The stack, for stack-layer and stack sources.
+            stack: review-stack?,
+            /// Fetch results for every pull request the source needs.
+            fetched: list<review-pull-fetch-result>,
+        },
+        /// The provider failed; the service reports a `provider_failed` diagnostic.
+        failed {
+            /// Provider error code.
+            code: string,
+            /// Human-readable message.
+            message: string,
+        },
+    }
+
+    /// Response payload for `review_source.pull.fetch`: the pull request's commits exist locally.
+    record review-pull-fetch-result {
+        /// Pull request number.
+        number: u64,
+        /// Local reference now holding the head commit.
+        head_ref: string,
+        /// Full head commit id.
+        head_oid: string,
+        /// Base branch name on the provider.
+        base_branch: string,
+        /// Local reference now holding the base branch's commit.
+        base_ref: string,
+        /// Full commit id of the base branch.
+        base_oid: string,
+    }
+}
+
+/// Local review state and repository reads: the operations behind the review
+/// app, served by the code review plugin over `bcode_code_review` so agents and
+/// other plugins reach the same records the app writes. A failure is the call's
+/// service error with the operation's stable code.
+@capability(CODE_REVIEW)
+@interface-version(1)
+interface code-review {
+    /// Resolve workspace sources to revision-pinned resolved sources.
+    command sources-resolve(request: review-model.resolve-review-sources-request) -> review-model.resolve-review-sources-response;
+    /// A cheap change token for working-tree and index sources.
+    command sources-token(request: review-model.review-sources-token-request) -> review-model.review-sources-token-response;
+    /// One page of a resolved source's file index.
+    command index-get(request: review-model.review-index-request) -> review-model.review-index-response;
+    /// The first page of many resolved sources' file indexes at once.
+    command index-get-many(request: review-model.review-index-many-request) -> review-model.review-index-many-response;
+    /// The parsed hunks of one file of one resolved source.
+    command file-hunks-get(request: review-model.review-file-hunks-request) -> review-model.review-file-hunks-response;
+    /// A line range of one blob.
+    command blob-lines-get(request: review-model.review-blob-lines-request) -> review-model.review-blob-lines-response;
+    /// One page of branches and tags matching a query.
+    command refs-search(request: review-model.review-refs-search-request) -> review-model.review-refs-search-response;
+    /// One page of the commit log.
+    command commits-page(request: review-model.review-commits-page-request) -> review-model.review-commits-page-response;
+    /// One page of repository paths matching a query.
+    command files-search(request: review-model.review-files-search-request) -> review-model.review-files-search-response;
+    /// Which stack layer last changed each line of a file.
+    command stack-attribution(request: review-model.review-stack-attribution-request) -> review-model.review-stack-attribution-response;
+    /// Repository state for review suggestions.
+    command repo-state(request: review-model.review-repo-state-request) -> review-model.review-repo-state-response;
+    /// Compare a previously reviewed commit with the current one (re-review).
+    command revisions-compare(request: review-model.review-revisions-compare-request) -> review-model.review-revisions-compare-response;
+    /// The patch ids of several files of one revision pair (re-review).
+    command patch-ids-get(request: review-model.review-patch-ids-request) -> review-model.review-patch-ids-response;
+    /// Compare layers between versions.
+    command compare-layers(request: review-model.review-compare-layers-request) -> review-model.review-compare-layers-response;
+    /// Lines new or newly removed since a compared version.
+    command compare-marks(request: review-model.review-compare-marks-request) -> review-model.review-compare-marks-response;
+    /// Keep (or stop keeping) version heads' commits with refs.
+    command versions-keep(request: review-model.review-versions-keep-request) -> review-model.review-versions-keep-response;
+    /// One folder's children in the repository's path index.
+    command paths-list(request: review-model.review-paths-list-request) -> review-model.review-paths-list-response;
+    /// Search the path index by fuzzy name or glob.
+    command paths-search(request: review-model.review-paths-search-request) -> review-model.review-paths-search-response;
+    /// Count the files path selectors select now.
+    command paths-resolve(request: review-model.review-paths-resolve-request) -> review-model.review-paths-resolve-response;
+    /// Resolve a natural name ("the hello plugin") to repository paths.
+    command paths-find(request: review-model.review-paths-find-request) -> review-model.review-paths-find-response;
+    /// Mark files' lines changed since `HEAD` (uncommitted changes).
+    command worktree-marks(request: review-model.review-worktree-marks-request) -> review-model.review-worktree-marks-response;
+    /// Summarize the files and line counts of a Git review target, storing nothing.
+    command create-review(request: review-model.create-review-request) -> review-model.review-summary;
+    /// Repository file content for review browsing.
+    command repo-file-get(request: review-model.repository-file-request) -> review-model.repository-file-response;
+    /// File diffs of a review target.
+    command diff-get(request: review-model.get-review-diff-request) -> review-model.review-diff-response;
+    /// The built-in publishers.
+    command publishers-list() -> review-model.list-review-publishers-response;
+    /// Preview a client-built bundle with a built-in publisher; nothing is recorded.
+    command publish-bundle-preview(request: review-model.publish-bundle-request) -> review-model.publish-review-preview-response;
+    /// Submit a client-built bundle with a built-in publisher.
+    command publish-bundle-submit(request: review-model.publish-bundle-request) -> review-model.publish-review-response;
+    /// Stored review workspaces.
+    command workspace-list(request: review-model.list-review-workspaces-request) -> review-model.list-review-workspaces-response;
+    /// Create a review workspace.
+    command workspace-create(request: review-model.create-review-workspace-request) -> review-model.create-review-workspace-response;
+    /// One review workspace.
+    command workspace-get(request: review-model.get-review-workspace-request) -> review-model.get-review-workspace-response;
+    /// Replace a review workspace.
+    command workspace-update(request: review-model.update-review-workspace-request) -> review-model.update-review-workspace-response;
+    /// Archive a durable review workspace.
+    command workspace-archive(request: review-model.archive-review-workspace-request) -> review-model.archive-review-workspace-response;
+    /// Draft comments of a review target.
+    command draft-list(request: review-model.list-drafts-request) -> review-model.list-drafts-response;
+    /// Save a draft comment.
+    command draft-save(request: review-model.save-draft-request) -> review-model.save-draft-response;
+    /// Delete a draft comment.
+    command draft-delete(request: review-model.delete-draft-request) -> review-model.delete-draft-response;
+    /// Edit a draft comment.
+    command draft-update(request: review-model.update-draft-request) -> review-model.update-draft-response;
+    /// Link a review thread to a Bcode session.
+    command thread-link-session(request: review-model.link-thread-session-request) -> review-model.link-thread-session-response;
+    /// Resolve or reopen a review thread.
+    command thread-resolve(request: review-model.resolve-thread-request) -> review-model.resolve-thread-response;
+    /// Set a review thread's kind and severity.
+    command thread-classify(request: review-model.classify-thread-request) -> review-model.classify-thread-response;
+    /// Durable AI-suggested review comments.
+    command suggestions-list(request: review-model.list-review-suggestions-request) -> review-model.list-review-suggestions-response;
+    /// Create or update a durable AI-suggested review comment.
+    command suggestion-save(request: review-model.save-review-suggestion-request) -> review-model.save-review-suggestion-response;
+    /// Delete a review suggestion.
+    command suggestion-delete(request: review-model.delete-review-suggestion-request) -> review-model.delete-review-suggestion-response;
+    /// Durable, non-publishable review AI exchanges.
+    command ai-exchanges-list(request: review-model.list-review-ai-exchanges-request) -> review-model.list-review-ai-exchanges-response;
+    /// Create or update a durable, non-publishable review AI exchange.
+    command ai-exchange-save(request: review-model.save-review-ai-exchange-request) -> review-model.save-review-ai-exchange-response;
+    /// Explicitly delete a durable review AI exchange.
+    command ai-exchange-delete(request: review-model.delete-review-ai-exchange-request) -> review-model.delete-review-ai-exchange-response;
+    /// Summary of a review target with its draft counts.
+    command context-get(request: review-model.review-context-request) -> review-model.review-context-response;
+    /// Draft threads of a review target.
+    command comments-list(request: review-model.review-context-request) -> review-model.review-comments-response;
+    /// One thread with its selected lines and hunk context.
+    command thread-get(request: review-model.get-review-thread-request) -> review-model.review-thread-response;
+    /// The provider-neutral bundle of a review.
+    command bundle-get(request: review-model.publish-review-request) -> review-model.review-bundle;
+    /// Preview publishing a review with a built-in publisher.
+    command publish-preview(request: review-model.publish-review-request) -> review-model.publish-review-preview-response;
+    /// Publish a review with a built-in publisher and record it for its workspace.
+    command publish-submit(request: review-model.publish-review-request) -> review-model.publish-review-response;
+    /// Save publish history for an externally handled publisher.
+    command publish-record-save(request: review-model.save-publish-record-request) -> review-model.save-publish-record-response;
+    /// Publish records of a review workspace.
+    command publish-records-list(request: review-model.list-publish-records-request) -> review-model.list-publish-records-response;
+    /// Save a provider-neutral external review import snapshot.
+    command external-import-save(request: review-model.save-external-review-import-request) -> review-model.save-external-review-import-response;
+    /// Saved external review import snapshots.
+    command external-imports-list(request: review-model.list-external-review-imports-request) -> review-model.list-external-review-imports-response;
+    /// Replace a review's snapshot of its pull request threads.
+    command conversation-save(request: review-model.save-review-conversation-request) -> review-model.save-review-conversation-response;
+    /// Read a review's snapshot of its pull request threads.
+    command conversation-get(request: review-model.get-review-conversation-request) -> review-model.get-review-conversation-response;
 }

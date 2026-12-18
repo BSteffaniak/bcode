@@ -36,7 +36,7 @@ impl ViewedSet {
     #[must_use]
     pub fn of(workspace: &ReviewWorkspace) -> Self {
         Self {
-            files: workspace.viewed_files.clone(),
+            files: workspace.viewed_files.iter().cloned().collect(),
             marks: workspace.viewed_marks.clone(),
             groups: workspace.group_viewed_marks.clone(),
             threads: workspace.viewed_threads.clone(),
@@ -45,7 +45,7 @@ impl ViewedSet {
 
     /// Write this viewed state into `workspace`.
     pub fn apply(&self, workspace: &mut ReviewWorkspace) {
-        workspace.viewed_files.clone_from(&self.files);
+        workspace.viewed_files = self.files.iter().cloned().collect();
         workspace.viewed_marks.clone_from(&self.marks);
         workspace.group_viewed_marks.clone_from(&self.groups);
         workspace.viewed_threads.clone_from(&self.threads);
@@ -202,7 +202,7 @@ pub fn merge_workspace(
         sources: pick(&base.sources, &local.sources, &stored.sources),
         created_at_ms: stored.created_at_ms,
         updated_at_ms: stored.updated_at_ms,
-        viewed_files: BTreeSet::new(),
+        viewed_files: Vec::new(),
         archived_at_ms: pick(
             &base.archived_at_ms,
             &local.archived_at_ms,
@@ -287,11 +287,11 @@ mod tests {
         let mut workspace = ReviewWorkspace {
             id: "rv".to_owned(),
             title: title.to_owned(),
-            repo_root: PathBuf::from("/repo"),
+            repo_root: (PathBuf::from("/repo")).display().to_string(),
             sources: Vec::new(),
             created_at_ms: Some(1),
             updated_at_ms: Some(1),
-            viewed_files: BTreeSet::new(),
+            viewed_files: Vec::new(),
             archived_at_ms: None,
             group_viewed_marks: BTreeMap::new(),
             viewed_marks: Vec::new(),
@@ -373,7 +373,7 @@ mod tests {
     fn a_save_keeps_a_rename_and_an_archive_made_elsewhere() {
         let base = workspace("Old", &["a.rs"]);
         let mut local = base.clone();
-        local.viewed_files.insert("z.rs".to_owned());
+        bcode_code_review_models::sorted_set::insert(&mut local.viewed_files, "z.rs".to_owned());
         let mut stored = workspace("Renamed", &["a.rs", "b.rs"]);
         stored.archived_at_ms = Some(7);
         let merged = merge_workspace(&base, &local, &stored);

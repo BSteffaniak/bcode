@@ -20,6 +20,7 @@ use crate::rows::{RowKey, SearchHighlights};
 use bcode_code_review::document::{
     Direction, FileFold, ItemKey, LayoutMode, NavKind, ReviewItem, SearchQuery, SearchResults,
 };
+use bcode_code_review_models::sorted_set;
 use bcode_code_review_models::{
     DraftAnchor, DraftComment, ReviewAiExchange, ReviewAiExchangeStatus, ReviewAnchorKind,
     ReviewLayoutMode, ReviewPresentationState, ReviewScrollAnchor, ReviewThreadKind,
@@ -593,7 +594,7 @@ impl ReviewSurface {
         // Folds by hand (older states listed folded threads in `collapsed_threads`).
         state.collapsed_threads.clear();
         state.thread_folds.clone_from(&self.folds.hand);
-        state.shown_threads.clone_from(&self.folds.shown);
+        state.shown_threads = self.folds.shown.iter().cloned().collect();
         state.hide_resolved_threads = self.hide_resolved;
         state.hide_viewed_files = self.file_view.hide_viewed;
         state.flat_files = self.file_view.flat_choice;
@@ -607,8 +608,8 @@ impl ReviewSurface {
             for (file, fold) in review.doc.file_folds() {
                 let key = format!("{}\u{1}{}", file.source_id, file.path);
                 match fold {
-                    FileFold::Folded => state.collapsed_files.insert(key),
-                    FileFold::Open => state.opened_files.insert(key),
+                    FileFold::Folded => sorted_set::insert(&mut state.collapsed_files, key),
+                    FileFold::Open => sorted_set::insert(&mut state.opened_files, key),
                     FileFold::Auto => false,
                 };
             }

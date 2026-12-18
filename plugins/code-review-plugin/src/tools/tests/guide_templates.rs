@@ -13,15 +13,12 @@ use serde_json::{Value, json};
 
 /// Bind `session` to a transient review of `kinds`.
 fn bind_kinds(harness: &Harness, kinds: Vec<ReviewSourceKind>) {
-    let workspace = bcode_code_review::scope::transient_workspace(
-        harness.fixture.root().to_path_buf(),
-        None,
-        kinds,
-    );
+    let workspace =
+        bcode_code_review::scope::transient_workspace(harness.fixture.root(), None, kinds);
     let resolved = ReviewData::default()
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: harness.fixture.root().to_path_buf(),
+            repo_path: harness.fixture.root().display().to_string(),
             sources: workspace.sources.clone(),
             provider_resolutions: Vec::new(),
         })

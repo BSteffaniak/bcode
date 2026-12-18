@@ -1646,7 +1646,7 @@ fn citation_line(
     let target = active.target(id);
     let lines_shown = target
         .as_ref()
-        .map_or(citation.lines, |target| target.lines);
+        .map_or_else(|| citation.lines.clone(), |target| target.lines.clone());
     let number = active.number(id).unwrap_or(0);
     let mut spans = vec![Span::raw(" ")];
     spans.extend(badge_spans(number, active.citation_look(id).into(), theme));

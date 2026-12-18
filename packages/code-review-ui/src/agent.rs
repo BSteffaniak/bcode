@@ -1,6 +1,6 @@
 //! AI questions on review anchors.
 //!
-//! * Asking creates a durable AI exchange (`review.ai_exchange.save`, pending), a Bcode session
+//! * Asking creates a durable AI exchange (`ai-exchange-save`, pending), a Bcode session
 //!   in the repository titled after the file (or pull request) and, for a question asked from a
 //!   thread, its author ([`session_title`]), sends the bounded prompt, links the session to
 //!   the anchor's thread (`thread.link_session`), and saves the exchange as linked. A failure
@@ -609,7 +609,7 @@ pub async fn ask(
         async move {
             services
                 .call(SaveReviewAiExchangeRequest {
-                    repo_path: scope.repo_path,
+                    repo_path: scope.repo_path.display().to_string(),
                     target: scope.target,
                     scope: scope.scope,
                     exchange,
@@ -672,7 +672,7 @@ pub async fn ask(
             .map_err(|error| error.message)?;
         services
             .call(LinkThreadSessionRequest {
-                repo_path: scope.repo_path.clone(),
+                repo_path: scope.repo_path.display().to_string(),
                 target: scope.target.clone(),
                 scope: scope.scope.clone(),
                 anchor: exchange.anchor.clone(),

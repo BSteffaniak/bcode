@@ -1,6 +1,6 @@
 //! Review annotations: drafts, threads, AI exchanges, and suggestions, kept in the review
 //! store (`draft.*`, `thread.*`, `review.ai_exchange*`,
-//! `review.suggestions.list`).
+//! `suggestions-list`).
 //!
 //! * Changes are optimistic: the store changes at once, and the matching service call is queued.
 //!   Calls run one at a time in order; each completion is reconciled by its job identity (never
@@ -63,7 +63,7 @@ impl NoteScope {
     pub fn for_workspace(workspace: &ReviewWorkspace) -> Self {
         let (target, scope) = bcode_code_review::scope::annotation_scope(workspace);
         Self {
-            repo_path: workspace.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&workspace.repo_root),
             target,
             scope: Some(scope),
         }
@@ -1210,7 +1210,7 @@ pub fn is_local(id: &str) -> bool {
 pub async fn load(services: ReviewServices, scope: NoteScope) -> Result<LoadedNotes, String> {
     let drafts: ListDraftsResponse = services
         .call(ListDraftsRequest {
-            repo_path: scope.repo_path.clone(),
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target.clone(),
             scope: scope.scope.clone(),
         })
@@ -1218,7 +1218,7 @@ pub async fn load(services: ReviewServices, scope: NoteScope) -> Result<LoadedNo
         .map_err(|error| error.message)?;
     let exchanges: ListReviewAiExchangesResponse = services
         .call(ListReviewAiExchangesRequest {
-            repo_path: scope.repo_path.clone(),
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target.clone(),
             scope: scope.scope.clone(),
         })
@@ -1226,7 +1226,7 @@ pub async fn load(services: ReviewServices, scope: NoteScope) -> Result<LoadedNo
         .map_err(|error| error.message)?;
     let suggestions: ListReviewSuggestionsResponse = services
         .call(ListReviewSuggestionsRequest {
-            repo_path: scope.repo_path.clone(),
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target.clone(),
             scope: scope.scope.clone(),
         })
@@ -1239,14 +1239,14 @@ pub async fn load(services: ReviewServices, scope: NoteScope) -> Result<LoadedNo
     {
         let imports: Result<ListExternalReviewImportsResponse, _> = services
             .call(ListExternalReviewImportsRequest {
-                repo_path: scope.repo_path.clone(),
+                repo_path: scope.repo_path.display().to_string(),
                 workspace_id: workspace_id.clone(),
             })
             .await;
         external = imports.map_err(|error| error.message)?.records;
         let records: Result<ListPublishRecordsResponse, _> = services
             .call(ListPublishRecordsRequest {
-                repo_path: scope.repo_path.clone(),
+                repo_path: scope.repo_path.display().to_string(),
                 workspace_id: workspace_id.clone(),
             })
             .await;
@@ -1288,7 +1288,7 @@ pub async fn run(services: ReviewServices, scope: NoteScope, mutation: Mutation)
             comment_id, body, ..
         } => services
             .call(UpdateDraftRequest {
-                repo_path,
+                repo_path: repo_path.display().to_string(),
                 target,
                 scope,
                 comment_id,
@@ -1298,7 +1298,7 @@ pub async fn run(services: ReviewServices, scope: NoteScope, mutation: Mutation)
             .map(drop),
         Mutation::Delete { comment, .. } => services
             .call(DeleteDraftRequest {
-                repo_path,
+                repo_path: repo_path.display().to_string(),
                 target,
                 scope,
                 comment_id: comment.comment_id,
@@ -1309,7 +1309,7 @@ pub async fn run(services: ReviewServices, scope: NoteScope, mutation: Mutation)
             anchor, resolved, ..
         } => services
             .call(ResolveThreadRequest {
-                repo_path,
+                repo_path: repo_path.display().to_string(),
                 target,
                 scope,
                 anchor,
@@ -1324,7 +1324,7 @@ pub async fn run(services: ReviewServices, scope: NoteScope, mutation: Mutation)
             ..
         } => services
             .call(ClassifyThreadRequest {
-                repo_path,
+                repo_path: repo_path.display().to_string(),
                 target,
                 scope,
                 anchor,
@@ -1335,7 +1335,7 @@ pub async fn run(services: ReviewServices, scope: NoteScope, mutation: Mutation)
             .map(drop),
         Mutation::SaveSuggestion { suggestion, .. } => services
             .call(SaveReviewSuggestionRequest {
-                repo_path,
+                repo_path: repo_path.display().to_string(),
                 target,
                 scope,
                 suggestion: *suggestion,
@@ -1371,7 +1371,7 @@ async fn run_exchange(
     match mutation {
         Mutation::DeleteExchange { exchange } => services
             .call(DeleteReviewAiExchangeRequest {
-                repo_path,
+                repo_path: repo_path.display().to_string(),
                 target,
                 scope,
                 exchange_id: exchange.exchange_id,
@@ -1380,7 +1380,7 @@ async fn run_exchange(
             .map(drop),
         Mutation::SaveExchange { exchange } => services
             .call(bcode_code_review_models::SaveReviewAiExchangeRequest {
-                repo_path,
+                repo_path: repo_path.display().to_string(),
                 target,
                 scope,
                 exchange: *exchange,
@@ -1414,7 +1414,7 @@ pub async fn move_drafts(
     for draft in drafts {
         let saved: SaveDraftResponse = services
             .call(SaveDraftRequest {
-                repo_path: to.repo_path.clone(),
+                repo_path: to.repo_path.display().to_string(),
                 target: to.target.clone(),
                 scope: to.scope.clone(),
                 anchor: draft.anchor.clone(),
@@ -1426,7 +1426,7 @@ pub async fn move_drafts(
         if threads.insert(draft.thread_id.clone()) {
             let _: ClassifyThreadResponse = services
                 .call(ClassifyThreadRequest {
-                    repo_path: to.repo_path.clone(),
+                    repo_path: to.repo_path.display().to_string(),
                     target: to.target.clone(),
                     scope: to.scope.clone(),
                     anchor: draft.anchor.clone(),
@@ -1438,7 +1438,7 @@ pub async fn move_drafts(
             if draft.resolved_at_ms.is_some() {
                 services
                     .call(ResolveThreadRequest {
-                        repo_path: to.repo_path.clone(),
+                        repo_path: to.repo_path.display().to_string(),
                         target: to.target.clone(),
                         scope: to.scope.clone(),
                         anchor: draft.anchor.clone(),
@@ -1450,7 +1450,7 @@ pub async fn move_drafts(
         }
         services
             .call(DeleteDraftRequest {
-                repo_path: from.repo_path.clone(),
+                repo_path: from.repo_path.display().to_string(),
                 target: from.target.clone(),
                 scope: from.scope.clone(),
                 comment_id: draft.comment_id.clone(),
@@ -1481,7 +1481,7 @@ pub async fn move_agent_notes(
     let services = &services;
     let save_exchange = |scope: &NoteScope, exchange: ReviewAiExchange| {
         let request = SaveReviewAiExchangeRequest {
-            repo_path: scope.repo_path.clone(),
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target.clone(),
             scope: scope.scope.clone(),
             exchange,
@@ -1491,7 +1491,7 @@ pub async fn move_agent_notes(
     for exchange in exchanges {
         services
             .call(DeleteReviewAiExchangeRequest {
-                repo_path: from.repo_path.clone(),
+                repo_path: from.repo_path.display().to_string(),
                 target: from.target.clone(),
                 scope: from.scope.clone(),
                 exchange_id: exchange.exchange_id.clone(),
@@ -1505,7 +1505,7 @@ pub async fn move_agent_notes(
     }
     let save_suggestion = |scope: &NoteScope, suggestion: ReviewSuggestion| {
         let request = SaveReviewSuggestionRequest {
-            repo_path: scope.repo_path.clone(),
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target.clone(),
             scope: scope.scope.clone(),
             suggestion,
@@ -1515,7 +1515,7 @@ pub async fn move_agent_notes(
     for suggestion in suggestions {
         services
             .call(DeleteReviewSuggestionRequest {
-                repo_path: from.repo_path.clone(),
+                repo_path: from.repo_path.display().to_string(),
                 target: from.target.clone(),
                 scope: from.scope.clone(),
                 suggestion_id: suggestion.suggestion_id.clone(),
@@ -1545,7 +1545,7 @@ async fn save(
     } = scope;
     let saved: SaveDraftResponse = services
         .call(SaveDraftRequest {
-            repo_path: repo_path.clone(),
+            repo_path: repo_path.display().to_string(),
             target: target.clone(),
             scope: scope.clone(),
             anchor: anchor.clone(),
@@ -1555,7 +1555,7 @@ async fn save(
     if let Some((kind, severity)) = classify {
         let _: ClassifyThreadResponse = services
             .call(ClassifyThreadRequest {
-                repo_path,
+                repo_path: repo_path.display().to_string(),
                 target,
                 scope,
                 anchor,

@@ -77,7 +77,7 @@ impl ComparisonSummary {
             files: delta
                 .files
                 .iter()
-                .filter(|file| file.since.changed())
+                .filter(|file| file.since.clone().changed())
                 .count(),
         }
     }
@@ -629,7 +629,7 @@ impl ReviewDocument {
             return None;
         }
         self.since_of(file)
-            .filter(|since| since.changed())
+            .filter(|since| since.clone().changed())
             .and_then(|_| delta.replay_oid.clone())
     }
 
@@ -694,7 +694,7 @@ impl ReviewDocument {
             return None;
         }
         Some(ReviewCompareMarksRequest {
-            repo_path: self.repo_path.clone(),
+            repo_path: self.repo_path.display().to_string(),
             fork_oid: fork,
             replay_oid: delta.replay_oid.clone()?,
             head_oid: delta.pair.to.head_oid.clone(),
@@ -733,7 +733,7 @@ impl ReviewDocument {
                 bcode_code_review_models::RevisionRef::WorkingTree
             ))
         .then(|| bcode_code_review_models::ReviewWorktreeMarksRequest {
-            repo_path: self.repo_path.clone(),
+            repo_path: self.repo_path.display().to_string(),
             paths: vec![state.entry.path.clone()],
         })
     }

@@ -160,7 +160,7 @@ pub enum FileLoad {
     Failed(Arc<str>),
 }
 
-/// Layer label of a stack review (pull request number), from `review.stack.attribution`.
+/// Layer label of a stack review (pull request number), from `stack-attribution`.
 pub type LayerNumber = u64;
 
 /// Header of one source or source part.

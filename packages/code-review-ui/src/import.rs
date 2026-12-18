@@ -423,7 +423,7 @@ pub async fn import(
         }
         let hunks: Option<ReviewFileHunksResponse> = services
             .call(ReviewFileHunksRequest {
-                repo_path: context.repo_path.clone(),
+                repo_path: context.repo_path.display().to_string(),
                 source: source.clone(),
                 path: entry.path.clone(),
                 old_path: entry.old_path.clone(),
@@ -492,7 +492,7 @@ pub async fn import(
         Some(workspace_id) => {
             let saved: SaveExternalReviewImportResponse = services
                 .call(SaveExternalReviewImportRequest {
-                    repo_path: context.repo_path.clone(),
+                    repo_path: context.repo_path.display().to_string(),
                     workspace_id: workspace_id.clone(),
                     import,
                 })

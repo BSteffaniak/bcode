@@ -42,7 +42,7 @@ pub(super) fn fixture() -> GitFixture {
 fn workspace(fixture: &GitFixture) -> ReviewWorkspace {
     ReviewWorkspace {
         id: "interaction-review".to_owned(),
-        ..ReviewWorkspace::from_target(fixture.root().to_path_buf(), fixture_branch_compare())
+        ..ReviewWorkspace::from_target(fixture.root(), fixture_branch_compare())
     }
 }
 
@@ -53,7 +53,7 @@ pub(super) fn build(
 ) -> ReviewSurface {
     ReviewSurface::new(
         backend.services(),
-        workspace.repo_root.clone(),
+        std::path::PathBuf::from(&workspace.repo_root),
         workspace.sources.clone(),
         workspace.title.clone(),
         ReviewViewConfig::default(),
@@ -110,7 +110,7 @@ pub(super) fn setup_on(
 fn drafts(setup: &Setup) -> Vec<DraftComment> {
     let scope = NoteScope::for_workspace(&setup.workspace);
     let response: ListDraftsResponse = setup.backend.call_now(ListDraftsRequest {
-        repo_path: scope.repo_path,
+        repo_path: scope.repo_path.display().to_string(),
         target: scope.target,
         scope: scope.scope,
     });
@@ -258,7 +258,7 @@ fn comments_persist_in_the_shared_store_with_the_anchor_head() {
     headless_anchor.head_oid = None;
     let scope = NoteScope::for_workspace(&setup.workspace);
     let reply: SaveDraftResponse = setup.backend.call_now(SaveDraftRequest {
-        repo_path: scope.repo_path,
+        repo_path: scope.repo_path.display().to_string(),
         target: scope.target,
         scope: scope.scope,
         anchor: headless_anchor,
@@ -543,7 +543,7 @@ fn viewed_state_is_right_on_the_first_frame() {
     // Resetting on any change to the file, only the renamed file (same blobs) stays viewed.
     let surface = ReviewSurface::new(
         first.backend.services(),
-        workspace.repo_root.clone(),
+        std::path::PathBuf::from(&workspace.repo_root),
         workspace.sources.clone(),
         workspace.title.clone(),
         ReviewViewConfig {
@@ -997,7 +997,7 @@ fn asking_bcode_stays_in_the_review_and_opening_the_session_restores_position() 
     let scope = NoteScope::for_workspace(&setup.workspace);
     let exchanges: ListReviewAiExchangesResponse =
         setup.backend.call_now(ListReviewAiExchangesRequest {
-            repo_path: scope.repo_path,
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target,
             scope: scope.scope,
         });
@@ -1451,7 +1451,7 @@ fn anchors_are_outdated_only_when_their_content_changed() {
         (current, "made now"),
     ] {
         let _: SaveDraftResponse = backend.call_now(SaveDraftRequest {
-            repo_path: scope.repo_path.clone(),
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target.clone(),
             scope: scope.scope.clone(),
             anchor,

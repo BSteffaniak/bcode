@@ -1,6 +1,6 @@
 //! Re-review primitives: how a previously reviewed commit relates to the current one
-//! (`review.revisions.compare`), and the patch ids of several files of one revision pair
-//! (`review.patch_ids.get`), so files whose patch survived a rebase can be recognized.
+//! (`revisions-compare`), and the patch ids of several files of one revision pair
+//! (`patch-ids-get`), so files whose patch survived a rebase can be recognized.
 //!
 //! Both are bounded: the comparison is one `cat-file -e` per commit, one `merge-base
 //! --is-ancestor`, and one capped `rev-list --count`; patch ids are one `git diff` limited to at
@@ -97,7 +97,7 @@ pub fn patch_ids(
         std::collections::BTreeMap::new();
     for file in files {
         // A type change prints as a deletion and an addition of one path; merge them like
-        // `review.file.hunks.get` does so both report the same identity.
+        // `file-hunks-get` does so both report the same identity.
         let key = [file.new_path.as_deref(), file.old_path.as_deref()]
             .into_iter()
             .flatten()

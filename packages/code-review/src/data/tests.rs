@@ -38,7 +38,7 @@ fn resolve_one(service: &ReviewData, repo: &Path, kind: ReviewSourceKind) -> Res
     let response = service
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             sources: vec![source("s", kind)],
             provider_resolutions: Vec::new(),
         })
@@ -71,7 +71,7 @@ fn compare(base: &str, head: &str) -> ReviewSourceKind {
 fn full_index(service: &ReviewData, repo: &Path, source: &ResolvedSource) -> Vec<ReviewIndexEntry> {
     service
         .index_get(&ReviewIndexRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             source: source.clone(),
             cursor: None,
             limit: Some(5_000),
@@ -93,7 +93,7 @@ fn rev_parse(fixture: &GitFixture, spec: &str) -> String {
 
 fn hunks_request(repo: &Path, source: &ResolvedSource, path: &str) -> ReviewFileHunksRequest {
     ReviewFileHunksRequest {
-        repo_path: repo.to_path_buf(),
+        repo_path: repo.to_path_buf().display().to_string(),
         source: source.clone(),
         path: path.to_string(),
         old_path: None,
@@ -115,7 +115,7 @@ fn blob_lines(
     count: u32,
 ) -> Result<ReviewBlobLinesResponse, DataError> {
     service.blob_lines_get(&ReviewBlobLinesRequest {
-        repo_path: repo.to_path_buf(),
+        repo_path: repo.to_path_buf().display().to_string(),
         blob,
         start_line,
         count,
@@ -262,7 +262,7 @@ fn repo_state_reports_branch_base_ahead_and_change_counts() {
     ]);
     let state = service
         .repo_state(&ReviewRepoStateRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
         })
         .expect("repo state");
     assert_eq!(state.branch.as_deref(), Some(HEAD_BRANCH));
@@ -283,7 +283,7 @@ fn repo_state_reports_branch_base_ahead_and_change_counts() {
     fixture.run(&["checkout", "-q", "--detach", "HEAD"]);
     let state = service
         .repo_state(&ReviewRepoStateRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
         })
         .expect("repo state");
     assert_eq!(state.branch, None);
@@ -316,7 +316,7 @@ fn commit_selection_resolves_to_one_range_or_parts() {
     let response = service
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             sources: vec![source(
                 "s",
                 ReviewSourceKind::Commits {
@@ -366,8 +366,9 @@ fn provider_unsupported_and_missing_sources_produce_diagnostics_without_failing_
     let fixture = GitFixture::generate(FixtureSpec::small());
     let repo = fixture.root();
     let service = ReviewData::default();
-    let unsupported: ReviewSourceKind =
-        serde_json::from_str(r#"{"kind":"from_the_future","x":1}"#).expect("unknown kind");
+    let unsupported = bcode_code_review_models::stored_sources::kind(
+        serde_json::json!({"kind": "from_the_future", "x": 1}),
+    );
     let mut excluded = source("excluded", ReviewSourceKind::LastCommit);
     excluded.included = false;
     let provider = |number| ("github".to_string(), "o/r".to_string(), number);
@@ -375,7 +376,7 @@ fn provider_unsupported_and_missing_sources_produce_diagnostics_without_failing_
     let response = service
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             sources: vec![
                 source(
                     "pr",
@@ -475,7 +476,9 @@ fn browse_sources_list_tracked_files() {
         },
     );
     assert_eq!(
-        file.line_range.map(|range| (range.start, range.end)),
+        file.line_range
+            .as_ref()
+            .map(|range| (range.start, range.end)),
         Some((2, 9))
     );
     let entries = full_index(&service, repo, &file);
@@ -570,7 +573,7 @@ fn branch_compare_index_reports_every_change_kind() {
     });
     let response = service
         .index_get(&ReviewIndexRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             source,
             cursor: None,
             limit: None,
@@ -684,7 +687,7 @@ fn uncommitted_changes_limited_to_paths_list_only_those_paths() {
     // An unsafe path is refused rather than widened.
     let response = service.resolve_sources(&ResolveReviewSourcesRequest {
         browse: bcode_code_review_models::BrowseOptions::default(),
-        repo_path: repo.to_path_buf(),
+        repo_path: repo.to_path_buf().display().to_string(),
         sources: vec![source(
             "s",
             ReviewSourceKind::WorkingTreePaths {
@@ -725,7 +728,7 @@ fn many_indexes_list_in_parallel_with_each_sources_own_answer() {
     broken.paths = vec!["../outside".into()];
     let response = service
         .index_get_many(&ReviewIndexManyRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             sources: vec![first.clone(), second, broken],
             limit: Some(5_000),
         })
@@ -773,7 +776,7 @@ fn index_pages_concatenate_to_the_full_listing_and_reject_stale_cursors() {
     loop {
         let response = service
             .index_get(&ReviewIndexRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.to_path_buf().display().to_string(),
                 source: source.clone(),
                 cursor: cursor.clone(),
                 limit: Some(3),
@@ -799,7 +802,7 @@ fn index_pages_concatenate_to_the_full_listing_and_reject_stale_cursors() {
     let unstaged = resolve_one(&service, repo, ReviewSourceKind::WorkingTreeUnstaged);
     let first = service
         .index_get(&ReviewIndexRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             source: unstaged.clone(),
             cursor: None,
             limit: Some(1),
@@ -807,14 +810,14 @@ fn index_pages_concatenate_to_the_full_listing_and_reject_stale_cursors() {
         .expect("first page");
     std::fs::write(repo.join(GitFixture::modified_path(2)), "rewritten\n").expect("edit");
     let stale = service.index_get(&ReviewIndexRequest {
-        repo_path: repo.to_path_buf(),
+        repo_path: repo.to_path_buf().display().to_string(),
         source: unstaged.clone(),
         cursor: first.next_cursor,
         limit: Some(1),
     });
     assert!(matches!(stale, Err(DataError::CursorStale)), "{stale:?}");
     let malformed = service.index_get(&ReviewIndexRequest {
-        repo_path: repo.to_path_buf(),
+        repo_path: repo.to_path_buf().display().to_string(),
         source: unstaged,
         cursor: Some("not-a-cursor".to_string()),
         limit: None,
@@ -1159,7 +1162,7 @@ fn patch_identity_survives_a_rebase_like_rewrite_and_keeps_the_file_viewed() {
 
     // Marked on the original: the rewrite is unknown until hunks load, then viewed.
     let mut workspace = bcode_code_review_models::ReviewWorkspace::from_target(
-        repo.to_path_buf(),
+        repo,
         bcode_code_review_models::ReviewTarget::Repository,
     );
     let original_identity = EntryIdentity::from_entry(&original_entry);
@@ -1273,7 +1276,7 @@ impl FunctionsRepo {
         let hunks = hunks(&service, &hunks_request(self.root(), &source, Self::PATH));
         let batch = service
             .patch_ids_get(&bcode_code_review_models::ReviewPatchIdsRequest {
-                repo_path: self.root().to_path_buf(),
+                repo_path: self.root().to_path_buf().display().to_string(),
                 base: source.base.clone(),
                 head: source.head,
                 paths: vec![Self::PATH.to_owned()],
@@ -1300,7 +1303,7 @@ fn viewed_files_follow_their_changes_under_both_reset_settings() {
     let (marked, patch) = repo.identity(&base, &head);
     assert_eq!(crate::viewed::fingerprint_version(&patch), 2);
     let mut workspace = bcode_code_review_models::ReviewWorkspace::from_target(
-        repo.root().to_path_buf(),
+        repo.root(),
         bcode_code_review_models::ReviewTarget::Repository,
     );
     mark_viewed(&mut workspace, &marked.with_patch(Some(&patch)));
@@ -1360,7 +1363,7 @@ fn working_tree_fingerprints_carry_content_ids() {
     let service = ReviewData::default();
     let response = service
         .patch_ids_get(&bcode_code_review_models::ReviewPatchIdsRequest {
-            repo_path: repo.root().to_path_buf(),
+            repo_path: repo.root().to_path_buf().display().to_string(),
             base: RevisionRef::Index,
             head: RevisionRef::WorkingTree,
             paths: vec![FunctionsRepo::PATH.to_owned(), "missing.rs".to_owned()],
@@ -1570,7 +1573,7 @@ fn unconfined_paths_are_rejected() {
     let hunks = service.file_hunks_get(&hunks_request(repo, &source, "../x"));
     assert!(matches!(hunks, Err(DataError::PathRejected(_))));
     let index = service.index_get(&ReviewIndexRequest {
-        repo_path: repo.to_path_buf(),
+        repo_path: repo.to_path_buf().display().to_string(),
         source: ResolvedSource {
             paths: vec!["/etc".to_string()],
             ..source
@@ -1631,7 +1634,7 @@ fn refs_search_ranks_filters_and_pages() {
     let service = ReviewData::default();
     fixture.run(&["tag", "v1.0", BASE_BRANCH]);
     let request = |query: &str, cursor: Option<String>| ReviewRefsSearchRequest {
-        repo_path: repo.to_path_buf(),
+        repo_path: repo.to_path_buf().display().to_string(),
         query: query.to_string(),
         kinds: vec![ReviewRefKind::Branch],
         cursor,
@@ -1677,7 +1680,7 @@ fn commit_pages_stay_anchored_when_the_branch_moves() {
     let service = ReviewData::default();
     let page_request =
         |rev: Option<&str>, query: Option<&str>, cursor: Option<String>| ReviewCommitsPageRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             rev: rev.map(str::to_string),
             query: query.map(str::to_string),
             cursor,
@@ -1737,7 +1740,7 @@ fn files_search_ranks_paths_per_revision_and_pages() {
     let repo = fixture.root();
     let service = ReviewData::default();
     let request = |query: &str, revision: Option<RevisionRef>| ReviewFilesSearchRequest {
-        repo_path: repo.to_path_buf(),
+        repo_path: repo.to_path_buf().display().to_string(),
         query: query.to_string(),
         revision,
         cursor: None,
@@ -1791,7 +1794,7 @@ fn change_token_tracks_head_index_and_working_tree() {
     let token = |service: &mut ReviewData, include_working_tree: bool| {
         service
             .sources_token(&ReviewSourcesTokenRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.to_path_buf().display().to_string(),
                 include_working_tree,
             })
             .expect("token")
@@ -1823,11 +1826,14 @@ fn change_token_tracks_head_index_and_working_tree() {
 fn stateful_workspace(repo: &Path) -> bcode_code_review_models::ReviewWorkspace {
     use bcode_code_review_models::{ReviewLayoutMode, ReviewPresentationState, ReviewedRevision};
     let mut workspace = bcode_code_review_models::ReviewWorkspace::from_target(
-        repo.to_path_buf(),
+        repo,
         bcode_code_review_models::ReviewTarget::LastCommit,
     );
     workspace.id = "workspace-presentation".to_string();
-    workspace.viewed_files.insert("legacy.rs".to_string());
+    bcode_code_review_models::sorted_set::insert(
+        &mut workspace.viewed_files,
+        "legacy.rs".to_string(),
+    );
     mark_viewed(
         &mut workspace,
         &ViewedIdentity {
@@ -1853,7 +1859,9 @@ fn stateful_workspace(repo: &Path) -> bcode_code_review_models::ReviewWorkspace 
     // An unknown source kind written by a newer version survives the round trip.
     workspace.sources.push(source(
         "future",
-        serde_json::from_str(r#"{"kind":"from_the_future","x":1}"#).expect("kind"),
+        bcode_code_review_models::stored_sources::kind(
+            serde_json::json!({"kind": "from_the_future", "x": 1}),
+        ),
     ));
 
     workspace
@@ -1874,7 +1882,7 @@ fn workspace_review_state_persists_and_old_rows_read_as_empty() {
     let store = ReviewStore::new(config.clone());
     store
         .update_workspace(UpdateReviewWorkspaceRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             workspace: workspace.clone(),
             base: None,
         })
@@ -1882,7 +1890,7 @@ fn workspace_review_state_persists_and_old_rows_read_as_empty() {
     let get = || {
         store
             .get_workspace(GetReviewWorkspaceRequest {
-                repo_path: repo.clone(),
+                repo_path: repo.clone().display().to_string(),
                 workspace_id: "workspace-presentation".to_string(),
             })
             .expect("get")

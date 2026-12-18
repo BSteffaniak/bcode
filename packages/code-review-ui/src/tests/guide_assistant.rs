@@ -86,7 +86,7 @@ impl Turn {
         let mut tools = ReviewTools::new(&data, services.store());
         let opened = tools
             .open(
-                &setup.review.repo_root,
+                std::path::Path::new(&setup.review.repo_root),
                 &ReviewRef::Session(self.session.clone()),
             )
             .expect("bound review");
@@ -128,7 +128,7 @@ impl Turn {
         let mut tools = ReviewTools::new(&data, services.store());
         let opened = tools
             .open(
-                &setup.review.repo_root,
+                std::path::Path::new(&setup.review.repo_root),
                 &ReviewRef::Session(self.session.clone()),
             )
             .expect("bound review");
@@ -323,7 +323,7 @@ fn walking_through_a_review_fills_the_guide_live_and_its_card_drives_the_diff() 
         setup
             .backend
             .call_now(GetGuideVersionRequest {
-                repo_path: setup.review.repo_root.clone(),
+                repo_path: std::path::PathBuf::from(&setup.review.repo_root),
                 guide_id: guide_id.clone(),
                 version: None,
             })
@@ -333,7 +333,7 @@ fn walking_through_a_review_fills_the_guide_live_and_its_card_drives_the_diff() 
     let stored = setup
         .backend
         .call_now(GetGuideVersionRequest {
-            repo_path: setup.review.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&setup.review.repo_root),
             guide_id,
             version: None,
         })
@@ -544,7 +544,7 @@ fn status_of(setup: &Setup, guide_id: &str) -> Option<GuideStatus> {
     setup
         .backend
         .call_now(GetGuideVersionRequest {
-            repo_path: setup.review.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&setup.review.repo_root),
             guide_id: guide_id.to_owned(),
             version: None,
         })

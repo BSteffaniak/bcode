@@ -129,7 +129,7 @@ fn branch_compare_index(
     let source = service
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             sources: vec![ReviewSource {
                 id: "source-1".into(),
                 label: kind.label(),
@@ -146,7 +146,7 @@ fn branch_compare_index(
     loop {
         let page = service
             .index_get(&ReviewIndexRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.to_path_buf().display().to_string(),
                 source: source.clone(),
                 cursor,
                 limit: Some(REVIEW_INDEX_MAX_PAGE_SIZE),

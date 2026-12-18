@@ -626,7 +626,7 @@ impl ContentStamp {
                 threads: header.thread_count,
                 counts: (None, None),
                 layers: header.layers.len(),
-                since: header.since,
+                since: header.since.clone(),
                 versions: header.versions.map(|versions| {
                     (
                         versions.changed_in,

@@ -39,7 +39,7 @@ fn stored(setup: &Setup, version: Option<u32>) -> (GuideVersion, u64) {
     let record = setup
         .backend
         .call_now(GetGuideVersionRequest {
-            repo_path: setup.workspace.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&setup.workspace.repo_root),
             guide_id: "guide-1".to_owned(),
             version,
         })
@@ -52,7 +52,7 @@ fn marked(setup: &Setup) -> Vec<String> {
     setup
         .backend
         .call_now(ListGuideSectionMarksRequest {
-            repo_path: setup.workspace.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&setup.workspace.repo_root),
             guide_id: "guide-1".to_owned(),
         })
         .marks
@@ -297,7 +297,7 @@ fn expand_is_granted_one_section_and_changes_only_its_subtree() {
     )
     .expect("allowed");
     let _ = setup.backend.call_now(SaveGuideVersionRequest {
-        repo_path: setup.workspace.repo_root.clone(),
+        repo_path: std::path::PathBuf::from(&setup.workspace.repo_root),
         version: after,
         expected_revision: revision,
     });
@@ -352,7 +352,7 @@ fn expand_is_granted_one_section_and_changes_only_its_subtree() {
     .expect("allowed");
     let second = again.section("s2.1").unwrap().children[1].id.clone();
     let _ = setup.backend.call_now(SaveGuideVersionRequest {
-        repo_path: setup.workspace.repo_root.clone(),
+        repo_path: std::path::PathBuf::from(&setup.workspace.repo_root),
         version: again,
         expected_revision: revision,
     });
@@ -383,7 +383,7 @@ fn an_ask_thread_is_kept_under_its_section_across_reopening() {
     let threads = setup
         .backend
         .call_now(ListGuideThreadsRequest {
-            repo_path: setup.workspace.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&setup.workspace.repo_root),
             guide_id: "guide-1".to_owned(),
             version: Some(1),
         })
@@ -395,7 +395,7 @@ fn an_ask_thread_is_kept_under_its_section_across_reopening() {
     let bound = setup
         .backend
         .call_now(bcode_code_review_models::GetReviewAssistantRequest {
-            repo_path: setup.workspace.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&setup.workspace.repo_root),
             lookup: bcode_code_review_models::ReviewAssistantLookup::Session {
                 session_id: session.clone(),
             },

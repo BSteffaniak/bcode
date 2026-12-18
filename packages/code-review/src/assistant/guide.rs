@@ -356,7 +356,9 @@ impl ReviewTools<'_> {
                 }
             }
             "since" => GuideScope::Since {
-                baseline: input.and_then(|input| input.baseline).unwrap_or_default(),
+                baseline: input
+                    .and_then(|input| input.baseline.clone())
+                    .unwrap_or_default(),
                 pairs: Vec::new(),
             },
             other => {

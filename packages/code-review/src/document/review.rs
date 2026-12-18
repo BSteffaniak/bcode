@@ -129,7 +129,7 @@ pub struct GroupInfo<'a> {
 /// A request the client should issue on the document's behalf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentNeed {
-    /// Load a file's hunks (`review.file.hunks.get`).
+    /// Load a file's hunks (`file-hunks-get`).
     Hunks {
         /// Ticket to pass back with the result.
         ticket: Ticket,
@@ -139,7 +139,7 @@ pub enum DocumentNeed {
         request: ReviewFileHunksRequest,
     },
     /// Read context lines or the line count of a file's context-side blob
-    /// (`review.blob.lines.get`).
+    /// (`blob-lines-get`).
     BlobLines {
         /// Ticket to pass back with the result.
         ticket: Ticket,
@@ -148,7 +148,7 @@ pub enum DocumentNeed {
         /// Request.
         request: ReviewBlobLinesRequest,
     },
-    /// Load whole-stack layer attribution (`review.stack.attribution`).
+    /// Load whole-stack layer attribution (`stack-attribution`).
     Attribution {
         /// Ticket to pass back with the result.
         ticket: Ticket,
@@ -157,7 +157,7 @@ pub enum DocumentNeed {
         /// Request.
         request: ReviewStackAttributionRequest,
     },
-    /// Load which lines are new since a comparison's baseline (`review.compare.marks`).
+    /// Load which lines are new since a comparison's baseline (`compare-marks`).
     Marks {
         /// Ticket to pass back with the result.
         ticket: Ticket,
@@ -167,7 +167,7 @@ pub enum DocumentNeed {
         request: ReviewCompareMarksRequest,
     },
     /// Load which lines of a working-tree file changed since `HEAD`
-    /// (`review.worktree.marks`).
+    /// (`worktree-marks`).
     WorktreeMarks {
         /// Ticket to pass back with the result.
         ticket: Ticket,
@@ -832,6 +832,7 @@ impl ReviewDocument {
                 let (start, end) = input
                     .source
                     .line_range
+                    .as_ref()
                     .map_or((1, u32::MAX), |range| (range.start.max(1), range.end));
                 revealed.insert(start, end);
             }
@@ -1410,7 +1411,7 @@ impl ReviewDocument {
                     source.head = RevisionRef::commit(head);
                 }
                 let request = ReviewFileHunksRequest {
-                    repo_path: self.repo_path.clone(),
+                    repo_path: self.repo_path.display().to_string(),
                     source,
                     path: self.files[file].entry.path.clone(),
                     old_path: self.files[file].entry.old_path.clone(),
@@ -1442,7 +1443,7 @@ impl ReviewDocument {
         {
             let entry = &self.files[file].entry;
             let request = ReviewStackAttributionRequest {
-                repo_path: self.repo_path.clone(),
+                repo_path: self.repo_path.display().to_string(),
                 stack: stack.stack,
                 path: entry.path.clone(),
                 old_path: entry.old_path.clone(),
@@ -1477,7 +1478,7 @@ impl ReviewDocument {
                 ticket,
                 file: self.files[file].key.clone(),
                 request: ReviewBlobLinesRequest {
-                    repo_path: self.repo_path.clone(),
+                    repo_path: self.repo_path.display().to_string(),
                     blob: selector,
                     start_line: start,
                     count,
@@ -1645,7 +1646,7 @@ impl ReviewDocument {
             hunks,
             ranges,
             binary: response.binary,
-            truncated: response.truncated,
+            truncated: response.truncated.clone(),
             context: BTreeMap::new(),
             covered: IntervalSet::new(),
             unavailable: Vec::new(),
@@ -2442,7 +2443,7 @@ impl ReviewDocument {
     }
 
     /// Accept the diff fingerprints and working-tree content ids of files of `source_id`
-    /// answered by `review.patch_ids.get`, and update their viewed state. Fingerprints of files
+    /// answered by `patch-ids-get`, and update their viewed state. Fingerprints of files
     /// whose hunks were loaded already are kept (they are the same identity).
     pub fn accept_fingerprints(
         &mut self,

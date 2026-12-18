@@ -1,4 +1,4 @@
-//! Source resolution (`review.sources.resolve`) and change tokens (`review.sources.token`).
+//! Source resolution (`sources-resolve`) and change tokens (`sources-token`).
 
 use super::{DataError, git};
 use crate::cache::{CacheKind, ReviewCache};
@@ -50,7 +50,7 @@ pub fn resolve_sources(
     sources: &[ReviewSource],
     provider_resolutions: &[ReviewSourceProviderResolution],
     merge_bases: &MergeBases,
-    options: BrowseOptions,
+    options: &BrowseOptions,
 ) -> Result<ResolveReviewSourcesResponse, DataError> {
     // Only local sources are relative to HEAD; a review of pull requests never reads it.
     let head = if sources.iter().any(|source| {
@@ -153,7 +153,7 @@ fn browse(
 fn selection(
     include: Vec<PathSelector>,
     exclude: Vec<PathSelector>,
-    options: BrowseOptions,
+    options: &BrowseOptions,
 ) -> BrowseSelection {
     BrowseSelection {
         include,
@@ -202,7 +202,7 @@ fn file_set(
     source: &ReviewSource,
     include: &[PathSelector],
     exclude: &[PathSelector],
-    options: BrowseOptions,
+    options: &BrowseOptions,
 ) -> Result<Resolution, DataError> {
     if include.is_empty() {
         return Ok(unresolved("name at least one file, folder or glob"));
@@ -246,7 +246,7 @@ fn working_tree_paths(
 }
 
 /// A file, range, repository, or file set source: browse its files as they are now.
-fn browse_kind(source: &ReviewSource, options: BrowseOptions) -> Result<Resolution, DataError> {
+fn browse_kind(source: &ReviewSource, options: &BrowseOptions) -> Result<Resolution, DataError> {
     Ok(match &source.kind {
         ReviewSourceKind::File { path } => {
             git::validate_relative_path(path)?;
@@ -292,7 +292,7 @@ fn resolve_source(
     source: &ReviewSource,
     provided: Option<&ReviewSourceProviderResolution>,
     memo: &mut GitMemo<'_>,
-    options: BrowseOptions,
+    options: &BrowseOptions,
 ) -> Result<Resolution, DataError> {
     Ok(match &source.kind {
         ReviewSourceKind::WorkingTreeUnstaged => {
@@ -368,7 +368,9 @@ fn resolve_source(
                 }
             }
         }
-        ReviewSourceKind::Unsupported { kind, .. } => Resolution::Diagnostic {
+        ReviewSourceKind::Unsupported {
+            unknown_kind: kind, ..
+        } => Resolution::Diagnostic {
             severity: ReviewSourceDiagnosticSeverity::Warning,
             code: REVIEW_DIAGNOSTIC_UNSUPPORTED_SOURCE,
             message: format!(

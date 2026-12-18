@@ -38,7 +38,7 @@ fn setup(fixture: &GitFixture, width: u16, height: u16) -> Setup {
     let backend = Arc::new(TestBackend::default());
     let workspace = ReviewWorkspace {
         id: "parity-review".to_owned(),
-        ..ReviewWorkspace::from_target(fixture.root().to_path_buf(), fixture_branch_compare())
+        ..ReviewWorkspace::from_target(fixture.root(), fixture_branch_compare())
     };
     let _ = backend.call_now(UpdateReviewWorkspaceRequest {
         repo_path: workspace.repo_root.clone(),
@@ -47,7 +47,7 @@ fn setup(fixture: &GitFixture, width: u16, height: u16) -> Setup {
     });
     let surface = ReviewSurface::new(
         backend.services(),
-        workspace.repo_root.clone(),
+        std::path::PathBuf::from(&workspace.repo_root),
         workspace.sources.clone(),
         workspace.title.clone(),
         ReviewViewConfig::default(),
@@ -70,7 +70,7 @@ fn scope(setup: &Setup) -> NoteScope {
 fn drafts(setup: &Setup) -> Vec<String> {
     let scope = scope(setup);
     let response: ListDraftsResponse = setup.backend.call_now(ListDraftsRequest {
-        repo_path: scope.repo_path,
+        repo_path: scope.repo_path.display().to_string(),
         target: scope.target,
         scope: scope.scope,
     });
@@ -85,7 +85,7 @@ fn suggestions(setup: &Setup) -> Vec<(String, ReviewSuggestionStatus)> {
     let scope = scope(setup);
     let response: ListReviewSuggestionsResponse =
         setup.backend.call_now(ListReviewSuggestionsRequest {
-            repo_path: scope.repo_path,
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target,
             scope: scope.scope,
         });
@@ -102,7 +102,7 @@ fn exchanges(setup: &Setup) -> Vec<bcode_code_review_models::ReviewAiExchange> {
     let scope = scope(setup);
     let response: ListReviewAiExchangesResponse =
         setup.backend.call_now(ListReviewAiExchangesRequest {
-            repo_path: scope.repo_path,
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target,
             scope: scope.scope,
         });
@@ -278,7 +278,7 @@ fn threads_fold_resolved_threads_hide_and_both_persist() {
     reopened.viewed_threads = stored.viewed_threads;
     let surface = ReviewSurface::new(
         setup.backend.services(),
-        reopened.repo_root.clone(),
+        std::path::PathBuf::from(&reopened.repo_root),
         reopened.sources.clone(),
         reopened.title.clone(),
         ReviewViewConfig::default(),
@@ -747,7 +747,7 @@ fn saving_a_transient_review_moves_its_ai_questions() {
         let scope = NoteScope::for_workspace(workspace);
         let response: ListReviewAiExchangesResponse =
             backend.call_now(ListReviewAiExchangesRequest {
-                repo_path: scope.repo_path,
+                repo_path: scope.repo_path.display().to_string(),
                 target: scope.target,
                 scope: scope.scope,
             });
@@ -980,7 +980,7 @@ fn backtick_lists_files_flat_keeps_the_selection_and_the_tree_comes_back_as_left
     );
     let surface = ReviewSurface::new(
         setup.backend.services(),
-        reopened.repo_root.clone(),
+        std::path::PathBuf::from(&reopened.repo_root),
         reopened.sources.clone(),
         reopened.title.clone(),
         ReviewViewConfig::default(),
@@ -998,12 +998,12 @@ fn a_configured_flat_list_applies_until_the_reviewer_chooses() {
     let config: ReviewViewConfig = toml::from_str("file_layout = \"flat\"").expect("config");
     let workspace = ReviewWorkspace {
         id: "configured-flat".to_owned(),
-        ..ReviewWorkspace::from_target(fixture.root().to_path_buf(), fixture_branch_compare())
+        ..ReviewWorkspace::from_target(fixture.root(), fixture_branch_compare())
     };
     let backend = Arc::new(TestBackend::default());
     let surface = ReviewSurface::new(
         backend.services(),
-        workspace.repo_root.clone(),
+        std::path::PathBuf::from(&workspace.repo_root),
         workspace.sources.clone(),
         workspace.title.clone(),
         config,

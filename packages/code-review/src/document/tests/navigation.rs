@@ -9,7 +9,6 @@ use bcode_code_review_models::{
     DraftAnchor, DraftComment, ReviewAnchorKind, ReviewLineKind, ReviewLineSide, ReviewTarget,
     ReviewThreadKind, ReviewThreadSeverity, ReviewWorkspace,
 };
-use std::path::PathBuf;
 
 fn fake() -> Fake {
     let edits = [
@@ -216,9 +215,11 @@ fn thread_and_unviewed_motions_and_jumps() {
     assert_eq!(jump.key, thread("in-c"));
     assert_eq!(jump.needs_load, None);
 
-    let mut workspace =
-        ReviewWorkspace::from_target(PathBuf::from("/repo"), ReviewTarget::WorkingTreeUnstaged);
-    workspace.viewed_files.insert("b.rs".into());
+    let mut workspace = ReviewWorkspace::from_target(
+        std::path::Path::new("/repo"),
+        ReviewTarget::WorkingTreeUnstaged,
+    );
+    bcode_code_review_models::sorted_set::insert(&mut workspace.viewed_files, "b.rs".into());
     doc.set_viewed_marks(&workspace);
     let next = doc
         .navigate(0, NavKind::UnviewedFile, Direction::Forward)

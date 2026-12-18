@@ -146,7 +146,7 @@ impl ReviewEntry {
                 .map(|source| source.label.clone())
                 .collect(),
             pull_requests: pull_request_numbers(&workspace.sources),
-            repo_root: workspace.repo_root.clone(),
+            repo_root: std::path::PathBuf::from(&workspace.repo_root),
             viewed_files: workspace.viewed_files.len(),
             archived: workspace.archived_at_ms.is_some(),
             created_at_ms: workspace.created_at_ms,
@@ -242,7 +242,7 @@ impl ReviewTools<'_> {
         query: Option<&str>,
     ) -> Result<ReviewEntries, AssistantError> {
         let response = self.store.list_workspaces(&ListReviewWorkspacesRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             include_archived,
         })?;
         let query = query
@@ -322,7 +322,7 @@ impl ReviewTools<'_> {
             .filter(|title| !title.is_empty());
         let labels: Vec<Option<String>> = sources.iter().map(|(_, label)| label.clone()).collect();
         let mut draft = crate::scope::transient_workspace(
-            repo_path.to_path_buf(),
+            repo_path,
             None,
             sources.into_iter().map(|(kind, _)| kind).collect(),
         );
@@ -336,7 +336,7 @@ impl ReviewTools<'_> {
         }
         draft.title = title.unwrap_or_else(|| crate::scope::default_title(&draft.sources));
         let response = self.store.create_workspace(CreateReviewWorkspaceRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             title: Some(draft.title),
             sources: draft.sources,
             presentation,
@@ -378,7 +378,7 @@ impl ReviewTools<'_> {
                 }
                 self.store
                     .archive_workspace(ArchiveReviewWorkspaceRequest {
-                        repo_path: repo_path.to_path_buf(),
+                        repo_path: repo_path.display().to_string(),
                         workspace_id: id.to_owned(),
                     })?;
                 return Ok(ReviewEntry::of(&self.saved_or_missing(repo_path, id)?));
@@ -408,7 +408,7 @@ impl ReviewTools<'_> {
     ) -> Result<ReviewWorkspace, AssistantError> {
         self.store
             .get_workspace(GetReviewWorkspaceRequest {
-                repo_path: repo_path.to_path_buf(),
+                repo_path: repo_path.display().to_string(),
                 workspace_id: id.to_owned(),
             })?
             .workspace
@@ -429,7 +429,7 @@ impl ReviewTools<'_> {
         Ok(self
             .store
             .update_workspace(UpdateReviewWorkspaceRequest {
-                repo_path: repo_path.to_path_buf(),
+                repo_path: repo_path.display().to_string(),
                 workspace,
                 base: Some(base),
             })?
@@ -504,7 +504,7 @@ impl ReviewTools<'_> {
             // Only these files' marks are written; marks the open review or another writer
             // changed meanwhile stay.
             self.store.update_workspace(UpdateReviewWorkspaceRequest {
-                repo_path: review.repo_root.clone(),
+                repo_path: review.repo_root.display().to_string(),
                 workspace: record,
                 base: Some(base),
             })?;
@@ -668,13 +668,13 @@ impl ReviewTools<'_> {
             };
             for chunk in paths.chunks(bcode_code_review_models::REVIEW_PATCH_IDS_MAX_PATHS) {
                 let now = self.data.patch_ids_get(&ReviewPatchIdsRequest {
-                    repo_path: review.repo_root.clone(),
+                    repo_path: review.repo_root.display().to_string(),
                     base: resolved.base.clone(),
                     head: resolved.head.clone(),
                     paths: chunk.to_vec(),
                 })?;
                 let then = self.data.patch_ids_get(&ReviewPatchIdsRequest {
-                    repo_path: review.repo_root.clone(),
+                    repo_path: review.repo_root.display().to_string(),
                     base: bcode_code_review_models::RevisionRef::commit(then_base.clone()),
                     head: bcode_code_review_models::RevisionRef::commit(then_head.clone()),
                     paths: chunk.to_vec(),

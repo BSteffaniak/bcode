@@ -9,7 +9,7 @@
 //! Every call here blocks (providers run git and talk to the network); callers run them on
 //! blocking threads. Before resolving a workspace, the client asks the matching provider to
 //! resolve stacks and fetch pull requests for every pull-request, stack-layer, and stack source,
-//! and passes the answers to `review.sources.resolve` as [`ReviewSourceProviderResolution`]
+//! and passes the answers to `sources-resolve` as [`ReviewSourceProviderResolution`]
 //! values. Without a matching provider a source gets no answer and resolves to a
 //! `provider_required` diagnostic; every other source keeps working.
 
@@ -625,7 +625,7 @@ pub fn gather_provider_resolutions(
         .collect()
 }
 
-/// Build the `review.sources.resolve` request for a workspace, asking `registry`'s providers
+/// Build the `sources-resolve` request for a workspace, asking `registry`'s providers
 /// about its provider-backed sources first (stacks with `max_layers`).
 #[must_use]
 pub fn resolve_request_with_providers(
@@ -650,7 +650,7 @@ pub fn resolve_request_with_providers(
     };
     ResolveReviewSourcesRequest {
         browse: bcode_code_review_models::BrowseOptions::default(),
-        repo_path: repo_path.to_path_buf(),
+        repo_path: repo_path.display().to_string(),
         sources,
         provider_resolutions,
     }

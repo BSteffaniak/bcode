@@ -17,7 +17,7 @@ struct WorkspaceColumns {
 impl WorkspaceColumns {
     fn of(workspace: &ReviewWorkspace) -> Result<Self, StoreError> {
         Ok(Self {
-            sources: serde_json::to_string(&workspace.sources)?,
+            sources: bcode_code_review_models::stored_sources::to_string(&workspace.sources)?,
             viewed_files: serde_json::to_string(&workspace.viewed_files)?,
             viewed_marks: serde_json::to_string(&workspace.viewed_marks)?,
             group_viewed_marks: serde_json::to_string(&workspace.group_viewed_marks)?,
@@ -174,7 +174,7 @@ impl<'a> CodeReviewDb<'a> {
         let updated = self
             .db
             .update("review_workspaces")
-            .value("repo_root", workspace.repo_root.display().to_string())
+            .value("repo_root", workspace.repo_root.clone())
             .value("title", workspace.title.clone())
             .value("sources_json", columns.sources)
             .value("viewed_files_json", columns.viewed_files)
@@ -202,7 +202,7 @@ impl<'a> CodeReviewDb<'a> {
         self.db
             .insert("review_workspaces")
             .value("workspace_id", workspace.id.clone())
-            .value("repo_root", workspace.repo_root.display().to_string())
+            .value("repo_root", workspace.repo_root.clone())
             .value("title", workspace.title.clone())
             .value("sources_json", columns.sources)
             .value("viewed_files_json", columns.viewed_files)
@@ -2163,17 +2163,18 @@ pub fn suggestion_status_from_str(value: &str) -> Result<ReviewSuggestionStatus,
 }
 
 pub fn workspace_from_row(row: &Row) -> Result<ReviewWorkspace, StoreError> {
-    let sources: Vec<ReviewSource> = serde_json::from_str(&required_text(row, "sources_json")?)?;
+    let sources =
+        bcode_code_review_models::stored_sources::from_str(&required_text(row, "sources_json")?)?;
     let viewed_files = optional_text(row, "viewed_files_json")
         .map_or_else(|| Ok(BTreeSet::new()), |json| serde_json::from_str(&json))?;
     Ok(ReviewWorkspace {
         id: required_text(row, "workspace_id")?,
         title: required_text(row, "title")?,
-        repo_root: PathBuf::from(required_text(row, "repo_root")?),
+        repo_root: required_text(row, "repo_root")?,
         sources,
         created_at_ms: Some(i64_to_u64(required_i64(row, "created_at_ms")?)),
         updated_at_ms: Some(i64_to_u64(required_i64(row, "updated_at_ms")?)),
-        viewed_files,
+        viewed_files: viewed_files.into_iter().collect(),
         archived_at_ms: optional_i64(row, "archived_at_ms").map(i64_to_u64),
         group_viewed_marks: optional_text(row, "group_viewed_marks_json")
             .map_or_else(|| Ok(BTreeMap::new()), |json| serde_json::from_str(&json))?,

@@ -146,15 +146,12 @@ impl Harness {
                 number: 7,
             });
         }
-        let workspace = bcode_code_review::scope::transient_workspace(
-            self.fixture.root().to_path_buf(),
-            None,
-            kinds,
-        );
+        let workspace =
+            bcode_code_review::scope::transient_workspace(self.fixture.root(), None, kinds);
         let resolved = ReviewData::default()
             .resolve_sources(&ResolveReviewSourcesRequest {
                 browse: bcode_code_review_models::BrowseOptions::default(),
-                repo_path: self.fixture.root().to_path_buf(),
+                repo_path: self.fixture.root().display().to_string(),
                 sources: workspace.sources[..1].to_vec(),
                 provider_resolutions: Vec::new(),
             })
@@ -187,9 +184,9 @@ impl Harness {
         let resolved = data
             .resolve_sources(&ResolveReviewSourcesRequest {
                 browse: bcode_code_review_models::BrowseOptions::default(),
-                repo_path: self.fixture.root().to_path_buf(),
+                repo_path: self.fixture.root().display().to_string(),
                 sources: ReviewWorkspace::from_target(
-                    self.fixture.root().to_path_buf(),
+                    self.fixture.root(),
                     ReviewTarget::LastCommit,
                 )
                 .sources,
@@ -198,7 +195,7 @@ impl Harness {
             .expect("resolve");
         let hunks = data
             .file_hunks_get(&ReviewFileHunksRequest {
-                repo_path: self.fixture.root().to_path_buf(),
+                repo_path: self.fixture.root().display().to_string(),
                 source: resolved.sources[0].clone(),
                 path: path.to_owned(),
                 old_path: None,
@@ -379,7 +376,7 @@ fn writes_land_where_the_review_app_reads_them() {
     let drafts = harness
         .store()
         .list_drafts(&ListDraftsRequest {
-            repo_path: harness.fixture.root().to_path_buf(),
+            repo_path: harness.fixture.root().display().to_string(),
             target,
             scope: Some(scope),
         })
@@ -424,7 +421,7 @@ fn writes_land_where_the_review_app_reads_them() {
     let record = harness
         .store()
         .get_workspace(GetReviewWorkspaceRequest {
-            repo_path: harness.fixture.root().to_path_buf(),
+            repo_path: harness.fixture.root().display().to_string(),
             workspace_id: bcode_code_review::scope::annotation_workspace_id(&workspace),
         })
         .expect("record")
@@ -740,7 +737,7 @@ impl Harness {
         let (target, scope) = bcode_code_review::scope::annotation_scope(workspace);
         self.store()
             .save_conversation(bcode_code_review_models::SaveReviewConversationRequest {
-                repo_path: self.fixture.root().to_path_buf(),
+                repo_path: self.fixture.root().display().to_string(),
                 target,
                 scope: Some(scope),
                 snapshot,
@@ -952,7 +949,7 @@ fn a_detached_session_must_name_its_review() {
     harness
         .store()
         .bind_assistant(BindReviewAssistantRequest {
-            repo_path: workspace.repo_root,
+            repo_path: std::path::PathBuf::from(workspace.repo_root),
             binding,
         })
         .expect("detach");
@@ -978,7 +975,7 @@ fn stored(harness: &Harness, root: &std::path::Path, id: &str) -> ReviewWorkspac
     harness
         .store()
         .get_workspace(GetReviewWorkspaceRequest {
-            repo_path: root.to_path_buf(),
+            repo_path: root.display().to_string(),
             workspace_id: id.to_owned(),
         })
         .expect("get")
@@ -1304,7 +1301,7 @@ fn files_are_marked_viewed_by_list_glob_layer_and_unchanged_since_a_pass() {
     let resolved = ReviewData::default()
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: harness.fixture.root().to_path_buf(),
+            repo_path: harness.fixture.root().display().to_string(),
             sources: workspace.sources.clone(),
             provider_resolutions: Vec::new(),
         })
@@ -1318,7 +1315,7 @@ fn files_are_marked_viewed_by_list_glob_layer_and_unchanged_since_a_pass() {
     harness
         .store()
         .update_workspace(bcode_code_review_models::UpdateReviewWorkspaceRequest {
-            repo_path: harness.fixture.root().to_path_buf(),
+            repo_path: harness.fixture.root().display().to_string(),
             workspace,
             base: None,
         })
@@ -1435,7 +1432,7 @@ fn a_stack_review_named_by_id_resolves_from_the_stack_it_last_opened_with() {
     harness
         .store()
         .update_workspace(bcode_code_review_models::UpdateReviewWorkspaceRequest {
-            repo_path: root,
+            repo_path: root.display().to_string(),
             workspace,
             base: None,
         })
@@ -1691,7 +1688,7 @@ fn commits_review(
     harness
         .store()
         .update_workspace(bcode_code_review_models::UpdateReviewWorkspaceRequest {
-            repo_path: root,
+            repo_path: root.display().to_string(),
             workspace,
             base: None,
         })
@@ -1752,7 +1749,7 @@ fn a_selection_whose_aliases_pin_one_commit_is_an_ordinary_source() {
     let drafts = harness
         .store()
         .list_drafts(&ListDraftsRequest {
-            repo_path: root,
+            repo_path: root.display().to_string(),
             target,
             scope: Some(scope),
         })
@@ -1773,7 +1770,7 @@ fn marks_saved_before_a_selection_was_a_series_carry_over_once() {
     // Saved in the ungrouped format of a contiguous selection: one diff, workspace-wide marks.
     let legacy = path.clone();
     let (id, source_id) = commits_review(&mut harness, &["HEAD~1", "HEAD"], move |workspace| {
-        workspace.viewed_files.insert(legacy);
+        bcode_code_review_models::sorted_set::insert(&mut workspace.viewed_files, legacy);
     });
     let combined = bcode_code_review_models::ReviewGroupKey::Combined { source_id }.selector();
     let files = listed_files(&mut harness, &id);
@@ -1884,7 +1881,7 @@ fn every_stack_representation_stays_addressable_whichever_view_is_saved() {
         harness
             .store()
             .update_workspace(bcode_code_review_models::UpdateReviewWorkspaceRequest {
-                repo_path: harness.fixture.root().to_path_buf(),
+                repo_path: harness.fixture.root().display().to_string(),
                 workspace,
                 base: None,
             })

@@ -115,11 +115,11 @@ impl ReviewSurface {
         self.workspace.get_or_insert_with(|| ReviewWorkspace {
             id: TRANSIENT_WORKSPACE_ID.to_owned(),
             title: title.clone(),
-            repo_root: repo.clone(),
+            repo_root: repo.display().to_string(),
             sources: sources.clone(),
             created_at_ms: None,
             updated_at_ms: None,
-            viewed_files: std::collections::BTreeSet::new(),
+            viewed_files: Vec::new(),
             archived_at_ms: None,
             group_viewed_marks: std::collections::BTreeMap::new(),
             viewed_marks: Vec::new(),
@@ -480,7 +480,7 @@ impl ReviewSurface {
         let services = self.services.clone();
         let inbox = self.inbox.clone();
         let search = bcode_code_review_models::ReviewFilesSearchRequest {
-            repo_path: self.repo_path.clone(),
+            repo_path: self.repo_path.display().to_string(),
             query: request.query,
             revision: Some(bcode_code_review_models::RevisionRef::WorkingTree),
             cursor: None,

@@ -3,11 +3,15 @@
 //! Provider plugins (for example the GitHub plugin) list pull requests, detect stacks of
 //! pull requests, and fetch a pull request's commits into the local repository. The code review
 //! plugin stays provider-neutral: a client asks the provider through this interface and passes
-//! what it learned to `review.sources.resolve` as [`ReviewSourceProviderResolution`] values,
+//! what it learned to `sources-resolve` as [`ReviewSourceProviderResolution`] values,
 //! which the code review service turns into revision-pinned sources.
 //!
 //! Every type here is provider-neutral: no forge-specific identifiers or fields.
 
+use crate::{
+    PullRequestSummary, ResolvedReviewStack, ReviewPullFetchResult, ReviewStack,
+    ReviewStackAttributionResponse, ReviewStackLayer, ReviewStackLineAttribution,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -26,8 +30,6 @@ pub const OP_REVIEW_SOURCE_STACK_RESOLVE: &str = "review_source.stack.resolve";
 pub const OP_REVIEW_SOURCE_PULL_FETCH: &str = "review_source.pull.fetch";
 /// Operation that makes several pull requests' head and base commits local at once.
 pub const OP_REVIEW_SOURCE_PULLS_FETCH: &str = "review_source.pulls.fetch";
-/// Code review operation that attributes a whole-stack file diff to the stack's layers.
-pub const OP_REVIEW_STACK_ATTRIBUTION: &str = "review.stack.attribution";
 
 /// Error code: the repository is not served by this provider (for example another host).
 pub const REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY: &str = "unsupported_repository";
@@ -168,39 +170,6 @@ pub struct ReviewSourceProviderManifest {
     pub conversation: crate::ConversationCapabilities,
 }
 
-/// A pull request as a review source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PullRequestSummary {
-    /// Number within the repository.
-    pub number: u64,
-    /// Title.
-    pub title: String,
-    /// Author login, when known.
-    #[serde(default)]
-    pub author: Option<String>,
-    /// Branch the changes go into.
-    pub base_branch: String,
-    /// Branch the changes come from.
-    pub head_branch: String,
-    /// Commit the head branch points at, as the provider last saw it.
-    pub head_oid: String,
-    /// Commit the base branch points at, when the provider reports it.
-    #[serde(default)]
-    pub base_oid: Option<String>,
-    /// Whether a review is requested from the current user.
-    #[serde(default)]
-    pub review_requested_from_me: bool,
-    /// Whether the pull request is a draft.
-    #[serde(default)]
-    pub draft: bool,
-    /// Last update time (RFC 3339), when known.
-    #[serde(default)]
-    pub updated: Option<String>,
-    /// Web page, when the provider has one.
-    #[serde(default)]
-    pub url: Option<String>,
-}
-
 /// Request payload for `review_source.pulls.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSourcePullsListRequest {
@@ -282,47 +251,6 @@ pub struct ReviewSourceStackResolveRequest {
     pub hints: Vec<String>,
 }
 
-/// One layer of a stack.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewStackLayer {
-    /// The layer's pull request.
-    pub pull: PullRequestSummary,
-    /// Pull request number of the layer below; `None` for the bottom layer, which targets the
-    /// trunk.
-    #[serde(default)]
-    pub parent: Option<u64>,
-}
-
-/// An open pull request that shares a parent layer with the chain but is not part of it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewStackSibling {
-    /// Pull request number of the shared parent layer.
-    pub parent: u64,
-    /// The sibling pull request.
-    pub pull: PullRequestSummary,
-}
-
-/// A linear chain of pull requests where each pull request's base branch is the head branch of
-/// the one below it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewStack {
-    /// Branch the bottom layer targets: the default branch for a complete stack.
-    pub trunk: String,
-    /// Whether `trunk` is the repository's default branch. `false` means the stack is missing a
-    /// layer (for example a closed pull request) or targets another long-lived branch.
-    pub rooted_at_default_branch: bool,
-    /// Layers from the trunk to the top.
-    pub layers: Vec<ReviewStackLayer>,
-    /// The pull request the stack was resolved for.
-    pub requested: u64,
-    /// Open pull requests that branch off a layer of the chain without being part of it.
-    #[serde(default)]
-    pub siblings: Vec<ReviewStackSibling>,
-    /// Human-readable notes: missing layers, guarded cycles, ambiguous branches.
-    #[serde(default)]
-    pub warnings: Vec<String>,
-}
-
 impl ReviewStack {
     /// Return the layer for pull request `number`.
     #[must_use]
@@ -401,144 +329,12 @@ pub struct ReviewSourcePullsFetchResponse {
     pub fetched: Vec<ReviewPullFetchResult>,
 }
 
-/// Response payload for `review_source.pull.fetch`: the pull request's commits exist locally.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPullFetchResult {
-    /// Pull request number.
-    pub number: u64,
-    /// Local reference now holding the head commit.
-    pub head_ref: String,
-    /// Full head commit id.
-    pub head_oid: String,
-    /// Base branch name on the provider.
-    pub base_branch: String,
-    /// Local reference now holding the base branch's commit.
-    pub base_ref: String,
-    /// Full commit id of the base branch.
-    pub base_oid: String,
-}
-
-/// What the client learned from a provider for one provider-backed workspace source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourceProviderResolution {
-    /// Workspace source id.
-    pub source_id: String,
-    /// Provider answer.
-    pub outcome: ReviewSourceProviderOutcome,
-}
-
-/// Provider answer for one workspace source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ReviewSourceProviderOutcome {
-    /// The pull requests were fetched (and, for stack kinds, the stack resolved).
-    Resolved {
-        /// The stack, for stack-layer and stack sources.
-        #[serde(default)]
-        stack: Option<ReviewStack>,
-        /// Fetch results for every pull request the source needs.
-        fetched: Vec<ReviewPullFetchResult>,
-    },
-    /// The provider failed; the service reports a `provider_failed` diagnostic.
-    Failed {
-        /// Provider error code.
-        code: String,
-        /// Human-readable message.
-        message: String,
-    },
-}
-
-/// One layer of a stack pinned to local commits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResolvedStackLayer {
-    /// Pull request number.
-    pub number: u64,
-    /// Pull request title.
-    pub title: String,
-    /// Base commit of the layer's own diff: the merge base of the layer below's head (or the
-    /// trunk for the bottom layer) and this layer's head.
-    pub base_oid: String,
-    /// Head commit of the layer.
-    pub head_oid: String,
-    /// Branch the pull request goes into, when the provider reported it.
-    #[serde(default)]
-    pub base_branch: String,
-    /// Branch the pull request comes from, when the provider reported it.
-    #[serde(default)]
-    pub head_branch: String,
-}
-
-/// A stack source pinned to local commits, returned by `review.sources.resolve` for stack and
-/// stack-layer sources.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResolvedReviewStack {
-    /// Workspace source id.
-    pub source_id: String,
-    /// Trunk branch name.
-    pub trunk: String,
-    /// Commit of the trunk branch.
-    pub trunk_oid: String,
-    /// Merge base of the trunk and the top layer: the base of the whole-stack diff.
-    pub base_oid: String,
-    /// Layers from the trunk up to the reviewed layer (stack-layer sources) or the stack's top
-    /// (stack sources).
-    pub layers: Vec<ResolvedStackLayer>,
-}
-
 impl ResolvedReviewStack {
     /// Head commit of the top layer, when the stack has layers.
     #[must_use]
     pub fn top_oid(&self) -> Option<&str> {
         self.layers.last().map(|layer| layer.head_oid.as_str())
     }
-}
-
-/// Request payload for `review.stack.attribution`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewStackAttributionRequest {
-    /// Absolute repository path.
-    pub repo_path: PathBuf,
-    /// The resolved stack.
-    pub stack: ResolvedReviewStack,
-    /// File path at the top layer (or the base path for files deleted by the stack).
-    pub path: String,
-    /// File path at the stack's base when the stack renamed it.
-    #[serde(default)]
-    pub old_path: Option<String>,
-}
-
-/// Inclusive line range of one side of a whole-stack diff introduced by one layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ReviewStackLineAttribution {
-    /// First line (1-based, inclusive).
-    pub start: u32,
-    /// Last line (1-based, inclusive).
-    pub end: u32,
-    /// Pull request number of the layer that introduced (new side) or removed (old side) the
-    /// lines.
-    pub layer: u64,
-    /// Where the range starts in that layer's own diff: on the new side, the line in the
-    /// layer's head; on the old side, the line in the head of the layer below (the trunk merge
-    /// base for the bottom layer). Consecutive lines of a range are consecutive there too.
-    /// Absent in answers from services that predate it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layer_line: Option<u32>,
-}
-
-/// Response payload for `review.stack.attribution`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewStackAttributionResponse {
-    /// File path.
-    pub path: String,
-    /// Ranges of the top layer's file (new side of the whole-stack diff) and the layer that last
-    /// wrote each. Lines not listed come from the stack's base unchanged.
-    pub new_ranges: Vec<ReviewStackLineAttribution>,
-    /// Ranges of the base file (old side of the whole-stack diff) and the layer that removed
-    /// each. Lines not listed survive to the top layer.
-    pub old_ranges: Vec<ReviewStackLineAttribution>,
-    /// Whether the file is binary in any layer (no line attribution is possible).
-    #[serde(default)]
-    pub binary: bool,
 }
 
 impl ReviewStackAttributionResponse {
@@ -595,6 +391,7 @@ impl ReviewStackLineAttribution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReviewSourceProviderOutcome;
 
     fn pull(number: u64) -> PullRequestSummary {
         PullRequestSummary {

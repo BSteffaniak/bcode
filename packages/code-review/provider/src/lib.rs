@@ -381,7 +381,11 @@ pub fn serve_discovery(
 pub type ServiceCall = Box<dyn Fn(&str, Vec<u8>) -> ProviderResult<Vec<u8>> + Send + Sync>;
 
 /// Answer `E` with `answer`: decode its checked request frame, encode the response's.
-fn serve<E: TypedServiceEndpoint>(
+///
+/// # Errors
+/// [`ERROR_INVALID_REQUEST`] for a payload that is not `E`'s request frame, else `answer`'s
+/// failure.
+pub fn serve<E: TypedServiceEndpoint>(
     payload: &[u8],
     answer: impl FnOnce(E::Request) -> ProviderResult<E::Response>,
 ) -> ProviderResult<Vec<u8>>

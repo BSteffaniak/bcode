@@ -51,7 +51,7 @@ pub fn excerpt<S: AsRef<str>>(lines: &[S]) -> String {
 }
 
 /// The lines of `lines` in `interval` (1-based, inclusive); `None` when out of bounds.
-pub fn slice<S>(lines: &[S], interval: ReviewLineInterval) -> Option<&[S]> {
+pub fn slice<'a, S>(lines: &'a [S], interval: &ReviewLineInterval) -> Option<&'a [S]> {
     let start = usize::try_from(interval.start).ok()?.checked_sub(1)?;
     let end = usize::try_from(interval.end).ok()?;
     (start < end && end <= lines.len()).then(|| &lines[start..end])

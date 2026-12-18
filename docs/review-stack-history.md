@@ -133,7 +133,7 @@ Every result is content-addressed by commit and tree ids and cached.
   * *with the rebase* when either fork point is unknown or no replay baseline can be determined: head against
     head, said so on the layer and its files;
   * *unavailable* when A's commits cannot be had (after one batched fetch by id).
-* **Line marks** for one file (`review.compare.marks`, a document need like whole-stack
+* **Line marks** for one file (`compare-marks`, a document need like whole-stack
   attribution), from two `git diff -U0` runs limited to the file's paths, `replay → head(B)` and
   `fork(B) → replay`:
   * new-side lines added in `replay → head(B)` are **new since the baseline**;
@@ -432,7 +432,7 @@ the file, on the layer), and comparisons add where the data allows:
   viewed matcher already keeps such files viewed through a rebase, and "unchanged since you
   looked" folding is the comparison's job and never marks anything viewed. `carried_over` on
   `FileHeaderItem` becomes `since: Option<FileSince>`. The data operations it used
-  (`review.revisions.compare`, `review.patch_ids.get`) stay for other callers or are removed when
+  (`revisions-compare`, `patch-ids-get`) stay for other callers or are removed when
   none remain.
 * **The separate-review path** is removed: `Action::OpenReview`, the app's `return_to` stack,
   `history::sources_of`, `Message::HistoryCompared` opening reviews, `since_last` source swapping,
@@ -546,7 +546,7 @@ Each step is independently committable with its tests, and leaves the app workin
 1. **Looks and layer deltas (data layer).** `layer_looks` table and migration,
    `review.looks.record`/`list`, idempotent seeding from `reviewed_revisions` and viewer
    verdicts, refs for looked heads, baseline resolution (engaged rule, pinning inputs),
-   deterministic replay commits, `LayerDelta` with per-file summaries, `review.compare.marks`,
+   deterministic replay commits, `LayerDelta` with per-file summaries, `compare-marks`,
    and the new cache kinds. `history::compare` returns deltas; existing callers adapt.
    *Tests:* synthetic restacked repositories: one layer edited and the rest rebased (deltas:
    changed, rebased only, unchanged); a fast-forward; a retarget; a conflicting replay (with the
@@ -601,9 +601,9 @@ Built:
   `MAX_LOOK_HEADS_PER_PULL` heads, pruned heads reported so their refs can be released), seeding
   helpers for completed passes and forge verdicts (`history::looks::pass_looks`,
   `forge_review_looks`), baseline selection (`history::looks::last_looked`, `baseline_pair`),
-  deterministic replay commits, layer deltas (`review.compare.layers`,
-  `history::delta::layer_deltas`), line marks (`review.compare.marks`), keeping looked heads
-  (`review.versions.keep`), and the `Replay`, `Delta` and `Marks` cache kinds.
+  deterministic replay commits, layer deltas (`compare-layers`,
+  `history::delta::layer_deltas`), line marks (`compare-marks`), keeping looked heads
+  (`versions-keep`), and the `Replay`, `Delta` and `Marks` cache kinds.
 * **Step 2 (document overlay).** `ReviewDocument::set_comparison` / `set_compare_view` /
   `set_compare_files_shown` / `toggle_removal` / `accept_marks`, `FileSince` on file headers,
   `DocumentNeed::Marks`, both views (changes-view hunks are requested from the replay commit),
@@ -615,7 +615,7 @@ Built:
   when a file is marked viewed, a comment, reply or AI question is made, a pass is completed or
   published, the reviewer's own forge reviews are read, or a layer stays current for
   `compare.dwell_seconds`; the last-looked baseline is resolved per layer and pinned for the
-  session; every layer is compared in one `review.compare.layers` call (the current layer first)
+  session; every layer is compared in one `compare-layers` call (the current layer first)
   and laid over the document, again only for pairs that changed. The comparison row
   (`compare_bar.rs`: control, summary with progress, push timeline) and the reopen banner;
   `b` (`compare_baseline`) opens the comparison menu (`compare_menu.rs`); `shift+l` is
@@ -678,7 +678,7 @@ Not built yet:
   either view regardless of the line's kind there (a line added in the full change is context in
   the changes view).
 * **Removed-since markers** whose position is inside hidden context are placed before that gap.
-* **Version steps** use `review.compare.layers` on each pair of consecutive available versions
+* **Version steps** use `compare-layers` on each pair of consecutive available versions
   (cached as `Delta`s) instead of a separate `FileSteps` kind; they are asked for the current
   layer, once per head, when the history knows that head (else the history is read again once
   and the steps wait for it). Steps carry their versions' numbers as the version list counts

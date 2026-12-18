@@ -201,7 +201,7 @@ pub fn page(
         offset: query.offset,
         next_offset: (end < matching.len()).then_some(end),
         omitted_resolved,
-        omitted_unread: snapshot.omitted,
+        omitted_unread: usize::try_from(snapshot.omitted).unwrap_or(usize::MAX),
         read_at_ms: Some(snapshot.read_at_ms),
         note: None,
     }

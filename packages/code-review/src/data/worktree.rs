@@ -1,4 +1,4 @@
-//! Uncommitted-change marks (`review.worktree.marks`): the lines of working-tree files that
+//! Uncommitted-change marks (`worktree-marks`): the lines of working-tree files that
 //! differ from `HEAD`, staged or not.
 //!
 //! One request runs at most four git processes whatever its size: `rev-parse` for `HEAD`,

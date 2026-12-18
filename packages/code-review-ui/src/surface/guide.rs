@@ -1159,8 +1159,8 @@ impl ReviewSurface {
                     })
             });
         current.map_or_else(
-            || (target.revision.clone(), target.cited),
-            |revision| (revision, target.lines),
+            || (target.revision.clone(), target.cited.clone()),
+            |revision| (revision, target.lines.clone()),
         )
     }
 
@@ -1270,7 +1270,7 @@ impl ReviewSurface {
             source_id: None,
             path: path.to_owned(),
             side: ReviewLineSide::New,
-            lines,
+            lines: lines.clone(),
             relation: CitationRelation::InReview,
             revision: RevisionRef::WorkingTree,
             cited: lines,

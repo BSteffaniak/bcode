@@ -73,7 +73,7 @@ fn resolve(service: &ReviewData, repo: &Path, sources: Vec<ReviewSource>) -> Vec
     service
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             sources,
             provider_resolutions: Vec::new(),
         })
@@ -87,7 +87,7 @@ fn inputs(service: &ReviewData, repo: &Path, resolved: Vec<ResolvedSource>) -> V
         .map(|source| {
             let entries = service
                 .index_get(&ReviewIndexRequest {
-                    repo_path: repo.to_path_buf(),
+                    repo_path: repo.to_path_buf().display().to_string(),
                     source: source.clone(),
                     cursor: None,
                     limit: Some(5_000),

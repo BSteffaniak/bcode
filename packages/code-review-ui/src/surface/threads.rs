@@ -129,7 +129,7 @@ impl ReviewSurface {
                 .collect();
             let resolved =
                 !thread_id.starts_with(AI_PREFIX) && self.notes.thread_resolved(&thread_id);
-            let hand = self.folds.hand.get(&thread_id).copied();
+            let hand = self.folds.hand.get(&thread_id).cloned();
             if threads::folded(hand, viewed, resolved, comments.len(), rules) {
                 collapsed.insert(thread_id.clone());
             }
@@ -603,7 +603,7 @@ impl ReviewSurface {
             thread_id.to_owned(),
             ThreadFoldMark {
                 folded,
-                comments: Some(comments),
+                comments: Some(comments as u64),
             },
         );
         self.persist_presentation(true);
@@ -618,7 +618,7 @@ impl ReviewSurface {
                 thread_id,
                 ThreadFoldMark {
                     folded,
-                    comments: Some(comments),
+                    comments: Some(comments as u64),
                 },
             );
         }

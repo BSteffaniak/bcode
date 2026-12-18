@@ -836,9 +836,11 @@ fn pull_requests_and_stacks_come_from_the_provider() {
     // Stepping through holds the whole stack too, to switch to; it starts one layer at a time.
     let stack = [layer(100), layer(101), layer(102), layer(103), whole];
     assert_eq!(kinds(&created), stack);
-    assert!(!created.presentation.is_some_and(
-        |state| state.stack_view() == bcode_code_review_models::ReviewStackView::Whole
-    ));
+    assert!(
+        created.presentation.is_none_or(
+            |state| state.stack_view() != bcode_code_review_models::ReviewStackView::Whole
+        )
+    );
     assert_eq!(created.title, "Stack #103 · Layer 103 (4 layers)");
 
     // Whole stack and a single layer.

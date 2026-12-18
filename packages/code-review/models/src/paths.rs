@@ -12,21 +12,8 @@
 //! Paths are repository-relative and `/`-separated. Parsing is purely syntactic; the service
 //! confines paths to the repository.
 
-use crate::{LineSpan, RemovedSince};
-use serde::{Deserialize, Serialize};
+use crate::{BrowseOptions, BrowseUntracked, PathSelector, ReviewWorktreeFileMarks};
 use std::fmt;
-use std::path::PathBuf;
-
-/// Operation that lists one folder's children in the repository's path index.
-pub const OP_REVIEW_PATHS_LIST: &str = "review.paths.list";
-/// Operation that searches the path index by fuzzy name or glob.
-pub const OP_REVIEW_PATHS_SEARCH: &str = "review.paths.search";
-/// Operation that counts the files path selectors select now.
-pub const OP_REVIEW_PATHS_RESOLVE: &str = "review.paths.resolve";
-/// Operation that resolves a natural name ("the hello plugin") to repository paths.
-pub const OP_REVIEW_PATHS_FIND: &str = "review.paths.find";
-/// Operation that marks files' lines changed since `HEAD` (uncommitted changes).
-pub const OP_REVIEW_WORKTREE_MARKS: &str = "review.worktree.marks";
 
 /// Files one browse source lists by default before it is cut.
 pub const REVIEW_FILES_DEFAULT_MAX_FILES: u32 = 5_000;
@@ -36,46 +23,16 @@ pub const REVIEW_FILES_MAX_FILES_LIMIT: u32 = 100_000;
 pub const REVIEW_MAX_SELECTORS: usize = 200;
 /// Paths the path index holds at most; beyond it the index is marked truncated.
 pub const REVIEW_PATH_INDEX_MAX_PATHS: usize = 200_000;
-/// Paths one `review.worktree.marks` request may name.
+/// Paths one `worktree-marks` request may name.
 pub const REVIEW_WORKTREE_MARKS_MAX_PATHS: usize = 100;
 /// Files over this size are not marked (`too_large`).
 pub const REVIEW_WORKTREE_MARKS_MAX_BYTES: u64 = 4 * 1024 * 1024;
-/// Default and maximum matches of `review.paths.find`.
+/// Default and maximum matches of `paths-find`.
 pub const REVIEW_PATHS_FIND_DEFAULT_LIMIT: u32 = 10;
-/// Maximum matches of `review.paths.find`.
+/// Maximum matches of `paths-find`.
 pub const REVIEW_PATHS_FIND_MAX_LIMIT: u32 = 50;
 /// Diagnostic code: a browse listing was cut to its file limit.
 pub const REVIEW_DIAGNOSTIC_LISTING_TRUNCATED: &str = "listing_truncated";
-
-/// What a files review selects: a file, lines of a file, a folder, or a glob.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PathSelector {
-    /// One file (`path`).
-    File {
-        /// Repository-relative file path.
-        path: String,
-    },
-    /// Lines `start..=end` of one file (`path:START-END`).
-    FileRange {
-        /// Repository-relative file path.
-        path: String,
-        /// First line (1-based).
-        start: u32,
-        /// Last line (inclusive).
-        end: u32,
-    },
-    /// Every file under a folder, listed when the review resolves (`folder/`).
-    Folder {
-        /// Repository-relative folder path, without a trailing `/`.
-        path: String,
-    },
-    /// Every file matching a git glob, listed when the review resolves (`src/**/*.rs`).
-    Glob {
-        /// The glob, relative to the repository root.
-        pattern: String,
-    },
-}
 
 impl PathSelector {
     /// Parse the selector syntax (see the module documentation).
@@ -301,21 +258,6 @@ fn split_range(text: &str, original: &str) -> Result<Option<(String, u32, u32)>,
     Ok(Some((path.to_owned(), start.min(end), start.max(end))))
 }
 
-/// Which files a browse listing includes besides the tracked ones.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum BrowseUntracked {
-    /// Tracked files only.
-    #[default]
-    Tracked,
-    /// Tracked files and untracked files that are not ignored.
-    Unignored,
-    /// Tracked, untracked, and ignored files.
-    All,
-}
-
 impl BrowseUntracked {
     /// The listing for an ignored-files toggle.
     #[must_use]
@@ -326,39 +268,6 @@ impl BrowseUntracked {
             Self::Unignored
         }
     }
-}
-
-/// What a browse source lists: selectors instead of [`crate::ResolvedSource::paths`], which
-/// untracked files, and the file limit.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct BrowseSelection {
-    /// What is listed; empty lists the whole repository.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub include: Vec<PathSelector>,
-    /// Files and folders left out.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exclude: Vec<PathSelector>,
-    /// Which untracked files are listed.
-    #[serde(default)]
-    pub untracked: BrowseUntracked,
-    /// Files listed at most; the listing keeps the first ones in path order.
-    #[serde(default = "default_max_files")]
-    pub max_files: u32,
-}
-
-const fn default_max_files() -> u32 {
-    REVIEW_FILES_DEFAULT_MAX_FILES
-}
-
-/// How browse sources resolve (`review.sources.resolve`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct BrowseOptions {
-    /// List ignored files in folder, glob, and repository sources.
-    #[serde(default)]
-    pub include_ignored: bool,
-    /// Files one source lists at most ([`REVIEW_FILES_DEFAULT_MAX_FILES`] when unset).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_files: Option<u32>,
 }
 
 impl BrowseOptions {
@@ -386,285 +295,6 @@ pub fn listing_truncated_message(label: &str, total: u32, shown: u32) -> String 
     )
 }
 
-/// Whether a path index entry is a file or a folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewPathKind {
-    /// A file.
-    File,
-    /// A folder.
-    Folder,
-}
-
-/// Whether git tracks, ignores, or neither a path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewPathStatus {
-    /// In the index.
-    #[default]
-    Tracked,
-    /// Neither tracked nor ignored.
-    Untracked,
-    /// Ignored (`.gitignore` and the other exclude sources).
-    Ignored,
-}
-
-/// One file or folder of the path index.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPathEntry {
-    /// Base name.
-    pub name: String,
-    /// Repository-relative path; folders end with `/` (the selector syntax).
-    pub path: String,
-    /// File or folder.
-    pub kind: ReviewPathKind,
-    /// Files under a folder now (1 for a file); `None` for an ignored folder, which is not
-    /// listed.
-    #[serde(default)]
-    pub files: Option<u32>,
-    /// Files changed since `HEAD` (a file: 1 when it changed), untracked files included.
-    #[serde(default)]
-    pub changed: u32,
-    /// Tracked, untracked, or ignored.
-    #[serde(default)]
-    pub status: ReviewPathStatus,
-}
-
-/// Request payload for [`OP_REVIEW_PATHS_LIST`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPathsListRequest {
-    /// Absolute repository path.
-    pub repo_path: PathBuf,
-    /// Folder whose children are listed (`""` for the root).
-    #[serde(default)]
-    pub dir: String,
-    /// Also list ignored files and folders.
-    #[serde(default)]
-    pub include_ignored: bool,
-    /// Build the path index again instead of reusing a recent one.
-    #[serde(default)]
-    pub refresh: bool,
-    /// Cursor from the previous page.
-    #[serde(default)]
-    pub cursor: Option<String>,
-    /// Page size; clamped to the search maximum.
-    #[serde(default)]
-    pub limit: Option<u32>,
-}
-
-/// Response payload for [`OP_REVIEW_PATHS_LIST`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPathsListResponse {
-    /// Children, folders first, then by name.
-    pub entries: Vec<ReviewPathEntry>,
-    /// Cursor for the next page.
-    #[serde(default)]
-    pub next_cursor: Option<String>,
-    /// Children across all pages.
-    pub total_entries: u32,
-    /// The path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`]; counts are lower bounds.
-    #[serde(default)]
-    pub truncated: bool,
-}
-
-/// Request payload for [`OP_REVIEW_PATHS_SEARCH`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPathsSearchRequest {
-    /// Absolute repository path.
-    pub repo_path: PathBuf,
-    /// Fuzzy text, or a glob when it has `*`, `?` or `[`.
-    pub query: String,
-    /// Also search ignored files and folders.
-    #[serde(default)]
-    pub include_ignored: bool,
-    /// Build the path index again instead of reusing a recent one.
-    #[serde(default)]
-    pub refresh: bool,
-    /// Matches returned at most; clamped to the search maximum.
-    #[serde(default)]
-    pub limit: Option<u32>,
-}
-
-/// Response payload for [`OP_REVIEW_PATHS_SEARCH`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPathsSearchResponse {
-    /// Matching files and folders, best first (a glob's matches are files, in path order).
-    pub entries: Vec<ReviewPathEntry>,
-    /// Matches in all.
-    pub total_matches: u32,
-    /// The query was a glob.
-    #[serde(default)]
-    pub glob: bool,
-    /// The path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`].
-    #[serde(default)]
-    pub truncated: bool,
-}
-
-/// Request payload for [`OP_REVIEW_PATHS_RESOLVE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPathsResolveRequest {
-    /// Absolute repository path.
-    pub repo_path: PathBuf,
-    /// Selected files, folders, globs, and ranges.
-    pub include: Vec<PathSelector>,
-    /// Files and folders left out.
-    #[serde(default)]
-    pub exclude: Vec<PathSelector>,
-    /// Count ignored files too.
-    #[serde(default)]
-    pub include_ignored: bool,
-    /// Build the path index again instead of reusing a recent one.
-    #[serde(default)]
-    pub refresh: bool,
-}
-
-/// What one selector selects now.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSelectorCount {
-    /// The selector.
-    pub selector: PathSelector,
-    /// Files it selects now.
-    pub files: u32,
-    /// What is wrong with it, such as "no such file or folder".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// Response payload for [`OP_REVIEW_PATHS_RESOLVE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPathsResolveResponse {
-    /// Per include selector, in request order.
-    pub include: Vec<ReviewSelectorCount>,
-    /// Per exclude selector, in request order (files of the includes it removes).
-    pub exclude: Vec<ReviewSelectorCount>,
-    /// Files selected after exclusions.
-    pub total: u32,
-    /// Of `total`, files changed since `HEAD` (untracked files included).
-    #[serde(default)]
-    pub changed: u32,
-    /// Counts are lower bounds: the path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`], or
-    /// an ignored folder held more than [`REVIEW_FILES_MAX_FILES_LIMIT`] files.
-    #[serde(default)]
-    pub truncated: bool,
-}
-
-/// What `review.paths.find` looks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewPathMatchKind {
-    /// A folder, by its name.
-    Folder,
-    /// A package (`Cargo.toml`, `package.json`, or `pyproject.toml`), by its name.
-    Package,
-    /// A file, by its name.
-    File,
-}
-
-/// Request payload for [`OP_REVIEW_PATHS_FIND`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPathsFindRequest {
-    /// Absolute repository path.
-    pub repo_path: PathBuf,
-    /// What the user called it: "the hello plugin", "bcode-git", "Cargo.toml".
-    pub query: String,
-    /// What to look for; every kind when empty.
-    #[serde(default)]
-    pub kinds: Vec<ReviewPathMatchKind>,
-    /// Also search ignored paths.
-    #[serde(default)]
-    pub include_ignored: bool,
-    /// Matches returned at most ([`REVIEW_PATHS_FIND_DEFAULT_LIMIT`] when unset).
-    #[serde(default)]
-    pub limit: Option<u32>,
-}
-
-/// One `review.paths.find` match.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPathMatch {
-    /// Repository-relative path; folders and packages end with `/`.
-    pub path: String,
-    /// What matched.
-    pub kind: ReviewPathMatchKind,
-    /// The package name, for a package.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package: Option<String>,
-    /// The package manifest, for a package.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manifest: Option<String>,
-    /// Files under a folder or package now (1 for a file).
-    pub files: u32,
-    /// How it matched: "package name", "folder name", "file name", "path".
-    pub matched: String,
-    /// Score out of 100; higher is better.
-    pub score: u32,
-}
-
-/// Response payload for [`OP_REVIEW_PATHS_FIND`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPathsFindResponse {
-    /// Matches, best first.
-    pub matches: Vec<ReviewPathMatch>,
-    /// Matches in all.
-    pub total: u32,
-    /// The two best matches name different paths and score alike: ask the user which.
-    pub ambiguous: bool,
-    /// The best match only partly matches what was asked (part of a word, or scattered
-    /// letters, as `auth` in `oauth-client`): confirm it with the user before acting on it.
-    #[serde(default)]
-    pub weak: bool,
-    /// The path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`].
-    #[serde(default)]
-    pub truncated: bool,
-}
-
-/// Request payload for [`OP_REVIEW_WORKTREE_MARKS`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewWorktreeMarksRequest {
-    /// Absolute repository path.
-    pub repo_path: PathBuf,
-    /// Repository-relative file paths (at most [`REVIEW_WORKTREE_MARKS_MAX_PATHS`]).
-    pub paths: Vec<String>,
-}
-
-/// One file's lines changed since `HEAD`.
-// Independent wire flags, each `#[serde(default)]` so older payloads still decode.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct ReviewWorktreeFileMarks {
-    /// Repository-relative path.
-    pub path: String,
-    /// The file is not tracked: all of it is new, and nothing else is marked.
-    #[serde(default)]
-    pub untracked: bool,
-    /// The file is not in the working tree.
-    #[serde(default)]
-    pub missing: bool,
-    /// Lines added or changed since `HEAD`, sorted, disjoint.
-    #[serde(default)]
-    pub added: Vec<LineSpan>,
-    /// Lines removed since `HEAD`, by position.
-    #[serde(default)]
-    pub removed: Vec<RemovedSince>,
-    /// Changed lines with their text at `HEAD`, sorted by line.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub was: Vec<(u32, String)>,
-    /// Lines added since `HEAD`.
-    #[serde(default)]
-    pub additions: u32,
-    /// Lines removed since `HEAD`.
-    #[serde(default)]
-    pub deletions: u32,
-    /// The file is over [`REVIEW_WORKTREE_MARKS_MAX_BYTES`]; nothing is marked.
-    #[serde(default)]
-    pub too_large: bool,
-    /// The file is binary and its content changed since `HEAD`: no lines are marked.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub binary: bool,
-    /// The path the file had at `HEAD`, when it was renamed (staged) since.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub renamed_from: Option<String>,
-}
-
 impl ReviewWorktreeFileMarks {
     /// Whether the file changed since `HEAD`: new, renamed, binary content, or marked lines.
     #[must_use]
@@ -677,16 +307,10 @@ impl ReviewWorktreeFileMarks {
     }
 }
 
-/// Response payload for [`OP_REVIEW_WORKTREE_MARKS`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewWorktreeMarksResponse {
-    /// One entry per requested path, in request order.
-    pub files: Vec<ReviewWorktreeFileMarks>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BrowseSelection;
 
     fn parse(text: &str) -> ParsedSelector {
         PathSelector::parse(text).expect("parses")

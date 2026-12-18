@@ -12,7 +12,7 @@ use bcode_code_review_models::{
     ReviewScope, ReviewSource, ReviewSourceKind, ReviewTarget, ReviewWorkspace,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Id of workspaces that are not saved (yet).
@@ -24,7 +24,7 @@ const FINGERPRINT_HEX_LEN: usize = 32;
 /// A transient workspace reviewing `sources` (ids `source-1`, `source-2`, …).
 #[must_use]
 pub fn transient_workspace(
-    repo_root: PathBuf,
+    repo_root: &Path,
     title: Option<String>,
     sources: Vec<ReviewSourceKind>,
 ) -> ReviewWorkspace {
@@ -42,11 +42,11 @@ pub fn transient_workspace(
     ReviewWorkspace {
         id: TRANSIENT_WORKSPACE_ID.to_owned(),
         title,
-        repo_root,
+        repo_root: repo_root.display().to_string(),
         sources,
         created_at_ms: None,
         updated_at_ms: None,
-        viewed_files: BTreeSet::new(),
+        viewed_files: Vec::new(),
         archived_at_ms: None,
         viewed_marks: Vec::new(),
         group_viewed_marks: BTreeMap::new(),
@@ -115,7 +115,7 @@ pub fn annotation_workspace_id(workspace: &ReviewWorkspace) -> String {
             if whole.contains(&(provider.as_str(), repository.as_str())))
     };
     let mut hasher = Sha256::new();
-    hasher.update(workspace.repo_root.display().to_string().as_bytes());
+    hasher.update(workspace.repo_root.as_bytes());
     for source in workspace
         .sources
         .iter()
@@ -209,13 +209,13 @@ mod tests {
     use bcode_code_review_models::ReviewTarget;
 
     fn transient(repo: &str, sources: Vec<ReviewSourceKind>) -> ReviewWorkspace {
-        transient_workspace(PathBuf::from(repo), None, sources)
+        transient_workspace(Path::new(repo), None, sources)
     }
 
     #[test]
     fn transient_workspaces_number_sources_and_derive_titles() {
         let workspace = transient_workspace(
-            PathBuf::from("/repo"),
+            Path::new("/repo"),
             None,
             vec![
                 ReviewSourceKind::CurrentBranch { base: None },
@@ -303,7 +303,7 @@ mod tests {
         }
         // The same target from another entry point (other title and labels) shares the scope.
         let mut renamed =
-            ReviewWorkspace::from_target(PathBuf::from("/repo"), ReviewTarget::LastCommit);
+            ReviewWorkspace::from_target(std::path::Path::new("/repo"), ReviewTarget::LastCommit);
         renamed.title = "Something else".to_owned();
         renamed.sources[0].label = "Renamed".to_owned();
         renamed.sources[0].id = "source-9".to_owned();

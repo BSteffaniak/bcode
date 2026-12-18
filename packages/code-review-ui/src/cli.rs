@@ -157,7 +157,7 @@ fn selector_invocation(
     };
     let entry = if show_ignored {
         let mut workspace =
-            bcode_code_review::scope::transient_workspace(root.clone(), None, vec![source]);
+            bcode_code_review::scope::transient_workspace(&root, None, vec![source]);
         workspace.presentation = Some(bcode_code_review_models::ReviewPresentationState {
             show_ignored: Some(true),
             ..bcode_code_review_models::ReviewPresentationState::default()
@@ -729,7 +729,7 @@ async fn review_bundle(
     }
     let store = bcode_code_review::ReviewStore::new(config.store);
     let request = PublishReviewRequest {
-        repo_path: repo.to_path_buf(),
+        repo_path: repo.display().to_string(),
         target,
         workspace: None,
         excluded_thread_anchors: Vec::new(),

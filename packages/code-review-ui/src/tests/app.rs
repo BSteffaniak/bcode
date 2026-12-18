@@ -85,7 +85,7 @@ pub(super) fn create(
     sources: Vec<ReviewSourceKind>,
 ) -> ReviewWorkspace {
     let response: CreateReviewWorkspaceResponse = backend.call_now(CreateReviewWorkspaceRequest {
-        repo_path: fixture.root().to_path_buf(),
+        repo_path: fixture.root().display().to_string(),
         title: Some(title.to_owned()),
         sources: sources
             .into_iter()
@@ -112,7 +112,7 @@ pub(super) fn update(backend: &TestBackend, workspace: &ReviewWorkspace) {
 
 pub(super) fn stored(backend: &TestBackend, fixture: &GitFixture, id: &str) -> ReviewWorkspace {
     let response: GetReviewWorkspaceResponse = backend.call_now(GetReviewWorkspaceRequest {
-        repo_path: fixture.root().to_path_buf(),
+        repo_path: fixture.root().display().to_string(),
         workspace_id: id.to_owned(),
     });
     response.workspace.expect("stored workspace")
@@ -120,7 +120,7 @@ pub(super) fn stored(backend: &TestBackend, fixture: &GitFixture, id: &str) -> R
 
 pub(super) fn listed(backend: &TestBackend, fixture: &GitFixture) -> Vec<ReviewWorkspace> {
     let response: ListReviewWorkspacesResponse = backend.call_now(ListReviewWorkspacesRequest {
-        repo_path: fixture.root().to_path_buf(),
+        repo_path: fixture.root().display().to_string(),
         include_archived: true,
     });
     response.workspaces
@@ -670,7 +670,7 @@ fn saving_a_transient_review_makes_it_durable_with_its_drafts() {
     let drafts = |workspace: &ReviewWorkspace| {
         let scope = NoteScope::for_workspace(workspace);
         let response: ListDraftsResponse = backend.call_now(ListDraftsRequest {
-            repo_path: scope.repo_path,
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target,
             scope: scope.scope,
         });
@@ -1130,7 +1130,7 @@ fn a_review_with_path_only_viewed_marks_opens_with_its_viewed_files_and_drafts()
     anchor.blob_oid = None;
     let scope = NoteScope::for_workspace(&workspace);
     let _: SaveDraftResponse = backend.call_now(SaveDraftRequest {
-        repo_path: scope.repo_path,
+        repo_path: scope.repo_path.display().to_string(),
         target: scope.target,
         scope: scope.scope,
         anchor: anchor.clone(),
@@ -1148,7 +1148,7 @@ fn a_review_with_path_only_viewed_marks_opens_with_its_viewed_files_and_drafts()
         "collapsed_thread_keys": ["thread:1"],
     });
     let _ = backend.call_now(UpdateReviewWorkspaceRequest {
-        repo_path: fixture.root().to_path_buf(),
+        repo_path: fixture.root().display().to_string(),
         workspace: serde_json::from_value(legacy).expect("stored workspace decodes"),
         base: None,
     });
@@ -1196,7 +1196,7 @@ fn looking_at_a_review_keeps_its_updated_time_and_commenting_moves_it() {
     let updated = |backend: &TestBackend| {
         let response: ListReviewWorkspacesResponse =
             backend.call_now(ListReviewWorkspacesRequest {
-                repo_path: fixture.root().to_path_buf(),
+                repo_path: fixture.root().display().to_string(),
                 include_archived: true,
             });
         response.items[0].workspace.updated_at_ms.unwrap()

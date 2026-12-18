@@ -113,7 +113,7 @@ fn stored(setup: &Setup, guide_id: &str) -> (GuideStatus, GenerationState) {
     let record = setup
         .backend
         .call_now(GetGuideVersionRequest {
-            repo_path: setup.review.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&setup.review.repo_root),
             guide_id: guide_id.to_owned(),
             version: None,
         })
@@ -154,7 +154,7 @@ fn write_as(setup: &Setup, session: &str, guide_id: &str, ops: &serde_json::Valu
     let mut tools = ReviewTools::new(&data, services.store());
     let opened = tools
         .open(
-            &setup.review.repo_root,
+            std::path::Path::new(&setup.review.repo_root),
             &ReviewRef::Session(session.to_owned()),
         )
         .expect("bound review");
@@ -296,7 +296,7 @@ fn children_write_only_their_areas_one_at_a_time_and_the_conversation_synthesize
     let rows = setup
         .backend
         .call_now(ListGuideAreasRequest {
-            repo_path: setup.review.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&setup.review.repo_root),
             guide_id: guide_id.clone(),
             version,
         })
@@ -349,7 +349,7 @@ fn children_write_only_their_areas_one_at_a_time_and_the_conversation_synthesize
     let record = setup
         .backend
         .call_now(GetGuideVersionRequest {
-            repo_path: setup.review.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&setup.review.repo_root),
             guide_id,
             version: None,
         })
@@ -358,12 +358,15 @@ fn children_write_only_their_areas_one_at_a_time_and_the_conversation_synthesize
         .version;
     assert_eq!(record.status, GuideStatus::Complete);
     assert_eq!(
-        record.citations.get(&reused).map(|citation| citation.lines),
+        record
+            .citations
+            .get(&reused)
+            .map(|citation| citation.lines.clone()),
         rows[0]
             .area
             .citations
             .get(&reused)
-            .map(|citation| citation.lines),
+            .map(|citation| citation.lines.clone()),
         "the synthesized guide reuses the area's checked citation"
     );
 }

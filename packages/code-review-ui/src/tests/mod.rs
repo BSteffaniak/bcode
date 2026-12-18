@@ -49,7 +49,7 @@ use bcode_code_review_models::{ReviewTarget, ReviewWorkspace};
 
 /// A surface reviewing `target` in `fixture`.
 fn surface(fixture: &GitFixture, target: ReviewTarget, config: ReviewViewConfig) -> ReviewSurface {
-    let workspace = ReviewWorkspace::from_target(fixture.root().to_path_buf(), target);
+    let workspace = ReviewWorkspace::from_target(fixture.root(), target);
     ReviewSurface::new(
         TestBackend::default().services(),
         fixture.root().to_path_buf(),

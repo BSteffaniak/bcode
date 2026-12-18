@@ -138,13 +138,13 @@ across both runs and both listings of a run, because they vary with git's stat r
 | Measurement | V1 (`review.workspace.materialize`) | V2 data layer |
 | --- | --- | --- |
 | Branch compare: resolve sources | — | 77 ms |
-| Branch compare: file list (5,063 entries) | 956 ms + 2,915 / 1,387 ms JSON, all content | `review.index.get`: 523 ms cold (all pages), 73 ms warm (cached listing) |
+| Branch compare: file list (5,063 entries) | 956 ms + 2,915 / 1,387 ms JSON, all content | `index-get`: 523 ms cold (all pages), 73 ms warm (cached listing) |
 | Branch compare: payload before the first file can render | 104.3 MiB | 330 KiB (first 1,000-entry index page); 1.68 MiB for the whole index |
 | Hunks of one ordinary file (10 hunks, 100 changed lines) | included in the 104.3 MiB payload | 16.5 ms avg, 18.2 ms p95; 19.7 KiB |
 | Hunks of the 40k-line file (31,997 diff lines) | included | 41 ms; 2.8 MiB at the default 20,000-line budget (truncated), 4.5 MiB untruncated |
 | 20 context lines of the 40k-line file | read from the working tree (wrong revision) | 2.2 ms avg via `cat-file --batch`; < 0.01 ms from the blob cache |
-| Working tree + index: file list (1,000 entries) | 348 ms + 115 / 56 ms JSON | `review.index.get`: 252–609 ms; 311 KiB |
-| Working tree change token | — | `review.sources.token`: 225–310 ms |
+| Working tree + index: file list (1,000 entries) | 348 ms + 115 / 56 ms JSON | `index-get`: 252–609 ms; 311 KiB |
+| Working tree change token | — | `sources-token`: 225–310 ms |
 
 Most of the cold index time is `git diff --numstat` computing line counts for every file; the
 listing is cached for commit-to-commit sources, so later pages and reopening are cheap. Working-tree
@@ -364,7 +364,7 @@ source; its groups do not create additional workspace sources or borrow PR ident
 chain always includes its combined diff, which needs no replay. The cheap description
 (`combined = false`) does not replay sparse commits; the explicit combined request returns the
 exact diff or a reason it is unavailable. Never approximate a sparse selection
-with an endpoint range. This planner is separate from legacy `review.sources.resolve` below.
+with an endpoint range. This planner is separate from legacy `sources-resolve` below.
 
 The adapter consults the canonical source kind. For a commits source a resolved member has a
 `part` and its head is the member’s full OID; a combined diff has no `part`. Use
@@ -393,7 +393,7 @@ Every diff source resolves to concrete object IDs when a review is opened or ref
   unborn branch), the index, or the working tree. `mode` is `diff` or `browse` (repository, file,
   and file-range sources browse whole files at the working tree, limited to `paths` and
   `line_range`).
-* `review.sources.resolve` resolves a workspace's included sources:
+* `sources-resolve` resolves a workspace's included sources:
   * unstaged: index → working tree; staged: `HEAD` → index; both: `HEAD` → working tree;
   * `WorkingTreePaths { paths, staged, unstaged }`: the same sides, limited to the named
     repository-relative directories or files (checked like other repository paths); neither
@@ -425,23 +425,23 @@ Every diff source resolves to concrete object IDs when a review is opened or ref
   and `WorkingTreePaths { paths, staged, unstaged }` (a kind of its own so a version without it
   keeps it as unsupported rather than reviewing every uncommitted change).
 
-### 4.2 Service operations (additive to `bcode.code_review/v1`)
+### 4.2 Service operations (additive to `code-review/v1`)
 
 | Operation | Returns | Bound |
 | --- | --- | --- |
-| `review.sources.resolve` | `ResolvedSource` values plus per-source diagnostics (4.1) | one `rev-parse` per revision |
-| `review.sources.token` | cheap change token for working-tree and index sources | three git calls; no diff |
-| `review.index.get` | per-source file list: paths, status, rename info and similarity, old/new blobs (object id, working-tree marker, or absent), modes, +/- counts, flags (binary, mode changed, symlink, submodule) | paged (default 1,000, max 5,000); cheap (`--raw -z --numstat`) |
-| `review.file.hunks.get` | parsed hunks (old/new start and length; lines with kind, old and new line numbers, text) for one file of one resolved source, plus the file's patch-id | per file (memory proportional to that file's diff); a line budget (default 20,000) returns a truncation marker |
-| `review.blob.lines.get` | line range and total line count of a blob, by object id or by (revision, path) for commits, the index, and the working tree | range-bounded (max 5,000 lines) |
-| `review.refs.search` | branches/tags matching a query | paged |
-| `review.commits.page` | commit log page with subject, author, date, refs, parents | paged; anchored to the first page's start commit |
-| `review.files.search` | repository paths matching a query (repository browse sources) | paged |
-| `review.repo.state` | current branch, `HEAD`, the base `CurrentBranch` detects, its merge base, commits ahead (capped at 10,000), unstaged and staged file and line counts | two `diff --shortstat`, base detection, one `merge-base`, one capped `rev-list --count` |
-| `review.revisions.compare` | whether a previously reviewed commit still exists, whether it is an ancestor of the current one (fast-forward), and the commits added (capped at 10,000) | one `cat-file -e` per commit, one `merge-base --is-ancestor`, one capped `rev-list --count` |
-| `review.patch_ids.get` | patch ids (the `review.file.hunks.get` identity) of up to 500 paths of one revision pair; paths without a textual difference and binary files are absent | one `git diff -U0` limited to the paths |
-| `review.publish.bundle.preview` / `review.publish.bundle.submit` | a built-in publisher's preview or submit of a bundle the client built (`PublishBundleRequest`); no publish record is saved by the operation | the bundle's size |
-| `review.suggestion.delete` | deletes one suggestion from one review scope (`DeleteReviewSuggestionRequest`); used to move suggestions when a transient review is saved (7.5) | one row |
+| `sources-resolve` | `ResolvedSource` values plus per-source diagnostics (4.1) | one `rev-parse` per revision |
+| `sources-token` | cheap change token for working-tree and index sources | three git calls; no diff |
+| `index-get` | per-source file list: paths, status, rename info and similarity, old/new blobs (object id, working-tree marker, or absent), modes, +/- counts, flags (binary, mode changed, symlink, submodule) | paged (default 1,000, max 5,000); cheap (`--raw -z --numstat`) |
+| `file-hunks-get` | parsed hunks (old/new start and length; lines with kind, old and new line numbers, text) for one file of one resolved source, plus the file's patch-id | per file (memory proportional to that file's diff); a line budget (default 20,000) returns a truncation marker |
+| `blob-lines-get` | line range and total line count of a blob, by object id or by (revision, path) for commits, the index, and the working tree | range-bounded (max 5,000 lines) |
+| `refs-search` | branches/tags matching a query | paged |
+| `commits-page` | commit log page with subject, author, date, refs, parents | paged; anchored to the first page's start commit |
+| `files-search` | repository paths matching a query (repository browse sources) | paged |
+| `repo-state` | current branch, `HEAD`, the base `CurrentBranch` detects, its merge base, commits ahead (capped at 10,000), unstaged and staged file and line counts | two `diff --shortstat`, base detection, one `merge-base`, one capped `rev-list --count` |
+| `revisions-compare` | whether a previously reviewed commit still exists, whether it is an ancestor of the current one (fast-forward), and the commits added (capped at 10,000) | one `cat-file -e` per commit, one `merge-base --is-ancestor`, one capped `rev-list --count` |
+| `patch-ids-get` | patch ids (the `file-hunks-get` identity) of up to 500 paths of one revision pair; paths without a textual difference and binary files are absent | one `git diff -U0` limited to the paths |
+| `publish-bundle-preview` / `publish-bundle-submit` | a built-in publisher's preview or submit of a bundle the client built (`PublishBundleRequest`); no publish record is saved by the operation | the bundle's size |
+| `suggestion-delete` | deletes one suggestion from one review scope (`DeleteReviewSuggestionRequest`); used to move suggestions when a transient review is saved (7.5) | one row |
 
 * Paged operations return an opaque cursor bound to the listing it came from; a cursor from a
   listing that has since changed is rejected with `cursor_stale`.
@@ -462,10 +462,10 @@ Every diff source resolves to concrete object IDs when a review is opened or ref
   its target path (git's blob content for links), and any other path must canonicalize inside
   the repository root.
 * `review.workspace.materialize` served V1 only (V2 never called it) and was removed in phase 7.
-  The bundle operations still materialize workspaces internally (`review.bundle.get`).
+  The bundle operations still materialize workspaces internally (`bundle-get`).
 * **Refresh (deviation from the original plan).** `bcode_git_live` is not available on `master`,
   so working-tree and index sources are refreshed on an explicit refresh and when the terminal
-  regains focus. The client first calls `review.sources.token` and only re-lists sources when the
+  regains focus. The client first calls `sources-token` and only re-lists sources when the
   token changed. The token covers the `HEAD` OID, the staged index content (`git ls-files
   --stage`), and, when a working-tree source is open, a digest of `git status --porcelain=v2`
   plus the size and modification time of every path with unstaged changes (status lines do not
@@ -508,7 +508,7 @@ in `packages/code-review/models` (`review_source.rs`) and carry no provider-spec
   other plugin services: the host's nested-service bridge serves host interfaces only. As with
   publisher routing, the client discovers providers (`plugin_services()` filtered by interface,
   then `review_source.manifest` to match the provider id), asks the matching provider to resolve
-  stacks and fetch every needed layer, and sends the answers with `review.sources.resolve` as
+  stacks and fetch every needed layer, and sends the answers with `sources-resolve` as
   `provider_resolutions` (`Resolved { stack, fetched }` or `Failed { code, message }`). The
   routing lives in `packages/code-review/src/provider.rs` behind a `ProviderTransport` trait (the review
   app's host plugin services in production, fakes in tests). With the provider plugin disabled nothing answers, and only the
@@ -539,7 +539,7 @@ in `packages/code-review/models` (`review_source.rs`) and carry no provider-spec
   (`origin` preferred), else its HTTPS URL. Each stack layer is fetched with its own base
   branch. Layers are fetched one at a time when a source resolves (every layer of the resolved
   stack), and fetched review refs are not pruned yet.
-* **Whole-stack attribution** (`review.stack.attribution`, code review service): given a
+* **Whole-stack attribution** (`stack-attribution`, code review service): given a
   `ResolvedReviewStack` and one path (plus the base path for renames), returns for the
   whole-stack diff the new-side line ranges each layer wrote last and the old-side line ranges
   each layer removed. The file is followed from the stack base through each layer head, applying
@@ -600,7 +600,7 @@ construction but not item identity for threads and anchors.
   file-level annotations); the client loads the file and repeats the motion from its original
   position.
 * `SourceHeader` items appear when there is more than one source (or part) or a stack source.
-  Whole-stack sources request `review.stack.attribution` for each resident text file and label
+  Whole-stack sources request `stack-attribution` for each resident text file and label
   file headers, hunk headers, and changed lines with the layer that wrote or removed them.
 * Browse sources have no hunks: their files are resident without a request, and their
   `line_range` (or the whole file) starts revealed. Browse expansion is not persisted.
@@ -618,7 +618,7 @@ construction but not item identity for threads and anchors.
 * Actions on a gap: reveal N above, reveal N below (default 20; numeric count prefix supported),
   reveal all, and reveal the whole file. Mouse: clicking the upper or lower half of a gap row
   reveals in that direction.
-* Content comes from `review.blob.lines.get` on the correct side's blob OID.
+* Content comes from `blob-lines-get` on the correct side's blob OID.
 * Expanded context lines are anchorable. Publishers that cannot anchor outside diff hunks use the
   existing unmapped-to-summary fallback.
 
@@ -629,7 +629,7 @@ construction but not item identity for threads and anchors.
   a constant offset to the other side, so both line numbers come from hunk headers.
 * The file's line count comes from the first of: a whole-file hunk (added and deleted files),
   a last hunk with fewer trailing context lines than were requested (git ran out of lines), or a
-  `review.blob.lines.get` response (a zero-line probe, or the first revealed chunk). Until then
+  `blob-lines-get` response (a zero-line probe, or the first revealed chunk). Until then
   the region after the last hunk is an open-ended gap. A truncated diff has no gap after its last
   returned hunk; binary files and submodules have no gaps.
 * "Reveal N above" reveals the gap's last N lines (directly above the content below it); "reveal
@@ -723,8 +723,8 @@ The patch id is the diff fingerprint, version 2 (`2:<hex>`): computed from a dif
 context lines, it hashes any mode change and, per hunk, a separator, the hunk's section heading
 (git's `@@ … @@ heading`), and the changed lines. Edits away from the changes keep it; a change
 that moves to another function, or splits into hunks differently, does not.
-`review.file.hunks.get` computes it from a context-free diff of the file whatever context it
-shows, and `review.patch_ids.get` from the same diff, so both report one identity. Marks
+`file-hunks-get` computes it from a context-free diff of the file whatever context it
+shows, and `patch-ids-get` from the same diff, so both report one identity. Marks
 recorded with the version 1 fingerprint (changed lines only, bare hex) are not compared by patch
 id: they stay viewed while both blobs are unchanged and are then re-recorded with the version 2
 fingerprint; otherwise they read as unviewed. Recomputing a version 2 fingerprint for the marked
@@ -733,7 +733,7 @@ attempted.
 
 A mark made at the path a renamed file had matches the file (it is re-recorded under the new
 path). Working-tree content is identified by the object id it would have if added
-(`content_ids` of `review.patch_ids.get`). When a review opens, the files with marks (at most
+(`content_ids` of `patch-ids-get`). When a review opens, the files with marks (at most
 2,000, in requests of at most 500 paths) get their fingerprints and content ids before the
 document is shown, so viewed state is right on the first frame; other files get their
 fingerprint with their hunks. An unsaved review stores its viewed files and marks under its
@@ -826,7 +826,7 @@ them in when the same target opens again; saving the review moves them.
   preservation while dragging, so panels keep their proportions when the terminal resizes;
   minimums (the document's 40 columns first, then the threads and file panels' own) win when the
   body shrinks. State saved in cells (`file_panel_width`, `threads_panel_size`) is converted to a
-  share at the body size it is first laid out at, and saved again. Durable workspaces are saved with `review.workspace.update` (changes
+  share at the body size it is first laid out at, and saved again. Durable workspaces are saved with `workspace-update` (changes
   during a save are saved after it); transient workspaces keep the state in memory.
 * **Keys** (scope `code-review`; `code-review-v2` before phase 7): `tab` next pane, `t`
   show/hide the file panel, `f` filter, `>`/`<` widen/narrow the file panel, `T` threads panel.
@@ -851,11 +851,11 @@ them in when the same target opens again; saving the review moves them.
 `palette.rs`, `surface/annotate.rs`, `surface/pointer.rs`, `surface/find.rs`):
 
 * **Annotations** (`notes.rs`). Drafts, AI exchanges, and suggestions load through the existing
-  operations (`draft.list`, `review.ai_exchanges.list`, `review.suggestions.list`) with V1's
+  operations (`draft.list`, `ai-exchanges-list`, `suggestions-list`) with V1's
   workspace scope, so V1 and V2 read and write the same threads. Changes are optimistic and go
   to the document at once; their calls run one at a time in order (`draft.save`, `draft.update`,
-  `draft.delete`, `thread.resolve`, the new `thread.classify` for kind and severity,
-  `review.ai_exchange.delete`), each reconciled by its job and rolled back with a toast when it
+  `draft.delete`, `thread.resolve`, the new `thread-classify` for kind and severity,
+  `ai-exchange-delete`), each reconciled by its job and rolled back with a toast when it
   fails. A draft keeps a local id until saved and cannot be edited or deleted meanwhile.
 * **Composer** (`composer.rs`). The document's composer item under its anchor: a title (anchor,
   kind, severity), a BMUX `TextInputComponent` with the shared chat-composer editing policy
@@ -968,7 +968,7 @@ them in when the same target opens again; saving the review moves them.
     `accept_suggestion`) saves it as accepted and adds a draft with its body at its anchor;
     Refine (`refine_suggestion`) saves it as refining and asks for a refinement in the linked
     session; Reject (`reject_suggestion`) saves it as rejected. Changes are optimistic, saved
-    with `review.suggestion.save`, and rolled back when the save fails.
+    with `suggestion-save`, and rolled back when the save fails.
   * **Item menus.** `enter` (`activate`) on a thread or an AI answer opens a BMUX menu of the
     actions that apply to it (with their effective keys); on a gap it reveals lines below.
   * **Navigation.** `open_thread_next`/`open_thread_previous` (threads with an unresolved
@@ -1064,7 +1064,7 @@ them in when the same target opens again; saving the review moves them.
   without a subcommand opens its home route (7.1). The host opens any registered plugin surface
   as a standalone startup surface (7.1); V1 routing is unchanged. (Since phase 7, `bcode
   review` and every subcommand open the `code-review` surface; there is no `--ui` switch.)
-* **Loading.** The first `poll` spawns the open task: provider routing, `review.sources.resolve`,
+* **Loading.** The first `poll` spawns the open task: provider routing, `sources-resolve`,
   a change token, and every index page. A BMUX `empty_state` with a spinner shows index progress
   until the document exists; input is never blocked. Afterwards `poll` applies finished work and
   serves `take_needs` with at most four service calls in flight. Rendering only reports the
@@ -1099,7 +1099,7 @@ them in when the same target opens again; saving the review moves them.
   count prefixes set the lines), layout (`S`), wrap (`W`), refresh (`r`), and exit (`q`, `esc`).
   The cursor is a keyed item revealed below the sticky headers; viewport scrolling drags it
   along. Motions into unloaded files land on the file header and repeat once it loads.
-* **Refresh.** `r` and terminal focus regain compare `review.sources.token`; a changed token
+* **Refresh.** `r` and terminal focus regain compare `sources-token`; a changed token
   re-opens the review keeping expansions, layout, the cursor, and the top item.
 * **Not yet.** Tabs render as one replacement cell (BMUX's control-character policy for painted
   text); tab expansion belongs in BMUX's row layout. Wheel and page scrolling move immediately
@@ -1147,14 +1147,14 @@ since phase 7)
 * Transitions: a review's own exit (after its saves finished, as before) returns to home instead
   of closing the surface; `q` on home closes it. Home opens reviews (enter, continue-latest,
   suggestions), starts transient reviews (suggestions), or the wizard (`n`); the wizard cancels
-  to home or creates a durable workspace (`review.workspace.create`) and opens it.
+  to home or creates a durable workspace (`workspace-create`) and opens it.
 * Entries (`entry.rs`): the CLI passes `entry` (JSON `Entry`: `home`, `sources`,
   `pull_request`, `stack`, `resume`, `workspace`) as the surface option; the older `workspace`
   and `target` options still open those directly. Pull request and stack entries ask the first
   enabled provider with the needed capabilities: a number or a URL (its last numeric path
   segment, matched against the providers' pull request URLs, so nothing provider-specific is
   parsed), the repository from `review_source.pulls.list`, and for `stack` without a reference
-  the open pull request whose head is the current branch (`review.repo.state`), resolved to its
+  the open pull request whose head is the current branch (`repo-state`), resolved to its
   top layer. `resume` without an id opens the most recently updated unarchived review; an
   archived review is refused with a pointer to home.
 * Routes read the keymap again after every route change, so hosts need not call
@@ -1174,7 +1174,7 @@ since phase 7)
 rows, suggestions; pure and unit-tested), `home/load.rs` (service calls):
 
 * **Loading.** A refresh (first show, returning from a review, `ctrl+r`, terminal focus regain)
-  spawns three tasks: `review.workspace.list` (archived included), `review.repo.state`, and the
+  spawns three tasks: `workspace-list` (archived included), `repo-state`, and the
   first provider's `review_source.pulls.list`; once the branch and its pull request are known,
   `review_source.stack.resolve` for it. Per-review stats resolve the review's sources without
   provider answers (no network; provider-backed sources count as unresolved) and read one index
@@ -1211,7 +1211,7 @@ rows, suggestions; pure and unit-tested), `home/load.rs` (service calls):
   changed since), and new commits; a group heading explains the group.
 * **Actions** (scope `code-review-home`): `enter` open (an archived review refuses, pointing at
   restore), `c` continue the latest unarchived review, `n` new review, `r` rename (footer input;
-  an empty title is refused), `x` archive, `shift+r` restore (`review.workspace.update` with the
+  an empty title is refused), `x` archive, `shift+r` restore (`workspace-update` with the
   archive mark cleared), one change at a time with a toast; `ctrl+r` reload, `?` help (the
   keymap, as in the review), `q` quit. A press on the selected row opens it.
 * An empty repository shows "Your next review starts here"; a filter without matches "No
@@ -1226,7 +1226,7 @@ confirms title and optional extra sources (composite reviews).
 | --- | --- |
 | Working tree | unstaged / staged / both, with counts |
 | Current branch | base auto-detected (upstream, else default branch), editable; merge-base semantics |
-| Compare branches | fuzzy base and head pickers over `review.refs.search` |
+| Compare branches | fuzzy base and head pickers over `refs-search` |
 | Commits | paged log; single commit, contiguous range, or multi-select |
 | Pull request | provider PR list; review-requested-from-me first |
 | Stack | detected stacks; whole stack, a single layer, or step-through |
@@ -1250,21 +1250,21 @@ metadata is required.
 with an optional query input over a BMUX `menu`, or a BMUX `empty_state` for loading, empty, and
 error states), under a BMUX `stepper` (Source type, Details, Title & create):
 
-* Step 2 by type: *Working tree*: unstaged, staged, or both with counts from `review.repo.state`.
+* Step 2 by type: *Working tree*: unstaged, staged, or both with counts from `repo-state`.
   *Current branch*: the detected base prefilled and focused; any reference can be searched
-  (`review.refs.search`); keeping the detected base stores `CurrentBranch { base: None }`, so the
+  (`refs-search`); keeping the detected base stores `CurrentBranch { base: None }`, so the
   base stays automatic. *Compare branches*: a base, then a head reference (merge-base
-  semantics). *Commits*: the paged log (`review.commits.page`, message search); `tab` marks a
+  semantics). *Commits*: the paged log (`commits-page`, message search); `tab` marks a
   commit, `shift+tab` marks every commit from the last mark to the focused one; one commit
   becomes `Commit`, several `Commits` (oldest first; the resolver makes a contiguous chain one
   range). *Pull request*: the provider's open pull requests, review requested from me first,
   filterable. *Stack*: the current branch's pull request first, then its stack resolved: whole
   stack (`Stack`), step through every layer (one `StackLayer` source per layer; the stack rail of
-  7.3 is phase 6), or one layer. *Files*: `review.files.search`; `tab` marks files; a trailing
+  7.3 is phase 6), or one layer. *Files*: `files-search`; `tab` marks files; a trailing
   `:START-END` makes the picked file a `FileRange`.
 * Step 3: the title (prefilled from the sources, kept when typed) above "Create review", "Add
   another source…" (back to step 1 for a composite review), and the sources (`enter` removes
-  one). Creating calls `review.workspace.create` and opens the durable review.
+  one). Creating calls `workspace-create` and opens the durable review.
 * Listings page on demand (100 entries, the next page when the focus comes within eight rows of
   the end); a newer query drops older answers, and a query typed while a request runs is asked
   again when it finishes. The request sequence keeps counting across steps, so an answer to an
@@ -1284,7 +1284,7 @@ error states), under a BMUX `stepper` (Source type, Details, Title & create):
   are added through step 1 ("Add another source…"), removed with `enter`, and included or
   excluded with `tab`; at least one must stay included. Saving keeps existing source ids (so
   threads, viewed marks, and reviewed revisions stay attached) and gives new sources unused
-  `source-N` ids; a durable review is saved with `review.workspace.update` and reopened, a
+  `source-N` ids; a durable review is saved with `workspace-update` and reopened, a
   transient one reopens with the new sources. `esc` returns to the review unchanged.
 
 **Implementation (phase 6, stacks in the review).** `packages/code-review-ui/src/surface/stack.rs`:
@@ -1293,7 +1293,7 @@ error states), under a BMUX `stepper` (Source type, Details, Title & create):
   layer's head → the layer's head (4.1), so exactly the pull request's own diff; its comments
   publish to that pull request (7.6). **Step-through** is one `StackLayer` source per layer.
   **Whole-stack** is a `Stack` source: file headers, hunk headers, and changed lines carry the
-  layer that introduced them from `review.stack.attribution` (5.1).
+  layer that introduced them from `stack-attribution` (5.1).
 * **Stack rail.** A BMUX `tab_bar` row under the header whenever the review has stack or
   stack-layer sources and the screen has at least 9 rows: one tab per such source group with
   `#N Title`, its position in the stack (`2/4`), five viewed-progress cells and `viewed/files`,
@@ -1322,7 +1322,7 @@ patches are shown.
   complete (`shift+m`, `complete_pass`, or the publish menu) or publishes (7.6). Leaving a review
   no longer records one, so a review never marked complete has no baseline and offers nothing.
 * **Detection.** On the first open of a durable review, every source whose current head commit
-  differs from the recorded `reviewed_head_oid` is compared with `review.revisions.compare`. A
+  differs from the recorded `reviewed_head_oid` is compared with `revisions-compare`. A
   toast summarizes the result (`N new commits since your last review`, `rebased since your last
   review`) and names the key of the changes-since view.
 * **Changes since last review** (`shift+l`, `since_last_review`, a toggle): fast-forwarded
@@ -1376,7 +1376,7 @@ runs the standalone app in process through the plugin's static CLI registration,
   Since phase 6 part 2 its AI exchanges and suggestions move too: their ids are unique across
   scopes (a save of an existing id updates it where it is), so each is deleted from the
   transient scope and then saved in the new one, and saved back when that fails
-  (`review.suggestion.delete` is additive for this).
+  (`suggestion-delete` is additive for this).
 * **Transient persistence (decision, phase 6 part 2).** A transient review is not listed on
   home and keeps no presentation state; its annotations live in a per-target transient scope,
   so reopening the same target shows them again and transient reviews of other targets do not.
@@ -1389,7 +1389,7 @@ runs the standalone app in process through the plugin's static CLI registration,
   carries (`ReviewScope::Workspace { workspace_id, .. }`, stored under the review key
   `review-workspace-{workspace_id}`): drafts, threads (resolution, classification, linked
   sessions), AI exchanges, and suggestions all use it, from the client (`NoteScope::for_workspace`)
-  and from the service when it derives a workspace's key itself (`review.bundle.get` and the
+  and from the service when it derives a workspace's key itself (`bundle-get` and the
   publish preview and submit operations), and the V2 publish flow's bundle `review_id`.
   * A durable workspace's scope id is its own id, so durable keys are unchanged.
   * A transient workspace's scope id is `transient-review-workspace-{fingerprint}`: the first
@@ -1429,7 +1429,7 @@ runs the standalone app in process through the plugin's static CLI registration,
      three unviewed paths, open, resolved, and draft counts with the first three open threads,
      then every persisted thread with an include toggle (`space`; resolved and already published
      threads are labeled). `enter` continues.
-  2. *Publisher*: built-in publishers (`review.publishers.list`) and every external publisher
+  2. *Publisher*: built-in publishers (`publishers-list`) and every external publisher
      discovered over `bcode.review_publisher/v1` (manifest per plugin), with capability labels. A
      publisher whose `pull_request_provider` is the provider of one of the review's pull-request
      sources is preselected, else `markdown_file`.
@@ -1441,13 +1441,13 @@ runs the standalone app in process through the plugin's static CLI registration,
   4. *Preview*: a scrollable BMUX `text_view` with every bundle's preview (a heading per pull
      request when there are several). `enter` asks for confirmation; `enter` again submits.
   5. *Submit*: bundles are submitted one at a time; each success saves a publish record
-     (`review.publish.record.save`, durable reviews) with the bundle's persisted thread anchors.
+     (`publish-record-save`, durable reviews) with the bundle's persisted thread anchors.
      A failure returns to the preview with the error; retrying skips the bundles already
      published. Success records the pass (7.4), reloads the records (threads show `published`),
      and toasts each provider message.
 * **Routing** (`packages/code-review/src/publish_plan.rs`). For a publisher of the sources' provider: a pull-request or
   stack-layer source publishes its threads to its own pull request (layer mode: the layer's own
-  diff); a whole-stack source maps each line comment with `review.stack.attribution` (fetched per
+  diff); a whole-stack source maps each line comment with `stack-attribution` (fetched per
   anchored file when publishing) to the layer that introduced or removed its lines and re-anchors
   it at the line's number in that layer's own diff (`layer_line`), reading its selected lines from
   that diff; a range across layers narrows to its last line's layer; a comment no layer accounts
@@ -1458,7 +1458,7 @@ runs the standalone app in process through the plugin's static CLI registration,
   the stack first.
 * **Bundles** are built by the client (V2 never materializes the review): files from the
   document's index entries, threads with their selected lines and hunk context from
-  `review.file.hunks.get` of the target diff (lines outside every hunk select nothing, and the
+  `file-hunks-get` of the target diff (lines outside every hunk select nothing, and the
   publisher's unmapped fallback applies, 5.2), the target as a two-dot commit range when the diff
   is commit to commit, and `review_id` `review-workspace-<id>` as in V1. Built-in publishers are
   called with `review.publish.bundle.preview/submit`; external ones with
@@ -1474,7 +1474,7 @@ runs the standalone app in process through the plugin's static CLI registration,
   with their hunks (at most 500 files and 200,000 diff lines) and, when the review is one pull
   request or stack layer, that pull request; mapped anchors without a source get that source.
   The importer id must match its manifest. The snapshot replaces the previous one from the same
-  importer (`review.external_import.save`, durable reviews; in memory for transient ones) and is
+  importer (`external-import-save`, durable reviews; in memory for transient ones) and is
   listed again with the annotations on open.
 * **Imported threads** are read-only thread items: mapped threads at their anchor (outdated
   placement rules apply), unmappable ones at the review level. Their header shows `imported`, the
@@ -1554,7 +1554,7 @@ Each item is a general mechanism with BMUX-owned tests; none carries review sema
     revisions are durable review data and must parse.
   * The fields are omitted from workspace JSON when empty, so existing payloads are unchanged.
   * Migration `019_thread_head_oid_column` adds the nullable `draft_threads.head_oid` (5.3). The
-    additive operation `thread.classify` (`ClassifyThreadRequest`) sets a thread's kind and
+    additive operation `thread-classify` (`ClassifyThreadRequest`) sets a thread's kind and
     severity, creating the thread like `thread.resolve` does.
   * Migration `020_thread_blob_oid_column` adds the nullable `draft_threads.blob_oid` (5.3).
   * `ReviewV2PresentationState::layer_positions` (source id → `ReviewItemKey`, omitted when
@@ -1635,7 +1635,7 @@ Each item is a general mechanism with BMUX-owned tests; none carries review sema
      `repository_branches`, `repository_commits`, `ReviewRepositoryCommit`) and diagnostics,
      `ReviewWorkspaceMaterialization` (now private to the plugin, used by the bundle
      operations), and the V1 presentation state (`ReviewWorkspacePresentationState`, 9). Every
-     other `bcode.code_review/v1` operation is still served: agents use the context operations
+     other `code-review/v1` operation is still served: agents use the context operations
      the AI prompt names, and the remaining ones are part of the published interface (A.21).
    * CLI: `--ui` and `BCODE_REVIEW_UI` removed (7.5).
    * Naming: the surface kind is `code-review` and the keymap scopes are `code-review`,
@@ -2039,7 +2039,7 @@ before is the same app without these changes; per presented frame):
   plus the renderer-neutral review document (`document`) and publish planning
   (`publish_plan`). The document now lives in a crate with no terminal dependency, so its
   portability is enforced by the compiler. The plugin's `src/service.rs` adapts the same
-  functions to `bcode.code_review/v1` JSON operations.
+  functions to `code-review/v1` JSON operations.
 * **UI crate.** `packages/code-review-ui` (`bcode_code_review_ui`) holds the routes (`app`,
   `home`, `wizard`, `surface`) and every module that was under the plugin's review UI, at the
   crate root. Screens implement `view::View` (`prepare_keymap`, `render`, `handle_event`,
@@ -2077,7 +2077,7 @@ before is the same app without these changes; per presented frame):
   completions arrive in a fixed order. `screen_benchmark`, `screen_benchmark_sizes`
   (`bcode_code_review_ui`), `document_benchmark`, and `data_layer_benchmark`
   (`bcode_code_review`) keep their measurements.
-* **Plugin.** `plugins/code-review-plugin` keeps the `bcode.code_review/v1` JSON adapters over
+* **Plugin.** `plugins/code-review-plugin` keeps the `code-review/v1` JSON adapters over
   `bcode_code_review` (`src/service.rs`), the `diff.toggle` palette command and, under
   `static-bundled`, the `bcode review` CLI registration and the keymap contribution: the app owns
   the keymap declarations (`packages/code-review-ui/keymap.toml`), and the plugin's TUI registry
@@ -2091,7 +2091,7 @@ before is the same app without these changes; per presented frame):
   needed it.
   `publish-github` builds the review bundle with `ReviewStore::review_bundle` directly and uses
   the daemon only for the GitHub publisher call. (The command previously fetched the bundle with
-  `review.bundle.get` and a `ReviewContextRequest` payload, which that operation rejects because
+  `bundle-get` and a `ReviewContextRequest` payload, which that operation rejects because
   it takes a `PublishReviewRequest`.)
 * **Smoke.** The review cases of `scripts/smoke-continuous-tui-pty.py` drive the app:
   `review-home-cancel`, `review-invalid-repository`, `review-home-new-workspace` (wizard, then
@@ -3143,7 +3143,7 @@ after 254 by +32 and its lines after 1,830 by +20.
   with kind/severity and session) is only exercised by tests; it has no V1 UI entry.
   `tui.rs:11337`
   * Decide whether V2 exposes it, e.g. via the command palette.
-* **INV-RPT-04** `review.bundle.get` returns a provider-neutral bundle (files, surfaces, threads
+* **INV-RPT-04** `bundle-get` returns a provider-neutral bundle (files, surfaces, threads
   with selected and diff lines) used by all publishers and by the CLI. `lib.rs:938`,
   `models:1236`, `models:1258`
 
@@ -3446,19 +3446,19 @@ All of `code-review-build` is (replaced: wizard plus source editing; see INV-SRC
 
 ### A.21 Service contracts that must keep working (shared durable data)
 
-* **INV-DATA-01** `bcode.code_review/v1` operations that V2 must continue to serve and read
+* **INV-DATA-01** `code-review/v1` operations that V2 must continue to serve and read
   (§1.2):
   * `create_review`, `draft.list/save/delete/update`, `thread.link_session`, `thread.resolve`;
   * `review.context.get`, `review.comments.list`, `review.thread.get`, `review.diff.get`,
-    `review.bundle.get`;
-  * `review.repo.file.get`;
+    `bundle-get`;
+  * `repo-file-get`;
   * `review.workspace.list/create/get/update/archive/materialize` (materialize is V1-only until
     deletion, §4.2);
-  * `review.publishers.list`, `review.publish.preview/submit`, `review.publish.record.save`,
-    `review.publish.records.list`;
-  * `review.suggestions.list`, `review.suggestion.save`;
-  * `review.ai_exchanges.list`, `review.ai_exchange.save/delete`;
-  * `review.external_import.save`, `review.external_imports.list`.
+  * `publishers-list`, `review.publish.preview/submit`, `publish-record-save`,
+    `publish-records-list`;
+  * `suggestions-list`, `suggestion-save`;
+  * `ai-exchanges-list`, `review.ai_exchange.save/delete`;
+  * `external-import-save`, `external-imports-list`.
   * `lib.rs:174`, `models:13`–`models:70`
 * **INV-DATA-02** Provider interfaces `bcode.review_publisher/v1` (manifest / preview / submit)
   and `bcode.review_importer/v1` (manifest / import). `models:62`–`models:70`, `gh-manifest`
@@ -3498,7 +3498,7 @@ Behavioral coverage is in `packages/code-review-ui/src/tests/` (`parity.rs` for 
 | INV-ENT-05 | Done: `last-commit`. |
 | INV-ENT-06 | Done: `range BASE HEAD [--two-dot]`; also `compare` and `commit`. |
 | INV-ENT-07 | Done: `repo` opens a browse source (5.1). |
-| INV-ENT-08 | Done: `publish-github` is a UI-independent CLI command; since phase 9 it builds the bundle with the data layer directly (the same function `review.bundle.get` serves) and reaches the publisher through the daemon. |
+| INV-ENT-08 | Done: `publish-github` is a UI-independent CLI command; since phase 9 it builds the bundle with the data layer directly (the same function `bundle-get` serves) and reaches the publisher through the daemon. |
 | INV-ENT-09 | Done: unchanged (same command). |
 | INV-ENT-10 | Replaced by transient reviews that can be saved (`ctrl+s`) and the new entry points (7.5). |
 | INV-ENT-11 | Replaced by internal routes: leaving a review returns to home (7.1). |
@@ -3706,7 +3706,7 @@ Behavioral coverage is in `packages/code-review-ui/src/tests/` (`parity.rs` for 
 | INV-RPT-01 | Done: `local_markdown` in the publish flow. |
 | INV-RPT-02 | Done: `markdown_file` and `json_file`. |
 | INV-RPT-03 | Done: `copy_report` copies the Markdown report (6.2). |
-| INV-RPT-04 | Done: `review.bundle.get` is still served (`publish-github`); V2 builds bundles itself (7.6). |
+| INV-RPT-04 | Done: `bundle-get` is still served (`publish-github`); V2 builds bundles itself (7.6). |
 
 ### B.13 Viewed files
 
@@ -3910,7 +3910,7 @@ Overlays:
 
 | ID | Status |
 | --- | --- |
-| INV-DATA-01 | Done: every operation is still served except the V1-only `review.workspace.materialize` (removed in phase 7, 4.2); V2 adds operations additively (4.2), including `review.suggestion.delete`. |
+| INV-DATA-01 | Done: every operation is still served except the V1-only `review.workspace.materialize` (removed in phase 7, 4.2); V2 adds operations additively (4.2), including `suggestion-delete`. |
 | INV-DATA-02 | Done: unchanged; additive pull-request fields (7.6). |
 | INV-DATA-03 | Done: unchanged. |
 | INV-DATA-04 | Done: left in place, not dispatched, for their owner's decision. |

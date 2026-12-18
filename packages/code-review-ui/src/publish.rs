@@ -3,7 +3,7 @@
 //!
 //! 1. **Checklist**: readiness (viewed files, unviewed and open threads with the first three
 //!    of each, resolved threads, drafts) and every thread with an include toggle (`space`).
-//! 2. **Publisher**: built-in publishers (`review.publishers.list`) and every external
+//! 2. **Publisher**: built-in publishers (`publishers-list`) and every external
 //!    `bcode.review_publisher/v1` publisher, with capability labels. A publisher of the
 //!    review's pull-request provider is preselected, else `markdown_file`.
 //! 3. **Options**: the publisher's options schema as a form. When the publisher publishes the
@@ -1126,7 +1126,7 @@ pub async fn prepare(
             continue;
         };
         let request = ReviewStackAttributionRequest {
-            repo_path: context.repo_path.clone(),
+            repo_path: context.repo_path.display().to_string(),
             stack,
             path: path.clone(),
             old_path: context
@@ -1337,7 +1337,7 @@ async fn build_bundle(
                         });
                     let response = services
                         .call(ReviewFileHunksRequest {
-                            repo_path: context.repo_path.clone(),
+                            repo_path: context.repo_path.display().to_string(),
                             source: diff.clone(),
                             path: thread.anchor.file_path.clone(),
                             old_path,
@@ -1398,7 +1398,7 @@ async fn build_bundle(
             bcode_code_review::scope::annotation_workspace_id(&context.workspace)
         ),
         title,
-        repo_root: context.repo_path.clone(),
+        repo_root: context.repo_path.display().to_string(),
         target,
         files,
         surfaces: Vec::new(),

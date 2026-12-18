@@ -72,7 +72,7 @@ fn scoped_anchor(kind: ReviewAnchorKind, path: &str, source: Option<&str>) -> Dr
 fn save_draft(backend: &TestBackend, workspace: &ReviewWorkspace, anchor: DraftAnchor, body: &str) {
     let scope = NoteScope::for_workspace(workspace);
     let _: SaveDraftResponse = backend.call_now(SaveDraftRequest {
-        repo_path: scope.repo_path,
+        repo_path: scope.repo_path.display().to_string(),
         target: scope.target,
         scope: scope.scope,
         anchor,
@@ -865,7 +865,7 @@ fn imported_threads_show_read_only_inline_and_in_the_threads_panel() {
     // The snapshot is saved and shows again on reopen.
     let imports: ListExternalReviewImportsResponse =
         backend.call_now(ListExternalReviewImportsRequest {
-            repo_path: fixture.root().to_path_buf(),
+            repo_path: fixture.root().display().to_string(),
             workspace_id: workspace.id.clone(),
         });
     assert_eq!(imports.records.len(), 1);
@@ -902,7 +902,7 @@ fn assert_recorded(
 ) {
     // One record per pull request; publishing completes the pass.
     let records: ListPublishRecordsResponse = backend.call_now(ListPublishRecordsRequest {
-        repo_path: fixture.root().to_path_buf(),
+        repo_path: fixture.root().display().to_string(),
         workspace_id,
     });
     assert_eq!(records.records.len(), 2);
@@ -1268,7 +1268,7 @@ fn saving_an_unsaved_stack_review_keeps_its_stack_and_marks_made_while_saving() 
         crate::entry::TRANSIENT_WORKSPACE_ID
     );
     assert_eq!(workspace(&scenario).stack_snapshots.len(), 1);
-    assert!(workspace(&scenario).viewed_files.is_empty());
+    assert_eq!(workspace(&scenario).viewed_files, Vec::<String>::new());
     // Save, and mark the file under the cursor viewed before the save has run.
     scenario.key("n");
     settled(&mut scenario);

@@ -515,7 +515,7 @@ impl<'a> ReviewTools<'a> {
     /// * [`AssistantError::Store`] when stored state cannot be read.
     pub fn list_reviews(&self, repo_path: &Path) -> Result<Vec<ReviewListing>, AssistantError> {
         let response = self.store.list_workspaces(&ListReviewWorkspacesRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             include_archived: false,
         })?;
         Ok(response
@@ -629,7 +629,7 @@ impl<'a> ReviewTools<'a> {
             state.adopt_legacy_marks(&mut workspace);
         }
         Ok(OpenReview {
-            repo_root: workspace.repo_root.clone(),
+            repo_root: std::path::PathBuf::from(&workspace.repo_root),
             workspace,
             resolved: resolution.resolved,
             stacks: resolution.stacks,
@@ -696,7 +696,7 @@ impl<'a> ReviewTools<'a> {
         Ok(self
             .store
             .get_workspace(GetReviewWorkspaceRequest {
-                repo_path: repo_path.to_path_buf(),
+                repo_path: repo_path.display().to_string(),
                 workspace_id: id.to_owned(),
             })?
             .workspace)
@@ -796,8 +796,12 @@ impl<'a> ReviewTools<'a> {
             .presentation
             .as_ref()
             .and_then(|state| state.series_views.get(&source.id));
-        let resolved =
-            crate::session::resolve_commit_series(self.data, &workspace.repo_root, source, saved)?;
+        let resolved = crate::session::resolve_commit_series(
+            self.data,
+            std::path::Path::new(&workspace.repo_root),
+            source,
+            saved,
+        )?;
         let (groups, hidden) = series::commit_groups(&resolved);
         if let Some(state) = resolved.state {
             resolution.series.insert(source.id.clone(), state);
@@ -916,7 +920,7 @@ impl<'a> ReviewTools<'a> {
             let mut read = 0;
             loop {
                 let page = self.data.index_get(&ReviewIndexRequest {
-                    repo_path: review.repo_root.clone(),
+                    repo_path: review.repo_root.display().to_string(),
                     source: source.clone(),
                     cursor: cursor.take(),
                     limit: None,
@@ -1225,7 +1229,7 @@ impl<'a> ReviewTools<'a> {
     ) -> (Vec<String>, usize) {
         // Headings only matter here; a hunk is listed whatever its size.
         let Ok(hunks) = self.data.file_hunks_get(&ReviewFileHunksRequest {
-            repo_path: review.repo_root.clone(),
+            repo_path: review.repo_root.display().to_string(),
             source: resolved.clone(),
             path: entry.path.clone(),
             old_path: entry.old_path.clone(),
@@ -1309,7 +1313,7 @@ impl<'a> ReviewTools<'a> {
                 .collect();
             for chunk in paths.chunks(bcode_code_review_models::REVIEW_PATCH_IDS_MAX_PATHS) {
                 let Ok(response) = self.data.patch_ids_get(&ReviewPatchIdsRequest {
-                    repo_path: review.repo_root.clone(),
+                    repo_path: review.repo_root.display().to_string(),
                     base: source.base.clone(),
                     head: source.head.clone(),
                     paths: chunk.to_vec(),
@@ -1399,7 +1403,7 @@ impl<'a> ReviewTools<'a> {
             .unwrap_or(DEFAULT_DIFF_LINES)
             .clamp(1, MAX_DIFF_LINES);
         let hunks = self.data.file_hunks_get(&ReviewFileHunksRequest {
-            repo_path: review.repo_root.clone(),
+            repo_path: review.repo_root.display().to_string(),
             source: resolved.clone(),
             path: entry.path.clone(),
             old_path: entry.old_path.clone(),
@@ -1477,7 +1481,7 @@ impl<'a> ReviewTools<'a> {
             .unwrap_or(DEFAULT_CONTENT_LINES)
             .clamp(1, MAX_CONTENT_LINES);
         let lines = self.data.blob_lines_get(&ReviewBlobLinesRequest {
-            repo_path: review.repo_root.clone(),
+            repo_path: review.repo_root.display().to_string(),
             blob: selector,
             start_line: start,
             count,
@@ -1569,7 +1573,7 @@ impl<'a> ReviewTools<'a> {
         let suggestions = self
             .store
             .list_suggestions(&ListReviewSuggestionsRequest {
-                repo_path: review.repo_root.clone(),
+                repo_path: review.repo_root.display().to_string(),
                 target,
                 scope: Some(scope),
             })?
@@ -1674,7 +1678,7 @@ impl<'a> ReviewTools<'a> {
         Ok(self
             .store
             .conversation(&GetReviewConversationRequest {
-                repo_path: review.repo_root.clone(),
+                repo_path: review.repo_root.display().to_string(),
                 target,
                 scope: Some(scope),
             })?
@@ -1686,7 +1690,7 @@ impl<'a> ReviewTools<'a> {
         Ok(self
             .store
             .list_drafts(&ListDraftsRequest {
-                repo_path: review.repo_root.clone(),
+                repo_path: review.repo_root.display().to_string(),
                 target,
                 scope: Some(scope),
             })?
@@ -1808,7 +1812,7 @@ impl<'a> ReviewTools<'a> {
             return Ok(LineMap::default());
         }
         let hunks = self.data.file_hunks_get(&ReviewFileHunksRequest {
-            repo_path: review.repo_root.clone(),
+            repo_path: review.repo_root.display().to_string(),
             source: resolved.clone(),
             path: entry.path.clone(),
             old_path: entry.old_path.clone(),
@@ -1860,7 +1864,7 @@ impl<'a> ReviewTools<'a> {
             let (target, scope) = review.scope();
             self.store
                 .classify_thread(bcode_code_review_models::ClassifyThreadRequest {
-                    repo_path: review.repo_root.clone(),
+                    repo_path: review.repo_root.display().to_string(),
                     target,
                     scope: Some(scope),
                     anchor,
@@ -1885,7 +1889,7 @@ impl<'a> ReviewTools<'a> {
         Ok(self
             .store
             .save_draft(SaveDraftRequest {
-                repo_path: review.repo_root.clone(),
+                repo_path: review.repo_root.display().to_string(),
                 target,
                 scope: Some(scope),
                 anchor,
@@ -1951,7 +1955,7 @@ impl<'a> ReviewTools<'a> {
         let label = location_label(&anchor);
         let (target, scope) = review.scope();
         let response = self.store.resolve_thread(ResolveThreadRequest {
-            repo_path: review.repo_root.clone(),
+            repo_path: review.repo_root.display().to_string(),
             target,
             scope: Some(scope),
             anchor,
@@ -2013,7 +2017,7 @@ impl<'a> ReviewTools<'a> {
         let written = self
             .store
             .update_workspace(UpdateReviewWorkspaceRequest {
-                repo_path: review.repo_root.clone(),
+                repo_path: review.repo_root.display().to_string(),
                 workspace: record,
                 base: Some(base),
             })?
@@ -2081,7 +2085,7 @@ impl<'a> ReviewTools<'a> {
             },
             Some(stored) => stored,
             None if review.is_transient() => ReviewWorkspace {
-                viewed_files: std::collections::BTreeSet::new(),
+                viewed_files: Vec::new(),
                 viewed_marks: Vec::new(),
                 group_viewed_marks: BTreeMap::new(),
                 viewed_threads: Vec::new(),
@@ -2103,7 +2107,7 @@ impl<'a> ReviewTools<'a> {
                 continue;
             }
             let response = self.data.patch_ids_get(&ReviewPatchIdsRequest {
-                repo_path: review.repo_root.clone(),
+                repo_path: review.repo_root.display().to_string(),
                 base: source.base.clone(),
                 head: source.head.clone(),
                 paths: vec![entry.path.clone()],
@@ -2164,7 +2168,7 @@ impl<'a> ReviewTools<'a> {
         let saved = self
             .store
             .save_suggestion(SaveReviewSuggestionRequest {
-                repo_path: review.repo_root.clone(),
+                repo_path: review.repo_root.display().to_string(),
                 target,
                 scope: Some(scope),
                 suggestion: ReviewSuggestion {
@@ -2222,7 +2226,7 @@ impl<'a> ReviewTools<'a> {
         // An unsaved review's comments are stored under its annotation scope id.
         workspace.id = crate::scope::annotation_workspace_id(&review.workspace);
         let request = PublishReviewRequest {
-            repo_path: review.repo_root.clone(),
+            repo_path: review.repo_root.display().to_string(),
             target,
             workspace: Some(workspace),
             excluded_thread_anchors: Vec::new(),
@@ -2375,7 +2379,7 @@ pub fn bound_workspace(workspace: &ReviewWorkspace) -> ReviewWorkspace {
         sources: workspace.sources.clone(),
         created_at_ms: workspace.created_at_ms,
         updated_at_ms: workspace.updated_at_ms,
-        viewed_files: std::collections::BTreeSet::new(),
+        viewed_files: Vec::new(),
         archived_at_ms: workspace.archived_at_ms,
         viewed_marks: Vec::new(),
         group_viewed_marks: BTreeMap::new(),

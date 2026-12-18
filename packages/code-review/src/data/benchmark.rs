@@ -55,7 +55,7 @@ fn resolve(service: &ReviewData, repo: &Path, kind: ReviewSourceKind) -> Resolve
     service
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             sources: vec![ReviewSource {
                 id: "source-1".to_string(),
                 label: kind.label(),
@@ -85,7 +85,7 @@ fn full_index(
         let started = Instant::now();
         let page = service
             .index_get(&ReviewIndexRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.to_path_buf().display().to_string(),
                 source: source.clone(),
                 cursor,
                 limit: Some(limit),
@@ -157,7 +157,7 @@ fn measure_hunks(
         let started = Instant::now();
         let response = service
             .file_hunks_get(&ReviewFileHunksRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.to_path_buf().display().to_string(),
                 source: branch.clone(),
                 path: entry.path.clone(),
                 old_path: entry.old_path.clone(),
@@ -187,7 +187,7 @@ fn measure_hunks(
         let started = Instant::now();
         let response = service
             .file_hunks_get(&ReviewFileHunksRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.to_path_buf().display().to_string(),
                 source: branch.clone(),
                 path: LARGE_FILE.to_string(),
                 old_path: None,
@@ -225,7 +225,7 @@ fn measure_blob_lines(
         let started = Instant::now();
         service
             .blob_lines_get(&ReviewBlobLinesRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.to_path_buf().display().to_string(),
                 blob: bcode_code_review_models::ReviewBlobSelector::Revision {
                     revision: branch.head.clone(),
                     path: LARGE_FILE.to_string(),
@@ -246,7 +246,7 @@ fn measure_blob_lines(
         let started = Instant::now();
         service
             .blob_lines_get(&ReviewBlobLinesRequest {
-                repo_path: repo.to_path_buf(),
+                repo_path: repo.to_path_buf().display().to_string(),
                 blob: bcode_code_review_models::ReviewBlobSelector::Object { oid: oid.clone() },
                 start_line: u32::try_from(index * 150 + 1).expect("line"),
                 count: 20,
@@ -292,7 +292,7 @@ fn data_layer_benchmark() {
     let started = Instant::now();
     service
         .sources_token(&bcode_code_review_models::ReviewSourcesTokenRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             include_working_tree: true,
         })
         .expect("token");

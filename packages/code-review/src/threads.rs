@@ -137,8 +137,12 @@ pub fn folded(
         ThreadViewed::Unviewed => rules.fold_resolved && resolved,
     };
     // A fold by hand holds, unless comments came since it and they reopen threads.
-    hand.filter(|mark| keep || mark.comments.is_none_or(|count| comments <= count))
-        .map_or(by_itself, |mark| mark.folded)
+    hand.filter(|mark| {
+        keep || mark
+            .comments
+            .is_none_or(|count| comments <= usize::try_from(count).unwrap_or(usize::MAX))
+    })
+    .map_or(by_itself, |mark| mark.folded)
 }
 
 #[cfg(test)]

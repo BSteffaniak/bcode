@@ -247,10 +247,7 @@ pub(super) fn setup_configured(
     let backend = Arc::new(TestBackend::default().with_guide_config(config));
     let workspace = ReviewWorkspace {
         id: "guide-review".to_owned(),
-        ..ReviewWorkspace::from_target(
-            fixture.root().to_path_buf(),
-            crate::testing::fixture_branch_compare(),
-        )
+        ..ReviewWorkspace::from_target(fixture.root(), crate::testing::fixture_branch_compare())
     };
     let _ = backend.call_now(UpdateReviewWorkspaceRequest {
         repo_path: workspace.repo_root.clone(),
@@ -877,7 +874,7 @@ pub(super) fn quote_citation(
     let record = setup
         .backend
         .call_now(bcode_code_review_models::GetGuideVersionRequest {
-            repo_path: repo_path.clone(),
+            repo_path: std::path::PathBuf::from(&repo_path),
             guide_id: "guide-1".to_owned(),
             version: None,
         })
@@ -893,7 +890,7 @@ pub(super) fn quote_citation(
     let _ = setup
         .backend
         .call_now(bcode_code_review_models::SaveGuideVersionRequest {
-            repo_path,
+            repo_path: std::path::PathBuf::from(repo_path),
             version,
             expected_revision: record.revision,
         });

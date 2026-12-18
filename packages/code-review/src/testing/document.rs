@@ -239,7 +239,7 @@ impl SynthFile {
             similarity: None,
             additions: count(ReviewLineKind::Added),
             deletions: count(ReviewLineKind::Removed),
-            flags,
+            flags: flags.into_iter().collect(),
         }
     }
 
@@ -251,7 +251,7 @@ impl SynthFile {
             path: self.path.clone(),
             hunks: self.hunks.clone(),
             binary: self.binary,
-            truncated: self.truncated,
+            truncated: self.truncated.clone(),
             patch_id: self.patch_id.clone(),
         }
     }

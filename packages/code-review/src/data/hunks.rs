@@ -1,4 +1,4 @@
-//! Per-file hunks (`review.file.hunks.get`) and the diff fingerprint (patch id).
+//! Per-file hunks (`file-hunks-get`) and the diff fingerprint (patch id).
 
 use super::index::{DIFF_COMMON, revision_args};
 use super::{DataError, git};

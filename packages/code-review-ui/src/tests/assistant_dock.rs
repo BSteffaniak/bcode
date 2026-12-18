@@ -284,7 +284,7 @@ fn relaunch(setup: &mut Setup, config: AssistantConfig, width: u16, height: u16)
     let services = setup.backend.services().with_assistant(config);
     let app = ReviewApp::new(
         services,
-        setup.review.repo_root.clone(),
+        std::path::PathBuf::from(&setup.review.repo_root),
         ReviewViewConfig::default(),
         Entry::Home,
     );
@@ -296,7 +296,7 @@ fn saved_size(setup: &Setup) -> Option<ReviewAssistantPanelSize> {
     setup
         .backend
         .call_now(GetReviewAssistantPanelSizeRequest {
-            repo_path: setup.review.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&setup.review.repo_root),
         })
         .size
 }

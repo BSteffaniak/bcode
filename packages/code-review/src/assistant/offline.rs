@@ -30,7 +30,7 @@ pub fn resolutions(
     workspace: &ReviewWorkspace,
     registry: Option<&ProviderRegistry>,
 ) -> Vec<ReviewSourceProviderResolution> {
-    let repo = workspace.repo_root.as_path();
+    let repo = std::path::Path::new(&workspace.repo_root);
     workspace
         .sources
         .iter()

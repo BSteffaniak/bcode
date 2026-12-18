@@ -418,7 +418,7 @@ mod deltas {
         assert_eq!(fresh, first);
         assert_eq!(first, cached);
         let request = ReviewCompareMarksRequest {
-            repo_path: repo.root.clone(),
+            repo_path: repo.root.display().to_string(),
             fork_oid: base,
             replay_oid: heads[0][0].clone(),
             head_oid: heads[1][0].clone(),
@@ -509,7 +509,7 @@ mod deltas {
         repo.git(at, &["commit", "-q", "-a", "--amend", "--no-edit"]);
         let head = repo.head("l1");
         let request = ReviewCompareMarksRequest {
-            repo_path: repo.root.clone(),
+            repo_path: repo.root.display().to_string(),
             fork_oid: fork,
             replay_oid: baseline,
             head_oid: head,

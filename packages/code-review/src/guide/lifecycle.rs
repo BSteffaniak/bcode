@@ -77,8 +77,8 @@ pub fn refresh_fork(
     let mut citations = base.citations.clone();
     for (id, citation) in &mut citations {
         let lines = match freshness.citations.get(id) {
-            Some(Freshness::Fresh) => citation.lines,
-            Some(Freshness::Moved { lines }) => *lines,
+            Some(Freshness::Fresh) => citation.lines.clone(),
+            Some(Freshness::Moved { lines }) => (*lines).clone(),
             _ => continue,
         };
         let Some((selector, head)) =
@@ -288,7 +288,7 @@ impl SinceDelta {
             Vec::new()
         } else {
             data.compare_layers(&ReviewCompareLayersRequest {
-                repo_path: repo_path.to_path_buf(),
+                repo_path: repo_path.display().to_string(),
                 pairs: pairs.to_vec(),
             })?
             .deltas

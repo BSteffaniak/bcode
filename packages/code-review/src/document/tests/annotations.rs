@@ -10,7 +10,6 @@ use bcode_code_review_models::{
     ReviewLineKind, ReviewLineSide, ReviewSuggestion, ReviewSuggestionStatus, ReviewTarget,
     ReviewThreadKind, ReviewThreadSeverity, ReviewWorkspace, ViewedMark,
 };
-use std::path::PathBuf;
 
 fn anchor(path: &str, kind: ReviewLineKind, old: Option<u32>, new: Option<u32>) -> DraftAnchor {
     DraftAnchor {
@@ -605,8 +604,10 @@ fn viewed_state_matches_marks_by_identity_and_patch() {
             .map(one_edit)
             .collect(),
     );
-    let mut workspace =
-        ReviewWorkspace::from_target(PathBuf::from("/repo"), ReviewTarget::WorkingTreeUnstaged);
+    let mut workspace = ReviewWorkspace::from_target(
+        std::path::Path::new("/repo"),
+        ReviewTarget::WorkingTreeUnstaged,
+    );
     let same = &fake.files["same.rs"];
     let rebased = &fake.files["rebased.rs"];
     workspace.viewed_files.extend(

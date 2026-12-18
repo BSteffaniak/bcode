@@ -332,11 +332,13 @@ pub fn relative_time(then_ms: u64, now_ms: u64) -> String {
 mod tests {
     use super::*;
     use bcode_code_review_models::{REVIEW_ASSISTANT_BINDING_SCHEMA_VERSION, ReviewWorkspace};
-    use std::path::PathBuf;
 
     fn workspace(id: &str, title: &str) -> ReviewWorkspace {
-        let mut workspace =
-            bcode_code_review::scope::transient_workspace(PathBuf::from("/repo"), None, Vec::new());
+        let mut workspace = bcode_code_review::scope::transient_workspace(
+            std::path::Path::new("/repo"),
+            None,
+            Vec::new(),
+        );
         workspace.id = id.to_owned();
         workspace.title = title.to_owned();
         workspace

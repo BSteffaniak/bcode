@@ -457,7 +457,7 @@ fn moved_reviews(
 }
 
 fn uncommitted(state: &ReviewRepoStateResponse, minus: &str, out: &mut Vec<Suggestion>) {
-    let (unstaged, staged) = (state.unstaged, state.staged);
+    let (unstaged, staged) = (state.unstaged.clone(), state.staged.clone());
     let (kind, title) = match (unstaged.is_empty(), staged.is_empty()) {
         (true, true) => return,
         (false, true) => (ReviewSourceKind::WorkingTreeUnstaged, "Unstaged changes"),
@@ -498,11 +498,10 @@ mod tests {
         ReviewChangeCount, ReviewPublishRecord, ReviewSourceCapabilities,
         ReviewSourceProviderManifest, ReviewStackLayer,
     };
-    use std::path::PathBuf;
 
     fn item(id: &str, updated: u64) -> ReviewWorkspaceListItem {
         let mut workspace = super::super::super::entry::transient_workspace(
-            PathBuf::from("/repo"),
+            std::path::Path::new("/repo"),
             Some(format!("Review {id}")),
             vec![ReviewSourceKind::LastCommit],
         );

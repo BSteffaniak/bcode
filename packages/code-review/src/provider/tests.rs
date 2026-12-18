@@ -722,7 +722,7 @@ fn provider_failures_and_missing_commits_become_diagnostics() {
     let response = ReviewData::default()
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             sources: vec![pull_source("pr", 103)],
             provider_resolutions: vec![ReviewSourceProviderResolution {
                 source_id: "pr".into(),
@@ -748,7 +748,7 @@ fn provider_failures_and_missing_commits_become_diagnostics() {
     let response = ReviewData::default()
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             sources: vec![layer_source("layer", 102)],
             provider_resolutions: vec![ReviewSourceProviderResolution {
                 source_id: "layer".into(),
@@ -785,7 +785,7 @@ fn attribute(
 ) -> ReviewStackAttributionResponse {
     service
         .stack_attribution(&ReviewStackAttributionRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             stack: stack.clone(),
             path: path.into(),
             old_path: old_path.map(str::to_string),
@@ -830,7 +830,7 @@ fn whole_stack_attribution_labels_each_layers_region_of_the_shared_file() {
     // its replacement in the same hunk.
     let hunks = service
         .file_hunks_get(&ReviewFileHunksRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             source: bcode_code_review_models::ResolvedSource {
                 selection: None,
                 source_id: "stack".into(),
@@ -905,7 +905,7 @@ fn attribution_of_the_top_layer_rejects_unconfined_paths_and_empty_stacks() {
     let stack = whole_stack(repo);
     let attribution = ReviewData::default()
         .stack_attribution(&ReviewStackAttributionRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             stack: stack.clone(),
             path: GitFixture::stack_layer_path(3),
             old_path: None,
@@ -915,7 +915,7 @@ fn attribution_of_the_top_layer_rejects_unconfined_paths_and_empty_stacks() {
 
     // Unconfined paths and malformed stacks are rejected.
     let mut bad = ReviewStackAttributionRequest {
-        repo_path: repo.to_path_buf(),
+        repo_path: repo.to_path_buf().display().to_string(),
         stack,
         path: "../outside".into(),
         old_path: None,

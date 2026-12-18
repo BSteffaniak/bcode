@@ -229,7 +229,7 @@ fn the_choice_is_the_default_of_new_conversations_and_survives_a_restart() {
     // A restarted app over the same store starts from the same default.
     let app = ReviewApp::new(
         setup.backend.services(),
-        setup.review.repo_root.clone(),
+        std::path::PathBuf::from(&setup.review.repo_root),
         ReviewViewConfig::default(),
         Entry::Workspace {
             workspace: Box::new(setup.review.clone()),

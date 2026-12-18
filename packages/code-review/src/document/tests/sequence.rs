@@ -10,7 +10,6 @@ use bcode_code_review_models::{
     ReviewLineKind, ReviewLineSide, ReviewTarget, ReviewThreadKind, ReviewThreadSeverity,
     ReviewWorkspace,
 };
-use std::path::PathBuf;
 
 fn files(count: usize) -> Vec<SynthFile> {
     (0..count)
@@ -102,8 +101,10 @@ fn splices_reproduce_the_sequence_after_every_operation() {
         };
         let mut doc = fake.document(config);
         let mut shadow = Shadow::new(&doc);
-        let mut workspace =
-            ReviewWorkspace::from_target(PathBuf::from("/repo"), ReviewTarget::WorkingTreeUnstaged);
+        let mut workspace = ReviewWorkspace::from_target(
+            std::path::Path::new("/repo"),
+            ReviewTarget::WorkingTreeUnstaged,
+        );
         // Needs left unanswered, answered later (possibly after they became stale).
         let mut held = Vec::new();
         for step in 0..120 {
@@ -220,8 +221,11 @@ fn random_operation(
         }
         8 => {
             let path = format!("f{:03}.rs", rng.below(12));
-            if !workspace.viewed_files.insert(path.clone()) {
-                workspace.viewed_files.remove(&path);
+            if !bcode_code_review_models::sorted_set::insert(
+                &mut workspace.viewed_files,
+                path.clone(),
+            ) {
+                bcode_code_review_models::sorted_set::remove(&mut workspace.viewed_files, &path);
             }
             doc.set_viewed_marks(workspace);
         }

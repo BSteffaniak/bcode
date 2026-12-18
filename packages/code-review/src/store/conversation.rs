@@ -86,7 +86,7 @@ pub fn save_conversation_for_request(
     request: SaveReviewConversationRequest,
     config: &CodeReviewConfig,
 ) -> Result<SaveReviewConversationResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let snapshot = request.snapshot.bounded();
     let saved = snapshot.threads.len();
@@ -97,7 +97,9 @@ pub fn save_conversation_for_request(
                 .await
         })
     })?;
-    Ok(SaveReviewConversationResponse { saved })
+    Ok(SaveReviewConversationResponse {
+        saved: saved as u64,
+    })
 }
 
 /// A review's pull request thread snapshot.
@@ -109,7 +111,7 @@ pub fn conversation_for_request(
     request: &GetReviewConversationRequest,
     config: &CodeReviewConfig,
 ) -> Result<GetReviewConversationResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let snapshot = with_database(&repo_root, config, move |database| {
         Box::pin(async move { CodeReviewDb::new(database).conversation(&review_key).await })

@@ -241,7 +241,7 @@ fn start_guide(setup: &mut super::assistant::Setup, session: &str) {
     let mut tools = ReviewTools::new(&data, services.store());
     let opened = tools
         .open(
-            &setup.review.repo_root,
+            std::path::Path::new(&setup.review.repo_root),
             &ReviewRef::Session(session.to_owned()),
         )
         .expect("bound review");

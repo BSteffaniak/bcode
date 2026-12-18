@@ -164,7 +164,7 @@ fn listed_thread_ids(backend: &TestBackend, scenario: &Scenario<ReviewApp>) -> V
     let scope = crate::notes::NoteScope::for_workspace(workspace);
     let saved: bcode_code_review_models::GetReviewConversationResponse =
         backend.call_now(bcode_code_review_models::GetReviewConversationRequest {
-            repo_path: scope.repo_path,
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target,
             scope: scope.scope,
         });

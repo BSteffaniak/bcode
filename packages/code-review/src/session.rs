@@ -416,8 +416,8 @@ fn resolve_ordinary_sources(
         })
     } else {
         data.resolve_sources(&ResolveReviewSourcesRequest {
-            browse: request.browse,
-            repo_path: request.repo_path.clone(),
+            browse: request.browse.clone(),
+            repo_path: request.repo_path.display().to_string(),
             sources: ordinary,
             provider_resolutions: resolutions
                 .iter()
@@ -500,7 +500,7 @@ fn resolve_and_list(
     for batch in ordered.chunks(LISTING_BATCH) {
         unless_cancelled!(request);
         let listed = data.index_get_many(&ReviewIndexManyRequest {
-            repo_path: request.repo_path.clone(),
+            repo_path: request.repo_path.display().to_string(),
             sources: batch.iter().map(|source| (*source).clone()).collect(),
             limit: Some(REVIEW_INDEX_MAX_PAGE_SIZE),
         })?;
@@ -552,7 +552,7 @@ fn rest_of_index(
     let mut cursor = first_page.next_cursor;
     while let Some(next) = cursor {
         let page = data.index_get(&ReviewIndexRequest {
-            repo_path: request.repo_path.clone(),
+            repo_path: request.repo_path.display().to_string(),
             source: source.clone(),
             cursor: Some(next),
             limit: Some(REVIEW_INDEX_MAX_PAGE_SIZE),

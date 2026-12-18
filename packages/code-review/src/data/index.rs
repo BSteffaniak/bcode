@@ -1,4 +1,4 @@
-//! Per-source file index (`review.index.get`) from `git diff --raw --numstat -z`.
+//! Per-source file index (`index-get`) from `git diff --raw --numstat -z`.
 
 use super::{DataError, decode_cursor, fingerprint, git, page, page_size};
 use crate::cache::{CacheKind, ReviewCache};

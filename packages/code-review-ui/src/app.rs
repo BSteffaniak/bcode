@@ -230,7 +230,7 @@ impl ReviewApp {
             Entry::Home => app.show_home(false),
             Entry::Workspace { workspace } => app.open_review(*workspace, None),
             Entry::Sources { title, sources } => {
-                let workspace = transient_workspace(app.repo.clone(), title, sources);
+                let workspace = transient_workspace(&app.repo, title, sources);
                 app.open_review(workspace, None);
             }
             other => {
@@ -712,7 +712,7 @@ impl ReviewApp {
             Entry::Home => self.show_home(true),
             Entry::Workspace { workspace } => self.open_review(*workspace, Some(host)),
             Entry::Sources { title, sources } => {
-                let workspace = transient_workspace(self.repo.clone(), title, sources);
+                let workspace = transient_workspace(&self.repo, title, sources);
                 self.open_review(workspace, Some(host));
             }
             other => {
@@ -757,7 +757,7 @@ impl ReviewApp {
         whole_stack: bool,
         host: &UiContext,
     ) {
-        let draft = transient_workspace(self.repo.clone(), Some(title), sources);
+        let draft = transient_workspace(&self.repo, Some(title), sources);
         let (services, repo) = (self.services.clone(), self.repo.clone());
         let label = format!("Creating “{}”…", draft.title);
         let presentation = (show_ignored.is_some() || whole_stack).then(|| {
@@ -1364,7 +1364,7 @@ impl ReviewApp {
                     let response: Result<bcode_code_review_models::GetReviewWorkspaceResponse, _> =
                         services
                             .call(bcode_code_review_models::GetReviewWorkspaceRequest {
-                                repo_path: repo.clone(),
+                                repo_path: repo.display().to_string(),
                                 workspace_id: id.clone(),
                             })
                             .await;
@@ -1824,7 +1824,7 @@ async fn create_workspace(
 ) -> Result<ReviewWorkspace, String> {
     let response: CreateReviewWorkspaceResponse = services
         .call(CreateReviewWorkspaceRequest {
-            repo_path: repo,
+            repo_path: repo.display().to_string(),
             title: Some(title),
             sources,
             presentation,

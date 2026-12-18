@@ -2,9 +2,9 @@
 //!
 //! 1. **Source type**: working tree, current branch, compare branches, commits, pull request,
 //!    stack, files, or repository.
-//! 2. **Details**, by type: unstaged / staged / both with counts (`review.repo.state`); the
+//! 2. **Details**, by type: unstaged / staged / both with counts (`repo-state`); the
 //!    current branch's base (detected base prefilled, any reference pickable); base and head
-//!    references (`review.refs.search`); commits from the paged log (`review.commits.page`) with
+//!    references (`refs-search`); commits from the paged log (`commits-page`) with
 //!    `tab` marking commits and `shift+tab` marking the contiguous range from the last mark; the
 //!    provider's pull requests (review requested from me first); a pull request's stack (whole
 //!    stack, step through every layer, or one layer); files, folders, globs, and line ranges in
@@ -726,7 +726,7 @@ impl Wizard {
         match details {
             Details::Branch | Details::Compare { .. } => {
                 let request = ReviewRefsSearchRequest {
-                    repo_path: repo,
+                    repo_path: repo.display().to_string(),
                     query,
                     kinds: vec![
                         ReviewRefKind::Branch,
@@ -746,7 +746,7 @@ impl Wizard {
             }
             Details::Commits => {
                 let request = ReviewCommitsPageRequest {
-                    repo_path: repo,
+                    repo_path: repo.display().to_string(),
                     rev: None,
                     query: (!query.trim().is_empty()).then(|| query.trim().to_owned()),
                     cursor,
@@ -1452,8 +1452,8 @@ impl Wizard {
                     )
                 };
                 let state = self.state.as_ref();
-                let unstaged = state.map(|state| state.unstaged);
-                let staged = state.map(|state| state.staged);
+                let unstaged = state.map(|state| state.unstaged.clone());
+                let staged = state.map(|state| state.staged.clone());
                 let both = state.map(|state| bcode_code_review_models::ReviewChangeCount {
                     files: state.unstaged.files + state.staged.files,
                     additions: state.unstaged.additions + state.staged.additions,

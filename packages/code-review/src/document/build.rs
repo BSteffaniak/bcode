@@ -454,7 +454,7 @@ impl ReviewDocument {
             old_path: state.entry.old_path.clone(),
             additions: state.entry.additions,
             deletions: state.entry.deletions,
-            flags: state.entry.flags.clone(),
+            flags: state.entry.flags.iter().copied().collect(),
             viewed: state.viewed.is_viewed(),
             load: state.load_state(),
             layers: layers.clone(),
@@ -473,7 +473,7 @@ impl ReviewDocument {
                 file: key,
                 status: state.entry.status,
                 old_path: state.entry.old_path.clone(),
-                flags: state.entry.flags.clone(),
+                flags: state.entry.flags.iter().copied().collect(),
                 layers,
                 thread_count: self.file_annotations[file].len(),
                 line_count: state.line_count,
@@ -909,7 +909,7 @@ impl FileBuilder<'_> {
             self.region(region);
         }
         self.removals_before(None, None);
-        if let Some(truncation) = loaded.truncated {
+        if let Some(truncation) = loaded.truncated.clone() {
             self.push(
                 ReviewItem::FileNotice(FileNoticeItem {
                     file: self.key.clone(),

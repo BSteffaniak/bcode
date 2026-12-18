@@ -209,15 +209,15 @@ pub enum Message {
 /// Outcome of one document need.
 #[derive(Debug)]
 pub enum NeedResult {
-    /// `review.file.hunks.get` answer.
+    /// `file-hunks-get` answer.
     Hunks(Box<ReviewFileHunksResponse>),
-    /// `review.blob.lines.get` answer.
+    /// `blob-lines-get` answer.
     BlobLines(Box<ReviewBlobLinesResponse>),
-    /// `review.stack.attribution` answer.
+    /// `stack-attribution` answer.
     Attribution(Box<ReviewStackAttributionResponse>),
-    /// `review.compare.marks` answer.
+    /// `compare-marks` answer.
     Marks(Box<bcode_code_review_models::ReviewCompareMarksResponse>),
-    /// `review.worktree.marks` answer.
+    /// `worktree-marks` answer.
     WorktreeMarks(Box<bcode_code_review_models::ReviewWorktreeMarksResponse>),
     /// The call failed.
     Failed(String),
@@ -884,7 +884,7 @@ async fn viewed_state(
     let stored_viewed = match viewed.transient_scope.clone() {
         Some(workspace_id) => services
             .call(GetReviewWorkspaceRequest {
-                repo_path: repo_path.to_path_buf(),
+                repo_path: repo_path.display().to_string(),
                 workspace_id,
             })
             .await
@@ -994,7 +994,7 @@ async fn fingerprints(
         for paths in chunks.into_iter().filter(|paths| !paths.is_empty()) {
             let Ok(answer) = services
                 .call(ReviewPatchIdsRequest {
-                    repo_path: repo_path.to_path_buf(),
+                    repo_path: repo_path.display().to_string(),
                     base: input.source.base.clone(),
                     head: input.source.head.clone(),
                     paths,
@@ -1034,7 +1034,7 @@ pub async fn token(
 ) -> Result<String, String> {
     let response: ReviewSourcesTokenResponse = services
         .call(ReviewSourcesTokenRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             include_working_tree,
         })
         .await
@@ -1042,7 +1042,7 @@ pub async fn token(
     Ok(response.token)
 }
 
-/// Save `workspace` (its presentation state) with `review.workspace.update`.
+/// Save `workspace` (its presentation state) with `workspace-update`.
 ///
 /// # Errors
 ///
@@ -1161,7 +1161,7 @@ pub async fn save_as(
     if let (Some(from_scope), Some(to_scope)) = (from.scope.clone(), to.scope.clone()) {
         let _: bcode_code_review_models::RekeyReviewGuidesResponse = services
             .call(bcode_code_review_models::RekeyReviewGuidesRequest {
-                repo_path: workspace.repo_root.clone(),
+                repo_path: std::path::PathBuf::from(&workspace.repo_root),
                 from: from_scope,
                 to: to_scope,
             })
@@ -1217,7 +1217,7 @@ pub async fn read_blob_text(
     loop {
         let chunk: ReviewBlobLinesResponse = services
             .call(ReviewBlobLinesRequest {
-                repo_path: repo_path.clone(),
+                repo_path: repo_path.display().to_string(),
                 blob: selector.clone(),
                 start_line: start,
                 count: REVIEW_BLOB_LINES_MAX_COUNT,

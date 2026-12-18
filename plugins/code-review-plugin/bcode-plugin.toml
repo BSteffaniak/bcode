@@ -25,7 +25,7 @@ name         = "Code Review Tools"
 [[services]]
 class        = "service"
 description  = "Local Git code review services"
-interface_id = "bcode.code_review/v1"
+interface_id = "code-review/v1"
 name         = "Code Review"
 
 [[services]]

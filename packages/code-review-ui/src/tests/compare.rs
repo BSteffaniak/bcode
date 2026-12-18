@@ -1056,7 +1056,7 @@ fn a_failed_comparison_leaves_no_row_saying_it_is_still_comparing() {
     scenario.key("shift+o");
     settled(&mut scenario);
     // The bottom layer moves and the review is refreshed; comparing it again fails.
-    backend.set_failing(bcode_code_review_models::OP_REVIEW_COMPARE_LAYERS, true);
+    backend.set_failing("review.compare.layers", true);
     push_to(&fixture, STACK_BRANCHES[0], "pushed-while-open.txt");
     refresh(&fixture, &mut scenario, "failing");
     let doc = document(&scenario);

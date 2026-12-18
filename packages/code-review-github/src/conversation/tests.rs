@@ -335,7 +335,7 @@ fn bundle(threads: Vec<ReviewBundleThread>) -> ReviewBundle {
     ReviewBundle {
         review_id: "r".into(),
         title: "t".into(),
-        repo_root: PathBuf::from("/repo"),
+        repo_root: "/repo".to_owned(),
         target: ReviewTarget::WorkingTreeUnstaged,
         files: Vec::new(),
         surfaces: Vec::new(),

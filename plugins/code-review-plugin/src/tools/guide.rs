@@ -704,7 +704,7 @@ impl Call<'_> {
                     &required(arguments.path.as_ref(), "path")?,
                     arguments.source.as_deref(),
                     arguments.side.unwrap_or_default(),
-                    lines,
+                    lines.as_ref(),
                     arguments.context,
                 )?))
             }

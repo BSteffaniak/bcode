@@ -177,8 +177,8 @@ impl Comparing {
 
     /// What layers are compared with.
     #[must_use]
-    pub const fn baseline(&self) -> Baseline {
-        self.baseline
+    pub fn baseline(&self) -> Baseline {
+        self.baseline.clone()
     }
 
     /// Whether only pull requests with real changes are shown.
@@ -221,12 +221,12 @@ impl Comparing {
     /// The choice as it stands, to put back later.
     pub(super) fn snapshot(&self) -> CompareSnapshot {
         CompareSnapshot {
-            baseline: self.baseline,
+            baseline: self.baseline.clone(),
             picks: self.picks.clone(),
             only_changed: self.only_changed,
             view: self.view,
             banner: self.banner,
-            restored: self.restored,
+            restored: self.restored.clone(),
             ago: self.ago,
             stack_at: self.stack_at,
             marks: self.marks,
@@ -516,7 +516,7 @@ async fn record_and_keep(
         .unwrap_or_default();
     let _: Result<ReviewVersionsKeepResponse, _> = services
         .call(ReviewVersionsKeepRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.display().to_string(),
             keep,
             release,
         })
@@ -669,7 +669,7 @@ impl ReviewSurface {
         let ago = presentation.and_then(|state| state.compare.ago_ms);
         // A time chosen as "this long ago" is that long before this open.
         let saved = presentation
-            .and_then(|state| state.compare.baseline)
+            .and_then(|state| state.compare.baseline.clone())
             .map(|saved| match (saved, ago) {
                 (Baseline::Between { to_ms: None, .. }, Some(ago)) => Baseline::Between {
                     from_ms: super::super::history::now_ms().saturating_sub(ago),
@@ -679,7 +679,7 @@ impl ReviewSurface {
             });
         self.comparing.ago =
             ago.filter(|_| matches!(saved, Some(Baseline::Between { to_ms: None, .. })));
-        self.comparing.restored = saved.filter(|saved| *saved != Baseline::LastLooked);
+        self.comparing.restored = saved.clone().filter(|saved| *saved != Baseline::LastLooked);
         self.comparing.baseline = saved.unwrap_or_else(|| {
             config
                 .default_baseline
@@ -1064,7 +1064,7 @@ impl ReviewSurface {
         host.spawn(Box::pin(async move {
             let result: Result<ReviewCompareLayersResponse, _> = services
                 .call(ReviewCompareLayersRequest {
-                    repo_path: repo,
+                    repo_path: repo.display().to_string(),
                     pairs: asked,
                 })
                 .await;
@@ -1351,14 +1351,14 @@ impl ReviewSurface {
         self.comparing.timeline = None;
         self.comparing.ago = ago;
         self.comparing.stack_at = None;
-        if baseline == Baseline::LastLooked {
+        if self.comparing.baseline == Baseline::LastLooked {
             if let Some(banner) = self.comparing.preview_banner() {
                 self.comparing.banner = banner;
             }
         } else {
             self.comparing.banner = BannerState::Hidden;
         }
-        if baseline != Baseline::Off && self.stack_history.is_none() {
+        if self.comparing.baseline != Baseline::Off && self.stack_history.is_none() {
             self.load_history_quietly(host);
         }
         self.refresh_comparison(host);
@@ -1635,12 +1635,13 @@ impl ReviewSurface {
             self.comparing.snapshot = None;
             self.comparing.files_shown = None;
         }
-        let (baseline, only_changed) = (self.comparing.baseline, self.comparing.only_changed);
+        let (baseline, only_changed) =
+            (self.comparing.baseline.clone(), self.comparing.only_changed);
         let ago = self.comparing.ago;
         let picked = !self.comparing.picks.is_empty();
         let changed = self.workspace.as_mut().is_some_and(|workspace| {
             let state = workspace.presentation.get_or_insert_with(Default::default);
-            let before = state.compare;
+            let before = state.compare.clone();
             if !picked {
                 state.compare.baseline = Some(baseline);
                 state.compare.ago_ms = ago;
@@ -2022,7 +2023,7 @@ impl ReviewSurface {
         host.spawn(Box::pin(async move {
             let result: Result<ReviewCompareLayersResponse, _> = services
                 .call(ReviewCompareLayersRequest {
-                    repo_path: repo,
+                    repo_path: repo.display().to_string(),
                     pairs,
                 })
                 .await;

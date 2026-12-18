@@ -50,7 +50,7 @@ fn paged() -> (Setup, crate::testing::fixture::GitFixture) {
     let mut tools = ReviewTools::new(&data, services.store());
     let review = tools
         .open(
-            &setup.workspace.repo_root,
+            std::path::Path::new(&setup.workspace.repo_root),
             &ReviewRef::Workspace(setup.workspace.id.clone()),
         )
         .expect("open");

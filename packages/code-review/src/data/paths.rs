@@ -556,7 +556,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// One folder's children (`review.paths.list`).
+/// One folder's children (`paths-list`).
 pub fn list(
     cache: &PathIndexCache,
     root: &Path,
@@ -593,7 +593,7 @@ fn glob_matcher(pattern: &str) -> Result<globset::GlobMatcher, DataError> {
     crate::selectors::glob_matcher(pattern).map_err(DataError::InvalidRequest)
 }
 
-/// Files and folders matching a fuzzy name or a glob (`review.paths.search`).
+/// Files and folders matching a fuzzy name or a glob (`paths-search`).
 pub fn search(
     cache: &PathIndexCache,
     root: &Path,
@@ -665,7 +665,7 @@ pub fn search(
     })
 }
 
-/// How many files selectors select now (`review.paths.resolve`).
+/// How many files selectors select now (`paths-resolve`).
 pub fn resolve(
     cache: &PathIndexCache,
     root: &Path,
@@ -1078,7 +1078,7 @@ fn candidates(
     best
 }
 
-/// Resolve a natural name to repository paths (`review.paths.find`).
+/// Resolve a natural name to repository paths (`paths-find`).
 pub fn find(
     cache: &PathIndexCache,
     root: &Path,

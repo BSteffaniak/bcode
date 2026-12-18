@@ -116,12 +116,17 @@ impl ReviewSurface {
         );
         let (repo_root, review_id) = self.workspace.as_ref().map_or_else(
             || (self.repo_path.clone(), String::new()),
-            |workspace| (workspace.repo_root.clone(), workspace.id.clone()),
+            |workspace| {
+                (
+                    std::path::PathBuf::from(&workspace.repo_root),
+                    workspace.id.clone(),
+                )
+            },
         );
         let bundle = ReviewBundle {
             review_id,
             title: active.guide.title.clone(),
-            repo_root,
+            repo_root: repo_root.display().to_string(),
             target: ReviewTarget::Repository,
             files: Vec::new(),
             surfaces: Vec::new(),

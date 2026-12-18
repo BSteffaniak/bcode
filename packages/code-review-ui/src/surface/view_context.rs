@@ -118,7 +118,7 @@ impl ReviewSurface {
                 .comparison
                 .as_ref()
                 .and_then(|_| doc.file_since(file))
-                .map(since_text),
+                .map(|since| since_text(&since)),
         });
         let group = doc.group_of_key(&ItemKey::FileHeader(file.clone()));
         let anchor_group = group.filter(|key| {
@@ -327,7 +327,7 @@ impl ReviewSurface {
                                 .files
                                 .iter()
                                 .take(MAX_DELTA_FILES)
-                                .map(|file| file_delta(&file.path, file.since))
+                                .map(|file| file_delta(&file.path, &file.since))
                                 .collect()
                         })
                         .unwrap_or_default(),
@@ -400,7 +400,7 @@ impl ReviewSurface {
                                 .files
                                 .iter()
                                 .take(MAX_DELTA_FILES)
-                                .map(|file| file_delta(&file.path, file.since))
+                                .map(|file| file_delta(&file.path, &file.since))
                                 .collect()
                         })
                         .unwrap_or_default(),
@@ -553,8 +553,8 @@ const fn delta_name(kind: DeltaKind) -> &'static str {
     }
 }
 
-fn file_delta(path: &str, since: FileSince) -> FileDelta {
-    let (name, added, removed) = match since {
+fn file_delta(path: &str, since: &FileSince) -> FileDelta {
+    let (name, added, removed) = match *since {
         FileSince::Unchanged => ("unchanged", 0, 0),
         FileSince::Changed { added, removed } => ("changed", added, removed),
         FileSince::New { added, removed } => ("new", added, removed),
@@ -570,8 +570,8 @@ fn file_delta(path: &str, since: FileSince) -> FileDelta {
     }
 }
 
-fn since_text(since: FileSince) -> String {
-    match since {
+fn since_text(since: &FileSince) -> String {
+    match *since {
         FileSince::Changed { added, removed } => format!("changed +{added} −{removed}"),
         FileSince::New { added, removed } => format!("new +{added} −{removed}"),
         FileSince::Unchanged => "unchanged".to_owned(),

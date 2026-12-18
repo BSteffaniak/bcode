@@ -644,10 +644,10 @@ fn overlay_blank(line: &Line, at: usize, glyph: &str, style: Style) -> Option<Li
 
 /// The badge a file header shows for how the file changed since the baseline.
 #[must_use]
-pub fn since_badge(since: FileSince, baseline: Since, theme: &ReviewTheme) -> Option<Span> {
+pub fn since_badge(since: &FileSince, baseline: Since, theme: &ReviewTheme) -> Option<Span> {
     let minus = theme.icons.minus;
     let phrase = baseline.phrase();
-    match since {
+    match *since {
         FileSince::Changed { added, removed } => Some(Span::styled(
             format!("new since {phrase} +{added} {minus}{removed}"),
             theme.since.badge,

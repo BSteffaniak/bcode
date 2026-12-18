@@ -116,7 +116,7 @@ fn a_source_introduction_comes_before_its_files_and_goes_away_again() {
 
 fn view(doc: &mut super::super::ReviewDocument, paths: &[&str]) {
     let mut workspace = bcode_code_review_models::ReviewWorkspace::from_target(
-        std::path::PathBuf::from("/repo"),
+        &std::path::PathBuf::from("/repo"),
         bcode_code_review_models::ReviewTarget::WorkingTreeUnstaged,
     );
     workspace

@@ -25,7 +25,7 @@ Before this work:
   limit). A `File` whose path is a directory already lists the tracked files under it, as a
   side effect of git pathspecs.
 * The wizard has no Repository mode, and its Files mode searches one path at a time
-  (`review.files.search`), marking files with `tab`; each marked file becomes its own source.
+  (`files-search`), marking files with `tab`; each marked file becomes its own source.
 * `code_review.create_review` cannot create files or repository reviews, and no tool resolves a
   natural name ("the hello plugin") to a path. The assistant compensated with shell commands and
   the `bcode` CLI, then gave up.
@@ -156,7 +156,7 @@ added under a selected folder appears on reopen without any stored state changin
 Normal interactive paths stay bounded:
 
 * `files.max_files` (default 5,000, at most 100,000) caps one source's listing. Beyond it the
-  listing keeps the first `max_files` paths in path order, and `review.index.get` reports the
+  listing keeps the first `max_files` paths in path order, and `index-get` reports the
   full count as `untruncated_entries` (the count is only known once the source is listed, so it
   is not a resolve diagnostic). The review warns once per cut source, with a "Some files are
   not listed" toast whose text `listing_truncated_message` builds: "Files in examples/ resolves
@@ -203,19 +203,19 @@ New operations of the code review service (typed requests and responses in the m
 
 | Operation | Request | Response |
 |---|---|---|
-| `review.paths.list` | `repo_path`, `dir` (`""` for the root), `include_ignored`, `refresh`, `cursor`, `limit` | The folder's children, folders first: `name`, `path` (folders end with `/`), `kind` (`file`/`folder`), `files` (count under a folder; `None` for an ignored folder), `changed` (files changed since `HEAD`, untracked included), `status` (`tracked`/`untracked`/`ignored`); `total_entries`, `truncated`. A folder inside an ignored folder is read from the file system. |
-| `review.paths.search` | `repo_path`, `query` (fuzzy text, or a glob), `include_ignored`, `refresh`, `limit` | Matching files and folders, best first (the ranking `review.files.search` uses); a glob's file matches in path order; `total_matches`, `glob`, `truncated` |
-| `review.paths.resolve` | `repo_path`, `include`, `exclude`, `include_ignored`, `refresh` | Per selector: `files` now (or an `error` such as "missing.rs: no such file"), per exclusion the files it removes, the `total` after exclusions, and `changed`, the files of `total` changed since `HEAD` |
-| `review.paths.find` | `repo_path`, `query`, `kinds`, `include_ignored`, `limit` | `find_paths` matches (below) |
-| `review.worktree.marks` | `repo_path`, `paths` (at most 100, so the viewport's files take one request) | Per path: `untracked`, `missing`, `added: Vec<LineSpan>`, `removed: Vec<RemovedSince>` (position and text), `was` (a changed line's text at `HEAD`, for word marks), `additions`, `deletions`, `too_large`, `binary` (content changed, no lines), `renamed_from` (the path at `HEAD` of a staged rename) |
+| `paths-list` | `repo_path`, `dir` (`""` for the root), `include_ignored`, `refresh`, `cursor`, `limit` | The folder's children, folders first: `name`, `path` (folders end with `/`), `kind` (`file`/`folder`), `files` (count under a folder; `None` for an ignored folder), `changed` (files changed since `HEAD`, untracked included), `status` (`tracked`/`untracked`/`ignored`); `total_entries`, `truncated`. A folder inside an ignored folder is read from the file system. |
+| `paths-search` | `repo_path`, `query` (fuzzy text, or a glob), `include_ignored`, `refresh`, `limit` | Matching files and folders, best first (the ranking `files-search` uses); a glob's file matches in path order; `total_matches`, `glob`, `truncated` |
+| `paths-resolve` | `repo_path`, `include`, `exclude`, `include_ignored`, `refresh` | Per selector: `files` now (or an `error` such as "missing.rs: no such file"), per exclusion the files it removes, the `total` after exclusions, and `changed`, the files of `total` changed since `HEAD` |
+| `paths-find` | `repo_path`, `query`, `kinds`, `include_ignored`, `limit` | `find_paths` matches (below) |
+| `worktree-marks` | `repo_path`, `paths` (at most 100, so the viewport's files take one request) | Per path: `untracked`, `missing`, `added: Vec<LineSpan>`, `removed: Vec<RemovedSince>` (position and text), `was` (a changed line's text at `HEAD`, for word marks), `additions`, `deletions`, `too_large`, `binary` (content changed, no lines), `renamed_from` (the path at `HEAD` of a staged rename) |
 
-`review.files.search` stays for older clients.
+`files-search` stays for older clients.
 
 ## Uncommitted marks
 
 A browse file's lines that differ from `HEAD` are marked in the whole-file view.
 
-* **Computation.** `review.worktree.marks` runs one `git ls-files` (which files are tracked),
+* **Computation.** `worktree-marks` runs one `git ls-files` (which files are tracked),
   one `git diff --cached -M --name-status --diff-filter=R HEAD` (renames staged since `HEAD`:
   a renamed file's previous path is outside the request, so rename detection reads the whole
   index), and one `git diff --no-color --no-ext-diff --no-textconv -U0 HEAD -- <paths>` for the
@@ -347,7 +347,7 @@ to none. At zero width nothing paints and no hit region is registered.
   check, name, trailing status (`M` changed since `HEAD`, `?` untracked, `!` ignored). Ignored
   rows use the dim role.
 * Ignored directories (shown only with the toggle) list lazily: expanding one asks
-  `review.paths.list` for that folder.
+  `paths-list` for that folder.
 * The check is tri-state:
   * `[x]`: selected, by its own selector or a selected ancestor folder or matching glob, and not
     excluded;
@@ -367,7 +367,7 @@ to none. At zero width nothing paints and no hit region is registered.
   unselecting an explicit selector removes it.
 * Unselecting a `[-]` folder removes every selector and exclusion under it.
 * **Filter.** Typing filters the tree by fuzzy name across the whole repository
-  (`review.paths.search`): matches show as a flat list of whole paths, best first, at most 500
+  (`paths-search`): matches show as a flat list of whole paths, best first, at most 500
   rows; when there are more, the frame title says "500 of 2,345 matches, type more to narrow".
   Folders match by name too.
 * **Glob.** When the filter contains `*`, `?` or `[`, it is a glob: the tree shows its matches,
@@ -375,7 +375,7 @@ to none. At zero width nothing paints and no hit region is registered.
   selector. Individual matches can still be selected one by one.
 * **Ranges.** A filter ending in `:START-END` whose path part names exactly one file shows
   `Add lines 10–40 of src/lib.rs` as the first row; selecting it adds a `FileRange`.
-* **Selection list.** Each selector with its current count (from `review.paths.resolve`,
+* **Selection list.** Each selector with its current count (from `paths-resolve`,
   refreshed as the selection changes): `examples/hello-plugin/ 7`, `src/**/*.rs 42`,
   `src/lib.rs:10-40 1`, exclusions as `− examples/hello-plugin/tmp/`. A selector that resolves
   to nothing shows `0` in the warning role; one that no longer exists shows "missing".
@@ -557,7 +557,7 @@ Answer:
 }
 ```
 
-Matching rules (`review.paths.find`, over the path index, so `.gitignore` is respected):
+Matching rules (`paths-find`, over the path index, so `.gitignore` is respected):
 
 1. **Normalize.** Lowercase; split the query and each candidate name into words on
    non-alphanumerics and camel-case boundaries; drop leading stop words (`the`, `a`, `an`, `my`,
@@ -574,7 +574,7 @@ Matching rules (`review.paths.find`, over the path index, so `.gitignore` is res
    * 90: every query word is a name word, in order;
    * 80: every query word is a name word or a name word's prefix;
    * 60: every name word is a query word (the name is a part of what was asked);
-   * up to 40: a fuzzy subsequence match of the joined words (`review.files.search` scoring).
+   * up to 40: a fuzzy subsequence match of the joined words (`files-search` scoring).
    Folder matches score 5 lower, so a package or file of the same quality ranks first; each path
    appears once, with its best match (a package on a tie). A package at the repository root is
    not a candidate: it is the whole repository, not a folder of it.
@@ -622,7 +622,7 @@ Each step is one or more commits that build, pass `clippier fmt`, `cargo clippy 
    `PathSelector` and its parser, `ReviewSourceKind::FileSet` with `Unsupported` fallback,
    `ResolvedSource::{selectors, exclude, untracked}`, `include_ignored` on resolve, the merged
    browse listing with `Untracked`/`Ignored` flags and `max_files`, the path index and
-   `review.paths.{list,search,resolve,find}`, `review.worktree.marks`. Tests: parser cases
+   `review.paths.{list,search,resolve,find}`, `worktree-marks`. Tests: parser cases
    (ranges, globs, escapes, trailing slash, rejected paths); `FileSet` round trip and an
    unknown kind preserved; a folder selector lists a file added after creation; untracked
    included, ignored hidden and shown, an explicit ignored file always included; exclusions;
@@ -679,7 +679,7 @@ What was built differs from the sections above as follows.
 * **Badges.** The header badge is `uncommitted +N −M`, part of the header facts that give way
   as a whole at narrow widths; untracked and ignored files show the `untracked` and `ignored`
   flags. The file panel and the source header carry no uncommitted counts.
-* **One file per marks request.** A document need asks `review.worktree.marks` for one file as
+* **One file per marks request.** A document need asks `worktree-marks` for one file as
   its content becomes resident, like comparison marks, instead of batching the viewport.
 
 ## See also

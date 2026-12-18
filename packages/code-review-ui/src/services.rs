@@ -127,47 +127,47 @@ macro_rules! store_operations {
 
 data_operations! {
     models::ResolveReviewSourcesRequest => models::ResolveReviewSourcesResponse,
-        models::OP_REVIEW_SOURCES_RESOLVE, resolve_sources;
+        "review.sources.resolve", resolve_sources;
     models::ReviewSourcesTokenRequest => models::ReviewSourcesTokenResponse,
-        models::OP_REVIEW_SOURCES_TOKEN, sources_token;
+        "review.sources.token", sources_token;
     models::ReviewIndexRequest => models::ReviewIndexResponse,
-        models::OP_REVIEW_INDEX_GET, index_get;
+        "review.index.get", index_get;
     models::ReviewIndexManyRequest => models::ReviewIndexManyResponse,
-        models::OP_REVIEW_INDEX_GET_MANY, index_get_many;
+        "review.index.get_many", index_get_many;
     models::ReviewFileHunksRequest => models::ReviewFileHunksResponse,
-        models::OP_REVIEW_FILE_HUNKS_GET, file_hunks_get;
+        "review.file.hunks.get", file_hunks_get;
     models::ReviewBlobLinesRequest => models::ReviewBlobLinesResponse,
-        models::OP_REVIEW_BLOB_LINES_GET, blob_lines_get;
+        "review.blob.lines.get", blob_lines_get;
     models::ReviewRefsSearchRequest => models::ReviewRefsSearchResponse,
-        models::OP_REVIEW_REFS_SEARCH, refs_search;
+        "review.refs.search", refs_search;
     models::ReviewCommitsPageRequest => models::ReviewCommitsPageResponse,
-        models::OP_REVIEW_COMMITS_PAGE, commits_page;
+        "review.commits.page", commits_page;
     models::ReviewFilesSearchRequest => models::ReviewFilesSearchResponse,
-        models::OP_REVIEW_FILES_SEARCH, files_search;
+        "review.files.search", files_search;
     models::ReviewStackAttributionRequest => models::ReviewStackAttributionResponse,
-        models::OP_REVIEW_STACK_ATTRIBUTION, stack_attribution;
+        "review.stack.attribution", stack_attribution;
     models::ReviewRepoStateRequest => models::ReviewRepoStateResponse,
-        models::OP_REVIEW_REPO_STATE, repo_state;
+        "review.repo.state", repo_state;
     models::ReviewRevisionsCompareRequest => models::ReviewRevisionsCompareResponse,
-        models::OP_REVIEW_REVISIONS_COMPARE, revisions_compare;
+        "review.revisions.compare", revisions_compare;
     models::ReviewPatchIdsRequest => models::ReviewPatchIdsResponse,
-        models::OP_REVIEW_PATCH_IDS_GET, patch_ids_get;
+        "review.patch_ids.get", patch_ids_get;
     models::ReviewCompareLayersRequest => models::ReviewCompareLayersResponse,
-        models::OP_REVIEW_COMPARE_LAYERS, compare_layers;
+        "review.compare.layers", compare_layers;
     models::ReviewCompareMarksRequest => models::ReviewCompareMarksResponse,
-        models::OP_REVIEW_COMPARE_MARKS, compare_marks;
+        "review.compare.marks", compare_marks;
     models::ReviewVersionsKeepRequest => models::ReviewVersionsKeepResponse,
-        models::OP_REVIEW_VERSIONS_KEEP, versions_keep;
+        "review.versions.keep", versions_keep;
     models::ReviewPathsListRequest => models::ReviewPathsListResponse,
-        models::OP_REVIEW_PATHS_LIST, paths_list;
+        "review.paths.list", paths_list;
     models::ReviewPathsSearchRequest => models::ReviewPathsSearchResponse,
-        models::OP_REVIEW_PATHS_SEARCH, paths_search;
+        "review.paths.search", paths_search;
     models::ReviewPathsResolveRequest => models::ReviewPathsResolveResponse,
-        models::OP_REVIEW_PATHS_RESOLVE, paths_resolve;
+        "review.paths.resolve", paths_resolve;
     models::ReviewPathsFindRequest => models::ReviewPathsFindResponse,
-        models::OP_REVIEW_PATHS_FIND, paths_find;
+        "review.paths.find", paths_find;
     models::ReviewWorktreeMarksRequest => models::ReviewWorktreeMarksResponse,
-        models::OP_REVIEW_WORKTREE_MARKS, worktree_marks;
+        "review.worktree.marks", worktree_marks;
 }
 
 store_operations! {
@@ -180,15 +180,15 @@ store_operations! {
     models::ListLayerLooksRequest => models::ListLayerLooksResponse,
         models::OP_REVIEW_LOOKS_LIST, |store, request| store.list_layer_looks(&request);
     models::ListReviewWorkspacesRequest => models::ListReviewWorkspacesResponse,
-        models::OP_REVIEW_WORKSPACE_LIST, |store, request| store.list_workspaces(&request);
+        "review.workspace.list", |store, request| store.list_workspaces(&request);
     models::CreateReviewWorkspaceRequest => models::CreateReviewWorkspaceResponse,
-        models::OP_REVIEW_WORKSPACE_CREATE, |store, request| store.create_workspace(request);
+        "review.workspace.create", |store, request| store.create_workspace(request);
     models::GetReviewWorkspaceRequest => models::GetReviewWorkspaceResponse,
-        models::OP_REVIEW_WORKSPACE_GET, |store, request| store.get_workspace(request);
+        "review.workspace.get", |store, request| store.get_workspace(request);
     models::UpdateReviewWorkspaceRequest => models::UpdateReviewWorkspaceResponse,
-        models::OP_REVIEW_WORKSPACE_UPDATE, |store, request| store.update_workspace(request);
+        "review.workspace.update", |store, request| store.update_workspace(request);
     models::ArchiveReviewWorkspaceRequest => models::ArchiveReviewWorkspaceResponse,
-        models::OP_REVIEW_WORKSPACE_ARCHIVE, |store, request| store.archive_workspace(request);
+        "review.workspace.archive", |store, request| store.archive_workspace(request);
     models::ListDraftsRequest => models::ListDraftsResponse,
         "draft.list", |store, request| store.list_drafts(&request);
     models::SaveDraftRequest => models::SaveDraftResponse,
@@ -202,34 +202,34 @@ store_operations! {
     models::ResolveThreadRequest => models::ResolveThreadResponse,
         "thread.resolve", |store, request| store.resolve_thread(request);
     models::ClassifyThreadRequest => models::ClassifyThreadResponse,
-        models::OP_THREAD_CLASSIFY, |store, request| store.classify_thread(request);
+        "thread.classify", |store, request| store.classify_thread(request);
     models::ListReviewAiExchangesRequest => models::ListReviewAiExchangesResponse,
-        models::OP_REVIEW_AI_EXCHANGES_LIST, |store, request| store.list_ai_exchanges(&request);
+        "review.ai_exchanges.list", |store, request| store.list_ai_exchanges(&request);
     models::SaveReviewAiExchangeRequest => models::SaveReviewAiExchangeResponse,
-        models::OP_REVIEW_AI_EXCHANGE_SAVE, |store, request| store.save_ai_exchange(request);
+        "review.ai_exchange.save", |store, request| store.save_ai_exchange(request);
     models::DeleteReviewAiExchangeRequest => models::DeleteReviewAiExchangeResponse,
-        models::OP_REVIEW_AI_EXCHANGE_DELETE, |store, request| store.delete_ai_exchange(request);
+        "review.ai_exchange.delete", |store, request| store.delete_ai_exchange(request);
     models::ListReviewSuggestionsRequest => models::ListReviewSuggestionsResponse,
-        models::OP_REVIEW_SUGGESTIONS_LIST, |store, request| store.list_suggestions(&request);
+        "review.suggestions.list", |store, request| store.list_suggestions(&request);
     models::SaveReviewSuggestionRequest => models::SaveReviewSuggestionResponse,
-        models::OP_REVIEW_SUGGESTION_SAVE, |store, request| store.save_suggestion(request);
+        "review.suggestion.save", |store, request| store.save_suggestion(request);
     models::DeleteReviewSuggestionRequest => models::DeleteReviewSuggestionResponse,
-        models::OP_REVIEW_SUGGESTION_DELETE, |store, request| store.delete_suggestion(request);
+        "review.suggestion.delete", |store, request| store.delete_suggestion(request);
     models::ListPublishRecordsRequest => models::ListPublishRecordsResponse,
-        models::OP_REVIEW_PUBLISH_RECORDS_LIST,
+        "review.publish.records.list",
         |store, request| store.list_publish_records(&request);
     models::SavePublishRecordRequest => models::SavePublishRecordResponse,
-        models::OP_REVIEW_PUBLISH_RECORD_SAVE, |store, request| store.save_publish_record(request);
+        "review.publish.record.save", |store, request| store.save_publish_record(request);
     models::ListExternalReviewImportsRequest => models::ListExternalReviewImportsResponse,
-        models::OP_REVIEW_EXTERNAL_IMPORTS_LIST,
+        "review.external_imports.list",
         |store, request| store.list_external_imports(&request);
     models::SaveExternalReviewImportRequest => models::SaveExternalReviewImportResponse,
-        models::OP_REVIEW_EXTERNAL_IMPORT_SAVE,
+        "review.external_import.save",
         |store, request| store.save_external_import(request);
     models::SaveReviewConversationRequest => models::SaveReviewConversationResponse,
-        models::OP_REVIEW_CONVERSATION_SAVE, |store, request| store.save_conversation(request);
+        "review.conversation.save", |store, request| store.save_conversation(request);
     models::GetReviewConversationRequest => models::GetReviewConversationResponse,
-        models::OP_REVIEW_CONVERSATION_GET, |store, request| store.conversation(&request);
+        "review.conversation.get", |store, request| store.conversation(&request);
     models::BindReviewAssistantRequest => models::BindReviewAssistantResponse,
         "review.assistant.bind", |store, request| store.bind_assistant(request);
     models::GetReviewAssistantRequest => models::GetReviewAssistantResponse,
@@ -281,10 +281,10 @@ store_operations! {
     models::SaveGuideThreadRequest => models::SaveGuideThreadResponse,
         "guide.threads.save", |store, request| store.save_guide_thread(request);
     PreviewBundle => models::PublishReviewPreviewResponse,
-        models::OP_REVIEW_PUBLISH_BUNDLE_PREVIEW,
+        "review.publish.bundle.preview",
         |_store, request| bcode_code_review::store::preview_bundle(&request.0);
     SubmitBundle => models::PublishReviewResponse,
-        models::OP_REVIEW_PUBLISH_BUNDLE_SUBMIT,
+        "review.publish.bundle.submit",
         |_store, request| bcode_code_review::store::submit_bundle(&request.0);
 }
 

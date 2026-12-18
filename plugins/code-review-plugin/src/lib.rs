@@ -4,8 +4,8 @@
 
 //! Local Git code review plugin for Bcode.
 //!
-//! The plugin serves `bcode.code_review/v1` as JSON adapters over the `bcode_code_review` data
-//! layer, offers the review to agents as `code_review.*` tools ([`tools`]), and, when statically
+//! The plugin serves `code-review/v1` (declared in BPDL with the review's model) over the
+//! `bcode_code_review` data layer, offers the review to agents as `code_review.*` tools ([`tools`]), and, when statically
 //! bundled, contributes the review app's keymap actions to bcode's
 //! keymap and registers the `bcode review` command, which runs the `bcode_code_review_ui` app in
 //! process.
@@ -24,40 +24,6 @@ use bcode_command::{
     InvokeCommandResponse,
 };
 use bcode_plugin_sdk::prelude::*;
-
-/// Code review plugin service interface.
-pub const CODE_REVIEW_SERVICE_INTERFACE_ID: &str = "bcode.code_review/v1";
-
-/// Operation that creates an ephemeral local review from a Git target.
-pub const OP_CREATE_REVIEW: &str = "create_review";
-/// Operation that lists persisted draft comments for a review target.
-pub const OP_DRAFT_LIST: &str = "draft.list";
-/// Operation that saves a persisted draft comment.
-pub const OP_DRAFT_SAVE: &str = "draft.save";
-/// Operation that deletes a persisted draft comment.
-pub const OP_DRAFT_DELETE: &str = "draft.delete";
-/// Operation that updates a persisted draft comment.
-pub const OP_DRAFT_UPDATE: &str = "draft.update";
-/// Operation that links a review thread to a Bcode session.
-pub const OP_THREAD_LINK_SESSION: &str = "thread.link_session";
-/// Operation that resolves or reopens a review thread.
-pub const OP_THREAD_RESOLVE: &str = "thread.resolve";
-/// Operation that returns review context metadata.
-pub const OP_REVIEW_CONTEXT_GET: &str = "review.context.get";
-/// Operation that lists review comments.
-pub const OP_REVIEW_COMMENTS_LIST: &str = "review.comments.list";
-/// Operation that returns one review thread.
-pub const OP_REVIEW_THREAD_GET: &str = "review.thread.get";
-/// Operation that returns file diff context.
-pub const OP_REVIEW_DIFF_GET: &str = "review.diff.get";
-/// Operation that returns a provider-neutral review bundle.
-pub const OP_REVIEW_BUNDLE_GET: &str = "review.bundle.get";
-/// Operation that lists review publishers.
-pub const OP_REVIEW_PUBLISHERS_LIST: &str = "review.publishers.list";
-/// Operation that previews a review publish operation.
-pub const OP_REVIEW_PUBLISH_PREVIEW: &str = "review.publish.preview";
-/// Operation that submits a review publish operation.
-pub const OP_REVIEW_PUBLISH_SUBMIT: &str = "review.publish.submit";
 
 /// Local code review plugin.
 #[derive(Default)]
@@ -102,7 +68,9 @@ impl ConcurrentRustPlugin for CodeReviewPlugin {
         {
             return service::dispatch_discovery(&context.request);
         }
-        if context.request.interface_id != CODE_REVIEW_SERVICE_INTERFACE_ID {
+        if context.request.interface_id
+            != bcode_code_review_models::code_review_contract::INTERFACE_ID.as_str()
+        {
             return ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported code review plugin service interface",
@@ -184,6 +152,11 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            bcode_code_review_models::code_review_contract::INTERFACE_ID,
+            bcode_code_review_models::code_review_contract::SERVICE_CONTRACT,
+            bcode_code_review_models::bpdl::SERVICE_PACKAGES,
+        ))
         .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
             bcode_code_review_models::review_discovery_contract::INTERFACE_ID,
             bcode_code_review_models::review_discovery_contract::SERVICE_CONTRACT,

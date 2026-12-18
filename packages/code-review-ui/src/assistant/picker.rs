@@ -65,7 +65,7 @@ pub async fn load(services: ReviewServices, repo: PathBuf) -> Result<HistoryLoad
         .bindings;
     let reviews: BTreeMap<String, String> = services
         .call(ListReviewWorkspacesRequest {
-            repo_path: repo,
+            repo_path: repo.display().to_string(),
             include_archived: true,
         })
         .await

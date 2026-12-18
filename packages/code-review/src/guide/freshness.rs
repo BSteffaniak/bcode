@@ -49,7 +49,7 @@ pub fn citation_freshness(citation: &Citation, input: FreshnessInput<'_>) -> Fre
     let found = refind(citation, lines);
     match (input.changed, found) {
         (Some(changed), Some(at)) => {
-            let overlapping = overlaps(changed, at);
+            let overlapping = overlaps(changed, &at);
             if overlapping.is_empty() {
                 settled(citation, at)
             } else {
@@ -59,7 +59,7 @@ pub fn citation_freshness(citation: &Citation, input: FreshnessInput<'_>) -> Fre
             }
         }
         (Some(changed), None) => {
-            let overlapping = overlaps(changed, citation.lines);
+            let overlapping = overlaps(changed, &citation.lines);
             Freshness::Stale {
                 reason: if overlapping.is_empty() {
                     "the cited text changed".to_owned()
@@ -81,7 +81,7 @@ fn settled(citation: &Citation, at: ReviewLineInterval) -> Freshness {
     }
 }
 
-fn overlaps(changed: &[LineSpan], lines: ReviewLineInterval) -> Vec<LineSpan> {
+fn overlaps(changed: &[LineSpan], lines: &ReviewLineInterval) -> Vec<LineSpan> {
     changed
         .iter()
         .filter(|(start, end)| *start <= lines.end && lines.start <= *end)
@@ -356,7 +356,7 @@ fn layer_deltas(
     }
     let deltas = data
         .compare_layers(&ReviewCompareLayersRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             pairs,
         })?
         .deltas;
@@ -404,7 +404,7 @@ pub(crate) fn new_lines(
     }
     let marks = data
         .compare_marks(&ReviewCompareMarksRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             fork_oid: fork.to_owned(),
             replay_oid: delta.replay_oid.clone()?,
             head_oid: head.to_owned(),

@@ -1,4 +1,4 @@
-//! Blob line ranges (`review.blob.lines.get`).
+//! Blob line ranges (`blob-lines-get`).
 //!
 //! Object reads go through one long-lived `git cat-file --batch` process per repository root,
 //! held in a bounded registry: idle processes are stopped (checked on every data layer call),

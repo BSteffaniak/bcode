@@ -124,8 +124,10 @@ fn series_focus_and_alternates_do_not_hide_or_count_the_wrong_group() {
     assert_eq!(doc.group_of_key(&file("commits", None)), Some(&aggregate));
     let anchor = doc.anchor_for(&member_file).expect("file anchor");
     assert_eq!(doc.draft_anchor(&anchor).group.as_ref(), Some(&member_key));
-    let mut workspace =
-        ReviewWorkspace::from_target(PathBuf::from("/repo"), ReviewTarget::WorkingTreeUnstaged);
+    let mut workspace = ReviewWorkspace::from_target(
+        std::path::Path::new("/repo"),
+        ReviewTarget::WorkingTreeUnstaged,
+    );
     workspace
         .group_viewed_marks
         .insert(member_key.selector(), vec![ViewedMark::legacy("s.rs")]);

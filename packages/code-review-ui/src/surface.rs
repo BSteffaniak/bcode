@@ -21,7 +21,7 @@
 //!   tree, the file filter, or the threads panel; the focused pane's border is highlighted.
 //!   Selecting a file in the tree moves the cursor to its header, and the tree selection follows
 //!   the cursor's file.
-//! * **Refresh.** `r` and terminal focus regain compare `review.sources.token`; a changed token
+//! * **Refresh.** `r` and terminal focus regain compare `sources-token`; a changed token
 //!   re-opens the review, keeping expansions, the cursor, the top item, and the tree state.
 
 use super::agent::AgentStreams;
@@ -1035,7 +1035,7 @@ impl ReviewSurface {
             }
             self.layer_positions.clone_from(&state.layer_positions);
             self.folds.hand.clone_from(&state.thread_folds);
-            self.folds.shown.clone_from(&state.shown_threads);
+            self.folds.shown = state.shown_threads.iter().cloned().collect();
             for thread_id in &state.collapsed_threads {
                 self.folds.hand.entry(thread_id.clone()).or_insert(
                     bcode_code_review_models::ThreadFoldMark {
@@ -1574,7 +1574,12 @@ impl ReviewSurface {
             .workspace
             .as_ref()
             .and_then(|workspace| workspace.presentation.as_ref())
-            .is_some_and(|state| state.dismissed_notices.contains(STACK_WARNING_TAG));
+            .is_some_and(|state| {
+                bcode_code_review_models::sorted_set::contains(
+                    &state.dismissed_notices,
+                    STACK_WARNING_TAG,
+                )
+            });
         if dismissed && limit.remind == bcode_code_review_models::StackLimitReminder::Once {
             return;
         }
@@ -1856,11 +1861,7 @@ impl ReviewSurface {
     #[must_use]
     pub fn edit_target(&self) -> ReviewWorkspace {
         let mut workspace = self.workspace.clone().unwrap_or_else(|| {
-            super::entry::transient_workspace(
-                self.repo_path.clone(),
-                Some(self.title.clone()),
-                Vec::new(),
-            )
+            super::entry::transient_workspace(&self.repo_path, Some(self.title.clone()), Vec::new())
         });
         workspace.sources.clone_from(&self.sources);
         workspace.presentation = Some(self.current_presentation());

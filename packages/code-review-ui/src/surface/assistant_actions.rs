@@ -141,7 +141,7 @@ fn thread_mismatch(target: &GoTo, thread: &ThreadTarget) -> Vec<String> {
 }
 
 /// A comparison baseline, checked.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum BaselinePlan {
     Set(ReviewCompareBaseline),
     Ago(u64),

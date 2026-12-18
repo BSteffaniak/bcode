@@ -10,6 +10,7 @@
 //! [`FINGERPRINT_VERSION`]). [`ViewedReset`] chooses which of them must stay the same for a
 //! viewed file to stay viewed.
 
+use bcode_code_review_models::sorted_set;
 use bcode_code_review_models::{ReviewIndexEntry, ReviewWorkspace, ViewedMark};
 
 /// Version of the diff fingerprint (the "patch id") new marks record.
@@ -362,7 +363,7 @@ fn forget_old_path(workspace: &mut ReviewWorkspace, file: &ViewedIdentity<'_>) {
     if let Some(old) = file.old_path.filter(|old| *old != file.path)
         && !workspace.viewed_marks.iter().any(|mark| mark.path == old)
     {
-        workspace.viewed_files.remove(old);
+        sorted_set::remove(&mut workspace.viewed_files, old);
     }
 }
 
@@ -375,7 +376,7 @@ pub fn mark_viewed(workspace: &mut ReviewWorkspace, file: &ViewedIdentity<'_>) {
     forget_old_path(workspace, file);
     workspace.viewed_marks.push(new_mark(file));
     workspace.viewed_marks.sort();
-    workspace.viewed_files.insert(file.path.to_string());
+    sorted_set::insert(&mut workspace.viewed_files, file.path.to_string());
 }
 
 /// Mark every file in `files` viewed (as [`mark_viewed`] does for one), sorting the marks once.
@@ -386,7 +387,7 @@ pub fn mark_all_viewed(workspace: &mut ReviewWorkspace, files: &[ViewedIdentity<
     for file in files {
         forget_old_path(workspace, file);
         workspace.viewed_marks.push(new_mark(file));
-        workspace.viewed_files.insert(file.path.to_string());
+        sorted_set::insert(&mut workspace.viewed_files, file.path.to_string());
     }
     workspace.viewed_marks.sort();
     workspace.viewed_marks.dedup();
@@ -400,7 +401,7 @@ pub fn unmark_viewed(workspace: &mut ReviewWorkspace, file: &ViewedIdentity<'_>)
         .retain(|mark| match_mark(mark, file, ViewedReset::Diff) == ViewedState::Unviewed);
     for path in std::iter::once(file.path).chain(file.old_path) {
         if !workspace.viewed_marks.iter().any(|mark| mark.path == path) {
-            workspace.viewed_files.remove(path);
+            sorted_set::remove(&mut workspace.viewed_files, path);
         }
     }
 }
@@ -408,14 +409,13 @@ pub fn unmark_viewed(workspace: &mut ReviewWorkspace, file: &ViewedIdentity<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     const DIFF: ViewedReset = ViewedReset::Diff;
     const FILE: ViewedReset = ViewedReset::File;
 
     fn workspace() -> ReviewWorkspace {
         ReviewWorkspace::from_target(
-            PathBuf::from("/repo"),
+            std::path::Path::new("/repo"),
             bcode_code_review_models::ReviewTarget::WorkingTreeUnstaged,
         )
     }
@@ -476,7 +476,10 @@ mod tests {
                 ViewedState::Viewed
             );
         }
-        assert!(workspace.viewed_files.contains("src/a.rs"));
+        assert!(bcode_code_review_models::sorted_set::contains(
+            &workspace.viewed_files,
+            "src/a.rs"
+        ));
     }
 
     #[test]
@@ -563,21 +566,33 @@ mod tests {
             viewed_state(&workspace, &renamed, DIFF),
             ViewedState::Viewed
         );
-        assert!(workspace.viewed_files.contains("src/b.rs"));
-        assert!(!workspace.viewed_files.contains("src/a.rs"));
+        assert!(bcode_code_review_models::sorted_set::contains(
+            &workspace.viewed_files,
+            "src/b.rs"
+        ));
+        assert!(!bcode_code_review_models::sorted_set::contains(
+            &workspace.viewed_files,
+            "src/a.rs"
+        ));
         assert_eq!(workspace.viewed_marks.len(), 1);
         // A legacy path mark follows a rename too.
         let mut legacy = self::workspace();
-        legacy.viewed_files.insert("src/a.rs".to_owned());
+        bcode_code_review_models::sorted_set::insert(
+            &mut legacy.viewed_files,
+            "src/a.rs".to_owned(),
+        );
         assert!(viewed_state(&legacy, &renamed, FILE).is_viewed());
         unmark_viewed(&mut workspace, &renamed);
-        assert!(workspace.viewed_files.is_empty());
+        assert_eq!(workspace.viewed_files, [] as [std::string::String; 0]);
     }
 
     #[test]
     fn legacy_path_marks_migrate_as_unknown_identity() {
         let mut workspace = workspace();
-        workspace.viewed_files.insert("src/a.rs".to_string());
+        bcode_code_review_models::sorted_set::insert(
+            &mut workspace.viewed_files,
+            "src/a.rs".to_string(),
+        );
         assert_eq!(
             effective_marks(&workspace),
             vec![ViewedMark::legacy("src/a.rs")]
@@ -684,7 +699,7 @@ mod tests {
     fn removed_viewed_path_hides_identity_marks_and_unmark_clears_path() {
         let mut workspace = workspace();
         mark_viewed(&mut workspace, &file("o1", "n1", Some("2:p1")));
-        workspace.viewed_files.remove("src/a.rs");
+        bcode_code_review_models::sorted_set::remove(&mut workspace.viewed_files, "src/a.rs");
         assert_eq!(
             viewed_state(&workspace, &file("o1", "n1", None), DIFF),
             ViewedState::Unviewed
@@ -692,6 +707,9 @@ mod tests {
         mark_viewed(&mut workspace, &file("o1", "n1", Some("2:p1")));
         unmark_viewed(&mut workspace, &file("o1", "n1", Some("2:p1")));
         assert_eq!(workspace.viewed_marks, Vec::new());
-        assert!(!workspace.viewed_files.contains("src/a.rs"));
+        assert!(!bcode_code_review_models::sorted_set::contains(
+            &workspace.viewed_files,
+            "src/a.rs"
+        ));
     }
 }

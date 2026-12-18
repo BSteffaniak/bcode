@@ -523,8 +523,10 @@ mod tests {
     #[test]
     fn bindings_with_every_stack_in_full_still_read() {
         let stacks = stepped(5);
-        let workspace =
-            ReviewWorkspace::from_target(PathBuf::from("/repo"), crate::ReviewTarget::LastCommit);
+        let workspace = ReviewWorkspace::from_target(
+            std::path::Path::new("/repo"),
+            crate::ReviewTarget::LastCommit,
+        );
         let legacy = serde_json::json!({
             "schema_version": REVIEW_ASSISTANT_BINDING_SCHEMA_VERSION,
             "session_id": "s",

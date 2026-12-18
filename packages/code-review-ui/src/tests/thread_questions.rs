@@ -202,7 +202,7 @@ impl Pull {
         let scope = NoteScope::for_workspace(&self.workspace);
         let listed: ListReviewAiExchangesResponse =
             self.backend.call_now(ListReviewAiExchangesRequest {
-                repo_path: scope.repo_path,
+                repo_path: scope.repo_path.display().to_string(),
                 target: scope.target,
                 scope: scope.scope,
             });
@@ -440,7 +440,7 @@ fn local_exchanges(setup: &Setup) -> Vec<ReviewAiExchange> {
     let scope = NoteScope::for_workspace(&setup.workspace);
     let listed: ListReviewAiExchangesResponse =
         setup.backend.call_now(ListReviewAiExchangesRequest {
-            repo_path: scope.repo_path,
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target,
             scope: scope.scope,
         });
@@ -539,14 +539,14 @@ fn a_card_asked_from_a_local_thread_stays_with_it_until_the_thread_is_deleted() 
     // The thread is deleted: the card stays, at the anchor it was asked about.
     let scope = NoteScope::for_workspace(&setup.workspace);
     let drafts: ListDraftsResponse = setup.backend.call_now(ListDraftsRequest {
-        repo_path: scope.repo_path.clone(),
+        repo_path: scope.repo_path.display().to_string(),
         target: scope.target.clone(),
         scope: scope.scope.clone(),
     });
     for draft in drafts.drafts {
         let _: bcode_code_review_models::DeleteDraftResponse =
             setup.backend.call_now(DeleteDraftRequest {
-                repo_path: scope.repo_path.clone(),
+                repo_path: scope.repo_path.display().to_string(),
                 target: scope.target.clone(),
                 scope: scope.scope.clone(),
                 comment_id: draft.comment_id,
@@ -653,7 +653,7 @@ fn save_exchange(setup: &Setup, exchange: ReviewAiExchange) {
     let scope = NoteScope::for_workspace(&setup.workspace);
     let _: bcode_code_review_models::SaveReviewAiExchangeResponse =
         setup.backend.call_now(SaveReviewAiExchangeRequest {
-            repo_path: scope.repo_path,
+            repo_path: scope.repo_path.display().to_string(),
             target: scope.target,
             scope: scope.scope,
             exchange,
@@ -841,12 +841,12 @@ fn saving_a_transient_review_keeps_its_cards_with_their_threads() {
     assert!(!review.is_transient());
     let scope = NoteScope::for_workspace(review.workspace().expect("workspace"));
     let drafts: ListDraftsResponse = backend.call_now(ListDraftsRequest {
-        repo_path: scope.repo_path.clone(),
+        repo_path: scope.repo_path.display().to_string(),
         target: scope.target.clone(),
         scope: scope.scope.clone(),
     });
     let exchanges: ListReviewAiExchangesResponse = backend.call_now(ListReviewAiExchangesRequest {
-        repo_path: scope.repo_path,
+        repo_path: scope.repo_path.display().to_string(),
         target: scope.target,
         scope: scope.scope,
     });

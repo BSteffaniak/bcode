@@ -285,9 +285,7 @@ impl ReviewDocument {
         match kind {
             NavKind::File | NavKind::UnviewedFile => false,
             NavKind::Hunk | NavKind::Change => changed,
-            NavKind::NewSince => self
-                .since_of(file)
-                .is_some_and(bcode_code_review_models::FileSince::changed),
+            NavKind::NewSince => self.since_of(file).is_some_and(|since| since.changed()),
             NavKind::Thread | NavKind::OpenThread | NavKind::AiAnswer => {
                 self.file_annotations[file].iter().any(|annotation| {
                     matches!(

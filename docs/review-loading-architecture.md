@@ -97,7 +97,7 @@ events and cancellation still do not cross the host for plugin-backed providers.
   `cat-file --batch` processes stay (one per repository, behind their own lock); nothing else
   shares a lock. Today every data call holds one `Mutex<ReviewData>`, so a background index
   blocks the hunks the viewport is waiting for; that lock goes.
-* **Batch operations.** `review.index.get_many` lists many revision pairs in one call (in
+* **Batch operations.** `index-get-many` lists many revision pairs in one call (in
   parallel inside); `review.commits.exist` checks many commits with one
   `cat-file --batch-check`; merge bases for a stack are computed together (as `resolve` now
   primes them).

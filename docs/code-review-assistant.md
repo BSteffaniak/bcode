@@ -895,7 +895,7 @@ Where the built panel differs from the design above:
   most the 32 newest claimed sessions after a reconnect.
 * **Concurrent writers.** The open review saved its whole workspace, undoing viewed marks,
   renames and archiving written meanwhile and recreating a review deleted meanwhile. Workspace
-  rows now carry a revision that every write checks and bumps. `review.workspace.update` takes
+  rows now carry a revision that every write checks and bumps. `workspace-update` takes
   the writer's `base` (the row as it last read or wrote it); the store then writes only what
   the writer changed from it (whole fields, and per file and per thread for viewed state) over
   the stored row, reading again when another write came first, and refuses with

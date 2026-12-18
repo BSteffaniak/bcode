@@ -4,7 +4,8 @@
 //! operations they serve in [`ConversationCapabilities`]. See
 //! `docs/review-forge-conversation.md`.
 
-use crate::{ReviewBundle, ReviewScope, ReviewTarget};
+use crate::ReviewBundle;
+use crate::{Participant, RemoteComment, RemoteThread, ReviewConversationSnapshot};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -117,38 +118,6 @@ pub struct ConversationCapabilities {
     pub replies_in_review: bool,
 }
 
-/// What kind of participant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ParticipantKind {
-    /// A person.
-    #[default]
-    User,
-    /// A group of people.
-    Team,
-    /// An automation.
-    Bot,
-}
-
-/// Someone taking part in a conversation.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct Participant {
-    /// Login or handle.
-    pub login: String,
-    /// Display name, when it differs from the login.
-    #[serde(default)]
-    pub name: Option<String>,
-    /// Kind.
-    #[serde(default)]
-    pub kind: ParticipantKind,
-    /// Web page.
-    #[serde(default)]
-    pub url: Option<String>,
-    /// Whether this is the viewer.
-    #[serde(default)]
-    pub is_viewer: bool,
-}
-
 /// A pull request's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -225,101 +194,6 @@ pub struct PullReview {
     /// Web page.
     #[serde(default)]
     pub url: Option<String>,
-}
-
-/// Which side of a diff a line is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiffSide {
-    /// The old side (base).
-    Old,
-    /// The new side (head).
-    #[default]
-    New,
-}
-
-/// Where an inline thread was written, in the provider's own terms but neutral fields. The
-/// review maps it onto its current document; providers do no mapping.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct RemoteAnchor {
-    /// File path (the new path for renames).
-    pub path: String,
-    /// Side of the line.
-    #[serde(default)]
-    pub side: DiffSide,
-    /// The line on the pull request's current diff, when the forge still places it there.
-    #[serde(default)]
-    pub line: Option<u32>,
-    /// First line of a range on the current diff.
-    #[serde(default)]
-    pub start_line: Option<u32>,
-    /// Side of the range's first line.
-    #[serde(default)]
-    pub start_side: Option<DiffSide>,
-    /// The line as written.
-    #[serde(default)]
-    pub original_line: Option<u32>,
-    /// First line of the range as written.
-    #[serde(default)]
-    pub original_start_line: Option<u32>,
-    /// The head commit the comment was written on.
-    #[serde(default)]
-    pub original_commit_oid: Option<String>,
-    /// The comment is on the file, not a line.
-    #[serde(default)]
-    pub file_level: bool,
-    /// The diff the comment was written on, ending at its line, as the forge shows it (kept
-    /// when the thread is outdated). Bounded by the provider; a cut is marked on its first
-    /// line.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff_hunk: Option<String>,
-}
-
-/// One comment: on a thread, or in the conversation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteComment {
-    /// Provider identifier.
-    pub id: String,
-    /// Author.
-    pub author: Participant,
-    /// Body (markdown).
-    pub body: String,
-    /// When written, in milliseconds since the Unix epoch.
-    #[serde(default)]
-    pub created_at_ms: Option<u64>,
-    /// When last edited.
-    #[serde(default)]
-    pub updated_at_ms: Option<u64>,
-    /// Web page.
-    #[serde(default)]
-    pub url: Option<String>,
-    /// The review it belongs to, when it was part of one.
-    #[serde(default)]
-    pub review_id: Option<String>,
-}
-
-/// An inline thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct RemoteThread {
-    /// Provider identifier (what replies and resolution name).
-    pub id: String,
-    /// Where it was written.
-    pub anchor: RemoteAnchor,
-    /// Resolved.
-    #[serde(default)]
-    pub resolved: bool,
-    /// The forge considers its code changed since.
-    #[serde(default)]
-    pub outdated: bool,
-    /// The viewer may reply.
-    #[serde(default)]
-    pub can_reply: bool,
-    /// The viewer may resolve or reopen it.
-    #[serde(default)]
-    pub can_resolve: bool,
-    /// Comments, oldest first.
-    pub comments: Vec<RemoteComment>,
 }
 
 /// A check's state.
@@ -663,10 +537,6 @@ pub struct ReviewSubmitResponse {
     pub message: String,
 }
 
-/// Operation that replaces a review's snapshot of its pull request threads.
-pub const OP_REVIEW_CONVERSATION_SAVE: &str = "review.conversation.save";
-/// Operation that reads a review's snapshot of its pull request threads.
-pub const OP_REVIEW_CONVERSATION_GET: &str = "review.conversation.get";
 /// Pull request threads a snapshot keeps at most.
 pub const MAX_SNAPSHOT_THREADS: usize = 1_000;
 /// Comments of one thread a snapshot keeps at most (the first, and the latest ones).
@@ -692,56 +562,6 @@ pub fn is_pull_thread_ref(id: &str) -> bool {
         })
 }
 
-/// How a pull request thread landed on the review.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThreadPlacement {
-    /// On the line the forge places it on, in the same diff the review shows.
-    #[default]
-    Exact,
-    /// Carried from the commit it was written on to where that code is now.
-    Moved,
-    /// Its code was rewritten or removed since: on the lines that replaced it, or where it was.
-    Near,
-    /// Its code could not be followed: on its file.
-    OnFile,
-    /// The layer no longer changes its file: on the layer.
-    OnLayer,
-}
-
-/// One pull request thread as the review last read and placed it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PullThreadRecord {
-    /// The id agents use ([`pull_thread_ref`]).
-    pub id: String,
-    /// Provider id.
-    pub provider: String,
-    /// Provider display name.
-    pub provider_label: String,
-    /// Provider repository (`owner/name`).
-    pub repository: String,
-    /// Pull request number.
-    pub number: u64,
-    /// Where the review shows it (`path:line`, `path`, or `the review`).
-    pub location: String,
-    /// How it landed there.
-    pub placement: ThreadPlacement,
-    /// The thread as the forge reported it (its anchor is where it was written).
-    pub thread: RemoteThread,
-}
-
-/// A review's pull request threads as the review app last read them.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ReviewConversationSnapshot {
-    /// Threads, in the review's order.
-    pub threads: Vec<PullThreadRecord>,
-    /// Threads left out past [`MAX_SNAPSHOT_THREADS`].
-    #[serde(default)]
-    pub omitted: usize,
-    /// When the app read them, in milliseconds since the Unix epoch.
-    pub read_at_ms: u64,
-}
-
 impl ReviewConversationSnapshot {
     /// The snapshot within the bounds: at most [`MAX_SNAPSHOT_THREADS`] threads (the rest
     /// counted in `omitted`), [`MAX_SNAPSHOT_COMMENTS`] comments per thread (the first and the
@@ -750,7 +570,8 @@ impl ReviewConversationSnapshot {
     #[must_use]
     pub fn bounded(mut self) -> Self {
         if self.threads.len() > MAX_SNAPSHOT_THREADS {
-            self.omitted += self.threads.len() - MAX_SNAPSHOT_THREADS;
+            self.omitted +=
+                u64::try_from(self.threads.len() - MAX_SNAPSHOT_THREADS).unwrap_or(u64::MAX);
             self.threads.truncate(MAX_SNAPSHOT_THREADS);
         }
         for record in &mut self.threads {
@@ -777,49 +598,10 @@ impl ReviewConversationSnapshot {
     }
 }
 
-/// Request payload for [`OP_REVIEW_CONVERSATION_SAVE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SaveReviewConversationRequest {
-    /// Repository path.
-    pub repo_path: PathBuf,
-    /// Review target.
-    pub target: ReviewTarget,
-    /// Review scope.
-    #[serde(default)]
-    pub scope: Option<ReviewScope>,
-    /// The threads (bounded when saved).
-    pub snapshot: ReviewConversationSnapshot,
-}
-
-/// Response payload for [`OP_REVIEW_CONVERSATION_SAVE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SaveReviewConversationResponse {
-    /// Threads saved.
-    pub saved: usize,
-}
-
-/// Request payload for [`OP_REVIEW_CONVERSATION_GET`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GetReviewConversationRequest {
-    /// Repository path.
-    pub repo_path: PathBuf,
-    /// Review target.
-    pub target: ReviewTarget,
-    /// Review scope.
-    #[serde(default)]
-    pub scope: Option<ReviewScope>,
-}
-
-/// Response payload for [`OP_REVIEW_CONVERSATION_GET`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GetReviewConversationResponse {
-    /// The saved snapshot; `None` when the app never read the review's pull requests.
-    pub snapshot: Option<ReviewConversationSnapshot>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ParticipantKind, PullThreadRecord, RemoteAnchor, ThreadPlacement};
 
     fn review(login: &str, state: ReviewState, at: u64) -> PullReview {
         PullReview {

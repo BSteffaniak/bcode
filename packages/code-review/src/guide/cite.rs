@@ -291,7 +291,7 @@ impl<'a> Check<'a> {
             return;
         }
         self.match_quote(reader, &lines, now_ms);
-        let range = slice(&lines, self.citation.lines).unwrap_or_default();
+        let range = slice(&lines, &self.citation.lines).unwrap_or_default();
         self.citation.quote_hash = quote_hash(range);
         self.citation.excerpt = excerpt(range);
         self.relate(reader, source, resolved.entry.as_ref());
@@ -469,7 +469,7 @@ impl<'a> Check<'a> {
 
     /// Step 4: the range is non-empty and inside the file.
     fn range_fits(&mut self, file_lines: usize) -> bool {
-        let lines = self.citation.lines;
+        let lines = self.citation.lines.clone();
         if lines.start == 0 || lines.end < lines.start {
             self.problem(
                 GUIDE_CITE_INVALID_RANGE,
@@ -519,8 +519,8 @@ impl<'a> Check<'a> {
             return;
         }
         let quote = quote.as_slice();
-        let requested = self.citation.lines;
-        let range = slice(lines, requested).unwrap_or_default();
+        let requested = self.citation.lines.clone();
+        let range = slice(lines, &requested).unwrap_or_default();
         if !find_runs(range, quote, same_exact, 1).is_empty()
             || !find_runs(range, quote, same_loose, 1).is_empty()
             || !find_fragment(range, quote, 1).is_empty()
@@ -551,10 +551,10 @@ impl<'a> Check<'a> {
         }
         match hits.as_slice() {
             [only] => {
-                self.citation.lines = *only;
+                self.citation.lines = (*only).clone();
                 self.citation.verification = Verification::Verified {
                     at_ms: now_ms,
-                    adjusted_from: Some(requested),
+                    adjusted_from: Some(requested.clone()),
                 };
                 self.adjusted = true;
                 self.warn(
@@ -566,13 +566,13 @@ impl<'a> Check<'a> {
                         requested.start,
                         requested.end
                     ),
-                    json!({ "from": requested, "to": self.citation.lines }),
+                    json!({ "from": &requested, "to": &self.citation.lines }),
                 );
             }
             [] => self.near_quote(reader, lines, quote, now_ms),
             many => {
                 let candidates: Vec<ReviewLineInterval> =
-                    many.iter().take(MAX_CANDIDATES).copied().collect();
+                    many.iter().take(MAX_CANDIDATES).cloned().collect();
                 self.problem(
                     GUIDE_CITE_QUOTE_AMBIGUOUS,
                     format!(
@@ -607,17 +607,17 @@ impl<'a> Check<'a> {
         quote: &[String],
         now_ms: u64,
     ) {
-        if let Some((start, similarity, unique)) = closest(lines, quote, self.citation.lines) {
+        if let Some((start, similarity, unique)) = closest(lines, quote, &self.citation.lines) {
             let best = interval_at(start, quote.len());
-            let text = excerpt(slice(lines, best).unwrap_or_default());
+            let text = excerpt(slice(lines, &best).unwrap_or_default());
             let snaps = unique && similarity >= QUOTE_SNAP_THRESHOLD;
             let similarity = (similarity * 100.0).round() / 100.0;
             if snaps {
-                let requested = self.citation.lines;
-                self.citation.lines = best;
+                let requested = self.citation.lines.clone();
+                self.citation.lines = best.clone();
                 self.citation.verification = Verification::Verified {
                     at_ms: now_ms,
-                    adjusted_from: Some(requested),
+                    adjusted_from: Some(requested.clone()),
                 };
                 self.adjusted = true;
                 self.warn(
@@ -627,7 +627,7 @@ impl<'a> Check<'a> {
                          similar), so the citation was moved there and shows the file's text",
                         self.citation.path, best.start, best.end
                     ),
-                    json!({ "from": requested, "to": best, "similarity": similarity, "text": text }),
+                    json!({ "from": &requested, "to": &best, "similarity": similarity, "text": text }),
                 );
                 return;
             }
@@ -696,7 +696,7 @@ impl<'a> Check<'a> {
                 Vec::new()
             }
         };
-        self.citation.relation = relation(&hunks, self.request.side, self.citation.lines);
+        self.citation.relation = relation(&hunks, self.request.side, &self.citation.lines);
         self.hint_not_in_diff();
     }
 
@@ -704,7 +704,7 @@ impl<'a> Check<'a> {
         if self.request.relation_hint == Some(CitationRelationHint::Diff)
             && self.citation.relation != CitationRelation::Changed
         {
-            let lines = self.citation.lines;
+            let lines = self.citation.lines.clone();
             self.warn(
                 GUIDE_CITE_NOT_IN_DIFF,
                 format!(
@@ -776,7 +776,7 @@ fn quote_lines(quote: &str) -> Vec<String> {
 fn closest(
     lines: &[String],
     quote: &[String],
-    near: ReviewLineInterval,
+    near: &ReviewLineInterval,
 ) -> Option<(usize, f64, bool)> {
     if quote.len() > lines.len() {
         return None;
@@ -822,7 +822,7 @@ fn closest(
 pub fn relation(
     hunks: &[ReviewHunk],
     side: ReviewLineSide,
-    lines: ReviewLineInterval,
+    lines: &ReviewLineInterval,
 ) -> CitationRelation {
     let within = |line: u32| (lines.start..=lines.end).contains(&line);
     let changed = hunks
@@ -930,7 +930,7 @@ impl<'a> ReviewDataReader<'a> {
             let page = self
                 .data
                 .index_get(&ReviewIndexRequest {
-                    repo_path: self.repo_path.clone(),
+                    repo_path: self.repo_path.display().to_string(),
                     source: source.clone(),
                     cursor,
                     limit: None,
@@ -980,7 +980,7 @@ impl CitationReader for ReviewDataReader<'_> {
         };
         self.data
             .file_hunks_get(&ReviewFileHunksRequest {
-                repo_path: self.repo_path.clone(),
+                repo_path: self.repo_path.display().to_string(),
                 source: source.clone(),
                 path: file.path.clone(),
                 old_path: file.old_path.clone(),
@@ -1015,7 +1015,7 @@ impl CitationReader for ReviewDataReader<'_> {
             }
         }
         if let Ok(found) = self.data.files_search(&ReviewFilesSearchRequest {
-            repo_path: self.repo_path.clone(),
+            repo_path: self.repo_path.display().to_string(),
             query: name.to_owned(),
             revision: (!revision.is_live()).then(|| revision.clone()),
             cursor: None,
@@ -1082,7 +1082,7 @@ pub fn read_file(
     loop {
         let start_line = u32::try_from(lines.len() + 1).unwrap_or(u32::MAX);
         let page = match data.blob_lines_get(&ReviewBlobLinesRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             blob: ReviewBlobSelector::Revision {
                 revision: revision.clone(),
                 path: path.to_owned(),

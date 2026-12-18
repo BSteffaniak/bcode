@@ -156,13 +156,13 @@ impl ReviewData {
         &self,
         request: &ResolveReviewSourcesRequest,
     ) -> Result<ResolveReviewSourcesResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         resolve::resolve_sources(
             &root,
             &request.sources,
             &request.provider_resolutions,
             &self.merge_bases,
-            request.browse,
+            &request.browse,
         )
     }
 
@@ -180,7 +180,7 @@ impl ReviewData {
         &self,
         request: &ReviewStackAttributionRequest,
     ) -> Result<ReviewStackAttributionResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         stack::attribution(&root, request)
     }
 
@@ -195,7 +195,7 @@ impl ReviewData {
         &self,
         request: &ReviewRepoStateRequest,
     ) -> Result<ReviewRepoStateResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         resolve::repo_state(&root)
     }
 
@@ -210,7 +210,7 @@ impl ReviewData {
         &self,
         request: &ReviewRevisionsCompareRequest,
     ) -> Result<ReviewRevisionsCompareResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         rereview::compare(&root, request)
     }
 
@@ -225,7 +225,7 @@ impl ReviewData {
         &self,
         request: &ReviewPatchIdsRequest,
     ) -> Result<ReviewPatchIdsResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         rereview::patch_ids(&root, request)
     }
 
@@ -241,7 +241,7 @@ impl ReviewData {
         &self,
         request: &bcode_code_review_models::ReviewCompareLayersRequest,
     ) -> Result<bcode_code_review_models::ReviewCompareLayersResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         Ok(bcode_code_review_models::ReviewCompareLayersResponse {
             deltas: crate::history::delta::layer_deltas(&root, &self.disk, &request.pairs)?,
         })
@@ -258,7 +258,7 @@ impl ReviewData {
         &self,
         request: &bcode_code_review_models::ReviewCompareMarksRequest,
     ) -> Result<bcode_code_review_models::ReviewCompareMarksResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         crate::history::delta::marks(&root, &self.disk, request)
     }
 
@@ -272,10 +272,13 @@ impl ReviewData {
         &self,
         request: &bcode_code_review_models::ReviewVersionsKeepRequest,
     ) -> Result<bcode_code_review_models::ReviewVersionsKeepResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         let (kept, released) =
             crate::history::delta::keep_versions(&root, &request.keep, &request.release)?;
-        Ok(bcode_code_review_models::ReviewVersionsKeepResponse { kept, released })
+        Ok(bcode_code_review_models::ReviewVersionsKeepResponse {
+            kept: kept as u64,
+            released: released as u64,
+        })
     }
 
     /// Compute the cheap change token for working-tree and index sources.
@@ -288,7 +291,7 @@ impl ReviewData {
         &self,
         request: &ReviewSourcesTokenRequest,
     ) -> Result<ReviewSourcesTokenResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         resolve::sources_token(&root, request.include_working_tree)
     }
 
@@ -303,7 +306,7 @@ impl ReviewData {
         &self,
         request: &ReviewIndexRequest,
     ) -> Result<ReviewIndexResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         index::index_page(&self.indexes, &root, request)
     }
 
@@ -336,7 +339,7 @@ impl ReviewData {
         &self,
         request: &ReviewIndexManyRequest,
     ) -> Result<ReviewIndexManyResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         // Listings an earlier run kept on disk are read in one go before any git runs.
         index::prefetch(&self.indexes, &root, &request.sources);
         // The rest of the commit-to-commit diffs in one git process.
@@ -395,7 +398,7 @@ impl ReviewData {
         &self,
         request: &ReviewFileHunksRequest,
     ) -> Result<ReviewFileHunksResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         hunks::cached_file_hunks(&self.hunks, &root, request)
     }
 
@@ -411,7 +414,7 @@ impl ReviewData {
         &self,
         request: &ReviewBlobLinesRequest,
     ) -> Result<ReviewBlobLinesResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         lock(&self.blobs).lines(&root, request)
     }
 
@@ -425,7 +428,7 @@ impl ReviewData {
         &self,
         request: &ReviewRefsSearchRequest,
     ) -> Result<ReviewRefsSearchResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         search::refs_search(&root, request)
     }
 
@@ -440,7 +443,7 @@ impl ReviewData {
         &self,
         request: &ReviewCommitsPageRequest,
     ) -> Result<ReviewCommitsPageResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         search::commits_page(&root, request)
     }
 
@@ -454,7 +457,7 @@ impl ReviewData {
         &self,
         request: &ReviewFilesSearchRequest,
     ) -> Result<ReviewFilesSearchResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         search::files_search(&root, request)
     }
 
@@ -470,7 +473,7 @@ impl ReviewData {
         &self,
         request: &ReviewPathsListRequest,
     ) -> Result<ReviewPathsListResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         paths::list(&self.path_indexes, &root, request)
     }
 
@@ -484,7 +487,7 @@ impl ReviewData {
         &self,
         request: &ReviewPathsSearchRequest,
     ) -> Result<ReviewPathsSearchResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         paths::search(&self.path_indexes, &root, request)
     }
 
@@ -500,7 +503,7 @@ impl ReviewData {
         &self,
         request: &ReviewPathsResolveRequest,
     ) -> Result<ReviewPathsResolveResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         paths::resolve(&self.path_indexes, &root, request)
     }
 
@@ -514,7 +517,7 @@ impl ReviewData {
         &self,
         request: &ReviewPathsFindRequest,
     ) -> Result<ReviewPathsFindResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         paths::find(&self.path_indexes, &root, request)
     }
 
@@ -529,7 +532,7 @@ impl ReviewData {
         &self,
         request: &ReviewWorktreeMarksRequest,
     ) -> Result<ReviewWorktreeMarksResponse, DataError> {
-        let root = self.repo_root(&request.repo_path)?;
+        let root = self.repo_root(std::path::Path::new(&request.repo_path))?;
         worktree::marks(&self.worktree_marks, &root, request)
     }
 

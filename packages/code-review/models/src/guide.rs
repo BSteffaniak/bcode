@@ -8,9 +8,10 @@
 //!
 //! These are plain data. Checks, freshness, and planning live in `bcode_code_review::guide`.
 
+use crate::Finding;
 use crate::{
     LayerPair, ReviewCompareBaseline, ReviewLineInterval, ReviewLineSide, ReviewScope,
-    ReviewTarget, ReviewThreadSeverity, RevisionRef,
+    ReviewTarget, RevisionRef,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -874,40 +875,6 @@ pub enum ProvisionalOrigin {
     Ask,
 }
 
-/// A risk, question, suggestion, or note in a section.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Finding {
-    /// Id, unique within the version.
-    pub id: String,
-    /// What it is.
-    pub kind: FindingKind,
-    /// How severe, as a review thread would say.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub severity: Option<ReviewThreadSeverity>,
-    /// Text.
-    pub text: String,
-    /// Citation ids.
-    #[serde(default)]
-    pub citations: Vec<String>,
-    /// The draft thread it became.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub drafted_thread_id: Option<String>,
-}
-
-/// What a finding is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FindingKind {
-    /// Something that may go wrong.
-    Risk,
-    /// Something to ask the author.
-    Question,
-    /// Something to change.
-    Suggestion,
-    /// Something to know.
-    Note,
-}
-
 /// A cited line range at a pinned revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Citation {
@@ -1731,6 +1698,7 @@ pub struct ListGuidePagesResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{FindingKind, ReviewThreadSeverity};
 
     fn section(id: &str, children: Vec<Section>) -> Section {
         Section {

@@ -766,8 +766,9 @@ mod tests {
                 "{kind:?}"
             );
         }
-        let unsupported: ReviewSourceKind =
-            serde_json::from_str(r#"{"kind":"future_kind"}"#).expect("kind");
+        let unsupported = bcode_code_review_models::stored_sources::kind(
+            serde_json::json!({"kind": "future_kind"}),
+        );
         assert!(source_argument(&unsupported, None).is_none());
     }
 

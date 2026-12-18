@@ -630,7 +630,7 @@ fn saved_workspace(
         id: "saved-review".to_owned(),
         presentation,
         ..bcode_code_review_models::ReviewWorkspace::from_target(
-            fixture.root().to_path_buf(),
+            fixture.root(),
             fixture_branch_compare(),
         )
     }

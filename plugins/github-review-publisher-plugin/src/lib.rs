@@ -348,7 +348,7 @@ fn submit_request(
     }
     ReviewSubmitRequest {
         pull: PullLocator {
-            repo_path: bundle.repo_root.clone(),
+            repo_path: std::path::PathBuf::from(&bundle.repo_root),
             repository: Some(repository.to_string()),
             number,
         },
@@ -488,7 +488,11 @@ impl GitHubPublishOptions {
         value: &serde_json::Value,
         bundle: &ReviewBundle,
     ) -> Result<Self, GitHubPublisherError> {
-        let mut options = Self::for_import(value, &bundle.repo_root, bundle.pull_request.as_ref())?;
+        let mut options = Self::for_import(
+            value,
+            std::path::Path::new(&bundle.repo_root),
+            bundle.pull_request.as_ref(),
+        )?;
         let submit_event = string_option(value, "submit_event")
             .unwrap_or_else(|| DEFAULT_SUBMIT_EVENT.to_string())
             .to_uppercase();
@@ -1084,7 +1088,7 @@ mod tests {
             pull_request: None,
             review_id: "review".to_string(),
             title: "Review".to_string(),
-            repo_root: PathBuf::from("/repo"),
+            repo_root: "/repo".to_owned(),
             target: ReviewTarget::WorkingTreeUnstaged,
             surfaces: Vec::new(),
             files: Vec::new(),

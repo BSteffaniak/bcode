@@ -538,7 +538,7 @@ impl PathPicker {
         for dir in wanted {
             self.dirs.insert(dir.clone(), DirState::Loading);
             let request = ReviewPathsListRequest {
-                repo_path: self.repo.clone(),
+                repo_path: self.repo.display().to_string(),
                 dir: dir.clone(),
                 include_ignored: self.show_ignored,
                 refresh: std::mem::take(&mut self.refresh),
@@ -560,7 +560,7 @@ impl PathPicker {
             self.search.seq += 1;
             self.search.requested.clone_from(&query);
             let request = ReviewPathsSearchRequest {
-                repo_path: self.repo.clone(),
+                repo_path: self.repo.display().to_string(),
                 query: query.clone(),
                 include_ignored: self.show_ignored,
                 refresh: std::mem::take(&mut self.refresh),
@@ -586,7 +586,7 @@ impl PathPicker {
             self.counts_seq += 1;
             self.counts_requested = self.selection_revision;
             let request = ReviewPathsResolveRequest {
-                repo_path: self.repo.clone(),
+                repo_path: self.repo.display().to_string(),
                 include: self.include.clone(),
                 exclude: self.exclude.clone(),
                 include_ignored: self.show_ignored,

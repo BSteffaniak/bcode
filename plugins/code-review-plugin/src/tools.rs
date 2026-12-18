@@ -1350,7 +1350,7 @@ fn review_level(
             let query = Arguments::required(arguments.query.as_ref(), "query")?;
             let (root, _) = create::repository_of(repo, arguments.directory.as_deref())?;
             let found = data.paths_find(&ReviewPathsFindRequest {
-                repo_path: root,
+                repo_path: root.display().to_string(),
                 query: query.to_owned(),
                 kinds: std::mem::take(&mut arguments.kinds),
                 include_ignored: arguments.include_ignored.unwrap_or(false),

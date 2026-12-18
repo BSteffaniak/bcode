@@ -849,7 +849,7 @@ impl FileTree {
     fn file_item(node: &Node, row: &FileRow, theme: &ReviewTheme, flat: bool) -> TreeViewItem {
         let icons = &theme.icons;
         let decorations = &row.decorations;
-        let since = decorations.since;
+        let since = decorations.since.clone();
         let name_style = if row.decorations.viewed {
             theme.path_viewed
         } else if since == Some(FileSince::Unchanged) {
@@ -857,7 +857,7 @@ impl FileTree {
             theme.muted
         } else if row.status == ReviewFileStatus::Deleted {
             theme.text.add_modifier(Modifier::CROSSED_OUT)
-        } else if since.is_some_and(FileSince::changed) {
+        } else if since.as_ref().is_some_and(FileSince::changed) {
             theme.text.add_modifier(Modifier::BOLD)
         } else {
             theme.text

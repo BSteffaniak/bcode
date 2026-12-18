@@ -129,7 +129,7 @@ fn open_at(service: &ReviewData, layer: &Layer, head: &str) -> ReviewDocument {
     let resolved: Vec<ResolvedSource> = service
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             sources: vec![ReviewSource {
                 id: SOURCE.into(),
                 label: "PR".into(),
@@ -149,7 +149,7 @@ fn open_at(service: &ReviewData, layer: &Layer, head: &str) -> ReviewDocument {
         .map(|source| SourceInput {
             entries: service
                 .index_get(&ReviewIndexRequest {
-                    repo_path: repo.to_path_buf(),
+                    repo_path: repo.to_path_buf().display().to_string(),
                     source: source.clone(),
                     cursor: None,
                     limit: None,
@@ -176,7 +176,7 @@ fn delta_between(service: &ReviewData, layer: &Layer, from: &str, to: &str) -> L
     };
     service
         .compare_layers(&ReviewCompareLayersRequest {
-            repo_path: layer.repo.root.clone(),
+            repo_path: layer.repo.root.clone().display().to_string(),
             pairs: vec![LayerPair {
                 number: 7,
                 from: Some(point(from)),
@@ -287,7 +287,7 @@ fn old_only(doc: &ReviewDocument, path: &str) -> Vec<String> {
 fn mark_viewed(doc: &mut ReviewDocument, workspace: &mut ReviewWorkspace, path: &str) {
     let (identity, patch_id) = doc.viewed_identity(&file(path)).expect("identity");
     crate::viewed::mark_viewed(workspace, &identity.with_patch(patch_id.as_deref()));
-    workspace.viewed_files.insert(path.to_owned());
+    bcode_code_review_models::sorted_set::insert(&mut workspace.viewed_files, path.to_owned());
     doc.set_viewed_marks(workspace);
 }
 
@@ -311,7 +311,7 @@ fn a_restack_conflict_does_not_hide_clean_file_interdiffs() {
     let service = ReviewData::default();
     let delta = service
         .compare_layers(&ReviewCompareLayersRequest {
-            repo_path: layer.repo.root.clone(),
+            repo_path: layer.repo.root.clone().display().to_string(),
             pairs: vec![LayerPair {
                 number: 7,
                 from: Some(VersionPoint {
@@ -367,7 +367,7 @@ fn the_full_view_marks_what_is_new_and_folds_what_was_viewed_and_is_unchanged() 
     let mut doc = open(&service, &layer);
     serve(&service, &mut doc);
     let mut workspace =
-        ReviewWorkspace::from_target(layer.repo.root.clone(), ReviewTarget::WorkingTreeUnstaged);
+        ReviewWorkspace::from_target(&layer.repo.root, ReviewTarget::WorkingTreeUnstaged);
     mark_viewed(&mut doc, &mut workspace, "b.txt");
     let delta = delta(&service, &layer);
     assert_eq!(delta.kind, DeltaKind::Changed);
@@ -450,7 +450,7 @@ fn switching_views_keeps_keys_viewed_progress_threads_and_the_cursor_line() {
     let mut doc = open(&service, &layer);
     serve(&service, &mut doc);
     let mut workspace =
-        ReviewWorkspace::from_target(layer.repo.root.clone(), ReviewTarget::WorkingTreeUnstaged);
+        ReviewWorkspace::from_target(&layer.repo.root, ReviewTarget::WorkingTreeUnstaged);
     mark_viewed(&mut doc, &mut workspace, "c.txt");
     // A draft on the rewritten line, made in the full change.
     let line = ItemKey::Line {

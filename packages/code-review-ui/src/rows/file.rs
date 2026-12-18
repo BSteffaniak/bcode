@@ -271,6 +271,7 @@ fn header_facts(
     let mut trailing = Vec::new();
     if let Some(badge) = item
         .since
+        .as_ref()
         .and_then(|since| super::compare::since_badge(since, baseline, theme))
     {
         trailing.push(badge);

@@ -66,6 +66,10 @@ use bcode_code_review_models::{
     SaveReviewSuggestionResponse, UpdateDraftRequest, UpdateDraftResponse,
     UpdateReviewWorkspaceRequest, UpdateReviewWorkspaceResponse,
 };
+pub use bcode_code_review_models::{
+    CreateReviewRequest, ReviewCommentsResponse, ReviewContextResponse, ReviewDiffResponse,
+    ReviewFileDiff, ReviewSummary, ReviewThread, ReviewThreadResponse,
+};
 use bcode_path_display::display_from_current_dir;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -506,103 +510,6 @@ pub fn submit_bundle(
     })
 }
 
-/// Request payload for [`create_review`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateReviewRequest {
-    /// Repository path where Git commands should run.
-    pub repo_path: PathBuf,
-    /// Local Git target to review.
-    pub target: ReviewTarget,
-}
-
-/// Ephemeral review summary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSummary {
-    /// Human-readable target label.
-    pub title: String,
-    /// Repository root resolved by Git.
-    pub repo_root: PathBuf,
-    /// Parsed review files.
-    pub files: Vec<ReviewFile>,
-    /// Total added lines.
-    pub additions: u32,
-    /// Total removed lines.
-    pub deletions: u32,
-}
-
-/// Response payload for `review.context.get`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewContextResponse {
-    /// Human-readable target label.
-    pub title: String,
-    /// Repository root resolved by Git.
-    pub repo_root: PathBuf,
-    /// Review target.
-    pub target: ReviewTarget,
-    /// Files in review order.
-    pub files: Vec<ReviewFileSummary>,
-    /// Total added lines.
-    pub additions: u32,
-    /// Total removed lines.
-    pub deletions: u32,
-    /// Total draft comments.
-    pub draft_count: usize,
-    /// Total draft threads.
-    pub thread_count: usize,
-}
-
-/// A review thread with its draft comments.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewThread {
-    /// Thread id.
-    pub thread_id: String,
-    /// Thread anchor.
-    pub anchor: DraftAnchor,
-    /// Linked Bcode session id, when present.
-    pub session_id: Option<String>,
-    /// Resolution timestamp in milliseconds since Unix epoch, when resolved.
-    #[serde(default)]
-    pub resolved_at_ms: Option<u64>,
-    /// Draft comments in the thread.
-    pub comments: Vec<DraftComment>,
-}
-
-/// Response payload for `review.comments.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewCommentsResponse {
-    /// Draft threads in review order.
-    pub threads: Vec<ReviewThread>,
-}
-
-/// Response payload for `review.thread.get`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewThreadResponse {
-    /// Requested thread, if found.
-    pub thread: Option<ReviewThread>,
-    /// Selected diff lines for the thread.
-    pub selected_lines: Vec<String>,
-    /// Full hunk context for the thread.
-    pub hunk_context: Vec<String>,
-}
-
-/// File diff context.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewFileDiff {
-    /// File path.
-    pub path: String,
-    /// File status.
-    pub status: ReviewFileStatus,
-    /// Rendered diff lines.
-    pub lines: Vec<String>,
-}
-
-/// Response payload for `review.diff.get`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewDiffResponse {
-    /// Matching file diffs.
-    pub files: Vec<ReviewFileDiff>,
-}
-
 /// Errors returned by [`ReviewStore`] operations and the review reads built on the store.
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -694,14 +601,14 @@ fn review_context_for_request(
                 status: file.status,
                 additions: file.additions,
                 deletions: file.deletions,
-                hunks: file.hunks.len(),
+                hunks: file.hunks.len() as u64,
                 is_binary: file.is_binary,
             })
             .collect(),
         additions: summary.additions,
         deletions: summary.deletions,
-        draft_count: drafts.len(),
-        thread_count,
+        draft_count: drafts.len() as u64,
+        thread_count: thread_count as u64,
     })
 }
 
@@ -796,7 +703,8 @@ fn review_bundle_for_request(
 ) -> Result<ReviewBundle, StoreError> {
     let workspace = request.workspace.clone();
     let (summary, surfaces) = if let Some(workspace) = workspace.clone() {
-        let materialization = materialize_review_workspace(&request.repo_path, workspace)?;
+        let materialization =
+            materialize_review_workspace(std::path::Path::new(&request.repo_path), workspace)?;
         (
             review_summary_from_materialization(&materialization),
             materialization.surfaces,
@@ -811,7 +719,7 @@ fn review_bundle_for_request(
         )
     };
     let review_key = workspace.as_ref().map_or_else(
-        || review_key(&summary.repo_root, &request.target),
+        || review_key(std::path::Path::new(&summary.repo_root), &request.target),
         |workspace| Ok(workspace_review_key(workspace)),
     )?;
     let scope = workspace.as_ref().map(|workspace| ReviewScope::Workspace {
@@ -864,7 +772,7 @@ fn review_bundle_for_request(
                 status: file.status,
                 additions: file.additions,
                 deletions: file.deletions,
-                hunks: file.hunks.len(),
+                hunks: file.hunks.len() as u64,
                 is_binary: file.is_binary,
             })
             .collect(),
@@ -1012,11 +920,11 @@ fn write_document_publish(
             },
             PathBuf::from,
         );
-    let path = confined_output_path(&bundle.repo_root, &relative)?;
+    let path = confined_output_path(std::path::Path::new(&bundle.repo_root), &relative)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    confined_output_path(&bundle.repo_root, &relative)?;
+    confined_output_path(std::path::Path::new(&bundle.repo_root), &relative)?;
     std::fs::write(&path, document)?;
     Ok(PublishReviewResponse {
         publisher_id,
@@ -1165,7 +1073,7 @@ fn list_external_imports_for_request(
     request: &ListExternalReviewImportsRequest,
     config: &CodeReviewConfig,
 ) -> Result<ListExternalReviewImportsResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let workspace_id = request.workspace_id.clone();
     let records = with_database(&repo_root, config, move |database| {
         Box::pin(async move {
@@ -1181,7 +1089,7 @@ fn save_external_import_for_request(
     request: SaveExternalReviewImportRequest,
     config: &CodeReviewConfig,
 ) -> Result<SaveExternalReviewImportResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let workspace_id = request.workspace_id;
     let importer_id = request.import.importer_id;
     let record = ExternalReviewImportRecord {
@@ -1206,7 +1114,7 @@ fn list_publish_records_for_request(
     request: &ListPublishRecordsRequest,
     config: &CodeReviewConfig,
 ) -> Result<ListPublishRecordsResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let workspace_id = request.workspace_id.clone();
     let records = with_database(&repo_root, config, move |database| {
         Box::pin(async move {
@@ -1244,13 +1152,17 @@ fn publish_submit_for_request(
             message: response.message.clone(),
             created_at_ms: now_ms(),
         };
-        with_database(&workspace.repo_root, config, move |database| {
-            Box::pin(async move {
-                CodeReviewDb::new(database)
-                    .save_publish_record(&record)
-                    .await
-            })
-        })?;
+        with_database(
+            std::path::Path::new(&workspace.repo_root),
+            config,
+            move |database| {
+                Box::pin(async move {
+                    CodeReviewDb::new(database)
+                        .save_publish_record(&record)
+                        .await
+                })
+            },
+        )?;
     }
     Ok(response)
 }
@@ -1275,13 +1187,17 @@ fn save_publish_record_for_request(
         created_at_ms: now_ms(),
     };
     let record_to_save = record.clone();
-    with_database(&request.workspace.repo_root, config, move |database| {
-        Box::pin(async move {
-            CodeReviewDb::new(database)
-                .save_publish_record(&record_to_save)
-                .await
-        })
-    })?;
+    with_database(
+        std::path::Path::new(&request.workspace.repo_root),
+        config,
+        move |database| {
+            Box::pin(async move {
+                CodeReviewDb::new(database)
+                    .save_publish_record(&record_to_save)
+                    .await
+            })
+        },
+    )?;
     Ok(SavePublishRecordResponse { record })
 }
 
@@ -1336,8 +1252,7 @@ fn publish_output_path(
         .filter(|path| !path.is_empty())
         .map_or_else(
             || {
-                bundle
-                    .repo_root
+                std::path::Path::new(&bundle.repo_root)
                     .join(".bcode")
                     .join("reviews")
                     .join(format!(
@@ -1553,7 +1468,7 @@ fn list_review_workspaces_for_request(
     request: &ListReviewWorkspacesRequest,
     config: &CodeReviewConfig,
 ) -> Result<ListReviewWorkspacesResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let include_archived = request.include_archived;
     let db_repo_root = repo_root.clone();
     let workspaces = with_database(&repo_root, config, move |database| {
@@ -1582,8 +1497,8 @@ fn list_review_workspaces_for_request(
                 let last_publish = db.last_publish_record(Some(&workspace.id)).await?;
                 items.push(ReviewWorkspaceListItem {
                     workspace,
-                    thread_count,
-                    draft_count,
+                    thread_count: thread_count as u64,
+                    draft_count: draft_count as u64,
                     last_publish,
                 });
             }
@@ -1599,7 +1514,7 @@ fn create_review_workspace_for_request(
     request: CreateReviewWorkspaceRequest,
     config: &CodeReviewConfig,
 ) -> Result<CreateReviewWorkspaceResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let now = now_ms();
     let title = request
         .title
@@ -1608,11 +1523,11 @@ fn create_review_workspace_for_request(
     let workspace = ReviewWorkspace {
         id,
         title,
-        repo_root: repo_root.clone(),
+        repo_root: repo_root.display().to_string(),
         sources: request.sources,
         created_at_ms: Some(now),
         updated_at_ms: Some(now),
-        viewed_files: BTreeSet::new(),
+        viewed_files: Vec::new(),
         archived_at_ms: None,
         group_viewed_marks: BTreeMap::new(),
         viewed_marks: Vec::new(),
@@ -1632,7 +1547,7 @@ fn get_review_workspace_for_request(
     request: GetReviewWorkspaceRequest,
     config: &CodeReviewConfig,
 ) -> Result<GetReviewWorkspaceResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let workspace_id = request.workspace_id;
     let workspace = with_database(&repo_root, config, move |database| {
         Box::pin(async move {
@@ -1648,9 +1563,9 @@ fn update_review_workspace_for_request(
     request: UpdateReviewWorkspaceRequest,
     config: &CodeReviewConfig,
 ) -> Result<UpdateReviewWorkspaceResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let mut workspace = request.workspace;
-    workspace.repo_root.clone_from(&repo_root);
+    workspace.repo_root = repo_root.display().to_string();
     let base = request.base;
     let saved = with_database(&repo_root, config, move |database| {
         Box::pin(async move {
@@ -1687,7 +1602,7 @@ fn archive_review_workspace_for_request(
     request: ArchiveReviewWorkspaceRequest,
     config: &CodeReviewConfig,
 ) -> Result<ArchiveReviewWorkspaceResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let workspace_id = request.workspace_id;
     let archived = with_database(&repo_root, config, move |database| {
         Box::pin(async move {
@@ -1772,7 +1687,7 @@ fn materialize_source(
     match review_target_from_source_kind(&source.kind) {
         Some(target) => {
             let request = CreateReviewRequest {
-                repo_path: repo_root.to_path_buf(),
+                repo_path: repo_root.display().to_string(),
                 target,
             };
             let summary = create_review_summary(&request)?;
@@ -1879,7 +1794,7 @@ fn review_file_for_repository_path(
     range: Option<(u32, u32)>,
 ) -> Result<ReviewFile, StoreError> {
     let response = repository_file_get(&RepositoryFileRequest {
-        repo_path: repo_root.to_path_buf(),
+        repo_path: repo_root.display().to_string(),
         file_path: path.to_string(),
     })?;
     let lines = response
@@ -1977,14 +1892,14 @@ fn workspace_legacy_review_key(workspace: &ReviewWorkspace) -> Result<Option<Str
     else {
         return Ok(None);
     };
-    review_key(&workspace.repo_root, &target).map(Some)
+    review_key(std::path::Path::new(&workspace.repo_root), &target).map(Some)
 }
 
 fn list_drafts_for_request(
     request: &ListDraftsRequest,
     config: &CodeReviewConfig,
 ) -> Result<ListDraftsResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let drafts = with_database(&repo_root, config, move |database| {
         Box::pin(async move { CodeReviewDb::new(database).list_drafts(&review_key).await })
@@ -2084,7 +1999,7 @@ fn list_ai_exchanges_for_request(
     request: &ListReviewAiExchangesRequest,
     config: &CodeReviewConfig,
 ) -> Result<ListReviewAiExchangesResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let exchanges = with_database(&repo_root, config, move |database| {
         Box::pin(async move {
@@ -2108,7 +2023,7 @@ fn save_ai_exchange_for_request(
             request.exchange.schema_version
         )));
     }
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let db_repo_root = repo_root.clone();
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let target_kind = target_kind(&request.target).to_string();
@@ -2134,7 +2049,7 @@ fn delete_ai_exchange_for_request(
     request: DeleteReviewAiExchangeRequest,
     config: &CodeReviewConfig,
 ) -> Result<DeleteReviewAiExchangeResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let exchange_id = request.exchange_id;
     let deleted = with_database(&repo_root, config, move |database| {
@@ -2151,7 +2066,7 @@ fn delete_suggestion_for_request(
     request: bcode_code_review_models::DeleteReviewSuggestionRequest,
     config: &CodeReviewConfig,
 ) -> Result<bcode_code_review_models::DeleteReviewSuggestionResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let suggestion_id = request.suggestion_id;
     let deleted = with_database(&repo_root, config, move |database| {
@@ -2168,7 +2083,7 @@ fn list_suggestions_for_request(
     request: &ListReviewSuggestionsRequest,
     config: &CodeReviewConfig,
 ) -> Result<ListReviewSuggestionsResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let suggestions = with_database(&repo_root, config, move |database| {
         Box::pin(async move {
@@ -2184,7 +2099,7 @@ fn save_suggestion_for_request(
     request: SaveReviewSuggestionRequest,
     config: &CodeReviewConfig,
 ) -> Result<SaveReviewSuggestionResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let db_repo_root = repo_root.clone();
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let target_kind = target_kind(&request.target).to_string();
@@ -2209,7 +2124,7 @@ fn save_draft_for_request(
     request: SaveDraftRequest,
     config: &CodeReviewConfig,
 ) -> Result<SaveDraftResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let db_repo_root = repo_root.clone();
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let target_kind = target_kind(&request.target).to_string();
@@ -2235,7 +2150,7 @@ fn delete_draft_for_request(
     request: DeleteDraftRequest,
     config: &CodeReviewConfig,
 ) -> Result<DeleteDraftResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let deleted = with_database(&repo_root, config, move |database| {
         Box::pin(async move {
             CodeReviewDb::new(database)
@@ -2250,7 +2165,7 @@ fn update_draft_for_request(
     request: UpdateDraftRequest,
     config: &CodeReviewConfig,
 ) -> Result<UpdateDraftResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let result = with_database(&repo_root, config, move |database| {
         Box::pin(async move {
             CodeReviewDb::new(database)
@@ -2265,7 +2180,7 @@ fn link_thread_session_for_request(
     request: LinkThreadSessionRequest,
     config: &CodeReviewConfig,
 ) -> Result<LinkThreadSessionResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let db_repo_root = repo_root.clone();
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let target_kind = target_kind(&request.target).to_string();
@@ -2291,7 +2206,7 @@ fn resolve_thread_for_request(
     request: ResolveThreadRequest,
     config: &CodeReviewConfig,
 ) -> Result<ResolveThreadResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let db_repo_root = repo_root.clone();
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let target_kind = target_kind(&request.target).to_string();
@@ -2317,7 +2232,7 @@ fn classify_thread_for_request(
     request: bcode_code_review_models::ClassifyThreadRequest,
     config: &CodeReviewConfig,
 ) -> Result<bcode_code_review_models::ClassifyThreadResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let db_repo_root = repo_root.clone();
     let review_key = review_key_for_scope(&repo_root, &request.target, request.scope.as_ref())?;
     let target_kind = target_kind(&request.target).to_string();
@@ -2607,7 +2522,7 @@ pub(crate) fn resolve_repo_root(repo_path: &Path) -> Result<PathBuf, StoreError>
 fn repository_file_get(
     request: &RepositoryFileRequest,
 ) -> Result<RepositoryFileResponse, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let relative_path = Path::new(&request.file_path);
     if relative_path.is_absolute()
         || relative_path
@@ -2663,7 +2578,7 @@ fn repository_file_get(
 }
 
 fn create_review_summary(request: &CreateReviewRequest) -> Result<ReviewSummary, StoreError> {
-    let repo_root = resolve_repo_root(&request.repo_path)?;
+    let repo_root = resolve_repo_root(std::path::Path::new(&request.repo_path))?;
     let files = if matches!(request.target, ReviewTarget::Repository) {
         repository_review_files(&repo_root)?
     } else {
@@ -2675,7 +2590,7 @@ fn create_review_summary(request: &CreateReviewRequest) -> Result<ReviewSummary,
 
     Ok(ReviewSummary {
         title: target_title(&request.target),
-        repo_root,
+        repo_root: repo_root.display().to_string(),
         files,
         additions,
         deletions,

@@ -2,7 +2,7 @@
 //! grouped by state, filtering, a preview panel, rename, archive, restore, and continue-latest.
 //!
 //! * **Loading.** [`Home::refresh`] starts four bounded tasks: the review listing, the
-//!   repository summary (`review.repo.state`), the providers' pull requests, and (once both the
+//!   repository summary (`repo-state`), the providers' pull requests, and (once both the
 //!   branch and its pull request are known) the stack containing it. Per-review stats (file
 //!   totals, and whether a commit head moved since the recorded pass) load for visible rows
 //!   first, then for the most recent reviews, two at a time and at most [`MAX_STATS`] per
@@ -1902,17 +1902,9 @@ impl Home {
             Span::styled(
                 format!(
                     "{}{}{}",
-                    plural(
-                        u64::try_from(item.draft_count).unwrap_or(u64::MAX),
-                        "draft",
-                        "drafts"
-                    ),
+                    plural(item.draft_count, "draft", "drafts"),
                     theme.icons.separator,
-                    plural(
-                        u64::try_from(item.thread_count).unwrap_or(u64::MAX),
-                        "thread",
-                        "threads"
-                    )
+                    plural(item.thread_count, "thread", "threads")
                 ),
                 theme.text,
             ),
@@ -2380,7 +2372,10 @@ mod tests {
         ReviewWorkspaceListItem {
             workspace: ReviewWorkspace {
                 id: id.to_owned(),
-                ..ReviewWorkspace::from_target(PathBuf::from("/repo"), ReviewTarget::LastCommit)
+                ..ReviewWorkspace::from_target(
+                    std::path::Path::new("/repo"),
+                    ReviewTarget::LastCommit,
+                )
             },
             thread_count: 0,
             draft_count: 0,

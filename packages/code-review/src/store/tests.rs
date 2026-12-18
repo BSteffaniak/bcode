@@ -71,11 +71,11 @@ fn test_workspace(repo: &Path, sources: Vec<ReviewSource>) -> ReviewWorkspace {
     ReviewWorkspace {
         id: "workspace".to_string(),
         title: "Test review".to_string(),
-        repo_root: repo.to_path_buf(),
+        repo_root: repo.to_path_buf().display().to_string(),
         sources,
         created_at_ms: None,
         updated_at_ms: None,
-        viewed_files: BTreeSet::new(),
+        viewed_files: Vec::new(),
         archived_at_ms: None,
         group_viewed_marks: BTreeMap::new(),
         viewed_marks: Vec::new(),
@@ -135,7 +135,7 @@ fn all_common_git_targets_materialize_expected_changes() {
     ];
     for target in targets {
         let summary = create_review_summary(&CreateReviewRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             target,
         })
         .expect("materialize target");
@@ -203,7 +203,7 @@ fn external_import_persistence_round_trips_and_replaces_snapshot_atomically() {
     };
     let saved = save_external_import_for_request(
         SaveExternalReviewImportRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             workspace_id: "workspace-1".to_string(),
             import: bcode_code_review_models::ExternalReviewImportResponse {
                 importer_id: "github_pr_review".to_string(),
@@ -218,7 +218,7 @@ fn external_import_persistence_round_trips_and_replaces_snapshot_atomically() {
 
     let replacement = save_external_import_for_request(
         SaveExternalReviewImportRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             workspace_id: "workspace-1".to_string(),
             import: bcode_code_review_models::ExternalReviewImportResponse {
                 importer_id: "github_pr_review".to_string(),
@@ -231,7 +231,7 @@ fn external_import_persistence_round_trips_and_replaces_snapshot_atomically() {
     .expect("replace import");
     let listed = list_external_imports_for_request(
         &ListExternalReviewImportsRequest {
-            repo_path: repo,
+            repo_path: repo.display().to_string(),
             workspace_id: "workspace-1".to_string(),
         },
         &config,
@@ -266,11 +266,11 @@ fn publish_record_thread_membership_round_trips() {
     let workspace = ReviewWorkspace {
         id: "workspace-publish".to_string(),
         title: "Publish".to_string(),
-        repo_root: repo.clone(),
+        repo_root: repo.display().to_string(),
         sources: Vec::new(),
         created_at_ms: None,
         updated_at_ms: None,
-        viewed_files: BTreeSet::new(),
+        viewed_files: Vec::new(),
         archived_at_ms: None,
         group_viewed_marks: BTreeMap::new(),
         viewed_marks: Vec::new(),
@@ -313,7 +313,7 @@ fn publish_record_thread_membership_round_trips() {
 
     let records = list_publish_records_for_request(
         &ListPublishRecordsRequest {
-            repo_path: repo,
+            repo_path: repo.display().to_string(),
             workspace_id: workspace.id,
         },
         &config,
@@ -364,7 +364,7 @@ fn review_bundle_excludes_requested_thread_anchors() {
     };
     save_draft_for_request(
         SaveDraftRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::Repository,
             scope: None,
             anchor: anchor.clone(),
@@ -376,7 +376,7 @@ fn review_bundle_excludes_requested_thread_anchors() {
 
     let bundle = review_bundle_for_request(
         PublishReviewRequest {
-            repo_path: repo,
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::Repository,
             workspace: None,
             excluded_thread_anchors: vec![anchor],
@@ -437,7 +437,7 @@ fn ai_exchange_delete_is_explicit_and_idempotent() {
     };
     save_ai_exchange_for_request(
         SaveReviewAiExchangeRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::Repository,
             scope: None,
             exchange,
@@ -446,7 +446,7 @@ fn ai_exchange_delete_is_explicit_and_idempotent() {
     )
     .expect("save exchange");
     let request = || DeleteReviewAiExchangeRequest {
-        repo_path: repo.clone(),
+        repo_path: repo.clone().display().to_string(),
         target: ReviewTarget::Repository,
         scope: None,
         exchange_id: "exchange-delete".to_string(),
@@ -478,10 +478,7 @@ fn workspace_payloads_with_the_first_interface_presentation_state_still_decode()
         }
     }))
     .expect("legacy workspace");
-    assert_eq!(
-        legacy.viewed_files,
-        BTreeSet::from(["src/lib.rs".to_owned()])
-    );
+    assert_eq!(legacy.viewed_files, vec!["src/lib.rs".to_owned()]);
     assert!(legacy.presentation.is_none());
 }
 
@@ -521,7 +518,7 @@ fn workspace_rows_with_only_the_original_columns_list_open_and_save() {
 
     let listed = list_review_workspaces_for_request(
         &ListReviewWorkspacesRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             include_archived: false,
         },
         &config,
@@ -531,7 +528,7 @@ fn workspace_rows_with_only_the_original_columns_list_open_and_save() {
     let get = |repo_path: PathBuf| {
         get_review_workspace_for_request(
             GetReviewWorkspaceRequest {
-                repo_path,
+                repo_path: repo_path.display().to_string(),
                 workspace_id: "first-interface".to_owned(),
             },
             &config,
@@ -543,10 +540,7 @@ fn workspace_rows_with_only_the_original_columns_list_open_and_save() {
     let workspace = get(repo.clone());
     assert_eq!(workspace, listed.workspaces[0]);
     assert_eq!(workspace.title, "Written before review state");
-    assert_eq!(
-        workspace.viewed_files,
-        BTreeSet::from(["src/lib.rs".to_owned()])
-    );
+    assert_eq!(workspace.viewed_files, vec!["src/lib.rs".to_owned()]);
     assert_eq!(workspace.viewed_marks, Vec::new());
     assert_eq!(workspace.reviewed_revisions, BTreeMap::new());
     assert!(workspace.presentation.is_none());
@@ -555,7 +549,7 @@ fn workspace_rows_with_only_the_original_columns_list_open_and_save() {
     renamed.title = "Renamed later".to_owned();
     update_review_workspace_for_request(
         UpdateReviewWorkspaceRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             workspace: renamed,
             base: None,
         },
@@ -564,10 +558,7 @@ fn workspace_rows_with_only_the_original_columns_list_open_and_save() {
     .expect("update");
     let reopened = get(repo.clone());
     assert_eq!(reopened.title, "Renamed later");
-    assert_eq!(
-        reopened.viewed_files,
-        BTreeSet::from(["src/lib.rs".to_owned()])
-    );
+    assert_eq!(reopened.viewed_files, vec!["src/lib.rs".to_owned()]);
 
     stack_snapshots_round_trip(&repo, &repo_root, &config, reopened, get);
 }
@@ -601,7 +592,7 @@ fn stack_snapshots_round_trip(
     with_stack.stack_snapshots = vec![snapshot.clone()];
     update_review_workspace_for_request(
         UpdateReviewWorkspaceRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             workspace: with_stack,
             base: None,
         },
@@ -676,7 +667,7 @@ fn exchanges_saved_before_the_thread_column_migrate_without_one() {
     let save = |exchange: ReviewAiExchange| {
         save_ai_exchange_for_request(
             SaveReviewAiExchangeRequest {
-                repo_path: repo.clone(),
+                repo_path: repo.clone().display().to_string(),
                 target: ReviewTarget::Repository,
                 scope: None,
                 exchange,
@@ -689,7 +680,7 @@ fn exchanges_saved_before_the_thread_column_migrate_without_one() {
     let list = || {
         list_ai_exchanges_for_request(
             &ListReviewAiExchangesRequest {
-                repo_path: repo.clone(),
+                repo_path: repo.clone().display().to_string(),
                 target: ReviewTarget::Repository,
                 scope: None,
             },
@@ -796,7 +787,7 @@ fn ai_exchange_persistence_is_separate_from_publishable_drafts() {
 
     let saved = save_ai_exchange_for_request(
         SaveReviewAiExchangeRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::Repository,
             scope: None,
             exchange,
@@ -809,7 +800,7 @@ fn ai_exchange_persistence_is_separate_from_publishable_drafts() {
 
     let listed = list_ai_exchanges_for_request(
         &ListReviewAiExchangesRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::Repository,
             scope: None,
         },
@@ -820,7 +811,7 @@ fn ai_exchange_persistence_is_separate_from_publishable_drafts() {
 
     let bundle = review_bundle_for_request(
         PublishReviewRequest {
-            repo_path: repo,
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::Repository,
             workspace: None,
             excluded_thread_anchors: Vec::new(),
@@ -889,7 +880,7 @@ fn suggestion_persistence_round_trips_and_updates_lifecycle() {
 
     let saved = save_suggestion_for_request(
         SaveReviewSuggestionRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::WorkingTreeUnstaged,
             scope: scope.clone(),
             suggestion,
@@ -903,7 +894,7 @@ fn suggestion_persistence_round_trips_and_updates_lifecycle() {
 
     let listed = list_suggestions_for_request(
         &ListReviewSuggestionsRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::WorkingTreeUnstaged,
             scope: scope.clone(),
         },
@@ -916,7 +907,7 @@ fn suggestion_persistence_round_trips_and_updates_lifecycle() {
     rejected.status = ReviewSuggestionStatus::Rejected;
     let updated = save_suggestion_for_request(
         SaveReviewSuggestionRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::WorkingTreeUnstaged,
             scope: scope.clone(),
             suggestion: rejected,
@@ -931,7 +922,7 @@ fn suggestion_persistence_round_trips_and_updates_lifecycle() {
 
     let reopened = list_suggestions_for_request(
         &ListReviewSuggestionsRequest {
-            repo_path: repo,
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::WorkingTreeUnstaged,
             scope,
         },
@@ -1076,7 +1067,7 @@ fn local_markdown_publisher_preview_is_local_review_report() {
         pull_request: None,
         review_id: "review-1".to_string(),
         title: "Review".to_string(),
-        repo_root: PathBuf::from("/repo"),
+        repo_root: (PathBuf::from("/repo")).display().to_string(),
         target: ReviewTarget::WorkingTreeUnstaged,
         surfaces: Vec::new(),
         files: vec![ReviewFileSummary {
@@ -1171,7 +1162,7 @@ fn local_markdown_groups_review_level_threads() {
         pull_request: None,
         review_id: "review-1".to_string(),
         title: "Review".to_string(),
-        repo_root: PathBuf::from("/repo"),
+        repo_root: (PathBuf::from("/repo")).display().to_string(),
         target: ReviewTarget::WorkingTreeUnstaged,
         surfaces: Vec::new(),
         files: Vec::new(),
@@ -1257,7 +1248,7 @@ fn json_publisher_preview_is_review_bundle_json() {
         pull_request: None,
         review_id: "review-1".to_string(),
         title: "Review".to_string(),
-        repo_root: PathBuf::from("/repo"),
+        repo_root: (PathBuf::from("/repo")).display().to_string(),
         target: ReviewTarget::WorkingTreeUnstaged,
         surfaces: Vec::new(),
         files: Vec::new(),
@@ -1282,7 +1273,7 @@ fn unsupported_publisher_returns_error() {
                 pull_request: None,
                 review_id: "review-1".to_string(),
                 title: "Review".to_string(),
-                repo_root: PathBuf::from("/repo"),
+                repo_root: (PathBuf::from("/repo")).display().to_string(),
                 target: ReviewTarget::WorkingTreeUnstaged,
                 surfaces: Vec::new(),
                 files: Vec::new(),
@@ -1305,7 +1296,7 @@ fn markdown_export_writes_selected_publish_bundle_to_requested_file() {
         pull_request: None,
         review_id: "review-selection".to_string(),
         title: "Selected review".to_string(),
-        repo_root: temp.path().to_path_buf(),
+        repo_root: temp.path().to_path_buf().display().to_string(),
         target: ReviewTarget::WorkingTreeUnstaged,
         surfaces: Vec::new(),
         files: Vec::new(),
@@ -1393,7 +1384,7 @@ fn output_path_override_is_used() {
         pull_request: None,
         review_id: "review-1".to_string(),
         title: "Review".to_string(),
-        repo_root: PathBuf::from("/repo"),
+        repo_root: (PathBuf::from("/repo")).display().to_string(),
         target: ReviewTarget::WorkingTreeUnstaged,
         surfaces: Vec::new(),
         files: Vec::new(),
@@ -1532,7 +1523,7 @@ fn a_reviews_pull_request_threads_are_kept_per_scope_and_replaced() {
     let get = |id: &str| {
         store
             .conversation(&GetReviewConversationRequest {
-                repo_path: repo.clone(),
+                repo_path: repo.clone().display().to_string(),
                 target: ReviewTarget::WorkingTreeUnstaged,
                 scope: scope(id),
             })
@@ -1580,7 +1571,7 @@ fn a_reviews_pull_request_threads_are_kept_per_scope_and_replaced() {
     let save = |id: &str, body: &str, at: u64| {
         store
             .save_conversation(SaveReviewConversationRequest {
-                repo_path: repo.clone(),
+                repo_path: repo.clone().display().to_string(),
                 target: ReviewTarget::WorkingTreeUnstaged,
                 scope: scope(id),
                 snapshot: ReviewConversationSnapshot {
@@ -1897,7 +1888,7 @@ fn store_with_review(temp: &Path) -> (ReviewStore, PathBuf, ReviewWorkspace) {
     });
     let created = store
         .create_workspace(CreateReviewWorkspaceRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             title: Some("Original".to_owned()),
             sources: vec![test_source("last", ReviewSourceKind::LastCommit)],
             presentation: None,
@@ -1910,7 +1901,7 @@ fn store_with_review(temp: &Path) -> (ReviewStore, PathBuf, ReviewWorkspace) {
 fn stored(store: &ReviewStore, repo: &Path, id: &str) -> Option<ReviewWorkspace> {
     store
         .get_workspace(GetReviewWorkspaceRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             workspace_id: id.to_owned(),
         })
         .expect("get")
@@ -1925,7 +1916,7 @@ fn write_from(
 ) -> Result<ReviewWorkspace, StoreError> {
     store
         .update_workspace(UpdateReviewWorkspaceRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.to_path_buf().display().to_string(),
             workspace: local,
             base: Some(base.clone()),
         })
@@ -1942,12 +1933,12 @@ fn a_save_from_an_older_copy_keeps_renames_archives_and_marks_made_elsewhere() {
     renamed.title = "Renamed by the assistant".to_owned();
     write_from(&store, &repo, &opened, renamed).expect("rename");
     let mut marked = opened.clone();
-    marked.viewed_files.insert("file.txt".to_owned());
+    bcode_code_review_models::sorted_set::insert(&mut marked.viewed_files, "file.txt".to_owned());
     write_from(&store, &repo, &opened, marked).expect("mark");
     assert!(
         store
             .archive_workspace(ArchiveReviewWorkspaceRequest {
-                repo_path: repo.clone(),
+                repo_path: repo.display().to_string(),
                 workspace_id: opened.id.clone(),
             })
             .expect("archive")
@@ -1968,7 +1959,7 @@ fn a_save_from_an_older_copy_keeps_renames_archives_and_marks_made_elsewhere() {
         "the archive survives the save"
     );
     assert!(
-        now.viewed_files.contains("file.txt"),
+        bcode_code_review_models::sorted_set::contains(&now.viewed_files, "file.txt"),
         "the mark survives the save"
     );
     assert!(
@@ -1986,7 +1977,7 @@ fn a_save_never_brings_back_a_deleted_review() {
     let (store, repo, opened) = store_with_review(temp.path());
     assert!(store.delete_workspace(&repo, &opened.id).expect("delete"));
     let mut local = opened.clone();
-    local.viewed_files.insert("file.txt".to_owned());
+    bcode_code_review_models::sorted_set::insert(&mut local.viewed_files, "file.txt".to_owned());
     let error = write_from(&store, &repo, &opened, local).expect_err("deleted");
     assert!(matches!(error, StoreError::WorkspaceDeleted(ref id) if *id == opened.id));
     assert_eq!(stored(&store, &repo, &opened.id), None);
@@ -2002,7 +1993,10 @@ fn concurrent_writers_from_one_copy_each_keep_their_marks() {
             let (store, repo, opened) = (store.clone(), repo.clone(), opened.clone());
             std::thread::spawn(move || {
                 let mut local = opened.clone();
-                local.viewed_files.insert(format!("file{index}.rs"));
+                bcode_code_review_models::sorted_set::insert(
+                    &mut local.viewed_files,
+                    format!("file{index}.rs"),
+                );
                 if index == 0 {
                     local.title = "Renamed".to_owned();
                 }
@@ -2018,7 +2012,7 @@ fn concurrent_writers_from_one_copy_each_keep_their_marks() {
         now.viewed_files,
         (0..8)
             .map(|index| format!("file{index}.rs"))
-            .collect::<BTreeSet<_>>(),
+            .collect::<Vec<_>>(),
         "no writer undid another's mark"
     );
     assert_eq!(now.title, "Renamed");
@@ -2171,7 +2165,7 @@ fn a_call_waits_for_a_long_operation_to_finish_instead_of_failing() {
     let waiting = std::time::Instant::now();
     let listed = list_review_workspaces_for_request(
         &ListReviewWorkspacesRequest {
-            repo_path: repo,
+            repo_path: repo.display().to_string(),
             include_archived: false,
         },
         &config,
@@ -2313,7 +2307,10 @@ fn rebinding_keeps_a_stacked_review_binding_bounded() {
     assert_eq!(binding.stacks.to_stacks(), stepped_stacks(100));
     assert_eq!(binding.workspace.id, "rv-stack");
     assert_eq!(binding.workspace.title, "Stacked review");
-    assert!(binding.workspace.viewed_files.is_empty());
+    assert_eq!(
+        binding.workspace.viewed_files,
+        [] as [std::string::String; 0]
+    );
     assert_eq!(
         binding.started.and_then(|started| started.workspace_id),
         Some("rv-stack".to_owned())
@@ -2332,7 +2329,7 @@ fn bloated_assistant_rows_are_compacted_by_migration_with_their_meaning_kept() {
     };
     let workspace = viewed_workspace(&repo, "rv-stack");
     let stacks = stepped_stacks(60);
-    let transient = crate::scope::transient_workspace(repo.clone(), None, Vec::new());
+    let transient = crate::scope::transient_workspace(&repo, None, Vec::new());
     let rows = legacy_assistant_rows(&workspace, &transient, &stacks);
     let before: BTreeMap<&str, String> = rows.iter().cloned().collect();
     insert_and_compact(&repo, &config, rows);
@@ -2376,7 +2373,10 @@ fn bloated_assistant_rows_are_compacted_by_migration_with_their_meaning_kept() {
     assert_eq!((tagged.created_at_ms, tagged.updated_at_ms), (5, 9));
     assert_eq!(tagged.workspace.id, "rv-stack");
     assert_eq!(tagged.workspace.sources, workspace.sources);
-    assert!(tagged.workspace.viewed_files.is_empty());
+    assert_eq!(
+        tagged.workspace.viewed_files,
+        [] as [std::string::String; 0]
+    );
 
     let untagged = get("untagged-detached").expect("untagged");
     assert_eq!(untagged.started, None);
@@ -2498,7 +2498,7 @@ fn a_markdown_document_is_written_only_inside_the_repository() {
     let bundle = ReviewBundle {
         review_id: "review/1".to_owned(),
         title: "Guide".to_owned(),
-        repo_root: root.path().to_path_buf(),
+        repo_root: root.path().to_path_buf().display().to_string(),
         target: ReviewTarget::LastCommit,
         files: Vec::new(),
         surfaces: Vec::new(),
@@ -2611,7 +2611,7 @@ fn group_viewed_marks_and_draft_groups_round_trip_through_the_database() {
     );
     store
         .update_workspace(UpdateReviewWorkspaceRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             workspace: workspace.clone(),
             base: None,
         })
@@ -2646,7 +2646,7 @@ fn group_viewed_marks_and_draft_groups_round_trip_through_the_database() {
     };
     save_draft_for_request(
         SaveDraftRequest {
-            repo_path: repo.clone(),
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::Repository,
             scope: None,
             anchor: anchor.clone(),
@@ -2657,7 +2657,7 @@ fn group_viewed_marks_and_draft_groups_round_trip_through_the_database() {
     .expect("save draft");
     let drafts = list_drafts_for_request(
         &ListDraftsRequest {
-            repo_path: repo,
+            repo_path: repo.display().to_string(),
             target: ReviewTarget::Repository,
             scope: None,
         },

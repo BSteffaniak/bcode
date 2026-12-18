@@ -235,7 +235,7 @@ impl ReviewTools<'_> {
         Ok(self
             .data
             .file_hunks_get(&ReviewFileHunksRequest {
-                repo_path: review.repo_root.clone(),
+                repo_path: review.repo_root.display().to_string(),
                 source: review.resolved[index].clone(),
                 path: entry.path.clone(),
                 old_path: entry.old_path.clone(),
@@ -286,7 +286,7 @@ impl ReviewTools<'_> {
                         relation(
                             read,
                             line_side,
-                            ReviewLineInterval {
+                            &ReviewLineInterval {
                                 start: hit.line,
                                 end: hit.line,
                             },
@@ -372,7 +372,7 @@ impl ReviewTools<'_> {
         path: &str,
         source: Option<&str>,
         side: Side,
-        lines: Option<ReviewLineInterval>,
+        lines: Option<&ReviewLineInterval>,
         context: Option<u32>,
     ) -> Result<String, AssistantError> {
         let (index, entry) = self.find_file(review, path, source)?;
@@ -382,7 +382,7 @@ impl ReviewTools<'_> {
                 entry.path
             )));
         }
-        if let Some(lines) = lines
+        if let Some(lines) = &lines
             && lines.start > lines.end
         {
             return Err(AssistantError::Invalid(
@@ -393,7 +393,7 @@ impl ReviewTools<'_> {
         let overlapping: Vec<ReviewHunk> = hunks
             .into_iter()
             .filter(|hunk| {
-                lines.is_none_or(|lines| {
+                lines.as_ref().is_none_or(|lines| {
                     let (start, count) = match side {
                         Side::New => (hunk.new_start, hunk.new_count),
                         Side::Old => (hunk.old_start, hunk.old_count),
@@ -408,7 +408,7 @@ impl ReviewTools<'_> {
             let _ = writeln!(
                 out,
                 "no hunk overlaps {}; the lines are unchanged (read them with code_review.file_content)",
-                lines.map_or_else(
+                lines.as_ref().map_or_else(
                     || "the file".to_owned(),
                     |lines| format!("lines {}-{}", lines.start, lines.end)
                 )
@@ -536,7 +536,7 @@ impl ReviewTools<'_> {
         let lines = self
             .data
             .blob_lines_get(&ReviewBlobLinesRequest {
-                repo_path: review.repo_root.clone(),
+                repo_path: review.repo_root.display().to_string(),
                 blob: ReviewBlobSelector::Revision {
                     revision: RevisionRef::commit(&oid),
                     path: path.to_owned(),

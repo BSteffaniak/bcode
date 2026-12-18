@@ -156,7 +156,7 @@ pub(super) fn setup_with(
         ReviewWorkspace {
             id: "assistant-review".to_owned(),
             title: "Retry backoff".to_owned(),
-            ..ReviewWorkspace::from_target(root.clone(), fixture_branch_compare())
+            ..ReviewWorkspace::from_target(&root, fixture_branch_compare())
         },
     );
     let other = saved(
@@ -164,7 +164,7 @@ pub(super) fn setup_with(
         ReviewWorkspace {
             id: "assistant-other".to_owned(),
             title: "Last commit".to_owned(),
-            ..ReviewWorkspace::from_target(root.clone(), ReviewTarget::LastCommit)
+            ..ReviewWorkspace::from_target(&root, ReviewTarget::LastCommit)
         },
     );
     let entry = if start_in_review {
@@ -196,7 +196,7 @@ impl Setup {
     pub(super) fn reopen(&mut self, width: u16, height: u16) {
         let app = ReviewApp::new(
             self.backend.services(),
-            self.review.repo_root.clone(),
+            std::path::PathBuf::from(&self.review.repo_root),
             ReviewViewConfig::default(),
             Entry::Workspace {
                 workspace: Box::new(self.review.clone()),
@@ -233,7 +233,7 @@ impl Setup {
     pub(super) fn binding(&self, session: &str) -> Option<ReviewAssistantBinding> {
         self.backend
             .call_now(GetReviewAssistantRequest {
-                repo_path: self.review.repo_root.clone(),
+                repo_path: std::path::PathBuf::from(&self.review.repo_root),
                 lookup: ReviewAssistantLookup::Session {
                     session_id: session.to_owned(),
                 },
@@ -405,7 +405,7 @@ fn a_conversation_started_in_a_review_is_tagged_with_it_and_follows_its_tools() 
     let mut tools = ReviewTools::new(&data, services.store());
     let opened = tools
         .open(
-            &setup.review.repo_root,
+            std::path::Path::new(&setup.review.repo_root),
             &ReviewRef::Session(session.clone()),
         )
         .expect("bound review");
@@ -626,7 +626,7 @@ fn the_button_keeps_its_cells_beside_wide_titles() {
         ReviewWorkspace {
             id: "wide-title".to_owned(),
             title: "レビュー 🚀 再試行のバックオフ e\u{301} 漢字".repeat(3),
-            ..ReviewWorkspace::from_target(fixture.root().to_path_buf(), fixture_branch_compare())
+            ..ReviewWorkspace::from_target(fixture.root(), fixture_branch_compare())
         },
     );
     let app = ReviewApp::new(
@@ -720,12 +720,12 @@ fn the_history_lists_every_conversation_and_switches_to_the_one_searched() {
         guide_grant: None,
     };
     let _ = setup.backend.call_now(BindReviewAssistantRequest {
-        repo_path: setup.other.repo_root.clone(),
+        repo_path: std::path::PathBuf::from(&setup.other.repo_root),
         binding: legacy.clone(),
     });
     // A binding whose session Bcode no longer has is left out.
     let _ = setup.backend.call_now(BindReviewAssistantRequest {
-        repo_path: setup.other.repo_root.clone(),
+        repo_path: std::path::PathBuf::from(&setup.other.repo_root),
         binding: ReviewAssistantBinding {
             session_id: "vanished-session".to_owned(),
             ..legacy
@@ -920,7 +920,7 @@ fn viewed_marks_a_tool_wrote_survive_the_open_reviews_own_saves() {
     let mut tools = ReviewTools::new(&data, services.store());
     let opened = tools
         .open(
-            &setup.review.repo_root,
+            std::path::Path::new(&setup.review.repo_root),
             &ReviewRef::Workspace(setup.review.id.clone()),
         )
         .expect("saved review");
@@ -982,7 +982,7 @@ fn a_tool_mark_after_the_reviewer_unmarked_the_file_is_written_and_reported() {
     let reference = ReviewRef::Workspace(setup.review.id.clone());
     let mut reviewer = ReviewTools::new(&data, services.store());
     let opened = reviewer
-        .open(&setup.review.repo_root, &reference)
+        .open(std::path::Path::new(&setup.review.repo_root), &reference)
         .expect("saved review");
     reviewer
         .mark_viewed(&opened, std::slice::from_ref(&path), true)
@@ -990,7 +990,7 @@ fn a_tool_mark_after_the_reviewer_unmarked_the_file_is_written_and_reported() {
     // The tool opens the review with the file viewed.
     let mut tool = ReviewTools::new(&data, services.store());
     let stale = tool
-        .open(&setup.review.repo_root, &reference)
+        .open(std::path::Path::new(&setup.review.repo_root), &reference)
         .expect("saved review");
     let viewed_now = || {
         stored_review(&setup)
@@ -1001,7 +1001,7 @@ fn a_tool_mark_after_the_reviewer_unmarked_the_file_is_written_and_reported() {
     // The reviewer unmarks it before the tool marks it again.
     let unmark = |reviewer: &mut ReviewTools<'_>| {
         let opened = reviewer
-            .open(&setup.review.repo_root, &reference)
+            .open(std::path::Path::new(&setup.review.repo_root), &reference)
             .expect("saved review");
         reviewer
             .mark_viewed(&opened, std::slice::from_ref(&path), false)
@@ -1080,7 +1080,11 @@ fn a_reload_read_before_a_save_landed_does_not_undo_it_on_screen() {
         "the late read kept the save on screen"
     );
     assert_eq!(
-        stored_review(&setup).expect("saved").viewed_files,
+        stored_review(&setup)
+            .expect("saved")
+            .viewed_files
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
         marked,
         "and in the store"
     );
@@ -1106,7 +1110,7 @@ fn a_rename_and_archive_made_elsewhere_survive_the_open_reviews_saves_and_show()
     // `code_review.update_review` from an AI card or `bcode tui`, while the review is open.
     tools
         .update_review(
-            &setup.review.repo_root,
+            std::path::Path::new(&setup.review.repo_root),
             &setup.review.id,
             &bcode_code_review::assistant::manage::ReviewChange {
                 title: Some("Renamed elsewhere".to_owned()),
@@ -1147,7 +1151,10 @@ fn deleting_the_open_review_elsewhere_returns_home_and_never_brings_it_back() {
     let tools = ReviewTools::new(&data, services.store());
     // `code_review.delete_review` from `bcode tui`: the app hears nothing of it.
     tools
-        .delete_review(&setup.review.repo_root, &setup.review.id)
+        .delete_review(
+            std::path::Path::new(&setup.review.repo_root),
+            &setup.review.id,
+        )
         .expect("deleted");
     // The reviewer's next save finds it gone instead of writing it again.
     setup.scenario.key("v");
@@ -1177,7 +1184,10 @@ fn returning_to_the_app_notices_the_open_review_was_deleted() {
     let data = bcode_code_review::ReviewData::default();
     let tools = ReviewTools::new(&data, services.store());
     tools
-        .delete_review(&setup.review.repo_root, &setup.review.id)
+        .delete_review(
+            std::path::Path::new(&setup.review.repo_root),
+            &setup.review.id,
+        )
         .expect("deleted");
     setup.scenario.send(&bmux_tui::event::Event::Focus(
         bmux_tui::event::FocusEvent::Gained,
@@ -1197,7 +1207,7 @@ trait ReviewSurfaceExt {
 impl ReviewSurfaceExt for crate::ReviewSurface {
     fn viewed_paths(&self) -> Option<std::collections::BTreeSet<String>> {
         self.workspace()
-            .map(|workspace| workspace.viewed_files.clone())
+            .map(|workspace| workspace.viewed_files.iter().cloned().collect())
     }
 }
 
@@ -1211,7 +1221,7 @@ fn home_lists_a_review_the_assistant_created_and_leaves_one_it_deleted() {
     let tools = ReviewTools::new(&data, services.store());
     let created = tools
         .create_review(
-            &setup.review.repo_root,
+            std::path::Path::new(&setup.review.repo_root),
             Some("Made by the assistant".to_owned()),
             vec![(bcode_code_review_models::ReviewSourceKind::LastCommit, None)],
         )
@@ -1245,7 +1255,7 @@ fn home_lists_a_review_the_assistant_created_and_leaves_one_it_deleted() {
     setup.open_from_home("Retry backoff");
     let review_id = setup.review.id.clone();
     tools
-        .delete_review(&setup.review.repo_root, &review_id)
+        .delete_review(std::path::Path::new(&setup.review.repo_root), &review_id)
         .expect("deleted");
     setup.deliver(
         &session,
@@ -1279,7 +1289,10 @@ fn messages_carry_the_users_standing_guide_preferences_without_storing_them() {
     );
     let store = setup.backend.services().store().clone();
     let repo = setup.review.repo_root.clone();
-    let path = bcode_code_review::guide::preferences::preferences_path(&store, &repo);
+    let path = bcode_code_review::guide::preferences::preferences_path(
+        &store,
+        std::path::Path::new(&repo),
+    );
     bcode_code_review::guide::preferences::add(
         &path,
         bcode_code_review::guide::preferences::PreferenceScope::User,

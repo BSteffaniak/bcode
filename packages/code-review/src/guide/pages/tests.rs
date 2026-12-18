@@ -319,7 +319,7 @@ fn a_change_to_cited_lines_makes_the_link_and_its_heading_stale() {
         },
     );
     assert!(
-        matches!(freshness, Freshness::Moved { lines } if lines.start == 4),
+        matches!(&freshness, Freshness::Moved { lines } if lines.start == 4),
         "{freshness:?}"
     );
 }

@@ -147,8 +147,8 @@ impl CiteTarget {
     #[must_use]
     pub fn of(citation: &Citation, freshness: Option<&Freshness>) -> Self {
         let lines = match freshness {
-            Some(Freshness::Moved { lines }) => *lines,
-            _ => citation.lines,
+            Some(Freshness::Moved { lines }) => (*lines).clone(),
+            _ => citation.lines.clone(),
         };
         Self {
             citation: citation.id.clone(),
@@ -158,7 +158,7 @@ impl CiteTarget {
             lines,
             relation: citation.relation,
             revision: citation.revision.clone(),
-            cited: citation.lines,
+            cited: citation.lines.clone(),
         }
     }
 }
@@ -526,7 +526,7 @@ impl ActiveGuide {
             .filter(|citation| {
                 let lines = self
                     .target(&citation.id)
-                    .map_or(citation.lines, |t| t.lines);
+                    .map_or_else(|| citation.lines.clone(), |t| t.lines);
                 (lines.start..=lines.end).contains(&line)
             })
             .map(|citation| {

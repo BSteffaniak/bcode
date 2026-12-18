@@ -21,10 +21,7 @@ fn setup_with(config: ConversationConfig, width: u16, height: u16) -> (GitFixtur
     let backend = Arc::new(TestBackend::default().with_conversation_config(config));
     let workspace = ReviewWorkspace {
         id: "gutter-review".to_owned(),
-        ..ReviewWorkspace::from_target(
-            fixture.root().to_path_buf(),
-            crate::testing::fixture_branch_compare(),
-        )
+        ..ReviewWorkspace::from_target(fixture.root(), crate::testing::fixture_branch_compare())
     };
     let _ = backend.call_now(UpdateReviewWorkspaceRequest {
         repo_path: workspace.repo_root.clone(),
