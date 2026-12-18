@@ -3183,13 +3183,25 @@ async fn inventory_notification_gate_deduplicates_sources_and_pins_coverage() {
 }
 
 #[tokio::test]
-async fn inventory_pages_pin_more_than_1024_same_attempt_identities_across_restart_and_damage() {
+async fn inventory_pages_pin_more_same_attempt_identities_than_read_bounds() {
     use bcode_session_models::{HarnessInventoryKind, HarnessInventoryScope};
     use switchy::database::query::FilterableQuery;
     let root = tempfile::tempdir().unwrap();
     let (sessions, owner) = execution_fixture(root.path()).await;
+    // An inventory page holds at most MAX_HARNESS_EXECUTION_ITEMS identities (and a larger
+    // inventory is readable only through revision-pinned pagination), and a history page holds
+    // at most MAX_HARNESS_OBSERVATIONS events. One identity more than the larger bound, each
+    // committed as its own harness page, spans several full inventory pages plus a partial one,
+    // and puts the first identity's evidence outside any bounded tail of history: pinned pages
+    // that dropped early identities, or read them through such a tail, would lose the first.
+    const IDENTITIES: usize = MAX_HARNESS_OBSERVATIONS + 1;
+    const _: () = assert!(IDENTITIES > 2 * MAX_HARNESS_EXECUTION_ITEMS);
+    const _: () = assert!(IDENTITIES % MAX_HARNESS_EXECUTION_ITEMS != 0);
+    // The concurrent update and the damaged middle page both sit at a page boundary in the
+    // middle of the inventory.
+    const MIDDLE: usize = 2 * MAX_HARNESS_EXECUTION_ITEMS;
     let mut after = None;
-    for index in 0..1030 {
+    for index in 0..IDENTITIES {
         let mut work = execution_work(Some(execution_attempt()), HarnessWorkState::Running);
         if let HarnessExecutionEvent::BackgroundWork {
             work_id,
@@ -3228,11 +3240,11 @@ async fn inventory_pages_pin_more_than_1024_same_attempt_identities_across_resta
         summary.observed_through_sequence,
         first.observed_through_sequence
     );
-    assert_eq!(summary.commitment.summary.identities, 1030);
-    assert_eq!(first.entries.len(), 32);
-    assert_eq!(first.commitment.summary.identities, 1030);
+    assert_eq!(summary.commitment.summary.identities, IDENTITIES as u64);
+    assert_eq!(first.entries.len(), MAX_HARNESS_EXECUTION_ITEMS);
+    assert_eq!(first.commitment.summary.identities, IDENTITIES as u64);
     assert_eq!(first.commitment.summary.failed, 1);
-    assert_eq!(first.commitment.summary.unfinished, 1029);
+    assert_eq!(first.commitment.summary.unfinished, IDENTITIES as u64 - 1);
     let mut update = execution_work(Some(execution_attempt()), HarnessWorkState::Completed);
     if let HarnessExecutionEvent::BackgroundWork {
         work_id,
@@ -3241,7 +3253,7 @@ async fn inventory_pages_pin_more_than_1024_same_attempt_identities_across_resta
         ..
     } = &mut update
     {
-        *work_id = "paged-work-500".into();
+        *work_id = format!("paged-work-{MIDDLE}");
         *native_task_id = None;
         *notification = HarnessNotificationState::NotExpected;
     }
@@ -3266,29 +3278,29 @@ async fn inventory_pages_pin_more_than_1024_same_attempt_identities_across_resta
             .await
             .unwrap();
         assert_eq!(next.commitment, first.commitment);
-        assert!(next.entries.len() <= 32);
+        assert!(next.entries.len() <= MAX_HARNESS_EXECUTION_ITEMS);
         entries.extend(next.entries);
         cursor = next.next_cursor;
     }
-    assert_eq!(entries.len(), 1030);
+    assert_eq!(entries.len(), IDENTITIES);
     assert_eq!(
         entries
             .iter()
             .map(|entry| &entry.key)
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
-        1030
+        IDENTITIES
     );
     let current = db
         .harness_inventory_page(&owner, &scope, HarnessInventoryKind::Work, None)
         .await
         .unwrap();
-    assert_eq!(current.commitment.summary.unfinished, 1028);
+    assert_eq!(current.commitment.summary.unfinished, IDENTITIES as u64 - 2);
     assert_eq!(current.commitment.summary.failed, 1);
     let middle_cursor = bcode_session_models::HarnessInventoryCursor {
         owner: owner.clone(),
         commitment: first.commitment.clone(),
-        offset: 512,
+        offset: MIDDLE as u64,
     };
     let middle_page = db
         .harness_inventory_page(
@@ -3358,7 +3370,7 @@ async fn inventory_pages_pin_more_than_1024_same_attempt_identities_across_resta
     let forged = bcode_session_models::HarnessInventoryCursor {
         owner: owner.clone(),
         commitment: first.commitment,
-        offset: 32,
+        offset: MAX_HARNESS_EXECUTION_ITEMS as u64,
     };
     assert!(
         db.harness_inventory_page(&owner, &scope, HarnessInventoryKind::Work, Some(&forged))
