@@ -41,28 +41,31 @@ async fn catalog_watch_names_changed_sessions_after_the_initial_snapshot() {
             .iter()
             .any(|session| session.id == watched.id)
     );
-    // Source loading may coalesce with the first rename into a revision-only change, so
-    // rename until a change names the session.
-    let change = tokio::time::timeout(Duration::from_secs(10), async {
-        for attempt in 0.. {
-            state
-                .sessions
-                .rename_session(watched.id, Some(format!("renamed {attempt}")))
-                .await
-                .unwrap();
-            let change = catalog.next_change().await.unwrap();
-            if change
-                .changed
-                .as_ref()
-                .is_some_and(|changed| changed.contains(&watched.id))
-            {
-                return change;
-            }
+    // Rename the way the daemon does: the session manager's rename alone does not reach the
+    // catalog. Startup work (the catalog backfill) may change the catalog too, before or after
+    // the snapshot, so read changes up to the rename's revision; every one names its sessions,
+    // and together they name the renamed one. Revisions only grow, so this ends without a
+    // deadline, however slowly a loaded machine commits the rename and delivers its events.
+    crate::session_operations::rename(&state, watched.id, Some("renamed".into()))
+        .await
+        .unwrap();
+    let renamed_at = state.session_catalog.revision();
+    let mut named = std::collections::BTreeSet::new();
+    let change = loop {
+        let change = catalog.next_change().await.unwrap();
+        let changed = change
+            .changed
+            .clone()
+            .unwrap_or_else(|| panic!("an unattributed change: {change:?}"));
+        named.extend(changed);
+        if change.revision >= renamed_at {
+            break change;
         }
-        unreachable!()
-    })
-    .await
-    .expect("a delta names the renamed session");
+    };
+    assert!(
+        named.contains(&watched.id),
+        "a delta names the renamed session"
+    );
     let changed = change.changed.unwrap();
     assert!(changed.len() <= bcode_session_models::MAX_SESSION_CATALOG_DELTA_IDS);
     assert!(change.revision > snapshot.catalog_revision);
