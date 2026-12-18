@@ -167,7 +167,14 @@ static-bundled-opencode-session-import-plugin = [
 ]
 static-bundled-page-plugin = ["bcode_page_plugin/tui", "dep:bcode_page_plugin"]
 static-bundled-pi-session-import-plugin = ["dep:bcode_pi_session_import_plugin"]
+# Every bundled plugin. Hosts that link another Lua (mlua allows one Lua per build, and the
+# workflow Lua plugin links Lua 5.4) take `static-bundled-plugins-without-lua` instead.
 static-bundled-plugins = [
+    "static-bundled-plugins-without-lua",
+    "static-bundled-workflow-lua-plugin",
+]
+# Every bundled plugin but the workflow Lua plugin, for hosts that link another Lua.
+static-bundled-plugins-without-lua = [
     "static-bundled-antigravity-harness-plugin",
     "static-bundled-claude-code-plugin",
     "static-bundled-codex-harness-plugin",
@@ -214,7 +221,6 @@ static-bundled-plugins = [
     "static-bundled-vim-edit-plugin",
     "static-bundled-web-search-plugin",
     "static-bundled-workflow-js-plugin",
-    "static-bundled-workflow-lua-plugin",
     "static-bundled-workflow-plugin",
     "static-bundled-worktree-plugin",
     "static-bundled-xray-plugin",
