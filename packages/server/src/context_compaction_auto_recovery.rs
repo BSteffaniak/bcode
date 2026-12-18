@@ -213,6 +213,16 @@ async fn replace_provider_failure(
     .await
 }
 
+/// Why a retained operation is automatically superseded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Supersession {
+    /// Its frozen policy is incompatible with the selected operation.
+    PolicyChanged,
+    /// Its frozen prefix cannot reclaim what the current context needs; a fresh selection
+    /// covers more history.
+    StaleSelection,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn recover_policy_change(
     state: &ServerState,
@@ -223,8 +233,16 @@ pub(super) async fn recover_policy_change(
     first_kept_sequence: Option<u64>,
     progress: Option<CompactionProgressRequirement>,
     planning: CompactionPlanningPolicy,
+    reason: Supersession,
 ) -> Result<CompactionCompletion, CompactionError> {
-    let unavailable = || CompactionError::RecoveryRequired(CompactionRecoveryReason::PolicyChanged);
+    let fresh_selection = reason == Supersession::StaleSelection;
+    let unavailable = || {
+        CompactionError::RecoveryRequired(if fresh_selection {
+            CompactionRecoveryReason::StaleSelection
+        } else {
+            CompactionRecoveryReason::PolicyChanged
+        })
+    };
     if cancel.is_cancelled() {
         return Err(CompactionError::Cancelled);
     }
@@ -258,7 +276,7 @@ pub(super) async fn recover_policy_change(
             .map_or_else(unavailable, CompactionError::RecoveryBlocked)
     })?;
     let checkpoint = checkpoint::load_archived_checkpoint(state, &request).await?;
-    if !checkpoint.is_original_operation() && !checkpoint.needs_upgrade() {
+    if !fresh_selection && !checkpoint.is_original_operation() && !checkpoint.needs_upgrade() {
         return Err(unavailable());
     }
     // The existing compare-and-supersede transaction preserves original bytes and counters,
@@ -272,7 +290,7 @@ pub(super) async fn recover_policy_change(
         Some(planning),
         first_kept_sequence,
         progress,
-        false,
+        fresh_selection,
     ))
     .await
 }

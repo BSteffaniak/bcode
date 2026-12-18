@@ -1810,9 +1810,13 @@ fn validate_reattempt(
         "context compaction failed: {}",
         CompactionError::OperationBlocked
     );
+    let stale = format!(
+        "context compaction failed: {}",
+        CompactionError::RecoveryRequired(super::CompactionRecoveryReason::StaleSelection)
+    );
     if window.len() < 2
         || opened.turn_id != closed.turn_id
-        || (message != blocked && message != operation_message)
+        || (message != blocked && message != operation_message && message != stale)
     {
         return Err(invalid_checkpoint());
     }
@@ -2322,9 +2326,13 @@ fn validate_restart_rejection(
     let bounded_repair = checkpoint.synthesis_phase == SynthesisPhase::Accumulating
         && checkpoint.requests.get(checkpoint.next_chunk) == Some(&2)
         && message.contains(&rejection);
+    // Deterministic host rejections that dispatch nothing further: an operation whose protected
+    // records outgrew its bounded storage, or whose frozen prefix covers too little history.
     let incompatible = message
         .contains("invalid or incompatible compaction checkpoint; boundary unchanged")
-        || message.contains("compaction synthesis policy changed or is incompatible; explicit supersession required; boundary unchanged");
+        || message.contains("compaction synthesis policy changed or is incompatible; explicit supersession required; boundary unchanged")
+        || message.contains("compaction protected context cannot fit bounded summary storage; user records were not clipped; boundary unchanged")
+        || message.contains("retained compaction operation covers too little history for the current context; a fresh selection is required; boundary unchanged");
     let consolidation = message
         .contains("compaction consolidation outcome is unresolved; boundary unchanged")
         || message.contains("derived consolidation rejected:");

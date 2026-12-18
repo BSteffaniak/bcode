@@ -383,6 +383,9 @@ fn compaction_failure_for_daemon(
                     CompactionRecoveryReason::ConsolidationUnresolved => {
                         "retained consolidation outcome is unresolved; preserve it and prepare explicit bounded recovery"
                     }
+                    CompactionRecoveryReason::StaleSelection => {
+                        "retained compaction operation covers too little history for the current context; prepare explicit bounded recovery to supersede it with a fresh selection"
+                    }
                 };
                 failure("compaction_recovery_required", detail)
             }

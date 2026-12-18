@@ -332,6 +332,12 @@ pub enum CompactionRecoveryReason {
     /// A consolidation dispatch has no accepted outcome.
     #[error("compaction consolidation outcome is unresolved; boundary unchanged")]
     ConsolidationUnresolved,
+    /// The retained operation's frozen prefix cannot reclaim what the current context needs,
+    /// while a fresh selection covers more history.
+    #[error(
+        "retained compaction operation covers too little history for the current context; a fresh selection is required; boundary unchanged"
+    )]
+    StaleSelection,
 }
 
 /// Discover the retained operation and its terminal evidence without restoring execution.
@@ -681,6 +687,22 @@ mod net_progress_tests {
     }
 }
 
+/// Whether a fresh structural selection would compact beyond a retained operation's boundary.
+fn fresh_selection_advances(
+    history: &[bcode_session_models::SessionEvent],
+    tool_output_context_chars: usize,
+    planning_policy: CompactionPlanningPolicy,
+    retained_boundary: u64,
+) -> bool {
+    structural_compaction_plan_with_coverage(
+        history,
+        tool_output_context_chars,
+        planning_policy,
+        4096,
+    )
+    .is_ok_and(|fresh| fresh.compacted_through_sequence > retained_boundary)
+}
+
 pub fn compaction_plan_meets_progress_requirement(
     transcript: &CompactionTranscript,
     requirement: CompactionProgressRequirement,
@@ -809,12 +831,17 @@ async fn compact_session_context_with_policy(
                     Some(message),
                 )
                 .await;
-                if matches!(
-                    &result,
+                let recovery = match &result {
                     Err(CompactionError::RecoveryRequired(
-                        CompactionRecoveryReason::PolicyChanged
-                    ))
-                ) && RESTART_KEY.try_with(|_| ()).is_err()
+                        CompactionRecoveryReason::PolicyChanged,
+                    )) => Some(auto_recovery::Supersession::PolicyChanged),
+                    Err(CompactionError::RecoveryRequired(
+                        CompactionRecoveryReason::StaleSelection,
+                    )) => Some(auto_recovery::Supersession::StaleSelection),
+                    _ => None,
+                };
+                if let Some(recovery) = recovery
+                    && RESTART_KEY.try_with(|_| ()).is_err()
                 {
                     let recovered = Box::pin(auto_recovery::recover_policy_change(
                         state,
@@ -825,6 +852,7 @@ async fn compact_session_context_with_policy(
                         first_kept_sequence,
                         progress_requirement,
                         planning_policy,
+                        recovery,
                     ))
                     .await;
                     if let Err(error) = &recovered {
@@ -1012,6 +1040,18 @@ async fn compact_session_context_with_policy_execution(
     if let Some(requirement) = progress_requirement
         && !compaction_plan_meets_progress_requirement(&transcript, requirement)
     {
+        if local_checkpoint.is_some()
+            && fresh_selection_advances(
+                &transcript_history,
+                config.model.tool_output.context_chars,
+                planning_policy,
+                plan.compacted_through_sequence,
+            )
+        {
+            return Err(CompactionError::RecoveryRequired(
+                CompactionRecoveryReason::StaleSelection,
+            ));
+        }
         let message = format!(
             "plan would reclaim approximately {} tokens, below the required {} tokens or without advancing the prior boundary",
             transcript.estimated_reclaimable_tokens, requirement.minimum_reclaimable_tokens
