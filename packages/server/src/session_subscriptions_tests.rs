@@ -499,8 +499,12 @@ mod plugin_notifications {
             })
             .await
             .unwrap();
-        let (sequence, _) = snapshot_until(&mut watched, |_| true).await;
-        assert_eq!(sequence, 0);
+        // Deliveries are coalesced replacements, so the first one received may already be past
+        // delivery zero (the reopened provider going live in between). Freshness is the
+        // provider's: its stream was reopened under a new identity.
+        let (_, fresh) = snapshot_until(&mut watched, |_| true).await;
+        assert_eq!(fresh.providers.len(), 2);
+        assert_ne!(fresh.provider(NOTIFIER).unwrap().stream, applied.0);
         // The daemon's state owns the connection's writer; a crash releases both.
         drop(state);
         daemon.kill();
