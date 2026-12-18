@@ -1,10 +1,10 @@
 //! The review app's policy for the window controls every panel shares: the file panel, the
 //! review document, the threads panel, the guide panel and the review assistant.
 //!
-//! The controls themselves are BMUX `panel_window`: the title-row minimize, maximize and close
-//! controls with their narrow-width drop order, the minimized row and strip, maximize, double
-//! clicks on a title row, and the window commands. This module chooses what is the review
-//! app's own:
+//! The controls themselves are BMUX `panel_chrome`: the title-row minimize, maximize and close
+//! controls with their narrow-width drop order, and the minimized row and strip. Double clicks
+//! on a title row and the window commands are still BMUX `panel_window`'s. This module chooses
+//! what is the review app's own:
 //!
 //! * **Panels.** [`PanelKind`] names the panels and says which close: every panel but the
 //!   review document, which is what the review is (its close key is refused, and it minimizes
@@ -27,11 +27,11 @@
 
 use crate::theme::ReviewTheme;
 use bmux_tui::composition::Column;
-pub use bmux_tui_components::panel_window::{
-    DOUBLE_CLICK, PanelShape as Shape, TitleClicks, TitleTarget, WindowCommand as Command,
-    WindowControl as Control,
+pub use bmux_tui_components::panel_chrome::{
+    DOUBLE_CLICK, PanelShape as Shape, TitleTarget, WindowControl as Control,
 };
-use bmux_tui_components::panel_window::{WindowControls, WindowGlyphs, minimized_content};
+use bmux_tui_components::panel_chrome::{WindowControls, WindowGlyphs, minimized_content};
+pub use bmux_tui_components::panel_window::{TitleClicks, WindowCommand as Command};
 
 /// Cells of a panel's title the title-row controls leave it at least (the whole title when it
 /// is shorter).

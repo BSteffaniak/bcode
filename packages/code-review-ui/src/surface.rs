@@ -4469,7 +4469,7 @@ impl ReviewSurface {
 
     /// The controls of panel `id` as it is shown: on the focused panel and the panel under
     /// the pointer.
-    fn controls(&self, id: PanelId) -> bmux_tui_components::panel_window::WindowControls {
+    fn controls(&self, id: PanelId) -> bmux_tui_components::panel_chrome::WindowControls {
         crate::panel_controls::controls(panel_kind(id), self.panels.shape(id), &self.theme)
             .shown(self.focused_panel() == id || self.hovered_panel() == Some(id))
     }
@@ -4481,7 +4481,7 @@ impl ReviewSurface {
         review: &Review,
     ) -> (
         Pane<'static>,
-        bmux_tui_components::panel_window::WindowControls,
+        bmux_tui_components::panel_chrome::WindowControls,
     ) {
         match id {
             PanelId::Files => self.files_pane_chrome(review),
@@ -5350,7 +5350,7 @@ impl ReviewSurface {
         review: &Review,
     ) -> (
         Pane<'static>,
-        bmux_tui_components::panel_window::WindowControls,
+        bmux_tui_components::panel_chrome::WindowControls,
     ) {
         let files = &review.files;
         let count = if files.filter().is_empty() {
@@ -5367,7 +5367,7 @@ impl ReviewSurface {
         review: &Review,
     ) -> (
         Pane<'static>,
-        bmux_tui_components::panel_window::WindowControls,
+        bmux_tui_components::panel_chrome::WindowControls,
     ) {
         let files = review.files.file_count();
         let status = format!("{files} file{}", if files == 1 { "" } else { "s" });
@@ -5384,7 +5384,7 @@ impl ReviewSurface {
         review: &Review,
     ) -> (
         Pane<'static>,
-        bmux_tui_components::panel_window::WindowControls,
+        bmux_tui_components::panel_chrome::WindowControls,
     ) {
         let count = review.threads.borrow().keys.len();
         self.chrome(
@@ -5399,7 +5399,7 @@ impl ReviewSurface {
         &self,
     ) -> (
         Pane<'static>,
-        bmux_tui_components::panel_window::WindowControls,
+        bmux_tui_components::panel_chrome::WindowControls,
     ) {
         let (title, status) = self.guide_titles();
         self.chrome(PanelId::Guide, &title, &status, self.focus == Focus::Guide)
@@ -5415,7 +5415,7 @@ impl ReviewSurface {
         focused: bool,
     ) -> (
         Pane<'static>,
-        bmux_tui_components::panel_window::WindowControls,
+        bmux_tui_components::panel_chrome::WindowControls,
     ) {
         let theme = &self.theme;
         let pane = Pane::new()

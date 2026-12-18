@@ -4350,7 +4350,7 @@ impl Assistant {
         &self,
         dock: Dock,
         theme: &ReviewTheme,
-    ) -> bmux_tui_components::panel_window::WindowControls {
+    ) -> bmux_tui_components::panel_chrome::WindowControls {
         crate::panel_controls::controls(
             crate::panel_controls::PanelKind::Assistant,
             self.shape_in(dock),
