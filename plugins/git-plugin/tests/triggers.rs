@@ -1,4 +1,4 @@
-//! The git plugin's workflow triggers, through `bcode.workflow-trigger/v1` and the engine.
+//! The git plugin's workflow triggers, through `workflow-trigger/v1` and the engine.
 
 use std::path::Path;
 use std::process::Command;
@@ -12,8 +12,7 @@ use bcode_plugin_sdk::{
     ServiceCancellation, ServiceEventEmitter, ServiceRequest, TransientProgressLimits,
 };
 use bcode_workflow::models::contract::{
-    OP_DESCRIBE, OP_POLL_TRIGGER, TRIGGER_INTERFACE_ID, TriggerKindsDescription,
-    TriggerPollRequest, TriggerPollResponse,
+    TriggerKindsDescription, TriggerPollRequest, TriggerPollResponse, trigger,
 };
 use bcode_workflow::models::{TriggerBinding, Workflow};
 use bcode_workflow::plugin::{ContributionOptions, PluginCall, PluginCallError, PluginServices};
@@ -59,23 +58,46 @@ fn commit(dir: &Path, message: &str) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
-fn call(plugin: &GitPlugin, operation: &str, payload: &impl serde::Serialize) -> Value {
-    let response = plugin.invoke_service_concurrent(NativeServiceContext {
+const TRIGGER_INTERFACE_ID: &str = trigger::INTERFACE_ID_STR;
+
+/// Call `operation` with its JSON parameters, bridged to the contract's checked frames as the
+/// daemon does.
+fn call(plugin: &GitPlugin, operation: &str, params: Value) -> Value {
+    let call = PluginCall {
         plugin_id: PLUGIN_ID.into(),
-        request: ServiceRequest {
-            interface_id: TRIGGER_INTERFACE_ID.into(),
-            operation: operation.into(),
-            payload: serde_json::to_vec(payload).expect("encode"),
-        },
-        config: PluginConfigContext::default(),
-        events: ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::default(),
-        transient_progress_limits: TransientProgressLimits::default(),
+        interface_id: TRIGGER_INTERFACE_ID.into(),
+        operation: operation.into(),
+        payload: params,
+        timeout: std::time::Duration::from_secs(60),
+    };
+    let answer = bcode_workflow::testing::bridge_contract_call(&call, |payload| {
+        let response = plugin.invoke_service_concurrent(NativeServiceContext {
+            plugin_id: PLUGIN_ID.into(),
+            request: ServiceRequest {
+                interface_id: TRIGGER_INTERFACE_ID.into(),
+                operation: operation.into(),
+                payload,
+            },
+            config: PluginConfigContext::default(),
+            events: ServiceEventEmitter::default(),
+            cancellation: ServiceCancellation::default(),
+            bridge: ServiceBridge::default(),
+            transient_progress_limits: TransientProgressLimits::default(),
+        });
+        match response.error {
+            None => Ok(response.payload),
+            Some(error) => Err(PluginCallError::Service {
+                code: error.code,
+                message: error.message,
+            }),
+        }
     });
-    match response.error {
-        Some(error) => json!({ "error": error.code, "message": error.message }),
-        None => response.payload_json().expect("decode"),
+    match answer {
+        Ok(value) => value,
+        Err(PluginCallError::Service { code, message }) => {
+            json!({ "error": code, "message": message })
+        }
+        Err(error) => panic!("{error}"),
     }
 }
 
@@ -93,11 +115,12 @@ fn poll(
         wait_ms: 0,
         max_events: 64,
     };
-    serde_json::from_value(call(plugin, OP_POLL_TRIGGER, &request)).expect("poll response")
+    serde_json::from_value(call(plugin, "poll", json!({ "request": request })))
+        .expect("poll response")
 }
 
 fn manifest_provides_triggers() -> bool {
-    include_str!("../bcode-plugin.toml").contains("interface_id = \"bcode.workflow-trigger/v1\"")
+    include_str!("../bcode-plugin.toml").contains("interface_id = \"workflow-trigger/v1\"")
 }
 
 #[test]
@@ -105,7 +128,7 @@ fn the_plugin_describes_its_kinds_and_reports_commits_from_a_cursor() {
     assert!(manifest_provides_triggers());
     let plugin = GitPlugin::default();
     let described: TriggerKindsDescription =
-        serde_json::from_value(call(&plugin, OP_DESCRIBE, &json!({}))).expect("describe");
+        serde_json::from_value(call(&plugin, "describe", Value::Null)).expect("describe");
     let kinds: Vec<&str> = described
         .kinds
         .iter()
@@ -140,8 +163,8 @@ fn the_plugin_describes_its_kinds_and_reports_commits_from_a_cursor() {
 
     let relative = call(
         &plugin,
-        OP_POLL_TRIGGER,
-        &json!({"kind": "git.commit", "binding": "w#b", "config": {"repo": "x", "branch": "main"}}),
+        "poll",
+        json!({"request": {"kind": "git.commit", "binding": "w#b", "config": {"repo": "x", "branch": "main"}}}),
     );
     assert_eq!(relative["error"], "invalid_config");
 }
@@ -222,7 +245,7 @@ impl PluginServices for Host {
         let plugin = Arc::clone(&self.0);
         let response = tokio::task::spawn_blocking(move || {
             let operation = call.operation.clone();
-            self::call(&plugin, &operation, &call.payload)
+            self::call(&plugin, &operation, call.payload)
         })
         .await
         .map_err(|error| PluginCallError::Transport(error.to_string()))?;

@@ -152,7 +152,7 @@ fn providers_are_the_listed_plugins_in_plugin_id_order() {
         vec!["alpha.steps".to_owned(), "zeta.steps".to_owned()]
     );
     assert_eq!(
-        services.providers("bcode.workflow-trigger/v1"),
+        services.providers("workflow-trigger/v1"),
         Vec::<String>::new()
     );
     assert_eq!(

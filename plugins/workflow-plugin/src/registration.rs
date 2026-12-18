@@ -4,7 +4,7 @@
 //! [`base_registry`] (the engine's control-flow kinds plus the `agent` step) and
 //! [`base_triggers`] (`manual`, `cron` and `signal`), and hands the rest to
 //! [`bcode_workflow::collect_contributions`]: step and trigger kinds served by enabled plugins
-//! through `workflow-step/v1` and `bcode.workflow-trigger/v1` (`shell.exec` among them,
+//! through `workflow-step/v1` and `workflow-trigger/v1` (`shell.exec` among them,
 //! from the shell plugin), and the linked script runtimes, each running only while its plugin
 //! is enabled.
 

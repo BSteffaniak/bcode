@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bcode_workflow_models::contract::{
-    HANDLE_UNKNOWN_CODE, OP_DESCRIBE, OP_POLL_TRIGGER, RUNTIME_INTERFACE_ID, RuntimeDescription,
-    StepAbortRequest, StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
-    TRIGGER_INTERFACE_ID, TriggerKindDescriptor, TriggerKindsDescription, TriggerPollRequest,
-    TriggerPollResponse, step,
+    HANDLE_UNKNOWN_CODE, OP_DESCRIBE, RUNTIME_INTERFACE_ID, RuntimeDescription, StepAbortRequest,
+    StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
+    TriggerKindDescriptor, TriggerKindsDescription, TriggerPollRequest, TriggerPollResponse, step,
+    trigger,
 };
 use bcode_workflow_models::{
-    Diagnostic, EffectClass, PluginStep, Schema, ScriptStep, Step, StepKind, Submission, TaskId,
+    Diagnostic, EffectClass, PluginStep, ScriptStep, Step, StepKind, Submission, TaskId,
     TaskOutcome, Timestamp, TriggerBinding, TriggerEvent, Workflow,
 };
 use serde_json::{Value, json};
@@ -83,11 +83,12 @@ impl PluginServices for FakeServices {
         }
         // The daemon's bridge hands a generated contract's provider the operation's
         // parameters; the fake handlers read the one parameter they take.
-        let payload = if call.interface_id == STEP_INTERFACE_ID {
-            call.payload.get("request").cloned().unwrap_or(Value::Null)
-        } else {
-            call.payload.clone()
-        };
+        let payload =
+            if [STEP_INTERFACE_ID, TRIGGER_INTERFACE_ID].contains(&call.interface_id.as_str()) {
+                call.payload.get("request").cloned().unwrap_or(Value::Null)
+            } else {
+                call.payload.clone()
+            };
         let wire = serde_json::to_string(&payload).unwrap();
         let handler = &self.handlers[&call.plugin_id];
         let operation = format!("{}:{}", call.interface_id, call.operation);
@@ -97,6 +98,7 @@ impl PluginServices for FakeServices {
 }
 
 const STEP_INTERFACE_ID: &str = step::INTERFACE_ID_STR;
+const TRIGGER_INTERFACE_ID: &str = trigger::INTERFACE_ID_STR;
 
 fn step_op(op: &str) -> String {
     format!("{STEP_INTERFACE_ID}:{op}")
@@ -410,7 +412,7 @@ struct Feed {
 }
 
 fn feed_plugin(feed: &Feed, operation: &str, payload: Value) -> Value {
-    if operation == trigger_op(OP_DESCRIBE) {
+    if operation == trigger_op("describe") {
         return serde_json::to_value(TriggerKindsDescription {
             contract_version: 1,
             kinds: vec![
@@ -418,11 +420,11 @@ fn feed_plugin(feed: &Feed, operation: &str, payload: Value) -> Value {
                     kind: "feed".into(),
                     version: 1,
                     description: None,
-                    config: Some(Schema(json!({
+                    config: Some(json!({
                         "type": "object",
                         "properties": {"topic": {"type": "string"}},
                         "required": ["topic"]
-                    }))),
+                    })),
                 },
                 TriggerKindDescriptor {
                     kind: "cron".into(),
@@ -434,7 +436,7 @@ fn feed_plugin(feed: &Feed, operation: &str, payload: Value) -> Value {
         })
         .unwrap();
     }
-    assert_eq!(operation, trigger_op(OP_POLL_TRIGGER));
+    assert_eq!(operation, trigger_op("poll"));
     let request: TriggerPollRequest = serde_json::from_value(payload).unwrap();
     feed.polls.lock().unwrap().push(request.clone());
     let events = feed.events.lock().unwrap().clone();

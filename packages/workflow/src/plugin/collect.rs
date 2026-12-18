@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bcode_workflow_models::contract::{
     CONTRACT_VERSION, OP_DESCRIBE, RUNTIME_INTERFACE_ID, RuntimeDescription, TEMPLATE_INTERFACE_ID,
-    TRIGGER_INTERFACE_ID, TemplatesDescription, TriggerKindsDescription, step,
+    TemplatesDescription, step, trigger,
 };
 use bcode_workflow_models::{Diagnostic, Template, TemplateSource};
 use serde_json::json;
@@ -251,19 +251,26 @@ async fn collect_triggers(
     options: ContributionOptions,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    for plugin in services.providers(TRIGGER_INTERFACE_ID) {
-        let description: TriggerKindsDescription =
-            match describe(services, &plugin, TRIGGER_INTERFACE_ID, options).await {
-                Ok(description) => description,
-                Err(error) => {
-                    diagnostics.push(unavailable(&plugin, TRIGGER_INTERFACE_ID, &error));
-                    continue;
-                }
-            };
+    let interface = trigger::INTERFACE_ID_STR;
+    for plugin in services.providers(interface) {
+        let description = match call_endpoint::<trigger::client::DescribeEndpoint>(
+            services,
+            &plugin,
+            &(),
+            options.describe_timeout,
+        )
+        .await
+        {
+            Ok(description) => description,
+            Err(error) => {
+                diagnostics.push(unavailable(&plugin, interface, &error));
+                continue;
+            }
+        };
         if description.contract_version != CONTRACT_VERSION {
             diagnostics.push(wrong_version(
                 &plugin,
-                TRIGGER_INTERFACE_ID,
+                interface,
                 description.contract_version,
             ));
             continue;

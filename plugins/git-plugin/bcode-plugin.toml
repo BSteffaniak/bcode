@@ -18,7 +18,7 @@ name         = "Git Hook Disclosure"
 # detection, so the plugin serves calls concurrently.
 [[services]]
 description  = "Workflow triggers on ref moves, new commits and file changes"
-interface_id = "bcode.workflow-trigger/v1"
+interface_id = "workflow-trigger/v1"
 name         = "Git Workflow Triggers"
 
 [[visual_adapters]]

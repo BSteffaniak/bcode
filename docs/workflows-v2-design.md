@@ -527,7 +527,7 @@ Built-in step kinds form a small set. Everything else is contributed by plugins.
 
 ### 2.5 Triggers
 
-A trigger is a plugin-contributed kind behind `bcode.workflow-trigger/v1`. A binding is
+A trigger is a plugin-contributed kind behind `workflow-trigger/v1`. A binding is
 `(trigger kind, config, target workflow, input mapping)`, declared in the definition or in config.
 
 * The daemon hosts active bindings. Each binding has a durable **cursor** whose identity is the
@@ -719,7 +719,7 @@ contributing plugins depend on the models crate only.
 | Contract | Crosses the boundary as | Engine side |
 |---|---|---|
 | `workflow-step/v1` | Typed service calls: `describe`, then one `run` call per task phase, carrying the run's working directory. A long effect answers `pending` with a handle; the engine commits it, sleeps durably and resumes with it. `abort` tells the plugin an aborted task's work should stop. | `PluginStepKind` implements `TaskKind` and forwards each phase; it checks declared schemas and applies the declared effect class (memo before a reconcilable call, an open effect around an unsafe one, and for a handle the plugin lost, a restart or `interrupted`). |
-| `bcode.workflow-trigger/v1` | Typed service calls: `describe`, then repeated `poll` calls carrying the binding's cursor. The plugin keeps nothing durable and may wait, bounded, for a change before answering. | `PluginTriggerKind` implements `TriggerKind`; every returned event goes through the sink, which admits the run and advances the cursor in one commit. |
+| `workflow-trigger/v1` | Typed service calls: `describe`, then repeated `poll` calls carrying the binding's cursor. The plugin keeps nothing durable and may wait, bounded, for a change before answering. | `PluginTriggerKind` implements `TriggerKind`; every returned event goes through the sink, which admits the run and advances the cursor in one commit. |
 | `bcode.workflow-runtime/v1` | A typed `describe` call only. A script calls back into the engine on every `wf.*` call, which a request/response boundary cannot carry, so the runtime is linked into the host process (as the bundle's TUI registries are) and runs while its plugin is enabled. | `LinkedRuntime` entries from the workflow plugin's build (`registration::linked_runtimes`, one cargo feature per runtime, selected by the bundle when it bundles the runtime's plugin); a linked runtime whose plugin is disabled is replaced by a `DisabledRuntime` that reports `runtime_disabled`. |
 | `bcode.workflow-template/v1` | A typed `describe` call returning each template's source text and format. | `collect_contributions` parses each source like a definition file and returns the templates, which the host passes to discovery; a source that does not parse is skipped with a diagnostic. |
 

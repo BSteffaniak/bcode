@@ -58,7 +58,7 @@ pub use commit::{
     Commit, CommitAuthor, CommitRecord, DocumentRecord, DocumentScope, OutputRecord, OutputRef,
     PlanDocument, PlanEdit, PlanOp, SignalDelivery, SignalRecord, SignalState, TriggerCursor,
 };
-pub use contract::{EffectClass, FailureClass};
+pub use contract::{EffectClass, FailureClass, TriggerEvent};
 pub use definition::{
     AgentContext, AgentResponse, AgentStep, Block, Body, CallStep, Exhaustion, Expr, LoopStep,
     MapStep, PartitionMapping, PluginStep, RESERVED_STEP_KEY_CHARACTERS, Schema, ScriptStep,
@@ -84,8 +84,8 @@ pub use task::{
     JoinPolicy, RetryPolicy, TaskError, TaskOutcome, TaskRecord, TaskState, TaskStatus, WakeReason,
 };
 pub use trigger::{
-    BINDING_SEPARATOR, BindingId, ConfiguredBinding, TriggerEvent, TriggerEventOutcome,
-    TriggerEventSummary, TriggerHealth, TriggerStatus, WebhookDelivery,
+    BINDING_SEPARATOR, BindingId, ConfiguredBinding, TriggerEventOutcome, TriggerEventSummary,
+    TriggerHealth, TriggerStatus, WebhookDelivery,
 };
 
 #[cfg(test)]

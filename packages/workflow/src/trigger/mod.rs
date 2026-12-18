@@ -1,4 +1,4 @@
-//! Triggers: the `bcode.workflow-trigger/v1` contract, its registry and the built-in kinds.
+//! Triggers: the `workflow-trigger/v1` contract, its registry and the built-in kinds.
 //!
 //! A [`TriggerKind`] turns a binding's configuration into a running [`TriggerHandle`] that
 //! produces [`TriggerEvent`]s through a [`TriggerSink`]. Every event becomes a submission of
@@ -61,9 +61,6 @@ pub use self::validate::{
 pub use bcode_workflow_models::TriggerEvent;
 
 use crate::error::EngineError;
-
-/// The contract name trigger kinds implement.
-pub const TRIGGER_CONTRACT: &str = bcode_workflow_models::contract::TRIGGER_INTERFACE_ID;
 
 /// The contract version trigger kinds implement.
 pub const TRIGGER_CONTRACT_VERSION: u32 = bcode_workflow_models::contract::CONTRACT_VERSION;
@@ -128,7 +125,7 @@ pub struct WebhookPolicy {
     pub require_verified_token: bool,
 }
 
-/// A kind of trigger, implementing `bcode.workflow-trigger/v1`.
+/// A kind of trigger, implementing `workflow-trigger/v1`.
 ///
 /// Kinds are stateless factories: all durable state is the binding's cursor, handed to
 /// [`start`](Self::start) and advanced through the sink. A kind must produce the same event

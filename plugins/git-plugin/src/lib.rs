@@ -15,7 +15,7 @@ use bcode_tool::{
     ToolArtifact, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse,
     ToolInvocationResult, ToolList,
 };
-use bcode_workflow_models::contract::TRIGGER_INTERFACE_ID;
+use bcode_workflow_models::contract::trigger;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -37,7 +37,7 @@ impl GitPlugin {
     fn respond(&self, context: &NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
             _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(context),
-            TRIGGER_INTERFACE_ID => triggers::invoke(&self.watchers, context),
+            trigger::INTERFACE_ID_STR => triggers::invoke(&self.watchers, context),
             bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => hook_disclosure::invoke(context),
             _ => ServiceResponse::error(
                 "unsupported_interface",
@@ -618,7 +618,12 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 bcode_plugin_sdk::define_plugin!(concurrent GitPlugin, include_str!("../bcode-plugin.toml"));
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            trigger::INTERFACE_ID,
+            trigger::SERVICE_CONTRACT,
+            bcode_workflow_models::bpdl::SERVICE_PACKAGES,
+        ));
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(git_tui_registry),

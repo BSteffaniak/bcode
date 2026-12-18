@@ -12,7 +12,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Diagnostic, IdempotencyKey, Lease, OwnerId, RunId, Timestamp, TriggerBinding};
+use crate::{
+    Diagnostic, IdempotencyKey, Lease, OwnerId, RunId, Timestamp, TriggerBinding, TriggerEvent,
+};
 
 /// The separator between a binding's workflow and its name in a [`BindingId`].
 pub const BINDING_SEPARATOR: char = '#';
@@ -83,19 +85,6 @@ pub struct ConfiguredBinding {
     /// The binding. Its name must not collide with the workflow's own bindings.
     #[serde(flatten)]
     pub binding: TriggerBinding,
-}
-
-/// One event a trigger produced.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerEvent {
-    /// Stable identity of the event within its binding. Producing the same event again, after a
-    /// crash or from another daemon, must yield the same identity.
-    pub event_id: String,
-    /// The binding's cursor once this event is admitted.
-    pub cursor_after: Value,
-    /// What happened. Input mappings read it as `event`.
-    #[serde(default)]
-    pub payload: Value,
 }
 
 impl TriggerEvent {

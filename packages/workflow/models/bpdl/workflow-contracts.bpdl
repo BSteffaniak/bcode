@@ -8,6 +8,7 @@
 plugin bcode.workflow_contracts version 1;
 
 capability WORKFLOW_STEP = bcode.workflow.step;
+capability WORKFLOW_TRIGGER = bcode.workflow.trigger;
 
 /// Plugin step kinds, run as `<namespace>.<op>` tasks.
 @capability(WORKFLOW_STEP)
@@ -164,4 +165,87 @@ interface workflow-step {
     /// as aborted whatever the answer: a plugin that cannot find the work
     /// answers success.
     command abort(request: step-abort-request) -> unit;
+}
+
+
+/// Plugin trigger kinds. The plugin holds no durable state: the engine owns
+/// each binding's cursor and advances it atomically with each admitted run.
+@capability(WORKFLOW_TRIGGER)
+@interface-version(1)
+interface workflow-trigger {
+    /// One event a trigger produced.
+    record trigger-event {
+        /// Stable identity of the event within its binding. Producing the same
+        /// event again, after a crash or from another daemon, must yield the
+        /// same identity.
+        event_id: string,
+        /// The binding's cursor once this event is admitted.
+        cursor_after: json,
+        /// What happened. Input mappings read it as `event`.
+        @default payload: json,
+    }
+
+    /// One plugin trigger kind.
+    record trigger-kind-descriptor {
+        /// The identifier bindings name, such as `git.commit`.
+        kind: string,
+        /// The kind's own version, for diagnostics.
+        @default(1) version: u32,
+        /// What produces events, for catalogs and authoring.
+        description: string?,
+        /// JSON Schema a binding's `config` must match. A binding without
+        /// `config` is checked as an empty object. Absent accepts any object.
+        config: json?,
+    }
+
+    /// The trigger kinds a plugin contributes.
+    record trigger-kinds-description {
+        /// The contract version the plugin implements; `CONTRACT_VERSION`.
+        @default(1) contract_version: u32,
+        /// The kinds.
+        @default kinds: list<trigger-kind-descriptor>,
+    }
+
+    /// Ask a trigger for the events after `cursor`.
+    record trigger-poll-request {
+        /// The trigger kind.
+        kind: string,
+        /// The binding's identity, `<workflow>#<binding>`. Stable across
+        /// restarts and daemons.
+        binding: string,
+        /// The binding's configuration.
+        @default config: json,
+        /// The binding's durable cursor: the `cursor_after` of the last
+        /// admitted event or the last response `cursor`. Absent on the
+        /// binding's first poll.
+        cursor: json?,
+        /// How long the plugin may wait for an event before answering with
+        /// none.
+        @default wait_ms: u64,
+        /// Most events to return.
+        @default(64) max_events: u32,
+    }
+
+    /// The events after a cursor.
+    ///
+    /// Events are admitted in order, each atomically with its `cursor_after`.
+    /// An event must have the same `event_id` however often it is produced, so
+    /// an event produced again after a crash finds its existing run.
+    record trigger-poll-response {
+        /// New events, oldest first.
+        @default events: list<trigger-event>,
+        /// A cursor to store without admitting anything, applied after
+        /// `events`, such as the starting position on a binding's first poll.
+        @default cursor: json?,
+        /// Wait this long before polling again; immediately when absent.
+        @default retry_after_ms: u64?,
+        /// The trigger will produce nothing more.
+        @default finished: bool,
+    }
+
+    /// What the plugin contributes.
+    command describe() -> trigger-kinds-description;
+    /// The events after a cursor. A configuration the trigger cannot use is
+    /// the service error `invalid_config`.
+    command poll(request: trigger-poll-request) -> trigger-poll-response;
 }

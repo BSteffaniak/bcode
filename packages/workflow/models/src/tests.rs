@@ -353,7 +353,7 @@ fn plugin_contracts_round_trip_and_tolerate_unknown_fields() {
             kind: "git.commit".into(),
             version: 1,
             description: None,
-            config: Some(Schema(json!({"type": "object"}))),
+            config: Some(json!({"type": "object"})),
         }],
     };
     assert_eq!(round_trip(&triggers), triggers);

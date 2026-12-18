@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bcode_workflow_models::contract::trigger::client::{PollEndpoint, PollRequest};
 use bcode_workflow_models::contract::{
-    INVALID_CONFIG_CODE, OP_POLL_TRIGGER, TRIGGER_INTERFACE_ID, TriggerKindDescriptor,
-    TriggerPollRequest, TriggerPollResponse,
+    INVALID_CONFIG_CODE, TriggerKindDescriptor, TriggerPollRequest, TriggerPollResponse, trigger,
 };
 use serde_json::{Value, json};
 
-use super::{PluginCallError, PluginServices, call_typed};
+use super::{PluginCallError, PluginServices, call_endpoint};
 use crate::trigger::{
     BoundTrigger, StopSignal, TriggerError, TriggerHandle, TriggerKind, TriggerSink,
     effective_config,
@@ -20,9 +20,9 @@ use crate::trigger::{
 /// Extra time a poll call may take beyond the wait it grants the plugin.
 const CALL_SLACK: Duration = Duration::from_secs(10);
 
-/// A trigger kind contributed by a plugin through `bcode.workflow-trigger/v1`.
+/// A trigger kind contributed by a plugin through `workflow-trigger/v1`.
 ///
-/// A running binding loops on [`OP_POLL_TRIGGER`] calls: each passes the binding's durable
+/// A running binding loops on `poll` calls: each passes the binding's durable
 /// cursor and lets the plugin wait up to the configured poll wait for something to happen.
 /// Every returned event goes through [`TriggerSink::emit`], which admits its run and moves the
 /// cursor to the event's `cursor_after` in one storage transaction, and the loop continues from
@@ -81,16 +81,12 @@ struct Poller {
 impl Poller {
     async fn poll(&self) -> Result<TriggerPollResponse, TriggerError> {
         let timeout = Duration::from_millis(self.request.wait_ms).saturating_add(CALL_SLACK);
-        call_typed(
-            &self.services,
-            &self.plugin_id,
-            TRIGGER_INTERFACE_ID,
-            OP_POLL_TRIGGER,
-            &self.request,
-            timeout,
-        )
-        .await
-        .map_err(trigger_failure)
+        let request = PollRequest {
+            request: self.request.clone(),
+        };
+        call_endpoint::<PollEndpoint>(&self.services, &self.plugin_id, &request, timeout)
+            .await
+            .map_err(trigger_failure)
     }
 
     async fn run(mut self, mut stop: StopSignal) -> Result<(), TriggerError> {
@@ -140,7 +136,7 @@ impl TriggerKind for PluginTriggerKind {
         self.descriptor
             .config
             .as_ref()
-            .map_or_else(|| json!({"type": "object"}), |schema| schema.0.clone())
+            .map_or_else(|| json!({"type": "object"}), Clone::clone)
     }
 
     async fn start(
@@ -151,7 +147,7 @@ impl TriggerKind for PluginTriggerKind {
     ) -> Result<TriggerHandle, TriggerError> {
         if !self
             .services
-            .providers(TRIGGER_INTERFACE_ID)
+            .providers(trigger::INTERFACE_ID_STR)
             .contains(&self.plugin_id)
         {
             return Err(TriggerError::Failed(format!(

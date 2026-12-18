@@ -1,5 +1,5 @@
 //! Workflow trigger kinds: `git.ref`, `git.commit` and `fs.change`, through
-//! `bcode.workflow-trigger/v1`.
+//! `workflow-trigger/v1`.
 //!
 //! The plugin keeps nothing durable. Every poll reads the repository's current state, compares
 //! it with the binding's cursor (which the engine stores and advances atomically with each
@@ -20,10 +20,10 @@ use std::time::Duration;
 
 use bcode_git::{CommandLog, Repository};
 use bcode_plugin_sdk::prelude::*;
-use bcode_workflow_models::Schema;
+use bcode_workflow_models::contract::trigger::client::{DescribeEndpoint, PollEndpoint};
 use bcode_workflow_models::contract::{
-    CONTRACT_VERSION, INVALID_CONFIG_CODE, OP_DESCRIBE, OP_POLL_TRIGGER, TriggerKindDescriptor,
-    TriggerKindsDescription, TriggerPollRequest, TriggerPollResponse,
+    CONTRACT_VERSION, INVALID_CONFIG_CODE, TriggerKindDescriptor, TriggerKindsDescription,
+    TriggerPollRequest, TriggerPollResponse, TypedServiceEndpoint as _,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -74,7 +74,7 @@ fn describe() -> TriggerKindsDescription {
                      updating a remote-tracking ref, a new tag"
                         .into(),
                 ),
-                config: Some(Schema(json!({
+                config: Some(json!({
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["repo"],
@@ -88,13 +88,13 @@ fn describe() -> TriggerKindsDescription {
                                             refs/remotes/origin/*; default refs/heads/*"
                         }
                     }
-                }))),
+                })),
             },
             TriggerKindDescriptor {
                 kind: commits::KIND.into(),
                 version: 1,
                 description: Some("A new commit reached a branch; one event per commit".into()),
-                config: Some(Schema(json!({
+                config: Some(json!({
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["repo", "branch"],
@@ -111,7 +111,7 @@ fn describe() -> TriggerKindsDescription {
                             "description": "Only commits on the branch's first-parent line"
                         }
                     }
-                }))),
+                })),
             },
             TriggerKindDescriptor {
                 kind: files::KIND.into(),
@@ -121,7 +121,7 @@ fn describe() -> TriggerKindsDescription {
                      event per batch of changes"
                         .into(),
                 ),
-                config: Some(Schema(json!({
+                config: Some(json!({
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["repo", "paths"],
@@ -135,7 +135,7 @@ fn describe() -> TriggerKindsDescription {
                                             src/**/*.rs; ignored files never match"
                         }
                     }
-                }))),
+                })),
             },
         ],
     }
@@ -205,27 +205,32 @@ const fn is_quiet(response: &TriggerPollResponse) -> bool {
     response.events.is_empty() && response.cursor.is_none()
 }
 
-/// Answer a `bcode.workflow-trigger/v1` request.
+/// Answer a `workflow-trigger/v1` call: its checked request frame in, its checked response
+/// frame (or a service error) out.
 pub fn invoke(watchers: &Watchers, context: &NativeServiceContext) -> ServiceResponse {
-    let result = match context.request.operation.as_str() {
-        OP_DESCRIBE => ServiceResponse::json(&describe()),
-        OP_POLL_TRIGGER => match context.request.payload_json::<TriggerPollRequest>() {
-            Ok(request) => match poll(watchers, &request) {
-                Ok(response) => ServiceResponse::json(&response),
-                Err(error) => return error.into_response(),
+    let request = &context.request;
+    if request.operation == DescribeEndpoint::OPERATION.as_str() {
+        bcode_plugin_sdk::decode_endpoint_request::<DescribeEndpoint>(request)
+            .map_or_else(std::convert::identity, |()| {
+                bcode_plugin_sdk::endpoint_response::<DescribeEndpoint>(&describe())
+            })
+    } else if request.operation == PollEndpoint::OPERATION.as_str() {
+        match bcode_plugin_sdk::decode_endpoint_request::<PollEndpoint>(request) {
+            Ok(call) => match poll(watchers, &call.request) {
+                Ok(response) => bcode_plugin_sdk::endpoint_response::<PollEndpoint>(&response),
+                Err(error) => error.into_response(),
             },
-            Err(error) => {
-                return ServiceResponse::error("invalid_request", error.to_string());
-            }
-        },
-        other => {
-            return ServiceResponse::error(
-                "unsupported_operation",
-                format!("the git workflow triggers do not support {other}"),
-            );
+            Err(refused) => refused,
         }
-    };
-    result.unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
+    } else {
+        ServiceResponse::error(
+            "unsupported_operation",
+            format!(
+                "the git workflow triggers do not support {}",
+                request.operation
+            ),
+        )
+    }
 }
 
 /// Globs matching whole paths, where `*` stops at `/` and `**` crosses it.

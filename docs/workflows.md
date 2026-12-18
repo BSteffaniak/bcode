@@ -1238,19 +1238,19 @@ Plugins add step kinds, trigger kinds, script runtimes and templates through fou
 service interfaces. Like every plugin service, a contribution is declared in the plugin's manifest, so
 only enabled plugins contribute. The request and response types live in
 `bcode_workflow_models::contract`; a plugin depends on that models crate, not on the engine.
-`workflow-step/v1` is declared in BPDL
-(`packages/workflow/models/bpdl/workflow-contracts.bpdl`): its provider answers the generated
+`workflow-step/v1` and `workflow-trigger/v1` are declared in BPDL
+(`packages/workflow/models/bpdl/workflow-contracts.bpdl`): a provider answers the generated
 client's checked frames (`bcode_plugin_sdk::decode_endpoint_request` and `endpoint_response`
-over `contract::step::client`) and declares the contract in its product registrations, and the
-daemon bridges the engine's JSON calls to those frames. The other interfaces answer typed JSON
-requests. The workflow host asks each enabled provider to `describe` its contributions when
+over `contract::step::client` or `contract::trigger::client`) and declares the contract in its
+product registrations, and the daemon bridges the engine's JSON calls to those frames. The
+other interfaces answer typed JSON requests. The workflow host asks each enabled provider to `describe` its contributions when
 the engine starts, and a provider whose `describe` fails contributes nothing and leaves a
 warning.
 
 | Interface | Contributes | Operations |
 |---|---|---|
 | `workflow-step/v1` | `<namespace>.<op>` step kinds | `describe` → `StepKindsDescription`; `run` (`StepRunRequest` → `StepRunResponse`); `abort` (`StepAbortRequest`) |
-| `bcode.workflow-trigger/v1` | trigger kinds | `describe` → `TriggerKindsDescription`; `poll` (`TriggerPollRequest` → `TriggerPollResponse`) |
+| `workflow-trigger/v1` | trigger kinds | `describe` → `TriggerKindsDescription`; `poll` (`TriggerPollRequest` → `TriggerPollResponse`) |
 | `bcode.workflow-runtime/v1` | a script runtime | `describe` → `RuntimeDescription` |
 | `bcode.workflow-template/v1` | templates | `describe` → `TemplatesDescription` |
 
