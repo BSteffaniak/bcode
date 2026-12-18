@@ -192,8 +192,8 @@ async fn explicit_request_identity_reaches_provider_and_exhaustion_prevents_star
     );
     let requests = probe.requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].request.session_id, session_id);
-    assert_eq!(requests[1].request.session_id, session_id);
+    assert_eq!(SessionId::from(requests[0].request.session_id), session_id);
+    assert_eq!(SessionId::from(requests[1].request.session_id), session_id);
     assert_eq!(requests[0].request.turn_id, "fixture-0");
     assert_eq!(requests[1].request.turn_id, "fixture-1");
 }

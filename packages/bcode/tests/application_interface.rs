@@ -189,7 +189,10 @@ async fn verify_canonical_changes<A>(
         .unwrap();
     assert_eq!(page.session_id, session_id);
     assert!(!page.has_more);
-    assert!(page.compatibility_issues.is_empty());
+    assert_eq!(
+        page.compatibility_issues,
+        [] as [bcode_session_models::SessionEventCompatibilityIssue; 0]
+    );
     assert!(page.events.iter().any(|event| matches!(
         &event.kind,
         SessionEventKind::WorkingDirectoryChanged {
@@ -240,7 +243,7 @@ async fn verify_canonical_changes<A>(
         )
         .await
         .unwrap();
-    assert!(page.events.is_empty());
+    assert_eq!(page.events, [] as [bcode_session_models::SessionEvent; 0]);
     let mut fresh = application
         .observe_session(observation_request(session_id))
         .await
@@ -468,6 +471,9 @@ fn isolated_host(test_name: &str, fake_provider: bool) {
     }
 }
 
+// False positive: the session and interaction handles only borrow the server state (a
+// reference and a client id); dropping them early releases nothing.
+#[allow(clippy::significant_drop_tightening)]
 async fn host_fixture(fake_provider: bool) {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
@@ -513,12 +519,9 @@ async fn host_fixture(fake_provider: bool) {
                     .register_interaction_consumer(std::collections::BTreeSet::from([1]))
                     .await
                     .unwrap();
-                assert!(
-                    interactions
-                        .pending_exchanges(probe.id)
-                        .await
-                        .unwrap()
-                        .is_empty()
+                assert_eq!(
+                    interactions.pending_exchanges(probe.id).await.unwrap(),
+                    [] as [bcode_session_models::PendingToolExchangeSummary; 0]
                 );
             }
             Box::pin(lifecycle_consumer(&session, &directory, &next_directory)).await;

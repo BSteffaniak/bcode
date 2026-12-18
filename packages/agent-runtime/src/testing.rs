@@ -680,8 +680,8 @@ fn script_exhausted_error() -> RuntimeError {
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Default::default(),
-        sources: Default::default(),
+        diagnostic_context: BTreeMap::default(),
+        sources: Vec::default(),
         retry: None,
     })
 }

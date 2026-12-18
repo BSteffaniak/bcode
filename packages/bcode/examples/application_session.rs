@@ -59,6 +59,7 @@ async fn run_session(
         parent.id,
         Some(selection.provider),
         selection.model,
+        None,
     )
     .await
     .map_err(|error| format!("model selection: {error:?}"))?;

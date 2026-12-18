@@ -490,7 +490,7 @@ pub async fn record_text_stream(stream: TextStream) -> TextStreamTranscript {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptedToolOutcome {
     /// Return this complete application-visible invocation response.
-    Response(ToolInvocationResponse),
+    Response(Box<ToolInvocationResponse>),
     /// Fail the inline tool handler with this application message.
     Error(String),
     /// Wait on the selected runtime's clock before returning another outcome.
@@ -508,13 +508,13 @@ impl ScriptedToolOutcome {
     /// Create a successful text response.
     #[must_use]
     pub fn text(output: impl Into<String>) -> Self {
-        Self::Response(ToolInvocationResponse {
+        Self::Response(Box::new(ToolInvocationResponse {
             output: output.into(),
             is_error: false,
             content: Vec::new(),
             full_output: None,
             result: None,
-        })
+        }))
     }
 
     /// Delay this outcome using the selected runtime's clock.
@@ -641,7 +641,7 @@ fn run_scripted_tool_outcome(
 > {
     Box::pin(async move {
         match outcome {
-            Some(ScriptedToolOutcome::Response(response)) => Ok(response),
+            Some(ScriptedToolOutcome::Response(response)) => Ok(*response),
             Some(ScriptedToolOutcome::Error(message)) => Err(message),
             Some(ScriptedToolOutcome::Delay { duration, outcome }) => {
                 switchy::unsync::select! {
