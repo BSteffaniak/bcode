@@ -27,7 +27,9 @@ bmux_tui = { workspace = true, features = ["terminal-io"] }
 bmux_tui_components = { workspace = true, features = [
     "modal-frame",
     "pane",
+    "panel-chrome",
     "panel-group",
+    "panel-layout",
     "scroll-view",
     "selectable-list",
     "spinner",

@@ -5,18 +5,23 @@ use std::cell::Cell;
 use bcode_git::models::{
     ChangeKind, CommandStatus, DiffFileStatus, LineStats, StatusEntry, SubmoduleState,
 };
-use bmux_tui::component::{Component, Constraints, Element, LayoutCx, LayoutId};
+use bmux_tui::component::{
+    Component, ComponentRevision, Constraints, Element, LayoutCx, LayoutId, LayoutNode,
+};
 use bmux_tui::composition::{
     Column, Flex, HitArea, Row as BoxRow, SizeBox, Stack, Surface, TextBlock,
 };
 use bmux_tui::geometry::{Insets, Rect, Size};
+use bmux_tui::paint::PaintCx;
 use bmux_tui::style::{Color, Modifier, Style};
 use bmux_tui::text::{Line, Span, Text, TextWrap, TrailingAlign, TrailingPlacement};
 use bmux_tui_components::modal_frame::{
     ModalFrame, ModalFrameComponent, ModalPlacement, ModalSizing, ModalTheme,
 };
-use bmux_tui_components::pane::{Pane, PaneComponent, PaneState, PaneStyles, PaneTitleAction};
-use bmux_tui_components::panel_group::{PanelGroupAxis, PanelGroupComponent};
+use bmux_tui_components::panel_group::PanelGroupAxis;
+use bmux_tui_components::panel_layout::{
+    ControlsShown, PanelContent, PanelFeatures, PanelKeymap, PanelLayoutComponent,
+};
 use bmux_tui_components::scroll_view::{ScrollSource, ScrollViewComponent};
 use bmux_tui_components::scrollbar_layout::ScrollbarAxisLayoutMode;
 use bmux_tui_components::selectable_list::{
@@ -36,11 +41,12 @@ use bmux_tui_components::text_input_box::{
 
 use crate::actions::head_label;
 use crate::activity::{Load, Subject};
-use crate::app::{App, Row, ScreenMode, View, Window};
-use crate::config::{LineCountsAlign, LineCountsShow, MainSplit, Portrait};
+use crate::app::{App, Row, View, Window};
+use crate::config::{LineCountsAlign, LineCountsShow, MainSplit};
 use crate::data::{FileNode, SectionKind, ShownCounts, commit_line, format_time, status_style};
 use crate::flash::{FlashKey, FlashKind};
 use crate::keymap::{Action, Scope, display_key};
+use crate::panels::PanelKey;
 use crate::popup::Popup;
 use crate::theme::GitTheme;
 
@@ -51,11 +57,8 @@ pub struct Frame {
     main_gutters: Vec<Vec<Option<usize>>>,
     main_compact: Vec<Vec<Option<Line>>>,
     popup: Vec<SelectableListItem>,
-    side_panes: Vec<Cell<PaneState>>,
     side_tabs: Vec<Vec<TabItem<'static>>>,
     tab_states: Vec<std::cell::RefCell<TabBarState>>,
-    main_panes: [Cell<PaneState>; 2],
-    log_pane: Cell<PaneState>,
 }
 
 const MIN_WIDTH: u16 = 30;
@@ -74,7 +77,6 @@ impl Frame {
                 (window, view, side_items(app, window, view))
             })
             .collect();
-        let pane_state = || Cell::new(PaneState::new(Rect::default()));
         let main = (0..2).map(|section| main_items(app, section)).collect();
         let main_gutters = (0..2)
             .map(|section| {
@@ -106,14 +108,11 @@ impl Frame {
             main_gutters,
             main_compact,
             popup,
-            side_panes: side.iter().map(|_| pane_state()).collect(),
             side_tabs: side_tab_items(app, &side),
             tab_states: side
                 .iter()
                 .map(|_| std::cell::RefCell::new(TabBarState::new(None)))
                 .collect(),
-            main_panes: [pane_state(), pane_state()],
-            log_pane: pane_state(),
             side,
         }
     }
@@ -921,114 +920,48 @@ fn list<'a>(
     )
 }
 
-fn pane<'a>(
-    app: &'a App,
-    id: impl Into<String>,
-    title: Line,
-    focused: bool,
-    state: &'a Cell<PaneState>,
-    child: impl bmux_tui::component::Component + 'a,
-) -> PaneComponent<'a, 'a> {
-    let mut current = state.get();
-    current.interaction.focused = focused;
-    state.set(current);
-    PaneComponent::new(
-        id.into(),
-        Pane::new().title(title).styles(PaneStyles {
-            background: None,
-            border: app.theme.border,
-            focused_border: app.theme.border_focused,
-            title: app.theme.title,
-            focused_title: app.theme.title_focused,
-        }),
-        state,
-        child,
-    )
-}
-
-/// A pane whose title row is clickable and carries buttons.
-/// A pane title: text, or a component such as a row holding a tab bar.
-enum PaneTitle<'a> {
-    Text(Line),
-    Content(Element<'a>),
-}
-
-impl<'a> PaneTitle<'a> {
-    /// The tabbed title of a side window when it has one, else `text`.
-    fn side(app: &'a App, frame: &'a Frame, position: usize, text: Line) -> Self {
-        tabbed_title(app, frame, position).map_or(Self::Text(text), Self::Content)
-    }
-}
-
 /// What a pane scrolls through its border scrollbar: the scrolled viewport's layout id and
 /// the state holding its position.
 type Scrolled<'a> = Option<(LayoutId, &'a dyn ScrollSource)>;
 
-#[allow(clippy::too_many_arguments)]
-fn pane_with<'a>(
-    app: &'a App,
-    id: impl Into<String>,
-    title: PaneTitle<'a>,
-    focused: bool,
-    state: &'a Cell<PaneState>,
-    actions: &[(&str, &str)],
+/// A panel's content: its title (text, or a component such as a row holding a tab bar), its
+/// footer and border scrollbar, and its body. The body takes no pointer input of its own:
+/// the application routes clicks, the wheel and scrollbars itself ([`Inert`]).
+fn panel_content<'a>(
+    title: Line,
+    title_content: Option<Element<'a>>,
     scrolled: Scrolled<'a>,
     footer: Option<Line>,
-    child: impl bmux_tui::component::Component + 'a,
-) -> PaneComponent<'a, 'a> {
-    let mut current = state.get();
-    current.interaction.focused = focused;
-    state.set(current);
-    let (text, title_content) = match title {
-        PaneTitle::Text(line) => (Some(line), None),
-        PaneTitle::Content(content) => (None, Some(content)),
-    };
-    let mut chrome = Pane::new().title_hit(true);
-    if let Some(text) = text {
-        chrome = chrome.title(text);
+    body: impl Component + 'a,
+) -> PanelContent<'a> {
+    let mut content = PanelContent::new(title, Inert(Element::new(body)));
+    if let Some(title) = title_content {
+        content = content.title_content(title);
     }
     if let Some(footer) = footer {
-        chrome = chrome.footer(footer);
+        content = content.footer(footer);
     }
-    chrome = chrome.styles(PaneStyles {
-        background: None,
-        border: app.theme.border,
-        focused_border: app.theme.border_focused,
-        title: app.theme.title,
-        focused_title: app.theme.title_focused,
-    });
-    for (id, label) in actions {
-        chrome = chrome.action(PaneTitleAction::new(
-            *id,
-            Line::from_spans(vec![Span::styled((*label).to_owned(), app.theme.muted)]),
-        ));
-    }
-    let mut component = PaneComponent::new(id.into(), chrome, state, child);
     if let Some((viewport, source)) = scrolled {
-        component = component.border_scrollbar(viewport, source);
+        content = content.border_scrollbar(viewport, source);
     }
-    match title_content {
-        Some(title) => component.title_content(title),
-        None => component,
-    }
+    content
 }
 
-/// Whether side windows stack above the main view.
-pub const fn portrait(app: &App) -> bool {
-    let layout = &app.config.layout;
-    match layout.portrait {
-        Portrait::Auto => app.size.get().0 < layout.portrait_below_width,
-        Portrait::Always => true,
-        Portrait::Never => false,
-    }
-}
+/// A panel body the panel layout draws but does not route pointer input to: lists and their
+/// scrollbars take clicks, the wheel and drags through the application's hit regions.
+struct Inert<'a>(Element<'a>);
 
-/// Axis of the split between the side column and the main column.
-pub const fn root_axis(app: &App) -> PanelGroupAxis {
-    if portrait(app) {
-        PanelGroupAxis::Vertical
-    } else {
-        PanelGroupAxis::Horizontal
+impl Component for Inert<'_> {
+    fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
+        self.0.layout(constraints, cx)
+    }
+
+    fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
+        self.0.paint(layout, cx);
+    }
+
+    fn revision(&self) -> ComponentRevision {
+        self.0.revision()
     }
 }
 
@@ -1198,52 +1131,18 @@ fn window_title(app: &App, window: Window, view: View) -> Line {
     Line::from_spans(spans)
 }
 
-fn side_column<'a>(app: &'a App, frame: &'a Frame) -> Element<'a> {
-    let mut group = PanelGroupComponent::new(
-        crate::panels::SIDE,
-        crate::panels::group(PanelGroupAxis::Vertical, &app.theme),
-        &app.panels.side,
-    );
-    for index in &app.panels.visible {
-        if let Some(position) = frame
-            .side
-            .iter()
-            .position(|(window, _, _)| *window == Window::Side(*index))
-        {
-            group = group.child(side_pane(app, frame, position));
-        }
-    }
-    Element::new(group)
-}
-
-/// One side window: its list, or only its title row while collapsed.
-fn side_pane<'a>(app: &'a App, frame: &'a Frame, position: usize) -> Element<'a> {
-    let (window, view, items) = &frame.side[position];
-    let Window::Side(index) = *window else {
-        return Element::new(TextBlock::new(""));
+/// One side window: its list under its (tabbed) title, with its counts on the bottom border.
+fn side_content<'a>(app: &'a App, frame: &'a Frame, index: usize) -> PanelContent<'a> {
+    let Some(position) = frame
+        .side
+        .iter()
+        .position(|(window, _, _)| *window == Window::Side(index))
+    else {
+        return PanelContent::new(Line::new(), Column::new());
     };
+    let (window, view, items) = &frame.side[position];
     let focused = app.window == *window;
-    let collapsed = app.panels.is_collapsed(index);
-    let actions = [
-        ("collapse", if collapsed { "▸" } else { "▾" }),
-        ("maximize", "□"),
-        ("close", "✕"),
-    ];
     let title = window_title(app, *window, *view);
-    let id = format!("pane-{}", window.number());
-    if collapsed {
-        return Element::new(pane_with(
-            app,
-            id,
-            PaneTitle::side(app, frame, position, title),
-            focused,
-            &frame.side_panes[position],
-            &actions,
-            None,
-            None,
-            TextBlock::new(""),
-        ));
-    }
     let cursor = (!app.rows(*view).is_empty()).then(|| app.cursor(*view));
     let list_id = crate::scroll::side_list(*window);
     let content = list(
@@ -1255,13 +1154,9 @@ fn side_pane<'a>(app: &'a App, frame: &'a Frame, position: usize) -> Element<'a>
         focused,
         ScrollbarAxisLayoutMode::Hidden,
     );
-    Element::new(pane_with(
-        app,
-        id,
-        PaneTitle::side(app, frame, position, title),
-        focused,
-        &frame.side_panes[position],
-        &actions,
+    panel_content(
+        title,
+        tabbed_title(app, frame, position),
         Some((list_viewport_id(&LayoutId::new(list_id)), &app.lists[view])),
         view_counts(app, *view).map(|counts| {
             let mut spans = vec![Span::raw(" ")];
@@ -1270,13 +1165,14 @@ fn side_pane<'a>(app: &'a App, frame: &'a Frame, position: usize) -> Element<'a>
             Line::from_spans(spans)
         }),
         content,
-    ))
+    )
 }
 
+/// The main view's sections (or, before any loads, a loading message in the first).
 #[allow(clippy::too_many_lines)]
-fn main_column<'a>(app: &'a App, frame: &'a Frame) -> Element<'a> {
+fn main_contents<'a>(app: &'a App, frame: &'a Frame) -> Vec<PanelContent<'a>> {
     let theme = &app.theme;
-    let mut column = Column::new();
+    let mut contents = Vec::new();
     let sections = app
         .main
         .as_ref()
@@ -1300,19 +1196,8 @@ fn main_column<'a>(app: &'a App, frame: &'a Frame) -> Element<'a> {
             ]
         };
         let loading = TextBlock::new(Text::from_lines(vec![Line::from_spans(spans)]));
-        column = column.flex(Flex::new(
-            1,
-            pane(
-                app,
-                "pane-main",
-                Line::new(),
-                false,
-                &frame.main_panes[0],
-                loading,
-            ),
-        ));
+        contents.push(panel_content(Line::new(), None, None, None, loading));
     }
-    let mut section_panes = Vec::with_capacity(sections);
     for section in 0..sections {
         let Some(data) = app
             .main
@@ -1403,13 +1288,9 @@ fn main_column<'a>(app: &'a App, frame: &'a Frame) -> Element<'a> {
                 ScrollbarAxisLayoutMode::Hidden,
             ))
         };
-        section_panes.push(pane_with(
-            app,
-            format!("pane-main-{section}"),
-            PaneTitle::Text(Line::from_spans(title)),
-            focused,
-            &frame.main_panes[section],
-            &[("maximize", "□")],
+        contents.push(panel_content(
+            Line::from_spans(title),
+            None,
             Some((
                 list_viewport_id(&LayoutId::new(list_id.clone())),
                 &app.main_lists[section],
@@ -1418,46 +1299,53 @@ fn main_column<'a>(app: &'a App, frame: &'a Frame) -> Element<'a> {
             content,
         ));
     }
-    let mut panes = section_panes.into_iter();
-    let content: Option<Element<'a>> = match (panes.next(), panes.next()) {
-        (Some(first), Some(second)) => Some(Element::new(
-            PanelGroupComponent::new(
-                crate::panels::SECTIONS,
-                crate::panels::group(sections_axis(app), theme),
-                &app.panels.sections,
-            )
-            .child(first)
-            .child(second),
-        )),
-        (Some(only), None) => Some(Element::new(only)),
-        _ => None,
-    };
-    let mut group = PanelGroupComponent::new(
-        crate::panels::MAIN,
-        crate::panels::group(PanelGroupAxis::Vertical, theme),
-        &app.panels.main,
-    );
-    group = match content {
-        Some(content) => group.child(content),
-        None => group.child(column),
-    };
-    if app.command_log {
-        group = group.child(pane_with(
-            app,
-            "pane-log",
-            PaneTitle::Text(Line::from_spans(vec![Span::styled(
-                " Command log ",
-                theme.title,
-            )])),
-            false,
-            &frame.log_pane,
-            &[("close", "✕")],
-            Some((LayoutId::new(crate::scroll::LOG_LIST), &app.log_scroll)),
-            None,
-            command_log(app),
-        ));
+    contents
+}
+
+/// The command log's panel.
+fn log_content(app: &App) -> PanelContent<'_> {
+    panel_content(
+        Line::from_spans(vec![Span::styled(" Command log ", app.theme.title)]),
+        None,
+        Some((LayoutId::new(crate::scroll::LOG_LIST), &app.log_scroll)),
+        None,
+        command_log(app),
+    )
+}
+
+/// Every panel: the side windows, the main view's sections and the command log, laid out
+/// and driven by the panel layout ([`crate::panels`]).
+pub fn panels<'a>(app: &'a App, frame: &'a Frame) -> Element<'a> {
+    let mut main = main_contents(app, frame).into_iter();
+    let mut contents = std::collections::BTreeMap::new();
+    for key in app.panels.layout.borrow().keys() {
+        let content = match key {
+            PanelKey::Side(index) => side_content(app, frame, index),
+            PanelKey::Main(_) => continue,
+            PanelKey::Log => log_content(app),
+        };
+        contents.insert(key, content);
     }
-    Element::new(group)
+    for section in 0..2 {
+        if let Some(content) = main.next() {
+            contents.insert(PanelKey::Main(section), content);
+        }
+    }
+    let mut component = PanelLayoutComponent::new(crate::panels::ID, &app.panels.layout)
+        .features(
+            PanelFeatures::all()
+                .reorder(false)
+                .dock(false)
+                .stack(false)
+                .controls(ControlsShown::Always),
+        )
+        .chrome(crate::panels::chrome(&app.theme))
+        // The application's keymap runs the panel commands.
+        .keymap(PanelKeymap::empty());
+    for (key, content) in contents {
+        component = component.panel(key, content);
+    }
+    Element::new(component)
 }
 
 /// Rows of output shown under each command-log entry (its end, when longer).
@@ -1739,30 +1627,7 @@ pub fn tree<'a>(app: &'a App, frame: &'a Frame) -> Element<'a> {
         );
     }
     let layout = &app.config.layout;
-    let full = app.screen_mode == ScreenMode::Full;
-    let body: Element<'a> = if full && app.window == Window::Main {
-        main_column(app, frame)
-    } else if full {
-        // The focused side window alone.
-        frame
-            .side
-            .iter()
-            .position(|(window, _, _)| *window == app.last_side)
-            .map_or_else(
-                || side_column(app, frame),
-                |position| side_pane(app, frame, position),
-            )
-    } else {
-        Element::new(
-            PanelGroupComponent::new(
-                crate::panels::ROOT,
-                crate::panels::group(root_axis(app), theme),
-                &app.panels.root,
-            )
-            .child(side_column(app, frame))
-            .child(main_column(app, frame)),
-        )
-    };
+    let body = panels(app, frame);
     let mut screen = Column::new().flex(Flex::new(1, body));
     // A hidden status bar still appears while work runs or a message is showing.
     if layout.status_bar || app.activity.running() || app.toast.is_some() || !app.pending.is_empty()

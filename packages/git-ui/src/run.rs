@@ -354,16 +354,13 @@ fn paint(app: &mut App, cx: &mut bmux_tui::paint::PaintCx<'_, '_>) {
         &mut LayoutCx::default(),
     );
     root.paint(&layout, cx);
-    // Pointer input reaches panel dividers through the areas this frame placed them in.
+    // Pointer input reaches the panel layout through the node and area this frame placed it in.
     let placed = bmux_tui::component::EventCx::new(&layout);
-    *app.panels.areas.borrow_mut() = crate::panels::GROUPS
-        .iter()
-        .filter_map(|id| {
-            placed
-                .find_visible_rect(&bmux_tui::component::LayoutId::new(*id))
-                .map(|area| (*id, area))
-        })
-        .collect();
+    let panels = bmux_tui::component::LayoutId::new(crate::panels::ID);
+    *app.panels_painted.borrow_mut() = layout
+        .find(&panels)
+        .cloned()
+        .zip(placed.find_visible_rect(&panels));
     // Pointer input inside the popup's panel belongs to the popup.
     app.popup_area
         .set(placed.find_visible_rect(&bmux_tui::component::LayoutId::new("popup.surface")));

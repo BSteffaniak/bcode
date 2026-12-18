@@ -212,11 +212,9 @@ impl App {
                 }
                 Update::redraw()
             }
-            Action::PanelWider | Action::PanelNarrower => self.resize_panel(
-                crate::panels::ROOT,
-                0,
-                if action == Action::PanelWider { 2 } else { -2 },
-            ),
+            Action::PanelWider | Action::PanelNarrower => {
+                self.resize_side_column(if action == Action::PanelWider { 2 } else { -2 })
+            }
             Action::PanelTaller | Action::PanelShorter => {
                 let grow = action == Action::PanelTaller;
                 self.resize_focused_panel(if grow { 1 } else { -1 })
@@ -1155,23 +1153,21 @@ impl App {
         }
     }
 
-    /// Grow (positive) or shrink the focused panel along its column.
+    /// Grow (positive) or shrink the focused panel along its column: a side window moves its
+    /// edge below (or, the last, above); the main view moves its edge with the command log.
     fn resize_focused_panel(&mut self, delta: i32) -> Update<Msg> {
+        use bmux_tui_components::panel_group::PanelGroupAxis;
         match self.window {
-            Window::Side(index) => {
-                let Some(position) = self.panels.position(index) else {
-                    return Update::none();
-                };
-                // Move the divider below the window, or above it for the last one.
-                if position + 1 < self.panels.visible.len() {
-                    self.resize_panel(crate::panels::SIDE, position, delta)
-                } else if position > 0 {
-                    self.resize_panel(crate::panels::SIDE, position - 1, -delta)
-                } else {
-                    Update::none()
-                }
-            }
-            Window::Main if self.command_log => self.resize_panel(crate::panels::MAIN, 0, delta),
+            Window::Side(index) => self.resize_panel(
+                crate::panels::PanelKey::Side(index),
+                Some(PanelGroupAxis::Vertical),
+                delta,
+            ),
+            Window::Main if self.command_log => self.resize_panel(
+                crate::panels::PanelKey::Log,
+                Some(PanelGroupAxis::Vertical),
+                -delta,
+            ),
             Window::Main => Update::none(),
         }
     }
@@ -1215,7 +1211,7 @@ impl App {
                 Then::Action(Action::PanelClose),
             ),
         ];
-        for (number, index) in self.panels.closed.clone().into_iter().enumerate() {
+        for (number, index) in self.panels.closed().into_iter().enumerate() {
             let label = format!("Show {}", name(self, index));
             let then = Then::Layout(crate::panels::LayoutCommand::Reopen(index));
             items.push(

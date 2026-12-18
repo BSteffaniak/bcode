@@ -161,6 +161,39 @@ impl Harness {
         );
     }
 
+    /// A cell of `pane`'s title row (beside its window controls, off its tabs).
+    fn title_cell(&self, pane: &str) -> (u16, u16) {
+        let area = self.region(&format!("panels.{pane}.action.maximize"));
+        (area.x - 3, area.y)
+    }
+
+    /// Press and release on `pane`'s title row.
+    fn click_title(&mut self, pane: &str) {
+        let (x, y) = self.title_cell(pane);
+        self.mouse(
+            bmux_tui::event::MouseEventKind::Down(bmux_tui::event::MouseButton::Left),
+            x,
+            y,
+        );
+        self.mouse(
+            bmux_tui::event::MouseEventKind::Up(bmux_tui::event::MouseButton::Left),
+            x,
+            y,
+        );
+    }
+
+    /// The hit id of the divider between the side column and the main column.
+    fn root_divider(&self) -> String {
+        self.app
+            .hit_regions()
+            .into_iter()
+            .find(|(id, area)| {
+                id.starts_with("panels.divider.") && area.width == 1 && area.height > 1
+            })
+            .map(|(id, _)| id)
+            .expect("a root divider")
+    }
+
     /// Drag the handle with this hit id by `dx`, `dy` cells.
     fn drag(&mut self, id: &str, dx: i32, dy: i32) {
         use bmux_tui::event::{MouseButton, MouseEventKind};
@@ -736,16 +769,10 @@ fn half_mode_shows_one_side_window_beside_the_changes() {
     assert!(screen.contains("Unstaged changes"), "{screen}");
 
     // Clicking a collapsed title focuses that window, which then expands.
-    let area = harness
-        .app
-        .hit_regions()
-        .into_iter()
-        .find(|(id, _)| id == "pane-4.title")
-        .map(|(_, area)| area)
-        .expect("collapsed commits title is clickable");
+    let area = harness.region("panels.pane-4.action.minimize");
     harness.send(RuntimeEvent::Terminal(Event::Mouse(MouseEvent::new(
         MouseEventKind::Down(MouseButton::Left),
-        Point::new(area.x + 1, area.y),
+        Point::new(1, area.y),
     ))));
     assert_eq!(harness.app.focused_window(), Window::Side(3));
     let screen = harness.screen(120, 30);
@@ -1392,7 +1419,8 @@ fn main_column_x(screen: &str) -> usize {
 fn dragging_dividers_resizes_panels_and_is_remembered_per_directory() {
     let mut harness = Harness::new(panel_repo);
     let before = main_column_x(&harness.screen(120, 30));
-    harness.drag("panels.root.divider.0", 10, 0);
+    let divider = harness.root_divider();
+    harness.drag(&divider, 10, 0);
     let after = main_column_x(&harness.screen(120, 30));
     assert_eq!(after, before + 10);
 
@@ -1411,7 +1439,7 @@ fn dragging_dividers_resizes_panels_and_is_remembered_per_directory() {
     };
     let screen = harness.screen(120, 30);
     let files = files_height(&screen);
-    harness.drag("panels.side.divider.1", 0, -3);
+    harness.drag("panels.divider.1", 0, -3);
     assert_eq!(files_height(&harness.screen(120, 30)), files - 3);
 
     // Started again in the same directory: the same layout.
@@ -1431,7 +1459,7 @@ fn dragging_dividers_resizes_panels_and_is_remembered_per_directory() {
 fn title_buttons_collapse_close_and_reopen_windows() {
     let mut harness = Harness::new(panel_repo);
     harness.screen(120, 30);
-    harness.click("pane-4.action.collapse");
+    harness.click("panels.pane-4.action.minimize");
     let screen = harness.screen(120, 30);
     assert!(
         !screen.contains("first commit  T"),
@@ -1439,7 +1467,7 @@ fn title_buttons_collapse_close_and_reopen_windows() {
     );
     assert!(line_with(&screen, "[4] Commits").contains('▸'), "{screen}");
 
-    harness.click("pane-5.action.close");
+    harness.click("panels.pane-5.action.close");
     let screen = harness.screen(120, 30);
     assert!(!screen.contains("[5] Stash"), "{screen}");
 
@@ -1454,39 +1482,52 @@ fn title_buttons_collapse_close_and_reopen_windows() {
     let screen = harness.screen(120, 30);
     assert!(screen.contains("Show Stash"), "{screen}");
     harness.keys(&["1"]);
-    harness.click("pane-4.action.collapse");
+    harness.screen(120, 30);
+    harness.click("panels.pane-4.action.minimize");
     let screen = harness.screen(120, 30);
     assert!(screen.contains("[5] Stash"), "{screen}");
     assert!(screen.contains("first commit"), "{screen}");
     // The last open window cannot be closed.
     for number in ["2", "3", "4", "5"] {
-        harness.click(&format!("pane-{number}.action.close"));
+        harness.click(&format!("panels.pane-{number}.action.close"));
         harness.screen(120, 30);
     }
-    harness.click("pane-1.action.close");
+    // It shows no close control, and its close key is refused.
+    assert!(
+        !harness
+            .app
+            .hit_regions()
+            .iter()
+            .any(|(id, _)| id == "panels.pane-1.action.close")
+    );
+    harness.keys(&["ctrl+w", "c"]);
     let screen = harness.screen(120, 30);
     assert!(screen.contains("[1] Status"), "{screen}");
+    assert!(
+        screen.contains("The last side window cannot be closed"),
+        "{screen}"
+    );
 }
 
 #[test]
 fn double_clicking_a_title_maximizes_and_restores_the_pane() {
     let mut harness = Harness::new(panel_repo);
     harness.screen(120, 30);
-    harness.click("pane-2.title");
-    harness.click("pane-2.title");
+    harness.click_title("pane-2");
+    harness.click_title("pane-2");
     let screen = harness.screen(120, 30);
     assert!(screen.contains("[2] Files"), "{screen}");
     assert!(!screen.contains("[4] Commits"), "{screen}");
     assert!(!screen.contains("Unstaged changes"), "{screen}");
-    harness.click("pane-2.title");
-    harness.click("pane-2.title");
+    harness.click_title("pane-2");
+    harness.click_title("pane-2");
     let screen = harness.screen(120, 30);
     assert!(
         screen.contains("[4] Commits") && screen.contains("Unstaged changes"),
         "{screen}"
     );
     // The main view's maximize button.
-    harness.click("pane-main-0.action.maximize");
+    harness.click("panels.pane-main-0.action.maximize");
     let screen = harness.screen(120, 30);
     assert!(
         screen.contains("Unstaged changes") && !screen.contains("[2] Files"),
@@ -1535,8 +1576,11 @@ fn clicking_title_tabs_switches_tabs() {
     harness.keys(&["["]);
     assert_eq!(harness.app.current_view(), View::Remotes);
 
-    // Clicking a tab of a collapsed window expands it on that tab.
-    harness.click("pane-2.action.collapse");
+    // A collapsed window's title row expands it (it shows its tabs again), and its tabs
+    // switch.
+    harness.click("panels.pane-2.action.minimize");
+    harness.screen(140, 30);
+    harness.click("panels.pane-2.action.minimize");
     harness.screen(140, 30);
     harness.click("tabs-2.files");
     let screen = harness.screen(140, 30);
@@ -1555,15 +1599,15 @@ fn tabs_clipped_from_a_narrow_title_are_not_clickable() {
             .iter()
             .any(|(candidate, _)| candidate == id)
     };
-    // At 100 columns only the "S" of "Submodules" fits: it is clickable on that cell only.
-    let screen = harness.screen(100, 40);
+    // At 110 columns only the "S" of "Submodules" fits: it is clickable on that cell only.
+    let screen = harness.screen(110, 40);
     assert!(
         line_with(&screen, "[2] Files").contains("Worktrees · S─"),
         "{screen}"
     );
     assert_eq!(harness.region("tabs-2.submodules").width, 1);
     // Narrower, the tab is clipped away entirely and has no region.
-    let screen = harness.screen(90, 40);
+    let screen = harness.screen(100, 40);
     assert!(!line_with(&screen, "[2] Files").contains("· S"), "{screen}");
     assert!(has(&harness, "tabs-2.files"));
     assert!(!has(&harness, "tabs-2.submodules"));
@@ -1577,7 +1621,7 @@ fn log_shown() -> LoadedConfig {
 fn a_closed_command_log_stays_closed_after_reopening() {
     let mut harness = Harness::with_config(panel_repo, log_shown());
     assert!(harness.screen(120, 30).contains("Command log"));
-    harness.click("pane-log.action.close");
+    harness.click("panels.pane-log.action.close");
     assert!(!harness.screen(120, 30).contains("Command log"));
     harness.quit_and_relaunch(log_shown());
     let screen = harness.screen(120, 30);
@@ -1657,7 +1701,7 @@ fn reopening_resumes_drilled_in_views_and_line_staging() {
 fn changes_are_saved_without_quitting() {
     let mut harness = Harness::with_config(panel_repo, log_shown());
     harness.screen(120, 30);
-    harness.click("pane-log.action.close");
+    harness.click("panels.pane-log.action.close");
     harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
     // Started again without quitting first (for example after a crash).
     let mut config = log_shown();
@@ -1677,13 +1721,15 @@ fn normal_and_half_mode_share_the_side_width() {
         row[..byte].chars().count()
     };
     let before = x(&harness.screen(120, 30));
-    harness.drag("panels.root.divider.0", 10, 0);
+    let divider = harness.root_divider();
+    harness.drag(&divider, 10, 0);
     let widened = x(&harness.screen(120, 30));
     assert_eq!(widened, before + 10);
     // Half mode keeps the width dragged in normal mode, and the other way around.
     harness.keys(&["+"]);
     assert_eq!(x(&harness.screen(120, 30)), widened);
-    harness.drag("panels.root.divider.0", -4, 0);
+    let divider = harness.root_divider();
+    harness.drag(&divider, -4, 0);
     harness.keys(&["_"]);
     assert_eq!(x(&harness.screen(120, 30)), widened - 4);
 }
@@ -2032,14 +2078,14 @@ fn border_scrollbars_appear_on_overflow_and_drag() {
         .collect();
     // The commits overflow their pane; the one-line status does not.
     assert!(
-        regions.iter().any(|id| id == "pane-4.scrollbar"),
+        regions.iter().any(|id| id == "panels.pane-4.scrollbar"),
         "{regions:?}"
     );
     assert!(
-        !regions.iter().any(|id| id == "pane-1.scrollbar"),
+        !regions.iter().any(|id| id == "panels.pane-1.scrollbar"),
         "{regions:?}"
     );
-    let track = harness.region("pane-4.scrollbar");
+    let track = harness.region("panels.pane-4.scrollbar");
     let screen = harness.screen(140, 40);
     let column: String = screen
         .lines()

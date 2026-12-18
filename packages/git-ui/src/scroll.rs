@@ -82,7 +82,7 @@ pub fn capture(app: &App, layout: &LayoutNode, placed: &EventCx<'_>) -> BTreeMap
         (
             LOG_LIST.to_owned(),
             LayoutId::new(LOG_LIST),
-            Track::Pane("pane-log".to_owned()),
+            Track::Pane(crate::panels::PanelKey::Log.pane_id()),
         ),
         (
             TERMINAL_LIST.to_owned(),
@@ -94,13 +94,13 @@ pub fn capture(app: &App, layout: &LayoutNode, placed: &EventCx<'_>) -> BTreeMap
         .map(|window| {
             list(
                 side_list(window),
-                Track::Pane(format!("pane-{}", window.number())),
+                Track::Pane(app.panel_key(window).pane_id()),
             )
         })
         .chain((0..2).map(|section| {
             list(
                 main_list(section),
-                Track::Pane(format!("pane-main-{section}")),
+                Track::Pane(crate::panels::PanelKey::Main(section).pane_id()),
             )
         }))
         .chain([MENU_LIST, TEXT_LIST].map(|id| list(id.to_owned(), Track::PopupList)))
@@ -287,6 +287,11 @@ pub const WHEEL_ROWS: i64 = 3;
 /// The list a hit region belongs to: a list row, the list itself, or its pane's chrome.
 #[must_use]
 pub fn list_under(hit: &str) -> Option<String> {
+    // Panes are the panel layout's (`panels.pane-2`, `panels.pane-2.scrollbar`, …).
+    let hit = hit
+        .strip_prefix(crate::panels::ID)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(hit);
     let head = hit.split('.').next()?;
     if head.starts_with("side-") || head.starts_with("main-") || head == LOG_LIST {
         return Some(head.to_owned());

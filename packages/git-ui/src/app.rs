@@ -32,14 +32,13 @@ use crate::host::GitUiHost;
 use crate::keymap::{Action, Keymap, Resolution, Scope};
 use crate::layout::{Layout, Start};
 use crate::ops::{self, HeadPosition, Op};
-use crate::panels::{PanelView, Panels, window_key};
+use crate::panels::{PanelKey, PanelView, Panels, window_key};
 use crate::popup::{External, Popup, Prompt, PromptKind, Then};
 use crate::session::{
     SavedCommitFiles, SavedJournal, SavedMain, SavedStaging, SavedSubCommits, SavedTarget, Session,
     view_from_id, view_id,
 };
 use crate::theme::GitTheme;
-use bmux_text_edit::pointer::{ClickPolicy, ClickTracker};
 
 /// Top-level focus target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -378,6 +377,10 @@ pub struct App {
     pub(crate) panels: Panels,
     /// Area of the open popup in the last painted frame.
     pub(crate) popup_area: Cell<Option<bmux_tui::geometry::Rect>>,
+    /// The panel layout's laid-out node and place in the last painted frame, to route pointer
+    /// input to it.
+    pub(crate) panels_painted:
+        RefCell<Option<(bmux_tui::component::LayoutNode, bmux_tui::geometry::Rect)>>,
     /// Scroll geometry of every list in the last painted frame, by list id.
     pub(crate) painted: std::cell::RefCell<BTreeMap<String, crate::scroll::Painted>>,
     /// Scroll position of the command log.
@@ -394,7 +397,6 @@ pub struct App {
     pub(crate) pending_main: Option<SavedMain>,
     /// Drilled-in views waiting for repository data after a restore.
     pub(crate) pending_drill: Option<(Option<SavedSubCommits>, Option<SavedCommitFiles>)>,
-    pub(crate) clicks: ClickTracker,
     pub(crate) commit_sources: Vec<CommitMessageSource>,
     pub(crate) env_message: Option<String>,
     pub(crate) window: Window,
@@ -535,6 +537,7 @@ impl App {
             layout,
             panels,
             popup_area: Cell::new(None),
+            panels_painted: RefCell::new(None),
             painted: std::cell::RefCell::default(),
             log_scroll: Cell::default(),
             log_records: Vec::new(),
@@ -543,7 +546,6 @@ impl App {
             shell_history: crate::popup::InputRecall::default(),
             pending_main: None,
             pending_drill: None,
-            clicks: ClickTracker::new(),
             commit_sources,
             env_message: None,
             window: Window::Side(0),
@@ -1697,7 +1699,7 @@ impl App {
         // With a popup open, only the scroll wheel does anything: over the popup it scrolls the
         // popup, elsewhere it reaches what is behind.
         if self.popups.is_empty() {
-            if let Some(update) = self.route_dividers(event) {
+            if let Some(update) = self.route_panels(event) {
                 return update;
             }
         } else {
@@ -1737,7 +1739,7 @@ impl App {
             return self.wheel(&id, delta);
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && let Some(update) = self.chrome_click(&id, mouse.position)
+            && let Some(update) = self.chrome_click(&id)
         {
             return update;
         }
@@ -1785,13 +1787,23 @@ impl App {
             _ => None,
         };
         let view = PanelView {
-            config: &self.config.layout,
-            windows: &self.layout.windows,
             focused,
+            focus: self.panel_key(self.window),
             screen_mode: self.screen_mode,
             command_log: self.command_log,
+            sections: self.main.as_ref().map_or(0, |main| main.sections.len()),
+            beside: crate::view::sections_axis(self)
+                == bmux_tui_components::panel_group::PanelGroupAxis::Horizontal,
         };
         self.panels.sync(&view);
+    }
+
+    /// The panel showing `window`.
+    pub(crate) const fn panel_key(&self, window: Window) -> PanelKey {
+        match window {
+            Window::Side(index) => PanelKey::Side(index),
+            Window::Main => PanelKey::Main(if self.main_section > 0 { 1 } else { 0 }),
+        }
     }
 
     /// Save the panel layout for the launch directory.
@@ -1802,14 +1814,11 @@ impl App {
     /// Save the session (layout included) if it changed. Skipped while a divider is being
     /// dragged; the drag's end is saved.
     pub(crate) fn persist(&mut self) {
-        let dragging = crate::panels::GROUPS
-            .into_iter()
-            .any(|id| self.panel_group(id).1.borrow().active_divider().is_some());
-        if dragging {
+        if self.panels.layout.borrow().dragging().is_some() {
             return;
         }
         let session = self.capture_session();
-        self.panels.save(&self.layout.windows, &session);
+        self.panels.save(&session);
     }
 
     /// Apply the session saved for this directory, then treat it as saved.
@@ -1819,7 +1828,7 @@ impl App {
         }
         self.sync_panels();
         let session = self.capture_session();
-        self.panels.mark_saved(&self.layout.windows, &session);
+        self.panels.mark_saved(&session);
     }
 
     fn window_named(&self, name: &str) -> Option<Window> {
@@ -2053,63 +2062,136 @@ impl App {
         commands
     }
 
-    /// The group and state behind a panel group id.
-    pub(crate) fn panel_group(
-        &self,
-        id: &str,
-    ) -> (
-        bmux_tui_components::panel_group::PanelGroup,
-        &std::cell::RefCell<bmux_tui_components::panel_group::PanelGroupState>,
-    ) {
-        use bmux_tui_components::panel_group::PanelGroupAxis;
-        let (axis, state) = match id {
-            crate::panels::ROOT => (crate::view::root_axis(self), &self.panels.root),
-            crate::panels::MAIN => (PanelGroupAxis::Vertical, &self.panels.main),
-            crate::panels::SECTIONS => (crate::view::sections_axis(self), &self.panels.sections),
-            _ => (PanelGroupAxis::Vertical, &self.panels.side),
+    /// Offer pointer input to the panel layout: its dividers, title rows (window controls,
+    /// focus, double clicks) and minimized panels, and the gestures they start. Presses in a
+    /// panel's body and on its title tabs, and the wheel, stay the application's. Returns the
+    /// update when the layout took the event.
+    fn route_panels(&mut self, event: &Event) -> Option<Update<Msg>> {
+        let Event::Mouse(mouse) = event else {
+            return None;
         };
-        (crate::panels::group(axis, &self.theme), state)
-    }
-
-    /// Offer pointer input to the panel dividers: an ongoing drag first, then each group from
-    /// the innermost out. Returns the update when a divider took the event.
-    fn route_dividers(&mut self, event: &Event) -> Option<Update<Msg>> {
-        use bmux_tui_components::panel_group::PanelGroupOutcome;
-        let areas = self.panels.areas.borrow().clone();
-        let dragging = crate::panels::GROUPS
-            .into_iter()
-            .find(|id| self.panel_group(id).1.borrow().active_divider().is_some());
-        let candidates: Vec<&'static str> =
-            dragging.map_or_else(|| crate::panels::GROUPS.to_vec(), |id| vec![id]);
-        let mut redraw = false;
-        for id in candidates {
-            let Some(area) = areas.get(id).copied() else {
-                continue;
-            };
-            let (group, state) = self.panel_group(id);
-            let outcome = group.handle_event(area, &mut state.borrow_mut(), event);
-            match outcome {
-                PanelGroupOutcome::Ignored => {}
-                PanelGroupOutcome::Resized { .. } => {
-                    self.panels.resized(id);
-                    return Some(Update::redraw());
-                }
-                PanelGroupOutcome::DividerDragEnded { .. } => {
-                    self.save_layout();
-                    return Some(Update::redraw());
-                }
-                PanelGroupOutcome::DividerDragStarted { .. } => return Some(Update::redraw()),
-                // Hover changes: every group updates its own hover state.
-                PanelGroupOutcome::Redraw
-                | PanelGroupOutcome::Handled
-                | PanelGroupOutcome::Focused { .. } => redraw = true,
+        if matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+        ) {
+            return None;
+        }
+        let point = Point::new(mouse.position.x, mouse.position.y);
+        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            let on_tab = self
+                .hits
+                .borrow()
+                .hit_test(point)
+                .is_some_and(|hit| hit.region.id.as_str().starts_with("tabs-"));
+            if on_tab || !self.on_panel_chrome(point) {
+                return None;
             }
         }
-        redraw.then(Update::redraw)
+        let (node, area) = self.panels_painted.borrow().clone()?;
+        let outcome = {
+            let frame = crate::view::Frame::new(self);
+            let component = crate::view::panels(self, &frame);
+            let mut cx = bmux_tui::component::EventCx::new(&node);
+            cx.with_transform(0, 0, i32::from(area.x), i64::from(area.y), area, |cx| {
+                component.event(event, &node, cx)
+            })
+        };
+        let changed = self.layout_events(mouse.kind);
+        (outcome != bmux_tui::event::EventOutcome::Ignored || changed).then(Update::redraw)
     }
 
-    /// Clicks on pane titles and their buttons. A double click on a title maximizes the pane.
-    fn chrome_click(&mut self, id: &str, position: Point) -> Option<Update<Msg>> {
+    /// Whether `point` is on the panel layout's own chrome: a divider, a title row or a
+    /// minimized panel. The layout fills the screen from its top left corner.
+    fn on_panel_chrome(&self, point: Point) -> bool {
+        self.panels
+            .layout
+            .borrow()
+            .arrangement()
+            .is_some_and(|arrangement| {
+                arrangement
+                    .dividers
+                    .iter()
+                    .any(|divider| divider.resizable && divider.rect.contains(point))
+                    || arrangement.panels.iter().any(|placed| {
+                        placed.rect.contains(point)
+                            && (point.y == placed.rect.y || placed.shape.minimized())
+                    })
+            })
+    }
+
+    /// React to what the panel layout did: its window controls run the application's
+    /// collapse, maximize and close, a focused panel focuses its window, and changes are
+    /// saved (a divider drag's when it ends). Returns whether anything happened.
+    fn layout_events(&mut self, kind: MouseEventKind) -> bool {
+        use bmux_tui_components::panel_layout::{PanelEvent, PanelRefusal};
+        let (events, refusal) = {
+            let mut layout = self.panels.layout.borrow_mut();
+            (layout.drain_events(), layout.take_refusal())
+        };
+        let window = |key: &PanelKey| match key {
+            PanelKey::Side(index) => Window::Side(*index),
+            PanelKey::Main(_) | PanelKey::Log => Window::Main,
+        };
+        let mut changed = !events.is_empty();
+        match refusal {
+            Some(PanelRefusal::NotClosable) => {
+                self.toast("The last side window cannot be closed", true);
+            }
+            Some(refusal) => self.toast(refusal.message(), true),
+            None => {}
+        }
+        let mut save = false;
+        for event in events {
+            match event {
+                PanelEvent::Focused(Some(key)) => {
+                    if let PanelKey::Main(section) = key {
+                        self.main_section = section;
+                    }
+                    self.focus(window(&key));
+                }
+                PanelEvent::Minimized(PanelKey::Side(index), minimized) => {
+                    self.set_collapsed(index, minimized);
+                }
+                PanelEvent::Maximized(maximized) => {
+                    if let Some(key) = maximized {
+                        if let PanelKey::Main(section) = key {
+                            self.main_section = section;
+                        }
+                        self.focus(window(&key));
+                    }
+                    self.screen_mode = if maximized.is_some() {
+                        ScreenMode::Full
+                    } else {
+                        self.config.layout.screen_mode
+                    };
+                }
+                PanelEvent::Closed(PanelKey::Side(index)) => self.closed_window(index),
+                PanelEvent::CloseRequested(PanelKey::Log) => self.command_log = false,
+                PanelEvent::Resized => {
+                    self.panels.resized();
+                    save = true;
+                }
+                _ => changed = changed || refusal.is_some(),
+            }
+        }
+        changed |= refusal.is_some();
+        if changed {
+            self.sync_panels();
+        }
+        // A divider drag is saved when it ends.
+        let released = matches!(kind, MouseEventKind::Up(_));
+        if released || ((save || changed) && kind != MouseEventKind::Drag(MouseButton::Left)) {
+            self.save_layout();
+        }
+        changed
+    }
+
+    /// Clicks on the status bar's activity and on side window title tabs (the panel layout
+    /// runs the rest of the title rows).
+    fn chrome_click(&mut self, id: &str) -> Option<Update<Msg>> {
         // Running work or failed auto-fetch in the status bar: show the command log.
         if matches!(
             id,
@@ -2126,41 +2208,7 @@ impl App {
             let index = number.parse::<usize>().ok()?.checked_sub(1)?;
             return Some(self.select_tab(index, tab));
         }
-        let (pane, part) = id.split_once('.')?;
-        let window = if pane == "pane-main" || pane.starts_with("pane-main-") {
-            if let Some(section) = pane.strip_prefix("pane-main-").and_then(|n| n.parse().ok()) {
-                self.main_section = section;
-            }
-            Window::Main
-        } else if pane == "pane-log" {
-            return (part == "action.close").then(|| {
-                self.command_log = false;
-                Update::redraw()
-            });
-        } else {
-            let number: usize = pane.strip_prefix("pane-")?.parse().ok()?;
-            Window::Side(number.checked_sub(1)?)
-        };
-        match part {
-            "title" => {
-                let clicks = self.clicks.register(
-                    position.x,
-                    position.y,
-                    Instant::now(),
-                    &ClickPolicy::with_max_count(2),
-                );
-                self.focus(window);
-                if clicks >= 2 {
-                    self.clicks.reset();
-                    return Some(self.toggle_maximized(window));
-                }
-                Some(Update::redraw().maybe(self.sync_main(false)))
-            }
-            "action.maximize" => Some(self.toggle_maximized(window)),
-            "action.collapse" => Some(self.toggle_collapsed(window)),
-            "action.close" => Some(self.close_window(window)),
-            _ => None,
-        }
+        None
     }
 
     /// Focus a side window and, when `tab` names one of its views, switch to that tab. A
@@ -2230,45 +2278,88 @@ impl App {
         Update::redraw()
     }
 
+    /// Collapse side window `index` (the user's choice), or expand it: a window collapsed by
+    /// half screen mode is focused instead, which expands it.
+    fn set_collapsed(&mut self, index: usize, collapse: bool) {
+        if collapse {
+            self.panels.collapsed.insert(index);
+        } else if !self.panels.collapsed.remove(&index) {
+            self.focus(Window::Side(index));
+        }
+        self.sync_panels();
+        self.save_layout();
+    }
+
     /// Close a side window until it is reopened from the layout menu or focused by number.
     pub(crate) fn close_window(&mut self, window: Window) -> Update<Msg> {
         let Window::Side(index) = window else {
             return Update::none();
         };
-        let open = self.layout.windows.len() - self.panels.closed.len();
-        if open <= 1 {
-            self.toast("The last side window cannot be closed", true);
-            return Update::redraw();
+        let closed = self
+            .panels
+            .layout
+            .borrow_mut()
+            .close(&PanelKey::Side(index));
+        match closed {
+            Ok(()) => {
+                let _ = self.panels.layout.borrow_mut().drain_events();
+                self.closed_window(index);
+            }
+            Err(bmux_tui_components::panel_layout::PanelRefusal::NotClosable) => {
+                self.toast("The last side window cannot be closed", true);
+            }
+            Err(_) => {}
         }
-        self.panels.closed.insert(index);
-        if self.last_side == window
+        Update::redraw().maybe(self.sync_main(false))
+    }
+
+    /// After side window `index` closed: focus moves to an open window, and the layout is
+    /// saved.
+    fn closed_window(&mut self, index: usize) {
+        if self.last_side == Window::Side(index)
             && let Some(next) =
-                (0..self.layout.windows.len()).find(|other| !self.panels.closed.contains(other))
+                (0..self.layout.windows.len()).find(|other| !self.panels.is_closed(*other))
         {
             self.focus(Window::Side(next));
         }
         self.sync_panels();
         self.save_layout();
-        Update::redraw().maybe(self.sync_main(false))
     }
 
-    /// Move a divider of a panel group by `delta` cells and remember the result.
+    /// Grow (positive `delta`) or shrink panel `key` along `axis` (its group's when `None`) by
+    /// `delta` cells, and remember the result.
     pub(crate) fn resize_panel(
         &mut self,
-        id: &'static str,
-        divider: usize,
+        key: PanelKey,
+        axis: Option<bmux_tui_components::panel_group::PanelGroupAxis>,
         delta: i32,
     ) -> Update<Msg> {
-        let Some(area) = self.panels.areas.borrow().get(id).copied() else {
-            return Update::none();
+        let resized = self.panels.layout.borrow_mut().resize(&key, axis, delta);
+        self.resized(resized.is_ok())
+    }
+
+    /// Move the divider between the side column and the main column by `delta` cells (positive
+    /// widens the side column), and remember the result.
+    pub(crate) fn resize_side_column(&mut self, delta: i32) -> Update<Msg> {
+        let resized = {
+            let mut layout = self.panels.layout.borrow_mut();
+            let root = layout.arrangement().and_then(|arrangement| {
+                arrangement.dividers.iter().position(|divider| {
+                    arrangement
+                        .groups
+                        .get(divider.group)
+                        .is_some_and(|group| group.path.is_empty())
+                })
+            });
+            root.is_some_and(|divider| layout.resize_divider(divider, delta).is_ok())
         };
-        let (group, state) = self.panel_group(id);
-        let outcome = group.resize_divider(area, &mut state.borrow_mut(), divider, delta);
-        if matches!(
-            outcome,
-            bmux_tui_components::panel_group::PanelGroupOutcome::Resized { .. }
-        ) {
-            self.panels.resized(id);
+        self.resized(resized)
+    }
+
+    fn resized(&mut self, resized: bool) -> Update<Msg> {
+        let _ = self.panels.layout.borrow_mut().drain_events();
+        if resized {
+            self.panels.resized();
             self.save_layout();
         }
         Update::redraw()
@@ -2276,7 +2367,7 @@ impl App {
 
     /// Restore the configured layout and forget the remembered one.
     pub(crate) fn reset_layout(&mut self) -> Update<Msg> {
-        self.panels.reset(&self.config.layout, &self.layout.windows);
+        self.panels.reset();
         self.screen_mode = self.config.layout.screen_mode;
         self.sync_panels();
         self.toast("Layout reset", false);
@@ -2285,7 +2376,14 @@ impl App {
 
     /// Show a closed side window again.
     pub(crate) fn reopen_window(&mut self, index: usize) {
-        if self.panels.closed.remove(&index) {
+        let reopened = self
+            .panels
+            .layout
+            .borrow_mut()
+            .reopen(&PanelKey::Side(index))
+            .is_ok();
+        if reopened {
+            let _ = self.panels.layout.borrow_mut().drain_events();
             self.sync_panels();
             self.save_layout();
         }
