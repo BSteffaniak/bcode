@@ -367,7 +367,7 @@ async fn plugin_steps_get_the_run_directory_their_aborts_and_lost_work_by_effect
     let abort = jobs.aborts.lock().unwrap()[0].clone();
     assert_eq!(
         abort.idempotency_key,
-        format!("{}/{}", aborted.id, TaskId(2))
+        format!("{}/{}", aborted.id, crate::models::task_label(TaskId(2)))
     );
     assert_eq!(abort.handle, Some(json!({ "job": abort.idempotency_key })));
     assert_eq!(abort.reason.as_deref(), Some("owner cancelled"));

@@ -95,12 +95,6 @@ impl TaskId {
     }
 }
 
-impl fmt::Display for TaskId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "t{}", self.0)
-    }
-}
-
 /// Wall-clock time in milliseconds since the Unix epoch.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -182,4 +176,10 @@ impl fmt::Display for SignalKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.signal, self.key)
     }
+}
+
+/// How a task identity reads: `t3`.
+#[must_use]
+pub fn task_label(task: TaskId) -> String {
+    format!("t{}", task.0)
 }

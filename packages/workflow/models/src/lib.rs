@@ -68,7 +68,7 @@ pub use definition::{
 pub use diagnostic::{Diagnostic, Severity, SourceLocation, has_errors};
 pub use ids::{
     DefinitionRef, DocumentId, IdempotencyKey, OwnerId, PartitionKey, RunId, SignalKey, StepKey,
-    TaskId, Timestamp,
+    TaskId, Timestamp, task_label,
 };
 pub use outline::{outline, outline_block};
 pub use projection::{

@@ -202,7 +202,7 @@ fn steps(snapshot: &RunSnapshot) -> Vec<StepCapture> {
             let ended = record.ended_at.map(|at| at.0);
             StepCapture {
                 step_key: record.step_key.as_ref().map(|key| key.as_str().to_owned()),
-                task: record.id.to_string(),
+                task: bcode_workflow_plugin_models::workflow::task_label(record.id),
                 kind: record.kind.clone(),
                 status: state_name(&record.state, outcome),
                 attempts: record.attempt + 1,

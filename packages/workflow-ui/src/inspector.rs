@@ -551,11 +551,10 @@ fn run_overview(context: &InspectorContext<'_>, snapshot: &RunSnapshot, b: &mut 
             ),
         ]));
         for (task, wait) in snapshot.blocked_tasks() {
-            let step = task
-                .record
-                .step_key
-                .as_ref()
-                .map_or_else(|| task.record.id.to_string(), ToString::to_string);
+            let step = task.record.step_key.as_ref().map_or_else(
+                || crate::models::task_label(task.record.id),
+                ToString::to_string,
+            );
             b.line(Line::from_spans(vec![
                 Span::styled(format!("  {step} "), b.styles.text()),
                 Span::styled(wait.needs(), b.styles.warning()),
@@ -609,7 +608,7 @@ fn node_overview(
         ),
     ]));
     if let Some(task) = task {
-        b.field("task", task.record.id.to_string());
+        b.field("task", crate::models::task_label(task.record.id));
         task_status_line(b, task);
         if let Some(started) = task.record.started_at {
             b.field("running for", age(context.now.since(started)));
@@ -684,7 +683,7 @@ fn signals(snapshot: &RunSnapshot, key: Option<&StepKey>, b: &mut Builder<'_>) {
             "{} · {}",
             gate.step_key
                 .as_ref()
-                .map_or_else(|| gate.task.to_string(), ToString::to_string),
+                .map_or_else(|| crate::models::task_label(gate.task), ToString::to_string),
             gate.key
         ));
         if let Some(prompt) = &gate.prompt {

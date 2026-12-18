@@ -189,7 +189,7 @@ impl TaskKind for PluginStepKind {
             kind: self.name.clone(),
             version: runtime.record().version,
             run_id: runtime.run_id().to_string(),
-            task_id: runtime.task_id().to_string(),
+            task_id: crate::models::task_label(runtime.task_id()),
             step_key: runtime.record().step_key.as_ref().map(ToString::to_string),
             idempotency_key,
             input,
@@ -258,7 +258,7 @@ impl TaskKind for PluginStepKind {
                 kind: self.name.clone(),
                 version: record.version,
                 run_id: runtime.run_id().to_string(),
-                task_id: runtime.task_id().to_string(),
+                task_id: crate::models::task_label(runtime.task_id()),
                 step_key: record.step_key.as_ref().map(ToString::to_string),
                 idempotency_key: idempotency_key(runtime),
                 handle: runtime.checkpoint().get("handle").cloned(),
@@ -290,7 +290,11 @@ impl TaskKind for PluginStepKind {
 /// The key a plugin step's work is found by: stable for the task across phases, attempts,
 /// restarts and daemons.
 fn idempotency_key(runtime: &TaskRuntime) -> String {
-    format!("{}/{}", runtime.run_id(), runtime.task_id())
+    format!(
+        "{}/{}",
+        runtime.run_id(),
+        crate::models::task_label(runtime.task_id())
+    )
 }
 
 /// The service error code of a plugin that does not implement an operation.

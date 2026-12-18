@@ -71,7 +71,10 @@ impl ScriptKind {
     /// The document id of a script task's log.
     #[must_use]
     pub fn log_document(task: TaskId) -> DocumentId {
-        DocumentId::new(format!("bcode.script.log/{task}"))
+        DocumentId::new(format!(
+            "bcode.script.log/{}",
+            crate::models::task_label(task)
+        ))
     }
 
     fn module(

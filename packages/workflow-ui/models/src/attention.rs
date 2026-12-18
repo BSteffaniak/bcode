@@ -109,11 +109,10 @@ impl BlockedSteps {
         let now: BTreeMap<TaskId, (String, PersonWait, Option<String>)> = snapshot
             .blocked_tasks()
             .map(|(task, wait)| {
-                let step = task
-                    .record
-                    .step_key
-                    .as_ref()
-                    .map_or_else(|| task.record.id.to_string(), ToString::to_string);
+                let step = task.record.step_key.as_ref().map_or_else(
+                    || crate::workflow::task_label(task.record.id),
+                    ToString::to_string,
+                );
                 (task.record.id, (step, wait, task.child_session.clone()))
             })
             .collect();

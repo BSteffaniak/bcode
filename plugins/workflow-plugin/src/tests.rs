@@ -1430,7 +1430,13 @@ config = {{ command = "sleep 20; touch {}" }}
                     .as_ref()
                     .is_some_and(|key| key.as_str() == "build")
             })
-            .map(|task| format!("{}/{}", started.run_id, task.record.id))
+            .map(|task| {
+                format!(
+                    "{}/{}",
+                    started.run_id,
+                    bcode_workflow::models::task_label(task.record.id)
+                )
+            })
             .expect("build task")
     };
     let job = key(&running);

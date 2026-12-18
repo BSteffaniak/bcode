@@ -151,7 +151,8 @@ async fn check_wait_cycle(
     while let Some(id) = stack.pop() {
         if id == current {
             return Err(RuntimeError::Invalid(format!(
-                "waiting on {on:?} would make task {current} wait on itself"
+                "waiting on {on:?} would make task {} wait on itself",
+                crate::models::task_label(current)
             )));
         }
         if !seen.insert(id) || created.iter().any(|task| task.id == id) {
@@ -250,7 +251,10 @@ async fn transition(
                 let known = children.iter().any(|child| child.id == *id)
                     || core.storage.task(run_id, *id).await?.is_some();
                 if !known {
-                    return Err(RuntimeError::Invalid(format!("wait on unknown task {id}")));
+                    return Err(RuntimeError::Invalid(format!(
+                        "wait on unknown task {}",
+                        crate::models::task_label(*id)
+                    )));
                 }
             }
             check_wait_cycle(core, run_id, current.id, &on, children).await?;
@@ -336,10 +340,16 @@ pub async fn task_commit(
     let mut extra = Vec::new();
     for id in ops.abort_children {
         let Some(mut child) = core.storage.task(run_id, id).await? else {
-            return Err(RuntimeError::Invalid(format!("task {id} not found")));
+            return Err(RuntimeError::Invalid(format!(
+                "task {} not found",
+                crate::models::task_label(id)
+            )));
         };
         if child.owner != Some(current.id) {
-            return Err(RuntimeError::Invalid(format!("task {id} is not owned")));
+            return Err(RuntimeError::Invalid(format!(
+                "task {} is not owned",
+                crate::models::task_label(id)
+            )));
         }
         if child.is_live() && !child.abort_requested {
             child.abort_requested = true;

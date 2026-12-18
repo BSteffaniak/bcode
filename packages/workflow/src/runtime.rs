@@ -587,11 +587,18 @@ impl TaskRuntime {
                 .storage
                 .task(&self.owned.run.id, *id)
                 .await?
-                .ok_or_else(|| RuntimeError::Invalid(format!("task {id} not found")))?;
-            let outcome = task
-                .terminal_outcome()
-                .cloned()
-                .ok_or_else(|| RuntimeError::Invalid(format!("task {id} is not terminal")))?;
+                .ok_or_else(|| {
+                    RuntimeError::Invalid(format!(
+                        "task {} not found",
+                        crate::models::task_label(*id)
+                    ))
+                })?;
+            let outcome = task.terminal_outcome().cloned().ok_or_else(|| {
+                RuntimeError::Invalid(format!(
+                    "task {} is not terminal",
+                    crate::models::task_label(*id)
+                ))
+            })?;
             outcomes.push(outcome);
         }
         Ok(outcomes)

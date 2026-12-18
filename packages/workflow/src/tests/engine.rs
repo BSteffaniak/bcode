@@ -356,8 +356,9 @@ async fn abort_runs_bottom_up(backend: Backend) {
         if let Some(owner) = task.owner {
             assert!(
                 seq_of(task.id) < seq_of(owner),
-                "task {} must end before its owner {owner}",
-                task.id
+                "task {} must end before its owner {}",
+                crate::models::task_label(task.id),
+                crate::models::task_label(owner)
             );
         }
     }

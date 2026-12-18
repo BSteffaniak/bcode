@@ -1109,7 +1109,7 @@ fn run_card(snapshot: &RunSnapshot) -> Value {
                     .record
                     .step_key
                     .as_ref()
-                    .map_or_else(|| task.record.id.to_string(), ToString::to_string),
+                    .map_or_else(|| bcode_workflow::models::task_label(task.record.id), ToString::to_string),
                 "waiting_on": wait,
             })
         })

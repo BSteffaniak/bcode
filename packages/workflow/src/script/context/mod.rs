@@ -477,8 +477,10 @@ impl ScriptContext {
                 task: Some(task), ..
             }) => {
                 if !state.snapshot.children.contains_key(&task) {
-                    let message =
-                        format!("key {key:?} names task {task}, which this script does not own");
+                    let message = format!(
+                        "key {key:?} names task {}, which this script does not own",
+                        crate::models::task_label(task)
+                    );
                     return Err(Self::make_fatal(
                         &mut state,
                         "script_state_invalid",

@@ -287,7 +287,11 @@ pub async fn admit_child(
     input: Value,
     params: Value,
 ) -> Result<RunId, PhaseError> {
-    let key = IdempotencyKey::new(format!("call/{}/{}", parent.run.id, task));
+    let key = IdempotencyKey::new(format!(
+        "call/{}/{}",
+        parent.run.id,
+        crate::models::task_label(task)
+    ));
     if let Some(existing) = core
         .storage
         .submission(&key)

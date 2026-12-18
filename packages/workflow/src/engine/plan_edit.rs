@@ -56,7 +56,8 @@ pub async fn edit_plan(core: &Core, run: &RunId, edit: PlanEdit) -> Result<(), E
             .ok_or(EngineError::TaskNotFound(target))?;
         if task.kind != BLOCK_KIND {
             return Err(EngineError::PlanEdit(format!(
-                "task {target} is a {} task, not a block",
+                "task {} is a {} task, not a block",
+                crate::models::task_label(target),
                 task.kind
             )));
         }
@@ -66,7 +67,8 @@ pub async fn edit_plan(core: &Core, run: &RunId, edit: PlanEdit) -> Result<(), E
         ) || task.abort_requested
         {
             return Err(EngineError::PlanEdit(format!(
-                "task {target} is no longer accepting plan edits"
+                "task {} is no longer accepting plan edits",
+                crate::models::task_label(target)
             )));
         }
         let id = block::plan_document_id(target);

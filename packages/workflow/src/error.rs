@@ -61,10 +61,10 @@ pub enum Refusal {
     #[error("revision conflict on {0}")]
     Conflict(String),
     /// A task named by the write does not exist.
-    #[error("task {0} not found")]
+    #[error("task {} not found", crate::models::task_label(*.0))]
     TaskNotFound(TaskId),
     /// A task named by the write is no longer live.
-    #[error("task {0} is not live")]
+    #[error("task {} is not live", crate::models::task_label(*.0))]
     TaskNotLive(TaskId),
     /// The signal key already has a state.
     #[error("signal key already {0:?}")]
@@ -90,7 +90,7 @@ pub enum EngineError {
     #[error("run {0} not found")]
     RunNotFound(RunId),
     /// The task does not exist.
-    #[error("task {0} not found")]
+    #[error("task {} not found", crate::models::task_label(*.0))]
     TaskNotFound(TaskId),
     /// The definition is unknown to the store.
     #[error("definition {0} not found")]

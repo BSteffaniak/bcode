@@ -295,18 +295,21 @@ async fn apply_record<T: Txn + ?Sized>(
             if task.run_id != run.id {
                 return Ok(Some(Refusal::Conflict(format!(
                     "task {} of another run",
-                    task.id
+                    crate::models::task_label(task.id)
                 ))));
             }
             let stored = txn.task(&run.id, task.id).await?;
             if stored.as_ref().is_some_and(|stored| !stored.is_live()) {
                 return Ok(Some(Refusal::Conflict(format!(
                     "task {} is terminal",
-                    task.id
+                    crate::models::task_label(task.id)
                 ))));
             }
             if !revision_follows(stored.as_ref().map(|stored| stored.revision), task.revision) {
-                return Ok(Some(Refusal::Conflict(format!("task {}", task.id))));
+                return Ok(Some(Refusal::Conflict(format!(
+                    "task {}",
+                    crate::models::task_label(task.id)
+                ))));
             }
             txn.put_task(task, stored.is_none()).await?;
         }

@@ -28,7 +28,10 @@ fn retry(max_attempts: u32) -> RetryPolicy {
 fn failure_code(task: &bcode_workflow_models::TaskRecord) -> String {
     match task.terminal_outcome() {
         Some(TaskOutcome::Failed { error } | TaskOutcome::Faulted { error }) => error.code.clone(),
-        other => panic!("task {} did not fail: {other:?}", task.id),
+        other => panic!(
+            "task {} did not fail: {other:?}",
+            crate::models::task_label(task.id)
+        ),
     }
 }
 

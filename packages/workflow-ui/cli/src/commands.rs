@@ -204,9 +204,10 @@ fn print_snapshot(out: &mut (dyn Write + Send), snapshot: &RunSnapshot) -> Resul
             &format!(
                 "  gate {} on {}",
                 gate.key,
-                gate.step_key
-                    .as_ref()
-                    .map_or_else(|| gate.task.to_string(), ToString::to_string)
+                gate.step_key.as_ref().map_or_else(
+                    || bcode_workflow_ui::models::task_label(gate.task),
+                    ToString::to_string
+                )
             ),
         )?;
     }
@@ -215,10 +216,10 @@ fn print_snapshot(out: &mut (dyn Write + Send), snapshot: &RunSnapshot) -> Resul
             out,
             &format!(
                 "  blocked {} {} (run `bcode inbox`)",
-                task.record
-                    .step_key
-                    .as_ref()
-                    .map_or_else(|| task.record.id.to_string(), ToString::to_string),
+                task.record.step_key.as_ref().map_or_else(
+                    || bcode_workflow_ui::models::task_label(task.record.id),
+                    ToString::to_string
+                ),
                 wait.needs()
             ),
         )?;
