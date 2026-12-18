@@ -440,6 +440,13 @@ async fn ipc_response(
     .unwrap()
 }
 
+/// The host's socket. Strict IPC binds only in a private (0700) parent and never
+/// repairs an existing one; the working directory is a 0755 tempdir, so the bind
+/// creates `ipc` itself.
+fn complete_socket(directory: &std::path::Path) -> std::path::PathBuf {
+    directory.join("ipc").join("complete.sock")
+}
+
 async fn observation_socket() -> tokio::net::UnixStream {
     framed_socket(None).await
 }
@@ -448,7 +455,7 @@ async fn framed_socket(
     runtime_context: Option<bcode_ipc::ClientRuntimeContext>,
 ) -> tokio::net::UnixStream {
     let mut stream =
-        tokio::net::UnixStream::connect(std::env::current_dir().unwrap().join("complete.sock"))
+        tokio::net::UnixStream::connect(complete_socket(&std::env::current_dir().unwrap()))
             .await
             .unwrap();
     let hello = bcode_ipc::Request::Hello {
@@ -1491,7 +1498,7 @@ async fn host() {
         .model
         .settings
         .insert("fake_turn_delay_ms".into(), "2000".into());
-    let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.join("complete.sock"));
+    let endpoint = bcode_ipc::IpcEndpoint::unix_socket(complete_socket(&directory));
     let client = bcode_client::BcodeClient::new(endpoint.clone()).with_runtime_context(Some(
         bcode_ipc::ClientRuntimeContext {
             effective_config_toml: Some(Box::new(

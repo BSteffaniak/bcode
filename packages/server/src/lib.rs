@@ -555,6 +555,10 @@ pub struct ServerState {
     /// uses the context the client connected with until its connection handler ends; liveness
     /// (interaction consumers, ingestion) uses only `client_runtime_contexts`.
     departed_client_contexts: Mutex<BTreeMap<ClientId, Option<ClientRuntimeContext>>>,
+    /// In-process callers of an embedded application callback. They supply no
+    /// configuration of their own, so admission serves them the daemon's startup
+    /// configuration, and they are not connected clients (not counted, no presence).
+    embedded_callers: Mutex<BTreeSet<ClientId>>,
     client_session_namespaces: Mutex<BTreeMap<ClientId, String>>,
     active_session_namespaces: Mutex<BTreeMap<SessionId, ActiveSessionNamespace>>,
     message_accepted_clients: Mutex<BTreeSet<ClientId>>,
@@ -1951,6 +1955,7 @@ impl ServerState {
             client_info: StdMutex::default(),
             client_runtime_contexts: Mutex::default(),
             departed_client_contexts: Mutex::default(),
+            embedded_callers: Mutex::default(),
             client_session_namespaces: Mutex::default(),
             active_session_namespaces: Mutex::default(),
             message_accepted_clients: Mutex::default(),
@@ -2280,6 +2285,7 @@ impl ServerState {
             .lock()
             .await
             .remove(&client_id);
+        self.embedded_callers.lock().await.remove(&client_id);
         detach_result?;
         Ok(())
     }
@@ -2354,7 +2360,9 @@ impl ServerState {
         if let Some(context) = self.client_runtime_context(client_id).await {
             return Some(Some(context));
         }
-        if self.clients.lock().await.contains(&client_id) {
+        if self.clients.lock().await.contains(&client_id)
+            || self.embedded_callers.lock().await.contains(&client_id)
+        {
             return Some(None);
         }
         self.departed_client_contexts
@@ -4676,6 +4684,13 @@ async fn run_constructed_server_inner(
     if let Some(ready) = application_ready {
         use futures::FutureExt as _;
         let callback_client_id = ClientId::new();
+        // Admit the callback's requests with the startup configuration until
+        // `close_client` below; it is not a connected client.
+        state
+            .embedded_callers
+            .lock()
+            .await
+            .insert(callback_client_id);
         let callback_result = {
             let application = EmbeddedApplication::new(&state, callback_client_id)
                 .with_embedded_consumer_registration();

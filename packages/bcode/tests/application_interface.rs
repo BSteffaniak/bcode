@@ -544,9 +544,14 @@ async fn host_fixture(fake_provider: bool) {
             signal.cancel();
         })
     });
+    // Strict IPC binds only in a private (0700) parent and never repairs an existing
+    // one; the working directory is a 0755 tempdir, so the bind creates `ipc` itself.
     bcode_server::run_embedded_with_application(
         bcode_ipc::IpcEndpoint::unix_socket(
-            std::env::current_dir().unwrap().join("application.sock"),
+            std::env::current_dir()
+                .unwrap()
+                .join("ipc")
+                .join("application.sock"),
         ),
         config,
         plugins,

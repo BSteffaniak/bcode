@@ -719,7 +719,9 @@ async fn host_fixture() {
         .with_ansi(false)
         .try_init();
     let directory = std::env::current_dir().unwrap().canonicalize().unwrap();
-    let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.join("parity.sock"));
+    // Strict IPC binds only in a private (0700) parent and never repairs an existing
+    // one; the working directory is a 0755 tempdir, so the bind creates `ipc` itself.
+    let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.join("ipc").join("parity.sock"));
     let ipc = bcode_client::BcodeClient::new(endpoint.clone());
     let plugins = bcode_server::load_embedded_plugins(
         &bcode_plugin::PluginSelection {

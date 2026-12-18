@@ -533,7 +533,12 @@ async fn sdk_history_search_and_ranking_capture_real_request_only_context() {
         // macOS's environment temp root can exceed the Unix socket path limit.
         // Keep only this fixture's unique socket directory short; daemon identity is unchanged.
         let directory = std::path::PathBuf::from(format!("/tmp/bch-{session_id}"));
-        std::fs::create_dir(&directory).expect("fixture directory");
+        // Strict IPC binds only in a private (0700) parent and never repairs one:
+        // create it private from its first entry, as production socket roots are.
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&directory).expect("fixture directory");
         let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.join("test.sock"));
         let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).expect("listener");
         let (_, digest) = bcode_daemon_lifecycle::current_executable_identity().expect("identity");
@@ -719,11 +724,9 @@ async fn sdk_history_search_and_ranking_capture_real_request_only_context() {
         assert_eq!(session.session().messages().len(), 2);
         server.abort();
         let _ = server.await;
-        // Awaited task teardown drops the listener, which owns socket unlinking.
-        assert!(
-            !directory.join("test.sock").exists(),
-            "listener must release its socket"
-        );
+        // Awaited task teardown drops (closes) the listener. Closing never unlinks
+        // the path, so the fixture removes the socket it bound, then its directory.
+        std::fs::remove_file(directory.join("test.sock")).expect("remove fixture socket");
         std::fs::remove_dir(directory).expect("remove fixture directory");
     }
 }
