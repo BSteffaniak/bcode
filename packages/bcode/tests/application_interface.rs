@@ -278,6 +278,7 @@ where
             session.id,
             Some("bcode.fake-provider".to_owned()),
             "fake-echo".to_owned(),
+            None,
         )
         .await
         .unwrap();
@@ -530,8 +531,8 @@ async fn host_fixture(fake_provider: bool) {
                 feature = "static-bundled-default-agents-plugin"
             ))]
             if fake_provider {
-                execution_consumer(&session, &directory).await;
-                spawning_consumer(&session, &directory).await;
+                Box::pin(execution_consumer(&session, &directory)).await;
+                Box::pin(spawning_consumer(&session, &directory)).await;
                 #[cfg(feature = "static-bundled-question-plugin")]
                 direct_question_consumer(
                     &session,
@@ -569,6 +570,9 @@ async fn host_fixture(fake_provider: bool) {
     feature = "static-bundled-fake-provider-plugin",
     feature = "static-bundled-default-agents-plugin"
 ))]
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
 async fn spawning_consumer<A>(application: &A, directory: &Path)
 where
     A: SessionApplication + SessionObservationApplication,
@@ -592,6 +596,7 @@ where
             parent.id,
             Some("bcode.fake-provider".into()),
             "fake-echo".into(),
+            None,
         )
         .await
         .unwrap();
@@ -688,6 +693,9 @@ where
     feature = "static-bundled-fake-provider-plugin",
     feature = "static-bundled-default-agents-plugin"
 ))]
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
 async fn direct_question_consumer<A, I>(session: &A, interactions: &I, directory: &Path)
 where
     A: SessionApplication,
@@ -711,6 +719,7 @@ where
             child.id,
             Some("bcode.fake-provider".into()),
             "fake-echo".into(),
+            None,
         )
         .await
         .unwrap();

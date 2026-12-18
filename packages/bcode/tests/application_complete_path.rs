@@ -47,7 +47,7 @@ fn independent_explicit_daemon_consumer_process() {
     const CHILD: &str = "BCODE_INDEPENDENT_CONSUMER_CHILD";
     if std::env::var_os(CHILD).is_some() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            tokio::time::timeout(Duration::from_secs(75), independent_consumer())
+            tokio::time::timeout(Duration::from_secs(75), Box::pin(independent_consumer()))
                 .await
                 .expect("independent consumer inner deadline; fixture RAII cleanup completed");
         });
@@ -101,6 +101,9 @@ impl Drop for FixtureDaemon {
     }
 }
 
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
 async fn independent_consumer() {
     use bcode_daemon_lifecycle::DaemonTarget;
     let directory = std::env::current_dir().unwrap();
@@ -165,8 +168,26 @@ async fn independent_consumer() {
     )
     .await;
     eprintln!("independent phase: target_rejections_complete");
-    let client =
-        bcode_client::BcodeClient::for_daemon(target.clone(), &config, directory.clone()).unwrap();
+    // The daemon started from a configuration file, so it admits session work only from a
+    // client naming the sources it re-verifies: load them exactly as its command line did.
+    let (loaded, launch) = bcode_config::recovery::load_config_with_recovery_context(
+        &bcode_config::ProcessConfigEnvironment,
+        &bcode_config::ConfigLoadOverrides {
+            exclusive_config_path: Some(directory.join(INDEPENDENT_CONFIG_FILE)),
+            cli_config_toml: Some(bcode_config::model_profile_override_toml(
+                INDEPENDENT_PROFILE,
+            )),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let client = bcode_client::BcodeClient::for_daemon_with_launch(
+        target.clone(),
+        &loaded,
+        launch,
+        directory.clone(),
+    )
+    .unwrap();
     eprintln!("independent phase: plugin_services_begin");
     let services = bcode_plugin_sdk::application::PluginApplication::list_plugin_services(&client)
         .await
@@ -236,6 +257,7 @@ async fn independent_session_path(
         session.id,
         Some("bcode.fake-provider".into()),
         "fake-echo".into(),
+        None,
     )
     .await
     .unwrap();
@@ -396,7 +418,7 @@ fn observation_request(id: SessionId) -> bcode_session_models::SessionObservatio
     }
 }
 
-fn codec_category(error: &bcode_ipc::CodecError) -> &'static str {
+const fn codec_category(error: &bcode_ipc::CodecError) -> &'static str {
     match error {
         bcode_ipc::CodecError::PayloadTooLarge { .. } => "payload_too_large",
         bcode_ipc::CodecError::InvalidChunk(_) => "invalid_chunk",
@@ -480,6 +502,9 @@ fn assert_ipc_error(response: bcode_ipc::Response, code: &str) {
     assert_eq!(error.code, code);
 }
 
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
 async fn hosted_observation_ipc_errors(id: SessionId) {
     use bcode_ipc::{Request, Response, ResponsePayload};
     use bcode_session_models::observation::{
@@ -663,11 +688,11 @@ async fn hosted_observation_ipc_errors(id: SessionId) {
 }
 
 async fn observation_error_and_cleanup_paths(client: &bcode_client::BcodeClient, id: SessionId) {
-    hosted_observation_ipc_errors(id).await;
     use bcode_session_models::{
         SessionObservationApplication as _, SessionObservationEnd, SessionObservationError,
         SessionObservationEvent,
     };
+    hosted_observation_ipc_errors(id).await;
     let request = observation_request(id);
     let mut invalid = request.clone();
     invalid.schema_version += 1;
@@ -804,10 +829,16 @@ async fn interaction_cancellation_path(
             .is_err(),
         "cancelled exchange accepted a stale effect"
     );
-    assert!(controller.pending_exchanges(id).await.unwrap().is_empty());
+    assert_eq!(
+        controller.pending_exchanges(id).await.unwrap(),
+        [] as [bcode_session_models::PendingToolExchangeSummary; 0]
+    );
     assert!(controller.open(1, &exchange).await.is_err());
 }
 
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
 async fn consumer(client: bcode_client::BcodeClient, effective_config: String) {
     let directory = std::env::current_dir().unwrap();
     let parent = SessionApplication::create_session(
@@ -829,6 +860,7 @@ async fn consumer(client: bcode_client::BcodeClient, effective_config: String) {
         parent.id,
         Some("bcode.fake-provider".into()),
         "fake-echo".into(),
+        None,
     )
     .await
     .unwrap();
@@ -1072,7 +1104,7 @@ async fn consumer(client: bcode_client::BcodeClient, effective_config: String) {
             bcode_ipc::Response::Err(error) => {
                 panic!("raw observation open error code={}", error.code)
             }
-            _ => panic!("raw observation open unexpected response"),
+            bcode_ipc::Response::Ok(_) => panic!("raw observation open unexpected response"),
         }
     };
     let pulled = ipc_response(
@@ -1133,7 +1165,7 @@ async fn consumer(client: bcode_client::BcodeClient, effective_config: String) {
                 }
             }
         }
-        _ => panic!("raw observation pull unexpected response"),
+        bcode_ipc::Response::Ok(_) => panic!("raw observation pull unexpected response"),
     }
     ipc_response(
         &mut raw,
@@ -1151,7 +1183,9 @@ async fn consumer(client: bcode_client::BcodeClient, effective_config: String) {
                 initial.sequence, initial.source_sequence
             );
         }
-        _ => panic!("initial IPC observation was not an initial snapshot"),
+        bcode_session_models::SessionObservationEvent::Snapshot { .. } => {
+            panic!("initial IPC observation was not an initial snapshot")
+        }
     }
     let admission = SessionApplication::submit_turn(
         &client,
@@ -1223,6 +1257,9 @@ async fn consumer(client: bcode_client::BcodeClient, effective_config: String) {
     .await;
 }
 
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
 async fn restricted_controller_consumer(
     client: bcode_client::BcodeClient,
     mode: &str,
@@ -1310,19 +1347,13 @@ async fn restricted_controller_consumer(
                 .join("denied-effect")
                 .exists()
         );
-        assert!(
-            controller
-                .pending_permissions(session.id)
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            controller.pending_permissions(session.id).await.unwrap(),
+            [] as [bcode_session_models::PermissionSummary; 0]
         );
-        assert!(
-            controller
-                .pending_exchanges(session.id)
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            controller.pending_exchanges(session.id).await.unwrap(),
+            [] as [bcode_session_models::PendingToolExchangeSummary; 0]
         );
         return;
     }
@@ -1394,12 +1425,9 @@ async fn restricted_controller_consumer(
             bcode_session_models::ModelTurnOutcome::Cancelled,
         )
         .await;
-        assert!(
-            controller
-                .pending_exchanges(session.id)
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            controller.pending_exchanges(session.id).await.unwrap(),
+            [] as [bcode_session_models::PendingToolExchangeSummary; 0]
         );
         assert!(controller.open(1, &exchange).await.is_err());
     } else {
@@ -1413,12 +1441,9 @@ async fn restricted_controller_consumer(
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap();
-        assert!(
-            controller
-                .pending_exchanges(session.id)
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            controller.pending_exchanges(session.id).await.unwrap(),
+            [] as [bcode_session_models::PendingToolExchangeSummary; 0]
         );
         assert!(controller.open(1, "unavailable-question").await.is_err());
     }
@@ -1428,6 +1453,11 @@ async fn restricted_controller_consumer(
         .unwrap();
 }
 
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
+// False positive: `plugins` moves into the embedded host, which owns it from then on.
+#[allow(clippy::significant_drop_tightening)]
 async fn host() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
@@ -1522,7 +1552,7 @@ async fn host() {
         Box::pin(async move {
             let task = tokio::spawn(async move {
                 if mode == "full" {
-                    consumer(client, effective_config).await;
+                    Box::pin(consumer(client, effective_config)).await;
                 } else {
                     restricted_controller_consumer(client, &mode, effective_config).await;
                 }
@@ -1565,9 +1595,9 @@ fn independent_fake_configuration() -> (bcode_config::BcodeConfig, Vec<String>) 
         .difference(&config.plugins.enabled)
         .cloned()
         .collect();
-    config.model.profile = Some("independent-fake".into());
+    config.model.profile = Some(INDEPENDENT_PROFILE.into());
     config.model.profiles.insert(
-        "independent-fake".into(),
+        INDEPENDENT_PROFILE.into(),
         bcode_config::ModelProfileConfig {
             provider_plugin_id: "bcode.fake-provider".into(),
             model_id: Some("fake-echo".into()),
@@ -1879,12 +1909,17 @@ async fn independent_cancel_and_spawn(
     .await;
 }
 
+/// The independent daemon's exclusive configuration file, in the consumer's directory.
+const INDEPENDENT_CONFIG_FILE: &str = "fake-only.toml";
+/// The model profile the independent daemon is started with.
+const INDEPENDENT_PROFILE: &str = "independent-fake";
+
 fn start_independent_daemon(
     directory: &std::path::Path,
     executable: &std::path::Path,
     config: &bcode_config::BcodeConfig,
 ) -> (FixtureDaemon, bcode_config::StateLocation) {
-    let config_file = directory.join("fake-only.toml");
+    let config_file = directory.join(INDEPENDENT_CONFIG_FILE);
     std::fs::write(
         &config_file,
         bcode_config::encode_effective_config(config).unwrap(),
@@ -1911,7 +1946,7 @@ fn start_independent_daemon(
     let child = command
         .arg("--config-only")
         .arg(&config_file)
-        .args(["--profile", "independent-fake"])
+        .args(["--profile", INDEPENDENT_PROFILE])
         .arg("--state-root")
         .arg(location.root())
         .args(["server", "run"])

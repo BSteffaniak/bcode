@@ -1784,6 +1784,9 @@ fn daemon_auth_status_is_sanitized_and_missing_native_admission_blocks_shared_be
 
 #[cfg(all(unix, feature = "daemon-client"))]
 #[test]
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
 fn client_terminal_handoff_is_offline_one_shot_and_history_clean() {
     const PROBE: &str = "BCODE_HARNESS_TERMINAL_PROBE";
     if std::env::var_os(PROBE).is_some() {
@@ -1951,7 +1954,7 @@ fn install_terminal_probe_panic_hook() {
             .open(path)
             && file.metadata().is_ok_and(|metadata| metadata.len() < 8192)
         {
-            let line = panic.location().map_or(0, |location| location.line());
+            let line = panic.location().map_or(0, std::panic::Location::line);
             let _ = writeln!(file, "probe:panic_line:{line}");
         }
     }));
@@ -2115,6 +2118,9 @@ async fn diagnose_terminal_identity(executable: &Path, expected: Option<&bcode_i
 }
 
 #[cfg(all(unix, feature = "daemon-client"))]
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
 async fn terminal_claim_probe() {
     use bcode_ipc::harness::ManagedSessionOperation as Op;
     terminal_probe_stage("setup:config");
@@ -2527,7 +2533,7 @@ async fn execute_terminal_fixture_plan(plan: Value, native: &Path) -> std::proce
     terminal_probe_stage("completion:pty_spawn");
     // A PTY supplies the exact returned native plan's terminal. The bounded driver owns
     // and physically waits for that child; no output or secret is returned to the test.
-    let driver = r#"
+    let driver = r"
 import os, pty, subprocess, sys
 master, slave = pty.openpty()
 child = None
@@ -2544,7 +2550,7 @@ finally:
         os.close(slave)
     os.close(master)
 sys.exit(code if code >= 0 else 128 - code)
-"#;
+";
     terminal_probe_stage("completion:python_resolve");
     let python = fixture_python::python();
     terminal_probe_stage("completion:python_resolved");
@@ -2567,7 +2573,7 @@ sys.exit(code if code >= 0 else 128 - code)
     .unwrap()
     .unwrap();
     assert_eq!(
-        bcode_daemon_lifecycle::executable_sha256(&plan.executable).unwrap(),
+        bcode_daemon_lifecycle::executable_sha256(Path::new(&plan.executable)).unwrap(),
         digest
     );
     status
@@ -2598,7 +2604,7 @@ async fn verify_terminal_fixture_plan(
         bcode_harness_models::HarnessLoginExecution::ClientTerminal
     ));
     assert_eq!(plan.expected_version, "2.1.308");
-    let digest = bcode_daemon_lifecycle::executable_sha256(&plan.executable).unwrap();
+    let digest = bcode_daemon_lifecycle::executable_sha256(Path::new(&plan.executable)).unwrap();
     terminal_probe_stage("completion:version_probe");
     let version = tokio::time::timeout(
         Duration::from_secs(10),
@@ -2623,7 +2629,7 @@ async fn verify_terminal_fixture_plan(
         plan.expected_version
     );
     assert_eq!(
-        bcode_daemon_lifecycle::executable_sha256(&plan.executable).unwrap(),
+        bcode_daemon_lifecycle::executable_sha256(Path::new(&plan.executable)).unwrap(),
         digest
     );
     digest
