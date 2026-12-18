@@ -344,7 +344,7 @@ pub fn bridge_contract_call(
     call: &crate::PluginCall,
     serve: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, crate::PluginCallError>,
 ) -> Result<serde_json::Value, crate::PluginCallError> {
-    use bcode_workflow_models::contract::{runtime, step, trigger};
+    use bcode_workflow_models::contract::{runtime, step, template, trigger};
     use bmux_plugin_sdk::TypedServiceEndpoint as _;
     let operation = call.operation.as_str();
     if call.interface_id == step::INTERFACE_ID.as_str() {
@@ -362,6 +362,11 @@ pub fn bridge_contract_call(
         && operation == runtime::client::DescribeEndpoint::OPERATION.as_str()
     {
         return bridge::<runtime::client::DescribeEndpoint>(&call.payload, serve);
+    }
+    if call.interface_id == template::INTERFACE_ID.as_str()
+        && operation == template::client::DescribeEndpoint::OPERATION.as_str()
+    {
+        return bridge::<template::client::DescribeEndpoint>(&call.payload, serve);
     }
     if call.interface_id == trigger::INTERFACE_ID.as_str() {
         if operation == trigger::client::DescribeEndpoint::OPERATION.as_str() {

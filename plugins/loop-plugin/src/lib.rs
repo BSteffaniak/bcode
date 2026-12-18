@@ -6,7 +6,7 @@
 //! triage.
 //!
 //! * [`templates`]: the `loop` and `goal` workflow templates, contributed to the workflow
-//!   engine through `bcode.workflow-template/v1`;
+//!   engine through `workflow-template/v1`;
 //! * [`judge`]: the `loop.judge` workflow step (`workflow-step/v1`) the templates run
 //!   after every iteration;
 //! * [`commands`]: `/loop` and `/goal`, which start those templates through the workflow
@@ -17,7 +17,7 @@
 //!   a turn while requested work remains actionable.
 
 use bcode_plugin_sdk::prelude::*;
-use bcode_workflow_models::contract::{TEMPLATE_INTERFACE_ID, step};
+use bcode_workflow_models::contract::{step, template};
 use serde::Serialize;
 
 mod cli;
@@ -76,7 +76,7 @@ impl ConcurrentRustPlugin for LoopPlugin {
             }
             bcode_plugin_sdk::settled_turn::INTERFACE_ID => continuation_gate::invoke(&context),
             step::INTERFACE_ID_STR => judge::invoke(&context),
-            TEMPLATE_INTERFACE_ID => templates::invoke(&context),
+            template::INTERFACE_ID_STR => templates::invoke(&context),
             _ if command_service::is_command_request(request) => {
                 command_service::serve(request, |command| Ok(commands::respond(&command)))
             }
@@ -106,6 +106,11 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
     .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
         step::INTERFACE_ID,
         step::SERVICE_CONTRACT,
+        bcode_workflow_models::bpdl::SERVICE_PACKAGES,
+    ))
+    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+        template::INTERFACE_ID,
+        template::SERVICE_CONTRACT,
         bcode_workflow_models::bpdl::SERVICE_PACKAGES,
     ))
 }

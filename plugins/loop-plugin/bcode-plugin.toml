@@ -23,7 +23,7 @@ name         = "Loop Tool Result Triage"
 [[services]]
 class        = "service"
 description  = "The loop and goal workflow templates"
-interface_id = "bcode.workflow-template/v1"
+interface_id = "workflow-template/v1"
 name         = "Loop Workflow Templates"
 
 [[services]]

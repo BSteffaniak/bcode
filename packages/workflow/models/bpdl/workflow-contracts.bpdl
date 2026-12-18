@@ -10,6 +10,7 @@ plugin bcode.workflow_contracts version 1;
 capability WORKFLOW_STEP = bcode.workflow.step;
 capability WORKFLOW_TRIGGER = bcode.workflow.trigger;
 capability WORKFLOW_RUNTIME = bcode.workflow.runtime;
+capability WORKFLOW_TEMPLATE = bcode.workflow.template;
 
 /// Plugin step kinds, run as `<namespace>.<op>` tasks.
 @capability(WORKFLOW_STEP)
@@ -271,4 +272,41 @@ interface workflow-runtime {
 
     /// The runtime the plugin provides.
     query describe() -> runtime-description;
+}
+
+/// Plugin workflow templates. The host parses each template's source like a
+/// definition file and catalogs it after every discovery root.
+@capability(WORKFLOW_TEMPLATE)
+@interface-version(1)
+interface workflow-template {
+    /// A text representation of a definition or package manifest.
+    enum format {
+        /// TOML.
+        toml,
+        /// YAML.
+        yaml,
+        /// JSON.
+        json,
+    }
+
+    /// One template: a definition in one of the file formats, read exactly
+    /// like a definition file. It must declare a `params` schema to be
+    /// runnable.
+    record template-descriptor {
+        /// The format `source` is written in.
+        format: format,
+        /// The definition's text.
+        source: string,
+    }
+
+    /// The workflow templates a plugin contributes.
+    record templates-description {
+        /// The contract version the plugin implements; `CONTRACT_VERSION`.
+        @default(1) contract_version: u32,
+        /// The templates.
+        @default templates: list<template-descriptor>,
+    }
+
+    /// The templates the plugin contributes.
+    query describe() -> templates-description;
 }

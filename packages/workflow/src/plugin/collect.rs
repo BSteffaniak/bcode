@@ -4,16 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bcode_workflow_models::contract::{
-    CONTRACT_VERSION, OP_DESCRIBE, TEMPLATE_INTERFACE_ID, TemplatesDescription, runtime, step,
-    trigger,
-};
+use bcode_workflow_models::contract::{CONTRACT_VERSION, runtime, step, template, trigger};
 use bcode_workflow_models::{Diagnostic, Template, TemplateSource};
-use serde_json::json;
 
 use super::{
     DisabledRuntime, PluginCallError, PluginServices, PluginStepKind, PluginTriggerKind,
-    call_endpoint, call_typed,
+    call_endpoint,
 };
 use crate::registry::TaskRegistry;
 use crate::script::{ScriptKind, ScriptLimits, ScriptRuntime, ScriptRuntimes};
@@ -87,7 +83,7 @@ pub struct WorkflowContributions {
     /// The host's trigger kinds plus plugin trigger kinds. Pass to
     /// [`EngineBuilder::triggers`](crate::EngineBuilder::triggers).
     pub triggers: TriggerKinds,
-    /// Templates from `bcode.workflow-template/v1` providers, parsed. Pass to discovery, which
+    /// Templates from `workflow-template/v1` providers, parsed. Pass to discovery, which
     /// catalogs them after every root.
     pub templates: Vec<Template>,
     /// Everything skipped, and why.
@@ -123,7 +119,7 @@ fn wrong_version(plugin: &str, interface: &str, version: u32) -> Diagnostic {
 /// [`DisabledRuntime`] so scripts in its language report why they cannot run. The registry
 /// gets a [`ScriptKind`] over the resulting runtimes.
 ///
-/// Templates are read from every enabled provider of `bcode.workflow-template/v1`; a template
+/// Templates are read from every enabled provider of `workflow-template/v1`; a template
 /// whose source does not parse is skipped with a warning. Validation is left to discovery,
 /// which reports a template's problems on its catalog entry.
 pub async fn collect_contributions(
@@ -148,23 +144,6 @@ pub async fn collect_contributions(
         templates,
         diagnostics,
     }
-}
-
-async fn describe<R: serde::de::DeserializeOwned>(
-    services: &Arc<dyn PluginServices>,
-    plugin: &str,
-    interface: &str,
-    options: ContributionOptions,
-) -> Result<R, PluginCallError> {
-    call_typed(
-        services,
-        plugin,
-        interface,
-        OP_DESCRIBE,
-        &json!({}),
-        options.describe_timeout,
-    )
-    .await
 }
 
 fn is_plain_name(name: &str) -> bool {
@@ -299,19 +278,26 @@ async fn collect_templates(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Template> {
     let mut templates = Vec::new();
-    for plugin in services.providers(TEMPLATE_INTERFACE_ID) {
-        let description: TemplatesDescription =
-            match describe(services, &plugin, TEMPLATE_INTERFACE_ID, options).await {
-                Ok(description) => description,
-                Err(error) => {
-                    diagnostics.push(unavailable(&plugin, TEMPLATE_INTERFACE_ID, &error));
-                    continue;
-                }
-            };
+    let interface = template::INTERFACE_ID_STR;
+    for plugin in services.providers(interface) {
+        let description = match call_endpoint::<template::client::DescribeEndpoint>(
+            services,
+            &plugin,
+            &(),
+            options.describe_timeout,
+        )
+        .await
+        {
+            Ok(description) => description,
+            Err(error) => {
+                diagnostics.push(unavailable(&plugin, interface, &error));
+                continue;
+            }
+        };
         if description.contract_version != CONTRACT_VERSION {
             diagnostics.push(wrong_version(
                 &plugin,
-                TEMPLATE_INTERFACE_ID,
+                interface,
                 description.contract_version,
             ));
             continue;

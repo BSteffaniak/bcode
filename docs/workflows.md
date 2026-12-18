@@ -1102,7 +1102,7 @@ one is not runnable. A file with the same name shadows the template. Start one w
 parameters (`run.start` with `params` through the service); its source is listed in the
 catalog entry's `template`.
 
-Plugins contribute templates through `bcode.workflow-template/v1` (see
+Plugins contribute templates through `workflow-template/v1` (see
 [A template](#a-template)). The loop plugin's `loop` and `goal` templates are the bundled
 ones; see [Loops and goals](#loops-and-goals).
 
@@ -1238,12 +1238,12 @@ Plugins add step kinds, trigger kinds, script runtimes and templates through fou
 service interfaces. Like every plugin service, a contribution is declared in the plugin's manifest, so
 only enabled plugins contribute. The request and response types live in
 `bcode_workflow_models::contract`; a plugin depends on that models crate, not on the engine.
-`workflow-step/v1`, `workflow-trigger/v1` and `workflow-runtime/v1` are declared in BPDL
+The four contracts are declared in BPDL
 (`packages/workflow/models/bpdl/workflow-contracts.bpdl`): a provider answers the generated
 client's checked frames (`bcode_plugin_sdk::decode_endpoint_request` and `endpoint_response`
-over the interface's `client` module, such as `contract::step::client`) and declares the contract in its
-product registrations, and the daemon bridges the engine's JSON calls to those frames. The
-other interfaces answer typed JSON requests. The workflow host asks each enabled provider to `describe` its contributions when
+over the interface's `client` module, such as `contract::step::client`) and declares the
+contract in its product registrations, and the daemon bridges the engine's JSON calls to those
+frames. The workflow host asks each enabled provider to `describe` its contributions when
 the engine starts, and a provider whose `describe` fails contributes nothing and leaves a
 warning.
 
@@ -1252,7 +1252,7 @@ warning.
 | `workflow-step/v1` | `<namespace>.<op>` step kinds | `describe` → `StepKindsDescription`; `run` (`StepRunRequest` → `StepRunResponse`); `abort` (`StepAbortRequest`) |
 | `workflow-trigger/v1` | trigger kinds | `describe` → `TriggerKindsDescription`; `poll` (`TriggerPollRequest` → `TriggerPollResponse`) |
 | `workflow-runtime/v1` | a script runtime | `describe` → `RuntimeDescription` |
-| `bcode.workflow-template/v1` | templates | `describe` → `TemplatesDescription` |
+| `workflow-template/v1` | templates | `describe` → `TemplatesDescription` |
 
 Declare each interface you implement:
 

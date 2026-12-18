@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bcode_workflow_models::contract::{
-    HANDLE_UNKNOWN_CODE, OP_DESCRIBE, RuntimeDescription, StepAbortRequest, StepKindDescriptor,
+    HANDLE_UNKNOWN_CODE, RuntimeDescription, StepAbortRequest, StepKindDescriptor,
     StepKindsDescription, StepRunRequest, StepRunResponse, TriggerKindDescriptor,
     TriggerKindsDescription, TriggerPollRequest, TriggerPollResponse, runtime, step, trigger,
 };
@@ -711,15 +711,14 @@ async fn a_disabled_runtime_plugin_leaves_a_clear_diagnostic_instead_of_running(
 #[tokio::test]
 async fn templates_are_parsed_from_their_source_and_bad_ones_are_skipped() {
     use bcode_workflow_models::Format;
-    use bcode_workflow_models::contract::{
-        TEMPLATE_INTERFACE_ID, TemplateDescriptor, TemplatesDescription,
-    };
+    use bcode_workflow_models::contract::{TemplateDescriptor, TemplatesDescription, template};
+    const TEMPLATE_INTERFACE_ID: &str = template::INTERFACE_ID_STR;
 
     let services: Arc<dyn PluginServices> = Arc::new(FakeServices::default().plugin(
         "test.templates",
         &[TEMPLATE_INTERFACE_ID],
         |operation, _| {
-            assert_eq!(operation, format!("{TEMPLATE_INTERFACE_ID}:{OP_DESCRIBE}"));
+            assert_eq!(operation, format!("{TEMPLATE_INTERFACE_ID}:describe"));
             Ok(serde_json::to_value(TemplatesDescription {
                 contract_version: 1,
                 templates: vec![

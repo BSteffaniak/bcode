@@ -5,25 +5,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Diagnostic, RunGraph, Schema, Workflow};
+use crate::{Diagnostic, Format, RunGraph, Schema, Workflow};
 
 /// The infix that marks a standalone definition file: `<name>.workflow.<extension>`.
 pub const WORKFLOW_FILE_INFIX: &str = ".workflow.";
 
 /// The file stem of a package manifest: `workflow-package.<extension>`.
 pub const PACKAGE_MANIFEST_STEM: &str = "workflow-package";
-
-/// A text representation of a definition or package manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Format {
-    /// TOML.
-    Toml,
-    /// YAML.
-    Yaml,
-    /// JSON.
-    Json,
-}
 
 impl Format {
     /// Every format.

@@ -24,8 +24,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bcode_workflow_models::contract::TypedServiceEndpoint;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -105,33 +103,13 @@ async fn call_endpoint<E>(
 where
     E: TypedServiceEndpoint,
 {
-    call_typed(
-        services,
-        plugin_id,
-        E::INTERFACE_ID.as_str(),
-        E::OPERATION.as_str(),
-        request,
-        timeout,
-    )
-    .await
-}
-
-/// Call `operation` on `plugin_id`'s `interface_id` with a typed request and response.
-async fn call_typed<Q: Serialize + Sync, R: DeserializeOwned>(
-    services: &Arc<dyn PluginServices>,
-    plugin_id: &str,
-    interface_id: &str,
-    operation: &str,
-    request: &Q,
-    timeout: Duration,
-) -> Result<R, PluginCallError> {
     let payload = serde_json::to_value(request)
         .map_err(|error| PluginCallError::Transport(format!("encode request: {error}")))?;
     let response = services
         .call(PluginCall {
             plugin_id: plugin_id.to_owned(),
-            interface_id: interface_id.to_owned(),
-            operation: operation.to_owned(),
+            interface_id: E::INTERFACE_ID.as_str().to_owned(),
+            operation: E::OPERATION.as_str().to_owned(),
             payload,
             timeout,
         })

@@ -12,7 +12,7 @@ use bcode_plugin_sdk::{
     ServiceCancellation, ServiceEventEmitter, ServiceRequest, TransientProgressLimits,
 };
 use bcode_workflow::catalog::{DiscoveryRequest, discover};
-use bcode_workflow::models::contract::{TEMPLATE_INTERFACE_ID, step};
+use bcode_workflow::models::contract::{step, template};
 use bcode_workflow::models::{
     Catalog, Readiness, RunId, RunStatus, Severity, SignalDelivery, SignalKey, Submission, TaskId,
     TaskOutcome, TaskRecord, TaskState,
@@ -37,7 +37,7 @@ struct Services;
 #[async_trait]
 impl PluginServices for Services {
     fn providers(&self, interface_id: &str) -> Vec<String> {
-        if [step::INTERFACE_ID_STR, TEMPLATE_INTERFACE_ID].contains(&interface_id) {
+        if [step::INTERFACE_ID_STR, template::INTERFACE_ID_STR].contains(&interface_id) {
             vec![PLUGIN_ID.to_owned()]
         } else {
             Vec::new()
@@ -60,32 +60,16 @@ impl PluginServices for Services {
                 transient_progress_limits: TransientProgressLimits::default(),
             })
         };
-        if call.interface_id == step::INTERFACE_ID_STR {
-            return bcode_workflow::testing::bridge_contract_call(&call, |payload| {
-                let response = serve(call.interface_id.clone(), call.operation.clone(), payload);
-                match response.error {
-                    None => Ok(response.payload),
-                    Some(error) => Err(PluginCallError::Service {
-                        code: error.code,
-                        message: error.message,
-                    }),
-                }
-            });
-        }
-        let response = serve(
-            call.interface_id,
-            call.operation,
-            serde_json::to_vec(&call.payload).expect("encode"),
-        );
-        match response.error {
-            Some(error) => Err(PluginCallError::Service {
-                code: error.code,
-                message: error.message,
-            }),
-            None => response
-                .payload_json()
-                .map_err(|error| PluginCallError::Transport(error.to_string())),
-        }
+        bcode_workflow::testing::bridge_contract_call(&call, |payload| {
+            let response = serve(call.interface_id.clone(), call.operation.clone(), payload);
+            match response.error {
+                None => Ok(response.payload),
+                Some(error) => Err(PluginCallError::Service {
+                    code: error.code,
+                    message: error.message,
+                }),
+            }
+        })
     }
 }
 

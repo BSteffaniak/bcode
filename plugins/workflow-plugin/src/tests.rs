@@ -76,7 +76,7 @@ impl bcode_workflow::PluginServices for LinkedPlugins {
                 .into_iter()
                 .map(|runtime| runtime.plugin_id)
                 .collect(),
-            bcode_workflow::models::contract::TEMPLATE_INTERFACE_ID => {
+            bcode_workflow::models::contract::template::INTERFACE_ID_STR => {
                 vec![TEMPLATE_PLUGIN.to_owned()]
             }
             bcode_agent_profile::AGENT_PROFILE_INTERFACE_ID => vec![POLICY_PLUGIN.to_owned()],
