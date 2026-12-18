@@ -72,7 +72,7 @@ impl bcode_workflow::PluginServices for LinkedPlugins {
             bcode_workflow::models::contract::step::INTERFACE_ID_STR => {
                 vec![SHELL_PLUGIN.to_owned()]
             }
-            bcode_workflow::models::contract::RUNTIME_INTERFACE_ID => linked_runtimes()
+            bcode_workflow::models::contract::runtime::INTERFACE_ID_STR => linked_runtimes()
                 .into_iter()
                 .map(|runtime| runtime.plugin_id)
                 .collect(),

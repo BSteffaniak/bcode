@@ -6,7 +6,7 @@ version = "0.0.1"
 # workflow host's process, because scripts call back into the engine on every wf.* call.
 [[services]]
 description  = "JavaScript and TypeScript script workflows on QuickJS"
-interface_id = "bcode.workflow-runtime/v1"
+interface_id = "workflow-runtime/v1"
 name         = "JavaScript Workflow Runtime"
 
 [concurrency]

@@ -1,8 +1,8 @@
-//! The plugin face of the runtime: its `bcode.workflow-runtime/v1` service.
+//! The plugin face of the runtime: its `workflow-runtime/v1` service.
 
 use bcode_plugin_sdk::prelude::*;
 use bcode_workflow::plugin::{LinkedRuntime, runtime_description};
-use bcode_workflow_models::contract::{OP_DESCRIBE, RUNTIME_INTERFACE_ID};
+use bcode_workflow_models::contract::runtime::{self as contract, client::DescribeEndpoint};
 
 use crate::{LuaRuntime, runtime};
 
@@ -15,24 +15,40 @@ pub const PLUGIN_ID: &str = "bcode.workflow-lua";
 pub struct LuaRuntimePlugin;
 
 fn respond(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.interface_id != RUNTIME_INTERFACE_ID
-        || context.request.operation != OP_DESCRIBE
-    {
+    if context.request.interface_id != contract::INTERFACE_ID.as_str() {
         return ServiceResponse::error(
-            "unsupported_service",
+            "unsupported_interface",
             format!(
-                "{PLUGIN_ID} does not support {}:{}",
-                context.request.interface_id, context.request.operation
+                "{PLUGIN_ID} does not support {}",
+                context.request.interface_id
             ),
         );
     }
-    let description = runtime_description(&LuaRuntime, Some(env!("CARGO_PKG_VERSION").to_owned()));
-    ServiceResponse::json(&description).unwrap_or_else(|error| {
-        ServiceResponse::error("encode_failed", format!("runtime description: {error}"))
-    })
+    match bcode_plugin_sdk::decode_endpoint_request::<DescribeEndpoint>(&context.request) {
+        Ok(()) => bcode_plugin_sdk::endpoint_response::<DescribeEndpoint>(&runtime_description(
+            &LuaRuntime,
+            Some(env!("CARGO_PKG_VERSION").to_owned()),
+        )),
+        Err(refused) => refused,
+    }
+}
+
+/// The plugin's registrations: the `workflow-runtime/v1` contract it serves.
+fn registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+    bcode_plugin_sdk::definition::ProductRegistrations::default().with_service_contract(
+        bcode_plugin_sdk::definition::ProductServiceContract::new(
+            contract::INTERFACE_ID,
+            contract::SERVICE_CONTRACT,
+            bcode_workflow_models::bpdl::SERVICE_PACKAGES,
+        ),
+    )
 }
 
 impl RustPlugin for LuaRuntimePlugin {
+    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+        registrations()
+    }
+
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         respond(&context)
     }

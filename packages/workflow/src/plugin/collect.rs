@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bcode_workflow_models::contract::{
-    CONTRACT_VERSION, OP_DESCRIBE, RUNTIME_INTERFACE_ID, RuntimeDescription, TEMPLATE_INTERFACE_ID,
-    TemplatesDescription, step, trigger,
+    CONTRACT_VERSION, OP_DESCRIBE, TEMPLATE_INTERFACE_ID, TemplatesDescription, runtime, step,
+    trigger,
 };
 use bcode_workflow_models::{Diagnostic, Template, TemplateSource};
 use serde_json::json;
@@ -25,7 +25,7 @@ const RESERVED_NAMESPACES: [&str; 1] = ["bcode"];
 /// A script runtime linked into the host's build, with the plugin that provides it.
 #[derive(Clone)]
 pub struct LinkedRuntime {
-    /// The plugin whose `bcode.workflow-runtime/v1` service enables the runtime.
+    /// The plugin whose `workflow-runtime/v1` service enables the runtime.
     pub plugin_id: String,
     /// The runtime.
     pub runtime: Arc<dyn ScriptRuntime>,
@@ -119,7 +119,7 @@ fn wrong_version(plugin: &str, interface: &str, version: u32) -> Diagnostic {
 /// fails contributes nothing and leaves a warning; collection itself never fails.
 ///
 /// Every runtime in `linked` is registered: as itself when its plugin is an enabled provider of
-/// `bcode.workflow-runtime/v1` describing the same language, and otherwise as a
+/// `workflow-runtime/v1` describing the same language, and otherwise as a
 /// [`DisabledRuntime`] so scripts in its language report why they cannot run. The registry
 /// gets a [`ScriptKind`] over the resulting runtimes.
 ///
@@ -347,7 +347,8 @@ async fn collect_runtimes(
     options: ContributionOptions,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> ScriptRuntimes {
-    let providers = services.providers(RUNTIME_INTERFACE_ID);
+    let interface = runtime::INTERFACE_ID_STR;
+    let providers = services.providers(interface);
     let mut runtimes = ScriptRuntimes::new();
     for entry in linked {
         let language = entry.runtime.language().to_owned();
@@ -359,16 +360,16 @@ async fn collect_runtimes(
             )));
             continue;
         }
-        let reason = match describe::<RuntimeDescription>(
+        let reason = match call_endpoint::<runtime::client::DescribeEndpoint>(
             services,
             &entry.plugin_id,
-            RUNTIME_INTERFACE_ID,
-            options,
+            &(),
+            options.describe_timeout,
         )
         .await
         {
             Ok(description) if description.contract_version != CONTRACT_VERSION => Some(format!(
-                "implements {RUNTIME_INTERFACE_ID} version {}",
+                "implements {interface} version {}",
                 description.contract_version
             )),
             Ok(description) if description.language != language => Some(format!(
@@ -403,7 +404,7 @@ async fn collect_runtimes(
             diagnostics.push(Diagnostic::warning(
                 "runtime_not_linked",
                 format!(
-                    "plugin {plugin} provides {RUNTIME_INTERFACE_ID}, but script runtimes run in \
+                    "plugin {plugin} provides {interface}, but script runtimes run in \
                      the host process and this build does not link it"
                 ),
             ));

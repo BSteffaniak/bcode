@@ -1,4 +1,4 @@
-//! The runtime plugins through the `bcode.workflow-runtime/v1` contract: what they describe,
+//! The runtime plugins through the `workflow-runtime/v1` contract: what they describe,
 //! and what a script reports when its runtime plugin is disabled.
 
 use std::collections::BTreeSet;
@@ -10,7 +10,9 @@ use bcode_plugin_sdk::{
     ServiceCancellation, ServiceEventEmitter, ServiceRequest, TransientProgressLimits,
 };
 use bcode_workflow::catalog::{DiscoveryRequest, discover};
-use bcode_workflow::models::contract::{RUNTIME_INTERFACE_ID, RuntimeDescription};
+use bcode_workflow::models::contract::{RuntimeDescription, runtime};
+
+const RUNTIME_INTERFACE_ID: &str = runtime::INTERFACE_ID_STR;
 use bcode_workflow::models::{
     DiscoveryRoot, Readiness, RootKind, Submission, TaskOutcome, Timestamp,
 };
@@ -67,37 +69,41 @@ impl PluginServices for Runtimes {
     }
 
     async fn call(&self, call: PluginCall) -> Result<Value, PluginCallError> {
-        let context = NativeServiceContext {
-            plugin_id: call.plugin_id.clone(),
-            request: ServiceRequest {
-                interface_id: call.interface_id,
-                operation: call.operation,
-                payload: serde_json::to_vec(&call.payload).expect("encode"),
-            },
-            config: PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
-            transient_progress_limits: TransientProgressLimits::default(),
-        };
-        let response = match call.plugin_id.as_str() {
-            bcode_workflow_js_plugin::PLUGIN_ID => {
-                JsRuntimePlugin.invoke_service_concurrent(context)
-            }
-            bcode_workflow_lua_plugin::PLUGIN_ID => {
-                LuaRuntimePlugin.invoke_service_concurrent(context)
-            }
-            other => return Err(PluginCallError::Unavailable(other.to_owned())),
-        };
-        if let Some(error) = response.error {
-            return Err(PluginCallError::Service {
-                code: error.code,
-                message: error.message,
-            });
+        if ![
+            bcode_workflow_js_plugin::PLUGIN_ID,
+            bcode_workflow_lua_plugin::PLUGIN_ID,
+        ]
+        .contains(&call.plugin_id.as_str())
+        {
+            return Err(PluginCallError::Unavailable(call.plugin_id));
         }
-        response
-            .payload_json()
-            .map_err(|error| PluginCallError::Transport(error.to_string()))
+        bcode_workflow::testing::bridge_contract_call(&call, |payload| {
+            let context = NativeServiceContext {
+                plugin_id: call.plugin_id.clone(),
+                request: ServiceRequest {
+                    interface_id: call.interface_id.clone(),
+                    operation: call.operation.clone(),
+                    payload,
+                },
+                config: PluginConfigContext::default(),
+                events: ServiceEventEmitter::default(),
+                cancellation: ServiceCancellation::default(),
+                bridge: ServiceBridge::default(),
+                transient_progress_limits: TransientProgressLimits::default(),
+            };
+            let response = if call.plugin_id == bcode_workflow_js_plugin::PLUGIN_ID {
+                JsRuntimePlugin.invoke_service_concurrent(context)
+            } else {
+                LuaRuntimePlugin.invoke_service_concurrent(context)
+            };
+            match response.error {
+                None => Ok(response.payload),
+                Some(error) => Err(PluginCallError::Service {
+                    code: error.code,
+                    message: error.message,
+                }),
+            }
+        })
     }
 }
 
@@ -126,7 +132,7 @@ async fn each_runtime_plugin_describes_its_language() {
                 plugin_id: plugin.into(),
                 interface_id: RUNTIME_INTERFACE_ID.into(),
                 operation: "describe".into(),
-                payload: json!({}),
+                payload: Value::Null,
                 timeout: std::time::Duration::from_secs(1),
             })
             .await

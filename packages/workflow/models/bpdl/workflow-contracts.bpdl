@@ -9,6 +9,7 @@ plugin bcode.workflow_contracts version 1;
 
 capability WORKFLOW_STEP = bcode.workflow.step;
 capability WORKFLOW_TRIGGER = bcode.workflow.trigger;
+capability WORKFLOW_RUNTIME = bcode.workflow.runtime;
 
 /// Plugin step kinds, run as `<namespace>.<op>` tasks.
 @capability(WORKFLOW_STEP)
@@ -248,4 +249,26 @@ interface workflow-trigger {
     /// The events after a cursor. A configuration the trigger cannot use is
     /// the service error `invalid_config`.
     command poll(request: trigger-poll-request) -> trigger-poll-response;
+}
+
+/// Plugin script runtimes. The interface makes a runtime plugin discoverable,
+/// enableable and versioned; the runtime itself runs in the host process,
+/// because a script calls back into the engine on every `wf.*` call.
+@capability(WORKFLOW_RUNTIME)
+@interface-version(1)
+interface workflow-runtime {
+    /// A script runtime a plugin provides.
+    record runtime-description {
+        /// The contract version the plugin implements; `CONTRACT_VERSION`.
+        @default(1) contract_version: u32,
+        /// The language identifier `script` steps name, such as `js`.
+        language: string,
+        /// File extensions the runtime reads, without the dot.
+        @default extensions: list<string>,
+        /// The runtime's own version, for diagnostics.
+        version: string?,
+    }
+
+    /// The runtime the plugin provides.
+    query describe() -> runtime-description;
 }

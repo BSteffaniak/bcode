@@ -6,10 +6,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bcode_workflow_models::contract::{
-    HANDLE_UNKNOWN_CODE, OP_DESCRIBE, RUNTIME_INTERFACE_ID, RuntimeDescription, StepAbortRequest,
-    StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
-    TriggerKindDescriptor, TriggerKindsDescription, TriggerPollRequest, TriggerPollResponse, step,
-    trigger,
+    HANDLE_UNKNOWN_CODE, OP_DESCRIBE, RuntimeDescription, StepAbortRequest, StepKindDescriptor,
+    StepKindsDescription, StepRunRequest, StepRunResponse, TriggerKindDescriptor,
+    TriggerKindsDescription, TriggerPollRequest, TriggerPollResponse, runtime, step, trigger,
 };
 use bcode_workflow_models::{
     Diagnostic, EffectClass, PluginStep, ScriptStep, Step, StepKind, Submission, TaskId,
@@ -99,6 +98,7 @@ impl PluginServices for FakeServices {
 
 const STEP_INTERFACE_ID: &str = step::INTERFACE_ID_STR;
 const TRIGGER_INTERFACE_ID: &str = trigger::INTERFACE_ID_STR;
+const RUNTIME_INTERFACE_ID: &str = runtime::INTERFACE_ID_STR;
 
 fn step_op(op: &str) -> String {
     format!("{STEP_INTERFACE_ID}:{op}")
@@ -616,7 +616,7 @@ impl ScriptRuntime for Named {
 async fn a_disabled_runtime_plugin_leaves_a_clear_diagnostic_instead_of_running() {
     let runtime_plugin = |language: &'static str| {
         move |operation: &str, _: Value| {
-            assert_eq!(operation, format!("{RUNTIME_INTERFACE_ID}:{OP_DESCRIBE}"));
+            assert_eq!(operation, format!("{RUNTIME_INTERFACE_ID}:describe"));
             Ok(serde_json::to_value(RuntimeDescription {
                 contract_version: 1,
                 language: language.into(),

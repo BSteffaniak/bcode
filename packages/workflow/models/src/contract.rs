@@ -13,8 +13,8 @@
 //!   a [`TriggerKindsDescription`]; `poll` asks for the events after a cursor and returns a
 //!   [`TriggerPollResponse`]. The plugin holds no durable state: the engine owns the
 //!   cursor and advances it atomically with each admitted run.
-//! * [`RUNTIME_INTERFACE_ID`]: script runtimes. [`OP_DESCRIBE`] returns a
-//!   [`RuntimeDescription`]. The interface makes a runtime plugin discoverable, enableable and
+//! * [`runtime`] (`workflow-runtime/v1`, declared in BPDL): script runtimes. `describe`
+//!   returns a [`RuntimeDescription`]. The interface makes a runtime plugin discoverable, enableable and
 //!   versioned; the runtime itself runs in the host process, because a script calls back into
 //!   the engine on every `wf.*` call.
 //! * [`TEMPLATE_INTERFACE_ID`]: workflow templates. [`OP_DESCRIBE`] returns a
@@ -33,6 +33,11 @@ use crate::Format;
 /// The generated endpoint identity a caller names a contract operation by.
 pub use bmux_plugin_sdk::TypedServiceEndpoint;
 
+/// Interface identity, operations and endpoints of `workflow-runtime/v1`: plugin script
+/// runtimes.
+pub use crate::bpdl::workflow_runtime as runtime;
+pub use crate::bpdl::workflow_runtime::RuntimeDescription;
+
 /// Interface identity, operations and endpoints of `workflow-trigger/v1`: plugin trigger kinds.
 pub use crate::bpdl::workflow_trigger as trigger;
 pub use crate::bpdl::workflow_trigger::{
@@ -47,8 +52,6 @@ pub use crate::bpdl::workflow_step::{
     StepRunRequest, StepRunResponse,
 };
 
-/// Plugin-contributed script runtimes.
-pub const RUNTIME_INTERFACE_ID: &str = "bcode.workflow-runtime/v1";
 /// Plugin-contributed workflow templates.
 pub const TEMPLATE_INTERFACE_ID: &str = "bcode.workflow-template/v1";
 /// The version every contract here implements.
@@ -71,22 +74,6 @@ impl StepKindDescriptor {
     pub fn kind(&self) -> String {
         format!("{}.{}", self.namespace, self.op)
     }
-}
-
-/// A script runtime a plugin provides.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuntimeDescription {
-    /// The contract version the plugin implements; [`CONTRACT_VERSION`].
-    #[serde(default = "contract_version")]
-    pub contract_version: u32,
-    /// The language identifier `script` steps name, such as `js`.
-    pub language: String,
-    /// File extensions the runtime reads, without the dot.
-    #[serde(default)]
-    pub extensions: Vec<String>,
-    /// The runtime's own version, for diagnostics.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
 }
 
 /// The workflow templates a plugin contributes.

@@ -88,7 +88,7 @@ impl ScriptRuntime for DisabledRuntime {
     }
 }
 
-/// What a runtime plugin answers to `describe` on `bcode.workflow-runtime/v1`, for `runtime`.
+/// What a runtime plugin answers to `describe` on `workflow-runtime/v1`, for `runtime`.
 #[must_use]
 pub fn runtime_description(
     runtime: &dyn ScriptRuntime,
