@@ -385,7 +385,7 @@ type Presenter = TerminalPresenter<
 pub async fn run(options: RunOptions) -> Result<(), RunError> {
     let mut app = build_app(options)?;
     loop {
-        let (returned, error) = Box::pin(session(app)).await?;
+        let (returned, error) = Box::pin(session_on_ui_runtime(app)).await?;
         app = returned;
         if let Some(error) = error {
             return Err(RunError::Terminal(error));
@@ -404,6 +404,22 @@ pub async fn run(options: RunOptions) -> Result<(), RunError> {
         }
     }
     Ok(())
+}
+
+/// Run [`session`] on its own thread, on `switchy_async`'s runtime, which bmux's terminal UI
+/// runtime runs on. The thread also enters the caller's Tokio runtime, which the app's own work
+/// (git commands on the blocking pool, file watches, timers) keeps using.
+async fn session_on_ui_runtime(app: App) -> Result<(App, Option<String>), RunError> {
+    let tokio = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let _tokio = tokio.enter();
+        let runtime = switchy_async::runtime::Builder::new()
+            .build()
+            .map_err(|error| RunError::Terminal(error.to_string()))?;
+        runtime.block_on(session(app))
+    })
+    .await
+    .map_err(|error| RunError::Terminal(error.to_string()))?
 }
 
 /// One terminal session; returns when the user quits or an external program is requested.
@@ -433,9 +449,9 @@ async fn session(mut app: App) -> Result<(App, Option<String>), RunError> {
 
     let input = spawn_input(handle.clone(), reporter);
     let tick_handle = handle.clone();
-    let tick = tokio::spawn(async move {
+    let tick = switchy_async::task::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            switchy_async::time::sleep(Duration::from_millis(120)).await;
             if tick_handle.send(Msg::Tick).await.is_err() {
                 break;
             }
@@ -443,10 +459,10 @@ async fn session(mut app: App) -> Result<(App, Option<String>), RunError> {
     });
     // Animation frames (spinners, flashing rows), only while something animates.
     let frame_handle = handle.clone();
-    let frames = tokio::spawn(async move {
+    let frames = switchy_async::task::spawn(async move {
         loop {
             let interval = frame_ms.load(std::sync::atomic::Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(interval.max(1))).await;
+            switchy_async::time::sleep(Duration::from_millis(interval.max(1))).await;
             if animating.load(std::sync::atomic::Ordering::Relaxed)
                 && frame_handle.send(Msg::Frame).await.is_err()
             {
@@ -455,7 +471,7 @@ async fn session(mut app: App) -> Result<(App, Option<String>), RunError> {
         }
     });
     let live_handle = handle.clone();
-    let forward = tokio::spawn(async move {
+    let forward = switchy_async::task::spawn(async move {
         while let Some(update) = live_updates.recv().await {
             if live_handle.send(Msg::Live(Box::new(update))).await.is_err() {
                 break;
@@ -488,8 +504,8 @@ async fn session(mut app: App) -> Result<(App, Option<String>), RunError> {
 fn spawn_input(
     input_handle: bmux_tui_runtime::RuntimeHandle<Msg>,
     reporter: Option<bcode_tui_theme::appearance::BackgroundReporter>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+) -> switchy_async::task::JoinHandle<()> {
+    switchy_async::task::spawn(async move {
         let mut input = bmux_tui_runtime::ManagedTerminalInput::start(64);
         loop {
             match input.recv().await {

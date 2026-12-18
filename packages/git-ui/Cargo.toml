@@ -43,6 +43,7 @@ notify = { workspace = true, features = ["macos_fsevent"] }
 regex = { workspace = true, features = ["std", "unicode"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
+switchy_async = { workspace = true, features = ["time"] }
 tokio = { workspace = true, features = [
     "macros",
     "rt-multi-thread",
