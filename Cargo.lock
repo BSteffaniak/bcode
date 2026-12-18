@@ -1734,6 +1734,7 @@ dependencies = [
  "futures 0.3.34",
  "serde_json",
  "switchy_async",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

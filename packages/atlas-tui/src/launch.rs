@@ -1,8 +1,8 @@
 //! Launching Atlas: its command line, the daemon it attaches to, and the session it opens.
 //!
 //! `bcode-atlas` is its own executable, so its artifact identity names no daemon. It attaches to
-//! the daemon of the installed Bcode executable (`--bcode`, else `BCODE_BIN`, else `bcode` on
-//! `PATH`), verified for this process's resolved state location and configuration directory
+//! the daemon of the installed Bcode executable (`--bcode`, else `BCODE_BIN`, else the `bcode`
+//! beside `bcode-atlas`, else `bcode` on `PATH`), verified for this process's resolved state location and configuration directory
 //! through the client's installed-Bcode targeting. A missing daemon is started with that
 //! executable's own lifecycle command, given the same explicit state location, so both
 //! processes resolve the same state and the client connects only to a daemon serving it.
@@ -113,19 +113,54 @@ pub fn select_state(args: &AtlasArgs) -> Result<StateSelection, LaunchError> {
     })
 }
 
-/// The Bcode executable Atlas attaches through.
+/// The Bcode executable Atlas attaches through: `--bcode`, else `BCODE_BIN`, else the `bcode`
+/// installed beside this executable, else the first `bcode` on `PATH`.
+///
+/// The sibling comes before `PATH` because a build or install puts both executables in one
+/// directory, and that `bcode` speaks this Atlas's protocol, where an older one on `PATH` may not.
 ///
 /// # Errors
-/// * No executable is named and none is on `PATH`.
+/// * No executable is named, none is installed beside Atlas, and none is on `PATH`.
 pub fn bcode_executable(args: &AtlasArgs) -> Result<PathBuf, LaunchError> {
-    args.bcode
-        .clone()
-        .or_else(bcode_client::installed_bcode_executable)
-        .ok_or_else(|| {
-            LaunchError::Daemon(
-                "no Bcode executable: pass --bcode, set BCODE_BIN, or put bcode on PATH".to_owned(),
+    let own = std::env::current_exe().ok();
+    resolve_bcode(
+        args.bcode.as_deref(),
+        std::env::var_os(bcode_daemon_lifecycle::BCODE_BIN_ENV).as_deref(),
+        own.as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+    .ok_or_else(|| {
+        LaunchError::Daemon(
+            "no Bcode executable: install bcode beside bcode-atlas or on PATH, set BCODE_BIN, or pass --bcode"
+                .to_owned(),
+        )
+    })
+}
+
+/// [`bcode_executable`] over explicit inputs. A set `BCODE_BIN` that names no executable selects
+/// nothing rather than falling back, as for every Bcode client.
+fn resolve_bcode(
+    explicit: Option<&Path>,
+    bcode_bin: Option<&std::ffi::OsStr>,
+    own_executable: Option<&Path>,
+    path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = explicit {
+        return Some(explicit.to_path_buf());
+    }
+    if bcode_bin.is_some_and(|value| !value.is_empty()) {
+        return bcode_daemon_lifecycle::installed_bcode_executable_from(bcode_bin, None);
+    }
+    own_executable
+        .and_then(|own| own.canonicalize().ok())
+        .and_then(|own| own.parent().map(Path::to_path_buf))
+        .and_then(|directory| {
+            bcode_daemon_lifecycle::installed_bcode_executable_from(
+                None,
+                Some(directory.as_os_str()),
             )
         })
+        .or_else(|| bcode_daemon_lifecycle::installed_bcode_executable_from(None, path))
 }
 
 /// A client of the daemon `executable` serves for this process's state, starting it with
@@ -253,6 +288,71 @@ pub async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory holding an executable `bcode`, and the canonical path of that file.
+    fn bcode_in(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+        let directory = root.join(name);
+        std::fs::create_dir_all(&directory).expect("directory");
+        let file = directory.join(if cfg!(windows) { "bcode.exe" } else { "bcode" });
+        std::fs::write(&file, "").expect("file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        let canonical = file.canonicalize().expect("canonical");
+        (directory, canonical)
+    }
+
+    #[test]
+    fn the_bcode_beside_atlas_wins_over_path() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (build, sibling) = bcode_in(root.path(), "build");
+        let (installed, on_path) = bcode_in(root.path(), "installed");
+        let own = build.join("bcode-atlas");
+        std::fs::write(&own, "").expect("atlas");
+        let path = installed.into_os_string();
+
+        assert_eq!(
+            resolve_bcode(None, None, Some(&own), Some(&path)),
+            Some(sibling.clone()),
+            "the bcode built or installed with Atlas speaks its protocol"
+        );
+        let lone = root.path().join("lone");
+        std::fs::create_dir_all(&lone).expect("lone");
+        let own_alone = lone.join("bcode-atlas");
+        std::fs::write(&own_alone, "").expect("atlas");
+        assert_eq!(
+            resolve_bcode(None, None, Some(&own_alone), Some(&path)),
+            Some(on_path.clone()),
+            "without a sibling, PATH is used"
+        );
+        assert_eq!(
+            resolve_bcode(None, Some(on_path.as_os_str()), Some(&own), Some(&path)),
+            Some(on_path),
+            "BCODE_BIN overrides the sibling"
+        );
+        assert_eq!(
+            resolve_bcode(
+                None,
+                Some(root.path().join("missing").as_os_str()),
+                Some(&own),
+                Some(&path)
+            ),
+            None,
+            "a mistyped BCODE_BIN is never replaced by another Bcode"
+        );
+        assert_eq!(
+            resolve_bcode(Some(Path::new("/opt/bcode")), None, Some(&own), Some(&path)),
+            Some(PathBuf::from("/opt/bcode")),
+            "--bcode overrides everything"
+        );
+        assert_eq!(
+            resolve_bcode(None, None, Some(&own), None),
+            Some(sibling),
+            "the sibling needs no PATH"
+        );
+    }
 
     #[test]
     fn a_bcode_of_another_protocol_is_named_with_the_fix() {

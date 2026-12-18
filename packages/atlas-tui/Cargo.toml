@@ -63,6 +63,7 @@ uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 bmux_tui = { workspace = true, features = ["terminal-io", "testing"] }
+tempfile = { workspace = true }
 
 [features]
 default          = []

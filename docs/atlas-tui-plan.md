@@ -818,10 +818,10 @@ fan-out, flown through, zoomed and resized from 1x1 to 1000x300 cells) bound wor
 
 Milestones M2 to M4 ship the `bcode-atlas` executable (crate `bcode_atlas_tui`,
 `packages/atlas-tui`). It is a separate binary that attaches to the daemon of
-your installed Bcode, so build or install `bcode` as usual first.
+the `bcode` built or installed beside it, and starts that daemon when none runs.
 
 ```sh
-cargo build -p bcode_atlas_tui            # target/debug/bcode-atlas
+cargo build -p bcode --features distribution -p bcode_atlas_tui  # target/debug/{bcode,bcode-atlas}
 bcode-atlas                               # new session in the current directory
 bcode-atlas <SESSION_ID>                  # open an existing session
 bcode-atlas --state-root /abs/state       # same state options as bcode
@@ -830,8 +830,9 @@ bcode-atlas --bcode /path/to/bcode        # pick the Bcode whose daemon to use
 ```
 
 * **Daemon targeting.** Atlas's own artifact identity names no daemon. It
-  targets the Bcode executable from `--bcode`, else `BCODE_BIN`, else `bcode`
-  on `PATH`. The client's installed-Bcode targeting verifies that executable
+  targets the Bcode executable from `--bcode`, else `BCODE_BIN`, else the
+  `bcode` in the same directory as `bcode-atlas` (a build or install puts both
+  there, so they speak one protocol), else `bcode` on `PATH`. The client's installed-Bcode targeting verifies that executable
   and its running daemon for the state location and configuration directory
   Atlas resolved. When no daemon runs, Atlas starts one with that executable's
   `server start`, passing the same `--state-root`. It then connects only to a
