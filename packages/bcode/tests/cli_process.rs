@@ -3,7 +3,6 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-use std::fmt::Write as _;
 use std::io::Read as _;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -284,7 +283,7 @@ fn config_only_rejects_missing_or_malformed_trusted_file_without_fallback() {
             !output.status.success(),
             "invalid trusted config was accepted"
         );
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         assert!(diagnostic.contains("invalid exclusive configuration"));
         assert!(!diagnostic.contains("private-config-canary"));
@@ -313,7 +312,7 @@ fn config_only_rejects_fifo_without_waiting_for_writer() {
         },
     );
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
 }
 
@@ -666,10 +665,7 @@ fn run_cli_command_observed(
         assert!(!state.truncated, "CLI output exceeded 64 KiB capture limit");
         state.bytes.clone()
     };
-    let stdout = match stdout {
-        Some(capture) => collect(capture),
-        None => Vec::new(),
-    };
+    let stdout = stdout.map_or_else(Vec::new, &mut collect);
     let stderr = collect(stderr);
     Output {
         status,
@@ -913,7 +909,7 @@ fn auth_pool_preference_failure_is_secret_safe_through_real_host() {
     );
     drop(daemon);
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("auth_pool_preference"));
     assert!(error.contains("could not be saved"));
@@ -973,8 +969,8 @@ fn auth_pool_preference_set_and_clear_preserves_configuration() {
 fn auth_pool_daemon_status_reports_connection_failure_without_json() {
     let output = run_cli_with_state(&["auth", "pool", "daemon-status"], true);
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(!output.stderr.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert_ne!(output.stderr, [] as [u8; 0]);
 }
 
 #[test]
@@ -1067,6 +1063,7 @@ fn composer_draft_cli_reads_sets_and_clears_live_daemon() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One ordered journey; splitting it would hide the sequence.
 fn waited_prompt_reports_unavailable_provider_through_live_daemon() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon(&root);
@@ -1214,7 +1211,7 @@ fn targeted_cancellation_cli_reports_live_daemon_acknowledgement() {
         Stdio::null(),
     );
     assert!(!conflict.status.success());
-    assert!(conflict.stdout.is_empty());
+    assert_eq!(conflict.stdout, [] as [u8; 0]);
     drop(daemon);
 }
 
@@ -1325,14 +1322,14 @@ fn derivation_commands_validate_identity_and_reach_daemon() {
     ] {
         let invalid = run_cli_with_state(&["session", command, "not-an-id"], true);
         assert_eq!(invalid.status.code(), Some(2));
-        assert!(invalid.stdout.is_empty());
+        assert_eq!(invalid.stdout, [] as [u8; 0]);
         let failed = run_cli_with_state(
             &["session", command, "00000000-0000-0000-0000-000000000001"],
             true,
         );
         assert_eq!(failed.status.code(), Some(1));
-        assert!(failed.stdout.is_empty());
-        assert!(!failed.stderr.is_empty());
+        assert_eq!(failed.stdout, [] as [u8; 0]);
+        assert_ne!(failed.stderr, [] as [u8; 0]);
     }
 }
 
@@ -1340,7 +1337,7 @@ fn derivation_commands_validate_identity_and_reach_daemon() {
 fn composer_draft_requires_one_scope_and_reports_daemon_failure() {
     let missing = run_cli_with_state(&["session", "composer-draft"], true);
     assert_eq!(missing.status.code(), Some(2));
-    assert!(missing.stdout.is_empty());
+    assert_eq!(missing.stdout, [] as [u8; 0]);
     let conflicting = run_cli_with_state(
         &[
             "session",
@@ -1353,7 +1350,7 @@ fn composer_draft_requires_one_scope_and_reports_daemon_failure() {
         true,
     );
     assert_eq!(conflicting.status.code(), Some(2));
-    assert!(conflicting.stdout.is_empty());
+    assert_eq!(conflicting.stdout, [] as [u8; 0]);
     let failed = run_cli_with_state(
         &[
             "session",
@@ -1364,19 +1361,19 @@ fn composer_draft_requires_one_scope_and_reports_daemon_failure() {
         true,
     );
     assert_eq!(failed.status.code(), Some(1));
-    assert!(failed.stdout.is_empty());
-    assert!(!failed.stderr.is_empty());
+    assert_eq!(failed.stdout, [] as [u8; 0]);
+    assert_ne!(failed.stderr, [] as [u8; 0]);
 }
 
 #[test]
 fn plugin_contributions_rejects_local_roots_and_reports_daemon_failure() {
     let invalid = run_cli_with_state(&["plugin", "contributions", "--root", "unused"], true);
     assert_eq!(invalid.status.code(), Some(2));
-    assert!(invalid.stdout.is_empty());
+    assert_eq!(invalid.stdout, [] as [u8; 0]);
     let failed = run_cli_with_state(&["plugin", "contributions"], true);
     assert_eq!(failed.status.code(), Some(1));
-    assert!(failed.stdout.is_empty());
-    assert!(!failed.stderr.is_empty());
+    assert_eq!(failed.stdout, [] as [u8; 0]);
+    assert_ne!(failed.stderr, [] as [u8; 0]);
 }
 
 #[test]
@@ -1435,8 +1432,10 @@ fn live_capture_bounds_storage_and_drains_output() {
         .unwrap()
         .unwrap();
     let state = capture.state.lock().unwrap();
-    assert_eq!(state.bytes.len(), 65_536);
-    assert!(state.truncated);
+    let (retained, truncated) = (state.bytes.len(), state.truncated);
+    drop(state);
+    assert_eq!(retained, 65_536);
+    assert!(truncated);
 }
 
 #[test]
@@ -1484,7 +1483,7 @@ fn complete_backfill_rejects_ignored_cursor_before_startup() {
 fn interaction_help_distinguishes_input_and_resolution_limits() {
     let output = run_cli(&["interaction", "respond", "--help"]);
     assert!(output.status.success());
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, [] as [u8; 0]);
     let text = String::from_utf8(output.stdout).expect("help UTF-8");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(text.contains("Input is capped at 256 KiB"), "{text}");
@@ -1497,7 +1496,7 @@ fn complete_backfill_help_describes_cursor_and_slice_limits() {
     for command in ["search-backfill", "search-backfill-start"] {
         let output = run_cli(&["session", command, "--help"]);
         assert!(output.status.success());
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, [] as [u8; 0]);
         let text = String::from_utf8(output.stdout).expect("help UTF-8");
         assert!(text.contains("Unsupported legacy option"), "{text}");
         assert!(text.contains("not a total operation timeout"), "{text}");
@@ -1635,7 +1634,7 @@ fn ignored_models_json_filters_provider_rules() {
             assert_eq!(value["first"]["models"], serde_json::json!(["one"]));
             assert_eq!(value["first"]["patterns"], serde_json::json!(["test-*"]));
         }
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, [] as [u8; 0]);
     }
 }
 
@@ -1666,10 +1665,10 @@ fn model_ignore_mutations_return_json_receipts() {
                 .unwrap()
                 .ends_with("model-ignores.toml")
         );
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, [] as [u8; 0]);
         let failed = run_cli_with_state(&arguments, true);
         assert_eq!(failed.status.code(), Some(1));
-        assert!(failed.stdout.is_empty());
+        assert_eq!(failed.stdout, [] as [u8; 0]);
     }
 }
 
@@ -1811,7 +1810,7 @@ fn worktree_removal_requires_confirmation_before_daemon_access() {
             stderr.contains("worktree removal requires --yes"),
             "{stderr}"
         );
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(!stderr.contains("panicked"), "{stderr}");
         assert_eq!(
             std::fs::read(&marker).expect("marker retained"),
@@ -1872,7 +1871,7 @@ fn catalog_status_requires_json_before_daemon_access() {
     let output = run_cli_with_state(&["session", "list", "--with-status"], true);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
     assert!(stderr.starts_with("error:"), "{stderr}");
     assert!(stderr.contains("--json"), "{stderr}");
     assert!(!stderr.contains("daemon"), "{stderr}");
@@ -1976,7 +1975,7 @@ fn auth_security_emits_compact_status_and_handles_closed_pipe() {
     let args = ["auth", "security", "--profile", "test-profile"];
     let output = run_cli_with_fixture(&args, false, Stdio::piped(), auth_security_fixture);
     assert!(output.status.success(), "{:?}", output.stderr);
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, [] as [u8; 0]);
     let text = String::from_utf8(output.stdout).expect("security UTF-8");
     assert_eq!(text.lines().count(), 1);
     let value: serde_json::Value = serde_json::from_str(&text).expect("security JSON");
@@ -2086,7 +2085,7 @@ fn invocation_input_process_rejects_invalid_envelopes_before_daemon_access() {
             });
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(2), "{stderr}");
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, [] as [u8; 0]);
             assert!(stderr.contains(diagnostic), "{stderr}");
             assert!(!stderr.contains("private-sentinel"), "{stderr}");
             assert!(!stderr.contains("panicked"), "{stderr}");
@@ -2135,7 +2134,7 @@ fn invocation_input_process_stdin_preserves_bounds_and_envelope_validation() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(code), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(stderr.contains(diagnostic), "{stderr}");
         assert!(!stderr.contains("private-sentinel"), "{stderr}");
         assert!(!stderr.contains("panicked"), "{stderr}");
@@ -2167,7 +2166,7 @@ fn invocation_input_process_reports_daemon_failure_without_acceptance() {
         });
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(stderr.starts_with("error:"), "{stderr}");
         assert!(
             !stderr.contains("invalid invocation input envelope"),
@@ -2199,7 +2198,7 @@ fn plugin_payload_files_reject_oversize_and_invalid_utf8_before_dispatch() {
             });
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(2), "{stderr}");
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, [] as [u8; 0]);
             assert!(stderr.contains(diagnostic), "{stderr}");
         }
     }
@@ -2229,7 +2228,7 @@ fn plugin_payload_stdin_is_bounded_before_dispatch() {
         |_| {},
     );
     assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("plugin service payload exceeds"));
 }
 
@@ -2252,7 +2251,7 @@ fn session_spawn_request_rejects_oversize_and_malformed_before_dispatch() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(stderr.contains(diagnostic), "{stderr}");
         assert!(!stderr.contains("private-canary"));
     }
@@ -2304,7 +2303,7 @@ fn session_spawn_prints_live_preparation_failure_receipt() {
         failure.stage,
         bcode_session_models::SessionSpawnStage::Preparation
     );
-    assert!(!failure.code.is_empty());
+    assert_ne!(failure.code, "");
     let absent = run_cli_at_root(
         root.path(),
         &[
@@ -2318,7 +2317,7 @@ fn session_spawn_prints_live_preparation_failure_receipt() {
         Stdio::null(),
     );
     assert!(!absent.status.success());
-    assert!(absent.stdout.is_empty());
+    assert_eq!(absent.stdout, [] as [u8; 0]);
     for (auth_profile, worktree_directory) in [
         (Some("missing-auth-profile-reference".to_owned()), None),
         (None, Some(root.path().join("unregistered-worktree"))),
@@ -2356,7 +2355,7 @@ fn session_spawn_prints_live_preparation_failure_receipt() {
             Stdio::null(),
         );
         assert!(!absent.status.success());
-        assert!(absent.stdout.is_empty());
+        assert_eq!(absent.stdout, [] as [u8; 0]);
     }
     drop(daemon);
 }
@@ -2417,13 +2416,14 @@ fn controller_drive_process_enforces_bounds_and_typed_envelope() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(stderr.contains(diagnostic), "{stderr}");
         assert!(!stderr.contains("private-canary"));
     }
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One ordered journey; splitting it would hide the sequence.
 fn session_spawn_live_child_retry_and_changed_request_conflict() {
     let root = tempfile::tempdir().unwrap();
     let daemon = start_graph_test_daemon_with_setup(&root, |_| {
@@ -2510,7 +2510,10 @@ fn session_spawn_live_child_retry_and_changed_request_conflict() {
         !history.has_more,
         "fixture admission history must fit this page"
     );
-    assert!(history.compatibility_issues.is_empty());
+    assert_eq!(
+        history.compatibility_issues,
+        [] as [bcode_session_models::SessionEventCompatibilityIssue; 0]
+    );
     assert!(
         history.events.iter().all(|event| !matches!(
             event.kind,
@@ -2564,7 +2567,7 @@ fn session_summary_reads_canonical_metadata_without_attachment() {
         Stdio::null(),
     );
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
     drop(daemon);
 }
 
@@ -2589,12 +2592,13 @@ fn controller_drive_process_rejects_unbounded_or_nonsemantic_batches() {
             },
         );
         assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(!String::from_utf8_lossy(&output.stderr).contains("unknown-private-canary"));
     }
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One ordered journey; splitting it would hide the sequence.
 fn controller_drive_live_question_consumes_canonical_answer() {
     use std::io::BufRead as _;
     let root = tempfile::tempdir().unwrap();
@@ -2760,7 +2764,7 @@ fn artifact_range_process_enforces_bounds_before_daemon_access() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(stderr.contains("invalid value"), "{stderr}");
         assert!(!stderr.contains("panicked"), "{stderr}");
     }
@@ -2781,7 +2785,7 @@ fn artifact_range_process_enforces_bounds_before_daemon_access() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(!stderr.contains("panicked"), "{stderr}");
     }
 }
@@ -2837,7 +2841,7 @@ fn exact_limit_interaction_json_reaches_daemon_access() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
     assert!(stderr.starts_with("error:"), "{stderr}");
     assert!(!stderr.contains("interaction JSON exceeds"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
@@ -2868,7 +2872,7 @@ fn interaction_stdin_enforces_the_same_byte_limit_as_files() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(code), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert_eq!(
             stderr.contains("interaction JSON exceeds 262144 bytes"),
             code == 2,
@@ -2956,7 +2960,7 @@ fn empty_plugin_commands_handle_closed_stdout_without_panicking() {
         };
         let output = run_cli_with_fixture(&arguments, false, Stdio::piped(), setup);
         assert!(output.status.success(), "{:?}", output.stderr);
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, [] as [u8; 0]);
         assert_eq!(
             output.stdout,
             if json {
@@ -3088,7 +3092,7 @@ fn plugin_list_exposes_manifest_identity_without_loading_native_code() {
         }
         let output = run_cli_with_fixture(&args, false, Stdio::piped(), plugin_discovery_fixture);
         assert!(output.status.success(), "{:?}", output.stderr);
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, [] as [u8; 0]);
         if json {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(
@@ -3125,7 +3129,7 @@ fn plugin_services_exposes_manifest_metadata_without_loading_native_code() {
         }
         let output = run_cli_with_fixture(&args, false, Stdio::piped(), setup);
         assert!(output.status.success(), "{:?}", output.stderr);
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, [] as [u8; 0]);
         if json {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(
@@ -3263,7 +3267,7 @@ fn plugin_check_rejects_future_abi_before_native_loading() {
         });
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(
             stderr.contains("uses unsupported ABI version 65535"),
             "{stderr}"
@@ -3277,6 +3281,7 @@ fn plugin_check_rejects_future_abi_before_native_loading() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One ordered journey; splitting it would hide the sequence.
 fn plugin_command_consumes_live_worktree_append_effect() {
     let root = tempfile::tempdir().unwrap();
     let git = Command::new("git")
@@ -3446,7 +3451,10 @@ fn plugin_command_consumes_live_worktree_append_effect() {
         result["outcome"]["result"]["code"], "plugin_context_denied",
         "{result}"
     );
-    assert!(result["effect_outcomes"].as_array().unwrap().is_empty());
+    assert_eq!(
+        result["effect_outcomes"].as_array().unwrap().as_slice(),
+        [] as [serde_json::Value; 0]
+    );
     drop(daemon);
 }
 
@@ -3585,7 +3593,7 @@ fn plugin_service_success_preserves_payload_and_zero_exit() {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(output.stderr.is_empty());
+            assert_eq!(output.stderr, [] as [u8; 0]);
             let payload = if json {
                 let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
                 assert!(envelope["error"].is_null());
@@ -3615,7 +3623,7 @@ fn plugin_service_help_discloses_failure_and_retry_semantics() {
     for operation in ["invoke", "call"] {
         let output = run_cli(&["plugin", operation, "--help"]);
         assert!(output.status.success());
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, [] as [u8; 0]);
         let text = String::from_utf8(output.stdout).unwrap();
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
@@ -3634,7 +3642,7 @@ fn plugin_service_help_discloses_failure_and_retry_semantics() {
 fn plugin_check_help_discloses_native_code_execution() {
     let output = run_cli(&["plugin", "check", "--help"]);
     assert!(output.status.success());
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, [] as [u8; 0]);
     let text = String::from_utf8(output.stdout).unwrap();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(text.contains("activation/deactivation callbacks"), "{text}");
@@ -3656,7 +3664,7 @@ fn plugin_daemon_operations_reject_ignored_local_roots() {
         let output = run_cli_with_state(&arguments, true);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{stderr}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(stderr.contains("cannot be used with"), "{stderr}");
         assert!(!stderr.contains("panicked"), "{stderr}");
     }
@@ -3727,7 +3735,7 @@ fn invalid_prompt_sources_fail_before_daemon_access_without_disclosure() {
             };
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(2), "{stderr}");
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, [] as [u8; 0]);
             assert!(stderr.contains(diagnostic), "{stderr}");
             assert!(!stderr.contains("private-prompt-marker"), "{stderr}");
             assert!(!stderr.contains("panicked"), "{stderr}");
@@ -3752,7 +3760,7 @@ fn follow_up_rejects_ignored_turn_admission_options() {
         args.extend(extra);
         let output = run_cli_with_state(&args, true);
         assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("cannot be used with"), "{stderr}");
     }
@@ -3768,7 +3776,7 @@ fn follow_up_rejects_ignored_turn_admission_options() {
         true,
     );
     assert_eq!(output.status.code(), Some(1), "{:?}", output.stderr);
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
 }
 
 #[test]
