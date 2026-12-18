@@ -3196,7 +3196,7 @@ async fn inventory_pages_pin_more_same_attempt_identities_than_read_bounds() {
     // that dropped early identities, or read them through such a tail, would lose the first.
     const IDENTITIES: usize = MAX_HARNESS_OBSERVATIONS + 1;
     const _: () = assert!(IDENTITIES > 2 * MAX_HARNESS_EXECUTION_ITEMS);
-    const _: () = assert!(IDENTITIES % MAX_HARNESS_EXECUTION_ITEMS != 0);
+    const _: () = assert!(!IDENTITIES.is_multiple_of(MAX_HARNESS_EXECUTION_ITEMS));
     // The concurrent update and the damaged middle page both sit at a page boundary in the
     // middle of the inventory.
     const MIDDLE: usize = 2 * MAX_HARNESS_EXECUTION_ITEMS;
