@@ -713,10 +713,11 @@ impl Panels {
         self.plan = None;
     }
 
-    /// Whether a panel of the body is being dragged.
+    /// Whether a panel or a divider of the body is being dragged.
     #[must_use]
     pub fn dragging(&self) -> bool {
-        self.layout.borrow().dragging().is_some()
+        let layout = self.layout.borrow();
+        layout.dragging().is_some() || layout.divider_dragging().is_some()
     }
 
     /// Whether the assistant has the keyboard, as the app last said.

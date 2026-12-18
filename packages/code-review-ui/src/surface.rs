@@ -1200,15 +1200,29 @@ impl ReviewSurface {
         // Side by side, the divider covers the assistant's left border; stacked, the bottom
         // border of the panel over it.
         let (x, y) = (slot.x - frame.body.x, slot.y - frame.body.y);
-        let rect = arrangement.dividers.iter().find_map(|divider| {
-            let rect = divider.rect;
-            let before = if right {
-                rect.x == x && rect.height > 1
-            } else {
-                rect.y + 1 == y && rect.width > 1
-            };
-            before.then_some(rect)
-        })?;
+        let (index, rect) =
+            arrangement
+                .dividers
+                .iter()
+                .enumerate()
+                .find_map(|(index, divider)| {
+                    let rect = divider.rect;
+                    let before = if right {
+                        rect.x == x && rect.height > 1
+                    } else {
+                        rect.y + 1 == y && rect.width > 1
+                    };
+                    before.then_some((index, rect))
+                })?;
+        // The assistant paints over the handle: keep the layout's highlight on it.
+        let layout = self.panels.layout.borrow();
+        let style = if layout.divider_dragging() == Some(index) {
+            Some(self.theme.panels.active_divider)
+        } else if layout.hovered_divider() == Some(index) {
+            Some(self.theme.panels.hovered_divider)
+        } else {
+            None
+        };
         Some((
             Rect::new(
                 frame.body.x + rect.x,
@@ -1216,7 +1230,7 @@ impl ReviewSurface {
                 rect.width,
                 rect.height,
             ),
-            None,
+            style,
         ))
     }
 
