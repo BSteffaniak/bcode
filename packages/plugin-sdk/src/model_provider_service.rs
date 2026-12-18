@@ -40,7 +40,7 @@ pub type Answer<T> = Result<T, ServiceResponse>;
 /// Whether `request` is addressed to the model-provider contract.
 #[must_use]
 pub fn is_model_provider_request(request: &ServiceRequest) -> bool {
-    request.interface_id == bcode_model::contract::INTERFACE_ID.as_str()
+    request.interface_id == bcode_model::contract::INTERFACE_ID_STR
 }
 
 /// The answer to an optional operation a provider does not implement.

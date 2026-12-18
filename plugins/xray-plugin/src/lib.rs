@@ -189,7 +189,7 @@ mod tests {
         let response = plugin.invoke_service(NativeServiceContext {
             plugin_id: PLUGIN_ID.to_owned(),
             request: ServiceRequest {
-                interface_id: bcode_command::contract::INTERFACE_ID.as_str().to_owned(),
+                interface_id: bcode_command::contract::INTERFACE_ID_STR.to_owned(),
                 operation: bcode_command::contract::OP_INVOKE.as_str().to_owned(),
                 payload: command_service::invoke_payload(request.clone()).unwrap(),
             },

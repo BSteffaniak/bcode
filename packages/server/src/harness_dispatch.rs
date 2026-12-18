@@ -379,8 +379,7 @@ async fn native_recovery_service(
         .iter()
         .filter(|(plugin, service)| {
             plugin == &request.instance.plugin_id
-                && service.interface_id
-                    == bcode_harness_models::recovery_contract::INTERFACE_ID.as_str()
+                && service.interface_id == bcode_harness_models::recovery_contract::INTERFACE_ID_STR
         })
         .count()
         != 1
@@ -396,7 +395,7 @@ async fn native_recovery_service(
         std::time::Duration::from_secs(30),
         view.invoke_service_with_bridge_scoped(
             &request.instance.plugin_id,
-            bcode_harness_models::recovery_contract::INTERFACE_ID.as_str(),
+            bcode_harness_models::recovery_contract::INTERFACE_ID_STR,
             operation.as_str(),
             payload,
             bcode_plugin::PluginInvocationScope::session(match &request.kind {
@@ -3035,8 +3034,7 @@ async fn selected_handoff_plan(
     namespace: &bcode_provider_auth_models::managed::AuthNamespace,
 ) -> Result<bcode_harness_models::HarnessLoginPlan, ErrorResponse> {
     type Endpoint = bcode_harness_models::terminal_auth_contract::client::PrepareLoginEndpoint;
-    let interface = bcode_harness_models::terminal_auth_contract::INTERFACE_ID;
-    let interface = interface.as_str();
+    let interface = bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR;
     let declared = interface_id == interface
         && state
             .plugins
@@ -3888,7 +3886,7 @@ async fn invoke_sensitive_auth(
         std::time::Duration::from_secs(30),
         view.invoke_service_with_bridge_scoped(
             &request.instance.plugin_id,
-            bcode_harness_models::contract::INTERFACE_ID.as_str(),
+            bcode_harness_models::contract::INTERFACE_ID_STR,
             request.kind.operation().as_str(),
             bytes,
             bcode_plugin::PluginInvocationScope::Global,

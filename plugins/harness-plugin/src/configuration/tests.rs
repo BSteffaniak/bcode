@@ -56,7 +56,7 @@ pub(super) fn context(config: Value, request: ServiceRequest) -> NativeServiceCo
 /// A raw request to the configuration interface, for payloads that are not frames.
 fn raw(operation: &str, payload: Vec<u8>) -> ServiceRequest {
     ServiceRequest {
-        interface_id: configuration_contract::INTERFACE_ID.as_str().to_owned(),
+        interface_id: configuration_contract::INTERFACE_ID_STR.to_owned(),
         operation: operation.to_owned(),
         payload,
     }

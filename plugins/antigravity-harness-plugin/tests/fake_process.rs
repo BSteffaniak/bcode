@@ -590,7 +590,7 @@ fn invoke_harness(
     let context = NativeServiceContext {
         plugin_id: "bcode.antigravity-harness".into(),
         request: ServiceRequest {
-            interface_id: bcode_harness_models::contract::INTERFACE_ID.as_str().into(),
+            interface_id: bcode_harness_models::contract::INTERFACE_ID_STR.into(),
             operation,
             payload: bcode_harness_models::encode_harness_request(&request)
                 .expect("encode harness request"),

@@ -79,7 +79,7 @@ fn context(grant: &Grant) -> NativeServiceContext {
     NativeServiceContext {
         plugin_id: crate::PLUGIN_ID.into(),
         request: ServiceRequest {
-            interface_id: bcode_harness_models::contract::INTERFACE_ID.as_str().into(),
+            interface_id: bcode_harness_models::contract::INTERFACE_ID_STR.into(),
             operation: "open".into(),
             payload: Vec::new(),
         },

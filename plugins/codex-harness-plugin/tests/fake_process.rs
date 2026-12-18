@@ -1531,7 +1531,7 @@ fn invoke_harness(
 ) -> bcode_harness_models::HarnessServiceResponse {
     let response = invoke_plugin(
         plugin,
-        bcode_harness_models::contract::INTERFACE_ID.as_str(),
+        bcode_harness_models::contract::INTERFACE_ID_STR,
         request.kind.operation().as_str(),
         bcode_harness_models::encode_harness_request(request).unwrap(),
     );
@@ -1545,7 +1545,7 @@ fn invoke_tool_queue(
 ) -> bcode_harness_models::ManagedToolQueueResponse {
     let response = invoke_plugin(
         plugin,
-        bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str(),
+        bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR,
         request.operation(),
         bcode_harness_models::encode_tool_queue_request(request).unwrap(),
     );

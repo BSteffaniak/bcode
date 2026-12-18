@@ -126,7 +126,7 @@ impl HostFailureObservers {
         let providers = plugins
             .registry()
             .service_registry()
-            .providers_for(contract::INTERFACE_ID.as_str())
+            .providers_for(contract::INTERFACE_ID_STR)
             .map(|providers| providers.iter().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
         if providers.is_empty() {

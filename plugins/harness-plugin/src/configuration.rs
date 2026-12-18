@@ -132,7 +132,7 @@ pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
         return ServiceResponse::error("invalid_context", "invalid managed configuration context");
     }
     if context.request.interface_id
-        == bcode_harness_models::registrations_contract::INTERFACE_ID.as_str()
+        == bcode_harness_models::registrations_contract::INTERFACE_ID_STR
     {
         return registrations::invoke(context);
     }

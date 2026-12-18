@@ -1301,7 +1301,7 @@ mod tests {
             .insert(
                 route_policy_key(
                     "owner",
-                    bcode_command::contract::INTERFACE_ID.as_str(),
+                    bcode_command::contract::INTERFACE_ID_STR,
                     bcode_command::contract::OP_INVOKE.as_str(),
                 ),
                 false,
@@ -1309,7 +1309,7 @@ mod tests {
         assert!(!route_policy_allows(
             &denied_bound,
             "owner",
-            bcode_command::contract::INTERFACE_ID.as_str(),
+            bcode_command::contract::INTERFACE_ID_STR,
             bcode_command::contract::OP_INVOKE.as_str()
         ));
     }
@@ -1523,7 +1523,7 @@ library = "libtest_command_context.dylib"
     /// A command invocation frame carrying `request`, which may be any value.
     fn command_frame(request: &impl serde::Serialize) -> Vec<u8> {
         bmux_plugin_sdk::service_contract::encode(
-            bcode_command::contract::INTERFACE_ID.as_str(),
+            bcode_command::contract::INTERFACE_ID_STR,
             bcode_command::contract::SERVICE_CONTRACT,
             &bmux_plugin_sdk::encode_service_message(&serde_json::json!({ "request": request }))
                 .unwrap(),
@@ -1549,7 +1549,7 @@ library = "libtest_command_context.dylib"
             client,
             command_context(root, "command-1"),
             "test.command-context".into(),
-            bcode_command::contract::INTERFACE_ID.as_str().into(),
+            bcode_command::contract::INTERFACE_ID_STR.into(),
             bcode_command::contract::OP_INVOKE.as_str().into(),
             command_payload("literal"),
         )
@@ -1579,7 +1579,7 @@ library = "libtest_command_context.dylib"
         let error = admitted_command(
             &state,
             "not.loaded",
-            bcode_command::contract::INTERFACE_ID.as_str(),
+            bcode_command::contract::INTERFACE_ID_STR,
             bcode_command::contract::OP_INVOKE.as_str(),
             &command_payload("literal"),
         )
@@ -1643,13 +1643,13 @@ library = "libtest_command_context.dylib"
         assert!(declared_route(
             &state,
             "test.command-context",
-            bcode_command::contract::INTERFACE_ID.as_str(),
+            bcode_command::contract::INTERFACE_ID_STR,
             "invoke"
         ));
         assert!(!declared_route(
             &state,
             "test.command-context",
-            bcode_command::contract::INTERFACE_ID.as_str(),
+            bcode_command::contract::INTERFACE_ID_STR,
             "list"
         ));
         let root = temp.path().canonicalize().unwrap();
@@ -1670,7 +1670,7 @@ library = "libtest_command_context.dylib"
                 client,
                 command_context(&root, "command-1"),
                 "test.command-context".into(),
-                bcode_command::contract::INTERFACE_ID.as_str().into(),
+                bcode_command::contract::INTERFACE_ID_STR.into(),
                 bcode_command::contract::OP_INVOKE.as_str().into(),
                 command_payload("literal")
             )
@@ -1681,13 +1681,13 @@ library = "libtest_command_context.dylib"
         for (id, interface, operation, command) in [
             (
                 "undeclared",
-                bcode_command::contract::INTERFACE_ID.as_str(),
+                bcode_command::contract::INTERFACE_ID_STR,
                 "invoke",
                 "not-declared",
             ),
             (
                 "wrong-operation",
-                bcode_command::contract::INTERFACE_ID.as_str(),
+                bcode_command::contract::INTERFACE_ID_STR,
                 "arbitrary",
                 "literal",
             ),
@@ -1721,7 +1721,7 @@ library = "libtest_command_context.dylib"
                 client,
                 command_context(&root, "cancelled-command"),
                 "test.command-context".into(),
-                bcode_command::contract::INTERFACE_ID.as_str().into(),
+                bcode_command::contract::INTERFACE_ID_STR.into(),
                 bcode_command::contract::OP_INVOKE.as_str().into(),
                 command_payload("literal")
             )

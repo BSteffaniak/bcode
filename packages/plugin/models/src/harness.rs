@@ -18,7 +18,7 @@ impl HarnessContribution {
     /// Rejects unsupported versions/interfaces, blank or excessive identifiers/labels.
     pub fn validate(&self) -> Result<(), HarnessContractError> {
         if self.schema_version != HARNESS_SCHEMA_VERSION
-            || self.service_interface_id != contract::INTERFACE_ID.as_str()
+            || self.service_interface_id != contract::INTERFACE_ID_STR
         {
             return Err(HarnessContractError::UnsupportedVersion);
         }
@@ -56,7 +56,7 @@ mod tests {
             schema_version: 1,
             harness_id: "native".into(),
             display_name: "Native".into(),
-            service_interface_id: contract::INTERFACE_ID.as_str().into(),
+            service_interface_id: contract::INTERFACE_ID_STR.into(),
         };
         assert!(value.validate().is_ok());
         value.schema_version = 2;

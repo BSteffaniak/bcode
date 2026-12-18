@@ -141,7 +141,7 @@ fn the_slash_command_opens_the_surface_at_the_named_run() {
     );
     let invoke = |args: Value| {
         let request = bcode_plugin_sdk::ServiceRequest {
-            interface_id: bcode_command::contract::INTERFACE_ID.as_str().into(),
+            interface_id: bcode_command::contract::INTERFACE_ID_STR.into(),
             operation: bcode_command::contract::OP_INVOKE.as_str().into(),
             payload: bcode_plugin_sdk::command_service::invoke_payload(
                 serde_json::from_value(json!({

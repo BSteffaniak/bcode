@@ -621,7 +621,7 @@ impl HarnessPluginTransport {
                 .await?
                 .invoke_service_with_bridge_scoped(
                     plugin_id,
-                    bcode_harness_models::contract::INTERFACE_ID.as_str(),
+                    bcode_harness_models::contract::INTERFACE_ID_STR,
                     request.kind.operation().as_str(),
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
@@ -694,8 +694,7 @@ impl HarnessPluginTransport {
             .services
             .iter()
             .filter(|service| {
-                service.interface_id
-                    == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
+                service.interface_id == bcode_harness_models::candidates_contract::INTERFACE_ID_STR
             })
             .count()
             != 1
@@ -710,7 +709,7 @@ impl HarnessPluginTransport {
                 .await?
                 .invoke_service_with_bridge_scoped(
                     plugin_id,
-                    bcode_harness_models::candidates_contract::INTERFACE_ID.as_str(),
+                    bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
                     bcode_harness_models::candidates_contract::OP_DISCOVER_CANDIDATES.as_str(),
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
@@ -755,8 +754,7 @@ impl HarnessPluginTransport {
             .services
             .iter()
             .filter(|service| {
-                service.interface_id
-                    == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
+                service.interface_id == bcode_harness_models::candidates_contract::INTERFACE_ID_STR
             })
             .count()
             != 1
@@ -771,7 +769,7 @@ impl HarnessPluginTransport {
                 .await?
                 .invoke_service_with_bridge_scoped(
                     plugin_id,
-                    bcode_harness_models::candidates_contract::INTERFACE_ID.as_str(),
+                    bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
                     bcode_harness_models::candidates_contract::OP_PREPARE_CANDIDATE.as_str(),
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
@@ -844,7 +842,7 @@ impl HarnessPluginTransport {
                 .await?
                 .invoke_service_with_bridge_scoped(
                     plugin_id,
-                    bcode_harness_models::models_contract::INTERFACE_ID.as_str(),
+                    bcode_harness_models::models_contract::INTERFACE_ID_STR,
                     request.kind.operation(),
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,
@@ -916,7 +914,7 @@ impl HarnessPluginTransport {
                 .await?
                 .invoke_service_with_bridge_scoped(
                     plugin_id,
-                    bcode_harness_models::contract::INTERFACE_ID.as_str(),
+                    bcode_harness_models::contract::INTERFACE_ID_STR,
                     operation,
                     bytes,
                     bcode_plugin::PluginInvocationScope::Global,

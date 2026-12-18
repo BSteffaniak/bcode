@@ -42,7 +42,7 @@ impl RustPlugin for FilesystemPlugin {
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
-            interface if interface == bcode_filesystem_models::contract::INTERFACE_ID.as_str() => {
+            interface if interface == bcode_filesystem_models::contract::INTERFACE_ID_STR => {
                 path_search::invoke(&context)
             }
             _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(&context),

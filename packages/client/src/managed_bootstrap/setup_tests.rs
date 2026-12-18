@@ -71,7 +71,7 @@ fn frame(request: HarnessNativeSetupRequest) -> Vec<u8> {
 
 fn accepts(request: HarnessNativeSetupRequest) -> bool {
     validate_route(
-        contract::INTERFACE_ID.as_str(),
+        contract::INTERFACE_ID_STR,
         contract::OP_PREPARE_SETUP.as_str(),
         &frame(request),
     )
@@ -80,8 +80,7 @@ fn accepts(request: HarnessNativeSetupRequest) -> bool {
 
 #[test]
 fn native_setup_has_its_own_bounded_allowance_without_widening_other_routes() {
-    let interface = contract::INTERFACE_ID;
-    let interface = interface.as_str();
+    let interface = contract::INTERFACE_ID_STR;
     let mut value = proposal();
     value.adapter_configuration["preserved"] = json!("x".repeat(5000));
     let payload = frame(value.clone());
@@ -93,7 +92,7 @@ fn native_setup_has_its_own_bounded_allowance_without_widening_other_routes() {
     assert!(validate_route("arbitrary.service/v1", "prepare_setup", &payload).is_err());
     assert!(
         validate_route(
-            bcode_harness_models::candidates_contract::INTERFACE_ID.as_str(),
+            bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
             "prepare_candidate",
             &payload
         )
@@ -127,7 +126,7 @@ fn native_setup_rejects_malformed_and_uncorrelated_proposals() {
     };
     assert!(!accepts(value));
     for payload in [b"{}".as_slice(), b"null".as_slice()] {
-        assert!(validate_route(contract::INTERFACE_ID.as_str(), "prepare_setup", payload).is_err());
+        assert!(validate_route(contract::INTERFACE_ID_STR, "prepare_setup", payload).is_err());
     }
 }
 

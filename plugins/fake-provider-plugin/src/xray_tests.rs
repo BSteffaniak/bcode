@@ -13,7 +13,7 @@ fn fixture_context() -> NativeServiceContext {
     let mut context: NativeServiceContext = serde_json::from_value(serde_json::json!({
         "plugin_id": "bcode.fake-provider",
         "request": {
-            "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+            "interface_id": bcode_model::contract::INTERFACE_ID_STR,
             "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
             "payload": bcode_model::run_turn_payload(&request).unwrap()
         }

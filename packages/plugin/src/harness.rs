@@ -43,7 +43,7 @@ pub fn harness_contribution(
     let mut services = manifest
         .services
         .iter()
-        .filter(|service| service.interface_id == contract::INTERFACE_ID.as_str());
+        .filter(|service| service.interface_id == contract::INTERFACE_ID_STR);
     let service = services.next().ok_or(HarnessRoutingError::Unavailable)?;
     if services.next().is_some() {
         return Err(HarnessRoutingError::Ambiguous);
@@ -115,7 +115,7 @@ impl PluginHost {
                 || !manifest
                     .services
                     .iter()
-                    .any(|service| service.interface_id == contract::INTERFACE_ID.as_str())
+                    .any(|service| service.interface_id == contract::INTERFACE_ID_STR)
             {
                 continue;
             }
@@ -172,7 +172,7 @@ impl PluginHost {
         let response = self
             .invoke_service(
                 &request.instance.plugin_id,
-                contract::INTERFACE_ID.as_str(),
+                contract::INTERFACE_ID_STR,
                 request.kind.operation().as_str(),
                 payload,
             )
@@ -188,7 +188,7 @@ mod tests {
     fn discovery_uses_manifest_owner_and_rejects_duplicate_services() {
         let mut manifest: PluginManifest = serde_json::from_value(serde_json::json!({
             "id": "canonical-plugin", "name": "Native", "version": "1.0.0",
-            "services": [{ "interface_id": contract::INTERFACE_ID.as_str(), "name": "Native Harness" }],
+            "services": [{ "interface_id": contract::INTERFACE_ID_STR, "name": "Native Harness" }],
             "runtime": { "type": "native", "abi_version": crate::CURRENT_PLUGIN_ABI_VERSION, "library": "native.so" }
         })).unwrap();
         let registered = harness_contribution(&manifest).unwrap();

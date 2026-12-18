@@ -74,7 +74,7 @@ fn select_terminal_auth_interface(
     let mut matching = services.iter().filter(|service| {
         service.plugin_id == plugin_id
             && service.interface_id
-                == bcode_harness_models::terminal_auth_contract::INTERFACE_ID.as_str()
+                == bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR
     });
     let selected = matching.next();
     if matching.next().is_some() {

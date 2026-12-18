@@ -672,7 +672,7 @@ mod tests {
         let context: NativeServiceContext = serde_json::from_value(serde_json::json!({
             "plugin_id": PLUGIN_ID,
             "request": {
-                "interface_id": bcode_command::contract::INTERFACE_ID.as_str(),
+                "interface_id": bcode_command::contract::INTERFACE_ID_STR,
                 "operation": bcode_command::contract::OP_INVOKE.as_str(),
                 "payload": []
             }

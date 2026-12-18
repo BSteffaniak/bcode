@@ -136,8 +136,7 @@ fn malformed_auth_and_unknown_profile_are_not_deferred() {
 fn managed_route_surface_rejects_models_and_arbitrary_services() {
     use bcode_harness_models::HarnessInstanceSelection;
     use bcode_harness_models::configuration_contract::{self as contract, client};
-    let configuration = contract::INTERFACE_ID;
-    let configuration = configuration.as_str();
+    let configuration = contract::INTERFACE_ID_STR;
     let catalog =
         bcode_plugin_sdk::endpoint_request_payload::<client::CatalogEndpoint>(&()).unwrap();
     let prepare = |selection| {

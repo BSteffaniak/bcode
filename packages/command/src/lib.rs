@@ -139,7 +139,7 @@ impl CommandEffect {
 /// Whether `interface_id`/`operation` names a command invocation.
 #[must_use]
 pub fn is_command_invocation(interface_id: &str, operation: &str) -> bool {
-    interface_id == contract::INTERFACE_ID.as_str() && operation == contract::OP_INVOKE.as_str()
+    interface_id == contract::INTERFACE_ID_STR && operation == contract::OP_INVOKE.as_str()
 }
 
 /// The canonical session a contract session id names.

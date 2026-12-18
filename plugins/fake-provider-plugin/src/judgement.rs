@@ -259,7 +259,7 @@ mod tests {
     #[test]
     fn fake_provider_rejects_unrelated_and_future_interfaces() {
         for interface_id in [
-            bcode_model::contract::INTERFACE_ID.as_str(),
+            bcode_model::contract::INTERFACE_ID_STR,
             "bcode.judgement-model-provider/v2",
         ] {
             let response = invoke(&ServiceRequest {

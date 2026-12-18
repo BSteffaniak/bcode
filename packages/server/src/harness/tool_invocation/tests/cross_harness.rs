@@ -156,9 +156,9 @@ async fn bundled_harness_plugins_declare_tool_queue_and_managed_tools_manifests(
             .unwrap_or_else(|| panic!("expected manifest for {plugin_id}"));
         assert!(
             manifest.services.iter().any(|service| service.interface_id
-                == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()),
+                == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR),
             "{plugin_id} must declare {}",
-            bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+            bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
         );
         assert_ne!(
             manifest.managed_tools.covered_tools,

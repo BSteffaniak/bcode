@@ -16,7 +16,7 @@ use crate::{ServiceRequest, ServiceResponse, decode_endpoint_request, endpoint_r
 /// Whether `request` is addressed to the tool contract.
 #[must_use]
 pub fn is_tool_request(request: &ServiceRequest) -> bool {
-    request.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
+    request.interface_id == bcode_tool::contract::INTERFACE_ID_STR
 }
 
 /// Answer one tool-contract request.

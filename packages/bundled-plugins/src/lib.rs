@@ -798,7 +798,7 @@ mod tests {
         let response = host
             .invoke_service(
                 "bcode.vox",
-                bcode_command::contract::INTERFACE_ID.as_str(),
+                bcode_command::contract::INTERFACE_ID_STR,
                 bcode_command::contract::OP_INVOKE.as_str(),
                 bcode_plugin_sdk::command_service::invoke_payload(
                     bcode_command::InvokeCommandRequest {
@@ -950,9 +950,11 @@ mod tests {
         host.loaded_plugins()
             .iter()
             .filter(|plugin| {
-                plugin.manifest().services.iter().any(|service| {
-                    service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
-                })
+                plugin
+                    .manifest()
+                    .services
+                    .iter()
+                    .any(|service| service.interface_id == bcode_tool::contract::INTERFACE_ID_STR)
             })
             .map(|plugin| {
                 let catalog = plugin

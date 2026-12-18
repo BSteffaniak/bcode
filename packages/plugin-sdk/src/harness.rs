@@ -30,7 +30,7 @@ pub trait HarnessService {
 pub fn decode_harness_request(
     context: &NativeServiceContext,
 ) -> Result<HarnessRequest, HarnessContractError> {
-    if context.request.interface_id != contract::INTERFACE_ID.as_str() {
+    if context.request.interface_id != contract::INTERFACE_ID_STR {
         return Err(HarnessContractError::UnsupportedVersion);
     }
     let request = bcode_harness_models::decode_harness_request(
@@ -116,7 +116,7 @@ mod tests {
         NativeServiceContext {
             plugin_id: "plugin".into(),
             request: crate::ServiceRequest {
-                interface_id: contract::INTERFACE_ID.as_str().into(),
+                interface_id: contract::INTERFACE_ID_STR.into(),
                 operation: "inspect".into(),
                 payload: encode_harness_request(&request).unwrap(),
             },

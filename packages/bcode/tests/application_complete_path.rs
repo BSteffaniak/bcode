@@ -175,7 +175,7 @@ async fn independent_consumer() {
         services
             .iter()
             .any(|service| service.plugin_id == "bcode.fake-provider"
-                && service.interface_id == bcode_model::contract::INTERFACE_ID.as_str()),
+                && service.interface_id == bcode_model::contract::INTERFACE_ID_STR),
         "standalone daemon did not register the selectively compiled fake provider; loaded plugin services={services:?}"
     );
     assert!(

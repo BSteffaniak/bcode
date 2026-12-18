@@ -137,7 +137,7 @@ pub fn dispatch(
     if bcode_plugin_sdk::command_service::is_command_request(request) {
         return command(request, control);
     }
-    if request.interface_id == vox_actions::INTERFACE_ID.as_str() {
+    if request.interface_id == vox_actions::INTERFACE_ID_STR {
         type Endpoint = vox_actions::client::ActionEndpoint;
         return match decode_endpoint_request::<Endpoint>(request) {
             Ok(request) => endpoint_response::<Endpoint>(
@@ -151,7 +151,7 @@ pub fn dispatch(
             Err(response) => response,
         };
     }
-    if request.interface_id == vox_status::INTERFACE_ID.as_str() {
+    if request.interface_id == vox_status::INTERFACE_ID_STR {
         type Endpoint = vox_status::client::StatusEndpoint;
         return match decode_endpoint_request::<Endpoint>(request) {
             Ok(()) => endpoint_response::<Endpoint>(&status(control.as_deref()).map_err(

@@ -1114,7 +1114,7 @@ fn oversized_or_malformed_requests_do_not_start_a_runtime() {
         let context = NativeServiceContext {
             plugin_id: PLUGIN_ID.into(),
             request: bcode_plugin_sdk::ServiceRequest {
-                interface_id: bcode_harness_models::contract::INTERFACE_ID.as_str().into(),
+                interface_id: bcode_harness_models::contract::INTERFACE_ID_STR.into(),
                 operation: "open".into(),
                 payload,
             },
@@ -1131,9 +1131,9 @@ fn oversized_or_malformed_requests_do_not_start_a_runtime() {
 }
 #[test]
 fn terminal_auth_refuses_malformed_preparation_without_starting_runtime() {
-    let interface = bcode_harness_models::terminal_auth_contract::INTERFACE_ID;
+    let interface = bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR;
     let operation = bcode_harness_models::terminal_auth_contract::OP_PREPARE_LOGIN;
-    let (interface, operation) = (interface.as_str(), operation.as_str());
+    let operation = operation.as_str();
     {
         for (operation, payload, code) in [
             (operation, b"not-json".to_vec(), "invalid_request"),

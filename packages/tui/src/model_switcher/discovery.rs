@@ -406,7 +406,7 @@ async fn provider_names(
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|service| service.interface_id == bcode_model::contract::INTERFACE_ID.as_str())
+        .filter(|service| service.interface_id == bcode_model::contract::INTERFACE_ID_STR)
         .map(|service| {
             let name = service
                 .name

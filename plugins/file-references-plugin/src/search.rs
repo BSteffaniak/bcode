@@ -184,7 +184,7 @@ fn discover(
                 invocation_id: String::new(),
                 request_id: format!("{}:paths", request.request_id),
                 route_id: None,
-                interface_id: contract::INTERFACE_ID.as_str().to_owned(),
+                interface_id: contract::INTERFACE_ID_STR.to_owned(),
                 operation: contract::OP_SEARCH_PATHS.as_str().to_owned(),
                 payload,
             },

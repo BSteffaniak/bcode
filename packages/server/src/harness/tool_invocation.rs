@@ -394,8 +394,7 @@ pub(super) async fn build_bridged_tool_advertisements(
         .get(plugin_id)
         .is_some_and(|manifest| {
             manifest.services.iter().any(|service| {
-                service.interface_id
-                    == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+                service.interface_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
             })
         });
     if !supports_queue {

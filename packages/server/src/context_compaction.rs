@@ -3918,7 +3918,7 @@ async fn dispatch_synthesis_request_inner(
             .plugins
             .invoke_service_with_events(
                 &provider_plugin_id,
-                bcode_model::contract::INTERFACE_ID.as_str(),
+                bcode_model::contract::INTERFACE_ID_STR,
                 bcode_model::contract::OP_RUN_TURN.as_str(),
                 payload,
             )

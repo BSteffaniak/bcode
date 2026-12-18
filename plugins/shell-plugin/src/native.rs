@@ -86,9 +86,8 @@ fn invoke_shell_service(context: &NativeServiceContext) -> ServiceResponse {
         return match crate::background::jobs()
             .respond(&context.request.operation, &context.request.payload)
         {
-            Ok(value) => ServiceResponse::json(&value).unwrap_or_else(|error| {
-                ServiceResponse::error("encode_failed", error.to_string())
-            }),
+            Ok(value) => ServiceResponse::json(&value)
+                .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string())),
             Err((code, message)) => ServiceResponse::error(code, message),
         };
     }
@@ -464,7 +463,10 @@ fn invoke_tool(
         }
     }
     if request.name == SHELL_RUN_TOOL_NAME
-        && arguments.get("background").and_then(serde_json::Value::as_bool) == Some(true)
+        && arguments
+            .get("background")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
     {
         return run_background_shell_tool(
             context,
@@ -531,7 +533,9 @@ fn shell_job_tool(
         Err(message) => return error(message.to_string()),
     };
     let Some(session_id) = descriptor.session_id.as_deref() else {
-        return error("shell.job needs the invoking session, which the host did not provide".into());
+        return error(
+            "shell.job needs the invoking session, which the host did not provide".into(),
+        );
     };
     let cancellation = context.cancellation.clone();
     crate::background::jobs().job_tool(
@@ -2964,7 +2968,7 @@ mod tests {
         let mut context = NativeServiceContext {
             plugin_id: "bcode.shell".to_string(),
             request: ServiceRequest {
-                interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_string(),
+                interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_string(),
                 operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_string(),
                 payload: Vec::new(),
             },

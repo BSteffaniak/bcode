@@ -65,7 +65,7 @@ impl RustPlugin for InboxPlugin {
                 Ok(invoke_command(&request))
             });
         }
-        if context.request.interface_id == contract::INTERFACE_ID.as_str() {
+        if context.request.interface_id == contract::INTERFACE_ID_STR {
             return service::invoke(&context.request);
         }
         ServiceResponse::error(

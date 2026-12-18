@@ -1,4 +1,4 @@
-//! Deterministic conformance checks for [`bcode_model::contract::INTERFACE_ID.as_str()`] adapters.
+//! Deterministic conformance checks for [`bcode_model::contract::INTERFACE_ID_STR`] adapters.
 //!
 //! The suite uses only the public typed provider operations, and serves every turn through the
 //! push-streamed [`bcode_model::contract::OP_RUN_TURN.as_str()`] call. Provider authors can therefore run

@@ -29,7 +29,7 @@ pub fn import_providers(state: &ServerState) -> std::collections::BTreeSet<Strin
         .plugins
         .registry()
         .service_registry()
-        .providers_for(contract::INTERFACE_ID.as_str())
+        .providers_for(contract::INTERFACE_ID_STR)
         .cloned()
         .unwrap_or_default()
 }
@@ -1239,7 +1239,7 @@ pub async fn call_import_service(
         return super::plugin_operations::invoke_service(
             state,
             plugin_id,
-            contract::INTERFACE_ID.as_str(),
+            contract::INTERFACE_ID_STR,
             operation.to_owned(),
             payload.to_vec(),
         )

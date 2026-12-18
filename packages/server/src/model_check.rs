@@ -232,7 +232,7 @@ async fn check_one(
         deadline,
         state.plugins.invoke_service_with_events_and_bridge_scoped(
             &provider_id,
-            bcode_model::contract::INTERFACE_ID.as_str().to_owned(),
+            bcode_model::contract::INTERFACE_ID_STR.to_owned(),
             bcode_model::contract::OP_RUN_TURN.as_str().to_owned(),
             payload,
             PluginInvocationScope::Global,

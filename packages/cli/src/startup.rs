@@ -257,7 +257,7 @@ async fn route_backend_selection(
     // Provider preferences returned above; any remaining saved route is native.
     if !host.has_service(
         "bcode.harness",
-        bcode_harness_models::configuration_contract::INTERFACE_ID.as_str(),
+        bcode_harness_models::configuration_contract::INTERFACE_ID_STR,
     ) {
         if remembered_managed {
             return Err(CliError::InvalidArguments("Remembered managed route is disabled; enable it in Setup or explicitly change the execution preference. No provider fallback was selected".into()));
@@ -1427,7 +1427,7 @@ fn local_readiness_with_policy(
         .provider_plugin_id
         .as_deref()
         .ok_or("Choose a provider connection to get started.")?;
-    if !host.has_service(plugin_id, bcode_model::contract::INTERFACE_ID.as_str()) {
+    if !host.has_service(plugin_id, bcode_model::contract::INTERFACE_ID_STR) {
         return Err(
             "The selected model provider is disabled or unavailable. Enable that provider or choose a connection explicitly.",
         );

@@ -218,7 +218,7 @@ impl ManagedSessionClient {
             .plugin_services()
             .await?
             .into_iter()
-            .filter(|service| service.interface_id == bcode_model::contract::INTERFACE_ID.as_str())
+            .filter(|service| service.interface_id == bcode_model::contract::INTERFACE_ID_STR)
             .map(|service| service.plugin_id)
             .collect())
     }
@@ -577,7 +577,7 @@ fn validate_route(interface: &str, operation: &str, payload: &[u8]) -> Result<()
     let invalid = || {
         ClientError::Protocol("managed bootstrap only permits validated managed operations".into())
     };
-    if interface == bcode_harness_models::configuration_contract::INTERFACE_ID.as_str() {
+    if interface == bcode_harness_models::configuration_contract::INTERFACE_ID_STR {
         return validate_configuration_request(operation, payload);
     }
     if interface != MANAGED_SESSION_INTERFACE_ID

@@ -677,7 +677,7 @@ async fn queue_service_is_not_a_public_or_invocation_routing_capability() {
     let direct = crate::plugin_operations::invoke_service(
         &state,
         "test.managed-tools",
-        bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str(),
+        bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR,
         "bind".into(),
         vec![],
     )
@@ -685,7 +685,7 @@ async fn queue_service_is_not_a_public_or_invocation_routing_capability() {
     assert!(direct.is_err());
     let discovered = crate::plugin_operations::call_service(
         &state,
-        bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str(),
+        bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR,
         "bind".into(),
         vec![],
     )
@@ -693,7 +693,7 @@ async fn queue_service_is_not_a_public_or_invocation_routing_capability() {
     assert!(discovered.is_err());
     assert!(
         crate::managed_callback_route_refusal(
-            bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+            bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
         )
         .is_some()
     );

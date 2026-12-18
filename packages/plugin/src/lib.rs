@@ -416,7 +416,7 @@ pub struct PluginManifest {
 }
 
 fn default_tool_service_interface_id() -> String {
-    bcode_tool::contract::INTERFACE_ID.as_str().to_owned()
+    bcode_tool::contract::INTERFACE_ID_STR.to_owned()
 }
 
 /// One native tool of a harness plugin, described for Bcode's tool policy.
@@ -564,8 +564,8 @@ impl PluginManifest {
     pub fn presentation_declaration(&self) -> PluginPresentationDeclaration {
         // Native harnesses produce tool units too: the native agent's own tools.
         let provides_tools = self.services.iter().any(|service| {
-            service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
-                || service.interface_id == bcode_harness_models::contract::INTERFACE_ID.as_str()
+            service.interface_id == bcode_tool::contract::INTERFACE_ID_STR
+                || service.interface_id == bcode_harness_models::contract::INTERFACE_ID_STR
         });
         self.presentation.effective(&self.id, provides_tools)
     }
@@ -660,7 +660,7 @@ fn validate_tool_presentation_declarations<'a>(
         let has_tool_service = manifest
             .services
             .iter()
-            .any(|service| service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str());
+            .any(|service| service.interface_id == bcode_tool::contract::INTERFACE_ID_STR);
         // `[presentation]` is display-only: problems are reported, never load failures.
         for diagnostic in manifest.presentation_declaration().diagnostics {
             tracing::warn!(
@@ -831,7 +831,7 @@ fn validate_command_invocation_declaration(
     let mut services = manifest
         .services
         .iter()
-        .filter(|service| service.interface_id == bcode_command::contract::INTERFACE_ID.as_str());
+        .filter(|service| service.interface_id == bcode_command::contract::INTERFACE_ID_STR);
     if services.next().is_some_and(|service| {
         service.permits_invocation(bcode_command::contract::OP_INVOKE.as_str())
     }) && services.next().is_none()
@@ -840,7 +840,7 @@ fn validate_command_invocation_declaration(
     }
     Err(PluginLoadError::CommandInvocationDeclaration {
         plugin_id: manifest.id.clone(),
-        interface_id: bcode_command::contract::INTERFACE_ID.as_str().to_owned(),
+        interface_id: bcode_command::contract::INTERFACE_ID_STR.to_owned(),
     })
 }
 
@@ -5880,17 +5880,15 @@ fn admission_class(
 }
 
 fn classify_invocation(interface_id: &str, operation: &str) -> PluginInvocationClass {
-    let tool = bcode_tool::contract::INTERFACE_ID;
+    let tool = bcode_tool::contract::INTERFACE_ID_STR;
     match (interface_id, operation) {
         (interface, operation)
-            if interface == tool.as_str()
-                && operation == bcode_tool::contract::OP_INVOKE_TOOL.as_str() =>
+            if interface == tool && operation == bcode_tool::contract::OP_INVOKE_TOOL.as_str() =>
         {
             PluginInvocationClass::ToolExecution
         }
         (interface, operation)
-            if interface == tool.as_str()
-                && operation == bcode_tool::contract::OP_LIST_TOOLS.as_str() =>
+            if interface == tool && operation == bcode_tool::contract::OP_LIST_TOOLS.as_str() =>
         {
             PluginInvocationClass::Query
         }
@@ -7809,7 +7807,7 @@ library = "libexample_plugin.dylib"
     #[test]
     fn rejects_invalid_tool_presentation_metadata() {
         let mut manifest = test_manifest("bcode.invalid-presentation");
-        manifest.services[0].interface_id = bcode_tool::contract::INTERFACE_ID.as_str().to_owned();
+        manifest.services[0].interface_id = bcode_tool::contract::INTERFACE_ID_STR.to_owned();
         manifest.tool_presentations = vec![PluginToolPresentationDeclaration {
             tool_name: "filesystem.write".to_owned(),
             request_schema: "bcode.filesystem.request-draft.write".to_owned(),
@@ -7832,7 +7830,7 @@ library = "libexample_plugin.dylib"
     #[test]
     fn rejects_tool_presentation_without_matching_adapter() {
         let mut manifest = test_manifest("bcode.invalid-presentation");
-        manifest.services[0].interface_id = bcode_tool::contract::INTERFACE_ID.as_str().to_owned();
+        manifest.services[0].interface_id = bcode_tool::contract::INTERFACE_ID_STR.to_owned();
         manifest.tool_presentations = vec![PluginToolPresentationDeclaration {
             tool_name: "filesystem.write".to_owned(),
             request_schema: "bcode.filesystem.request-draft.write".to_owned(),
@@ -7855,13 +7853,13 @@ library = "libexample_plugin.dylib"
     #[test]
     fn rejects_ambiguous_tool_presentation_ownership() {
         let mut first = test_manifest("bcode.first");
-        first.services[0].interface_id = bcode_tool::contract::INTERFACE_ID.as_str().to_owned();
+        first.services[0].interface_id = bcode_tool::contract::INTERFACE_ID_STR.to_owned();
         first.visual_adapters.push(PluginVisualAdapterDeclaration {
             id: "draft".to_owned(),
             schema: "test.draft".to_owned(),
             min_schema_version: Some(1),
             max_schema_version: Some(1),
-            service_interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
+            service_interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
             surfaces: vec!["tui".to_owned()],
             priority: 0,
             producer_default: true,
@@ -12485,7 +12483,7 @@ library = "libexample_plugin.dylib"
                 schema: "test.visual".to_owned(),
                 min_schema_version: Some(1),
                 max_schema_version: Some(1),
-                service_interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
+                service_interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
                 surfaces: vec!["tui".to_owned()],
                 priority: 10,
                 producer_default: true,
@@ -12497,7 +12495,7 @@ library = "libexample_plugin.dylib"
             schema: "test.visual".to_owned(),
             min_schema_version: Some(1),
             max_schema_version: Some(1),
-            service_interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
+            service_interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
             surfaces: vec!["tui".to_owned()],
             priority: 20,
             producer_default: false,
@@ -12526,7 +12524,7 @@ library = "libexample_plugin.dylib"
             schema: "test.visual".to_owned(),
             min_schema_version: Some(1),
             max_schema_version: Some(1),
-            service_interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
+            service_interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
             surfaces: vec!["tui".to_owned()],
             priority: 10,
             producer_default,

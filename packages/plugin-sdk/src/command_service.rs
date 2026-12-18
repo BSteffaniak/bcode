@@ -13,7 +13,7 @@ use crate::{ServiceRequest, ServiceResponse, decode_endpoint_request, endpoint_r
 /// Whether `request` is addressed to the command contract.
 #[must_use]
 pub fn is_command_request(request: &ServiceRequest) -> bool {
-    request.interface_id == bcode_command::contract::INTERFACE_ID.as_str()
+    request.interface_id == bcode_command::contract::INTERFACE_ID_STR
 }
 
 /// Answer one command-contract request whose owner lists no commands of its

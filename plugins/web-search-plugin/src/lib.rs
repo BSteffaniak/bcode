@@ -998,7 +998,7 @@ fn prepare_web_tool(
             })
             .and_then(|routes| {
                 routes.into_iter().find(|route| {
-                    route.interface_id == bcode_model::contract::INTERFACE_ID.as_str()
+                    route.interface_id == bcode_model::contract::INTERFACE_ID_STR
                         && route.operations.iter().any(|operation| {
                             operation == bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str()
                         })
@@ -1034,7 +1034,7 @@ fn search_model_native(
                 invocation_id: invocation_id.to_string(),
                 request_id: format!("{invocation_id}-model-native-search"),
                 route_id: Some(route_id),
-                interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_string(),
+                interface_id: bcode_model::contract::INTERFACE_ID_STR.to_string(),
                 operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH
                     .as_str()
                     .to_string(),
@@ -3130,7 +3130,7 @@ mod tests {
         let native_context = NativeServiceContext {
             plugin_id: WEB_SEARCH_PLUGIN_ID.to_owned(),
             request: ServiceRequest {
-                interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
+                interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
                 operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_owned(),
                 payload: Vec::new(),
             },
@@ -3878,7 +3878,7 @@ mod tests {
         assert_eq!(request.route_id.as_deref(), Some("test-provider-route"));
         assert_eq!(
             request.interface_id,
-            bcode_model::contract::INTERFACE_ID.as_str()
+            bcode_model::contract::INTERFACE_ID_STR
         );
         assert_eq!(
             request.operation,

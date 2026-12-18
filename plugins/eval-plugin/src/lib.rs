@@ -324,7 +324,7 @@ mod tests {
 
     fn service_request(command_id: &str) -> ServiceRequest {
         ServiceRequest {
-            interface_id: bcode_command::contract::INTERFACE_ID.as_str().to_string(),
+            interface_id: bcode_command::contract::INTERFACE_ID_STR.to_string(),
             operation: bcode_command::contract::OP_INVOKE.as_str().to_string(),
             payload: bcode_plugin_sdk::command_service::invoke_payload(
                 bcode_command::InvokeCommandRequest {

@@ -429,7 +429,7 @@ impl AuthBrokerProviderPlugin {
     }
     fn handle(&self, context: &NativeServiceContext) -> Result<ServiceResponse, Failure> {
         let request = &context.request;
-        if request.interface_id == setup::contract::auth_broker_setup::INTERFACE_ID.as_str() {
+        if request.interface_id == setup::contract::auth_broker_setup::INTERFACE_ID_STR {
             type Endpoint = setup::contract::auth_broker_setup::client::PrepareEndpoint;
             let input = match bcode_plugin_sdk::decode_endpoint_request::<Endpoint>(request) {
                 Ok(call) => call.request,
@@ -1078,7 +1078,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "plugin_id": PROVIDER,
             "request": {
-                "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+                "interface_id": bcode_model::contract::INTERFACE_ID_STR,
                 "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
                 "payload": bcode_model::run_turn_payload(request).expect("payload"),
             },
@@ -1106,7 +1106,7 @@ mod tests {
         let mut legacy = run_turn_context(&request);
         legacy.request.interface_id = "bcode.model-provider/v1".into();
         assert_eq!(error(&legacy), "unsupported_interface");
-        legacy.request.interface_id = bcode_model::contract::INTERFACE_ID.as_str().into();
+        legacy.request.interface_id = bcode_model::contract::INTERFACE_ID_STR.into();
         legacy.request.operation = "start_turn".into();
         assert_eq!(error(&legacy), "unsupported_operation");
         let state = plugin.state.lock().expect("state");

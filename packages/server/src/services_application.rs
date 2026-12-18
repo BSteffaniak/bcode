@@ -50,8 +50,7 @@ impl<'a> ServicesApplicationHandle<'a> {
         if payload.len() > budget {
             return Err(invalid());
         }
-        let interface = bcode_harness_models::configuration_contract::INTERFACE_ID;
-        let interface = interface.as_str();
+        let interface = bcode_harness_models::configuration_contract::INTERFACE_ID_STR;
         let plugin = self
             .state
             .plugins
@@ -424,10 +423,10 @@ impl PluginApplication for ServicesApplicationHandle<'_> {
                     code: "daemon_stopping".into(),
                     message: "daemon is not admitting plugin work".into(),
                 })?;
-        if interface_id == bcode_harness_models::configuration_contract::INTERFACE_ID.as_str() {
+        if interface_id == bcode_harness_models::configuration_contract::INTERFACE_ID_STR {
             return self.call_harness_configuration(&operation, payload).await;
         }
-        let result = if interface_id == bcode_session_import::contract::INTERFACE_ID.as_str() {
+        let result = if interface_id == bcode_session_import::contract::INTERFACE_ID_STR {
             crate::session_import::call_import_service(self.state, &operation, &payload).await
         } else {
             Box::pin(plugin_operations::call_service(

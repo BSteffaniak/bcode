@@ -394,7 +394,7 @@ fn queue_eligible(state: &ServerState, caller: &ManagedCaller, call: &ManagedSes
             .is_some_and(|manifest| {
                 manifest.services.iter().any(|service| {
                     service.interface_id
-                        == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+                        == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
                 })
             })
 }
@@ -447,7 +447,7 @@ async fn queue_call(
         Duration::from_secs(5),
         state.plugins.invoke_service_scoped(
             plugin,
-            bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str(),
+            bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR,
             request.operation(),
             payload,
             bcode_plugin::PluginInvocationScope::session(request.scope().session_id.clone()),

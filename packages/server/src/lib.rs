@@ -3625,7 +3625,7 @@ async fn collect_invariant_selector_output(
             .plugins
             .registry()
             .service_registry()
-            .unique_provider(bcode_model::contract::INTERFACE_ID.as_str())
+            .unique_provider(bcode_model::contract::INTERFACE_ID_STR)
             .ok()
             .map(ToString::to_string)
     });
@@ -3652,7 +3652,7 @@ async fn collect_invariant_selector_output_streamed(
         .plugins
         .invoke_service_with_events(
             provider,
-            bcode_model::contract::INTERFACE_ID.as_str(),
+            bcode_model::contract::INTERFACE_ID_STR,
             bcode_model::contract::OP_RUN_TURN.as_str(),
             payload,
         )
@@ -6111,9 +6111,9 @@ fn managed_plugin_interface(request: &AgentSkillPluginRequest) -> bool {
         | AgentSkillPluginRequest::InvokePluginService { interface_id, .. }
         | AgentSkillPluginRequest::InvokePluginServiceContextual { interface_id, .. } => {
             interface_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID
-                || interface_id == bcode_harness_models::contract::INTERFACE_ID.as_str()
-                || interface_id == bcode_harness_models::models_contract::INTERFACE_ID.as_str()
-                || interface_id == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
+                || interface_id == bcode_harness_models::contract::INTERFACE_ID_STR
+                || interface_id == bcode_harness_models::models_contract::INTERFACE_ID_STR
+                || interface_id == bcode_harness_models::candidates_contract::INTERFACE_ID_STR
         }
         _ => false,
     }
@@ -6178,10 +6178,9 @@ async fn handle_managed_routed_request(
             AgentSkillPluginRequest::CallPluginService { interface_id, .. }
             | AgentSkillPluginRequest::InvokePluginService { interface_id, .. }
             | AgentSkillPluginRequest::InvokePluginServiceContextual { interface_id, .. } => {
-                interface_id == bcode_harness_models::contract::INTERFACE_ID.as_str()
-                    || interface_id == bcode_harness_models::models_contract::INTERFACE_ID.as_str()
-                    || interface_id
-                        == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
+                interface_id == bcode_harness_models::contract::INTERFACE_ID_STR
+                    || interface_id == bcode_harness_models::models_contract::INTERFACE_ID_STR
+                    || interface_id == bcode_harness_models::candidates_contract::INTERFACE_ID_STR
             }
             _ => false,
         } =>
@@ -24547,7 +24546,7 @@ fn serves_model_provider(state: &ServerState, provider_plugin_id: &str) -> bool 
             manifest
                 .services
                 .iter()
-                .any(|service| service.interface_id == bcode_model::contract::INTERFACE_ID.as_str())
+                .any(|service| service.interface_id == bcode_model::contract::INTERFACE_ID_STR)
         })
 }
 
@@ -24570,7 +24569,7 @@ fn model_provider_route(
         .plugins
         .registry()
         .service_registry()
-        .unique_provider(bcode_model::contract::INTERFACE_ID.as_str())
+        .unique_provider(bcode_model::contract::INTERFACE_ID_STR)
         .map(ToOwned::to_owned)
         .map_err(|_| "no unique model provider is available".to_owned())
 }
@@ -24702,7 +24701,7 @@ async fn invoke_model_provider_run_turn_at_home(
                 .plugins
                 .invoke_service_with_events_and_bridge_scoped(
                     &provider_plugin_id,
-                    bcode_model::contract::INTERFACE_ID.as_str(),
+                    bcode_model::contract::INTERFACE_ID_STR,
                     bcode_model::contract::OP_RUN_TURN.as_str(),
                     payload,
                     scope,
@@ -28541,7 +28540,7 @@ fn provider_invocation_service_routes(
             .plugins
             .registry()
             .service_registry()
-            .unique_provider(bcode_model::contract::INTERFACE_ID.as_str())
+            .unique_provider(bcode_model::contract::INTERFACE_ID_STR)
             .ok()
             .map(str::to_owned)
     });
@@ -28554,9 +28553,10 @@ fn provider_invocation_service_routes(
         .manifests()
         .get(&target_plugin_id)
         .and_then(|manifest| {
-            manifest.services.iter().find(|service| {
-                service.interface_id == bcode_model::contract::INTERFACE_ID.as_str()
-            })
+            manifest
+                .services
+                .iter()
+                .find(|service| service.interface_id == bcode_model::contract::INTERFACE_ID_STR)
         })
         .map(|service| service.invocation_operations.clone())
         .unwrap_or_default();
@@ -28573,9 +28573,9 @@ fn provider_invocation_service_routes(
         advertised: bcode_tool::ToolInvocationServiceRoute {
             route_id: format!(
                 "service-route:{target_plugin_id}:{}",
-                bcode_model::contract::INTERFACE_ID.as_str()
+                bcode_model::contract::INTERFACE_ID_STR
             ),
-            interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_owned(),
+            interface_id: bcode_model::contract::INTERFACE_ID_STR.to_owned(),
             operations,
         },
         target_plugin_id: Some(target_plugin_id),
@@ -31683,11 +31683,11 @@ async fn optional_judgement_payload_resolution(
 
 fn managed_callback_route_refusal(route_id: &str) -> Option<ToolInvocationServiceResolution> {
     (route_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID
-        || route_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str())
-    .then(|| ToolInvocationServiceResolution::Failed {
-        code: "managed_session_invocation_context_required".into(),
-        message: "managed sessions require the authenticated plugin callback".into(),
-    })
+        || route_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR)
+        .then(|| ToolInvocationServiceResolution::Failed {
+            code: "managed_session_invocation_context_required".into(),
+            message: "managed sessions require the authenticated plugin callback".into(),
+        })
 }
 
 struct ServerInputRouter<'a> {
@@ -32082,7 +32082,7 @@ async fn routed_service_call(
     payload: serde_json::Value,
     scope: PluginInvocationScope,
 ) -> Result<serde_json::Value, String> {
-    if interface_id != bcode_model::contract::INTERFACE_ID.as_str() {
+    if interface_id != bcode_model::contract::INTERFACE_ID_STR {
         return state
             .plugins
             .invoke_service_json_scoped::<_, serde_json::Value>(
@@ -41910,7 +41910,7 @@ library = "test"
                         "service-route:test.non-returning-search-provider:model-provider/v1"
                             .to_owned(),
                     ),
-                    interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_string(),
+                    interface_id: bcode_model::contract::INTERFACE_ID_STR.to_string(),
                     operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH
                         .as_str()
                         .to_string(),
@@ -54622,13 +54622,13 @@ library = "test"
         let services = plugin_operations::list_services(&state);
         assert!(services.iter().any(|service| {
             service.plugin_id == "bcode.shell"
-                && service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
+                && service.interface_id == bcode_tool::contract::INTERFACE_ID_STR
         }));
 
         let response = Box::pin(plugin_operations::invoke_service(
             &state,
             "bcode.shell",
-            bcode_tool::contract::INTERFACE_ID.as_str(),
+            bcode_tool::contract::INTERFACE_ID_STR,
             "unsupported-operation".to_owned(),
             Vec::new(),
         ))
@@ -54710,7 +54710,7 @@ library = "libbcode_shell_plugin.dylib"
         let direct = Box::pin(plugin_operations::invoke_service(
             state.as_ref(),
             "bcode.shell",
-            bcode_tool::contract::INTERFACE_ID.as_str(),
+            bcode_tool::contract::INTERFACE_ID_STR,
             "unsupported-operation".to_owned(),
             Vec::new(),
         ))
@@ -54753,7 +54753,7 @@ library = "libbcode_shell_plugin.dylib"
         let ipc = client
             .invoke_plugin_service(
                 "bcode.shell".to_owned(),
-                bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
+                bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
                 "unsupported-operation".to_owned(),
                 Vec::new(),
             )
@@ -54799,8 +54799,7 @@ library = "libbcode_shell_plugin.dylib"
         client: &bcode_client::BcodeClient,
         explicit: &plugin_operations::PluginServiceOperationResult,
     ) {
-        let interface = bcode_tool::contract::INTERFACE_ID;
-        let interface = interface.as_str();
+        let interface = bcode_tool::contract::INTERFACE_ID_STR;
         let direct = plugin_operations::call_service(
             state,
             interface,
@@ -57988,7 +57987,7 @@ library = "libbcode_shell_plugin.dylib"
                 invocation_id: call.id.clone(),
                 request_id: "native-search".to_string(),
                 route_id: Some("service-route:bcode.fake-provider:model-provider/v1".to_owned()),
-                interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_string(),
+                interface_id: bcode_model::contract::INTERFACE_ID_STR.to_string(),
                 operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH
                     .as_str()
                     .to_string(),
@@ -58007,7 +58006,7 @@ library = "libbcode_shell_plugin.dylib"
                     invocation_id: "wrong-call".to_string(),
                     request_id: "wrong".to_string(),
                     route_id: Some("service-route:bcode.fake-provider:model-provider/v1".to_owned()),
-                    interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_string(),
+                    interface_id: bcode_model::contract::INTERFACE_ID_STR.to_string(),
                     operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str().to_string(),
                     payload: serde_json::json!({"query": "rust"}),
                 })

@@ -2135,7 +2135,7 @@ pub fn invoke_in_process(
 /// Serve [`BlockingModelProviderInvoker::run_turn`] by invoking an in-process provider directly.
 ///
 /// `invoke` receives a [`bcode_plugin_sdk::NativeServiceContext`] for
-/// [`bcode_model::contract::OP_RUN_TURN.as_str()`] on [`bcode_model::contract::INTERFACE_ID.as_str()`] whose event
+/// [`bcode_model::contract::OP_RUN_TURN.as_str()`] on [`bcode_model::contract::INTERFACE_ID_STR`] whose event
 /// emitter decodes each emitted event and hands it to `on_event`, and whose cancellation is
 /// `cancellation`. Use this for invokers that call a provider plugin's service entry point
 /// without a plugin host, such as provider unit tests and conformance harnesses.
@@ -2175,7 +2175,7 @@ pub fn run_turn_in_process(
     let context = bcode_plugin_sdk::NativeServiceContext {
         plugin_id: plugin_id.to_owned(),
         request: bcode_plugin_sdk::ServiceRequest {
-            interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_owned(),
+            interface_id: bcode_model::contract::INTERFACE_ID_STR.to_owned(),
             operation: bcode_model::contract::OP_RUN_TURN.as_str().to_owned(),
             payload,
         },

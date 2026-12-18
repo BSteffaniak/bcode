@@ -319,13 +319,13 @@ fn command_callback_owner(
 }
 
 fn require_public_service(interface_id: &str) -> Result<(), PublicPluginError> {
-    if interface_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str() {
+    if interface_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR {
         return Err(PublicPluginError {
             code: "host_only_service",
             message: "managed tool queue requires daemon admission",
         });
     }
-    if interface_id == bcode_harness_models::registrations_contract::INTERFACE_ID.as_str() {
+    if interface_id == bcode_harness_models::registrations_contract::INTERFACE_ID_STR {
         return Err(PublicPluginError {
             code: "host_only_service",
             message: "native registration operations require application admission",
@@ -680,7 +680,7 @@ pub async fn call_service(
 ) -> Result<PluginServiceOperationResult, PublicPluginError> {
     // Activity identity is scoped to an explicitly selected producer. Interface discovery
     // alone must not bypass the producer/revision checks in `invoke_service`.
-    if interface_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str() {
+    if interface_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR {
         return Err(PublicPluginError {
             code: "host_only_service",
             message: "managed tool queue requires daemon admission",

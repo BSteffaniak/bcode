@@ -180,7 +180,7 @@ fn command_discovery_and_local_dispatch_agree() {
         )
         .unwrap();
         let request = ServiceRequest {
-            interface_id: bcode_command::contract::INTERFACE_ID.as_str().into(),
+            interface_id: bcode_command::contract::INTERFACE_ID_STR.into(),
             operation: bcode_command::contract::OP_INVOKE.as_str().into(),
             payload,
         };
@@ -211,7 +211,7 @@ fn daemon_commands_fail_closed_and_reject_arguments() {
         .unwrap()
     };
     let request = ServiceRequest {
-        interface_id: bcode_command::contract::INTERFACE_ID.as_str().into(),
+        interface_id: bcode_command::contract::INTERFACE_ID_STR.into(),
         operation: bcode_command::contract::OP_INVOKE.as_str().into(),
         payload: payload(&[]),
     };

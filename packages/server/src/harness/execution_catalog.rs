@@ -47,8 +47,7 @@ pub async fn discover_candidates(
         .iter()
         .filter(|(_, manifest)| {
             manifest.services.iter().any(|service| {
-                service.interface_id
-                    == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
+                service.interface_id == bcode_harness_models::candidates_contract::INTERFACE_ID_STR
             })
         })
         .map(|(plugin_id, _)| plugin_id.clone())

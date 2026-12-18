@@ -605,7 +605,7 @@ enum ObservationReadiness {
 /// Bounded wait requested by a valid harness `observe`; other requests never wait.
 fn observe_wait(context: &NativeServiceContext) -> Option<(HarnessRequest, std::time::Duration)> {
     if context.plugin_id != PLUGIN_ID
-        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID.as_str()
+        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID_STR
         || context.request.operation != "observe"
         || context.request.payload.len() > MAX_HARNESS_WIRE_BYTES
     {
@@ -658,36 +658,36 @@ impl PluginState {
     pub(crate) fn invoke_service(&mut self, context: &NativeServiceContext) -> ServiceResponse {
         if context.plugin_id == PLUGIN_ID
             && context.request.interface_id
-                == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str()
+                == bcode_harness_models::candidates_contract::INTERFACE_ID_STR
         {
             return self.candidates_service(context);
         }
         if context.plugin_id == PLUGIN_ID
             && context.request.interface_id
-                == bcode_harness_models::models_contract::INTERFACE_ID.as_str()
+                == bcode_harness_models::models_contract::INTERFACE_ID_STR
         {
             return self.invoke_models_service(context);
         }
         if context.plugin_id == PLUGIN_ID
             && context.request.interface_id
-                == bcode_harness_models::recovery_contract::INTERFACE_ID.as_str()
+                == bcode_harness_models::recovery_contract::INTERFACE_ID_STR
         {
             return self.recovery_service(context);
         }
         if context.plugin_id == PLUGIN_ID
             && context.request.interface_id
-                == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+                == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
         {
             return self.tool_queue_service(context);
         }
         if context.plugin_id == PLUGIN_ID
             && context.request.interface_id
-                == bcode_harness_models::terminal_auth_contract::INTERFACE_ID.as_str()
+                == bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR
         {
             return prepare_handoff(context);
         }
         if context.plugin_id != PLUGIN_ID
-            || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID.as_str()
+            || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID_STR
         {
             return ServiceResponse::error(
                 "unsupported_interface",

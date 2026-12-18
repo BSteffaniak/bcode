@@ -4933,7 +4933,7 @@ impl PluginModelProviderInvoker {
                 self.plugins
                     .registry()
                     .service_registry()
-                    .unique_provider(bcode_model::contract::INTERFACE_ID.as_str())
+                    .unique_provider(bcode_model::contract::INTERFACE_ID_STR)
                     .map(str::to_string)
                     .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))
             },
@@ -5114,7 +5114,7 @@ impl ModelProviderInvoker for PluginModelProviderInvoker {
                 .plugins
                 .invoke_service_with_events_and_bridge_scoped(
                     &provider_plugin_id,
-                    bcode_model::contract::INTERFACE_ID.as_str(),
+                    bcode_model::contract::INTERFACE_ID_STR,
                     bcode_model::contract::OP_RUN_TURN.as_str(),
                     payload,
                     bcode_plugin::PluginInvocationScope::Global,
@@ -6328,20 +6328,20 @@ impl Bcode {
     /// be invoked or decoded.
     #[cfg(feature = "embedded-plugins")]
     pub async fn discover_tools(&self) -> Result<Vec<DiscoveredPluginTool>> {
-        let plugin_ids = self
-            .plugins
-            .as_ref()
-            .ok_or(BcodeError::MissingPluginRuntime)?
-            .registry()
-            .manifests()
-            .values()
-            .filter(|manifest| {
-                manifest.services.iter().any(|service| {
-                    service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
+        let plugin_ids =
+            self.plugins
+                .as_ref()
+                .ok_or(BcodeError::MissingPluginRuntime)?
+                .registry()
+                .manifests()
+                .values()
+                .filter(|manifest| {
+                    manifest.services.iter().any(|service| {
+                        service.interface_id == bcode_tool::contract::INTERFACE_ID_STR
+                    })
                 })
-            })
-            .map(|manifest| manifest.id.clone())
-            .collect::<Vec<_>>();
+                .map(|manifest| manifest.id.clone())
+                .collect::<Vec<_>>();
         let mut discovered = Vec::new();
         for plugin_id in plugin_ids {
             let list = self
@@ -11068,8 +11068,7 @@ impl AgentBuilder {
             .clone()
             .ok_or(BcodeError::MissingPluginRuntime)?;
         let registry = plugins.registry().service_registry();
-        let Some(providers) = registry.providers_for(bcode_tool::contract::INTERFACE_ID.as_str())
-        else {
+        let Some(providers) = registry.providers_for(bcode_tool::contract::INTERFACE_ID_STR) else {
             return Ok(self);
         };
         for plugin_id in providers {

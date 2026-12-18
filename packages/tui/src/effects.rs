@@ -486,7 +486,7 @@ async fn discover_bcode_tools(
 ) -> Vec<bcode_tool::ToolDefinition> {
     let mut provider_ids = std::collections::BTreeSet::new();
     for service in services {
-        if service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str() {
+        if service.interface_id == bcode_tool::contract::INTERFACE_ID_STR {
             provider_ids.insert(service.plugin_id.clone());
         }
     }
@@ -532,7 +532,7 @@ async fn native_agent_instructions(
             let supports_bridge = services.iter().any(|service| {
                 service.plugin_id == binding.instance.plugin_id
                     && service.interface_id
-                        == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+                        == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
             });
             let exposure = config
                 .harness

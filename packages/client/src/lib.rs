@@ -7115,7 +7115,7 @@ impl BcodeClient {
         let response = if let Some(provider) = provider_plugin_id {
             self.invoke_plugin_service(
                 provider,
-                bcode_model::contract::INTERFACE_ID.as_str().to_owned(),
+                bcode_model::contract::INTERFACE_ID_STR.to_owned(),
                 bcode_model::contract::OP_VALIDATE_CONFIG
                     .as_str()
                     .to_owned(),
@@ -7124,7 +7124,7 @@ impl BcodeClient {
             .await?
         } else {
             self.call_plugin_service(
-                bcode_model::contract::INTERFACE_ID.as_str().to_owned(),
+                bcode_model::contract::INTERFACE_ID_STR.to_owned(),
                 bcode_model::contract::OP_VALIDATE_CONFIG
                     .as_str()
                     .to_owned(),
@@ -8940,7 +8940,7 @@ mod client_timeout_tests {
                         }
                         other => panic!("unexpected request: {other:?}"),
                     };
-                assert_eq!(interface_id, bcode_model::contract::INTERFACE_ID.as_str());
+                assert_eq!(interface_id, bcode_model::contract::INTERFACE_ID_STR);
                 assert_eq!(
                     operation,
                     bcode_model::contract::OP_VALIDATE_CONFIG.as_str()

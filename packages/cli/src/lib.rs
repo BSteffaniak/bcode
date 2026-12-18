@@ -12079,7 +12079,7 @@ async fn execute_plugin_command(
     }
     validate_plugin_service_route(
         Some(plugin_id),
-        bcode_command::contract::INTERFACE_ID.as_str(),
+        bcode_command::contract::INTERFACE_ID_STR,
         bcode_command::contract::OP_INVOKE.as_str(),
     )?;
     let client = BcodeClient::default_endpoint();
@@ -13200,7 +13200,7 @@ impl BlockingModelProviderInvoker for CliPluginTurnInvoker<'_> {
         let payload = bcode_model::run_turn_payload(&request)?;
         let response = plugin
             .invoke_service_with_bridge(
-                bcode_model::contract::INTERFACE_ID.as_str(),
+                bcode_model::contract::INTERFACE_ID_STR,
                 bcode_model::contract::OP_RUN_TURN.as_str(),
                 payload,
                 |payload| {
@@ -13436,7 +13436,7 @@ async fn call_model_provider_service_payload(
         client
             .invoke_plugin_service(
                 provider_plugin_id,
-                bcode_model::contract::INTERFACE_ID.as_str().to_string(),
+                bcode_model::contract::INTERFACE_ID_STR.to_string(),
                 operation.to_string(),
                 payload,
             )
@@ -13445,7 +13445,7 @@ async fn call_model_provider_service_payload(
     } else {
         client
             .call_plugin_service(
-                bcode_model::contract::INTERFACE_ID.as_str().to_string(),
+                bcode_model::contract::INTERFACE_ID_STR.to_string(),
                 operation.to_string(),
                 payload,
             )

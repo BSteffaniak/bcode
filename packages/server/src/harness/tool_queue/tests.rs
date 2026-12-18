@@ -134,7 +134,7 @@ impl StartQueue {
 impl RustPlugin for StartQueue {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         if context.request.interface_id
-            == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+            == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
         {
             QUEUES.fetch_add(1, Ordering::SeqCst);
             let request: ManagedToolQueueRequest = bcode_harness_models::decode_tool_queue_request(
@@ -842,7 +842,7 @@ struct BypassQueuePlugin {
 impl RustPlugin for BypassQueuePlugin {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         if context.request.interface_id
-            == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+            == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
         {
             let request: ManagedToolQueueRequest = bcode_harness_models::decode_tool_queue_request(
                 &context.request.operation,

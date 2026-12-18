@@ -1511,7 +1511,7 @@ async fn resolve_tool_plugin_id(
     let mut matches = Vec::new();
     for service in services
         .into_iter()
-        .filter(|service| service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str())
+        .filter(|service| service.interface_id == bcode_tool::contract::INTERFACE_ID_STR)
     {
         let frame = tool_frame(bcode_plugin_sdk::tool_service::list_tools_request())?;
         let response = client
@@ -3289,7 +3289,7 @@ pub fn list_loaded_tools() -> Result<Vec<bcode_tool::ToolDefinition>, EvalError>
         let mut tools = Vec::new();
         for service in services
             .into_iter()
-            .filter(|service| service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str())
+            .filter(|service| service.interface_id == bcode_tool::contract::INTERFACE_ID_STR)
         {
             let frame = tool_frame(bcode_plugin_sdk::tool_service::list_tools_request())?;
             let response = client

@@ -3561,7 +3561,7 @@ mod tests {
         let context: NativeServiceContext = serde_json::from_value(serde_json::json!({
             "plugin_id": "bcode.fake-provider",
             "request": {
-                "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+                "interface_id": bcode_model::contract::INTERFACE_ID_STR,
                 "operation": bcode_model::contract::OP_VALIDATE_CONFIG.as_str(),
                 "payload": bcode_plugin_sdk::endpoint_request_payload::<
                     bcode_model::contract::client::ValidateConfigEndpoint,
@@ -3626,7 +3626,7 @@ mod tests {
         let mut context: NativeServiceContext = serde_json::from_value(serde_json::json!({
             "plugin_id": "bcode.fake-provider",
             "request": {
-                "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+                "interface_id": bcode_model::contract::INTERFACE_ID_STR,
                 "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
                 "payload": bcode_model::run_turn_payload(request).expect("payload"),
             },
@@ -3660,7 +3660,7 @@ mod tests {
             let context: NativeServiceContext = serde_json::from_value(serde_json::json!({
                 "plugin_id": "bcode.fake-provider",
                 "request": {
-                    "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+                    "interface_id": bcode_model::contract::INTERFACE_ID_STR,
                     "operation": bcode_model::contract::OP_VALIDATE_CONFIG.as_str(),
                     "payload": payload,
                 },
@@ -4460,7 +4460,7 @@ tool-call publish {"$fake_result":{"index":0,"pointer":"/publication_arguments"}
         serde_json::from_value(serde_json::json!({
             "plugin_id": "bcode.fake-provider",
             "request": {
-                "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+                "interface_id": bcode_model::contract::INTERFACE_ID_STR,
                 "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
                 "payload": bcode_model::run_turn_payload(&request).expect("request")
             }

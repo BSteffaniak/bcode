@@ -26,7 +26,7 @@ fn context_with_config(
 ) -> NativeServiceContext {
     NativeServiceContext {
         plugin_id: crate::PLUGIN_ID.into(),
-        request: if interface_id == bcode_tool::contract::INTERFACE_ID.as_str() {
+        request: if interface_id == bcode_tool::contract::INTERFACE_ID_STR {
             tool_frame(operation, serde_json::to_value(payload).unwrap())
         } else {
             ServiceRequest {
@@ -87,7 +87,7 @@ fn tool_with_config(
     config: Value,
 ) -> ToolInvocationResponse {
     let response = plugin.invoke_service(context_with_config(
-        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::INTERFACE_ID_STR,
         bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
         &ToolInvocationRequest {
             tool_call_id: "call".into(),
@@ -614,7 +614,7 @@ fn prepare_report(
 ) -> Value {
     let arguments = json!({"title": "page_create was not offered", "what_happened": "missing"});
     let response = plugin.invoke_service(context(
-        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::INTERFACE_ID_STR,
         bcode_tool::contract::OP_PREPARE_TOOL.as_str(),
         &bcode_tool::ToolPreparationRequest {
             invocation: bcode_tool::ToolInvocationDescriptor {
@@ -637,7 +637,7 @@ fn report_with(
     config: Value,
 ) -> ToolInvocationResponse {
     let response = plugin.invoke_service(context_with_config(
-        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::INTERFACE_ID_STR,
         bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
         &ToolInvocationRequest {
             tool_call_id: "call".into(),
@@ -712,7 +712,7 @@ fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
     let (_dir, mut plugin) = plugin();
     let off = json!({"agent_reports": "off"});
     let listed = plugin.invoke_service(context_with_config(
-        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::INTERFACE_ID_STR,
         bcode_tool::contract::OP_LIST_TOOLS.as_str(),
         &json!({}),
         off.clone(),

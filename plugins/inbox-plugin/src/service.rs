@@ -104,7 +104,7 @@ mod tests {
         request.operation = "list".to_owned();
         assert!(invoke(&request).error.is_some());
         let response = invoke(&ServiceRequest {
-            interface_id: contract::INTERFACE_ID.as_str().to_owned(),
+            interface_id: contract::INTERFACE_ID_STR.to_owned(),
             operation: contract::OP_SUMMARY.as_str().to_owned(),
             payload: b"{\"limit\":\"many\"}".to_vec(),
         });

@@ -349,7 +349,7 @@ impl RustPlugin for FeedbackPlugin {
             },
             _ if tool_service::is_tool_request(&context.request) => tools::invoke(self, &context),
             _ if context.request.interface_id
-                == bcode_plugin_sdk::host_failure::contract::INTERFACE_ID.as_str() =>
+                == bcode_plugin_sdk::host_failure::contract::INTERFACE_ID_STR =>
             {
                 self.observe_failure(&context)
             }

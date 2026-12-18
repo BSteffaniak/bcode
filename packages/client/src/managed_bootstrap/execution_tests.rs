@@ -18,7 +18,7 @@ fn execution_catalog_uses_managed_application_not_native_plugin_route() {
     assert!(validate_route(MANAGED_SESSION_INTERFACE_ID, "start_selected", &bytes).is_err());
     assert!(
         validate_route(
-            bcode_harness_models::models_contract::INTERFACE_ID.as_str(),
+            bcode_harness_models::models_contract::INTERFACE_ID_STR,
             "discover_models",
             &bytes
         )
@@ -26,7 +26,7 @@ fn execution_catalog_uses_managed_application_not_native_plugin_route() {
     );
     assert!(
         validate_route(
-            bcode_harness_models::contract::INTERFACE_ID.as_str(),
+            bcode_harness_models::contract::INTERFACE_ID_STR,
             "open",
             &bytes
         )
@@ -66,7 +66,7 @@ fn candidates_allow_no_native_launch_inputs_or_direct_vendor_route() {
     assert!(validate_route(MANAGED_SESSION_INTERFACE_ID, "discover_candidates", &bytes).is_ok());
     assert!(
         validate_route(
-            bcode_harness_models::candidates_contract::INTERFACE_ID.as_str(),
+            bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
             "discover_candidates",
             &bytes
         )

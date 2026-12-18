@@ -274,9 +274,10 @@ impl ToolCatalogCache {
             .manifests()
             .values()
             .filter(|manifest| {
-                manifest.services.iter().any(|service| {
-                    service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
-                })
+                manifest
+                    .services
+                    .iter()
+                    .any(|service| service.interface_id == bcode_tool::contract::INTERFACE_ID_STR)
             })
             .map(|manifest| manifest.id.clone())
             .collect();

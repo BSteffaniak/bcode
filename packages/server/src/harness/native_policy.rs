@@ -175,7 +175,7 @@ fn bridged_tool_approval(
 ) -> Option<HostApprovalDecision> {
     let manifest = state.plugins.registry().manifests().get(plugin_id)?;
     let declares_queue = manifest.services.iter().any(|service| {
-        service.interface_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str()
+        service.interface_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
     });
     if !declares_queue {
         return None;

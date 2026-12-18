@@ -173,7 +173,7 @@ impl ConcurrentRustPlugin for AntigravityHarnessPlugin {
 
 fn observe_wait(context: &NativeServiceContext) -> Option<(HarnessRequest, Duration)> {
     if context.plugin_id != PLUGIN_ID
-        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID.as_str()
+        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID_STR
         || context.request.operation != "observe"
         || context.request.payload.len() > MAX_HARNESS_WIRE_BYTES
     {
@@ -197,7 +197,7 @@ fn decode_harness_request(
     context: &NativeServiceContext,
 ) -> Result<HarnessRequest, ServiceResponse> {
     if context.plugin_id != PLUGIN_ID
-        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID.as_str()
+        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID_STR
     {
         return Err(ServiceResponse::error(
             "unsupported_interface",
@@ -313,19 +313,19 @@ impl AntigravityHarnessPlugin {
     fn invoke(&self, context: &NativeServiceContext) -> ServiceResponse {
         if context.plugin_id == PLUGIN_ID {
             let interface = context.request.interface_id.as_str();
-            if interface == bcode_harness_models::candidates_contract::INTERFACE_ID.as_str() {
+            if interface == bcode_harness_models::candidates_contract::INTERFACE_ID_STR {
                 return candidates::candidates_service(context);
             }
-            if interface == bcode_harness_models::models_contract::INTERFACE_ID.as_str() {
+            if interface == bcode_harness_models::models_contract::INTERFACE_ID_STR {
                 return self.models_service(context);
             }
-            if interface == bcode_harness_models::recovery_contract::INTERFACE_ID.as_str() {
+            if interface == bcode_harness_models::recovery_contract::INTERFACE_ID_STR {
                 return self.recovery_service(context);
             }
-            if interface == bcode_harness_models::terminal_auth_contract::INTERFACE_ID.as_str() {
+            if interface == bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR {
                 return terminal_auth::prepare_login_service(context);
             }
-            if interface == bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str() {
+            if interface == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR {
                 return self.tool_queue_service(context);
             }
         }
@@ -1410,8 +1410,7 @@ mod tests {
             .as_deref()
             .expect("embedded manifest");
         assert!(
-            manifest_toml
-                .contains(bcode_harness_models::tool_queue_contract::INTERFACE_ID.as_str())
+            manifest_toml.contains(bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR)
         );
         assert!(manifest_toml.contains("bridge_tool_prefix = \"mcp__bcode-tools__\""));
         assert!(manifest_toml.contains("shell.run"));

@@ -104,7 +104,7 @@ impl<'a> CommandApplicationHandle<'a> {
                     deadline_ms: request.deadline_ms,
                 },
                 request.plugin_id,
-                bcode_command::contract::INTERFACE_ID.as_str().to_owned(),
+                bcode_command::contract::INTERFACE_ID_STR.to_owned(),
                 bcode_command::contract::OP_INVOKE.as_str().to_owned(),
                 payload,
             )
@@ -265,7 +265,7 @@ impl CommandApplication for CommandApplicationHandle<'_> {
         let response = ServicesApplicationHandle::new(self.state, self.client_id)
             .invoke_plugin_service(
                 plugin_id,
-                bcode_command::contract::INTERFACE_ID.as_str().to_owned(),
+                bcode_command::contract::INTERFACE_ID_STR.to_owned(),
                 bcode_command::contract::OP_LIST.as_str().to_owned(),
                 bcode_plugin_sdk::endpoint_request_payload::<ListEndpoint>(&()).map_err(|_| {
                     invalid(

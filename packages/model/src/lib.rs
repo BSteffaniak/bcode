@@ -118,7 +118,7 @@ pub fn run_turn_payload(request: &ModelTurnRequest) -> Result<Vec<u8>, String> {
     })
     .map_err(|error| error.to_string())?;
     bmux_plugin_sdk::service_contract::encode(
-        contract::INTERFACE_ID.as_str(),
+        contract::INTERFACE_ID_STR,
         contract::SERVICE_CONTRACT,
         &message,
     )

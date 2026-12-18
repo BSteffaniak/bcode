@@ -76,10 +76,8 @@ impl ConcurrentRustPlugin for HarnessPlugin {
     fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
         let interface = context.request.interface_id.as_str();
         match interface {
-            _ if interface
-                == bcode_harness_models::configuration_contract::INTERFACE_ID.as_str()
-                || interface
-                    == bcode_harness_models::registrations_contract::INTERFACE_ID.as_str() =>
+            _ if interface == bcode_harness_models::configuration_contract::INTERFACE_ID_STR
+                || interface == bcode_harness_models::registrations_contract::INTERFACE_ID_STR =>
             {
                 configuration::invoke(&context)
             }
