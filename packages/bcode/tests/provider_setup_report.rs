@@ -1,7 +1,8 @@
+// The report reads the statically bundled OpenAI-compatible provider's metadata.
 #![cfg(all(
     feature = "config",
     feature = "embedded-plugins",
-    feature = "bundled-plugins"
+    feature = "static-bundled-openai-compatible-provider-plugin"
 ))]
 
 use std::collections::BTreeMap;

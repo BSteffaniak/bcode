@@ -6167,7 +6167,11 @@ impl Bcode {
                         )
                         .is_ok()
                     })
-                    .or_else(|| (owned.len() == 1).then_some(owned[0]))
+                    // `then_some(owned[0])` would index before checking the length.
+                    .or(match owned.as_slice() {
+                        [only] => Some(*only),
+                        _ => None,
+                    })
             })
         });
         let resolved = registered.and_then(|provider| {
