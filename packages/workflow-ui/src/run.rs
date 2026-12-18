@@ -247,7 +247,7 @@ pub async fn run(options: RunOptions) -> Result<(), RunError> {
     let mut requests = options.handoff.map(|handoff| handoff.requests);
     let mut waiting: Option<HandoffRequest> = None;
     loop {
-        let (returned, request) = Box::pin(session(app, &target, requests.as_mut())).await?;
+        let (returned, request) = session_on_ui_runtime(app, &target, requests.as_mut())?;
         app = returned;
         if let Some(request) = request {
             waiting = Some(request);
@@ -261,6 +261,22 @@ pub async fn run(options: RunOptions) -> Result<(), RunError> {
             let _ = request.done.send(result);
         }
     }
+}
+
+/// Run [`session`] on `switchy_async`'s runtime, which bmux's terminal UI runtime runs on, on
+/// this thread (taken out of the caller's multi-threaded Tokio runtime, which stays entered for
+/// the UI's own Tokio work).
+fn session_on_ui_runtime(
+    app: App,
+    target: &WakeTarget,
+    requests: Option<&mut mpsc::UnboundedReceiver<HandoffRequest>>,
+) -> Result<(App, Option<HandoffRequest>), RunError> {
+    tokio::task::block_in_place(|| {
+        let runtime = switchy_async::runtime::Builder::new()
+            .build()
+            .map_err(|error| RunError::Runtime(error.to_string()))?;
+        runtime.block_on(session(app, target, requests))
+    })
 }
 
 /// One terminal session; returns the app when the user quits or a command waits for the
@@ -278,7 +294,7 @@ async fn session(
     let (runtime, handle) = Runtime::new(app, presenter, RuntimeConfig::default());
     set_target(target, Some(handle.clone()));
     let input_handle = handle.clone();
-    let input = tokio::spawn(async move {
+    let input = switchy_async::task::spawn(async move {
         let mut input = bmux_tui_runtime::ManagedTerminalInput::start(64);
         loop {
             match input.recv().await {

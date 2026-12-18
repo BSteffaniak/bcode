@@ -11,14 +11,14 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
-bcode_keymap             = { workspace = true }
-bcode_workflow_models    = { workspace = true }
+bcode_keymap = { workspace = true }
+bcode_workflow_models = { workspace = true }
 bcode_workflow_ui_models = { workspace = true }
-bmux_arrange             = { workspace = true }
-bmux_color               = { workspace = true }
-bmux_keyboard            = { workspace = true }
-bmux_text_edit           = { workspace = true }
-bmux_tui                 = { workspace = true, features = ["terminal-io"] }
+bmux_arrange = { workspace = true }
+bmux_color = { workspace = true }
+bmux_keyboard = { workspace = true }
+bmux_text_edit = { workspace = true }
+bmux_tui = { workspace = true, features = ["terminal-io"] }
 bmux_tui_components = { workspace = true, features = [
     "empty-state",
     "form",
@@ -33,7 +33,8 @@ bmux_tui_components = { workspace = true, features = [
     "text-input-box",
 ] }
 bmux_tui_runtime = { workspace = true, features = ["terminal-io"] }
-serde_json       = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+switchy_async = { workspace = true, features = ["time"] }
 tokio = { workspace = true, features = [
     "macros",
     "rt-multi-thread",
