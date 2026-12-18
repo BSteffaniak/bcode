@@ -142,6 +142,11 @@ Plaintext values must not be copied into TOML, runtime JSON, diagnostics, flow s
 
 At invocation time, the host resolves the selected profile and supplies only the credentials declared by the owning method. Normalized application/provider contexts receive canonical credential IDs; unrelated plugins and providers do not receive those values. Plugin code should use `NativeServiceContext::credentials()` and then `get(provider_id, credential_id)` or `require(provider_id, credential_id)`; it must not enumerate the raw secret map or construct host storage keys.
 
+A plugin whose manifest declares `credential_delivery = "invocation"` (the default is
+`"configuration"`) never receives the configuration secret map. It reads credentials only through
+the invocation-bound sensitive callback, and only for an invocation the host admitted and attached
+a resolver to. The host refuses that callback to every plugin without the declaration.
+
 Refresh persistence and security inspection use the versioned `bcode.provider-auth/v1` host service. Plugins submit semantic provider/profile IDs and credential replacements; caller ownership, vault location, storage keys, device-seal policy, and mutation are derived and validated by the host. A `None` replacement removes an optional credential atomically with the other updates.
 
 Native plugins are trusted in-process code and are not sandboxed. These contracts prevent accidental custody and cross-plugin access through supported APIs; they do not provide adversarial isolation from arbitrary native code.

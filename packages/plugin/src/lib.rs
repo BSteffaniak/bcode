@@ -412,7 +412,36 @@ pub struct PluginManifest {
     pub config: Option<PluginManifestConfig>,
     #[serde(default)]
     pub concurrency: PluginConcurrencyConfig,
+    /// How the host hands this plugin credential material (`credential_delivery`).
+    #[serde(
+        default,
+        skip_serializing_if = "PluginCredentialDelivery::is_configuration"
+    )]
+    pub credential_delivery: PluginCredentialDelivery,
     pub runtime: PluginRuntime,
+}
+
+/// How the host hands a plugin credential material, declared as the manifest's
+/// top-level `credential_delivery`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginCredentialDelivery {
+    /// Resolved secrets arrive in the service configuration's secret map. A plugin
+    /// with this delivery is refused invocation-bound sensitive credential reads.
+    #[default]
+    Configuration,
+    /// Credentials arrive only through the invocation-bound sensitive callback, for
+    /// exactly the call the host admitted; the service configuration never carries a
+    /// secret map, even when no resolver is offered.
+    Invocation,
+}
+
+impl PluginCredentialDelivery {
+    /// Whether this is the default configuration delivery.
+    #[must_use]
+    pub const fn is_configuration(&self) -> bool {
+        matches!(self, Self::Configuration)
+    }
 }
 
 fn default_tool_service_interface_id() -> String {
@@ -558,6 +587,15 @@ impl PluginToolPresentationDeclaration {
 }
 
 impl PluginManifest {
+    /// The invocation-bound credential resolver this plugin may read through: the
+    /// offered one when it declares `credential_delivery = "invocation"`, otherwise none.
+    fn admitted_credentials(
+        &self,
+        offered: Option<SensitiveCredentialResolver>,
+    ) -> Option<SensitiveCredentialResolver> {
+        offered.filter(|_| self.credential_delivery == PluginCredentialDelivery::Invocation)
+    }
+
     /// The usable part of this manifest's `[presentation]` declaration, with diagnostics for
     /// everything dropped (see [`PluginPresentationDeclaration::effective`]).
     #[must_use]
@@ -1550,13 +1588,10 @@ impl LoadedPlugin {
         has_invocation_credentials: bool,
     ) -> Result<BTreeMap<String, String>, PluginLoadError> {
         // Credential material is never ordinary configuration for a plugin that
-        // declares the independently versioned sensitive callback service.
-        let sensitive_only = self
-            .manifest
-            .services
-            .iter()
-            .any(|service| service.interface_id == "bcode.plugin.sensitive-credentials/v1");
-        if sensitive_only || has_invocation_credentials {
+        // takes credentials only through invocation-bound sensitive callbacks.
+        let invocation_only =
+            self.manifest.credential_delivery == PluginCredentialDelivery::Invocation;
+        if invocation_only || has_invocation_credentials {
             Ok(BTreeMap::new())
         } else {
             config
@@ -1623,8 +1658,11 @@ impl LoadedPlugin {
     ) -> Result<ServiceResponse, PluginLoadError> {
         let interface_id = interface_id.into();
         let operation = operation.into();
+        // An offered resolver withholds the configuration secret map either way;
+        // only a plugin declaring invocation delivery may read through it.
         let secrets =
             self.resolve_service_secrets(config, &interface_id, &operation, credentials.is_some())?;
+        let credentials = self.manifest.admitted_credentials(credentials);
         let context = NativeServiceContext {
             plugin_id: self.manifest.id.clone(),
             request: ServiceRequest {
@@ -7429,6 +7467,7 @@ library = "libauth_test.dylib"
                 categories: vec!["example".to_string()],
             }),
             concurrency: PluginConcurrencyConfig::default(),
+            credential_delivery: PluginCredentialDelivery::Configuration,
             runtime: PluginRuntime::Native(NativePluginRuntime {
                 abi_version: 1,
                 library: PathBuf::from("libexample.dylib"),
@@ -7473,6 +7512,7 @@ library = "libauth_test.dylib"
                 categories: Vec::new(),
             }),
             concurrency: PluginConcurrencyConfig::default(),
+            credential_delivery: PluginCredentialDelivery::Configuration,
             runtime: PluginRuntime::Native(NativePluginRuntime {
                 abi_version: 1,
                 library: PathBuf::from("libinvalid.dylib"),
@@ -12053,6 +12093,7 @@ library = "libexample_plugin.dylib"
                 managed_tools: ManagedToolsManifestDeclaration::default(),
                 event_subscriptions: Vec::new(),
                 concurrency: PluginConcurrencyConfig::Exclusive,
+                credential_delivery: PluginCredentialDelivery::Configuration,
                 runtime: PluginRuntime::Native(NativePluginRuntime {
                     abi_version: CURRENT_PLUGIN_ABI_VERSION,
                     library: PathBuf::from("test"),
@@ -12695,6 +12736,7 @@ library = "libexample_plugin.dylib"
             managed_tools: ManagedToolsManifestDeclaration::default(),
             event_subscriptions: Vec::new(),
             concurrency: PluginConcurrencyConfig::Exclusive,
+            credential_delivery: PluginCredentialDelivery::Configuration,
             runtime: PluginRuntime::Native(NativePluginRuntime {
                 abi_version: CURRENT_PLUGIN_ABI_VERSION,
                 library: PathBuf::from("test"),
@@ -12706,6 +12748,108 @@ library = "libexample_plugin.dylib"
 #[cfg(test)]
 mod sensitive_credential_tests {
     use super::*;
+
+    fn read_credential(state: &mut ServiceBridgeCallbackState<'_>) -> (i32, Vec<u8>) {
+        let selection = bcode_plugin_sdk::PluginCredentialSelection {
+            instance_id: "selected".into(),
+            provider_id: "test-api".into(),
+            profile: "profile".into(),
+            credential_namespace: "namespace".into(),
+            custody: bcode_provider_auth_models::managed::AuthCustodyMode::VaultManaged,
+            credential_id: "api_key".into(),
+        };
+        let mut request = bcode_plugin_sdk::SENSITIVE_CREDENTIAL_PREFIX.to_vec();
+        request.extend(serde_json::to_vec(&selection).unwrap());
+        let mut output = [0_u8; 64];
+        let mut length = 0;
+        let status = service_bridge_callback_with_state(
+            request.as_ptr(),
+            request.len(),
+            output.as_mut_ptr(),
+            output.len(),
+            &raw mut length,
+            state,
+        );
+        (status, output[..length].to_vec())
+    }
+
+    #[test]
+    fn plugin_without_invocation_credential_delivery_is_refused_credentials() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let resolver: SensitiveCredentialResolver = Arc::new(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            bcode_plugin_sdk::SensitiveCredential::new("granted-secret".into()).map_err(|_| ())
+        });
+        let mut ordinary = |_, _| Err("sensitive reads never reach the ordinary bridge".into());
+
+        // The default manifest declares no credential delivery: the host drops the
+        // offered resolver, so the plugin's read fails before the resolver runs.
+        let undeclared = tests::test_manifest("undeclared");
+        assert_eq!(
+            undeclared.credential_delivery,
+            PluginCredentialDelivery::Configuration
+        );
+        let mut state = ServiceBridgeCallbackState {
+            credentials: undeclared.admitted_credentials(Some(Arc::clone(&resolver))),
+            credential_reads: 0,
+            on_bridge: &mut ordinary,
+            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+        };
+        assert!(state.credentials.is_none());
+        assert_eq!(
+            read_credential(&mut state),
+            (SERVICE_BRIDGE_STATUS_FAILED, Vec::new())
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+        // The same offer to a plugin declaring invocation delivery is honored.
+        let mut declared = tests::test_manifest("declared");
+        declared.credential_delivery = PluginCredentialDelivery::Invocation;
+        state.credentials = declared.admitted_credentials(Some(resolver));
+        assert_eq!(
+            read_credential(&mut state),
+            (SERVICE_BRIDGE_STATUS_OK, b"granted-secret".to_vec())
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn credential_delivery_decodes_from_the_manifest_and_defaults_to_configuration() {
+        let base = r#"
+id = "bcode.test-harness"
+name = "Test Harness"
+version = "0.1.0"
+DELIVERY_LINE
+[runtime]
+type = "native"
+abi_version = 1
+library = "libtest.so"
+"#;
+        let parse = |delivery: &str| {
+            toml::from_str::<PluginManifest>(&base.replace("DELIVERY_LINE", delivery))
+                .map(|manifest| manifest.credential_delivery)
+        };
+        assert_eq!(parse("").unwrap(), PluginCredentialDelivery::Configuration);
+        assert_eq!(
+            parse(r#"credential_delivery = "invocation""#).unwrap(),
+            PluginCredentialDelivery::Invocation
+        );
+        assert_eq!(
+            parse(r#"credential_delivery = "configuration""#).unwrap(),
+            PluginCredentialDelivery::Configuration
+        );
+        assert!(parse(r#"credential_delivery = "sensitive""#).is_err());
+        // The bundled harness that reads API keys through the callback declares it.
+        let claude: PluginManifest = toml::from_str(include_str!(
+            "../../../plugins/claude-code-plugin/bcode-plugin.toml"
+        ))
+        .unwrap();
+        assert_eq!(
+            claude.credential_delivery,
+            PluginCredentialDelivery::Invocation
+        );
+    }
 
     #[test]
     fn raw_sensitive_reply_never_enters_events_or_ordinary_bridge_and_cancellation_denies() {

@@ -2,11 +2,9 @@ id      = "bcode.claude-code"
 name    = "Claude Code Harness"
 version = "0.0.1"
 
-[[services]]
-class        = "query"
-description  = "Requires exact host admission; disables legacy serialized credential maps; unknown hosts cannot supply API credentials"
-interface_id = "bcode.plugin.sensitive-credentials/v1"
-name         = "Invocation-bound sensitive credential delivery"
+# API credentials arrive only through the invocation-bound sensitive callback the
+# host admits per call; configuration never carries serialized credential maps.
+credential_delivery = "invocation"
 
 [[services]]
 class        = "service"
@@ -202,20 +200,20 @@ set   = { disclosure = "collapsed" }
 [managed_tools]
 bridge_tool_prefix = "mcp__bcode-tools__"
 covered_tools = [
-  "shell.run",
-  "filesystem.read",
-  "filesystem.exists",
-  "filesystem.list",
-  "filesystem.find",
-  "filesystem.grep",
-  "filesystem.stat",
-  "filesystem.write",
-  "filesystem.edit",
-  "filesystem.multi_edit",
-  "web.fetch",
-  "web.search",
-  "question",
-  "ask",
+    "shell.run",
+    "filesystem.read",
+    "filesystem.exists",
+    "filesystem.list",
+    "filesystem.find",
+    "filesystem.grep",
+    "filesystem.stat",
+    "filesystem.write",
+    "filesystem.edit",
+    "filesystem.multi_edit",
+    "web.fetch",
+    "web.search",
+    "question",
+    "ask",
 ]
 
 [concurrency]

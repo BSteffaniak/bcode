@@ -20,8 +20,16 @@ fn service(invocation: &mut test_backend::TestInvocation<'_>) -> ServiceResponse
 }
 
 fn runtime(concurrency: PluginConcurrencyConfig) -> PluginRuntimeHost {
+    runtime_delivering(concurrency, PluginCredentialDelivery::Configuration)
+}
+
+fn runtime_delivering(
+    concurrency: PluginConcurrencyConfig,
+    credential_delivery: PluginCredentialDelivery,
+) -> PluginRuntimeHost {
     let mut manifest = tests::test_manifest("view-test");
     manifest.concurrency = concurrency;
+    manifest.credential_delivery = credential_delivery;
     let plugin = LoadedPlugin {
         config: config("default"),
         manifest,
@@ -218,6 +226,23 @@ async fn absent_configuration_never_falls_back_and_async_bridge_remains_rejected
             .await,
         Err(PluginLoadError::UnsupportedAsyncBridge { .. })
     ));
+    drop(configured);
+    runtime.deactivate_all().await.unwrap();
+    drop(runtime);
+}
+
+#[tokio::test]
+async fn invocation_credential_delivery_never_receives_configuration_secrets() {
+    let runtime = runtime_delivering(
+        PluginConcurrencyConfig::Exclusive,
+        PluginCredentialDelivery::Invocation,
+    );
+    let configured = view(&runtime, "configured");
+    // No resolver is offered, yet the configuration still carries no secret map.
+    let context: PluginConfigContext =
+        serde_json::from_slice(&invoke(&configured).await.payload).unwrap();
+    assert!(context.secrets.is_empty());
+    assert_eq!(context.config, serde_json::json!("configured"));
     drop(configured);
     runtime.deactivate_all().await.unwrap();
     drop(runtime);
