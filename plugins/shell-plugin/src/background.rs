@@ -213,6 +213,29 @@ pub struct Owner<'a> {
 #[derive(Debug, Default)]
 pub struct BackgroundJobs {
     state: Mutex<State>,
+    clock: WaitClock,
+}
+
+/// The monotonic clock that bounds this process's waits for jobs (the start window and
+/// `shell.job` waits). Tests hold it still until a job reached a known point, so how slowly a
+/// loaded machine starts the job cannot decide what a wait sees.
+#[derive(Clone, Default)]
+struct WaitClock(Option<std::sync::Arc<dyn Fn() -> Instant + Send + Sync>>);
+
+impl WaitClock {
+    fn now(&self) -> Instant {
+        self.0.as_ref().map_or_else(Instant::now, |clock| clock())
+    }
+}
+
+impl std::fmt::Debug for WaitClock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(if self.0.is_some() {
+            "WaitClock(injected)"
+        } else {
+            "WaitClock(system)"
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -627,6 +650,15 @@ fn notification(view: &View) -> Notification {
 }
 
 impl BackgroundJobs {
+    /// A job table whose waits are bounded by `clock` instead of the system's monotonic clock.
+    #[cfg(test)]
+    fn with_wait_clock(clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self {
+            state: Mutex::default(),
+            clock: WaitClock(Some(std::sync::Arc::new(clock))),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -756,7 +788,7 @@ impl BackgroundJobs {
 
     /// Wait up to `budget` for `job_id` to finish, giving up early when `cancelled` says so.
     fn wait(&self, job_id: &str, budget: Duration, cancelled: &dyn Fn() -> bool) -> Option<View> {
-        let deadline = Instant::now() + budget;
+        let deadline = self.clock.now() + budget;
         loop {
             let view = {
                 let mut state = self.lock();
@@ -764,10 +796,12 @@ impl BackgroundJobs {
                 drop(state);
                 view?
             };
-            if view.outcome.is_some() || Instant::now() >= deadline || cancelled() {
+            if view.outcome.is_some() || self.clock.now() >= deadline || cancelled() {
                 return Some(view);
             }
-            std::thread::sleep(WAIT_SLICE.min(deadline.saturating_duration_since(Instant::now())));
+            std::thread::sleep(
+                WAIT_SLICE.min(deadline.saturating_duration_since(self.clock.now())),
+            );
         }
     }
 
@@ -807,8 +841,8 @@ impl BackgroundJobs {
             self.saw_exit(&job_id);
         } else {
             // Give a quick command's first output a moment to appear.
-            let deadline = Instant::now() + Duration::from_millis(200);
-            while view.log_bytes() == 0 && Instant::now() < deadline && !cancelled() {
+            let deadline = self.clock.now() + Duration::from_millis(200);
+            while view.log_bytes() == 0 && self.clock.now() < deadline && !cancelled() {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }

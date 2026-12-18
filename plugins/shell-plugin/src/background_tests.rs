@@ -254,6 +254,18 @@ impl Fixture {
         std::fs::rename(&staged, self.dir.path().join(SUPERVISOR_CLOCK)).unwrap();
     }
 
+    /// A shell snippet that blocks the command until the test [releases](Self::release) the
+    /// gate `name`: the test, not a sleep racing a loaded machine, decides how long it runs.
+    fn gate(&self, name: &str) -> String {
+        let path = self.dir.path().join(name);
+        format!("until [ -e '{}' ]; do sleep 0.01; done", path.display())
+    }
+
+    /// Let commands blocked on the gate `name` continue.
+    fn release(&self, name: &str) {
+        std::fs::write(self.dir.path().join(name), b"").unwrap();
+    }
+
     /// Wait for a pid the command writes to `name` in its working directory.
     fn pid_from(&self, name: &str) -> i32 {
         let path = self.dir.path().join(name);
@@ -296,12 +308,77 @@ fn notification_text(status: &StatusResponse) -> &str {
     }
 }
 
+/// A wait clock that stands still until released, then runs a start window ahead of the system's.
+#[derive(Clone)]
+struct HeldClock {
+    held_at: Instant,
+    released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HeldClock {
+    fn new() -> Self {
+        Self {
+            held_at: Instant::now(),
+            released: Arc::default(),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        if self.released.load(std::sync::atomic::Ordering::SeqCst) {
+            // Past every deadline set while it was held.
+            Instant::now() + INITIAL_WAIT + Duration::from_secs(1)
+        } else {
+            self.held_at
+        }
+    }
+
+    fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether any job's log under `artifacts` contains `text`.
+fn some_log_contains(artifacts: &Path, text: &str) -> bool {
+    std::fs::read_dir(jobs_dir(artifacts))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
+        .any(|entry| std::fs::read_to_string(entry.path()).is_ok_and(|log| log.contains(text)))
+}
+
 #[test]
 fn starting_returns_a_handle_log_and_first_output_at_once() {
-    let fixture = Fixture::new();
-    let started = Instant::now();
-    let value = fixture.start("printf 'ready\\n'; sleep 30");
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let mut fixture = Fixture::new();
+    // The start window does not pass until the command's first output is logged, however
+    // slowly a loaded machine starts the supervisor and the shell.
+    let clock = HeldClock::new();
+    let held = clock.clone();
+    fixture.jobs = BackgroundJobs::with_wait_clock(move || held.now());
+    let command = format!("printf 'ready\\n'; {}", fixture.gate("finish"));
+    let (returned, start_returned) = std::sync::mpsc::channel::<()>();
+    let value = std::thread::scope(|scope| {
+        let artifacts = fixture.artifacts().to_path_buf();
+        let fixture = &fixture;
+        scope.spawn(move || {
+            until("the first output is logged", || {
+                some_log_contains(&artifacts, "ready")
+            });
+            clock.release();
+            // The job runs until the test finishes it, so starting must return without
+            // waiting for its exit; if it waits, end the job so the test fails instead of hanging.
+            if start_returned
+                .recv_timeout(Duration::from_secs(20))
+                .is_err()
+            {
+                fixture.release("finish");
+            }
+        });
+        let value = fixture.start(&command);
+        returned.send(()).unwrap();
+        value
+    });
     let id = job_id(&value);
     assert_eq!(value["mode"], "background");
     assert_eq!(value["state"], "running");
@@ -319,10 +396,13 @@ fn starting_returns_a_handle_log_and_first_output_at_once() {
 #[test]
 fn status_output_and_wait_report_the_job() {
     let fixture = Fixture::new();
-    let id =
-        job_id(&fixture.start("sleep 1.5; seq 1 2000; printf '\\033[31mred\\033[0m\\n'; exit 3"));
+    let id = job_id(&fixture.start(&format!(
+        "{}; seq 1 2000; printf '\\033[31mred\\033[0m\\n'; exit 3",
+        fixture.gate("finish")
+    )));
     let status = fixture.job("session-a", json!({"job_id": id}));
     assert_eq!(status["state"], "running");
+    fixture.release("finish");
 
     let waited = fixture.wait(&id);
     assert_eq!(waited["state"], "exited");
@@ -456,11 +536,12 @@ fn unknown_and_foreign_handles_report_unknown() {
 #[test]
 fn the_host_collects_the_notification_of_an_unseen_exit() {
     let fixture = Fixture::new();
-    let id = job_id(&fixture.start("sleep 1.2; echo built; exit 2"));
+    let id = job_id(&fixture.start(&format!("{}; echo built; exit 2", fixture.gate("finish"))));
     assert_eq!(
         fixture.jobs.status(&fixture.request(&id)),
         StatusResponse::Running
     );
+    fixture.release("finish");
     let status = fixture.until_finished(&id);
     let text = notification_text(&status);
     assert!(text.contains(&id));
@@ -584,7 +665,10 @@ fn a_command_that_cannot_start_is_an_error() {
 #[test]
 fn a_restart_resumes_running_jobs() {
     let mut fixture = Fixture::new();
-    let id = job_id(&fixture.start("echo first; sleep 2; echo second; exit 5"));
+    let id = job_id(&fixture.start(&format!(
+        "echo first; {}; echo second; exit 5",
+        fixture.gate("finish")
+    )));
     fixture.restart();
     // A new daemon knows nothing until the host names the job with the session's artifacts.
     assert_eq!(
@@ -614,6 +698,7 @@ fn a_restart_resumes_running_jobs() {
         &never,
     );
     assert!(is_error, "{refused}");
+    fixture.release("finish");
     let status = fixture.until_finished(&id);
     let text = notification_text(&status);
     assert!(text.contains("exited with status 5"), "{text}");
@@ -625,10 +710,13 @@ fn a_restart_resumes_running_jobs() {
 #[test]
 fn a_restart_reports_an_exit_that_happened_while_down_and_remembers_seen_exits() {
     let mut fixture = Fixture::new();
-    let unseen = job_id(&fixture.start("sleep 1.2; exit 4"));
-    let seen = job_id(&fixture.start("sleep 1.2; exit 0"));
+    // Both run past starting, so only the wait below sees an exit.
+    let unseen = job_id(&fixture.start(&format!("{}; exit 4", fixture.gate("unseen"))));
+    let seen = job_id(&fixture.start(&format!("{}; exit 0", fixture.gate("seen"))));
+    fixture.release("seen");
     fixture.wait(&seen);
     fixture.restart();
+    fixture.release("unseen");
     let files = fixture.files(&unseen);
     until("the supervisor records the exit", || files.exit().exists());
     let status = fixture.jobs.status(&fixture.request(&unseen));
@@ -751,12 +839,17 @@ fn a_timeout_terminates_the_group_and_is_reported() {
 #[test]
 fn a_timeout_survives_a_restart() {
     let mut fixture = Fixture::new();
+    // The supervisor's clock stands before the deadline until the restarted daemon has seen the
+    // job running; then it reaches the recorded deadline, whatever the machine's load.
+    fixture.set_supervisor_clock(0);
     let id = job_id(&fixture.start_with_timeout("sleep 60", 2_000));
     fixture.restart();
     assert_eq!(
         fixture.jobs.status(&fixture.request(&id)),
         StatusResponse::Running
     );
+    let record: JobRecord = read_versioned(&fixture.files(&id).record()).unwrap();
+    fixture.set_supervisor_clock(record.deadline_at_ms.unwrap());
     let status = fixture.until_finished(&id);
     assert!(notification_text(&status).contains("timed out"));
 }
