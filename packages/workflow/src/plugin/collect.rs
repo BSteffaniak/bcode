@@ -5,15 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bcode_workflow_models::contract::{
-    CONTRACT_VERSION, OP_DESCRIBE, RUNTIME_INTERFACE_ID, RuntimeDescription, STEP_INTERFACE_ID,
-    StepKindsDescription, TEMPLATE_INTERFACE_ID, TRIGGER_INTERFACE_ID, TemplatesDescription,
-    TriggerKindsDescription,
+    CONTRACT_VERSION, OP_DESCRIBE, RUNTIME_INTERFACE_ID, RuntimeDescription, TEMPLATE_INTERFACE_ID,
+    TRIGGER_INTERFACE_ID, TemplatesDescription, TriggerKindsDescription, step,
 };
 use bcode_workflow_models::{Diagnostic, Template, TemplateSource};
 use serde_json::json;
 
 use super::{
-    DisabledRuntime, PluginCallError, PluginServices, PluginStepKind, PluginTriggerKind, call_typed,
+    DisabledRuntime, PluginCallError, PluginServices, PluginStepKind, PluginTriggerKind,
+    call_endpoint, call_typed,
 };
 use crate::registry::TaskRegistry;
 use crate::script::{ScriptKind, ScriptLimits, ScriptRuntime, ScriptRuntimes};
@@ -181,19 +181,26 @@ async fn collect_steps(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut claimed: BTreeMap<String, String> = BTreeMap::new();
-    for plugin in services.providers(STEP_INTERFACE_ID) {
-        let description: StepKindsDescription =
-            match describe(services, &plugin, STEP_INTERFACE_ID, options).await {
-                Ok(description) => description,
-                Err(error) => {
-                    diagnostics.push(unavailable(&plugin, STEP_INTERFACE_ID, &error));
-                    continue;
-                }
-            };
+    let interface = step::INTERFACE_ID_STR;
+    for plugin in services.providers(interface) {
+        let description = match call_endpoint::<step::client::DescribeEndpoint>(
+            services,
+            &plugin,
+            &(),
+            options.describe_timeout,
+        )
+        .await
+        {
+            Ok(description) => description,
+            Err(error) => {
+                diagnostics.push(unavailable(&plugin, interface, &error));
+                continue;
+            }
+        };
         if description.contract_version != CONTRACT_VERSION {
             diagnostics.push(wrong_version(
                 &plugin,
-                STEP_INTERFACE_ID,
+                interface,
                 description.contract_version,
             ));
             continue;

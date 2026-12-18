@@ -6,11 +6,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bcode_workflow_models::contract::{
-    HANDLE_UNKNOWN_CODE, OP_ABORT_STEP, OP_DESCRIBE, OP_POLL_TRIGGER, OP_RUN_STEP,
-    RUNTIME_INTERFACE_ID, RuntimeDescription, STEP_INTERFACE_ID, StepAbortRequest,
-    StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
+    HANDLE_UNKNOWN_CODE, OP_DESCRIBE, OP_POLL_TRIGGER, RUNTIME_INTERFACE_ID, RuntimeDescription,
+    StepAbortRequest, StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
     TRIGGER_INTERFACE_ID, TriggerKindDescriptor, TriggerKindsDescription, TriggerPollRequest,
-    TriggerPollResponse,
+    TriggerPollResponse, step,
 };
 use bcode_workflow_models::{
     Diagnostic, EffectClass, PluginStep, Schema, ScriptStep, Step, StepKind, Submission, TaskId,
@@ -82,13 +81,22 @@ impl PluginServices for FakeServices {
         if !self.providers(&call.interface_id).contains(&call.plugin_id) {
             return Err(PluginCallError::Unavailable(call.plugin_id));
         }
-        let wire = serde_json::to_string(&call.payload).unwrap();
+        // The daemon's bridge hands a generated contract's provider the operation's
+        // parameters; the fake handlers read the one parameter they take.
+        let payload = if call.interface_id == STEP_INTERFACE_ID {
+            call.payload.get("request").cloned().unwrap_or(Value::Null)
+        } else {
+            call.payload.clone()
+        };
+        let wire = serde_json::to_string(&payload).unwrap();
         let handler = &self.handlers[&call.plugin_id];
         let operation = format!("{}:{}", call.interface_id, call.operation);
         let response = handler(&operation, serde_json::from_str(&wire).unwrap())?;
         Ok(serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap())
     }
 }
+
+const STEP_INTERFACE_ID: &str = step::INTERFACE_ID_STR;
 
 fn step_op(op: &str) -> String {
     format!("{STEP_INTERFACE_ID}:{op}")
@@ -105,7 +113,7 @@ fn descriptor(namespace: &str, op: &str, effect: EffectClass) -> StepKindDescrip
         version: 1,
         effect,
         description: None,
-        input: Some(Schema(json!({"type": "integer"}))),
+        input: Some(json!({"type": "integer"})),
         config: None,
         output: None,
     }
@@ -114,7 +122,7 @@ fn descriptor(namespace: &str, op: &str, effect: EffectClass) -> StepKindDescrip
 /// `math.double` doubles its input; `math.slow` answers pending once, then completes with
 /// the handle it was resumed with.
 fn math_plugin(operation: &str, payload: Value, resumed: &Mutex<Vec<Value>>) -> Value {
-    if operation == step_op(OP_DESCRIBE) {
+    if operation == step_op("describe") {
         return serde_json::to_value(StepKindsDescription {
             contract_version: 1,
             kinds: vec![
@@ -125,7 +133,7 @@ fn math_plugin(operation: &str, payload: Value, resumed: &Mutex<Vec<Value>>) -> 
         })
         .unwrap();
     }
-    assert_eq!(operation, step_op(OP_RUN_STEP));
+    assert_eq!(operation, step_op("run"));
     let request: StepRunRequest = serde_json::from_value(payload).unwrap();
     let response = match (request.kind.as_str(), request.resume) {
         ("math.double", _) => StepRunResponse::Completed {
@@ -274,7 +282,7 @@ struct Jobs {
 }
 
 fn job_plugin(jobs: &Jobs, operation: &str, payload: Value) -> Value {
-    if operation == step_op(OP_DESCRIBE) {
+    if operation == step_op("describe") {
         let job = |op: &str, effect| StepKindDescriptor {
             input: None,
             ..descriptor("job", op, effect)
@@ -288,12 +296,12 @@ fn job_plugin(jobs: &Jobs, operation: &str, payload: Value) -> Value {
         })
         .unwrap();
     }
-    if operation == step_op(OP_ABORT_STEP) {
+    if operation == step_op("abort") {
         jobs.aborts
             .lock()
             .unwrap()
             .push(serde_json::from_value(payload).unwrap());
-        return json!({});
+        return Value::Null;
     }
     let request: StepRunRequest = serde_json::from_value(payload).unwrap();
     jobs.runs.lock().unwrap().push(request.clone());
@@ -347,7 +355,7 @@ async fn plugin_steps_get_the_run_directory_their_aborts_and_lost_work_by_effect
     engine.run_until_idle().await.unwrap();
     assert_eq!(
         jobs.runs.lock().unwrap()[0].working_directory.as_deref(),
-        Some(std::path::Path::new("/work/tree"))
+        Some("/work/tree")
     );
     engine
         .abort_run(&aborted.id, Some("stop".into()))

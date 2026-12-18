@@ -1,4 +1,4 @@
-//! The `shell.exec` workflow step, served through `bcode.workflow-step/v1`: run one shell
+//! The `shell.exec` workflow step, served through `workflow-step/v1`: run one shell
 //! command and capture its result.
 //!
 //! A definition writes it as `kind = "shell.exec"` with a static `config`; scripts call it as
@@ -37,6 +37,7 @@
 //! `idempotent`, starts it again.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::convert::identity;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -44,14 +45,15 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
+use bcode_workflow_models::contract::step::client::{AbortEndpoint, DescribeEndpoint, RunEndpoint};
 use bcode_workflow_models::contract::{
-    CONTRACT_VERSION, HANDLE_UNKNOWN_CODE, INVALID_CONFIG_CODE, OP_ABORT_STEP, OP_DESCRIBE,
-    OP_RUN_STEP, StepAbortRequest, StepKindDescriptor, StepKindsDescription, StepRunRequest,
-    StepRunResponse,
+    CONTRACT_VERSION, HANDLE_UNKNOWN_CODE, INVALID_CONFIG_CODE, StepAbortRequest,
+    StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
+    TypedServiceEndpoint as _,
 };
 use bcode_workflow_models::{EffectClass, FailureClass};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 /// The task kind name of the step.
@@ -78,24 +80,6 @@ const MAX_JOBS: usize = 256;
 
 /// Aborted keys remembered, so a run call that raced its abort does not start the command.
 const MAX_ABORTED: usize = 1_024;
-
-/// A failed service call: a code and a message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceFailure {
-    /// Stable code.
-    pub code: String,
-    /// What went wrong.
-    pub message: String,
-}
-
-impl ServiceFailure {
-    fn new(code: &str, message: impl Into<String>) -> Self {
-        Self {
-            code: code.to_owned(),
-            message: message.into(),
-        }
-    }
-}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -394,39 +378,39 @@ pub fn jobs() -> &'static Jobs {
     &JOBS
 }
 
-fn decode<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ServiceFailure> {
-    let payload = if payload.is_empty() { b"{}" } else { payload };
-    serde_json::from_slice(payload)
-        .map_err(|error| ServiceFailure::new("invalid_request", error.to_string()))
-}
-
-fn encode<T: serde::Serialize>(value: &T) -> Result<Value, ServiceFailure> {
-    serde_json::to_value(value)
-        .map_err(|error| ServiceFailure::new("encode_failed", error.to_string()))
-}
-
 impl Jobs {
     fn lock(&self) -> std::sync::MutexGuard<'_, JobsState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Answer one `bcode.workflow-step/v1` call.
-    ///
-    /// # Errors
-    ///
-    /// * [`ServiceFailure`] for an unknown operation or a request that cannot be decoded.
-    pub fn respond(&self, operation: &str, payload: &[u8]) -> Result<Value, ServiceFailure> {
-        match operation {
-            OP_DESCRIBE => encode(&describe()),
-            OP_RUN_STEP => encode(&self.run(&decode(payload)?)),
-            OP_ABORT_STEP => {
-                self.abort(&decode(payload)?);
-                Ok(json!({}))
-            }
-            other => Err(ServiceFailure::new(
+    /// Answer one `workflow-step/v1` call: its checked request frame in, its checked
+    /// response frame (or a service error) out.
+    #[must_use]
+    pub fn respond(&self, request: &ServiceRequest) -> ServiceResponse {
+        let operation = request.operation.as_str();
+        if operation == DescribeEndpoint::OPERATION.as_str() {
+            bcode_plugin_sdk::decode_endpoint_request::<DescribeEndpoint>(request)
+                .map_or_else(identity, |()| {
+                    bcode_plugin_sdk::endpoint_response::<DescribeEndpoint>(&describe())
+                })
+        } else if operation == RunEndpoint::OPERATION.as_str() {
+            bcode_plugin_sdk::decode_endpoint_request::<RunEndpoint>(request)
+                .map_or_else(identity, |call| {
+                    bcode_plugin_sdk::endpoint_response::<RunEndpoint>(&self.run(&call.request))
+                })
+        } else if operation == AbortEndpoint::OPERATION.as_str() {
+            bcode_plugin_sdk::decode_endpoint_request::<AbortEndpoint>(request).map_or_else(
+                identity,
+                |call| {
+                    self.abort(&call.request);
+                    bcode_plugin_sdk::endpoint_response::<AbortEndpoint>(&())
+                },
+            )
+        } else {
+            ServiceResponse::error(
                 "unsupported_operation",
-                format!("shell.exec does not support {other}"),
-            )),
+                format!("shell.exec does not support {operation}"),
+            )
         }
     }
 
@@ -477,7 +461,7 @@ impl Jobs {
         let command = resolve(
             &request.config,
             &request.input,
-            request.working_directory.as_deref(),
+            request.working_directory.as_deref().map(Path::new),
         )?;
         let job = Job::start(command)?;
         state.running.insert(key.clone(), job);

@@ -12,11 +12,12 @@ use bcode_model::judgement::{
     self, Answer, Feature, OptionalRequest, OptionalResponse, Question, SetupSelection, State,
 };
 use bcode_plugin_sdk::prelude::*;
+use bcode_workflow_models::contract::step::client::{DescribeEndpoint, RunEndpoint};
 use bcode_workflow_models::contract::{
-    CONTRACT_VERSION, OP_DESCRIBE, OP_RUN_STEP, STEP_INTERFACE_ID, StepKindDescriptor,
-    StepKindsDescription, StepRunRequest, StepRunResponse,
+    CONTRACT_VERSION, StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
+    TypedServiceEndpoint as _,
 };
-use bcode_workflow_models::{EffectClass, FailureClass, Schema};
+use bcode_workflow_models::{EffectClass, FailureClass};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -519,7 +520,7 @@ pub fn description() -> StepKindsDescription {
                 "Decide whether a loop or goal stops, from a read-only evaluator's verdict"
                     .to_owned(),
             ),
-            input: Some(Schema(json!({
+            input: Some(json!({
                 "type": "object",
                 "required": ["stop_condition", "iteration", "verdict"],
                 "properties": {
@@ -533,9 +534,9 @@ pub fn description() -> StepKindsDescription {
                         "properties": {"condition_met": {"type": "boolean"}}
                     }
                 }
-            }))),
+            })),
             config: None,
-            output: Some(Schema(json!({
+            output: Some(json!({
                 "type": "object",
                 "required": ["done", "outcome", "condition_met", "iteration", "iterations"],
                 "properties": {
@@ -544,7 +545,7 @@ pub fn description() -> StepKindsDescription {
                         "enum": ["complete", "continue", "blocked", "stalled", "exhausted"]
                     }
                 }
-            }))),
+            })),
         }],
     }
 }
@@ -589,17 +590,28 @@ fn run(request: &StepRunRequest, bridge: &ServiceBridge) -> StepRunResponse {
     }
 }
 
-/// Answer a `bcode.workflow-step/v1` call.
+/// Answer a `workflow-step/v1` call: its checked request frame in, its checked response
+/// frame out.
 #[must_use]
 pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    debug_assert_eq!(context.request.interface_id, STEP_INTERFACE_ID);
-    match context.request.operation.as_str() {
-        OP_DESCRIBE => crate::json_response(&description()),
-        OP_RUN_STEP => match context.request.payload_json::<StepRunRequest>() {
-            Ok(request) => crate::json_response(&run(&request, &context.bridge)),
-            Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
-        },
-        _ => ServiceResponse::error("unsupported_operation", "unsupported loop step operation"),
+    let request = &context.request;
+    if request.operation == DescribeEndpoint::OPERATION.as_str() {
+        bcode_plugin_sdk::decode_endpoint_request::<DescribeEndpoint>(request)
+            .map_or_else(std::convert::identity, |()| {
+                bcode_plugin_sdk::endpoint_response::<DescribeEndpoint>(&description())
+            })
+    } else if request.operation == RunEndpoint::OPERATION.as_str() {
+        bcode_plugin_sdk::decode_endpoint_request::<RunEndpoint>(request).map_or_else(
+            std::convert::identity,
+            |call| {
+                bcode_plugin_sdk::endpoint_response::<RunEndpoint>(&run(
+                    &call.request,
+                    &context.bridge,
+                ))
+            },
+        )
+    } else {
+        ServiceResponse::error("unsupported_operation", "unsupported loop step operation")
     }
 }
 

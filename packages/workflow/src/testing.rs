@@ -1,5 +1,7 @@
-//! Test support for engines and for components built on them, such as script runtimes:
-//! reopenable stores on both backends and crash injection.
+//! Test support for engines and for components built on them, such as script runtimes.
+//!
+//! Reopenable stores on both backends, crash injection, and the daemon's JSON bridge to plugins
+//! that serve the generated workflow contracts ([`bridge_contract_call`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -327,4 +329,66 @@ impl Storage for CrashStorage {
         self.write(self.inner.release_trigger_lease(binding, lease, now))
             .await
     }
+}
+
+/// Serve a [`PluginCall`](crate::PluginCall) as the daemon bridges a generated contract's call.
+///
+/// The JSON request becomes the operation's checked frame, `serve` answers it with the response
+/// frame (or the plugin's service error), and the response is read back as JSON.
+///
+/// # Errors
+///
+/// * The plugin's service error, `unsupported_operation` for an operation outside the
+///   contracts, or a transport error for a request or response the contract does not describe.
+pub fn bridge_contract_call(
+    call: &crate::PluginCall,
+    serve: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, crate::PluginCallError>,
+) -> Result<serde_json::Value, crate::PluginCallError> {
+    use bcode_workflow_models::contract::step;
+    use bmux_plugin_sdk::TypedServiceEndpoint as _;
+    let operation = call.operation.as_str();
+    if call.interface_id == step::INTERFACE_ID.as_str() {
+        if operation == step::client::DescribeEndpoint::OPERATION.as_str() {
+            return bridge::<step::client::DescribeEndpoint>(&call.payload, serve);
+        }
+        if operation == step::client::RunEndpoint::OPERATION.as_str() {
+            return bridge::<step::client::RunEndpoint>(&call.payload, serve);
+        }
+        if operation == step::client::AbortEndpoint::OPERATION.as_str() {
+            return bridge::<step::client::AbortEndpoint>(&call.payload, serve);
+        }
+    }
+    Err(crate::PluginCallError::Service {
+        code: "unsupported_operation".to_owned(),
+        message: format!("{} has no operation {operation}", call.interface_id),
+    })
+}
+
+fn bridge<E>(
+    payload: &serde_json::Value,
+    serve: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, crate::PluginCallError>,
+) -> Result<serde_json::Value, crate::PluginCallError>
+where
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    E::Request: serde::de::DeserializeOwned,
+    E::Response: serde::Serialize,
+{
+    let transport =
+        |error: &dyn std::fmt::Display| crate::PluginCallError::Transport(error.to_string());
+    let request: E::Request =
+        serde_json::from_value(payload.clone()).map_err(|error| transport(&error))?;
+    let frame = bmux_plugin_sdk::encode_service_message(&request)
+        .and_then(|message| {
+            bmux_plugin_sdk::service_contract::encode(
+                E::INTERFACE_ID.as_str(),
+                E::SERVICE_CONTRACT,
+                &message,
+            )
+        })
+        .map_err(|error| transport(&error))?;
+    let response = serve(frame)?;
+    let response: E::Response = bmux_plugin_sdk::service_contract::decode_response(&response)
+        .and_then(bmux_plugin_sdk::decode_service_message)
+        .map_err(|error| transport(&error))?;
+    serde_json::to_value(response).map_err(|error| transport(&error))
 }

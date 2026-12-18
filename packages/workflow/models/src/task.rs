@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    DefinitionRef, OutputRef, PartitionKey, RunId, Schema, SignalKey, StepKey, TaskId, Timestamp,
+    DefinitionRef, EffectClass, FailureClass, OutputRef, PartitionKey, RunId, Schema, SignalKey,
+    StepKey, TaskId, Timestamp,
 };
 
 /// How a waiting task resumes once the tasks it waits on settle.
@@ -48,18 +49,6 @@ pub enum WakeReason {
     },
     /// The task's plan was edited while it waited.
     PlanEdited,
-}
-
-/// The class of a failure, which decides whether a retry policy applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FailureClass {
-    /// May succeed when tried again. Retry policies apply only to this class.
-    Transient,
-    /// Will not succeed when tried again: denial, schema failure, cancellation, invalid input.
-    Terminal,
-    /// The effect may or may not have happened. Never replayed automatically.
-    Ambiguous,
 }
 
 /// A task failure.
@@ -320,26 +309,6 @@ impl TaskStatus {
     pub const fn is_live(self) -> bool {
         !matches!(self, Self::Terminal)
     }
-}
-
-/// What a task's effects do to the outside world, which decides recovery after a crash cut a
-/// phase off mid-effect.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum EffectClass {
-    /// No external effects. The phase reruns.
-    #[default]
-    Pure,
-    /// Effects are safe to repeat. The phase reruns.
-    Idempotent,
-    /// The phase commits an external handle as a memo before its effect, and recovery polls or
-    /// reattaches through it. The phase reruns and reads its memo.
-    Reconcilable,
-    /// Effects must not repeat. A task cut off inside an effect fails as `interrupted` with an
-    /// ambiguous failure and is never replayed automatically.
-    Unsafe,
 }
 
 /// Retry policy for transient failures.

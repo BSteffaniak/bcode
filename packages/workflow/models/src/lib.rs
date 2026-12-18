@@ -23,6 +23,19 @@
 //!
 //! The engine that executes these lives in `bcode_workflow`.
 
+/// The workflow plugin contracts generated from `bpdl/workflow-contracts.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/workflow_contracts.rs"));
+}
+
 mod catalog;
 mod commit;
 pub mod contract;
@@ -45,6 +58,7 @@ pub use commit::{
     Commit, CommitAuthor, CommitRecord, DocumentRecord, DocumentScope, OutputRecord, OutputRef,
     PlanDocument, PlanEdit, PlanOp, SignalDelivery, SignalRecord, SignalState, TriggerCursor,
 };
+pub use contract::{EffectClass, FailureClass};
 pub use definition::{
     AgentContext, AgentResponse, AgentStep, Block, Body, CallStep, Exhaustion, Expr, LoopStep,
     MapStep, PartitionMapping, PluginStep, RESERVED_STEP_KEY_CHARACTERS, Schema, ScriptStep,
@@ -67,8 +81,7 @@ pub use run::{
 };
 pub use script::{OutlineStep, ScriptOutline};
 pub use task::{
-    EffectClass, FailureClass, JoinPolicy, RetryPolicy, TaskError, TaskOutcome, TaskRecord,
-    TaskState, TaskStatus, WakeReason,
+    JoinPolicy, RetryPolicy, TaskError, TaskOutcome, TaskRecord, TaskState, TaskStatus, WakeReason,
 };
 pub use trigger::{
     BINDING_SEPARATOR, BindingId, ConfiguredBinding, TriggerEvent, TriggerEventOutcome,

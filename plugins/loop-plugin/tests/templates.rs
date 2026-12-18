@@ -12,7 +12,7 @@ use bcode_plugin_sdk::{
     ServiceCancellation, ServiceEventEmitter, ServiceRequest, TransientProgressLimits,
 };
 use bcode_workflow::catalog::{DiscoveryRequest, discover};
-use bcode_workflow::models::contract::{STEP_INTERFACE_ID, TEMPLATE_INTERFACE_ID};
+use bcode_workflow::models::contract::{TEMPLATE_INTERFACE_ID, step};
 use bcode_workflow::models::{
     Catalog, Readiness, RunId, RunStatus, Severity, SignalDelivery, SignalKey, Submission, TaskId,
     TaskOutcome, TaskRecord, TaskState,
@@ -37,7 +37,7 @@ struct Services;
 #[async_trait]
 impl PluginServices for Services {
     fn providers(&self, interface_id: &str) -> Vec<String> {
-        if [STEP_INTERFACE_ID, TEMPLATE_INTERFACE_ID].contains(&interface_id) {
+        if [step::INTERFACE_ID_STR, TEMPLATE_INTERFACE_ID].contains(&interface_id) {
             vec![PLUGIN_ID.to_owned()]
         } else {
             Vec::new()
@@ -45,19 +45,38 @@ impl PluginServices for Services {
     }
 
     async fn call(&self, call: PluginCall) -> Result<Value, PluginCallError> {
-        let response = LoopPlugin.invoke_service_concurrent(NativeServiceContext {
-            plugin_id: PLUGIN_ID.into(),
-            request: ServiceRequest {
-                interface_id: call.interface_id,
-                operation: call.operation,
-                payload: serde_json::to_vec(&call.payload).expect("encode"),
-            },
-            config: PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
-            transient_progress_limits: TransientProgressLimits::default(),
-        });
+        let serve = |interface_id: String, operation: String, payload: Vec<u8>| {
+            LoopPlugin.invoke_service_concurrent(NativeServiceContext {
+                plugin_id: PLUGIN_ID.into(),
+                request: ServiceRequest {
+                    interface_id,
+                    operation,
+                    payload,
+                },
+                config: PluginConfigContext::default(),
+                events: ServiceEventEmitter::default(),
+                cancellation: ServiceCancellation::default(),
+                bridge: ServiceBridge::default(),
+                transient_progress_limits: TransientProgressLimits::default(),
+            })
+        };
+        if call.interface_id == step::INTERFACE_ID_STR {
+            return bcode_workflow::testing::bridge_contract_call(&call, |payload| {
+                let response = serve(call.interface_id.clone(), call.operation.clone(), payload);
+                match response.error {
+                    None => Ok(response.payload),
+                    Some(error) => Err(PluginCallError::Service {
+                        code: error.code,
+                        message: error.message,
+                    }),
+                }
+            });
+        }
+        let response = serve(
+            call.interface_id,
+            call.operation,
+            serde_json::to_vec(&call.payload).expect("encode"),
+        );
         match response.error {
             Some(error) => Err(PluginCallError::Service {
                 code: error.code,

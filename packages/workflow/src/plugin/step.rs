@@ -4,14 +4,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bcode_workflow_models::contract::step::client::{
+    AbortEndpoint, AbortRequest, RunEndpoint, RunRequest,
+};
 use bcode_workflow_models::contract::{
-    HANDLE_UNKNOWN_CODE, INVALID_CONFIG_CODE, OP_ABORT_STEP, OP_RUN_STEP, STEP_INTERFACE_ID,
-    StepAbortRequest, StepKindDescriptor, StepRunRequest, StepRunResponse,
+    HANDLE_UNKNOWN_CODE, INVALID_CONFIG_CODE, StepAbortRequest, StepKindDescriptor, StepRunRequest,
+    StepRunResponse,
 };
 use bcode_workflow_models::{EffectClass, TaskError, TaskOutcome};
 use serde_json::{Value, json};
 
-use super::{PluginCallError, PluginServices, call_typed};
+use super::{PluginCallError, PluginServices, call_endpoint};
 use crate::registry::{PhaseResult, TaskKind};
 use crate::runtime::{PhaseError, RuntimeError, TaskRuntime};
 use crate::schema;
@@ -21,9 +24,9 @@ const INVOCATION_MEMO: &str = "invocation";
 /// The effect a non-repeatable step opens before its first call.
 const EFFECT_NAME: &str = "plugin_step";
 
-/// A `<namespace>.<op>` task kind contributed by a plugin through `bcode.workflow-step/v1`.
+/// A `<namespace>.<op>` task kind contributed by a plugin through `workflow-step/v1`.
 ///
-/// Each phase is one [`OP_RUN_STEP`] call. A task's input is `{ "input": ..., "config": ... }`,
+/// Each phase is one `run` call. A task's input is `{ "input": ..., "config": ... }`,
 /// as definitions lower plugin steps. Before calling, the step's input and config are checked
 /// against the schemas the plugin declared, and a completed output against its output schema.
 ///
@@ -37,7 +40,7 @@ const EFFECT_NAME: &str = "plugin_step";
 ///
 /// The run's working directory travels with every call. A call in flight when an abort
 /// reaching the task is requested is left behind at once, and the abort handler sends
-/// [`OP_ABORT_STEP`] so the plugin stops the task's work.
+/// `abort` so the plugin stops the task's work.
 #[derive(Debug, Clone)]
 pub struct PluginStepKind {
     name: String,
@@ -78,12 +81,7 @@ impl PluginStepKind {
         &self.descriptor
     }
 
-    fn check(
-        &self,
-        field: &str,
-        schema: Option<&bcode_workflow_models::Schema>,
-        value: &Value,
-    ) -> Result<(), TaskError> {
+    fn check(&self, field: &str, schema: Option<&Value>, value: &Value) -> Result<(), TaskError> {
         let Some(schema) = schema else {
             return Ok(());
         };
@@ -92,7 +90,7 @@ impl PluginStepKind {
         } else {
             value.clone()
         };
-        schema::check_value(&schema.0, &value).map_err(|problems| {
+        schema::check_value(schema, &value).map_err(|problems| {
             TaskError::terminal(
                 "schema_mismatch",
                 format!(
@@ -134,14 +132,11 @@ impl PluginStepKind {
         request: &StepRunRequest,
     ) -> Result<StepRunResponse, PhaseError> {
         let mut abort = runtime.abort_signal();
-        let call = call_typed(
-            &self.services,
-            &self.plugin_id,
-            STEP_INTERFACE_ID,
-            OP_RUN_STEP,
-            request,
-            self.timeout,
-        );
+        let request = RunRequest {
+            request: request.clone(),
+        };
+        let call =
+            call_endpoint::<RunEndpoint>(&self.services, &self.plugin_id, &request, self.timeout);
         tokio::select! {
             response = call => response.map_err(|error| call_failure(&self.name, error).into()),
             () = abort.requested() => Err(RuntimeError::Stopped.into()),
@@ -200,7 +195,11 @@ impl TaskKind for PluginStepKind {
             input,
             config,
             resume,
-            working_directory: runtime.run().working_directory.clone(),
+            working_directory: runtime
+                .run()
+                .working_directory
+                .as_ref()
+                .map(|directory| directory.to_string_lossy().into_owned()),
         };
         let mut response = self.call_run(runtime, &request).await?;
         if let StepRunResponse::Failed { code, .. } = &response
@@ -265,17 +264,15 @@ impl TaskKind for PluginStepKind {
                 handle: runtime.checkpoint().get("handle").cloned(),
                 reason: record.abort_reason.clone(),
             };
-            let answer: Result<Value, PluginCallError> = call_typed(
+            let answer = call_endpoint::<AbortEndpoint>(
                 &self.services,
                 &self.plugin_id,
-                STEP_INTERFACE_ID,
-                OP_ABORT_STEP,
-                &request,
+                &AbortRequest { request },
                 self.timeout,
             )
             .await;
             match answer {
-                Ok(_) => {}
+                Ok(()) => {}
                 Err(PluginCallError::Service { code, .. }) if code == UNSUPPORTED_OPERATION => {}
                 Err(error) => tracing::warn!(
                     kind = self.name,

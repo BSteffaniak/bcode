@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bcode_workflow_models::contract::TypedServiceEndpoint;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -40,7 +41,7 @@ pub use self::trigger::PluginTriggerKind;
 pub struct PluginCall {
     /// The plugin.
     pub plugin_id: String,
-    /// The interface, such as [`STEP_INTERFACE_ID`](bcode_workflow_models::contract::STEP_INTERFACE_ID).
+    /// The interface, such as `workflow-step/v1`.
     pub interface_id: String,
     /// The operation.
     pub operation: String,
@@ -89,6 +90,30 @@ pub trait PluginServices: Send + Sync + std::fmt::Debug {
     /// * [`PluginCallError`] for an unavailable plugin, a timeout, a service error or a
     ///   transport failure.
     async fn call(&self, call: PluginCall) -> Result<Value, PluginCallError>;
+}
+
+/// Call `E` on `plugin_id` with its generated request and response.
+///
+/// The request crosses as JSON, which the host bridges to the contract's checked frame
+/// through the schema the provider declares, and the response comes back as JSON.
+async fn call_endpoint<E>(
+    services: &Arc<dyn PluginServices>,
+    plugin_id: &str,
+    request: &E::Request,
+    timeout: Duration,
+) -> Result<E::Response, PluginCallError>
+where
+    E: TypedServiceEndpoint,
+{
+    call_typed(
+        services,
+        plugin_id,
+        E::INTERFACE_ID.as_str(),
+        E::OPERATION.as_str(),
+        request,
+        timeout,
+    )
+    .await
 }
 
 /// Call `operation` on `plugin_id`'s `interface_id` with a typed request and response.

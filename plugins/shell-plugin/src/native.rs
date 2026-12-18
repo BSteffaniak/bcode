@@ -73,14 +73,9 @@ impl RustPlugin for ShellPlugin {
 }
 
 fn invoke_shell_service(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.interface_id == bcode_workflow_models::contract::STEP_INTERFACE_ID {
-        return match crate::workflow_step::jobs()
-            .respond(&context.request.operation, &context.request.payload)
-        {
-            Ok(value) => ServiceResponse::json(&value)
-                .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string())),
-            Err(failure) => ServiceResponse::error(failure.code, failure.message),
-        };
+    if context.request.interface_id == bcode_workflow_models::contract::step::INTERFACE_ID.as_str()
+    {
+        return crate::workflow_step::jobs().respond(&context.request);
     }
     if context.request.interface_id == bcode_plugin_sdk::background_job::INTERFACE_ID {
         return match crate::background::jobs()
@@ -2840,7 +2835,12 @@ fn file_storage_uri(path: &Path) -> Option<String> {
 bcode_plugin_sdk::define_plugin!(concurrent ShellPlugin, include_str!("../bcode-plugin.toml"));
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            bcode_workflow_models::contract::step::INTERFACE_ID,
+            bcode_workflow_models::contract::step::SERVICE_CONTRACT,
+            bcode_workflow_models::bpdl::SERVICE_PACKAGES,
+        ));
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(shell_tui_registry),

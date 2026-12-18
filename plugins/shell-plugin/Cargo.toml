@@ -116,8 +116,12 @@ presentation = [
     "dep:shuck-ast",
     "bcode_tui_components/plugin-visual",
 ]
-# The `shell.exec` workflow step ([`workflow_step`]), served through `bcode.workflow-step/v1`.
-workflow-step = ["dep:bcode_workflow_models", "dep:libc"]
+# The `shell.exec` workflow step ([`workflow_step`]), served through `workflow-step/v1`.
+workflow-step = [
+    "dep:bcode_plugin_sdk",
+    "dep:bcode_workflow_models",
+    "dep:libc",
+]
 # Frontend capability for hosts that run the native implementation; it is
 # independent of packaging. `presentation` alone stays renderer-only (browser).
 tui = [

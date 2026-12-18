@@ -1,0 +1,167 @@
+/// The plugin contracts through which plugins extend the workflow engine.
+///
+/// Each contract is a versioned service interface a plugin declares in its
+/// manifest, so only enabled plugins provide it. The engine host forwards every
+/// call through the plugin runtime like any other service call; no Rust type or
+/// callback crosses the boundary. Records tolerate unknown fields, and absent
+/// optional fields take their documented defaults.
+plugin bcode.workflow_contracts version 1;
+
+capability WORKFLOW_STEP = bcode.workflow.step;
+
+/// Plugin step kinds, run as `<namespace>.<op>` tasks.
+@capability(WORKFLOW_STEP)
+@interface-version(1)
+interface workflow-step {
+    /// What a task's effects do to the outside world, which decides recovery
+    /// after a crash cut a phase off mid-effect.
+    enum effect-class {
+        /// No external effects. The phase reruns.
+        @default pure,
+        /// Effects are safe to repeat. The phase reruns.
+        idempotent,
+        /// The phase commits an external handle as a memo before its effect,
+        /// and recovery polls or reattaches through it. The phase reruns and
+        /// reads its memo.
+        reconcilable,
+        /// Effects must not repeat. A task cut off inside an effect fails as
+        /// `interrupted` with an ambiguous failure and is never replayed
+        /// automatically.
+        unsafe,
+    }
+
+    /// The class of a failure, which decides whether a retry policy applies.
+    enum failure-class {
+        /// May succeed when tried again. Retry policies apply only to this
+        /// class.
+        transient,
+        /// Will not succeed when tried again: denial, schema failure,
+        /// cancellation, invalid input.
+        terminal,
+        /// The effect may or may not have happened. Never replayed
+        /// automatically.
+        ambiguous,
+    }
+
+    /// One plugin step kind, run as tasks of kind `<namespace>.<op>`.
+    record step-kind-descriptor {
+        /// The first half of the kind's name, such as `shell`. Steps name it
+        /// as `plugin`.
+        namespace: string,
+        /// The operation, such as `exec`.
+        op: string,
+        /// The kind's version. Steps declare the version they were written
+        /// for; a stored task newer than this stays blocked.
+        @default(1) version: u32,
+        /// How tasks of this kind recover when a phase is cut off mid-effect.
+        @default effect: effect-class,
+        /// What the step does, for catalogs and authoring.
+        description: string?,
+        /// JSON Schema of the step's evaluated `input`.
+        input: json?,
+        /// JSON Schema of the step's static `config`.
+        config: json?,
+        /// JSON Schema of the result a completed step returns.
+        output: json?,
+    }
+
+    /// The step kinds a plugin contributes.
+    record step-kinds-description {
+        /// The contract version the plugin implements; `CONTRACT_VERSION`.
+        @default(1) contract_version: u32,
+        /// The kinds.
+        @default kinds: list<step-kind-descriptor>,
+    }
+
+    /// One phase of a plugin step task.
+    record step-run-request {
+        /// The task kind, `<namespace>.<op>`.
+        kind: string,
+        /// The kind version the task was created for.
+        version: u32,
+        /// The run.
+        run_id: string,
+        /// The task.
+        task_id: string,
+        /// The step's path in its definition, when it executes one.
+        step_key: string?,
+        /// Stable for the task across phases, retries after crashes and
+        /// daemons. A reconcilable step uses it to find work it already
+        /// started instead of starting it again.
+        idempotency_key: string,
+        /// The step's evaluated input.
+        @default input: json,
+        /// The step's static configuration.
+        @default config: json,
+        /// The handle the previous phase returned as `pending`; absent on the
+        /// first phase.
+        resume: json?,
+        /// The run's working directory, which relative paths in the step
+        /// resolve against; absent for a run started outside a workspace.
+        working_directory: string?,
+    }
+
+    /// An aborted plugin step task whose work may still run.
+    record step-abort-request {
+        /// The task kind, `<namespace>.<op>`.
+        kind: string,
+        /// The kind version the task was created for.
+        version: u32,
+        /// The run.
+        run_id: string,
+        /// The task.
+        task_id: string,
+        /// The step's path in its definition, when it executes one.
+        step_key: string?,
+        /// The task's run request `idempotency_key`.
+        idempotency_key: string,
+        /// The last `pending` handle, when the task was waiting on one.
+        handle: json?,
+        /// Why the task was aborted.
+        reason: string?,
+    }
+
+    /// How one phase of a plugin step ended.
+    @tag("status")
+    variant step-run-response {
+        /// The step finished with `output`.
+        completed {
+            /// The step's result.
+            @default output: json,
+        },
+        /// The step failed.
+        failed {
+            /// Whether trying again can help. Retry policies apply only to
+            /// transient failures.
+            class: failure-class,
+            /// Stable machine-readable code.
+            code: string,
+            /// Human-readable description.
+            message: string,
+            /// Structured detail, such as the output of a command that exited
+            /// with failure.
+            detail: json?,
+        },
+        /// The step's work continues outside the call. The engine commits
+        /// `handle` durably, sleeps for `poll_after_ms`, and runs the next
+        /// phase with `handle` as the run request's `resume`.
+        pending {
+            /// What the next phase needs to find the work, such as a process
+            /// or job identity.
+            handle: json,
+            /// How long to wait before the next phase.
+            @default(1000) poll_after_ms: u64,
+        },
+    }
+
+    /// What the plugin contributes.
+    command describe() -> step-kinds-description;
+    /// Run one phase of one task. A failed step is a `failed` response; a
+    /// service error is a failed call.
+    command run(request: step-run-request) -> step-run-response;
+    /// Stop the work of an aborted task. The engine sends it, best effort,
+    /// for an aborted task that called the plugin before, then ends the task
+    /// as aborted whatever the answer: a plugin that cannot find the work
+    /// answers success.
+    command abort(request: step-abort-request) -> unit;
+}

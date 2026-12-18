@@ -127,8 +127,8 @@ fn services() -> ApplicationPluginServices<FakeApplication> {
     ApplicationPluginServices::new(
         FakeApplication,
         vec![
-            summary("zeta.steps", "bcode.workflow-step/v1"),
-            summary("alpha.steps", "bcode.workflow-step/v1"),
+            summary("zeta.steps", "workflow-step/v1"),
+            summary("alpha.steps", "workflow-step/v1"),
             summary("bcode.shell", "tool/v1"),
         ],
     )
@@ -137,7 +137,7 @@ fn services() -> ApplicationPluginServices<FakeApplication> {
 fn call(plugin_id: &str, operation: &str, timeout: Duration) -> PluginCall {
     PluginCall {
         plugin_id: plugin_id.into(),
-        interface_id: "bcode.workflow-step/v1".into(),
+        interface_id: "workflow-step/v1".into(),
         operation: operation.into(),
         payload: json!({ "kind": "x.y" }),
         timeout,
@@ -148,7 +148,7 @@ fn call(plugin_id: &str, operation: &str, timeout: Duration) -> PluginCall {
 fn providers_are_the_listed_plugins_in_plugin_id_order() {
     let services = services();
     assert_eq!(
-        services.providers("bcode.workflow-step/v1"),
+        services.providers("workflow-step/v1"),
         vec!["alpha.steps".to_owned(), "zeta.steps".to_owned()]
     );
     assert_eq!(

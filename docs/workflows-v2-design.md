@@ -484,7 +484,7 @@ Built-in step kinds form a small set. Everything else is contributed by plugins.
 | `wait` | Sleeps until a typed signal arrives (approval or input) or a timeout expires. Covers approval, input and external-event gates. An optional `prompt` expression gives the question a gate shows. |
 | `sleep` | Waits until a time or for a duration. |
 | `script` | Runs a TS or Lua entry point in a runtime plugin (§2.4). |
-| `<plugin>.<op>` | A plugin-contributed step, such as `shell.exec` or `harness.start`, through the versioned `bcode.workflow-step/v1` contract, which declares its schemas and effect class. |
+| `<plugin>.<op>` | A plugin-contributed step, such as `shell.exec` or `harness.start`, through the versioned `workflow-step/v1` contract, which declares its schemas and effect class. |
 
 **Expressions** for `input`, `when` and `output_from` are CEL. They are bounded and deterministic over
 `input`, `params`, `steps.<key>.output`, `item` and `iteration` (§2.10).
@@ -718,7 +718,7 @@ contributing plugins depend on the models crate only.
 
 | Contract | Crosses the boundary as | Engine side |
 |---|---|---|
-| `bcode.workflow-step/v1` | Typed service calls: `describe`, then one `run` call per task phase, carrying the run's working directory. A long effect answers `pending` with a handle; the engine commits it, sleeps durably and resumes with it. `abort` tells the plugin an aborted task's work should stop. | `PluginStepKind` implements `TaskKind` and forwards each phase; it checks declared schemas and applies the declared effect class (memo before a reconcilable call, an open effect around an unsafe one, and for a handle the plugin lost, a restart or `interrupted`). |
+| `workflow-step/v1` | Typed service calls: `describe`, then one `run` call per task phase, carrying the run's working directory. A long effect answers `pending` with a handle; the engine commits it, sleeps durably and resumes with it. `abort` tells the plugin an aborted task's work should stop. | `PluginStepKind` implements `TaskKind` and forwards each phase; it checks declared schemas and applies the declared effect class (memo before a reconcilable call, an open effect around an unsafe one, and for a handle the plugin lost, a restart or `interrupted`). |
 | `bcode.workflow-trigger/v1` | Typed service calls: `describe`, then repeated `poll` calls carrying the binding's cursor. The plugin keeps nothing durable and may wait, bounded, for a change before answering. | `PluginTriggerKind` implements `TriggerKind`; every returned event goes through the sink, which admits the run and advances the cursor in one commit. |
 | `bcode.workflow-runtime/v1` | A typed `describe` call only. A script calls back into the engine on every `wf.*` call, which a request/response boundary cannot carry, so the runtime is linked into the host process (as the bundle's TUI registries are) and runs while its plugin is enabled. | `LinkedRuntime` entries from the workflow plugin's build (`registration::linked_runtimes`, one cargo feature per runtime, selected by the bundle when it bundles the runtime's plugin); a linked runtime whose plugin is disabled is replaced by a `DisabledRuntime` that reports `runtime_disabled`. |
 | `bcode.workflow-template/v1` | A typed `describe` call returning each template's source text and format. | `collect_contributions` parses each source like a definition file and returns the templates, which the host passes to discovery; a source that does not parse is skipped with a diagnostic. |
@@ -755,7 +755,7 @@ the trigger kinds and the templates, with a diagnostic for everything skipped.
   one available. The diagnostics (skipped contributions, disabled runtimes and steps, an
   unreachable plugin listing) are logged when the engine starts and added to every catalog's
   catalog-level diagnostics.
-* `shell.exec` is served by `shell-plugin` through `bcode.workflow-step/v1`, like any other
+* `shell.exec` is served by `shell-plugin` through `workflow-step/v1`, like any other
   plugin step:
   * **Long commands.** A `run` call starts the command as a job named by the task's
     idempotency key and waits for it, bounded; a command still running answers `pending`
@@ -803,7 +803,7 @@ the trigger kinds and the templates, with a diagnostic for everything skipped.
 
 * **Loop and goal** become bundled definitions instead of Rust graph surgery: the loop plugin
   contributes the `loop` and `goal` templates through `bcode.workflow-template/v1` and the
-  `loop.judge` step through `bcode.workflow-step/v1`. Loop state travels between iterations as the
+  `loop.judge` step through `workflow-step/v1`. Loop state travels between iterations as the
   judge's output (`previous`): feedback, the no-progress count and goal checkpoints. Swarm mode
   asks the working agent to use `workflow.spawn`. The commands `/loop`, `/goal` and `bcode goal`
   stay as thin launchers over `run.start`, and link to the run in `/workflows` instead of owning

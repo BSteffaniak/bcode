@@ -12,7 +12,7 @@ name         = "Shell Tools"
 # calls, so the plugin serves calls concurrently.
 [[services]]
 description  = "Workflow step running a shell command in the run's directory"
-interface_id = "bcode.workflow-step/v1"
+interface_id = "workflow-step/v1"
 name         = "Shell Workflow Step"
 
 # Background commands (`shell.run` with `background: true`): the host follows registered jobs

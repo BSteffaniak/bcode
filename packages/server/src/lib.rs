@@ -54678,7 +54678,7 @@ interface_id = "tool/v1"
 
 [[services]]
 name = "Shell Workflow Step"
-interface_id = "bcode.workflow-step/v1"
+interface_id = "workflow-step/v1"
 
 [[services]]
 name = "Shell Background Jobs"

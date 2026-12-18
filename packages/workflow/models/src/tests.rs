@@ -294,7 +294,7 @@ fn plugin_contracts_round_trip_and_tolerate_unknown_fields() {
             version: 2,
             effect: EffectClass::Unsafe,
             description: Some("run a command".into()),
-            input: Some(Schema(json!({"type": "object"}))),
+            input: Some(json!({"type": "object"})),
             config: None,
             output: None,
         }],

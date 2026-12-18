@@ -20,7 +20,7 @@ fn request(key: &str, config: Value, input: Value, directory: Option<&Path>) -> 
         input,
         config,
         resume: None,
-        working_directory: directory.map(Path::to_path_buf),
+        working_directory: directory.map(|directory| directory.to_string_lossy().into_owned()),
     }
 }
 
@@ -202,22 +202,38 @@ fn an_unknown_handle_is_reported_as_lost() {
 
 #[test]
 fn the_service_describes_runs_and_rejects_unknown_operations() {
+    use bcode_plugin_sdk::{decode_endpoint_response, endpoint_request};
+    use bcode_workflow_models::contract::step::client::{
+        DescribeEndpoint, RunEndpoint, RunRequest,
+    };
     let jobs = Jobs::default();
-    let described = jobs.respond("describe", b"").expect("describe");
-    assert_eq!(described["kinds"][0]["namespace"], "shell");
-    assert_eq!(described["kinds"][0]["effect"], "unsafe");
-    let payload = serde_json::to_vec(&request(
-        "service",
-        json!({ "command": "printf hi" }),
-        Value::Null,
-        Some(Path::new("/")),
-    ))
-    .expect("encode");
-    let answer = jobs.respond("run", &payload).expect("run");
-    assert_eq!(answer["status"], "completed", "{answer}");
-    assert_eq!(answer["output"]["stdout"], "hi");
+    let described = decode_endpoint_response::<DescribeEndpoint>(
+        &jobs.respond(&endpoint_request::<DescribeEndpoint>(&()).expect("describe")),
+    )
+    .expect("described");
+    assert_eq!(described.kinds[0].namespace, "shell");
     assert_eq!(
-        jobs.respond("explode", b"{}").expect_err("unknown").code,
+        described.kinds[0].effect,
+        bcode_workflow_models::EffectClass::Unsafe
+    );
+    let run = endpoint_request::<RunEndpoint>(&RunRequest {
+        request: request(
+            "service",
+            json!({ "command": "printf hi" }),
+            Value::Null,
+            Some(Path::new("/")),
+        ),
+    })
+    .expect("encode");
+    let answer = decode_endpoint_response::<RunEndpoint>(&jobs.respond(&run)).expect("run");
+    let StepRunResponse::Completed { output } = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(output["stdout"], "hi");
+    let mut unknown = run;
+    "explode".clone_into(&mut unknown.operation);
+    assert_eq!(
+        jobs.respond(&unknown).error.expect("unknown").code,
         "unsupported_operation"
     );
 }

@@ -4526,6 +4526,7 @@ dependencies = [
  "async-trait",
  "axum",
  "bcode_workflow_models",
+ "bmux_plugin_sdk",
  "cel",
  "chrono",
  "chrono-tz",
@@ -4586,6 +4587,9 @@ dependencies = [
 name = "bcode_workflow_models"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
+ "bmux_ipc",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
 ]

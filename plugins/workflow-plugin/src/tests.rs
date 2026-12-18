@@ -69,7 +69,9 @@ impl LinkedPlugins {
 impl bcode_workflow::PluginServices for LinkedPlugins {
     fn providers(&self, interface_id: &str) -> Vec<String> {
         let plugins = match interface_id {
-            bcode_workflow::models::contract::STEP_INTERFACE_ID => vec![SHELL_PLUGIN.to_owned()],
+            bcode_workflow::models::contract::step::INTERFACE_ID_STR => {
+                vec![SHELL_PLUGIN.to_owned()]
+            }
             bcode_workflow::models::contract::RUNTIME_INTERFACE_ID => linked_runtimes()
                 .into_iter()
                 .map(|runtime| runtime.plugin_id)
@@ -136,16 +138,26 @@ impl bcode_workflow::PluginServices for LinkedPlugins {
             );
         }
         if call.plugin_id == SHELL_PLUGIN {
-            let payload = serde_json::to_vec(&call.payload).expect("encode");
             return tokio::task::spawn_blocking(move || {
-                bcode_shell_plugin::workflow_step::jobs().respond(&call.operation, &payload)
+                bcode_workflow::testing::bridge_contract_call(&call, |payload| {
+                    let response = bcode_shell_plugin::workflow_step::jobs().respond(
+                        &bcode_plugin_sdk::ServiceRequest {
+                            interface_id: call.interface_id.clone(),
+                            operation: call.operation.clone(),
+                            payload,
+                        },
+                    );
+                    match response.error {
+                        None => Ok(response.payload),
+                        Some(error) => Err(bcode_workflow::PluginCallError::Service {
+                            code: error.code,
+                            message: error.message,
+                        }),
+                    }
+                })
             })
             .await
-            .expect("join")
-            .map_err(|failure| bcode_workflow::PluginCallError::Service {
-                code: failure.code,
-                message: failure.message,
-            });
+            .expect("join");
         }
         let runtime = linked_runtimes()
             .into_iter()

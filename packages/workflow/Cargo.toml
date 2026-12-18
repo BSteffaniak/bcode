@@ -11,40 +11,52 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
-async-trait                 = { workspace = true }
-axum                        = { workspace = true, optional = true, features = ["http1", "json", "tokio"] }
-bcode_workflow_models       = { workspace = true }
-cel                         = { workspace = true }
-chrono                      = { workspace = true }
-chrono-tz                   = { workspace = true }
-croner                      = { workspace = true }
-futures                     = { workspace = true }
-hex                         = { workspace = true }
-jsonschema                  = { workspace = true }
-serde                       = { workspace = true, features = ["derive", "std"] }
-serde_json                  = { workspace = true, features = ["std"] }
-serde_path_to_error         = { workspace = true }
-sha2                        = { workspace = true }
-switchy_database            = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true, optional = true, features = [
+    "http1",
+    "json",
+    "tokio",
+] }
+bcode_workflow_models = { workspace = true }
+bmux_plugin_sdk = { workspace = true, optional = true }
+cel = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+croner = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+jsonschema = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+serde_path_to_error = { workspace = true }
+sha2 = { workspace = true }
+switchy_database = { workspace = true }
 switchy_database_connection = { workspace = true }
-tempfile                    = { workspace = true, optional = true }
-thiserror                   = { workspace = true }
-tokio                       = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-toml                        = { workspace = true, features = ["display", "parse", "serde", "std"] }
-tracing                     = { workspace = true }
-uuid                        = { workspace = true, features = ["v4"] }
-yaml_serde                  = { workspace = true }
+tempfile = { workspace = true, optional = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+toml = { workspace = true, features = ["display", "parse", "serde", "std"] }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+yaml_serde = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
 tempfile = { workspace = true }
-tokio    = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = [
+    "io-util",
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
 
 [features]
 default          = []
 fail-on-warnings = []
 # Test support for components built on the engine: reopenable stores, crash injection and the
 # script runtime conformance suite.
-testing = ["dep:tempfile"]
+testing = ["dep:bmux_plugin_sdk", "dep:tempfile"]
 # The opt-in loopback webhook listener for `signal` bindings, which the workflow host starts.
 webhook = ["dep:axum", "tokio/net"]

@@ -29,7 +29,7 @@ name         = "Loop Workflow Templates"
 [[services]]
 class        = "service"
 description  = "The loop.judge workflow step: stop decisions for loops and goals"
-interface_id = "bcode.workflow-step/v1"
+interface_id = "workflow-step/v1"
 name         = "Loop Workflow Steps"
 
 [[services]]
