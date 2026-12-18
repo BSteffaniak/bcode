@@ -120,7 +120,13 @@ impl EndpointWatch {
                             .as_ref()
                             .is_some_and(|canonical| path == canonical)
                 };
-                if event.kind.is_create() && event.paths.iter().any(ours) {
+                // The event kind is not trusted to say "created": FSEvents coalesces a stale
+                // socket's removal with its replacement's bind, and reports a bound socket
+                // without its creation flag (a removal and an ownership change). Any event
+                // naming the endpoint (or a rescan after dropped events) while the endpoint
+                // exists counts; the probe confirms a daemon answers.
+                let relevant = event.need_rescan() || event.paths.iter().any(ours);
+                if relevant && std::fs::symlink_metadata(&endpoint).is_ok() {
                     let _ = sender.send(());
                 }
             })
@@ -188,6 +194,34 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
             .expect("woken by the endpoint")
+            .expect("joined");
+        assert_eq!(presence.current(), DaemonPresence::Live);
+    }
+
+    /// A replacement daemon removes its predecessor's stale socket and binds a new one at the
+    /// same path; file-system notifications may report that without any creation event.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replacement_bound_over_a_stale_socket_wakes_a_dormant_wait() {
+        let directory = tempfile::tempdir().expect("dir");
+        let endpoint = directory.path().join("daemon.sock");
+        let stale = std::os::unix::net::UnixListener::bind(&endpoint).expect("first daemon");
+        drop(stale);
+        let presence = Presence::default();
+        presence.stopped(DaemonShutdownReason::Idle);
+        let waiting = {
+            let presence = presence.clone();
+            let endpoint = endpoint.clone();
+            tokio::spawn(async move { presence.live(Some(&endpoint), || async { true }).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        std::fs::remove_file(&endpoint).expect("stale socket removed");
+        let _replacement =
+            std::os::unix::net::UnixListener::bind(&endpoint).expect("replacement daemon");
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("woken by the replacement endpoint")
             .expect("joined");
         assert_eq!(presence.current(), DaemonPresence::Live);
     }
