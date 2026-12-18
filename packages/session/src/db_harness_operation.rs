@@ -744,13 +744,21 @@ async fn inventory_current_commitment(
     let Some(directory) = inventory_directory(db, owner, before).await? else {
         return Ok(None);
     };
-    let Some((sequence, _)) = inventory_find(
-        db,
-        inventory_root_link(&directory)?,
-        namespace,
-        &InventoryNodes::new(),
-    )
-    .await?
+    inventory_commitment_in_directory(db, owner, &directory, namespace, &InventoryNodes::new())
+        .await
+}
+
+/// [`inventory_current_commitment`] under an already resolved directory, so one
+/// preparation resolves the directory once rather than once per namespace.
+async fn inventory_commitment_in_directory(
+    db: &dyn Database,
+    owner: &ExternalHarnessOwner,
+    directory: &HarnessInventoryCommitment,
+    namespace: &str,
+    nodes: &InventoryNodes,
+) -> SessionDbResult<Option<HarnessInventoryCommitment>> {
+    let Some((sequence, _)) =
+        inventory_find(db, inventory_root_link(directory)?, namespace, nodes).await?
     else {
         return Ok(None);
     };
@@ -896,9 +904,9 @@ pub(super) async fn prepare_current_inventory_operation(
 async fn notification_prepare_gate(
     db: &dyn Database,
     op: &ExternalHarnessOperation,
-    revision: u64,
     namespace: &str,
     root: Option<InventoryLink>,
+    has_prior: bool,
     nodes: &InventoryNodes,
 ) -> SessionDbResult<(Option<InventoryLink>, Option<NotificationGate>)> {
     if let Some(link) = &root
@@ -936,10 +944,7 @@ async fn notification_prepare_gate(
         return Ok((root, None));
     };
     // Existing plain exact-work roots cannot be lazily upgraded on append.
-    if inventory_current_commitment(db, &op.owner, namespace, Some(revision))
-        .await?
-        .is_some()
-    {
+    if has_prior {
         return Err(evidence_maintenance_required());
     }
     Ok((
@@ -1087,13 +1092,18 @@ async fn notification_update_gate(
 async fn inventory_prepare_namespace(
     db: &dyn Database,
     op: &ExternalHarnessOperation,
-    revision: u64,
     namespace: &str,
-    has_directory: bool,
+    directory: Option<&HarnessInventoryCommitment>,
     nodes: &InventoryNodes,
 ) -> SessionDbResult<(Option<HarnessInventoryCommitment>, Option<InventoryLink>)> {
     let prefix = op_key(namespace, "");
-    let prior = inventory_current_commitment(db, &op.owner, namespace, Some(revision)).await?;
+    let has_directory = directory.is_some();
+    let prior = match directory {
+        Some(directory) => {
+            inventory_commitment_in_directory(db, &op.owner, directory, namespace, nodes).await?
+        }
+        None => None,
+    };
     // Absence is allowed only for first construction of an exact scope. A missing
     // unknown root after configuration is damage, never an implicit empty inventory.
     if prior.is_none()
@@ -1171,17 +1181,12 @@ async fn prepare_inventory_commitments(
     let namespaces = inventory_initial_namespaces(op, prior_directory.is_some());
     for namespace in namespaces {
         let prefix = op_key(&namespace, "");
-        let (_prior, root) = inventory_prepare_namespace(
-            db,
-            op,
-            revision,
-            &namespace,
-            prior_directory.is_some(),
-            &nodes,
-        )
-        .await?;
+        // The prior directory is this revision's directory: resolve it once, not per namespace.
+        let (prior, root) =
+            inventory_prepare_namespace(db, op, &namespace, prior_directory.as_ref(), &nodes)
+                .await?;
         let (mut root, gate) =
-            notification_prepare_gate(db, op, revision, &namespace, root, &nodes).await?;
+            notification_prepare_gate(db, op, &namespace, root, prior.is_some(), &nodes).await?;
         for key in removals.iter().filter(|key| key.starts_with(&prefix)) {
             if let Some((sequence, _)) = inventory_find(db, root.clone(), key, &nodes).await? {
                 verify_inventory_members(db, &[(key.clone(), sequence)]).await?;
