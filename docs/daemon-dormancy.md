@@ -73,7 +73,7 @@ exits. A request that arrives during the reservation is refused before it has an
 `daemon_stopping`; the client sends it again, to the new daemon or to this one if it stayed.
 
 The setting is read from `bcode.toml` in the configuration directory when the daemon starts. A
-running daemon keeps the value it started with, and frontends such as `bcode-atlas` reuse a
+running daemon keeps the value it started with, and frontends such as `bcode atlas` reuse a
 running daemon, so stop it (`bcode server stop`) after changing the setting.
 
 ## Dormant clients

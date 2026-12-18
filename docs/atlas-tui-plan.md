@@ -2,10 +2,10 @@
 
 Status: in progress. The renderer-neutral crates `bcode_atlas_models`
 (`packages/atlas/models/`) and `bcode_atlas` (`packages/atlas/`) implement milestone M1; see
-[Renderer-neutral core](#renderer-neutral-core). The `bcode-atlas` terminal frontend
-(`packages/atlas-tui/`) implements M2 to M4 on top of it; see
+[Renderer-neutral core](#renderer-neutral-core). The terminal frontend, `bcode atlas`
+(`packages/atlas-tui/`), implements M2 to M4 on top of it; see
 [Terminal frontend](#terminal-frontend). The plugin extension points of milestone M6 are in place in the core; see
-[Plugin extension points](#plugin-extension-points-m6). The binary name is still a proposal.
+[Plugin extension points](#plugin-extension-points-m6).
 
 Atlas is a new terminal frontend for Bcode, built from scratch and not derived
 from the current TUI. The whole interface is one infinitely zoomable plane built
@@ -28,7 +28,7 @@ These were decided up front and act as acceptance criteria for the plan.
 | Arrangement | Layout is automatic and stays stable as the data grows. A panel you drag is pinned, and pins persist per view. |
 | Mid-zoom content | Generic items use the plane's automatic detail ladder. Transcripts and other content where it matters use purpose-built renderers for each zoom band. |
 | Input focus | Typing goes to the **selected panel's composer** at any zoom. Plane navigation uses modifier chords. |
-| Rollout | A **separate binary** that attaches to the same daemon. The current TUI is untouched. |
+| Rollout | A **separate command**, `bcode atlas`, in the same executable and on the same daemon. The current TUI is untouched. |
 | Scope | The plan may add BMUX plane capabilities upstream and new daemon/IPC contracts where the current ones fall short. |
 
 ## Constraints inherited from the codebase
@@ -95,7 +95,7 @@ The crates land only when each milestone needs them.
   * The residency planner.
   * The data-source coordinator, which talks to `bcode_client` behind a trait so tests can use fakes.
   * Pure and deterministic. It works in abstract world units, so `tui-web` or another frontend could reuse it later.
-* `packages/atlas-tui/`: the BMUX boundary and the `bcode-atlas` binary.
+* `packages/atlas-tui/`: the BMUX boundary and the `bcode atlas` command.
   * Frame-stack camera and plane adapter.
   * Band renderers and the composer.
   * Input routing and keymap.
@@ -517,7 +517,7 @@ Bcode-managed worktree.
 * **M1: `atlas` models and core with fakes.**
   * The world graph, frames, the inline and gallery placement policies, and the residency planner, built against a fake data source.
   * Exit: deterministic tests for planner budgets, hysteresis, target-aware prefetch and re-root math.
-* **M2: `bcode-atlas` with one snapped session.**
+* **M2: `bcode atlas` with one snapped session.**
   * The binary attaches to the daemon and shows the `Live` band (transcript renderer and composer) of one session, fully usable for chat, permissions and questions.
   * Exit: daily-driveable for a single session.
 * **M3: zoom and recursion.**
@@ -779,8 +779,9 @@ fan-out, flown through, zoomed and resized from 1x1 to 1000x300 cells) bound wor
 * **Memory.** The graph keeps at most 4,096 sessions (LRU, never evicting what is shown or
   its ancestors); outlines keep 8 milestones per session; the picture cache is the BMUX
   terminal's (32 MiB by default).
-* **Diagnostics.** `BCODE_ATLAS_LOG=<file>` records launch, attach and slow-frame timings
-  (frames over 50 ms report where their time went).
+* **Diagnostics.** `BCODE_LOG=bcode_atlas_tui=debug,bcode_atlas=debug` records launch,
+  attach and slow-frame timings (frames over 50 ms report where their time went) in Bcode's
+  log file (`BCODE_DAEMON_LOG` names another).
 
 ### Robustness
 
@@ -807,36 +808,25 @@ fan-out, flown through, zoomed and resized from 1x1 to 1000x300 cells) bound wor
   ends) report `Dormant` and wait on
   `BcodeClient::daemon_live` without reconnecting. The panel's status says "daemon asleep",
   not "reconnecting". The data driver holds its commands and plugin tasks wait while the
-  client is dormant. A send revives the daemon (the launch's `server start`), and everything
-  resumes on its own: windows and the plugin notification feed subscribe again, and the data
-  driver negotiates its multiplexed activity connection again. None of these subscriptions
-  keeps the daemon from stopping. The launch's `server start` runs without the endpoint and
-  daemon-log variables Atlas may inherit from a Bcode shell, so it starts exactly the daemon
-  the executable starts for its state (and never truncates another daemon's log).
+  client is dormant. A send revives the daemon (through the client's ordinary daemon start),
+  and everything resumes on its own: windows and the plugin notification feed subscribe
+  again, and the data driver negotiates its multiplexed activity connection again. None of
+  these subscriptions keeps the daemon from stopping.
 
 ## Running Atlas
 
-Milestones M2 to M4 ship the `bcode-atlas` executable (crate `bcode_atlas_tui`,
-`packages/atlas-tui`). It is a separate binary that attaches to the daemon of
-the `bcode` built or installed beside it, and starts that daemon when none runs.
+Milestones M2 to M4 ship `bcode atlas` (crate `bcode_atlas_tui`, `packages/atlas-tui`), a
+command of the `bcode` executable. Like every Bcode command, it uses that executable's own
+daemon and starts it when none runs.
 
 ```sh
-cargo build -p bcode --features distribution -p bcode_atlas_tui  # target/debug/{bcode,bcode-atlas}
-bcode-atlas                               # new session in the current directory
-bcode-atlas <SESSION_ID>                  # open an existing session
-bcode-atlas --state-root /abs/state       # same state options as bcode
-bcode-atlas --state-profile work
-bcode-atlas --bcode /path/to/bcode        # pick the Bcode whose daemon to use
+bcode atlas                               # new session in the current directory
+bcode atlas <SESSION_ID>                  # open an existing session
+bcode atlas -C /some/project              # as if started in that directory
+bcode --state-root /abs/state atlas       # the global state options apply
+bcode --state-profile work atlas
 ```
 
-* **Daemon targeting.** Atlas's own artifact identity names no daemon. It
-  targets the Bcode executable from `--bcode`, else `BCODE_BIN`, else the
-  `bcode` in the same directory as `bcode-atlas` (a build or install puts both
-  there, so they speak one protocol), else `bcode` on `PATH`. The client's installed-Bcode targeting verifies that executable
-  and its running daemon for the state location and configuration directory
-  Atlas resolved. When no daemon runs, Atlas starts one with that executable's
-  `server start`, passing the same `--state-root`. It then connects only to a
-  daemon serving that location.
 * **Keys.** Enter sends. Shift+Enter (where the terminal reports it) or
   Ctrl+J adds a line. A message sent while a turn runs steers it. Ctrl+C clears
   the composer, or cancels the running turn when the composer is empty.
@@ -868,9 +858,6 @@ bcode-atlas --bcode /path/to/bcode        # pick the Bcode whose daemon to use
   `[tui.keybindings.scopes."atlas.plane"]`, `[...."atlas.panel"]` and
   `[...."atlas.dock"]`, using the same action ids as the defaults (for example
   `atlas.quit` or `atlas.plane.fit`).
-* **Another protocol.** When the targeted Bcode speaks another IPC protocol
-  version than Atlas, Atlas names both versions and starts nothing; update Bcode
-  or pass `--bcode` to a matching build.
 * **History.** Atlas attaches to a bounded window and loads older pages as you
   scroll toward its top. While you follow the tail, it trims the oldest turns
   again.

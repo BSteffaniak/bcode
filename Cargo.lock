@@ -1714,7 +1714,6 @@ dependencies = [
  "bcode_client",
  "bcode_config",
  "bcode_config_layers",
- "bcode_daemon_lifecycle",
  "bcode_ipc",
  "bcode_keymap",
  "bcode_plugin_models",
@@ -1734,10 +1733,8 @@ dependencies = [
  "futures 0.3.34",
  "serde_json",
  "switchy_async",
- "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -1942,6 +1939,7 @@ version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode_agent_profile",
+ "bcode_atlas_tui",
  "bcode_build_info",
  "bcode_client",
  "bcode_command",

@@ -59,27 +59,28 @@ use bmux_tui::terminal_io::{TerminalGuard, terminal_size};
 
 pub use launch::{AtlasArgs, LaunchError};
 
-/// Run Atlas with `args` until the user quits.
+/// Run Atlas with `args` over `client`, a client of the host's own daemon, until the user quits.
+///
+/// The host has already selected state and configuration for this process. Atlas starts the
+/// daemon through `client` when none runs, and again when it went away while Atlas waited.
+/// It builds its own runtimes, so call it from a thread that is not inside an async runtime.
 ///
 /// # Errors
-/// * Invalid arguments or state selection.
+/// * Invalid arguments.
 /// * The Bcode daemon cannot be reached or started, or the session cannot be opened.
 /// * Terminal failures.
-pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
-    init_log();
+pub fn run(args: &AtlasArgs, client: bcode_client::BcodeClient) -> Result<(), LaunchError> {
     if let Some(path) = &args.path {
         std::env::set_current_dir(path)
             .map_err(|error| LaunchError::Usage(format!("{}: {error}", path.display())))?;
     }
-    let state = launch::select_state(args)?;
-    let executable = launch::bcode_executable(args)?;
     let tasks = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("bcode-atlas-client")
         .build()?;
     let started = std::time::Instant::now();
-    let (client, session_id, summary) = tasks.block_on(async {
-        let client = launch::connect(&executable, state.root.as_deref()).await?;
+    let (session_id, summary) = tasks.block_on(async {
+        launch::connect(&client).await?;
         let connected_us = started.elapsed().as_micros();
         let session = launch::session(&client, args.session.as_deref()).await?;
         let summary = client.session_summary(session).await.ok();
@@ -89,7 +90,7 @@ pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
             elapsed_us = started.elapsed().as_micros(),
             "daemon connected and session resolved"
         );
-        Ok::<_, LaunchError>((client, session, summary))
+        Ok::<_, LaunchError>((session, summary))
     })?;
     let state_path =
         bcode_atlas::persistence::view_state_path(&bcode_config_layers::ProcessConfigEnvironment);
@@ -111,12 +112,10 @@ pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
     let keymap = keymap::AtlasKeymap::new(keymap::configured_overrides())
         .map_err(|error| LaunchError::Usage(format!("invalid Atlas keybindings: {error}")))?;
     let revive: feed::Revive = {
-        let root = state.root.clone();
         std::sync::Arc::new(move || {
-            let executable = executable.clone();
-            let root = root.clone();
+            let client = client.clone();
             Box::pin(async move {
-                let _ = launch::start_daemon(&executable, root.as_deref()).await;
+                let _ = client.ensure_daemon_available().await;
             })
         })
     };
@@ -149,44 +148,7 @@ pub fn run(args: &AtlasArgs) -> Result<(), LaunchError> {
     tasks.shutdown_timeout(Duration::from_secs(1));
     result?;
     restored?;
-    drop(state);
     Ok(())
-}
-
-/// The file Atlas writes its diagnostics to, when set.
-pub const LOG_ENV: &str = "BCODE_ATLAS_LOG";
-
-/// Directives of the diagnostics filter (`tracing` syntax); timings of the launch, attachments
-/// and frames by default.
-pub const LOG_FILTER_ENV: &str = "BCODE_ATLAS_LOG_FILTER";
-
-/// Write diagnostics to the file named by [`LOG_ENV`]. Atlas owns the terminal, so it never
-/// logs to it; without the variable nothing is recorded.
-fn init_log() {
-    use tracing_subscriber::util::SubscriberInitExt as _;
-
-    let Some(path) = std::env::var_os(LOG_ENV) else {
-        return;
-    };
-    let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    else {
-        return;
-    };
-    let filter = std::env::var(LOG_FILTER_ENV).unwrap_or_else(|_| {
-        "bcode_atlas_tui=debug,bcode_atlas=debug,bcode_client::startup=debug".to_owned()
-    });
-    let filter = tracing_subscriber::EnvFilter::try_new(filter)
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off"));
-    let file = std::sync::Mutex::new(file);
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .with_writer(file)
-        .finish()
-        .try_init();
 }
 
 /// Negotiate the multiplexed connections with the daemon and build the world over what it

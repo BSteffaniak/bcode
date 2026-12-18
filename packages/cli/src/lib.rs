@@ -153,6 +153,8 @@ pub enum CliError {
     Settings(#[from] bcode_settings::SettingsError),
     #[error("TUI error: {0}")]
     Tui(#[from] bcode_tui::TuiError),
+    #[error("{0}")]
+    Atlas(#[from] bcode_atlas_tui::LaunchError),
     #[error("plugin error: {0}")]
     Plugin(#[from] bcode_plugin::PluginLoadError),
     #[error("plugin service call error: {0}")]
@@ -244,6 +246,7 @@ impl CliError {
             | Self::NewSessionWithCommand
             | Self::SessionRepairUsage(_)
             | Self::InvalidExchangeResolution
+            | Self::Atlas(bcode_atlas_tui::LaunchError::Usage(_))
             | Self::Json(_) => 2,
             Self::Client(source) | Self::ChildSessionCreate { source, .. } => {
                 client_failure_exit_code(source)
@@ -270,6 +273,7 @@ impl CliError {
             | Self::SessionRepair(_)
             | Self::Settings(_)
             | Self::Tui(_)
+            | Self::Atlas(_)
             | Self::Plugin(_)
             | Self::PluginServiceCall(_)
             | Self::LoginProfile(_)
@@ -948,6 +952,7 @@ async fn handle_cli(cli: Cli) -> Result<(), CliError> {
             .await?;
         }
         Commands::Xray(args) => Box::pin(xray_launch::run(&args)).await?,
+        Commands::Atlas(args) => run_atlas(args).await?,
         Commands::SessionBridge { stdio: _ } => run_session_bridge().await?,
         Commands::ArtifactId => write_artifact_id()?,
         Commands::Server { command } => handle_server_command(command).await?,
@@ -2337,6 +2342,7 @@ async fn handle_session_io_command(
         | Commands::Worktree { .. }
         | Commands::RuntimeWork { .. }
         | Commands::Xray(_)
+        | Commands::Atlas(_)
         | Commands::SessionBridge { .. } => unreachable!("handled by handle_cli"),
         #[cfg(feature = "web-renderer")]
         Commands::Web { .. } => unreachable!("handled by handle_cli"),
@@ -2978,6 +2984,9 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Open Atlas: every session on one zoomable plane, with the given or a new session snapped
+    /// to the viewport.
+    Atlas(bcode_atlas_tui::AtlasArgs),
     /// Open the browser X-ray inspector for a session, or explicitly choose one.
     Xray(xray_launch::XrayLaunchArgs),
     /// Let an application built outside Bcode use Bcode sessions: serve the versioned session
@@ -13453,6 +13462,24 @@ fn discover_plugins_for_cli(
     } else {
         bcode_plugin::discover_plugins_in_roots(roots).map_err(CliError::Plugin)
     }
+}
+
+/// Run Atlas over this executable's daemon until the user quits. Atlas builds its own runtimes,
+/// so it runs on a thread of its own outside this one.
+async fn run_atlas(args: bcode_atlas_tui::AtlasArgs) -> Result<(), CliError> {
+    let client = BcodeClient::default_endpoint();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("bcode-atlas".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let _ = sender.send(bcode_atlas_tui::run(&args, client));
+        })
+        .map_err(bcode_atlas_tui::LaunchError::Io)?;
+    receiver.await.map_err(|_| {
+        bcode_atlas_tui::LaunchError::Io(std::io::Error::other("Atlas stopped unexpectedly"))
+    })??;
+    Ok(())
 }
 
 async fn ensure_server_running() -> Result<(), CliError> {
@@ -28996,6 +29023,29 @@ profiles = ['mine']
             "big",
         ])
         .expect_err("state root and state profile must be mutually exclusive");
+    }
+
+    #[test]
+    fn atlas_is_a_command_of_this_executable_with_the_global_state_options() {
+        let cli = Cli::try_parse_from([
+            "bcode",
+            "--state-root",
+            "/abs/state",
+            "atlas",
+            "-C",
+            "/work",
+            "abc",
+        ])
+        .expect("atlas parses");
+        assert_eq!(
+            cli.state_root.as_deref(),
+            Some(std::path::Path::new("/abs/state"))
+        );
+        let Some(super::Commands::Atlas(args)) = cli.command else {
+            panic!("atlas command expected");
+        };
+        assert_eq!(args.session.as_deref(), Some("abc"));
+        assert_eq!(args.path.as_deref(), Some(std::path::Path::new("/work")));
     }
 
     #[test]

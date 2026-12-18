@@ -10,17 +10,12 @@ readme      = { workspace = true }
 repository  = { workspace = true }
 version     = { workspace = true }
 
-[[bin]]
-name = "bcode-atlas"
-path = "src/main.rs"
-
 [dependencies]
 bcode_atlas = { workspace = true, features = ["client"] }
 bcode_atlas_models = { workspace = true }
 bcode_client = { workspace = true }
 bcode_config = { workspace = true }
 bcode_config_layers = { workspace = true }
-bcode_daemon_lifecycle = { workspace = true }
 bcode_ipc = { workspace = true }
 bcode_keymap = { workspace = true }
 bcode_plugin_models = { workspace = true }
@@ -51,19 +46,16 @@ futures = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 switchy_async = { workspace = true, features = ["rt-multi-thread", "time"] }
 tokio = { workspace = true, features = [
-    "process",
     "macros",
     "rt-multi-thread",
     "sync",
     "time",
 ] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 bmux_tui = { workspace = true, features = ["terminal-io", "testing"] }
-tempfile = { workspace = true }
 
 [features]
 default          = []

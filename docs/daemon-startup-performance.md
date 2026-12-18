@@ -71,7 +71,7 @@ overrides inherited must not be used as isolated measurements.
 
 ## Installed-Bcode client launch
 
-Frontends built separately from Bcode (`bcode-atlas`, `bcode-review`, the feedback CLI)
+Frontends built separately from Bcode (`bcode-review`, the feedback CLI)
 attach through `BcodeClient::for_installed_bcode` / `for_bcode_executable`, which run
 `DaemonTarget::verify`: hash the selected executable, ask it for its identity with
 `bcode artifact-id`, check its bytes again, select the daemon record and verify the live
