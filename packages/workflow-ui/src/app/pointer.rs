@@ -46,19 +46,14 @@ impl WorkflowUi {
 
     pub(super) fn mouse(&mut self, mouse: MouseEvent, event: &Event, now: Instant) -> Response {
         let pressed = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
-        if pressed
-            && let Some((pane, _)) = self
-                .retained
-                .panes
-                .iter()
-                .find(|(_, rect)| rect.contains(mouse.position))
-        {
-            self.focus = *pane;
-        }
         let over_plane = self
             .retained
             .plane
             .is_some_and(|rect| rect.contains(mouse.position));
+        // A press on the plane may never reach the panel groups (the plane takes it first).
+        if pressed && over_plane {
+            self.focus = Pane::Plane;
+        }
         if over_plane || self.plane_gesture() {
             let response = self.plane_mouse(&mouse, now);
             if response.handled {
@@ -129,6 +124,8 @@ impl WorkflowUi {
             return Response::IGNORED;
         };
         let before = self.selections();
+        // Every press on a panel reports which one it focused, whatever the keys focused since.
+        self.panels.forget_focus();
         let size = self.retained.size;
         let outcome = {
             let frame = Frame::new(self, size.width, size.height);
@@ -136,6 +133,9 @@ impl WorkflowUi {
             root.event(event, &layout, &mut EventCx::new(&layout))
         };
         self.retained.layout = Some(layout);
+        if let Some(pane) = self.panels.pressed_pane() {
+            self.focus = pane;
+        }
         let after = self.selections();
         if after.area != before.area
             && let Some(area) = after.area.and_then(|i| Area::ALL.get(i))

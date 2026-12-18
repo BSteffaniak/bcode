@@ -26,7 +26,9 @@ use bmux_tui::component::{Constraints, EventCx, LayoutCx, LayoutId, LayoutNode};
 use bmux_tui::event::Event;
 use bmux_tui::geometry::{Rect, Size};
 use bmux_tui::paint::PaintCx;
-use bmux_tui_components::panel_group::{PanelGroupConstraints, PanelGroupState, PanelSize};
+use bmux_tui_components::panel_group::{
+    PanelGroupConstraints, PanelGroupOutcome, PanelGroupState, PanelSize,
+};
 use bmux_tui_components::tab_bar::TabBarState;
 
 use crate::graph::{GraphView, Motion, PlanePaintRequest};
@@ -127,13 +129,46 @@ impl Default for Panels {
     }
 }
 
+impl Panels {
+    /// Forget which panel each group focused, so the next press on a panel reports it.
+    fn forget_focus(&self) {
+        for group in [&self.wide, &self.medium, &self.side] {
+            group.borrow_mut().set_focused_panel(None);
+        }
+    }
+
+    /// The pane a press focused, from the groups' outcomes since the last call.
+    fn pressed_pane(&self) -> Option<Pane> {
+        // Children in the order `crate::view` adds them (the medium group's first child is
+        // the side group, which reports its own panes).
+        let groups: [(&RefCell<PanelGroupState>, &[Option<Pane>]); 3] = [
+            (
+                &self.wide,
+                &[Some(Pane::List), Some(Pane::Plane), Some(Pane::Inspector)],
+            ),
+            (&self.medium, &[None, Some(Pane::Plane)]),
+            (&self.side, &[Some(Pane::List), Some(Pane::Inspector)]),
+        ];
+        let mut pressed = None;
+        for (group, panes) in groups {
+            for outcome in group.borrow_mut().drain_outcomes() {
+                if let PanelGroupOutcome::Focused { panel } = outcome
+                    && let Some(Some(pane)) = panes.get(panel)
+                {
+                    pressed = Some(*pane);
+                }
+            }
+        }
+        pressed
+    }
+}
+
 /// What the last paint placed, for routing input through the same geometry.
 #[derive(Debug, Default)]
 struct Retained {
     size: Size,
     layout: Option<LayoutNode>,
     plane: Option<Rect>,
-    panes: Vec<(Pane, Rect)>,
     fields: Vec<Rect>,
     rows: Option<Rect>,
 }
@@ -483,7 +518,7 @@ impl WorkflowUi {
         let area = cx.area();
         let size = Size::new(area.width, area.height);
         self.sync_tabs();
-        let (layout, plane, panes, fields, rows) = {
+        let (layout, plane, fields, rows) = {
             let frame = Frame::new(self, size.width, size.height);
             let root = view::tree(self, &frame);
             let layout = root.layout(Constraints::tight(size), &mut LayoutCx::default());
@@ -491,10 +526,6 @@ impl WorkflowUi {
             let placed = EventCx::new(&layout);
             let find = |id: &str| placed.find_visible_rect(&LayoutId::new(id.to_owned()));
             let plane = find(PLANE_SLOT);
-            let panes = Pane::ALL
-                .iter()
-                .filter_map(|pane| find(view::pane_id(*pane)).map(|rect| (*pane, rect)))
-                .collect();
             let fields = self
                 .modal
                 .as_ref()
@@ -505,7 +536,7 @@ impl WorkflowUi {
                 })
                 .unwrap_or_default();
             let rows = find(view::INSPECTOR_ROWS);
-            (layout, plane, panes, fields, rows)
+            (layout, plane, fields, rows)
         };
         if let Some(viewport) = plane.filter(|r| r.width > 0 && r.height > 0) {
             let styles = &self.styles;
@@ -539,7 +570,6 @@ impl WorkflowUi {
             size,
             layout: Some(layout),
             plane,
-            panes,
             fields,
             rows,
         };

@@ -201,7 +201,8 @@ fn inspector_pane<'a>(ui: &'a WorkflowUi, frame: &'a Frame) -> Element<'a> {
 
 const fn panel_group(axis: PanelGroupAxis, ui: &WorkflowUi) -> PanelGroup {
     PanelGroup::new(axis)
-        .policy(PanelGroupPolicy::resize_only())
+        // Pressing a panel focuses it (and still reaches what is under the pointer).
+        .policy(PanelGroupPolicy::interactive())
         .styles(ui.styles.dividers)
 }
 

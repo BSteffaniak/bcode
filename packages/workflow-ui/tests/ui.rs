@@ -946,3 +946,33 @@ async fn a_step_blocked_on_a_person_is_marked_and_its_permission_decided_from_th
     assert!(!screen.contains("⚠ build"), "{screen}");
     assert!(!screen.contains("⚠1"), "{screen}");
 }
+
+#[tokio::test]
+async fn pressing_a_pane_focuses_it_in_every_panel_layout() {
+    let (_host, mut ui) = running_release(json!([1])).await;
+    for (size, group, panes) in [
+        (
+            WIDE,
+            "workflows.panels.wide",
+            vec![(0, Pane::List), (2, Pane::Inspector), (0, Pane::List)],
+        ),
+        (
+            MEDIUM,
+            "workflows.panels.side",
+            vec![(1, Pane::Inspector), (0, Pane::List), (1, Pane::Inspector)],
+        ),
+    ] {
+        for (index, pane) in panes {
+            let (_, hits) = render(&mut ui, size);
+            let region = hits
+                .regions()
+                .iter()
+                .find(|region| region.id.as_str() == format!("{group}.panel.{index}"))
+                .map(|region| region.area)
+                .unwrap_or_else(|| panic!("{group}.panel.{index}"));
+            // The pane's title row: nothing under it takes the press for itself.
+            click(&mut ui, Point::new(region.x + 2, region.y));
+            assert_eq!(ui.focus(), pane, "{group} {index}");
+        }
+    }
+}
