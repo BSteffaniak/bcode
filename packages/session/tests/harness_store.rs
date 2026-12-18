@@ -3687,8 +3687,15 @@ async fn execution_many_completed_origins_remain_exactly_readable_without_global
         .commit_external_harness_page(&owner, None, &confirmation, Vec::new())
         .await
         .unwrap();
+    // Reading one origin's execution evidence is bounded by MAX_HARNESS_EXECUTION_ITEMS
+    // identities per inventory scope (and per relevant window of uncorrelated work), and history
+    // pages hold at most MAX_HARNESS_OBSERVATIONS events. One origin more than the first bound,
+    // committed as four harness pages each, exceeds both: completed origins kept under any
+    // shared bounded scope, or found through a bounded tail of history, would lose the first.
+    const ORIGINS: usize = MAX_HARNESS_EXECUTION_ITEMS + 1;
+    const _: () = assert!(4 * ORIGINS > MAX_HARNESS_OBSERVATIONS);
     let mut cursor = "confirmed".to_owned();
-    for index in 0..1030 {
+    for index in 0..ORIGINS {
         let attempt = HarnessAttemptIdentity {
             submission_id: format!("sequential-{index}"),
             attempt_id: format!("attempt-{index}"),
@@ -3785,7 +3792,7 @@ async fn execution_many_completed_origins_remain_exactly_readable_without_global
             .unwrap();
         record_execution_phase(&mut phases, "terminal", phase_started.elapsed());
         cursor = next;
-        if index % 64 == 0 || index == 1029 {
+        if index % 64 == 0 || index == ORIGINS - 1 {
             let snapshot = metrics.snapshot();
             let selected: Vec<_> = [
                 "database.operation.duration_ms",
@@ -3833,9 +3840,12 @@ async fn execution_many_completed_origins_remain_exactly_readable_without_global
         }
     }
     for phase in ["claim", "roster", "completion", "terminal"] {
-        assert_eq!(phases[phase].0, 1030, "missing production phase {phase}");
+        assert_eq!(
+            phases[phase].0, ORIGINS as u64,
+            "missing production phase {phase}"
+        );
     }
-    for index in [0, 1029] {
+    for index in [0, ORIGINS - 1] {
         let evidence = sessions
             .session_external_harness_submission_evidence(
                 owner.session_id,
