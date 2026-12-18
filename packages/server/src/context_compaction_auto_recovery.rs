@@ -14,11 +14,12 @@ use std::{collections::BTreeSet, sync::Mutex};
 pub(super) const MAX_AUTOMATIC_PROVIDER_RECOVERIES: usize = 3;
 /// Recent canonical events inspected for a later successful provider request.
 const PROVIDER_SUCCESS_EVIDENCE_EVENTS: usize = 64;
-/// New allowance for one automatic replacement, matching policy recovery.
+/// New allowance for one automatic replacement, matching policy recovery. Large summaries can
+/// take several minutes per provider request, so dispatch gets the maximum supported window.
 const RECOVERY_BUDGET: bcode_session_models::SessionCompactionRestartBudget =
     bcode_session_models::SessionCompactionRestartBudget {
         max_provider_requests: 64,
-        timeout_ms: 300_000,
+        timeout_ms: 600_000,
     };
 /// Process-local bound on retained attempt markers.
 const MAX_ATTEMPT_MARKERS: usize = 4_096;
@@ -262,10 +263,7 @@ pub(super) async fn recover_policy_change(
             version: if manual { 2 } else { 1 },
             session_id,
             operation_id: uuid::Uuid::new_v4(),
-            budget: bcode_session_models::SessionCompactionRestartBudget {
-                max_provider_requests: 64,
-                timeout_ms: 300_000,
-            },
+            budget: RECOVERY_BUDGET,
         },
         planning,
     )

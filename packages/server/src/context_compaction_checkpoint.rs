@@ -1044,8 +1044,8 @@ impl LocalCheckpoint {
         Ok(attempt)
     }
 
-    /// Recheck immediately before final publication; reaching the call cap after a completed
-    /// response is allowed, but an elapsed explicit restart deadline is not.
+    /// Recheck immediately before final publication; reaching the call cap or an elapsed restart
+    /// deadline after every chunk is accepted and settled is allowed, incomplete work is not.
     pub(super) fn verify_publication_deadline(&self) -> Result<(), CompactionError> {
         if let Some(seed) = &self.upgrade {
             if seed.pending
@@ -1072,10 +1072,14 @@ impl LocalCheckpoint {
             // without a corrective grant retain the publication deadline below.
             return Ok(());
         }
+        // A restart deadline bounds provider dispatch. Once every chunk is accepted and settled,
+        // publication spends nothing more, so an elapsed deadline must not strand paid work.
         if self
             .restart_allowance
             .as_ref()
             .is_some_and(|allowance| current_unix_millis() >= allowance.deadline_ms)
+            && (self.next_chunk != self.manifest.len()
+                || self.synthesis_phase != SynthesisPhase::Accumulating)
         {
             return Err(CompactionError::Provider(
                 "explicit compaction restart deadline exhausted; boundary unchanged".into(),
@@ -3028,7 +3032,10 @@ mod tests {
         resumed.contract_continuation.as_mut().unwrap().pending = true;
         assert!(resumed.verify_publication_deadline().is_err());
         resumed.contract_continuation = None;
-        assert!(resumed.verify_publication_deadline().is_err()); // Explicit-only deadline is not waived.
+        // An elapsed restart deadline bounds dispatch, not publication of complete settled work.
+        assert!(resumed.verify_publication_deadline().is_ok());
+        resumed.next_chunk = resumed.manifest.len() - 1;
+        assert!(resumed.verify_publication_deadline().is_err());
     }
 
     #[tokio::test]

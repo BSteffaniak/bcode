@@ -411,7 +411,8 @@ Automatic corrective deadlines gate provider dispatch, not accepted evidence pub
 Completed settled checkpoints can finish host-only validation/commit after dispatch expiry.
 When a corrective grant follows a restart, finalization uses that same grant rather than
 reapplying the older restart deadline; pending or incomplete corrective work cannot publish.
-Explicit restart operations without a corrective grant retain their publication deadline.
+Restart deadlines likewise gate provider dispatch: once every chunk is accepted and settled, an
+elapsed restart deadline does not block publication, while incomplete restart work cannot publish.
 Public application errors distinguish restart deadline expiry, corrective deadline expiry, and
 corrective allowance exhaustion without exposing provider response bodies or credentials.
 
