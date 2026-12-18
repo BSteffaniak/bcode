@@ -36,6 +36,8 @@ pub mod shell_run_tui;
 mod shell_summary;
 #[cfg(feature = "native")]
 mod terminal_clean;
+#[cfg(feature = "native")]
+mod wait_clock;
 #[cfg(feature = "workflow-step")]
 pub mod workflow_step;
 

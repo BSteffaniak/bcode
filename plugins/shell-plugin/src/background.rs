@@ -44,6 +44,7 @@ use crate::job_supervisor::{
     self as supervisor, ExitRecord, FORMAT_VERSION, JobFiles, JobRecord, ProcessRecord, Stop,
     TERMINATE_GRACE, now_ms, read_range, read_versioned, write_atomic,
 };
+use crate::wait_clock::WaitClock;
 
 /// Model-callable tool that inspects, waits for and terminates background commands.
 pub const SHELL_JOB_TOOL_NAME: &str = "shell.job";
@@ -213,29 +214,8 @@ pub struct Owner<'a> {
 #[derive(Debug, Default)]
 pub struct BackgroundJobs {
     state: Mutex<State>,
+    /// Bounds this process's waits for jobs (the start window and `shell.job` waits).
     clock: WaitClock,
-}
-
-/// The monotonic clock that bounds this process's waits for jobs (the start window and
-/// `shell.job` waits). Tests hold it still until a job reached a known point, so how slowly a
-/// loaded machine starts the job cannot decide what a wait sees.
-#[derive(Clone, Default)]
-struct WaitClock(Option<std::sync::Arc<dyn Fn() -> Instant + Send + Sync>>);
-
-impl WaitClock {
-    fn now(&self) -> Instant {
-        self.0.as_ref().map_or_else(Instant::now, |clock| clock())
-    }
-}
-
-impl std::fmt::Debug for WaitClock {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(if self.0.is_some() {
-            "WaitClock(injected)"
-        } else {
-            "WaitClock(system)"
-        })
-    }
 }
 
 #[derive(Debug, Default)]
@@ -655,7 +635,7 @@ impl BackgroundJobs {
     fn with_wait_clock(clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         Self {
             state: Mutex::default(),
-            clock: WaitClock(Some(std::sync::Arc::new(clock))),
+            clock: WaitClock::injected(clock),
         }
     }
 

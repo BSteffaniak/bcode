@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 
+use crate::wait_clock::WaitClock;
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// `direnv status --json` is a small fixed document; anything larger is not trusted.
 const STATUS_OUTPUT_LIMIT: u64 = 64 * 1024;
@@ -40,7 +42,8 @@ impl std::fmt::Display for Failure {
     }
 }
 
-fn run(command: &mut Command, timeout: Duration) -> Result<(), Failure> {
+/// Run `command`, killing and reaping it once `timeout` passed by `clock`.
+fn run(command: &mut Command, timeout: Duration, clock: &WaitClock) -> Result<(), Failure> {
     // Never expose arbitrary executable output at the public tool-error boundary.
     // Null streams also avoid pipe backpressure and unbounded output buffering.
     let mut child = command
@@ -49,12 +52,12 @@ fn run(command: &mut Command, timeout: Duration) -> Result<(), Failure> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(Failure::Spawn)?;
-    let started = Instant::now();
+    let deadline = clock.now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => return Err(Failure::Exit(status)),
-            Ok(None) if started.elapsed() < timeout => {
+            Ok(None) if clock.now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
@@ -99,9 +102,14 @@ pub enum RcApproval {
 pub fn rc_approval(cwd: &Path) -> RcApproval {
     let mut command = Command::new("direnv");
     command.args(["status", "--json"]).current_dir(cwd);
-    run_capture(&mut command, PROBE_TIMEOUT, STATUS_OUTPUT_LIMIT)
-        .ok()
-        .map_or(RcApproval::AllowedOrUnknown, |stdout| parse_status(&stdout))
+    run_capture(
+        &mut command,
+        PROBE_TIMEOUT,
+        STATUS_OUTPUT_LIMIT,
+        &WaitClock::default(),
+    )
+    .ok()
+    .map_or(RcApproval::AllowedOrUnknown, |stdout| parse_status(&stdout))
 }
 
 fn parse_status(stdout: &[u8]) -> RcApproval {
@@ -120,7 +128,14 @@ fn parse_status(stdout: &[u8]) -> RcApproval {
     }
 }
 
-fn run_capture(command: &mut Command, timeout: Duration, limit: u64) -> Result<Vec<u8>, Failure> {
+/// Run `command` and return at most `limit` bytes of its stdout, killing and reaping it once
+/// `timeout` passed by `clock`.
+fn run_capture(
+    command: &mut Command,
+    timeout: Duration,
+    limit: u64,
+    clock: &WaitClock,
+) -> Result<Vec<u8>, Failure> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -139,17 +154,23 @@ fn run_capture(command: &mut Command, timeout: Duration, limit: u64) -> Result<V
         }
         let _ = sender.send(bytes);
     });
-    let deadline = Instant::now() + timeout;
+    let deadline = clock.now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                return receiver
-                    .recv_timeout(remaining)
-                    .map_err(|_| Failure::Timeout);
-            }
+            Ok(Some(status)) if status.success() => loop {
+                if clock.now() >= deadline {
+                    return Err(Failure::Timeout);
+                }
+                match receiver.recv_timeout(Duration::from_millis(10)) {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(Failure::Timeout);
+                    }
+                }
+            },
             Ok(Some(status)) => return Err(Failure::Exit(status)),
-            Ok(None) if Instant::now() < deadline => {
+            Ok(None) if clock.now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
@@ -168,7 +189,12 @@ fn run_capture(command: &mut Command, timeout: Duration, limit: u64) -> Result<V
 
 pub fn check(requested_cwd: Option<&Path>) -> Result<(), String> {
     let started = Instant::now();
-    run(Command::new("direnv").arg("version"), PROBE_TIMEOUT).map_err(|failure| {
+    run(
+        Command::new("direnv").arg("version"),
+        PROBE_TIMEOUT,
+        &WaitClock::default(),
+    )
+    .map_err(|failure| {
         let path = std::env::var_os("PATH");
         let fingerprint = path.as_ref().map_or_else(|| "unset".to_owned(), |value| {
             hex::encode(Sha256::digest(value.as_encoded_bytes()))
@@ -189,6 +215,25 @@ pub fn check(requested_cwd: Option<&Path>) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::{Arc, Mutex};
+
+    /// A clock that never moves: a probe judged by it never times out, however slowly a
+    /// loaded machine runs it.
+    fn held() -> WaitClock {
+        let now = Instant::now();
+        WaitClock::injected(move || now)
+    }
+
+    /// A clock that moves a whole `step` on every read, so a probe judged by it times out
+    /// on its first check of a still-running child.
+    fn racing(step: Duration) -> WaitClock {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        WaitClock::injected(move || {
+            let mut now = now.lock().unwrap();
+            *now += step;
+            *now
+        })
+    }
 
     fn script(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -201,7 +246,7 @@ mod tests {
     #[test]
     fn successful_probe() {
         let (_dir, path) = script("exit 0");
-        let result = run(&mut Command::new(path), PROBE_TIMEOUT);
+        let result = run(&mut Command::new(path), PROBE_TIMEOUT, &held());
         assert!(result.is_ok(), "successful probe failed: {result:?}");
     }
 
@@ -212,7 +257,7 @@ mod tests {
         let link = dir.path().join("broken");
         std::os::unix::fs::symlink(&missing, &link).unwrap();
         for path in [missing, link] {
-            let failure = run(&mut Command::new(path), PROBE_TIMEOUT).unwrap_err();
+            let failure = run(&mut Command::new(path), PROBE_TIMEOUT, &held()).unwrap_err();
             assert!(matches!(&failure, Failure::Spawn(e) if e.kind() == io::ErrorKind::NotFound));
             assert!(failure.to_string().contains("os_code=Some("));
         }
@@ -223,7 +268,7 @@ mod tests {
         let (_dir, path) = script("exit 0");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(
-            matches!(run(&mut Command::new(path), PROBE_TIMEOUT), Err(Failure::Spawn(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+            matches!(run(&mut Command::new(path), PROBE_TIMEOUT, &held()), Err(Failure::Spawn(e)) if e.kind() == io::ErrorKind::PermissionDenied)
         );
     }
 
@@ -231,24 +276,27 @@ mod tests {
     fn exit_and_signal_are_distinct_and_output_is_not_exposed() {
         use std::os::unix::process::ExitStatusExt as _;
         let (_dir, path) = script("echo PRIVATE_TOKEN >&2; exit 7");
-        let failure = run(&mut Command::new(path), PROBE_TIMEOUT).unwrap_err();
+        let failure = run(&mut Command::new(path), PROBE_TIMEOUT, &held()).unwrap_err();
         assert!(!failure.to_string().contains("PRIVATE_TOKEN"));
         assert!(matches!(failure, Failure::Exit(status) if status.code() == Some(7)));
         let (_dir, path) = script("kill -TERM $$");
         assert!(
-            matches!(run(&mut Command::new(path), PROBE_TIMEOUT), Err(Failure::Exit(status)) if status.signal() == Some(15))
+            matches!(run(&mut Command::new(path), PROBE_TIMEOUT, &held()), Err(Failure::Exit(status)) if status.signal() == Some(15))
         );
     }
 
     #[test]
     fn hanging_probe_times_out_and_is_reaped() {
+        // Returning at all proves the child was killed and reaped: it never exits by itself.
         let (_dir, path) = script("while :; do :; done");
-        let started = Instant::now();
         assert!(matches!(
-            run(&mut Command::new(path), Duration::from_millis(30)),
+            run(
+                &mut Command::new(path),
+                PROBE_TIMEOUT,
+                &racing(PROBE_TIMEOUT)
+            ),
             Err(Failure::Timeout)
         ));
-        assert!(started.elapsed() < PROBE_TIMEOUT);
     }
 
     #[test]
@@ -289,15 +337,20 @@ mod tests {
             command
         };
         assert_eq!(
-            run_capture(&mut sh("printf 0123456789"), PROBE_TIMEOUT, 4).unwrap(),
+            run_capture(&mut sh("printf 0123456789"), PROBE_TIMEOUT, 4, &held()).unwrap(),
             b"0123"
         );
         assert!(matches!(
-            run_capture(&mut sh("printf ok; exit 3"), PROBE_TIMEOUT, 64),
+            run_capture(&mut sh("printf ok; exit 3"), PROBE_TIMEOUT, 64, &held()),
             Err(Failure::Exit(_))
         ));
         assert!(matches!(
-            run_capture(&mut sh("while :; do :; done"), Duration::from_millis(30), 64),
+            run_capture(
+                &mut sh("while :; do :; done"),
+                PROBE_TIMEOUT,
+                64,
+                &racing(PROBE_TIMEOUT)
+            ),
             Err(Failure::Timeout)
         ));
     }
