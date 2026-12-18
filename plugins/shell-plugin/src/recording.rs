@@ -1449,6 +1449,7 @@ mod tests {
         let budget = super::super::ShellExecutionBudget {
             deadline: Instant::now(),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+            clock: crate::wait_clock::WaitClock::default(),
         };
         assert!(
             writer
@@ -1489,6 +1490,7 @@ mod tests {
         let budget = super::super::ShellExecutionBudget {
             deadline: Instant::now() + Duration::from_millis(30),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+            clock: crate::wait_clock::WaitClock::default(),
         };
         for _ in 0..ASYNC_RECORDING_QUEUE_CAPACITY {
             writer

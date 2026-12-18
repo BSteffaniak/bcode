@@ -1060,6 +1060,7 @@ fn run_terminal_shell_command_with_config(
         paths,
         &bcode_config::ProcessConfigEnvironment,
         config,
+        &crate::wait_clock::WaitClock::default(),
     );
     result.unwrap_or_else(|error| ToolInvocationResponse {
         output: error,
@@ -1082,6 +1083,33 @@ fn run_terminal_shell_command_with_environment(
     paths: TerminalRunPaths<'_>,
     environment: &impl bcode_config::ConfigEnvironment,
 ) -> ToolInvocationResponse {
+    run_terminal_shell_command_with_clock(
+        events,
+        cancellation,
+        progress_limits,
+        tool_call_id,
+        arguments,
+        arguments_json,
+        paths,
+        environment,
+        &crate::wait_clock::WaitClock::default(),
+    )
+}
+
+/// [`run_terminal_shell_command_with_environment`] with its deadline judged by `clock`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)] // Testable environment boundary keeps execution inputs explicit.
+fn run_terminal_shell_command_with_clock(
+    events: ServiceEventEmitter,
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    progress_limits: bcode_plugin_sdk::TransientProgressLimits,
+    tool_call_id: &str,
+    arguments: &ShellRunArguments,
+    arguments_json: serde_json::Value,
+    paths: TerminalRunPaths<'_>,
+    environment: &impl bcode_config::ConfigEnvironment,
+    clock: &crate::wait_clock::WaitClock,
+) -> ToolInvocationResponse {
     match run_terminal_shell_command_inner(
         events,
         cancellation,
@@ -1092,6 +1120,7 @@ fn run_terminal_shell_command_with_environment(
         paths,
         environment,
         None,
+        clock,
     ) {
         Ok(response) => response,
         Err(error) => ToolInvocationResponse {
@@ -1286,16 +1315,18 @@ impl TerminalCaptureUpdates {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // The clock joins the explicit wait inputs; none group naturally.
 fn wait_for_terminal_shell_status(
     child: &mut dyn terminal_process::TerminalChild,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
     timeout: Duration,
+    clock: &crate::wait_clock::WaitClock,
     tool_call_id: &str,
     events: &ServiceEventEmitter,
     control: Option<&ShellInvocationActionReader>,
     updates: Option<&TerminalCaptureUpdates>,
 ) -> Result<TerminalShellStatus, String> {
-    let started = Instant::now();
+    let started = clock.now();
     let mut timed_out = false;
     let mut cancelled = false;
     let status = loop {
@@ -1323,7 +1354,7 @@ fn wait_for_terminal_shell_status(
             terminate_terminal_process(child).map_err(|error| error.to_string())?;
             break reap_terminal_child(child)?;
         }
-        if started.elapsed() >= timeout {
+        if clock.now().saturating_duration_since(started) >= timeout {
             timed_out = true;
             emit_tool_lifecycle(
                 events,
@@ -1639,12 +1670,15 @@ fn run_terminal_shell_command_inner(
     paths: TerminalRunPaths<'_>,
     environment: &impl bcode_config::ConfigEnvironment,
     explicit_config: Option<&ShellToolConfig>,
+    clock: &crate::wait_clock::WaitClock,
 ) -> Result<ToolInvocationResponse, String> {
     let timeout = Duration::from_millis(arguments.timeout_ms.unwrap_or(DEFAULT_SHELL_TIMEOUT_MS));
+    // The recording's timeline is real time; only the deadline is judged by `clock`.
     let started = Instant::now();
     let budget = ShellExecutionBudget {
-        deadline: started + timeout,
+        deadline: clock.now() + timeout,
         cancellation: cancellation.clone(),
+        clock: clock.clone(),
     };
     let cwd = resolve_effective_cwd(arguments, paths.session_cwd);
     let (shell_config, model_context_chars) = explicit_config.map_or_else(
@@ -1684,6 +1718,7 @@ fn run_terminal_shell_command_inner(
     let reader_budget = ShellExecutionBudget {
         deadline: budget.deadline + Duration::from_millis(500),
         cancellation: capture_cancellation,
+        clock: clock.clone(),
     };
     let private_env = private_shell_environment(&shell_config.remove_env);
     let runtime_env = paths
@@ -1776,7 +1811,7 @@ fn run_terminal_shell_command_inner(
 
     let initialization_budget = ShellExecutionBudget {
         deadline: if cancellation.is_cancelled() {
-            Instant::now() + Duration::from_millis(500)
+            clock.now() + Duration::from_millis(500)
         } else {
             budget.deadline + Duration::from_millis(500)
         },
@@ -1786,6 +1821,7 @@ fn run_terminal_shell_command_inner(
         } else {
             cancellation.clone()
         },
+        clock: clock.clone(),
     };
     let recording =
         match initialization_budget.receive_with(&recording_ready_rx, || updates.publish()) {
@@ -1809,7 +1845,8 @@ fn run_terminal_shell_command_inner(
     let status = match wait_for_terminal_shell_status(
         &mut *child,
         cancellation,
-        budget.deadline.saturating_duration_since(Instant::now()),
+        budget.deadline.saturating_duration_since(clock.now()),
+        clock,
         tool_call_id,
         &wait_events,
         control.as_ref(),
@@ -1827,8 +1864,9 @@ fn run_terminal_shell_command_inner(
     let capture_budget = if status.timed_out || status.cancelled {
         // Bounded cleanup grace preserves terminal status and recordings after killing the child.
         ShellExecutionBudget {
-            deadline: Instant::now() + Duration::from_millis(500),
+            deadline: clock.now() + Duration::from_millis(500),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+            clock: clock.clone(),
         }
     } else {
         budget
@@ -1840,6 +1878,7 @@ fn run_terminal_shell_command_inner(
     let finalization_budget = ShellExecutionBudget {
         deadline: capture_budget.deadline,
         cancellation: capture_guard.0.clone(),
+        clock: clock.clone(),
     };
     if let Some(writer) = &mut stream_output.recording_writer {
         writer.set_budget(finalization_budget);
@@ -2069,6 +2108,8 @@ const STREAM_READ_BUFFER_BYTES: usize = 16 * 1024;
 struct ShellExecutionBudget {
     deadline: Instant,
     cancellation: bcode_plugin_sdk::ServiceCancellation,
+    /// The clock `deadline` is judged by.
+    clock: crate::wait_clock::WaitClock,
 }
 
 struct CaptureCancellationGuard(bcode_plugin_sdk::ServiceCancellation);
@@ -2081,13 +2122,13 @@ impl Drop for CaptureCancellationGuard {
 
 impl ShellExecutionBudget {
     fn stopped(&self) -> bool {
-        self.cancellation.is_cancelled() || Instant::now() >= self.deadline
+        self.cancellation.is_cancelled() || self.clock.now() >= self.deadline
     }
 
     fn check(&self) -> Result<(), String> {
         if self.cancellation.is_cancelled() {
             Err("shell invocation cancelled; output capture/finalization incomplete".to_owned())
-        } else if Instant::now() >= self.deadline {
+        } else if self.clock.now() >= self.deadline {
             Err("shell invocation timed out; output capture/finalization incomplete".to_owned())
         } else {
             Ok(())
@@ -2284,6 +2325,7 @@ where
                 + Duration::from_millis(visual_context.timeout_ms)
                 + Duration::from_millis(500),
             cancellation: visual_context.cancellation.clone(),
+            clock: crate::wait_clock::WaitClock::default(),
         });
     let mut raw = RetainedStream::new();
     let mut replay = RetainedStream::new();
@@ -3865,7 +3907,10 @@ mod tests {
             session_id: "session-under-test".into(),
         };
 
-        let response = run_terminal_shell_command_with_environment(
+        // The deadline is judged by a clock that never moves: the command finishes on its own,
+        // however slowly a loaded machine starts the shell.
+        let now = Instant::now();
+        let response = run_terminal_shell_command_with_clock(
             ServiceEventEmitter::default(),
             &bcode_plugin_sdk::ServiceCancellation::default(),
             bcode_plugin_sdk::TransientProgressLimits::default(),
@@ -3888,6 +3933,7 @@ mod tests {
                 primary_presentation: None,
             },
             &environment,
+            &crate::wait_clock::WaitClock::injected(move || now),
         );
 
         assert!(!response.is_error, "{}", response.output);
@@ -4980,6 +5026,7 @@ mod tests {
             },
             &environment,
             Some(&explicit),
+            &crate::wait_clock::WaitClock::default(),
         )
         .unwrap();
         assert!(!response.is_error, "{}", response.output);
@@ -5550,6 +5597,7 @@ mod tests {
         let budget = ShellExecutionBudget {
             deadline: Instant::now() + Duration::from_millis(30),
             cancellation: cancellation.clone(),
+            clock: crate::wait_clock::WaitClock::default(),
         };
         assert!(
             budget
@@ -5560,6 +5608,7 @@ mod tests {
         let budget = ShellExecutionBudget {
             deadline: Instant::now() + Duration::from_secs(10),
             cancellation: cancellation.clone(),
+            clock: crate::wait_clock::WaitClock::default(),
         };
         cancellation.cancel();
         let started = Instant::now();
@@ -5665,6 +5714,7 @@ mod tests {
             &mut child,
             &cancellation,
             Duration::from_secs(10),
+            &crate::wait_clock::WaitClock::default(),
             "cancel-test",
             &ServiceEventEmitter::default(),
             None,
@@ -5686,6 +5736,7 @@ mod tests {
             &mut child,
             &bcode_plugin_sdk::ServiceCancellation::default(),
             Duration::ZERO,
+            &crate::wait_clock::WaitClock::default(),
             "timeout-test",
             &ServiceEventEmitter::default(),
             None,
