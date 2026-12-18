@@ -399,10 +399,15 @@ impl PageLayoutWorker {
         self.inner.diagrams.expand(&page, dark)
     }
 
-    /// The renderer of diagram blocks.
+    /// The renderer of diagram blocks, shared with this worker.
+    ///
+    /// A shared handle rather than a borrow: `bmux_html` built with no backend feature
+    /// (`blitz` or `simulator`, which this crate leaves to its dependents) has an uninhabited
+    /// `HtmlEngine`, so a function returning `&DiagramRenderer` there returns a reference to an
+    /// uninhabited type (`clippy::uninhabited_references`).
     #[must_use]
-    pub fn diagrams(&self) -> &diagrams::DiagramRenderer {
-        &self.inner.diagrams
+    pub fn diagrams(&self) -> Arc<diagrams::DiagramRenderer> {
+        Arc::clone(&self.inner.diagrams)
     }
 
     /// Lay a loaded document out `width` cells wide and rasterize its islands when `graphics`
