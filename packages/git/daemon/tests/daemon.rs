@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bcode_git::models::LineStats;
 use bcode_git::{CommandLog, Repository};
 use bcode_git_daemon::protocol::{self, ClientMessage, ServerMessage};
-use bcode_git_daemon::server::{ServeOptions, Server};
+use bcode_git_daemon::server::{Clock, ServeOptions, Server};
 use bcode_git_daemon::{ClientOptions, DaemonSession};
 use bcode_git_live::source::SourceKind;
 use bcode_git_live::{
@@ -221,21 +221,39 @@ fn another_protocol_or_an_unknown_worktree_is_refused() {
 #[test]
 fn an_idle_daemon_exits_and_removes_its_socket() {
     let state = tempfile::tempdir().unwrap();
+    // The daemon's clock stands still unless the test moves it: however slowly a loaded
+    // machine connects the client, the daemon cannot go idle before it is connected.
+    let started = Instant::now();
+    let elapsed = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let clock = {
+        let elapsed = Arc::clone(&elapsed);
+        Clock::injected(move || started + *elapsed.lock().unwrap())
+    };
+    let advance = |by: Duration| *elapsed.lock().unwrap() += by;
+    let idle = Duration::from_millis(300);
     let options = ServeOptions {
-        idle: Duration::from_millis(300),
+        idle,
         linger: Duration::from_millis(100),
+        clock,
         ..ServeOptions::new(socket(&state))
     };
     let repo = repository();
     let server = Server::spawn(options).unwrap();
     let client = Client::connect(&socket(&state), repo.path());
-    // Not while a client is connected.
-    std::thread::sleep(Duration::from_millis(600));
+    assert!(client.session.served_by_daemon());
+    // Not while a client is connected, however long that is.
+    advance(idle * 2);
+    server.wake();
+    std::thread::sleep(Duration::from_millis(100));
     assert!(!server.finished());
     drop(client);
+    // The daemon notices the client leaving in its own time; each step leaves it idle for
+    // longer than `idle` from whenever it did.
     let deadline = Instant::now() + Duration::from_secs(5);
     while !server.finished() {
         assert!(Instant::now() < deadline, "the daemon did not exit");
+        advance(idle);
+        server.wake();
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!socket(&state).exists());

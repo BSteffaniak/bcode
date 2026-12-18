@@ -25,7 +25,57 @@ pub struct ServeOptions {
     /// Keep a worktree up to date this long after its last client left, so a client
     /// opening it again is served at once, without scanning.
     pub linger: Duration,
+    /// The clock `idle` and `linger` are judged by.
+    pub clock: Clock,
 }
+
+/// The monotonic clock a daemon judges idleness and lingering by.
+///
+/// The system's, or one a test holds still so that how slowly a loaded machine connects a
+/// client cannot decide whether the daemon went idle first. After moving an injected clock,
+/// call [`Server::wake`].
+#[derive(Clone, Default)]
+pub struct Clock(Option<Arc<dyn Fn() -> Instant + Send + Sync>>);
+
+impl Clock {
+    /// The system's monotonic clock.
+    #[must_use]
+    pub const fn system() -> Self {
+        Self(None)
+    }
+
+    /// A clock that reads `now`.
+    #[must_use]
+    pub fn injected(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(now)))
+    }
+
+    fn now(&self) -> Instant {
+        self.0.as_ref().map_or_else(Instant::now, |now| now())
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(if self.0.is_some() {
+            "Clock::injected"
+        } else {
+            "Clock::system"
+        })
+    }
+}
+
+impl PartialEq for Clock {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Clock {}
 
 impl ServeOptions {
     /// Listen on `socket`, keeping a worktree for ten minutes after its last client and
@@ -36,6 +86,7 @@ impl ServeOptions {
             socket,
             idle: Duration::from_secs(600),
             linger: Duration::from_secs(600),
+            clock: Clock::system(),
         }
     }
 }
@@ -65,6 +116,8 @@ struct Shared {
     inode: u64,
     /// [`ServeOptions::linger`].
     linger: Duration,
+    /// [`ServeOptions::clock`].
+    clock: Clock,
 }
 
 impl Shared {
@@ -130,6 +183,14 @@ impl Server {
             .is_none_or(std::thread::JoinHandle::is_finished)
     }
 
+    /// Judge idleness and lingering again, after an injected [`Clock`] moved.
+    pub fn wake(&self) {
+        // Under the lock, so the keeper is either waiting or reads the clock after this.
+        let state = self.shared.lock();
+        self.shared.changed.notify_all();
+        drop(state);
+    }
+
     /// Stop now, disconnecting every client.
     pub fn shutdown(mut self) {
         self.stop_and_join();
@@ -157,13 +218,14 @@ impl Drop for Server {
 fn shared(options: &ServeOptions, inode: u64) -> Arc<Shared> {
     Arc::new(Shared {
         state: Mutex::new(State {
-            idle_since: Some(Instant::now()),
+            idle_since: Some(options.clock.now()),
             ..State::default()
         }),
         changed: Condvar::new(),
         socket: options.socket.clone(),
         inode,
         linger: options.linger,
+        clock: options.clock.clone(),
     })
 }
 
@@ -215,7 +277,7 @@ fn run(listener: UnixListener, options: &ServeOptions, shared: &Arc<Shared>) {
                 let mut state = shared.lock();
                 state.connections.remove(&id);
                 if state.connections.is_empty() {
-                    state.idle_since = Some(Instant::now());
+                    state.idle_since = Some(shared.clock.now());
                 }
                 drop(state);
                 shared.changed.notify_all();
@@ -271,7 +333,7 @@ fn keep(shared: &Shared, options: &ServeOptions) {
         if state.stopping {
             return;
         }
-        let now = Instant::now();
+        let now = shared.clock.now();
         state.repositories.retain(|_, served| {
             served
                 .vacant_since
@@ -383,7 +445,7 @@ fn converse(stream: &UnixStream, shared: &Shared) -> std::io::Result<()> {
     if let Some(served) = state.repositories.get_mut(&key) {
         served.clients = served.clients.saturating_sub(1);
         if served.clients == 0 {
-            served.vacant_since = Some(Instant::now());
+            served.vacant_since = Some(shared.clock.now());
         }
     }
     drop(state);
