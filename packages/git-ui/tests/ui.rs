@@ -1576,10 +1576,7 @@ fn clicking_title_tabs_switches_tabs() {
     harness.keys(&["["]);
     assert_eq!(harness.app.current_view(), View::Remotes);
 
-    // A collapsed window's title row expands it (it shows its tabs again), and its tabs
-    // switch.
-    harness.click("panels.pane-2.action.minimize");
-    harness.screen(140, 30);
+    // Clicking a tab of a collapsed window expands it on that tab.
     harness.click("panels.pane-2.action.minimize");
     harness.screen(140, 30);
     harness.click("tabs-2.files");
