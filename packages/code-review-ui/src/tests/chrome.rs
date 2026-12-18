@@ -604,7 +604,13 @@ fn hit_regions_agree_with_painting_after_resize() {
         files.y + 2,
     );
     let screen = stable(&mut scenario);
-    let close = format!("{FILES_PANE_ID}.action.close");
+    let close = format!(
+        "{}.action.close",
+        scenario
+            .surface()
+            .pane_layout_id(FILES_PANE_ID)
+            .expect("file panel")
+    );
     let action = screen
         .hits()
         .iter()
@@ -655,13 +661,17 @@ fn panel_sizes_persist_to_presentation_state() {
     assert_eq!(widened.width, files.width + 4);
     let body = area_of(&scenario, REVIEW_PANE_ID).unwrap().right() - widened.x;
     let panels = scenario.surface().presentation().panels;
-    assert_eq!(panels.file_panel_share, Some(share_of(widened.width, body)));
+    assert_eq!(
+        crate::panels::Panels::restore(&panels).share(crate::panels::PanelId::Files, true),
+        Some(share_of(widened.width, body))
+    );
     assert_eq!(panels.file_panel_width, None, "sizes persist as shares");
     // Keyboard resizing and hiding persist too.
     scenario.key(">");
     stable(&mut scenario);
     assert_eq!(
-        scenario.surface().presentation().panels.file_panel_share,
+        crate::panels::Panels::restore(&scenario.surface().presentation().panels)
+            .share(crate::panels::PanelId::Files, true),
         Some(share_of(widened.width + 4, body))
     );
     scenario.key("t");
@@ -979,8 +989,11 @@ fn narrow_terminals_keep_minimums_and_the_handle_on_the_border(
         for hit in screen.hits() {
             assert_eq!(frame.intersection(hit.area), hit.area, "{width}: {hit:?}");
             // The file panel's divider (the threads panel sits under the document here).
-            if hit.id.as_str() == "review.panels.divider.0" {
-                let review = area_of(scenario, REVIEW_PANE_ID).unwrap();
+            if hit.id.as_str().starts_with("review.panels.divider.")
+                && hit.area.height > 1
+                && let Some(review) = area_of(scenario, REVIEW_PANE_ID)
+                && hit.area.x == review.x
+            {
                 assert_eq!(hit.area.x, review.x, "{width}: the handle is the border");
                 let symbol = screen
                     .cell(hit.area.x, hit.area.y + 1)
@@ -1019,7 +1032,10 @@ fn panel_sizes_saved_in_cells_restore_and_then_scale() {
     assert_eq!(area_of(&scenario, FILES_PANE_ID).unwrap().width, 40);
     let body = body_width(&scenario);
     let panels = scenario.surface().presentation().panels;
-    assert_eq!(panels.file_panel_share, Some(share_of(40, body)));
+    assert_eq!(
+        crate::panels::Panels::restore(&panels).share(crate::panels::PanelId::Files, true),
+        Some(share_of(40, body))
+    );
     assert_eq!(panels.file_panel_width, None);
     scenario.resize(240, 40);
     stable(&mut scenario);

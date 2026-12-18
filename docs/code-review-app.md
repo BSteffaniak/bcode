@@ -878,9 +878,12 @@ Every panel of the app (the file panel, the review document, the threads panel, 
 and the review assistant) has the same window controls. In a review the assistant is one of the body's panels: its own
 column at the far right, or under the document when the body is narrow (see
 [the assistant's placement](code-review-assistant.md#placement)). Their mechanics are BMUX
-`tui-components`' `panel_window` (title-row controls, minimized rows and strips, nested
-maximize, double clicks, window commands); the app's policy (which panels close, glyphs, keys,
-what is saved) is `packages/code-review-ui/src/panel_controls.rs`:
+`tui-components`' `panel_layout` (the body's panel tree, title-row controls from
+`panel_chrome`, minimized rows and strips, maximize, double clicks, divider drags); the app's
+policy (which panels close, glyphs, keys, what is saved) is
+`packages/code-review-ui/src/panel_controls.rs` and `packages/code-review-ui/src/panels.rs`.
+Panel sizes and minimized panels are saved as the layout's snapshot (presentation schema 2);
+state saved by schema 1 (shares per place, minimized flags) is read into it:
 
 | Control | Glyph (ASCII) | Click | Key (focused panel) |
 |---|---|---|---|

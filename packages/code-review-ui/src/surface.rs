@@ -32,7 +32,7 @@ use super::files::{FilePanelView, FileTree};
 use super::loader::{self, Inbox, Message, NeedResult, Opened};
 use super::notes::ReviewNotes;
 use super::palette::Overlay;
-use super::panel_controls::{Command, PanelKind, TitleTarget};
+use super::panel_controls::{Command, PanelKind};
 use super::panels::{PanelId, Panels};
 use super::rows::{
     Folds, GapAction, Interaction, RowCache, RowContext, RowKey, SearchHighlights, ViewParams,
@@ -69,8 +69,9 @@ use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span, Text};
 use bmux_tui_components::diff_viewer::{DiffGutterShape, DiffRowGutter, DiffRowOverflow};
 use bmux_tui_components::empty_state::{EmptyStateComponent, EmptyStatePolicy};
-use bmux_tui_components::pane::{Pane, PaneComponent, PaneState, PaneStyles};
-use bmux_tui_components::panel_group::{PanelGroupAxis, PanelGroupComponent};
+use bmux_tui_components::panel_layout::{
+    PanelContent, PanelFeatures, PanelKeymap, PanelLayoutComponent, PanelRefusal,
+};
 use bmux_tui_components::scroll_view::{ScrollViewComponent, ScrollViewState};
 use bmux_tui_components::spinner::Spinner;
 use bmux_tui_components::split_button::{SplitButtonOutcome, SplitButtonState};
@@ -111,10 +112,6 @@ const MAX_MOTION_REPEATS: u8 = 8;
 const MAX_COUNT: u32 = 100_000;
 /// Identity of the review list.
 const LIST_ID: &str = "review";
-/// Layout ids of the body.
-const ROOT_ID: &str = "review.panels";
-const COLUMN_ID: &str = "review.column";
-const SIDE_ID: &str = "review.side";
 /// Pane of the review document.
 pub const REVIEW_PANE_ID: &str = "review.pane";
 /// Pane of the file panel.
@@ -256,8 +253,6 @@ struct FrameState {
 struct PanelSnapshot {
     tree: TreeViewState,
     thread: Option<usize>,
-    root: Vec<bmux_tui_components::panel_group::PanelSize>,
-    column: Vec<bmux_tui_components::panel_group::PanelSize>,
 }
 
 /// A mouse event routed through the body.
@@ -752,13 +747,6 @@ pub struct ReviewSurface {
     generation: u64,
     focus: Focus,
     panels: Panels,
-    /// Double clicks on panel title rows.
-    title_clicks: crate::panel_controls::TitleClicks<PanelId>,
-    /// Where the pointer last was: the body panel under it shows its window controls.
-    pointer: Option<bmux_tui::geometry::Point>,
-    files_pane: Cell<PaneState>,
-    review_pane: Cell<PaneState>,
-    threads_pane: Cell<PaneState>,
     tree_scroll: Cell<ScrollViewState>,
     /// How many rows the comparison legend may take over the file tree: `None` lets every
     /// row wrap; `Some(rows)` keeps that many rows, one line each (the panel is too short).
@@ -933,11 +921,6 @@ impl ReviewSurface {
             reflection: review_tools::Reflection::default(),
             link: crate::assistant::ScreenLink::default(),
             panels: Panels::default(),
-            title_clicks: crate::panel_controls::TitleClicks::default(),
-            pointer: None,
-            files_pane: Cell::new(PaneState::new(Rect::default())),
-            review_pane: Cell::new(PaneState::new(Rect::default())),
-            threads_pane: Cell::new(PaneState::new(Rect::default())),
             tree_scroll: Cell::new(ScrollViewState::new()),
             legend_rows: Cell::new(None),
             legend_actions: RefCell::new(Vec::new()),
@@ -1185,7 +1168,25 @@ impl ReviewSurface {
         if !self.panels.shown(PanelId::Assistant) {
             return None;
         }
-        self.body_area(ASSISTANT_SLOT_ID).map(|rect| (rect, right))
+        // Its place as laid out (minimized too: the assistant paints its own strip or row).
+        let slot = self.panels.slot(PanelId::Assistant)?;
+        let body = self.review.as_ref()?.frame.as_ref()?.body;
+        let placed = self
+            .panels
+            .layout
+            .borrow()
+            .arrangement()?
+            .panel(&slot)?
+            .rect;
+        Some((
+            Rect::new(
+                body.x + placed.x,
+                body.y + placed.y,
+                placed.width,
+                placed.height,
+            ),
+            right,
+        ))
     }
 
     /// The divider before the assistant's place as the last frame laid it out (on the
@@ -1193,38 +1194,30 @@ impl ReviewSurface {
     /// hovered or dragged.
     #[must_use]
     pub fn assistant_divider(&self) -> Option<(Rect, Option<Style>)> {
-        let (_, right) = self.assistant_slot()?;
-        let (id, state, members, axis) = if right {
-            (
-                ROOT_ID,
-                &self.panels.root,
-                self.panels.root_members(),
-                PanelGroupAxis::Horizontal,
-            )
-        } else {
-            (
-                COLUMN_ID,
-                &self.panels.column,
-                self.panels.column_members(),
-                PanelGroupAxis::Vertical,
-            )
-        };
-        let index = members
-            .iter()
-            .position(|member| *member == PanelId::Assistant)?
-            .checked_sub(1)?;
-        let area = self.body_area(id)?;
-        let state = state.borrow();
-        let layout = super::panels::group(axis, self.theme.panels).layout(area, &state);
-        let rect = *layout.dividers.get(index)?;
-        let style = if state.active_divider() == Some(index) {
-            Some(self.theme.panels.active_divider)
-        } else if state.hovered_divider() == Some(index) {
-            Some(self.theme.panels.hovered_divider)
-        } else {
-            None
-        };
-        Some((rect, style))
+        let (slot, right) = self.assistant_slot()?;
+        let frame = self.review.as_ref()?.frame.as_ref()?;
+        let arrangement = self.panels.layout.borrow().arrangement()?;
+        // Side by side, the divider covers the assistant's left border; stacked, the bottom
+        // border of the panel over it.
+        let (x, y) = (slot.x - frame.body.x, slot.y - frame.body.y);
+        let rect = arrangement.dividers.iter().find_map(|divider| {
+            let rect = divider.rect;
+            let before = if right {
+                rect.x == x && rect.height > 1
+            } else {
+                rect.y + 1 == y && rect.width > 1
+            };
+            before.then_some(rect)
+        })?;
+        Some((
+            Rect::new(
+                frame.body.x + rect.x,
+                frame.body.y + rect.y,
+                rect.width,
+                rect.height,
+            ),
+            None,
+        ))
     }
 
     /// Whether a divider of the body is being dragged (the drag follows the pointer over the
@@ -1252,17 +1245,34 @@ impl ReviewSurface {
     }
 
     /// Area (absolute) of a laid-out body node, such as [`FILES_PANE_ID`] or [`TREE_ID`], in
-    /// the last frame.
+    /// the last frame. A panel's pane is found in the place it has now.
     #[must_use]
     pub fn body_area(&self, id: &str) -> Option<Rect> {
         let frame = self.review.as_ref()?.frame.as_ref()?;
-        let rect = frame.layout.find_rect(&LayoutId::new(id.to_owned()))?;
+        let id = self.pane_layout_id(id)?;
+        let rect = frame.layout.find_rect(&LayoutId::new(id))?;
         Some(Rect::new(
             frame.body.x.saturating_add(rect.x),
             frame.body.y.saturating_add(rect.y),
             rect.width,
             rect.height,
         ))
+    }
+
+    /// The layout id `id` names now: a panel's pane ([`FILES_PANE_ID`], [`REVIEW_PANE_ID`],
+    /// [`THREADS_PANE_ID`], [`GUIDE_PANE_ID`]) is the pane of the place the panel has (its
+    /// window controls' hit regions are `<that id>.action.<control>`); other ids are
+    /// themselves. `None` for a panel that has no place.
+    #[must_use]
+    pub fn pane_layout_id(&self, id: &str) -> Option<String> {
+        let panel = match id {
+            FILES_PANE_ID => PanelId::Files,
+            REVIEW_PANE_ID => PanelId::Review,
+            THREADS_PANE_ID => PanelId::Threads,
+            GUIDE_PANE_ID => PanelId::Guide,
+            _ => return Some(id.to_owned()),
+        };
+        Some(self.panels.slot(panel)?.pane_id())
     }
 
     /// The file tree, once the review is open.
@@ -4071,30 +4081,30 @@ impl ReviewSurface {
         })
     }
 
-    /// A pointer event: the hovered panel's window controls follow the pointer (a change
-    /// redraws), and the event goes to what it is over.
+    /// A pointer event: it goes to what it is over (the body's panel layout runs its dividers
+    /// and title rows).
     fn handle_mouse(&mut self, event: &Event, host: &UiContext) -> Action {
         let Event::Mouse(mouse) = event else {
             return Action::None;
         };
-        // A press runs on the title rows as painted, before the pointer moves the hover.
-        let title = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-            .then(|| self.panel_title_target(mouse.position))
-            .flatten();
-        let hover = self.title_hover();
-        self.pointer = Some(mouse.position);
-        let action = self.route_mouse(event, *mouse, title, host);
-        if action == Action::None && self.title_hover() != hover {
-            return Action::Redraw;
+        // The pointer moving anywhere updates which panel shows its controls (none once it
+        // left the body).
+        let hover = if mouse.kind == MouseEventKind::Move {
+            self.route_body(event)
+                .is_some_and(|routed| routed.outcome != EventOutcome::Ignored)
+        } else {
+            false
+        };
+        match self.route_mouse(event, *mouse, host) {
+            Action::None if hover => Action::Redraw,
+            action => action,
         }
-        action
     }
 
     fn route_mouse(
         &mut self,
         event: &Event,
         mouse: bmux_tui::event::MouseEvent,
-        title: Option<(PanelId, TitleTarget)>,
         host: &UiContext,
     ) -> Action {
         if self.modal.is_some() {
@@ -4139,10 +4149,6 @@ impl ReviewSurface {
             .is_some_and(|area| area.contains(mouse.position));
         if pressed {
             self.focus_at(mouse.position);
-            if let Some((id, hit)) = title {
-                self.panel_title_press(id, hit);
-                return Action::Redraw;
-            }
             if in_files && self.legend_click(mouse.position) {
                 return Action::Redraw;
             }
@@ -4250,8 +4256,6 @@ impl ReviewSurface {
         let snapshot = |review: &Review| PanelSnapshot {
             tree: review.tree.borrow().clone(),
             thread: review.threads_state.borrow().selected_visible(),
-            root: self.panels.root.borrow().sizes().to_vec(),
-            column: self.panels.column.borrow().sizes().to_vec(),
         };
         let before = snapshot(review);
         let extras = self.extras();
@@ -4306,12 +4310,7 @@ impl ReviewSurface {
                 annotate::jump_to_annotation(review, &key);
             }
         }
-        if (&after.root, &after.column) != (&before.root, &before.column) {
-            changed = true;
-            if self.panels.note_resize() {
-                self.persist_panels();
-            }
-        }
+        changed |= self.layout_changes();
         changed
     }
 
@@ -4338,76 +4337,40 @@ impl ReviewSurface {
         true
     }
 
-    /// What `position` is on in a body panel's title row, hit tested on the chrome as it is
-    /// painted, at the pane's laid-out area.
-    fn panel_title_target(
-        &self,
-        position: bmux_tui::geometry::Point,
-    ) -> Option<(PanelId, TitleTarget)> {
-        let review = self.review.as_ref()?;
-        BODY_PANELS.into_iter().find_map(|id| {
-            let area = self.body_area(pane_id(id))?;
-            let (chrome, controls) = self.pane_chrome(id, review);
-            controls
-                .target(&chrome, area, position)
-                .map(|hit| (id, hit))
-        })
-    }
-
-    /// The body panel under the pointer and the window control under it, if any.
-    fn title_hover(&self) -> Option<(PanelId, Option<crate::panel_controls::Control>)> {
-        let id = self.hovered_panel()?;
-        let review = self.review.as_ref()?;
-        let area = self.body_area(pane_id(id))?;
-        let (chrome, controls) = self.pane_chrome(id, review);
-        let control = match controls.target(&chrome, area, self.pointer?) {
-            Some(TitleTarget::Control(control)) => Some(control),
-            _ => None,
-        };
-        Some((id, control))
-    }
-
-    /// The body panel under the pointer.
-    fn hovered_panel(&self) -> Option<PanelId> {
-        let pointer = self.pointer?;
-        BODY_PANELS.into_iter().find(|id| {
-            self.body_area(pane_id(*id))
-                .is_some_and(|area| area.contains(pointer))
-        })
-    }
-
-    /// Run a press on panel `id`'s title row: a control runs on its panel, and a press
-    /// elsewhere on the row focuses the panel (a second press soon after toggles maximize).
-    fn panel_title_press(&mut self, id: PanelId, hit: TitleTarget) {
-        self.focus_panel(id);
-        match hit {
-            TitleTarget::Control(control) => {
-                self.title_clicks.reset();
-                self.panel_command(id, control.command(), None);
-            }
-            TitleTarget::Title | TitleTarget::Action(_) => {
-                if self.title_clicks.press(id) {
-                    self.panel_command(id, Command::Maximize, None);
-                }
+    /// Follow what the body's panel layout did with pointer input: its controls minimized,
+    /// maximized or closed a panel, or a divider moved. Returns whether anything changed.
+    fn layout_changes(&mut self) -> bool {
+        let changes = self.panels.take_changes();
+        for id in &changes.closed {
+            if self.focused_panel() == *id {
+                self.focus = Focus::Review;
             }
         }
+        if let Some(refusal) = changes.refusal {
+            self.panel_refused(refusal);
+        }
+        if changes.persist {
+            self.persist_panels();
+        }
+        changes.changed
     }
 
-    /// Give keyboard focus to panel `id` (a focus inside it, such as the file filter, stays).
-    fn focus_panel(&mut self, id: PanelId) {
-        if self.focused_panel() == id {
-            return;
-        }
-        self.focus = match id {
-            PanelId::Files => Focus::Files,
-            PanelId::Threads => Focus::Threads,
-            PanelId::Guide => Focus::Guide,
-            PanelId::Review | PanelId::Side => Focus::Review,
-            PanelId::Assistant => {
-                self.panels.request_assistant_focus();
-                return;
+    /// Say why a panel command did nothing.
+    fn panel_refused(&mut self, refusal: PanelRefusal) {
+        match refusal {
+            PanelRefusal::Hidden | PanelRefusal::Unknown => {
+                self.set_status("the panel is not shown", StatusSeverity::Info);
             }
-        };
+            PanelRefusal::KeepOneExpanded => self.set_status(
+                crate::panel_controls::REVIEW_MINIMIZE_REFUSED,
+                StatusSeverity::Info,
+            ),
+            PanelRefusal::NotClosable => self.set_status(
+                crate::panel_controls::REVIEW_CLOSE_REFUSED,
+                StatusSeverity::Info,
+            ),
+            _ => {}
+        }
     }
 
     /// How body panel `kind` is shown, or `None` while it is not (or `kind` is not a body
@@ -4421,8 +4384,7 @@ impl ReviewSurface {
             PanelKind::Guide => PanelId::Guide,
             PanelKind::Assistant => return None,
         };
-        let shown = self.body_area(pane_id(id)).is_some();
-        shown.then(|| self.panels.shape(id))
+        self.panels.shown(id).then(|| self.panels.shape(id))
     }
 
     /// The panel that has keyboard focus.
@@ -4442,53 +4404,19 @@ impl ReviewSurface {
         command: Command,
         count: Option<u32>,
     ) -> Action {
-        use bmux_tui_components::panel_window::{WindowCommandOutcome, WindowRefusal};
+        use super::panels::CommandOutcome;
         let (outcome, persist) = self.panels.command(id, command, count);
         match outcome {
-            WindowCommandOutcome::CloseRequested if self.focused_panel() == id => {
+            CommandOutcome::Closed if self.focused_panel() == id => {
                 self.focus = Focus::Review;
             }
-            WindowCommandOutcome::Refused(WindowRefusal::NotShown) => {
-                self.set_status("the panel is not shown", StatusSeverity::Info);
-            }
-            WindowCommandOutcome::Refused(WindowRefusal::KeepExpanded) => self.set_status(
-                crate::panel_controls::REVIEW_MINIMIZE_REFUSED,
-                StatusSeverity::Info,
-            ),
-            WindowCommandOutcome::Refused(WindowRefusal::NotClosable) => self.set_status(
-                crate::panel_controls::REVIEW_CLOSE_REFUSED,
-                StatusSeverity::Info,
-            ),
+            CommandOutcome::Refused(refusal) => self.panel_refused(refusal),
             _ => {}
         }
         if persist {
             self.persist_panels();
         }
         Action::Redraw
-    }
-
-    /// The controls of panel `id` as it is shown: on the focused panel and the panel under
-    /// the pointer.
-    fn controls(&self, id: PanelId) -> bmux_tui_components::panel_chrome::WindowControls {
-        crate::panel_controls::controls(panel_kind(id), self.panels.shape(id), &self.theme)
-            .shown(self.focused_panel() == id || self.hovered_panel() == Some(id))
-    }
-
-    /// The chrome of panel `id` as painted, with its controls.
-    fn pane_chrome(
-        &self,
-        id: PanelId,
-        review: &Review,
-    ) -> (
-        Pane<'static>,
-        bmux_tui_components::panel_chrome::WindowControls,
-    ) {
-        match id {
-            PanelId::Files => self.files_pane_chrome(review),
-            PanelId::Threads => self.threads_pane_chrome(review),
-            PanelId::Guide => self.guide_pane_chrome(),
-            PanelId::Review | PanelId::Side | PanelId::Assistant => self.review_pane_chrome(review),
-        }
     }
 
     // ----------------------------------------------------------------------------------------
@@ -5065,6 +4993,7 @@ impl ReviewSurface {
         if self.panels.take_converted() {
             self.persist_panels();
         }
+        self.panels.focus(self.focused_panel());
         self.keep_focus_shown(plan);
         // Apply rebuilt file headers to the tree.
         if let Some(review) = &mut self.review {
@@ -5186,7 +5115,6 @@ impl ReviewSurface {
             .is_some_and(|maximized| maximized != focused && maximized != PanelId::Assistant)
         {
             self.panels.restore_maximized();
-            self.title_clicks.reset();
         }
     }
 
@@ -5335,23 +5263,8 @@ impl ReviewSurface {
         }
     }
 
-    const fn pane_styles(&self) -> PaneStyles {
-        PaneStyles {
-            background: None,
-            border: self.theme.border,
-            focused_border: self.theme.border_focused,
-            title: self.theme.pane_title,
-            focused_title: self.theme.pane_title_focused,
-        }
-    }
-
-    fn files_pane_chrome(
-        &self,
-        review: &Review,
-    ) -> (
-        Pane<'static>,
-        bmux_tui_components::panel_chrome::WindowControls,
-    ) {
+    /// The file panel's title and status: its file count (matches of the filter, of them).
+    fn files_titles(&self, review: &Review) -> (Line, Line) {
         let files = &review.files;
         let count = if files.filter().is_empty() {
             files.file_count().to_string()
@@ -5359,115 +5272,35 @@ impl ReviewSurface {
             format!("{}/{}", files.matches(), files.file_count())
         };
         let focused = matches!(self.focus, Focus::Files | Focus::Filter);
-        self.chrome(PanelId::Files, "Files", &count, focused)
+        (
+            self.theme.pane_title("Files", focused),
+            self.theme.pane_status(&count),
+        )
     }
 
-    fn review_pane_chrome(
-        &self,
-        review: &Review,
-    ) -> (
-        Pane<'static>,
-        bmux_tui_components::panel_chrome::WindowControls,
-    ) {
+    /// The review document's title and status: its file count.
+    fn review_titles(&self, review: &Review) -> (Line, Line) {
         let files = review.files.file_count();
         let status = format!("{files} file{}", if files == 1 { "" } else { "s" });
-        self.chrome(
-            PanelId::Review,
-            "Review",
-            &status,
-            matches!(self.focus, Focus::Review | Focus::Composer | Focus::Search),
+        let focused = matches!(self.focus, Focus::Review | Focus::Composer | Focus::Search);
+        (
+            self.theme.pane_title("Review", focused),
+            self.theme.pane_status(&status),
         )
     }
 
-    fn threads_pane_chrome(
-        &self,
-        review: &Review,
-    ) -> (
-        Pane<'static>,
-        bmux_tui_components::panel_chrome::WindowControls,
-    ) {
+    /// The threads panel's title and status: its thread count.
+    fn threads_titles(&self, review: &Review) -> (Line, Line) {
         let count = review.threads.borrow().keys.len();
-        self.chrome(
-            PanelId::Threads,
-            "Threads",
-            &count.to_string(),
-            self.focus == Focus::Threads,
+        (
+            self.theme
+                .pane_title("Threads", self.focus == Focus::Threads),
+            self.theme.pane_status(&count.to_string()),
         )
     }
 
-    fn guide_pane_chrome(
-        &self,
-    ) -> (
-        Pane<'static>,
-        bmux_tui_components::panel_chrome::WindowControls,
-    ) {
-        let (title, status) = self.guide_titles();
-        self.chrome(PanelId::Guide, &title, &status, self.focus == Focus::Guide)
-    }
-
-    /// A panel's chrome: its title, its status on the right, and the panel controls (with the
-    /// control under the pointer hovered), with those controls.
-    fn chrome(
-        &self,
-        id: PanelId,
-        title: &str,
-        status: &str,
-        focused: bool,
-    ) -> (
-        Pane<'static>,
-        bmux_tui_components::panel_chrome::WindowControls,
-    ) {
-        let theme = &self.theme;
-        let pane = Pane::new()
-            .title(theme.pane_title(title, focused))
-            .right_title(theme.pane_status(status))
-            .styles(self.pane_styles())
-            .chrome(theme.component.chrome);
-        let controls = self.controls(id);
-        let hovered = self
-            .pointer
-            .filter(|_| self.hovered_panel() == Some(id))
-            .zip(self.body_area(pane_id(id)))
-            .and_then(|(pointer, area)| {
-                match controls.target(&controls.apply(pane.clone()), area, pointer)? {
-                    TitleTarget::Control(control) => Some(control),
-                    TitleTarget::Action(_) | TitleTarget::Title => None,
-                }
-            });
-        let controls = controls.hovered(hovered);
-        (controls.apply(pane), controls)
-    }
-
-    /// A panel's pane: `content`, or while the panel is minimized, its strip (side by side)
-    /// or nothing (its title row only).
-    fn panel_pane<'a>(
-        &'a self,
-        id: PanelId,
-        chrome: Pane<'a>,
-        state: &'a Cell<PaneState>,
-        content: impl Component + 'a,
-    ) -> PaneComponent<'a, 'a> {
-        let focused = self.focused_panel() == id;
-        match crate::panel_controls::minimized(panel_kind(id), self.panels.shape(id), &self.theme) {
-            Some(minimized) => Self::pane(pane_id(id), chrome, focused, state, minimized),
-            None => Self::pane(pane_id(id), chrome, focused, state, content),
-        }
-    }
-
-    fn pane<'a>(
-        id: &'static str,
-        chrome: Pane<'a>,
-        focused: bool,
-        state: &'a Cell<PaneState>,
-        child: impl Component + 'a,
-    ) -> PaneComponent<'a, 'a> {
-        let mut current = state.get();
-        current.interaction.focused = focused;
-        state.set(current);
-        PaneComponent::new(id, chrome, state, child)
-    }
-
-    /// The body component: panels and their contents, with `list` as the document.
+    /// The body component: the panel layout with each panel's content, `list` as the
+    /// document (the review alone, without pane chrome, while the body is too small for it).
     fn body<'a>(&'a self, review: &'a Review, list: ListSlot<'a>) -> Element<'a> {
         let theme = &self.theme;
         // The context peek shows cited code outside the review in the document's place.
@@ -5481,81 +5314,64 @@ impl ReviewSurface {
         if !plan.bordered {
             return list;
         }
-        let review_pane = self.panel_pane(
+        let (title, status) = self.review_titles(review);
+        let mut document = Some(PanelContent::new(title, list).right_title(status));
+        let mut component =
+            PanelLayoutComponent::new(super::panels::LAYOUT_ID, &self.panels.layout)
+                .features(
+                    PanelFeatures::all()
+                        .reorder(false)
+                        .dock(false)
+                        .stack(false)
+                        // Focus follows the review's own focus (set before each frame).
+                        .click_to_focus(false),
+                )
+                .chrome(crate::panel_controls::chrome(theme))
+                // The review's keymap runs the panel commands.
+                .keymap(PanelKeymap::empty());
+        for id in [
+            PanelId::Files,
             PanelId::Review,
-            self.review_pane_chrome(review).0,
-            &self.review_pane,
-            list,
-        );
-        // A maximized panel is the only one laid out: each group along its way lays out only
-        // its branch.
-        let mut review_pane = Some(review_pane);
-        let mut root = PanelGroupComponent::new(
-            ROOT_ID,
-            super::panels::group(PanelGroupAxis::Horizontal, theme.panels),
-            &self.panels.root,
-        );
-        for member in self.panels.root_members() {
-            match member {
-                PanelId::Files => root = root.child(self.files_pane(review)),
-                PanelId::Review => {
-                    let Some(pane) = review_pane.take() else {
-                        continue;
-                    };
-                    root = if self.panels.column_members().len() > 1 {
-                        let mut column = PanelGroupComponent::new(
-                            COLUMN_ID,
-                            super::panels::group(PanelGroupAxis::Vertical, theme.panels),
-                            &self.panels.column,
-                        )
-                        .child(pane);
-                        for member in &self.panels.column_members()[1..] {
-                            column = match member {
-                                PanelId::Threads => column.child(self.threads_pane(review)),
-                                PanelId::Guide => column.child(self.guide_pane(plan.guide)),
-                                PanelId::Assistant => column.child(self.assistant_slot_pane()),
-                                PanelId::Files | PanelId::Review | PanelId::Side => column,
-                            };
-                        }
-                        root.child(column)
-                    } else {
-                        root.child(pane)
-                    };
-                }
-                PanelId::Threads => root = root.child(self.threads_pane(review)),
-                PanelId::Guide => root = root.child(self.guide_pane(plan.guide)),
-                PanelId::Assistant => root = root.child(self.assistant_slot_pane()),
-                PanelId::Side => {
-                    let side = PanelGroupComponent::new(
-                        SIDE_ID,
-                        super::panels::group(PanelGroupAxis::Vertical, theme.panels),
-                        &self.panels.side,
-                    )
-                    .child(self.guide_pane(plan.guide))
-                    .child(self.threads_pane(review));
-                    root = root.child(side);
-                }
-            }
+            PanelId::Guide,
+            PanelId::Threads,
+            PanelId::Assistant,
+        ] {
+            let Some(slot) = self.panels.slot(id) else {
+                continue;
+            };
+            let content = match id {
+                PanelId::Files => self.files_content(review),
+                PanelId::Review => match document.take() {
+                    Some(document) => document,
+                    None => continue,
+                },
+                PanelId::Guide => self.guide_content(plan.guide),
+                PanelId::Threads => self.threads_content(review),
+                // The place kept for the app's assistant: the canvas, which the app paints the
+                // assistant over.
+                PanelId::Assistant | PanelId::Side => PanelContent::bare(
+                    Fill::new(self.theme.canvas, Column::new()).id(ASSISTANT_SLOT_ID),
+                ),
+            };
+            component = component.panel(slot, content);
         }
-        Element::new(root)
+        Element::new(component)
     }
 
-    /// The place kept for the app's assistant: the canvas, which the app paints the assistant
-    /// over.
-    fn assistant_slot_pane(&self) -> Fill<'static> {
-        Fill::new(self.theme.canvas, Column::new()).id(ASSISTANT_SLOT_ID)
-    }
-
-    fn guide_pane(&self, placement: super::panels::SidePlacement) -> PaneComponent<'_, '_> {
+    fn guide_content(&self, placement: super::panels::SidePlacement) -> PanelContent<'_> {
         let theme = &self.theme;
-        let chrome = self.guide_pane_chrome().0;
+        let (title, status) = self.guide_titles();
+        let (title, status) = (
+            theme.pane_title(&title, self.focus == Focus::Guide),
+            theme.pane_status(&status),
+        );
         if self.guide.state.active.is_none() {
             let empty = EmptyStateComponent::new("review.guide.empty", "No guide for this review")
                 .icon(theme.icons.guide_marker)
                 .body(&self.guide.empty)
                 .policy(EmptyStatePolicy::centered())
                 .styles(theme.component.empty_state_styles());
-            return self.panel_pane(PanelId::Guide, chrome, &self.guide.pane, empty);
+            return PanelContent::new(title, empty).right_title(status);
         }
         let view = crate::guide::GuidePanelView::new(
             guide::GUIDE_VIEW_ID,
@@ -5574,10 +5390,10 @@ impl ReviewSurface {
             dark: crate::guide::panel::theme_is_dark(theme),
             anchored: &self.guide.anchored,
         });
-        self.panel_pane(PanelId::Guide, chrome, &self.guide.pane, view)
+        PanelContent::new(title, view).right_title(status)
     }
 
-    fn files_pane<'a>(&'a self, review: &'a Review) -> PaneComponent<'a, 'a> {
+    fn files_content<'a>(&'a self, review: &'a Review) -> PanelContent<'a> {
         let theme = &self.theme;
         let tree = review
             .tree_component()
@@ -5633,19 +5449,16 @@ impl ReviewSurface {
             );
         }
         let content = content.flex(Flex::new(1, viewport));
-        self.panel_pane(
-            PanelId::Files,
-            self.files_pane_chrome(review).0,
-            &self.files_pane,
-            content,
-        )
-        .border_scrollbar(TREE_VIEWPORT_ID, &self.tree_scroll)
+        let (title, status) = self.files_titles(review);
+        PanelContent::new(title, content)
+            .right_title(status)
+            .border_scrollbar(TREE_VIEWPORT_ID, &self.tree_scroll)
     }
 
-    fn threads_pane<'a>(&'a self, review: &'a Review) -> PaneComponent<'a, 'a> {
+    fn threads_content<'a>(&'a self, review: &'a Review) -> PanelContent<'a> {
         let theme = &self.theme;
         let count = review.threads.borrow().keys.len();
-        let chrome = self.threads_pane_chrome(review).0;
+        let (title, status) = self.threads_titles(review);
         let focused = self.focus == Focus::Threads;
         if count == 0 {
             let empty = EmptyStateComponent::new("review.threads.empty", "No threads yet")
@@ -5653,7 +5466,7 @@ impl ReviewSurface {
                 .body(&self.threads_empty)
                 .policy(EmptyStatePolicy::centered())
                 .styles(theme.component.empty_state_styles());
-            return self.panel_pane(PanelId::Threads, chrome, &self.threads_pane, empty);
+            return PanelContent::new(title, empty).right_title(status);
         }
         let list = ThreadsList(
             review,
@@ -5664,26 +5477,7 @@ impl ReviewSurface {
             },
             theme.tree_selection_bar(),
         );
-        self.panel_pane(PanelId::Threads, chrome, &self.threads_pane, list)
-    }
-}
-
-/// The body panels with window controls on their title rows.
-const BODY_PANELS: [PanelId; 4] = [
-    PanelId::Files,
-    PanelId::Review,
-    PanelId::Threads,
-    PanelId::Guide,
-];
-
-/// Layout id of panel `id`'s pane.
-const fn pane_id(id: PanelId) -> &'static str {
-    match id {
-        PanelId::Files => FILES_PANE_ID,
-        PanelId::Threads => THREADS_PANE_ID,
-        PanelId::Guide => GUIDE_PANE_ID,
-        PanelId::Review | PanelId::Side => REVIEW_PANE_ID,
-        PanelId::Assistant => ASSISTANT_SLOT_ID,
+        PanelContent::new(title, list).right_title(status)
     }
 }
 

@@ -6,6 +6,7 @@
 use super::assistant::{Setup, setup};
 use crate::assistant::panel::PANEL_ID;
 use crate::panel_controls::{Control, DOUBLE_CLICK, PanelKind, Shape};
+use crate::panels::Slot;
 use crate::surface::{FILES_PANE_ID, GUIDE_PANE_ID, REVIEW_PANE_ID, THREADS_PANE_ID};
 use crate::testing::harness::Screen;
 use bmux_tui::event::MouseEventKind;
@@ -16,7 +17,39 @@ const WIDTH: u16 = 200;
 type Step = fn(&mut Setup);
 const HEIGHT: u16 = 50;
 
-/// The pane id of `kind` (its control hit regions are `<pane id>.action.<control>`).
+/// The pane ids `kind` can have, one per place it can take (its control hit regions are
+/// `<pane id>.action.<control>`).
+fn pane_ids(kind: PanelKind) -> Vec<String> {
+    if kind == PanelKind::Assistant {
+        return vec![PANEL_ID.to_owned()];
+    }
+    Slot::ALL
+        .into_iter()
+        .filter(|slot| panel_kind(slot.panel()) == Some(kind))
+        .map(Slot::pane_id)
+        .collect()
+}
+
+const fn panel_kind(id: crate::panels::PanelId) -> Option<PanelKind> {
+    use crate::panels::PanelId;
+    match id {
+        PanelId::Files => Some(PanelKind::Files),
+        PanelId::Review => Some(PanelKind::Review),
+        PanelId::Threads => Some(PanelKind::Threads),
+        PanelId::Guide => Some(PanelKind::Guide),
+        PanelId::Side | PanelId::Assistant => None,
+    }
+}
+
+/// The rest of hit id `id` after `kind`'s pane id and a dot, if it is one of `kind`'s.
+fn of_pane(id: &str, kind: PanelKind) -> Option<&str> {
+    pane_ids(kind).iter().find_map(|pane| {
+        id.strip_prefix(pane.as_str())
+            .and_then(|rest| rest.strip_prefix('.'))
+    })
+}
+
+/// The pane id name of `kind` the review knows it by.
 const fn pane_id(kind: PanelKind) -> &'static str {
     match kind {
         PanelKind::Files => FILES_PANE_ID,
@@ -109,11 +142,13 @@ fn area(setup: &Setup, kind: PanelKind) -> Option<Rect> {
 
 /// The hit region of `kind`'s `control`, as painted.
 fn control(screen: &Screen, kind: PanelKind, control: Control) -> Option<Rect> {
-    let id = format!("{}.action.{}", pane_id(kind), control.id());
     screen
         .hits()
         .iter()
-        .find(|hit| hit.id.as_str() == id)
+        .find(|hit| {
+            of_pane(hit.id.as_str(), kind).and_then(|rest| rest.strip_prefix("action."))
+                == Some(control.id())
+        })
         .map(|hit| hit.area)
 }
 
@@ -171,8 +206,8 @@ fn assert_controls_agree(screen: &Screen, setup: &Setup, context: &str) {
         assert_eq!(frame.intersection(hit.area), hit.area, "{context}: {hit:?}");
         let id = hit.id.as_str();
         for kind in PanelKind::ALL {
-            let Some(which) = id
-                .strip_prefix(&format!("{}.action.", pane_id(kind)))
+            let Some(which) = of_pane(id, kind)
+                .and_then(|rest| rest.strip_prefix("action."))
                 .and_then(Control::from_id)
             else {
                 continue;
@@ -203,7 +238,8 @@ fn every_panel_minimizes_and_restores_by_click_and_by_key() {
     let mut setup = all_open(WIDTH, HEIGHT);
     for kind in PanelKind::ALL {
         let screen = click_control(&mut setup, kind, Control::Minimize);
-        let minimized = shape(&setup, kind).expect("still shown");
+        let minimized = shape(&setup, kind)
+            .unwrap_or_else(|| panic!("{kind:?} still shown\n{}", screen.text()));
         assert!(
             minimized.minimized(),
             "{kind:?} {minimized:?}\n{}",
@@ -249,12 +285,11 @@ fn every_panel_maximizes_by_click_key_and_double_click_and_restores() {
         for other in PanelKind::ALL.into_iter().filter(|other| {
             *other != kind && (kind == PanelKind::Assistant || *other != PanelKind::Assistant)
         }) {
-            let prefix = format!("{}.", pane_id(other));
             assert!(
                 !screen
                     .hits()
                     .iter()
-                    .any(|hit| hit.id.as_str().starts_with(&prefix)),
+                    .any(|hit| of_pane(hit.id.as_str(), other).is_some()),
                 "{context}: {other:?} left regions\n{}",
                 screen.text()
             );
@@ -489,14 +524,12 @@ fn control_regions_agree_with_painting_at_tiny_and_resized_sizes() {
 
 /// The window controls of `kind` painted on `screen`.
 fn painted(screen: &Screen, kind: PanelKind) -> Vec<Control> {
-    let prefix = format!("{}.action.", pane_id(kind));
     screen
         .hits()
         .iter()
         .filter_map(|hit| {
-            hit.id
-                .as_str()
-                .strip_prefix(&prefix)
+            of_pane(hit.id.as_str(), kind)
+                .and_then(|rest| rest.strip_prefix("action."))
                 .and_then(Control::from_id)
         })
         .collect()

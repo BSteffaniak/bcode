@@ -328,7 +328,11 @@ impl ReviewedRevision {
 }
 
 /// Current schema version of [`ReviewPresentationState`].
-pub const REVIEW_PRESENTATION_SCHEMA_VERSION: u16 = 1;
+///
+/// Version 2 keeps the review body's panel sizes and minimized panels as a panel layout
+/// snapshot ([`ReviewPanelState::layout`]); version 1 kept shares per place and minimized
+/// flags, which are still read.
+pub const REVIEW_PRESENTATION_SCHEMA_VERSION: u16 = 2;
 
 /// Diff layout mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -434,10 +438,13 @@ pub const PANEL_SHARE_SCALE: u16 = 10_000;
 /// Panel visibility and sizes.
 ///
 /// Sizes chosen by resizing are shares of the review body (parts of [`PANEL_SHARE_SCALE`]), so
-/// panels keep their proportions when the terminal is resized. State saved before sizes were
-/// proportional carries cell counts instead (`file_panel_width`, `threads_panel_size`); the
-/// review converts them to shares at the body size it first lays them out at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// panels keep their proportions when the terminal is resized. Since schema version 2 they and
+/// the minimized panels are kept in [`Self::layout`], a snapshot of the review body's panel
+/// layout; the per-place `*_share` fields and `*_minimized` flags are schema 1's, read when
+/// there is no snapshot. State saved before sizes were proportional carries cell counts instead
+/// (`file_panel_width`, `threads_panel_size`); the review converts them to shares at the body
+/// size it first lays them out at.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ReviewPanelState {
     /// Whether the file panel is visible.
     #[serde(default)]
@@ -494,6 +501,11 @@ pub struct ReviewPanelState {
     /// [`PANEL_SHARE_SCALE`]), when its size is kept per review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_bottom_share: Option<u16>,
+    /// The review body's panel layout (schema 2): every place a panel can take with its size
+    /// (a share of the body once the user sized it), and the minimized panels. Its shape is the
+    /// review UI's; other readers keep it as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<serde_json::Value>,
 }
 
 /// Revealed context of one file.

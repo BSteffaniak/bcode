@@ -2,9 +2,9 @@
 //! review document, the threads panel, the guide panel and the review assistant.
 //!
 //! The controls themselves are BMUX `panel_chrome`: the title-row minimize, maximize and close
-//! controls with their narrow-width drop order, and the minimized row and strip. Double clicks
-//! on a title row and the window commands are still BMUX `panel_window`'s. This module chooses
-//! what is the review app's own:
+//! controls with their narrow-width drop order, and the minimized row and strip; the review
+//! body's panels are a BMUX `panel_layout`, whose component runs them. This module chooses what
+//! is the review app's own:
 //!
 //! * **Panels.** [`PanelKind`] names the panels and says which close: every panel but the
 //!   review document, which is what the review is (its close key is refused, and it minimizes
@@ -31,7 +31,74 @@ pub use bmux_tui_components::panel_chrome::{
     DOUBLE_CLICK, PanelShape as Shape, TitleTarget, WindowControl as Control,
 };
 use bmux_tui_components::panel_chrome::{WindowControls, WindowGlyphs, minimized_content};
-pub use bmux_tui_components::panel_window::{TitleClicks, WindowCommand as Command};
+use bmux_tui_components::panel_layout::PanelChrome;
+
+/// A window command on one panel: from a control, a key or the palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Maximize, or restore a maximized panel.
+    Maximize,
+    /// Minimize, or restore a minimized panel.
+    Minimize,
+    /// Close the panel.
+    Close,
+    /// Move the panel's edge to make it bigger.
+    Grow,
+    /// Move the panel's edge to make it smaller.
+    Shrink,
+    /// Give the panel its default size again.
+    ResetSize,
+}
+
+impl Command {
+    /// The command a title-row control runs.
+    #[must_use]
+    pub const fn of(control: Control) -> Self {
+        match control {
+            Control::Minimize => Self::Minimize,
+            Control::Maximize => Self::Maximize,
+            Control::Close => Self::Close,
+        }
+    }
+
+    /// Signed cells a grow or shrink moves the panel's edge: `step` cells `count` times (once
+    /// without a count); zero for the other commands.
+    #[must_use]
+    pub fn delta(self, count: Option<u32>, step: i32) -> i32 {
+        let step = step.saturating_mul(i32::try_from(count.unwrap_or(1)).unwrap_or(i32::MAX));
+        match self {
+            Self::Grow => step,
+            Self::Shrink => step.saturating_neg(),
+            Self::Maximize | Self::Minimize | Self::Close | Self::ResetSize => 0,
+        }
+    }
+}
+
+/// How the review body's panel layout draws its panes in `theme`: the panes' borders and
+/// titles, the controls of [`controls`], dividers lit while hovered or dragged.
+#[must_use]
+pub fn chrome(theme: &ReviewTheme) -> PanelChrome {
+    PanelChrome {
+        pane: bmux_tui_components::pane::PaneStyles {
+            background: None,
+            border: theme.border,
+            focused_border: theme.border_focused,
+            title: theme.pane_title,
+            focused_title: theme.pane_title_focused,
+        },
+        glyphs: glyphs(theme),
+        control: theme.muted,
+        control_hover: theme.accent,
+        close_hover: theme.error,
+        divider: theme.panels.divider,
+        divider_hover: theme.panels.hovered_divider,
+        divider_active: theme.panels.active_divider,
+        minimized_name: theme.muted,
+        min_title_width: MIN_TITLE_CELLS,
+        borders: theme.component.chrome,
+        ..PanelChrome::default()
+    }
+}
 
 /// Cells of a panel's title the title-row controls leave it at least (the whole title when it
 /// is shorter).

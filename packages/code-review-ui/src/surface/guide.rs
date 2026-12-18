@@ -34,7 +34,6 @@ use bcode_code_review_models::{
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::geometry::Rect;
 use bmux_tui::text::{Line, Span};
-use bmux_tui_components::pane::PaneState;
 use bmux_tui_components::status_bar::StatusSeverity;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -76,8 +75,6 @@ pub(super) struct GuideUi {
     pub(super) empty: Vec<Line>,
     /// Folded sections, by id.
     pub(super) folded: BTreeSet<String>,
-    /// The panel's pane.
-    pub(super) pane: Cell<PaneState>,
     /// Rows the current section is scrolled by.
     pub(super) scroll: Cell<u16>,
     /// Clicks the panel collected.
@@ -164,7 +161,6 @@ impl GuideUi {
             model_stamp: None,
             empty: Vec::new(),
             folded: BTreeSet::new(),
-            pane: Cell::new(PaneState::new(Rect::default())),
             scroll: Cell::new(0),
             clicks: RefCell::new(Vec::new()),
             split: RefCell::new(crate::guide::panel::split_state()),

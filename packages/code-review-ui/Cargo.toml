@@ -53,7 +53,7 @@ bmux_tui_components = { workspace = true, features = [
     "pane",
     "panel-chrome",
     "panel-group",
-    "panel-window",
+    "panel-layout",
     "picker-frame",
     "progress-bar",
     "scroll-view",

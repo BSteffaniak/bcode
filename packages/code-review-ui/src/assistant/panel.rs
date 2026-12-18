@@ -6,7 +6,7 @@
 //!   keeps [`SCREEN_MIN_WIDTH`]), docked at the bottom from [`BOTTOM_DOCK_HEIGHT`] rows (the
 //!   screen keeps [`SCREEN_MIN_HEIGHT`]), and otherwise zoomed over the whole area while it is
 //!   focused (hidden but open while it is not). Docked, the screen and the panel are a BMUX
-//!   panel group ([`crate::panels::dock_group`]): the panel's inner edge is the divider, styled
+//!   panel group ([`dock_group`]): the panel's inner edge is the divider, styled
 //!   and dragged like the review's, and a dragged size is kept as a share of the area, so the
 //!   panel keeps its proportion when the terminal is resized. The panel grows until the screen
 //!   keeps its minimum, and the minimums still win when the area shrinks. While the panel is
@@ -51,7 +51,7 @@ use super::{ASSISTANT_SCOPE, HISTORY_SCOPE, Place, PlaceKey, Screen};
 use crate::agent::{AgentPhase, AgentStreams, FeedKeys};
 use crate::context::UiContext;
 use crate::host::{ContextBlock, TurnRequest};
-use crate::panels::{cells_of, dock_group, share_of};
+use crate::panels::{cells_of, share_of};
 use crate::rows::{ActionCells, AgentAction, Folds, ItemAction};
 use crate::services::ReviewServices;
 use crate::theme::ReviewTheme;
@@ -491,7 +491,7 @@ pub struct Assistant {
     /// The `✕` painted on a history row: its row, column and session.
     history_delete: Cell<Option<(usize, u16)>>,
     /// Double clicks on the title row (they toggle maximize).
-    title_clicks: crate::panel_controls::TitleClicks<()>,
+    title_clicks: bmux_text_edit::pointer::ClickTracker,
     /// Whether the panel is maximized or minimized.
     zoom: Zoom,
     /// The theme of the last frame (overlays are built with it).
@@ -582,7 +582,7 @@ impl Assistant {
             hover: None,
             pointer: None,
             history_delete: Cell::new(None),
-            title_clicks: crate::panel_controls::TitleClicks::default(),
+            title_clicks: bmux_text_edit::pointer::ClickTracker::new(),
             zoom: Zoom::Docked,
             theme: Cell::new(ReviewTheme::derive(
                 None,
@@ -2909,7 +2909,7 @@ impl Assistant {
         {
             if let Some(control) = crate::panel_controls::Control::from_id(id) {
                 self.title_clicks.reset();
-                return Some(self.panel_command(control.command(), None));
+                return Some(self.panel_command(crate::panel_controls::Command::of(control), None));
             }
             return Some(match id.as_str() {
                 "new" => {
@@ -2945,8 +2945,18 @@ impl Assistant {
         if !painted.title.is_some_and(|title| title.contains(position)) {
             return false;
         }
-        let double = self.title_clicks.press(());
+        // Two presses anywhere on the title row within a double click's time.
+        let policy = bmux_text_edit::pointer::ClickPolicy {
+            window: crate::panel_controls::DOUBLE_CLICK,
+            distance: u16::MAX,
+            ..bmux_text_edit::pointer::ClickPolicy::with_max_count(2)
+        };
+        let double =
+            self.title_clicks
+                .register(position.x, position.y, std::time::Instant::now(), &policy)
+                >= 2;
         if double {
+            self.title_clicks.reset();
             self.panel_command(crate::panel_controls::Command::Maximize, None);
         }
         double
@@ -5392,4 +5402,26 @@ struct Guided {
 struct PointerOver {
     /// The window control under it, as last painted.
     control: Option<crate::panel_controls::Control>,
+}
+
+/// The group of the app's screen and the docked panel after it (to the right or below): the
+/// handle covers the panel's own edge border, the screen having no border of its own there.
+/// Live resizing keeps the panel flexible, so a dragged size is kept as a proportion.
+const fn dock_group(
+    axis: PanelGroupAxis,
+    styles: PanelGroupStyles,
+) -> bmux_tui_components::panel_group::PanelGroup {
+    use bmux_tui_components::panel_group::{
+        PanelDividerMode, PanelGroup, PanelGroupPolicy, PanelGroupResizePolicy,
+    };
+    PanelGroup::new(axis)
+        .policy(PanelGroupPolicy {
+            resize: PanelGroupResizePolicy::live().preserving_flex(true),
+            ..PanelGroupPolicy::resize_only()
+        })
+        .divider_mode(PanelDividerMode::Overlay {
+            before: 0,
+            after: 1,
+        })
+        .styles(styles)
 }

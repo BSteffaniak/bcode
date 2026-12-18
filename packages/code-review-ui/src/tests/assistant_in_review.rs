@@ -187,7 +187,11 @@ fn dragging_its_edge_sizes_the_assistant_for_the_app_by_default() {
     assert_eq!(after.right(), 200);
     // The app keeps it: the review saves no size for it, and home docks it as wide.
     let state = setup.app().review().expect("review").presentation();
-    assert_eq!(state.panels.assistant_right_share, None);
+    assert_eq!(
+        crate::panels::Panels::restore(&state.panels)
+            .share(crate::panels::PanelId::Assistant, true),
+        None
+    );
     setup.scenario.key("esc");
     setup.scenario.key("q");
     let screen = setup.settle();
@@ -211,7 +215,8 @@ fn configured_per_review_the_assistant_keeps_its_size_with_the_review() {
     assert_eq!(after.width, before.width + 10, "{before:?} -> {after:?}");
     let state = setup.app().review().expect("review").presentation();
     assert_eq!(
-        state.panels.assistant_right_share,
+        crate::panels::Panels::restore(&state.panels)
+            .share(crate::panels::PanelId::Assistant, true),
         Some(crate::panels::share_of(after.width, 200))
     );
     // The app's own size is unchanged: home docks it at its configured width.
