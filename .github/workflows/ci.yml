@@ -97,6 +97,45 @@ jobs:
           path: ${{ steps.suite.outputs.failure-artifact-path }}
           if-no-files-found: ignore
 
+  # Integration targets gated on several bcode features together. The chunked
+  # feature matrix above spreads features across chunks, so no chunk is
+  # guaranteed to hold a whole gate (with seed 1, `app` and `daemon-client`
+  # never share one) and these targets would otherwise never build or run.
+  # One union covers every multi-feature `#![cfg(...)]` gate under
+  # packages/bcode/tests; single-feature gates are covered by the matrix.
+  # Clippy builds every target under it; tests run only the gated targets,
+  # since the union loads plugins that other targets assume are absent.
+  bcode-feature-suites:
+    name: bcode feature-gated test targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      BCODE_SUITE_FEATURES: app,config,daemon-client,embedded-plugins,static-bundled-claude-code-plugin,static-bundled-codex-harness-plugin,static-bundled-default-agents-plugin,static-bundled-fake-provider-plugin,static-bundled-harness-plugin,static-bundled-openai-compatible-provider-plugin,static-bundled-question-plugin,static-bundled-shell-plugin,static-bundled-workflow-plugin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Adapter conformance tests load the actual native plugin artifacts.
+      - run: cargo build --locked -p bcode_shell_plugin -p bcode_filesystem_plugin
+      - run: cargo clippy --locked -p bcode --all-targets --no-default-features --features "$BCODE_SUITE_FEATURES" -- -D warnings
+      - run: >-
+          cargo test --locked -p bcode --no-default-features --features "$BCODE_SUITE_FEATURES" --no-fail-fast
+          --test application_complete_path
+          --test application_interface
+          --test application_interface_parity
+          --test harness_cli_acceptance
+          --test harness_codex_acceptance
+          --test harness_delegation_acceptance
+          --test harness_native_acceptance
+          --test installed_bcode_consumer
+          --test provider_plugin_conformance
+          --test provider_setup_report
+          --test workflow_daemon
+
   workspace:
     runs-on: ubuntu-latest
     steps:
