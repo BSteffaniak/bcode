@@ -5,7 +5,7 @@ version = "0.0.1"
 [[services]]
 class        = "service"
 description  = "Publishes Bcode review threads to GitHub pull requests"
-interface_id = "bcode.review_publisher/v1"
+interface_id = "review-publisher/v1"
 name         = "GitHub Review Publisher"
 
 [[services]]

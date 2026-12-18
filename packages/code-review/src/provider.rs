@@ -13,10 +13,10 @@
 //! values. Without a matching provider a source gets no answer and resolves to a
 //! `provider_required` diagnostic; every other source keeps working.
 
-use bcode_code_review_provider::TypedServiceEndpoint as _;
 pub use bcode_code_review_provider::{
     Cancel, DiscoveryContributor, ProviderCallError, ProviderResult, RemoteDiscovery,
-    RemoteReviewSource, ReviewSourceProvider, ServiceCall, cancelled, with_cancel,
+    RemoteReviewSource, ReviewSourceProvider, ServiceCall, TypedServiceEndpoint, cancelled,
+    request_frame, response_of, with_cancel,
 };
 
 use bcode_code_review_models::{

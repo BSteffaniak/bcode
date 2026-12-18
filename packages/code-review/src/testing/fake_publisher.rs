@@ -1,17 +1,15 @@
 //! An in-process external review publisher and importer for app tests.
 //!
-//! It serves `bcode.review_publisher/v1` and `bcode.review_importer/v1`. The publisher
+//! It serves `review-publisher/v1` and `bcode.review_importer/v1`. The publisher
 //! publishes pull requests of the fake review-source provider, previews each bundle as plain
 //! text, and records every bundle it submits; the importer answers with configured threads.
 
 use super::fake_provider::FAKE_PROVIDER;
 use crate::provider::ProviderCallError;
 use bcode_code_review_models::{
-    ExternalPublishReviewRequest, ExternalReviewImportRequest, ExternalReviewImportResponse,
-    ExternalReviewThread, OP_REVIEW_IMPORTER_IMPORT, OP_REVIEW_IMPORTER_MANIFEST,
-    OP_REVIEW_PUBLISHER_MANIFEST, OP_REVIEW_PUBLISHER_PREVIEW, OP_REVIEW_PUBLISHER_SUBMIT,
-    PublishReviewPreviewResponse, PublishReviewResponse, REVIEW_IMPORTER_INTERFACE_ID,
-    REVIEW_PUBLISHER_INTERFACE_ID, ReviewBundle, ReviewImporterManifest,
+    ExternalReviewImportRequest, ExternalReviewImportResponse, ExternalReviewThread,
+    OP_REVIEW_IMPORTER_IMPORT, OP_REVIEW_IMPORTER_MANIFEST, PublishReviewPreviewResponse,
+    PublishReviewResponse, REVIEW_IMPORTER_INTERFACE_ID, ReviewBundle, ReviewImporterManifest,
     ReviewPublisherCapabilities, ReviewPublisherManifest,
 };
 use std::fmt::Write as _;
@@ -114,54 +112,11 @@ impl FakePublisher {
         operation: &str,
         payload: &[u8],
     ) -> Result<Vec<u8>, ProviderCallError> {
+        if interface == bcode_code_review_models::review_publisher_contract::INTERFACE_ID_STR {
+            return self.publish(operation, payload);
+        }
         let encode = |value: serde_json::Value| Ok(serde_json::to_vec(&value).expect("encodes"));
         match (interface, operation) {
-            (REVIEW_PUBLISHER_INTERFACE_ID, OP_REVIEW_PUBLISHER_MANIFEST) => {
-                encode(serde_json::to_value(manifest()).expect("manifest"))
-            }
-            (REVIEW_PUBLISHER_INTERFACE_ID, OP_REVIEW_PUBLISHER_PREVIEW) => {
-                let request: ExternalPublishReviewRequest =
-                    serde_json::from_slice(payload).expect("preview request");
-                encode(
-                    serde_json::to_value(PublishReviewPreviewResponse {
-                        publisher_id: FAKE_PUBLISHER.to_owned(),
-                        preview: Self::preview(&request.bundle),
-                    })
-                    .expect("preview"),
-                )
-            }
-            (REVIEW_PUBLISHER_INTERFACE_ID, OP_REVIEW_PUBLISHER_SUBMIT) => {
-                let request: ExternalPublishReviewRequest =
-                    serde_json::from_slice(payload).expect("submit request");
-                let number = request
-                    .bundle
-                    .pull_request
-                    .as_ref()
-                    .map(|target| target.number);
-                if number.is_some() && number == self.fail_submit_of {
-                    return Err(ProviderCallError {
-                        code: "fake_failed".to_owned(),
-                        message: format!("cannot publish to #{}", number.unwrap_or_default()),
-                    });
-                }
-                self.submitted
-                    .lock()
-                    .expect("submitted lock")
-                    .push(request.bundle.clone());
-                encode(
-                    serde_json::to_value(PublishReviewResponse {
-                        publisher_id: FAKE_PUBLISHER.to_owned(),
-                        submitted: true,
-                        output: number.map(|number| format!("https://example.com/pull/{number}")),
-                        message: format!(
-                            "published {} threads to #{}",
-                            request.bundle.threads.len(),
-                            number.unwrap_or_default()
-                        ),
-                    })
-                    .expect("response"),
-                )
-            }
             (REVIEW_IMPORTER_INTERFACE_ID, OP_REVIEW_IMPORTER_MANIFEST) => encode(
                 serde_json::to_value(ReviewImporterManifest {
                     id: FAKE_IMPORTER.to_owned(),
@@ -192,6 +147,59 @@ impl FakePublisher {
                 message: format!("{interface} {operation}"),
             }),
         }
+    }
+}
+
+impl FakePublisher {
+    /// Answer one `review-publisher/v1` operation.
+    fn publish(&self, operation: &str, frame: &[u8]) -> Result<Vec<u8>, ProviderCallError> {
+        use bcode_code_review_models::review_publisher_contract::client as publisher;
+        use bcode_code_review_provider::{TypedServiceEndpoint as _, serve};
+        if operation == publisher::ManifestEndpoint::OPERATION.as_str() {
+            return serve::<publisher::ManifestEndpoint>(frame, |()| Ok(manifest()));
+        }
+        if operation == publisher::PreviewEndpoint::OPERATION.as_str() {
+            return serve::<publisher::PreviewEndpoint>(frame, |call| {
+                Ok(PublishReviewPreviewResponse {
+                    publisher_id: FAKE_PUBLISHER.to_owned(),
+                    preview: Self::preview(&call.request.bundle),
+                })
+            });
+        }
+        if operation == publisher::SubmitEndpoint::OPERATION.as_str() {
+            return serve::<publisher::SubmitEndpoint>(frame, |call| {
+                let request = call.request;
+                let number = request
+                    .bundle
+                    .pull_request
+                    .as_ref()
+                    .map(|target| target.number);
+                if number.is_some() && number == self.fail_submit_of {
+                    return Err(ProviderCallError {
+                        code: "fake_failed".to_owned(),
+                        message: format!("cannot publish to #{}", number.unwrap_or_default()),
+                    });
+                }
+                self.submitted
+                    .lock()
+                    .expect("submitted lock")
+                    .push(request.bundle.clone());
+                Ok(PublishReviewResponse {
+                    publisher_id: FAKE_PUBLISHER.to_owned(),
+                    submitted: true,
+                    output: number.map(|number| format!("https://example.com/pull/{number}")),
+                    message: format!(
+                        "published {} threads to #{}",
+                        request.bundle.threads.len(),
+                        number.unwrap_or_default()
+                    ),
+                })
+            });
+        }
+        Err(ProviderCallError {
+            code: "unsupported_operation".to_owned(),
+            message: operation.to_owned(),
+        })
     }
 }
 

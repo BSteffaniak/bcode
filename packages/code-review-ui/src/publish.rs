@@ -4,7 +4,7 @@
 //! 1. **Checklist**: readiness (viewed files, unviewed and open threads with the first three
 //!    of each, resolved threads, drafts) and every thread with an include toggle (`space`).
 //! 2. **Publisher**: built-in publishers (`publishers-list`) and every external
-//!    `bcode.review_publisher/v1` publisher, with capability labels. A publisher of the
+//!    `review-publisher/v1` publisher, with capability labels. A publisher of the
 //!    review's pull-request provider is preselected, else `markdown_file`.
 //! 3. **Options**: the publisher's options schema as a form. When the publisher publishes the
 //!    review's pull requests, the target comes from the sources and is shown, not asked for.
@@ -21,14 +21,15 @@ use super::modal::{self, MenuPanel};
 use super::options_form::{FormKey, OptionsForm};
 use super::theme::ReviewTheme;
 use crate::services::{PreviewBundle, ReviewServices, SubmitBundle};
+use bcode_code_review::provider::{TypedServiceEndpoint, request_frame, response_of};
 use bcode_code_review::publish_plan::{PlanSource, PlannedBundle, PublishThread};
+use bcode_code_review_models::review_publisher_contract as publisher;
 use bcode_code_review_models::{
-    DraftAnchor, ExternalPublishReviewRequest, OP_REVIEW_PUBLISHER_MANIFEST,
-    OP_REVIEW_PUBLISHER_PREVIEW, OP_REVIEW_PUBLISHER_SUBMIT, PublishBundleRequest,
-    PublishReviewPreviewResponse, PublishReviewResponse, REVIEW_PUBLISHER_INTERFACE_ID,
-    ResolvedReviewStack, ResolvedSource, ReviewBundle, ReviewFileHunksRequest,
-    ReviewFileHunksResponse, ReviewFileSummary, ReviewPublisherManifest, ReviewPullRequestTarget,
-    ReviewStackAttributionRequest, ReviewTarget, ReviewWorkspace, SavePublishRecordRequest,
+    DraftAnchor, ExternalPublishReviewRequest, PublishBundleRequest, PublishReviewPreviewResponse,
+    PublishReviewResponse, ResolvedReviewStack, ResolvedSource, ReviewBundle,
+    ReviewFileHunksRequest, ReviewFileHunksResponse, ReviewFileSummary, ReviewPublisherManifest,
+    ReviewPullRequestTarget, ReviewStackAttributionRequest, ReviewTarget, ReviewWorkspace,
+    SavePublishRecordRequest,
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::component::{LayoutId, LayoutNode};
@@ -1039,23 +1040,12 @@ pub async fn discover(services: ReviewServices) -> Vec<PublisherEntry> {
     );
     let plugins = services
         .host()
-        .plugins_serving(REVIEW_PUBLISHER_INTERFACE_ID.to_owned())
+        .plugins_serving(publisher::INTERFACE_ID_STR.to_owned())
         .await
         .unwrap_or_default();
     for plugin_id in plugins {
-        let Ok(payload) = services
-            .host()
-            .invoke_plugin(
-                plugin_id.clone(),
-                REVIEW_PUBLISHER_INTERFACE_ID.to_owned(),
-                OP_REVIEW_PUBLISHER_MANIFEST.to_owned(),
-                b"{}".to_vec(),
-            )
-            .await
-        else {
-            continue;
-        };
-        if let Ok(manifest) = serde_json::from_slice::<ReviewPublisherManifest>(&payload)
+        if let Ok(manifest) =
+            invoke::<publisher::client::ManifestEndpoint>(&services, &plugin_id, &()).await
             && !manifest
                 .pull_request_provider
                 .as_ref()
@@ -1432,13 +1422,14 @@ async fn preview(
             .await
             .map_err(|error| error.message)?,
         Some(plugin) => {
-            invoke(
+            invoke::<publisher::client::PreviewEndpoint>(
                 services,
                 plugin,
-                OP_REVIEW_PUBLISHER_PREVIEW,
-                &ExternalPublishReviewRequest {
-                    bundle: bundle.clone(),
-                    options: options.clone(),
+                &publisher::client::PreviewRequest {
+                    request: ExternalPublishReviewRequest {
+                        bundle: bundle.clone(),
+                        options: options.clone(),
+                    },
                 },
             )
             .await?
@@ -1447,25 +1438,28 @@ async fn preview(
     Ok(response.preview)
 }
 
-async fn invoke<Req: serde::Serialize + Sync, Resp: serde::de::DeserializeOwned>(
+/// Call `E` on `plugin` with its checked frames.
+async fn invoke<E: TypedServiceEndpoint>(
     services: &ReviewServices,
     plugin: &str,
-    operation: &str,
-    request: &Req,
-) -> Result<Resp, String> {
-    let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+    request: &E::Request,
+) -> Result<E::Response, String>
+where
+    E::Request: serde::Serialize,
+    E::Response: serde::de::DeserializeOwned,
+{
+    let frame = request_frame::<E>(request).map_err(|error| error.message)?;
     let response = services
         .host()
         .invoke_plugin(
             plugin.to_owned(),
-            REVIEW_PUBLISHER_INTERFACE_ID.to_owned(),
-            operation.to_owned(),
-            payload,
+            E::INTERFACE_ID.as_str().to_owned(),
+            E::OPERATION.as_str().to_owned(),
+            frame,
         )
         .await
         .map_err(|error| error.message)?;
-    serde_json::from_slice(&response)
-        .map_err(|error| format!("unexpected {operation} response: {error}"))
+    response_of::<E>(&response).map_err(|error| error.message)
 }
 
 /// Submit the bundles not in `skip`, one at a time, saving a publish record for each success
@@ -1524,13 +1518,14 @@ pub async fn submit(
                     .await
                     .map_err(|error| error.message),
                 (_, _, Some(plugin)) => {
-                    invoke(
+                    invoke::<publisher::client::SubmitEndpoint>(
                         &services,
                         plugin,
-                        OP_REVIEW_PUBLISHER_SUBMIT,
-                        &ExternalPublishReviewRequest {
-                            bundle: prepared.bundle.clone(),
-                            options: options.clone(),
+                        &publisher::client::SubmitRequest {
+                            request: ExternalPublishReviewRequest {
+                                bundle: prepared.bundle.clone(),
+                                options: options.clone(),
+                            },
                         },
                     )
                     .await

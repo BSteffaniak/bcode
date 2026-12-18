@@ -58,13 +58,13 @@ pub use bpdl::review_model::{
     CreateReviewWorkspaceRequest, CreateReviewWorkspaceResponse, DeleteDraftRequest,
     DeleteDraftResponse, DeleteReviewAiExchangeRequest, DeleteReviewAiExchangeResponse,
     DeleteReviewSuggestionRequest, DeleteReviewSuggestionResponse, DeltaFile, DeltaKind, DiffSide,
-    DraftAnchor, DraftComment, ExternalAnchorMappingStatus, ExternalReviewAnchorMapping,
-    ExternalReviewComment, ExternalReviewIdentity, ExternalReviewImportRecord,
-    ExternalReviewImportResponse, ExternalReviewThread, ExternalReviewThreadState, FileSince,
-    Finding, FindingKind, GetReviewConversationRequest, GetReviewConversationResponse,
-    GetReviewDiffRequest, GetReviewThreadRequest, GetReviewWorkspaceRequest,
-    GetReviewWorkspaceResponse, HeldReply, LayerDelta, LayerPair, LinkThreadSessionRequest,
-    LinkThreadSessionResponse, ListDraftsRequest, ListDraftsResponse,
+    DraftAnchor, DraftComment, ExternalAnchorMappingStatus, ExternalPublishReviewRequest,
+    ExternalReviewAnchorMapping, ExternalReviewComment, ExternalReviewIdentity,
+    ExternalReviewImportRecord, ExternalReviewImportResponse, ExternalReviewThread,
+    ExternalReviewThreadState, FileSince, Finding, FindingKind, GetReviewConversationRequest,
+    GetReviewConversationResponse, GetReviewDiffRequest, GetReviewThreadRequest,
+    GetReviewWorkspaceRequest, GetReviewWorkspaceResponse, HeldReply, LayerDelta, LayerPair,
+    LinkThreadSessionRequest, LinkThreadSessionResponse, ListDraftsRequest, ListDraftsResponse,
     ListExternalReviewImportsRequest, ListExternalReviewImportsResponse, ListPublishRecordsRequest,
     ListPublishRecordsResponse, ListReviewAiExchangesRequest, ListReviewAiExchangesResponse,
     ListReviewPublishersResponse, ListReviewSuggestionsRequest, ListReviewSuggestionsResponse,
@@ -125,6 +125,9 @@ pub use bpdl::review_model::{
     UpdateReviewWorkspaceResponse, VerdictSupport, VersionPoint, ViewedMark, ViewerAbilities,
     WatchMechanism,
 };
+/// Interface identity, operations and endpoints of `review-publisher/v1`: publishing a review
+/// somewhere else.
+pub use bpdl::review_publisher as review_publisher_contract;
 /// Interface identity, operations and endpoints of `review-source/v1`: pull requests, stacks
 /// and their conversations from a forge or stacking tool.
 pub use bpdl::review_source as review_source_contract;
@@ -138,19 +141,11 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
-/// Review publisher service interface.
-pub const REVIEW_PUBLISHER_INTERFACE_ID: &str = "bcode.review_publisher/v1";
 /// External review importer service interface.
 pub const REVIEW_IMPORTER_INTERFACE_ID: &str = "bcode.review_importer/v1";
 
 /// Current persisted schema version for review AI exchanges.
 pub const REVIEW_AI_EXCHANGE_SCHEMA_VERSION: u16 = 1;
-/// Operation that returns an external publisher manifest.
-pub const OP_REVIEW_PUBLISHER_MANIFEST: &str = "review.publisher.manifest";
-/// Operation that previews an external publisher request.
-pub const OP_REVIEW_PUBLISHER_PREVIEW: &str = "review.publisher.preview";
-/// Operation that submits an external publisher request.
-pub const OP_REVIEW_PUBLISHER_SUBMIT: &str = "review.publisher.submit";
 /// Operation that returns an external review importer manifest.
 pub const OP_REVIEW_IMPORTER_MANIFEST: &str = "review.importer.manifest";
 /// Operation that imports external review state without mutating it.
@@ -502,16 +497,6 @@ impl ReviewFile {
             .or(self.old_path.as_deref())
             .unwrap_or("<unknown>")
     }
-}
-
-/// Request payload for external publisher operations.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExternalPublishReviewRequest {
-    /// Provider-neutral review bundle.
-    pub bundle: ReviewBundle,
-    /// Publisher options.
-    #[serde(default)]
-    pub options: serde_json::Value,
 }
 
 /// External review importer manifest.

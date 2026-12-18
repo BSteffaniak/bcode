@@ -5,8 +5,8 @@
 //! GitHub review publisher plugin for Bcode.
 //!
 //! Serves three interfaces as thin adapters over `bcode_code_review_github`, which the review
-//! itself links and calls in-process: the review publisher (`bcode.review_publisher/v1`, which
-//! submits through the provider's `review_source.review.submit`), the read-only review importer
+//! itself links and calls in-process: the review publisher (`review-publisher/v1`, which
+//! submits through the provider's `review-submit`), the read-only review importer
 //! (`bcode.review_importer/v1`, which reads the provider's `review_source.pulls.activity`), and
 //! the review-source provider (`review-source/v1`) itself.
 
@@ -16,11 +16,10 @@ use bcode_code_review_models::{
     ExternalReviewAnchorMapping, ExternalReviewComment, ExternalReviewIdentity,
     ExternalReviewImportRequest, ExternalReviewImportResponse, ExternalReviewThread,
     ExternalReviewThreadState, OP_REVIEW_IMPORTER_IMPORT, OP_REVIEW_IMPORTER_MANIFEST,
-    OP_REVIEW_PUBLISHER_MANIFEST, OP_REVIEW_PUBLISHER_PREVIEW, OP_REVIEW_PUBLISHER_SUBMIT,
     PublishReviewPreviewResponse, PublishReviewResponse, PullLocator, REVIEW_IMPORTER_INTERFACE_ID,
-    REVIEW_PUBLISHER_INTERFACE_ID, RemoteAnchor, RemoteThread, ReviewAnchorKind, ReviewBundle,
-    ReviewImporterManifest, ReviewPublisherCapabilities, ReviewPublisherManifest,
-    ReviewSourcePullsActivityRequest, ReviewSubmitRequest, ReviewVerdict,
+    RemoteAnchor, RemoteThread, ReviewAnchorKind, ReviewBundle, ReviewImporterManifest,
+    ReviewPublisherCapabilities, ReviewPublisherManifest, ReviewSourcePullsActivityRequest,
+    ReviewSubmitRequest, ReviewVerdict,
 };
 use bcode_code_review_provider::{ProviderCallError, ReviewSourceProvider};
 use bcode_plugin_sdk::prelude::*;
@@ -45,15 +44,9 @@ impl RustPlugin for GitHubReviewPublisherPlugin {
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
-            REVIEW_PUBLISHER_INTERFACE_ID => match context.request.operation.as_str() {
-                OP_REVIEW_PUBLISHER_MANIFEST => json_response(&github_manifest()),
-                OP_REVIEW_PUBLISHER_PREVIEW => preview(&context.request),
-                OP_REVIEW_PUBLISHER_SUBMIT => submit(&context.request),
-                _ => ServiceResponse::error(
-                    "unsupported_operation",
-                    "unsupported GitHub publisher operation",
-                ),
-            },
+            bcode_code_review_models::review_publisher_contract::INTERFACE_ID_STR => {
+                publish(&context.request)
+            }
             REVIEW_IMPORTER_INTERFACE_ID => match context.request.operation.as_str() {
                 OP_REVIEW_IMPORTER_MANIFEST => json_response(&github_importer_manifest()),
                 OP_REVIEW_IMPORTER_IMPORT => import(&context.request),
@@ -316,25 +309,34 @@ fn github_manifest() -> ReviewPublisherManifest {
     }
 }
 
-fn preview(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<ExternalPublishReviewRequest>() {
-        Ok(request) => request,
-        Err(error) => return ServiceResponse::error("invalid_request", error.to_string()),
+/// Answer one `review-publisher/v1` operation.
+fn publish(request: &ServiceRequest) -> ServiceResponse {
+    use bcode_code_review_models::review_publisher_contract::client as publisher;
+    use bcode_code_review_provider::{TypedServiceEndpoint as _, serve};
+    let failed = |code: &str| {
+        let code = code.to_owned();
+        move |error: GitHubPublisherError| ProviderCallError::new(&code, error.to_string())
     };
-    match preview_for_request(&request) {
-        Ok(response) => json_response(&response),
-        Err(error) => ServiceResponse::error("github_preview_failed", error.to_string()),
-    }
-}
-
-fn submit(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<ExternalPublishReviewRequest>() {
-        Ok(request) => request,
-        Err(error) => return ServiceResponse::error("invalid_request", error.to_string()),
+    let operation = request.operation.as_str();
+    let answer = if operation == publisher::ManifestEndpoint::OPERATION.as_str() {
+        serve::<publisher::ManifestEndpoint>(&request.payload, |()| Ok(github_manifest()))
+    } else if operation == publisher::PreviewEndpoint::OPERATION.as_str() {
+        serve::<publisher::PreviewEndpoint>(&request.payload, |call| {
+            preview_for_request(&call.request).map_err(failed("github_preview_failed"))
+        })
+    } else if operation == publisher::SubmitEndpoint::OPERATION.as_str() {
+        serve::<publisher::SubmitEndpoint>(&request.payload, |call| {
+            submit_for_request(&call.request).map_err(failed("github_submit_failed"))
+        })
+    } else {
+        Err(ProviderCallError::new(
+            "unsupported_operation",
+            "unsupported GitHub publisher operation",
+        ))
     };
-    match submit_for_request(&request) {
-        Ok(response) => json_response(&response),
-        Err(error) => ServiceResponse::error("github_submit_failed", error.to_string()),
+    match answer {
+        Ok(payload) => ServiceResponse::ok(payload),
+        Err(error) => ServiceResponse::error(error.code, error.message),
     }
 }
 
@@ -746,14 +748,20 @@ bcode_plugin_sdk::define_plugin!(
 /// The BPDL contracts the plugin serves.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    use bcode_code_review_models::review_source_contract as source;
-    bcode_plugin_sdk::definition::ProductRegistrations::default().with_service_contract(
-        bcode_plugin_sdk::definition::ProductServiceContract::new(
-            source::INTERFACE_ID,
-            source::SERVICE_CONTRACT,
-            bcode_code_review_models::bpdl::SERVICE_PACKAGES,
-        ),
-    )
+    use bcode_code_review_models::{review_publisher_contract, review_source_contract};
+    use bcode_plugin_sdk::definition::{ProductRegistrations, ProductServiceContract};
+    let packages = bcode_code_review_models::bpdl::SERVICE_PACKAGES;
+    ProductRegistrations::default()
+        .with_service_contract(ProductServiceContract::new(
+            review_source_contract::INTERFACE_ID,
+            review_source_contract::SERVICE_CONTRACT,
+            packages,
+        ))
+        .with_service_contract(ProductServiceContract::new(
+            review_publisher_contract::INTERFACE_ID,
+            review_publisher_contract::SERVICE_CONTRACT,
+            packages,
+        ))
 }
 
 #[cfg(test)]

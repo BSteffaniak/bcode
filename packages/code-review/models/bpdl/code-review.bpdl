@@ -6,6 +6,7 @@ plugin bcode.code_review version 1;
 capability REVIEW_DISCOVERY = bcode.code_review.discovery;
 capability CODE_REVIEW = bcode.code_review.service;
 capability REVIEW_SOURCE = bcode.code_review.source;
+capability REVIEW_PUBLISHER = bcode.code_review.publisher;
 
 /// Local evidence about how branches relate, and notes about them.
 ///
@@ -3116,7 +3117,7 @@ interface review-model {
         /// Workspace sources; only included sources are resolved.
         sources: list<review-source>,
         /// Provider answers for pull-request, stack-layer, and stack sources, gathered by the client
-        /// over `review-source/v1`. A provider-backed source without one resolves to a
+        /// over `bcode.review_source/v1`. A provider-backed source without one resolves to a
         /// `provider_required` diagnostic.
         @default provider_resolutions: list<review-source-provider-resolution>,
         /// How folder, glob, file, and repository sources list their files.
@@ -3700,6 +3701,14 @@ interface review-model {
         /// A request for changes.
         @default request_changes: bool,
     }
+
+    /// Request payload for external publisher operations.
+    record external-publish-review-request {
+        /// Provider-neutral review bundle.
+        bundle: review-bundle,
+        /// Publisher options.
+        @default options: json,
+    }
 }
 
 /// Local review state and repository reads: the operations behind the review
@@ -3862,4 +3871,19 @@ interface review-source {
     command review-preview(request: review-model.review-submit-request) -> review-model.review-preview-response;
     /// Submit a review.
     command review-submit(request: review-model.review-submit-request) -> review-model.review-submit-response;
+}
+
+/// Publishing a review somewhere else: a forge's pull request review, a file,
+/// a tracker. Publisher plugins describe themselves and their options, preview
+/// what a bundle would publish, and publish it. A failure is the call's
+/// service error.
+@capability(REVIEW_PUBLISHER)
+@interface-version(1)
+interface review-publisher {
+    /// The publisher's identity and options.
+    command manifest() -> review-model.review-publisher-manifest;
+    /// What submitting the bundle would publish; nothing is changed.
+    command preview(request: review-model.external-publish-review-request) -> review-model.publish-review-preview-response;
+    /// Publish the bundle.
+    command submit(request: review-model.external-publish-review-request) -> review-model.publish-review-response;
 }

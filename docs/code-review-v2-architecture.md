@@ -1430,7 +1430,7 @@ runs the standalone app in process through the plugin's static CLI registration,
      then every persisted thread with an include toggle (`space`; resolved and already published
      threads are labeled). `enter` continues.
   2. *Publisher*: built-in publishers (`publishers-list`) and every external publisher
-     discovered over `bcode.review_publisher/v1` (manifest per plugin), with capability labels. A
+     discovered over `review-publisher/v1` (manifest per plugin), with capability labels. A
      publisher whose `pull_request_provider` is the provider of one of the review's pull-request
      sources is preselected, else `markdown_file`.
   3. *Options*: the schema as BMUX `form`/`form_field` (`options_form.rs`): strings are text
@@ -3071,7 +3071,7 @@ after 254 by +32 and its lines after 1,830 by +20.
   `markdown_file`, and `json_file` (pretty bundle). Each has an `output_path` option, defaulting
   to `<repo>/.bcode/reviews/<review_id>.<ext>`. `lib.rs:1056`, `lib.rs:1093`, `lib.rs:1130`,
   `lib.rs:1426`, `lib.rs:1446`
-* **INV-PUB-05** External publishers are discovered over `bcode.review_publisher/v1` and routed by
+* **INV-PUB-05** External publishers are discovered over `review-publisher/v1` and routed by
   plugin. The bundle excludes deselected threads. `tui.rs:1689`, `tui.rs:1723`, `tui.rs:1753`,
   `models:1301`
 * **INV-PUB-06** The options form is generated from the publisher's JSON schema: label (marked
@@ -3460,7 +3460,7 @@ All of `code-review-build` is (replaced: wizard plus source editing; see INV-SRC
   * `ai-exchanges-list`, `review.ai_exchange.save/delete`;
   * `external-import-save`, `external-imports-list`.
   * `lib.rs:174`, `models:13`–`models:70`
-* **INV-DATA-02** Provider interfaces `bcode.review_publisher/v1` (manifest / preview / submit)
+* **INV-DATA-02** Provider interfaces `review-publisher/v1` (manifest / preview / submit)
   and `bcode.review_importer/v1` (manifest / import). `models:62`–`models:70`, `gh-manifest`
 * **INV-DATA-03** State location:
   * the `[code_review]` config takes `state_location = user|repo` (default user state dir

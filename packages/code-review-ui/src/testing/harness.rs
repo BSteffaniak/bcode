@@ -1371,7 +1371,8 @@ impl ReviewHost for ScriptedHost {
         // The fake provider is registered in-process (see `TestBackend::with_provider`), as the
         // built-in providers are; only publishers and importers are plugin-backed here.
         let plugins = if self.publisher.get().is_some()
-            && (interface_id == bcode_code_review_models::REVIEW_PUBLISHER_INTERFACE_ID
+            && (interface_id
+                == bcode_code_review_models::review_publisher_contract::INTERFACE_ID_STR
                 || interface_id == bcode_code_review_models::REVIEW_IMPORTER_INTERFACE_ID)
         {
             vec![FAKE_PUBLISHER_PLUGIN.to_owned()]
