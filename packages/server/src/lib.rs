@@ -44707,20 +44707,31 @@ library = "test"
         steering: String,
     ) -> (ModelTurnCompletion, bool) {
         let signal = session_id.to_string();
-        runtime_context
-            .provider_context
-            .settings
-            .insert("fake_compaction_summary_signal".to_owned(), signal.clone());
+        // The summary stays open while this file exists, so the steering arrives during
+        // synthesis however slowly a loaded machine reaches it.
+        let hold_dir = tempfile::tempdir().expect("hold dir");
+        let hold = hold_dir.path().join("summary-hold");
+        std::fs::write(&hold, b"").expect("hold summary");
+        let settings = [
+            ("fake_compaction_summary_signal", signal.clone()),
+            ("fake_turn_hold_file", hold.display().to_string()),
+        ];
+        runtime_context.provider_context.settings.extend(
+            settings
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone())),
+        );
         state
             .session_model_selections
             .lock()
             .await
             .entry(session_id)
             .and_modify(|selection| {
-                selection
-                    .provider_context
-                    .settings
-                    .insert("fake_compaction_summary_signal".to_owned(), signal.clone());
+                selection.provider_context.settings.extend(
+                    settings
+                        .iter()
+                        .map(|(key, value)| ((*key).to_owned(), value.clone())),
+                );
             });
         let mut permit = SessionTurnPermit::new(session_id);
         let (_followup_tx, mut followup_rx) = mpsc::channel(1);
@@ -44747,29 +44758,30 @@ library = "test"
             None,
             false,
         );
-        let append_steering = async {
-            if tokio::time::timeout(Duration::from_secs(5), async {
-                while !bcode_fake_provider_plugin::fake_compaction_summary_signal_started(&signal) {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .is_err()
-            {
-                return false;
+        let summary_started = async {
+            while !bcode_fake_provider_plugin::fake_compaction_summary_signal_started(&signal) {
+                tokio::task::yield_now().await;
             }
-            steering_tx
-                .send(SteeringCommand {
-                    client_id: ClientId::new(),
-                    text: steering,
-                    completion: None,
-                    execution: Box::default(),
-                })
-                .await
-                .expect("steering should queue");
-            true
         };
-        tokio::join!(turn, append_steering)
+        tokio::pin!(turn);
+        // A turn that ends without summarizing never steers.
+        tokio::select! {
+            biased;
+            completion = &mut turn => (completion, false),
+            () = summary_started => {
+                steering_tx
+                    .send(SteeringCommand {
+                        client_id: ClientId::new(),
+                        text: steering,
+                        completion: None,
+                        execution: Box::default(),
+                    })
+                    .await
+                    .expect("steering should queue");
+                std::fs::remove_file(&hold).expect("release summary");
+                (turn.await, true)
+            }
+        }
     }
 
     #[test]
@@ -72007,13 +72019,10 @@ library = "libbcode_shell_plugin.dylib"
             state
         });
         let provider_context = bcode_model::ProviderRequestContext {
-            settings: BTreeMap::from([
-                (
-                    "model_metadata.fake-echo.context_window".to_owned(),
-                    "7000".to_owned(),
-                ),
-                ("fake_turn_delay_ms".to_owned(), "100".to_owned()),
-            ]),
+            settings: BTreeMap::from([(
+                "model_metadata.fake-echo.context_window".to_owned(),
+                "7000".to_owned(),
+            )]),
             ..bcode_model::ProviderRequestContext::default()
         };
         state.session_model_selections.lock().await.insert(
