@@ -976,10 +976,27 @@ mod tests {
             &bcode_plugin::PluginSelection::all_enabled(),
         )
         .expect("static plugin manifests parse");
-        for (manifest, _) in selected
-            .iter()
-            .filter(|(manifest, _)| !manifest.visual_adapters.is_empty())
-        {
+        let service_interface = bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_INTERFACE_ID;
+        for (manifest, _) in &selected {
+            // Adapters declared on the serialized visual-adapter service render through the
+            // plugin's daemon service (as Atlas asks for them), not a frontend registry.
+            let (served, native): (Vec<_>, Vec<_>) = manifest
+                .visual_adapters
+                .iter()
+                .partition(|declaration| declaration.service_interface_id == service_interface);
+            if !served.is_empty() {
+                assert!(
+                    manifest
+                        .services
+                        .iter()
+                        .any(|service| service.interface_id == service_interface),
+                    "{} declares {service_interface} visual adapters without serving it",
+                    manifest.id
+                );
+            }
+            if native.is_empty() {
+                continue;
+            }
             let registry = super::tui_registry(&manifest.id).unwrap_or_else(|| {
                 panic!(
                     "{} declares visual adapters without a bundled TUI registry",
@@ -988,12 +1005,12 @@ mod tests {
             });
             assert_eq!(
                 registry.visual_adapter_count(),
-                manifest.visual_adapters.len(),
-                "{} must register exactly its manifest-declared visual adapter IDs",
+                native.len(),
+                "{} must register exactly its manifest-declared native visual adapter IDs",
                 manifest.id
             );
 
-            for declaration in &manifest.visual_adapters {
+            for declaration in native {
                 assert!(
                     declaration.surfaces.iter().any(|surface| surface == "tui"),
                     "{}/{} does not declare TUI support",

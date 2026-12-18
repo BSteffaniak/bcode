@@ -79,15 +79,17 @@ producer_default   = true
 render_mode        = "transcript_block"
 surfaces           = ["tui"]
 
+# Atlas renders worktree nodes through the plugin's daemon service, not a frontend registry.
 [[visual_adapters]]
-artifact_schema    = "bcode.worktree.node"
-id                 = "worktree-node-card"
-max_schema_version = 1
-min_schema_version = 1
-priority           = 100
-producer_default   = true
-render_mode        = "transcript_block"
-surfaces           = ["tui"]
+artifact_schema      = "bcode.worktree.node"
+id                   = "worktree-node-card"
+max_schema_version   = 1
+min_schema_version   = 1
+priority             = 100
+producer_default     = true
+render_mode          = "transcript_block"
+service_interface_id = "bcode.tui-visual-adapter/v1"
+surfaces             = ["tui"]
 
 # One slot is held by the Atlas notification watch while the host consumes it.
 [concurrency]
