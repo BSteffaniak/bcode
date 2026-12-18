@@ -28,7 +28,9 @@ fail-on-warnings = []
 [package.metadata.cargo-machete]
 # The BPDL code build.rs generates into OUT_DIR references the crates below; machete cannot trace
 # OUT_DIR.
+# `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
 ignored = [
+    "bcode_bpdl_build",
     "bcode_model",
     "bcode_tool",
     "bmux_ipc",

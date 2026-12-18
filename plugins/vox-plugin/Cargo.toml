@@ -37,4 +37,5 @@ tui              = ["bcode_plugin_sdk/tui"]
 [package.metadata.cargo-machete]
 # The BPDL code build.rs generates into OUT_DIR references `bmux_ipc`,
 # `bmux_plugin_sdk` and `serde`; machete cannot trace OUT_DIR.
-ignored = ["bmux_ipc", "bmux_plugin_sdk", "serde"]
+# `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
+ignored = ["bcode_bpdl_build", "bmux_ipc", "bmux_plugin_sdk", "serde"]

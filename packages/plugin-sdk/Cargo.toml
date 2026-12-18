@@ -72,4 +72,5 @@ tui = [
 [package.metadata.cargo-machete]
 # `switchy` is named only to select its Tokio backend for hosts (outside
 # `cfg(bmux_plugin_dylib)`); the SDK reaches switchy through bmux, never by name.
-ignored = ["switchy"]
+# `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
+ignored = ["bcode_bpdl_build", "switchy"]
