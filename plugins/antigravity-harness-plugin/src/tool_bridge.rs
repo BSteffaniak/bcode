@@ -716,10 +716,12 @@ fn handle_connection(
         Ok(request) => request,
         Err(HttpParseError::Unauthorized) => {
             let _ = write_http_response(&mut stream, 401, "Unauthorized", &[], b"Unauthorized");
+            close_after_rejection(&mut stream);
             return;
         }
         Err(HttpParseError::NotFound) => {
             let _ = write_http_response(&mut stream, 404, "Not Found", &[], b"Not Found");
+            close_after_rejection(&mut stream);
             return;
         }
         Err(HttpParseError::MethodNotAllowed) => {
@@ -730,6 +732,7 @@ fn handle_connection(
                 &[("Allow", "POST")],
                 b"Method Not Allowed",
             );
+            close_after_rejection(&mut stream);
             return;
         }
         Err(HttpParseError::PayloadTooLarge) => {
@@ -740,6 +743,7 @@ fn handle_connection(
                 &[],
                 b"Payload Too Large",
             );
+            close_after_rejection(&mut stream);
             return;
         }
         Err(HttpParseError::HeadersTooLarge) => {
@@ -750,10 +754,12 @@ fn handle_connection(
                 &[],
                 b"Request Header Fields Too Large",
             );
+            close_after_rejection(&mut stream);
             return;
         }
         Err(HttpParseError::BadRequest(msg)) => {
             let _ = write_http_response(&mut stream, 400, "Bad Request", &[], msg.as_bytes());
+            close_after_rejection(&mut stream);
             return;
         }
         Err(HttpParseError::Io) => return,
@@ -761,6 +767,7 @@ fn handle_connection(
 
     let Ok(message) = serde_json::from_slice::<Value>(&parsed.body) else {
         let _ = write_http_response(&mut stream, 400, "Bad Request", &[], b"Malformed JSON");
+        close_after_rejection(&mut stream);
         return;
     };
     if !message.is_object() {
@@ -771,6 +778,7 @@ fn handle_connection(
             &[],
             b"Expected JSON object",
         );
+        close_after_rejection(&mut stream);
         return;
     }
 
@@ -790,6 +798,17 @@ fn handle_connection(
             }
         }
     }
+}
+
+/// Close a connection whose request was answered before all of it was read. Closing a socket
+/// with unread input makes the kernel reset the connection, which can discard the response
+/// before the client reads it. So stop writing (the client sees the response end), then
+/// discard what the client still sends, bounded, until it closes its side.
+fn close_after_rejection(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let limit =
+        u64::try_from(MAX_MANAGED_TOOL_MESSAGE_BYTES + MAX_HEADER_BYTES).unwrap_or(u64::MAX);
+    let _ = io::copy(&mut Read::by_ref(stream).take(limit), &mut io::sink());
 }
 
 enum McpHttpReply {
