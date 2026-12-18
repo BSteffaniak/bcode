@@ -47,7 +47,7 @@ to the review home.
 
 | Crate | Responsibility |
 |---|---|
-| `bcode_code_review_models` | Provider-neutral contracts: workspaces, drafts, threads, bundles (the BPDL `review-model`), and the `code-review/v1`, `review-publisher/v1`, `bcode.review_importer/v1` and `review-source/v1` interfaces. |
+| `bcode_code_review_models` | Provider-neutral contracts: workspaces, drafts, threads, bundles (the BPDL `review-model`), and the `code-review/v1`, `review-publisher/v1`, `review-importer/v1` and `review-source/v1` interfaces. |
 | `bcode_code_review` | The data layer as plain Rust calls: repository reads (`ReviewData`), stored review state (`ReviewStore`), provider routing, viewed marks, scopes, the renderer-neutral review document, and publish planning. |
 | `bcode_code_review_ui` | The BMUX program: home, new-review wizard, the review surface, keymap, theme, configuration, the shared command line, and the `ReviewHost` boundary. |
 | `bcode_code_review_ui_cli` | Parses arguments, selects installed or embedded Bcode, and runs the review UI without linking a daemon host. |

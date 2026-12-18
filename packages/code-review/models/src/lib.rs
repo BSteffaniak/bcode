@@ -49,6 +49,9 @@ pub use bpdl::review_discovery::{
 /// Interface identity, operations and endpoints of `code-review/v1`: local review state and
 /// repository reads, served by the code review plugin.
 pub use bpdl::code_review as code_review_contract;
+/// Interface identity, operations and endpoints of `review-importer/v1`: importing review state
+/// kept somewhere else, read-only.
+pub use bpdl::review_importer as review_importer_contract;
 /// The review's domain model, shared by every review contract (`review-model` in
 /// `bpdl/code-review.bpdl`).
 pub use bpdl::review_model::{
@@ -60,19 +63,19 @@ pub use bpdl::review_model::{
     DeleteReviewSuggestionRequest, DeleteReviewSuggestionResponse, DeltaFile, DeltaKind, DiffSide,
     DraftAnchor, DraftComment, ExternalAnchorMappingStatus, ExternalPublishReviewRequest,
     ExternalReviewAnchorMapping, ExternalReviewComment, ExternalReviewIdentity,
-    ExternalReviewImportRecord, ExternalReviewImportResponse, ExternalReviewThread,
-    ExternalReviewThreadState, FileSince, Finding, FindingKind, GetReviewConversationRequest,
-    GetReviewConversationResponse, GetReviewDiffRequest, GetReviewThreadRequest,
-    GetReviewWorkspaceRequest, GetReviewWorkspaceResponse, HeldReply, LayerDelta, LayerPair,
-    LinkThreadSessionRequest, LinkThreadSessionResponse, ListDraftsRequest, ListDraftsResponse,
-    ListExternalReviewImportsRequest, ListExternalReviewImportsResponse, ListPublishRecordsRequest,
-    ListPublishRecordsResponse, ListReviewAiExchangesRequest, ListReviewAiExchangesResponse,
-    ListReviewPublishersResponse, ListReviewSuggestionsRequest, ListReviewSuggestionsResponse,
-    ListReviewWorkspacesRequest, ListReviewWorkspacesResponse, Participant, ParticipantKind,
-    PathSelector, PublishBundleRequest, PublishReviewPreviewResponse, PublishReviewRequest,
-    PublishReviewResponse, PullActivity, PullHistory, PullHistoryEvent, PullLocator,
-    PullRequestSummary, PullReview, PullState, PullThreadRecord, RemoteAnchor, RemoteComment,
-    RemoteThread, RemovedSince, RepositoryFileRequest, RepositoryFileResponse,
+    ExternalReviewImportRecord, ExternalReviewImportRequest, ExternalReviewImportResponse,
+    ExternalReviewThread, ExternalReviewThreadState, FileSince, Finding, FindingKind,
+    GetReviewConversationRequest, GetReviewConversationResponse, GetReviewDiffRequest,
+    GetReviewThreadRequest, GetReviewWorkspaceRequest, GetReviewWorkspaceResponse, HeldReply,
+    LayerDelta, LayerPair, LinkThreadSessionRequest, LinkThreadSessionResponse, ListDraftsRequest,
+    ListDraftsResponse, ListExternalReviewImportsRequest, ListExternalReviewImportsResponse,
+    ListPublishRecordsRequest, ListPublishRecordsResponse, ListReviewAiExchangesRequest,
+    ListReviewAiExchangesResponse, ListReviewPublishersResponse, ListReviewSuggestionsRequest,
+    ListReviewSuggestionsResponse, ListReviewWorkspacesRequest, ListReviewWorkspacesResponse,
+    Participant, ParticipantKind, PathSelector, PublishBundleRequest, PublishReviewPreviewResponse,
+    PublishReviewRequest, PublishReviewResponse, PullActivity, PullHistory, PullHistoryEvent,
+    PullLocator, PullRequestSummary, PullReview, PullState, PullThreadRecord, RemoteAnchor,
+    RemoteComment, RemoteThread, RemovedSince, RepositoryFileRequest, RepositoryFileResponse,
     ResolveReviewSourcesRequest, ResolveReviewSourcesResponse, ResolveThreadRequest,
     ResolveThreadResponse, ResolvedReviewStack, ResolvedSource, ResolvedSourceMode,
     ResolvedSourcePart, ResolvedStackLayer, ReviewAiExchange, ReviewAiExchangeStatus,
@@ -85,12 +88,12 @@ pub use bpdl::review_model::{
     ReviewDiffResponse, ReviewFile, ReviewFileDiff, ReviewFileExpansion, ReviewFileHunksRequest,
     ReviewFileHunksResponse, ReviewFileSearchEntry, ReviewFileStatus, ReviewFileSummary,
     ReviewFilesSearchRequest, ReviewFilesSearchResponse, ReviewGroupKey, ReviewHunk,
-    ReviewHunksTruncation, ReviewIndexEntry, ReviewIndexFlag, ReviewIndexManyRequest,
-    ReviewIndexManyResponse, ReviewIndexOutcome, ReviewIndexRequest, ReviewIndexResponse,
-    ReviewItemKey, ReviewLayoutMode, ReviewLine, ReviewLineInterval, ReviewLineKind,
-    ReviewLineSide, ReviewPanelState, ReviewPatchIdsRequest, ReviewPatchIdsResponse,
-    ReviewPathEntry, ReviewPathKind, ReviewPathMatch, ReviewPathMatchKind, ReviewPathStatus,
-    ReviewPathsFindRequest, ReviewPathsFindResponse, ReviewPathsListRequest,
+    ReviewHunksTruncation, ReviewImporterManifest, ReviewIndexEntry, ReviewIndexFlag,
+    ReviewIndexManyRequest, ReviewIndexManyResponse, ReviewIndexOutcome, ReviewIndexRequest,
+    ReviewIndexResponse, ReviewItemKey, ReviewLayoutMode, ReviewLine, ReviewLineInterval,
+    ReviewLineKind, ReviewLineSide, ReviewPanelState, ReviewPatchIdsRequest,
+    ReviewPatchIdsResponse, ReviewPathEntry, ReviewPathKind, ReviewPathMatch, ReviewPathMatchKind,
+    ReviewPathStatus, ReviewPathsFindRequest, ReviewPathsFindResponse, ReviewPathsListRequest,
     ReviewPathsListResponse, ReviewPathsResolveRequest, ReviewPathsResolveResponse,
     ReviewPathsSearchRequest, ReviewPathsSearchResponse, ReviewPresentationState,
     ReviewPreviewResponse, ReviewPublishRecord, ReviewPublisherCapabilities,
@@ -139,17 +142,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fmt::Write as _;
-use std::path::{Component, Path, PathBuf};
-
-/// External review importer service interface.
-pub const REVIEW_IMPORTER_INTERFACE_ID: &str = "bcode.review_importer/v1";
+use std::path::{Component, Path};
 
 /// Current persisted schema version for review AI exchanges.
 pub const REVIEW_AI_EXCHANGE_SCHEMA_VERSION: u16 = 1;
-/// Operation that returns an external review importer manifest.
-pub const OP_REVIEW_IMPORTER_MANIFEST: &str = "review.importer.manifest";
-/// Operation that imports external review state without mutating it.
-pub const OP_REVIEW_IMPORTER_IMPORT: &str = "review.importer.import";
 
 impl ViewedMark {
     /// Build a migrated mark with unknown identity for a legacy viewed path.
@@ -497,36 +493,6 @@ impl ReviewFile {
             .or(self.old_path.as_deref())
             .unwrap_or("<unknown>")
     }
-}
-
-/// External review importer manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewImporterManifest {
-    /// Stable importer id.
-    pub id: String,
-    /// Human-readable label.
-    pub label: String,
-    /// Human-readable description.
-    pub description: String,
-    /// JSON-schema-like option description.
-    pub options_schema: serde_json::Value,
-}
-
-/// Read-only external review import request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExternalReviewImportRequest {
-    /// Repository root used for provider discovery.
-    pub repo_root: PathBuf,
-    /// Current local review files used for anchor mapping.
-    #[serde(default)]
-    pub files: Vec<ReviewFile>,
-    /// Provider options such as repository and pull request.
-    #[serde(default)]
-    pub options: serde_json::Value,
-    /// Pull request to import from, when the reviewed source is a pull request of a
-    /// review-source provider; importers for that provider use it when the options name none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pull_request: Option<ReviewPullRequestTarget>,
 }
 
 /// Current portable adversarial review contract version.

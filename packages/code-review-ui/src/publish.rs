@@ -21,7 +21,6 @@ use super::modal::{self, MenuPanel};
 use super::options_form::{FormKey, OptionsForm};
 use super::theme::ReviewTheme;
 use crate::services::{PreviewBundle, ReviewServices, SubmitBundle};
-use bcode_code_review::provider::{TypedServiceEndpoint, request_frame, response_of};
 use bcode_code_review::publish_plan::{PlanSource, PlannedBundle, PublishThread};
 use bcode_code_review_models::review_publisher_contract as publisher;
 use bcode_code_review_models::{
@@ -1044,8 +1043,9 @@ pub async fn discover(services: ReviewServices) -> Vec<PublisherEntry> {
         .await
         .unwrap_or_default();
     for plugin_id in plugins {
-        if let Ok(manifest) =
-            invoke::<publisher::client::ManifestEndpoint>(&services, &plugin_id, &()).await
+        if let Ok(manifest) = services
+            .call_plugin::<publisher::client::ManifestEndpoint>(&plugin_id, &())
+            .await
             && !manifest
                 .pull_request_provider
                 .as_ref()
@@ -1422,44 +1422,20 @@ async fn preview(
             .await
             .map_err(|error| error.message)?,
         Some(plugin) => {
-            invoke::<publisher::client::PreviewEndpoint>(
-                services,
-                plugin,
-                &publisher::client::PreviewRequest {
-                    request: ExternalPublishReviewRequest {
-                        bundle: bundle.clone(),
-                        options: options.clone(),
+            services
+                .call_plugin::<publisher::client::PreviewEndpoint>(
+                    plugin,
+                    &publisher::client::PreviewRequest {
+                        request: ExternalPublishReviewRequest {
+                            bundle: bundle.clone(),
+                            options: options.clone(),
+                        },
                     },
-                },
-            )
-            .await?
+                )
+                .await?
         }
     };
     Ok(response.preview)
-}
-
-/// Call `E` on `plugin` with its checked frames.
-async fn invoke<E: TypedServiceEndpoint>(
-    services: &ReviewServices,
-    plugin: &str,
-    request: &E::Request,
-) -> Result<E::Response, String>
-where
-    E::Request: serde::Serialize,
-    E::Response: serde::de::DeserializeOwned,
-{
-    let frame = request_frame::<E>(request).map_err(|error| error.message)?;
-    let response = services
-        .host()
-        .invoke_plugin(
-            plugin.to_owned(),
-            E::INTERFACE_ID.as_str().to_owned(),
-            E::OPERATION.as_str().to_owned(),
-            frame,
-        )
-        .await
-        .map_err(|error| error.message)?;
-    response_of::<E>(&response).map_err(|error| error.message)
 }
 
 /// Submit the bundles not in `skip`, one at a time, saving a publish record for each success
@@ -1518,17 +1494,17 @@ pub async fn submit(
                     .await
                     .map_err(|error| error.message),
                 (_, _, Some(plugin)) => {
-                    invoke::<publisher::client::SubmitEndpoint>(
-                        &services,
-                        plugin,
-                        &publisher::client::SubmitRequest {
-                            request: ExternalPublishReviewRequest {
-                                bundle: prepared.bundle.clone(),
-                                options: options.clone(),
+                    services
+                        .call_plugin::<publisher::client::SubmitEndpoint>(
+                            plugin,
+                            &publisher::client::SubmitRequest {
+                                request: ExternalPublishReviewRequest {
+                                    bundle: prepared.bundle.clone(),
+                                    options: options.clone(),
+                                },
                             },
-                        },
-                    )
-                    .await
+                        )
+                        .await
                 }
             };
         match result {

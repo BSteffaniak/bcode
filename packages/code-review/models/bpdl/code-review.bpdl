@@ -7,6 +7,7 @@ capability REVIEW_DISCOVERY = bcode.code_review.discovery;
 capability CODE_REVIEW = bcode.code_review.service;
 capability REVIEW_SOURCE = bcode.code_review.source;
 capability REVIEW_PUBLISHER = bcode.code_review.publisher;
+capability REVIEW_IMPORTER = bcode.code_review.importer;
 
 /// Local evidence about how branches relate, and notes about them.
 ///
@@ -3709,6 +3710,31 @@ interface review-model {
         /// Publisher options.
         @default options: json,
     }
+
+    /// Read-only external review import request.
+    record external-review-import-request {
+        /// Repository root used for provider discovery.
+        repo_root: string,
+        /// Current local review files used for anchor mapping.
+        @default files: list<review-file>,
+        /// Provider options such as repository and pull request.
+        @default options: json,
+        /// Pull request to import from, when the reviewed source is a pull request of a
+        /// review-source provider; importers for that provider use it when the options name none.
+        pull_request: review-pull-request-target?,
+    }
+
+    /// External review importer manifest.
+    record review-importer-manifest {
+        /// Stable importer id.
+        id: string,
+        /// Human-readable label.
+        label: string,
+        /// Human-readable description.
+        description: string,
+        /// JSON-schema-like option description.
+        options_schema: json,
+    }
 }
 
 /// Local review state and repository reads: the operations behind the review
@@ -3886,4 +3912,16 @@ interface review-publisher {
     command preview(request: review-model.external-publish-review-request) -> review-model.publish-review-preview-response;
     /// Publish the bundle.
     command submit(request: review-model.external-publish-review-request) -> review-model.publish-review-response;
+}
+
+/// Importing review state kept somewhere else (a forge's pull request
+/// threads) into a review, read-only. A failure is the call's service error.
+@capability(REVIEW_IMPORTER)
+@interface-version(1)
+interface review-importer {
+    /// The importer's identity and options.
+    command manifest() -> review-model.review-importer-manifest;
+    /// Read external review state into threads anchored on the review; nothing is changed
+    /// remotely.
+    command import-review(request: review-model.external-review-import-request) -> review-model.external-review-import-response;
 }

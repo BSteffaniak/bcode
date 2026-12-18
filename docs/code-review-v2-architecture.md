@@ -1469,7 +1469,7 @@ runs the standalone app in process through the plugin's static CLI registration,
   target when its options name no repository or pull request (options always win, and a target
   of another provider is ignored), and summarizes `summary_only` threads.
 * **Import** (`shift+i`, `import`, or the publish menu; V1's `X` reveals a whole file in V2).
-  Importers are discovered over `bcode.review_importer/v1`; one is picked from a BMUX `menu`, its
+  Importers are discovered over `review-importer/v1`; one is picked from a BMUX `menu`, its
   options come from the same form, and `enter` imports. The request carries the review's files
   with their hunks (at most 500 files and 200,000 diff lines) and, when the review is one pull
   request or stack layer, that pull request; mapped anchors without a source get that source.
@@ -3114,7 +3114,7 @@ after 254 by +32 and its lines after 1,830 by +20.
 
 ### A.11 External import
 
-* **INV-IMP-01** `X` discovers importers over `bcode.review_importer/v1` and shows a picker (j/k,
+* **INV-IMP-01** `X` discovers importers over `review-importer/v1` and shows a picker (j/k,
   Enter, Esc). `tui.rs:8835`, `tui.rs:1149`, `tui.rs:8679`, `tui.rs:2380`, `render.rs:2209`
 * **INV-IMP-02** Importer options use the same schema-driven form as publish options. Enter
   imports. `tui.rs:8745`, `tui.rs:8788`, `tui.rs:8798`, `tui.rs:8808`
@@ -3461,7 +3461,7 @@ All of `code-review-build` is (replaced: wizard plus source editing; see INV-SRC
   * `external-import-save`, `external-imports-list`.
   * `lib.rs:174`, `models:13`–`models:70`
 * **INV-DATA-02** Provider interfaces `review-publisher/v1` (manifest / preview / submit)
-  and `bcode.review_importer/v1` (manifest / import). `models:62`–`models:70`, `gh-manifest`
+  and `review-importer/v1` (manifest / import). `models:62`–`models:70`, `gh-manifest`
 * **INV-DATA-03** State location:
   * the `[code_review]` config takes `state_location = user|repo` (default user state dir
     `/code-review`; repo uses `.bcode/code-review`) and `state_dir`;

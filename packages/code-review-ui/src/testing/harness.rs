@@ -1373,7 +1373,8 @@ impl ReviewHost for ScriptedHost {
         let plugins = if self.publisher.get().is_some()
             && (interface_id
                 == bcode_code_review_models::review_publisher_contract::INTERFACE_ID_STR
-                || interface_id == bcode_code_review_models::REVIEW_IMPORTER_INTERFACE_ID)
+                || interface_id
+                    == bcode_code_review_models::review_importer_contract::INTERFACE_ID_STR)
         {
             vec![FAKE_PUBLISHER_PLUGIN.to_owned()]
         } else {

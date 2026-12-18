@@ -11,7 +11,7 @@ name         = "GitHub Review Publisher"
 [[services]]
 class        = "service"
 description  = "Imports GitHub pull request review threads without remote mutation"
-interface_id = "bcode.review_importer/v1"
+interface_id = "review-importer/v1"
 name         = "GitHub Review Importer"
 
 [[services]]

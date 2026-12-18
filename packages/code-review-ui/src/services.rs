@@ -660,6 +660,35 @@ impl ReviewServices {
         self.host.as_ref()
     }
 
+    /// Call `E` on `plugin` with its checked frames.
+    ///
+    /// # Errors
+    ///
+    /// The plugin's failure, or a frame that does not decode.
+    pub async fn call_plugin<E: bcode_code_review::provider::TypedServiceEndpoint>(
+        &self,
+        plugin: &str,
+        request: &E::Request,
+    ) -> Result<E::Response, String>
+    where
+        E::Request: serde::Serialize,
+        E::Response: serde::de::DeserializeOwned,
+    {
+        let frame = bcode_code_review::provider::request_frame::<E>(request)
+            .map_err(|error| error.message)?;
+        let response = self
+            .host
+            .invoke_plugin(
+                plugin.to_owned(),
+                E::INTERFACE_ID.as_str().to_owned(),
+                E::OPERATION.as_str().to_owned(),
+                frame,
+            )
+            .await
+            .map_err(|error| error.message)?;
+        bcode_code_review::provider::response_of::<E>(&response).map_err(|error| error.message)
+    }
+
     /// Provider transport over the host's plugin services.
     #[must_use]
     pub fn transport(&self) -> HostTransport<'_> {

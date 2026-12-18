@@ -7,7 +7,7 @@
 //! Serves three interfaces as thin adapters over `bcode_code_review_github`, which the review
 //! itself links and calls in-process: the review publisher (`review-publisher/v1`, which
 //! submits through the provider's `review-submit`), the read-only review importer
-//! (`bcode.review_importer/v1`, which reads the provider's `review_source.pulls.activity`), and
+//! (`review-importer/v1`, which reads the provider's `pulls-activity`), and
 //! the review-source provider (`review-source/v1`) itself.
 
 use bcode_code_review_github::{GitHubReviewSource, review_draft};
@@ -15,15 +15,13 @@ use bcode_code_review_models::{
     DraftAnchor, ExternalAnchorMappingStatus, ExternalPublishReviewRequest,
     ExternalReviewAnchorMapping, ExternalReviewComment, ExternalReviewIdentity,
     ExternalReviewImportRequest, ExternalReviewImportResponse, ExternalReviewThread,
-    ExternalReviewThreadState, OP_REVIEW_IMPORTER_IMPORT, OP_REVIEW_IMPORTER_MANIFEST,
-    PublishReviewPreviewResponse, PublishReviewResponse, PullLocator, REVIEW_IMPORTER_INTERFACE_ID,
+    ExternalReviewThreadState, PublishReviewPreviewResponse, PublishReviewResponse, PullLocator,
     RemoteAnchor, RemoteThread, ReviewAnchorKind, ReviewBundle, ReviewImporterManifest,
     ReviewPublisherCapabilities, ReviewPublisherManifest, ReviewSourcePullsActivityRequest,
     ReviewSubmitRequest, ReviewVerdict,
 };
 use bcode_code_review_provider::{ProviderCallError, ReviewSourceProvider};
 use bcode_plugin_sdk::prelude::*;
-use serde::Serialize;
 use std::env;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -47,14 +45,9 @@ impl RustPlugin for GitHubReviewPublisherPlugin {
             bcode_code_review_models::review_publisher_contract::INTERFACE_ID_STR => {
                 publish(&context.request)
             }
-            REVIEW_IMPORTER_INTERFACE_ID => match context.request.operation.as_str() {
-                OP_REVIEW_IMPORTER_MANIFEST => json_response(&github_importer_manifest()),
-                OP_REVIEW_IMPORTER_IMPORT => import(&context.request),
-                _ => ServiceResponse::error(
-                    "unsupported_operation",
-                    "unsupported GitHub importer operation",
-                ),
-            },
+            bcode_code_review_models::review_importer_contract::INTERFACE_ID_STR => {
+                import(&context.request)
+            }
             bcode_code_review_models::review_source_contract::INTERFACE_ID_STR => {
                 match bcode_code_review_provider::serve_review_source(
                     &GitHubReviewSource,
@@ -88,14 +81,27 @@ fn github_importer_manifest() -> ReviewImporterManifest {
     }
 }
 
+/// Answer one `review-importer/v1` operation.
 fn import(request: &ServiceRequest) -> ServiceResponse {
-    let request: ExternalReviewImportRequest = match serde_json::from_slice(&request.payload) {
-        Ok(request) => request,
-        Err(error) => return ServiceResponse::error("invalid_request", error.to_string()),
+    use bcode_code_review_models::review_importer_contract::client as importer;
+    use bcode_code_review_provider::{TypedServiceEndpoint as _, serve};
+    let operation = request.operation.as_str();
+    let answer = if operation == importer::ManifestEndpoint::OPERATION.as_str() {
+        serve::<importer::ManifestEndpoint>(&request.payload, |()| Ok(github_importer_manifest()))
+    } else if operation == importer::ImportReviewEndpoint::OPERATION.as_str() {
+        serve::<importer::ImportReviewEndpoint>(&request.payload, |call| {
+            import_for_request(&call.request)
+                .map_err(|error| ProviderCallError::new("github_import_failed", error.to_string()))
+        })
+    } else {
+        Err(ProviderCallError::new(
+            "unsupported_operation",
+            "unsupported GitHub importer operation",
+        ))
     };
-    match import_for_request(&request) {
-        Ok(response) => json_response(&response),
-        Err(error) => ServiceResponse::error("github_import_failed", error.to_string()),
+    match answer {
+        Ok(payload) => ServiceResponse::ok(payload),
+        Err(error) => ServiceResponse::error(error.code, error.message),
     }
 }
 
@@ -104,13 +110,13 @@ fn import_for_request(
 ) -> Result<ExternalReviewImportResponse, GitHubPublisherError> {
     let options = GitHubPublishOptions::for_import(
         &request.options,
-        &request.repo_root,
+        std::path::Path::new(&request.repo_root),
         request.pull_request.as_ref(),
     )?;
     let repository = options.resolve_repository()?;
     let number = options.resolve_pull_request()?;
     let activity = GitHubReviewSource.get_activity(&ReviewSourcePullsActivityRequest {
-        repo_path: request.repo_root.display().to_string(),
+        repo_path: request.repo_root.clone(),
         repository: Some(repository.value),
         numbers: vec![number.value],
     })?;
@@ -721,13 +727,6 @@ enum GitHubPublisherError {
     Provider(#[from] ProviderCallError),
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
-    }
-}
-
 bcode_plugin_sdk::define_plugin!(
     GitHubReviewPublisherPlugin,
     metadata = bcode_plugin_sdk::definition::PluginMetadata {
@@ -748,7 +747,9 @@ bcode_plugin_sdk::define_plugin!(
 /// The BPDL contracts the plugin serves.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    use bcode_code_review_models::{review_publisher_contract, review_source_contract};
+    use bcode_code_review_models::{
+        review_importer_contract, review_publisher_contract, review_source_contract,
+    };
     use bcode_plugin_sdk::definition::{ProductRegistrations, ProductServiceContract};
     let packages = bcode_code_review_models::bpdl::SERVICE_PACKAGES;
     ProductRegistrations::default()
@@ -762,6 +763,11 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
             review_publisher_contract::SERVICE_CONTRACT,
             packages,
         ))
+        .with_service_contract(ProductServiceContract::new(
+            review_importer_contract::INTERFACE_ID,
+            review_importer_contract::SERVICE_CONTRACT,
+            packages,
+        ))
 }
 
 #[cfg(test)]
@@ -771,7 +777,6 @@ mod tests {
         DiffSide, DraftComment, Participant, RemoteComment, ReviewBundleLine, ReviewBundleThread,
         ReviewLineKind, ReviewTarget, ReviewThreadKind, ReviewThreadSeverity,
     };
-    use std::path::PathBuf;
 
     #[test]
     fn manifest_uses_external_publisher_interface() {
@@ -848,8 +853,10 @@ mod tests {
 
         assert_eq!(manifest.id, PUBLISHER_ID);
         assert!(manifest.description.contains("read-only"));
-        assert_eq!(REVIEW_IMPORTER_INTERFACE_ID, "bcode.review_importer/v1");
-        assert_eq!(OP_REVIEW_IMPORTER_IMPORT, "review.importer.import");
+        assert_eq!(
+            bcode_code_review_models::review_importer_contract::INTERFACE_ID_STR,
+            "review-importer/v1"
+        );
     }
 
     #[test]
@@ -963,7 +970,7 @@ mod tests {
     ) -> ExternalReviewImportRequest {
         ExternalReviewImportRequest {
             pull_request: None,
-            repo_root: PathBuf::from("/repo"),
+            repo_root: "/repo".to_owned(),
             files: vec![bcode_code_review_models::ReviewFile {
                 old_path: None,
                 new_path: Some("src/lib.rs".to_string()),

@@ -1,7 +1,7 @@
 //! Importing an external review: a modal flow over BMUX `picker_frame`, `menu`,
 //! and `form`/`form_field`.
 //!
-//! 1. **Importer**: every `bcode.review_importer/v1` importer.
+//! 1. **Importer**: every `review-importer/v1` importer.
 //! 2. **Options**: the importer's options schema as a form. When the review is one pull
 //!    request (or stack layer) the request names it, so the provider's importer needs nothing.
 //! 3. **Import**: the importer maps external threads onto the review's files (their hunks are
@@ -12,12 +12,11 @@ use super::modal::{self, MenuPanel};
 use super::options_form::{FormKey, OptionsForm};
 use super::services::ReviewServices;
 use super::theme::ReviewTheme;
+use bcode_code_review_models::review_importer_contract as importer;
 use bcode_code_review_models::{
-    ExternalReviewImportRecord, ExternalReviewImportRequest, ExternalReviewImportResponse,
-    OP_REVIEW_IMPORTER_IMPORT, OP_REVIEW_IMPORTER_MANIFEST, REVIEW_IMPORTER_INTERFACE_ID,
-    ResolvedSource, ReviewFile, ReviewFileHunksRequest, ReviewFileHunksResponse,
-    ReviewImporterManifest, ReviewIndexEntry, ReviewPullRequestTarget,
-    SaveExternalReviewImportRequest, SaveExternalReviewImportResponse,
+    ExternalReviewImportRecord, ExternalReviewImportRequest, ResolvedSource, ReviewFile,
+    ReviewFileHunksRequest, ReviewFileHunksResponse, ReviewImporterManifest, ReviewIndexEntry,
+    ReviewPullRequestTarget, SaveExternalReviewImportRequest, SaveExternalReviewImportResponse,
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::component::LayoutNode;
@@ -363,24 +362,15 @@ impl ImportFlow {
 pub async fn discover(services: ReviewServices) -> Vec<ImporterEntry> {
     let plugins = services
         .host()
-        .plugins_serving(REVIEW_IMPORTER_INTERFACE_ID.to_owned())
+        .plugins_serving(importer::INTERFACE_ID_STR.to_owned())
         .await
         .unwrap_or_default();
     let mut entries = Vec::new();
     for plugin_id in plugins {
-        let Ok(payload) = services
-            .host()
-            .invoke_plugin(
-                plugin_id.clone(),
-                REVIEW_IMPORTER_INTERFACE_ID.to_owned(),
-                OP_REVIEW_IMPORTER_MANIFEST.to_owned(),
-                b"{}".to_vec(),
-            )
+        if let Ok(manifest) = services
+            .call_plugin::<importer::client::ManifestEndpoint>(&plugin_id, &())
             .await
-        else {
-            continue;
-        };
-        if let Ok(manifest) = serde_json::from_slice::<ReviewImporterManifest>(&payload) {
+        {
             entries.push(ImporterEntry {
                 manifest,
                 plugin_id,
@@ -456,24 +446,17 @@ pub async fn import(
         });
     }
     let request = ExternalReviewImportRequest {
-        repo_root: context.repo_path.clone(),
+        repo_root: context.repo_path.display().to_string(),
         files,
         options,
         pull_request: context.target.as_ref().map(|(_, target)| target.clone()),
     };
-    let payload = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
-    let response = services
-        .host()
-        .invoke_plugin(
-            importer.plugin_id.clone(),
-            REVIEW_IMPORTER_INTERFACE_ID.to_owned(),
-            OP_REVIEW_IMPORTER_IMPORT.to_owned(),
-            payload,
+    let mut import = services
+        .call_plugin::<importer::client::ImportReviewEndpoint>(
+            &importer.plugin_id,
+            &importer::client::ImportReviewRequest { request },
         )
-        .await
-        .map_err(|error| error.message)?;
-    let mut import: ExternalReviewImportResponse = serde_json::from_slice(&response)
-        .map_err(|error| format!("unexpected import response: {error}"))?;
+        .await?;
     if import.importer_id != importer.manifest.id {
         return Err(format!(
             "importer {} answered as {}",

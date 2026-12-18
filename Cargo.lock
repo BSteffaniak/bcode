@@ -2764,7 +2764,6 @@ dependencies = [
  "bcode_code_review_models",
  "bcode_code_review_provider",
  "bcode_plugin_sdk",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]

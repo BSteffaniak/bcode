@@ -1,6 +1,6 @@
 //! An in-process external review publisher and importer for app tests.
 //!
-//! It serves `review-publisher/v1` and `bcode.review_importer/v1`. The publisher
+//! It serves `review-publisher/v1` and `review-importer/v1`. The publisher
 //! publishes pull requests of the fake review-source provider, previews each bundle as plain
 //! text, and records every bundle it submits; the importer answers with configured threads.
 
@@ -8,8 +8,7 @@ use super::fake_provider::FAKE_PROVIDER;
 use crate::provider::ProviderCallError;
 use bcode_code_review_models::{
     ExternalReviewImportRequest, ExternalReviewImportResponse, ExternalReviewThread,
-    OP_REVIEW_IMPORTER_IMPORT, OP_REVIEW_IMPORTER_MANIFEST, PublishReviewPreviewResponse,
-    PublishReviewResponse, REVIEW_IMPORTER_INTERFACE_ID, ReviewBundle, ReviewImporterManifest,
+    PublishReviewPreviewResponse, PublishReviewResponse, ReviewBundle, ReviewImporterManifest,
     ReviewPublisherCapabilities, ReviewPublisherManifest,
 };
 use std::fmt::Write as _;
@@ -115,10 +114,22 @@ impl FakePublisher {
         if interface == bcode_code_review_models::review_publisher_contract::INTERFACE_ID_STR {
             return self.publish(operation, payload);
         }
-        let encode = |value: serde_json::Value| Ok(serde_json::to_vec(&value).expect("encodes"));
-        match (interface, operation) {
-            (REVIEW_IMPORTER_INTERFACE_ID, OP_REVIEW_IMPORTER_MANIFEST) => encode(
-                serde_json::to_value(ReviewImporterManifest {
+        if interface == bcode_code_review_models::review_importer_contract::INTERFACE_ID_STR {
+            return self.import(operation, payload);
+        }
+        Err(ProviderCallError {
+            code: "unsupported_operation".to_owned(),
+            message: format!("{interface} {operation}"),
+        })
+    }
+
+    /// Answer one `review-importer/v1` operation.
+    fn import(&self, operation: &str, frame: &[u8]) -> Result<Vec<u8>, ProviderCallError> {
+        use bcode_code_review_models::review_importer_contract::client as importer;
+        use bcode_code_review_provider::{TypedServiceEndpoint as _, serve};
+        if operation == importer::ManifestEndpoint::OPERATION.as_str() {
+            return serve::<importer::ManifestEndpoint>(frame, |()| {
+                Ok(ReviewImporterManifest {
                     id: FAKE_IMPORTER.to_owned(),
                     label: "Fake forge review".to_owned(),
                     description: "Import fake pull request threads".to_owned(),
@@ -127,26 +138,25 @@ impl FakePublisher {
                         "properties": { "pull_request": { "type": "string" } }
                     }),
                 })
-                .expect("manifest"),
-            ),
-            (REVIEW_IMPORTER_INTERFACE_ID, OP_REVIEW_IMPORTER_IMPORT) => {
-                let request: ExternalReviewImportRequest =
-                    serde_json::from_slice(payload).expect("import request");
-                self.imports.lock().expect("imports lock").push(request);
-                encode(
-                    serde_json::to_value(ExternalReviewImportResponse {
-                        importer_id: FAKE_IMPORTER.to_owned(),
-                        threads: self.threads.clone(),
-                        warnings: Vec::new(),
-                    })
-                    .expect("import"),
-                )
-            }
-            _ => Err(ProviderCallError {
-                code: "unsupported_operation".to_owned(),
-                message: format!("{interface} {operation}"),
-            }),
+            });
         }
+        if operation == importer::ImportReviewEndpoint::OPERATION.as_str() {
+            return serve::<importer::ImportReviewEndpoint>(frame, |call| {
+                self.imports
+                    .lock()
+                    .expect("imports lock")
+                    .push(call.request);
+                Ok(ExternalReviewImportResponse {
+                    importer_id: FAKE_IMPORTER.to_owned(),
+                    threads: self.threads.clone(),
+                    warnings: Vec::new(),
+                })
+            });
+        }
+        Err(ProviderCallError {
+            code: "unsupported_operation".to_owned(),
+            message: operation.to_owned(),
+        })
     }
 }
 
