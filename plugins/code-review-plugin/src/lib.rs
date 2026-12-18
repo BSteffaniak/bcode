@@ -97,7 +97,9 @@ impl ConcurrentRustPlugin for CodeReviewPlugin {
         if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
             return tools::invoke_service(&self.data, &context);
         }
-        if context.request.interface_id == bcode_code_review_models::REVIEW_DISCOVERY_INTERFACE_ID {
+        if context.request.interface_id
+            == bcode_code_review_models::review_discovery_contract::INTERFACE_ID.as_str()
+        {
             return service::dispatch_discovery(&context.request);
         }
         if context.request.interface_id != CODE_REVIEW_SERVICE_INTERFACE_ID {
@@ -181,7 +183,12 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 /// Component capabilities retained by the same shared plugin instance.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            bcode_code_review_models::review_discovery_contract::INTERFACE_ID,
+            bcode_code_review_models::review_discovery_contract::SERVICE_CONTRACT,
+            bcode_code_review_models::bpdl::SERVICE_PACKAGES,
+        ));
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         cli: Some(cli_registration()),

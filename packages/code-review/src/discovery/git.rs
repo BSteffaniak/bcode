@@ -52,7 +52,7 @@ impl DiscoveryContributor for GitDiscovery {
 /// * [`DataError::Git`] or [`DataError::Io`] when git cannot list references. A seed or trunk
 ///   that does not name a branch is skipped.
 pub fn discover(request: &ReviewDiscoveryRequest) -> Result<ReviewDiscoveryResponse, DataError> {
-    let root = request.repo_path.as_path();
+    let root = Path::new(&request.repo_path);
     let trunk = match request.trunk.clone() {
         Some(trunk) => Some(trunk),
         None => default_branch(root)?,
@@ -200,7 +200,7 @@ mod tests {
         run(root, &["update-ref", "refs/remotes/origin/c", "c"]);
         let answer = |seed: &str, trunk: Option<&str>| {
             discover(&ReviewDiscoveryRequest {
-                repo_path: root.to_path_buf(),
+                repo_path: root.to_string_lossy().into_owned(),
                 branches: vec![seed.to_owned()],
                 trunk: trunk.map(str::to_owned),
             })

@@ -79,7 +79,7 @@ the same code inside Bcode. Its integrations follow the same rule.
   ordinary concurrency, cancellation, and progress. `bcode-review` needs no installed Bcode for
   pull requests or stacks.
 * **Bcode plugins wrap the same crates.** `github-review-publisher-plugin` and `graphite-plugin`
-  keep serving `bcode.review_source/v1` and `bcode.review_discovery/v1` for agents and other
+  keep serving `bcode.review_source/v1` and `review-discovery/v1` for agents and other
   plugins, as thin adapters over those crates.
 * **Plugins still extend the review.** The registry adds the providers and contributors that a
   running Bcode's plugins offer (the existing host routing), skipping those it already has
@@ -124,7 +124,7 @@ events and cancellation still do not cross the host for plugin-backed providers.
   independent batches in parallel rather than serializing them on one connection lock.
   Plugin-backed providers are bounded by their plugin's declared concurrency.
 
-### Discovery (`bcode.review_discovery/v1`)
+### Discovery (`review-discovery/v1`)
 
 Unchanged in role ([`review-discovery.md`](review-discovery.md)): local, fast evidence. Two
 additions: its answers are cached and invalidated by the tips of the refs they read (Graphite's

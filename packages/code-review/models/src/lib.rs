@@ -11,7 +11,6 @@ mod data;
 mod guide;
 mod history;
 mod paths;
-mod review_discovery;
 mod review_source;
 mod series;
 
@@ -22,9 +21,32 @@ pub use data::*;
 pub use guide::*;
 pub use history::*;
 pub use paths::*;
-pub use review_discovery::*;
 pub use review_source::*;
 pub use series::*;
+
+/// Code review's contracts generated from `bpdl/code-review.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/code_review.rs"));
+}
+
+/// Interface identity, operations and endpoints of `review-discovery/v1`: local evidence
+/// about how branches relate, and notes about them (see `docs/review-discovery.md`).
+pub use bpdl::review_discovery as review_discovery_contract;
+pub use bpdl::review_discovery::{
+    AnnotationSeverity, BranchAnnotation, BranchLink, ReviewDiscoveryManifest,
+    ReviewDiscoveryRequest, ReviewDiscoveryResponse,
+};
+
+/// Most links, related branches, or annotations one discovery contributor returns.
+pub const REVIEW_DISCOVERY_MAX_ITEMS: usize = 1_000;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};

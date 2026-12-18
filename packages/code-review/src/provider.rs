@@ -3,7 +3,7 @@
 //! A [`ProviderRegistry`] holds the providers and contributors a review can ask: the built-in
 //! ones the application links and calls in-process (GitHub, git history, Graphite), plus any a
 //! running Bcode offers through its plugins ([`plugin_manifests`] finds them; the application
-//! wraps them as [`JsonReviewSource`] / [`JsonDiscovery`]). Built-in ones win over plugin ones with
+//! wraps them as [`JsonReviewSource`] / [`RemoteDiscovery`]). Built-in ones win over plugin ones with
 //! the same id, so nothing built in depends on Bcode.
 //!
 //! Every call here blocks (providers run git and talk to the network); callers run them on
@@ -13,20 +13,20 @@
 //! values. Without a matching provider a source gets no answer and resolves to a
 //! `provider_required` diagnostic; every other source keeps working.
 
+use bcode_code_review_provider::TypedServiceEndpoint as _;
 pub use bcode_code_review_provider::{
-    Cancel, DiscoveryContributor, JsonCall, JsonDiscovery, JsonReviewSource, ProviderCallError,
-    ProviderResult, ReviewSourceProvider, cancelled, with_cancel,
+    Cancel, DiscoveryContributor, JsonCall, JsonReviewSource, ProviderCallError, ProviderResult,
+    RemoteDiscovery, ReviewSourceProvider, ServiceCall, cancelled, with_cancel,
 };
 
 use bcode_code_review_models::{
-    OP_REVIEW_DISCOVERY_MANIFEST, OP_REVIEW_SOURCE_MANIFEST, PullRequestSummary,
-    REVIEW_DISCOVERY_INTERFACE_ID, REVIEW_SOURCE_ERROR_FAILED, REVIEW_SOURCE_ERROR_PULL_NOT_FOUND,
-    REVIEW_SOURCE_INTERFACE_ID, ResolveReviewSourcesRequest, ReviewDiscoveryManifest,
-    ReviewPullFetchResult, ReviewPullFetchTarget, ReviewSource, ReviewSourceKind,
-    ReviewSourceProviderManifest, ReviewSourceProviderOutcome, ReviewSourceProviderResolution,
-    ReviewSourcePullFetchRequest, ReviewSourcePullsFetchRequest, ReviewSourcePullsGetRequest,
-    ReviewSourcePullsListRequest, ReviewSourcePullsListResponse, ReviewSourceStackResolveRequest,
-    ReviewSourceStackResolveResponse, ReviewStack,
+    OP_REVIEW_SOURCE_MANIFEST, PullRequestSummary, REVIEW_SOURCE_ERROR_FAILED,
+    REVIEW_SOURCE_ERROR_PULL_NOT_FOUND, REVIEW_SOURCE_INTERFACE_ID, ResolveReviewSourcesRequest,
+    ReviewDiscoveryManifest, ReviewPullFetchResult, ReviewPullFetchTarget, ReviewSource,
+    ReviewSourceKind, ReviewSourceProviderManifest, ReviewSourceProviderOutcome,
+    ReviewSourceProviderResolution, ReviewSourcePullFetchRequest, ReviewSourcePullsFetchRequest,
+    ReviewSourcePullsGetRequest, ReviewSourcePullsListRequest, ReviewSourcePullsListResponse,
+    ReviewSourceStackResolveRequest, ReviewSourceStackResolveResponse, ReviewStack,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -493,20 +493,18 @@ pub async fn plugin_manifests<T: ProviderTransport + Sync>(
         }
     }
     let mut contributors = Vec::new();
-    for plugin_id in transport
-        .plugins_serving(REVIEW_DISCOVERY_INTERFACE_ID)
-        .await?
-    {
-        if let Ok(payload) = transport
-            .invoke(
-                &plugin_id,
-                REVIEW_DISCOVERY_INTERFACE_ID,
-                OP_REVIEW_DISCOVERY_MANIFEST,
-                b"{}".to_vec(),
-            )
-            .await
-            && let Ok(manifest) = serde_json::from_slice(&payload)
-        {
+    let discovery = bcode_code_review_models::review_discovery_contract::INTERFACE_ID_STR;
+    for plugin_id in transport.plugins_serving(discovery).await? {
+        type Manifest =
+            bcode_code_review_models::review_discovery_contract::client::ManifestEndpoint;
+        let manifest = match bcode_code_review_provider::request_frame::<Manifest>(&()) {
+            Ok(request) => transport
+                .invoke(&plugin_id, discovery, Manifest::OPERATION.as_str(), request)
+                .await
+                .and_then(|payload| bcode_code_review_provider::response_of::<Manifest>(&payload)),
+            Err(error) => Err(error),
+        };
+        if let Ok(manifest) = manifest {
             contributors.push((plugin_id, manifest));
         }
     }

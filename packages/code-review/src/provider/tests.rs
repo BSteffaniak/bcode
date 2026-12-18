@@ -9,10 +9,9 @@ use crate::testing::fixture::{
     FixtureSpec, GitFixture, HEAD_BRANCH, STACK_BRANCHES, STACK_SHARED_FILE,
 };
 use bcode_code_review_models::{
-    AnnotationSeverity, BranchAnnotation, BranchLink, OP_REVIEW_DISCOVERY_DISCOVER,
-    OP_REVIEW_DISCOVERY_MANIFEST, OP_REVIEW_SOURCE_PULL_FETCH, OP_REVIEW_SOURCE_PULLS_FETCH,
-    OP_REVIEW_SOURCE_PULLS_LIST, OP_REVIEW_SOURCE_STACK_RESOLVE, PullRequestSummary,
-    REVIEW_DIAGNOSTIC_PROVIDER_FAILED, REVIEW_DIAGNOSTIC_PROVIDER_REQUIRED,
+    AnnotationSeverity, BranchAnnotation, BranchLink, OP_REVIEW_SOURCE_PULL_FETCH,
+    OP_REVIEW_SOURCE_PULLS_FETCH, OP_REVIEW_SOURCE_PULLS_LIST, OP_REVIEW_SOURCE_STACK_RESOLVE,
+    PullRequestSummary, REVIEW_DIAGNOSTIC_PROVIDER_FAILED, REVIEW_DIAGNOSTIC_PROVIDER_REQUIRED,
     REVIEW_DIAGNOSTIC_UNRESOLVED_REVISION, REVIEW_SOURCE_ERROR_UNAUTHENTICATED,
     ResolveReviewSourcesResponse, ResolvedReviewStack, ResolvedStackLayer, ReviewDiscoveryManifest,
     ReviewDiscoveryRequest, ReviewDiscoveryResponse, ReviewFileHunksRequest, ReviewLineKind,
@@ -149,27 +148,6 @@ impl FakeProvider {
         }
     }
 
-    /// Answer the discovery contributor's operations.
-    fn discovered(&self, operation: &str, payload: &[u8]) -> Vec<u8> {
-        match operation {
-            OP_REVIEW_DISCOVERY_MANIFEST => serde_json::to_vec(&ReviewDiscoveryManifest {
-                id: "fake".into(),
-                label: "Fake tool".into(),
-            }),
-            OP_REVIEW_DISCOVERY_DISCOVER => {
-                let request: ReviewDiscoveryRequest =
-                    serde_json::from_slice(payload).expect("discovery request");
-                self.calls
-                    .lock()
-                    .expect("calls")
-                    .push(format!("{operation} {}", request.branches.join(" ")));
-                serde_json::to_vec(self.discovery.as_ref().expect("discovery enabled"))
-            }
-            other => panic!("unexpected discovery operation {other}"),
-        }
-        .expect("encode")
-    }
-
     fn answer(&self, operation: &str, payload: &[u8]) -> Result<Vec<u8>, ProviderCallError> {
         let encode = |value: &dyn erased::Encode| Ok(value.encode());
         match operation {
@@ -267,8 +245,33 @@ mod erased {
     }
 }
 
+/// The discovery contributor's answers, recording each `discover` call as
+/// `discover <branches>`.
+impl DiscoveryContributor for FakeProvider {
+    fn manifest(&self) -> ReviewDiscoveryManifest {
+        ReviewDiscoveryManifest {
+            id: "fake".into(),
+            label: "Fake tool".into(),
+        }
+    }
+
+    fn discover(
+        &self,
+        request: &ReviewDiscoveryRequest,
+    ) -> Result<ReviewDiscoveryResponse, ProviderCallError> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push(format!("{DISCOVER_CALL} {}", request.branches.join(" ")));
+        Ok(self.discovery.clone().expect("discovery enabled"))
+    }
+}
+
+/// How [`FakeProvider`] records a discovery call.
+const DISCOVER_CALL: &str = "discover";
+
 /// A registry with `fake` as its provider (when enabled) and its discovery contributor (when it
-/// has an answer), both reached through the JSON adapters.
+/// has an answer), both reached through their served contracts.
 fn registry(fake: &FakeProvider) -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
     if fake.enabled {
@@ -286,12 +289,11 @@ fn registry(fake: &FakeProvider) -> ProviderRegistry {
     }
     if fake.discovery.is_some() {
         let served = fake.clone();
-        registry.add_contributor(Arc::new(JsonDiscovery::new(
-            ReviewDiscoveryManifest {
-                id: "fake".into(),
-                label: "Fake tool".into(),
-            },
-            Box::new(move |operation, payload| Ok(served.discovered(operation, &payload))),
+        registry.add_contributor(Arc::new(RemoteDiscovery::new(
+            DiscoveryContributor::manifest(fake),
+            Box::new(move |operation, payload| {
+                bcode_code_review_provider::serve_discovery(&served, operation, &payload)
+            }),
         )));
     }
     registry
@@ -534,10 +536,7 @@ fn discovery_hints_go_to_the_provider_and_its_warnings_onto_the_stack() {
         "{calls:?}"
     );
     assert!(
-        calls.contains(&format!(
-            "{OP_REVIEW_DISCOVERY_DISCOVER} {}",
-            STACK_BRANCHES[2]
-        )),
+        calls.contains(&format!("{DISCOVER_CALL} {}", STACK_BRANCHES[2])),
         "{calls:?}"
     );
     let resolve = calls
@@ -606,10 +605,7 @@ fn a_pull_request_a_provider_reported_before_is_not_looked_up_again_for_discover
         "{calls:?}"
     );
     assert!(
-        calls.contains(&format!(
-            "{OP_REVIEW_DISCOVERY_DISCOVER} {}",
-            STACK_BRANCHES[2]
-        )),
+        calls.contains(&format!("{DISCOVER_CALL} {}", STACK_BRANCHES[2])),
         "{calls:?}"
     );
     // The resolved stack's layers are noted too.

@@ -1,4 +1,4 @@
-//! Client-side discovery (`bcode.review_discovery/v1`): gathering contributors' local evidence
+//! Client-side discovery (`review-discovery/v1`): gathering contributors' local evidence
 //! into hints for review-source providers and warnings on the stacks they resolve.
 //!
 //! Contributors only suggest; the provider decides. Hints change how many queries a provider
@@ -216,7 +216,7 @@ pub fn discover(
     trunk: Option<&str>,
 ) -> Discovery {
     let request = ReviewDiscoveryRequest {
-        repo_path: repo_path.to_path_buf(),
+        repo_path: repo_path.to_string_lossy().into_owned(),
         branches: branches.to_vec(),
         trunk: trunk.map(str::to_owned),
     };
@@ -297,13 +297,14 @@ fn kept_answer(
         .next()
         .and_then(|entry| serde_json::from_str::<KeptAnswer>(&entry.value).ok());
     if let Some(kept) = kept
-        && refs_digest(&request.repo_path, &kept.answer.read).as_deref() == Some(&kept.digest)
+        && refs_digest(Path::new(&request.repo_path), &kept.answer.read).as_deref()
+            == Some(&kept.digest)
     {
         return Ok(kept.answer);
     }
     let answer = ask()?;
     if !answer.read.is_empty()
-        && let Some(digest) = refs_digest(&request.repo_path, &answer.read)
+        && let Some(digest) = refs_digest(Path::new(&request.repo_path), &answer.read)
         && let Ok(value) = serde_json::to_string(&KeptAnswer {
             digest,
             answer: answer.clone(),

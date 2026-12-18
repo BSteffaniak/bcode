@@ -1,0 +1,91 @@
+/// Code review's service contracts: local evidence about how branches relate
+/// (`review-discovery`), and what forges and stacking tools answer about pull
+/// requests and reviews. Every type is tool-neutral.
+plugin bcode.code_review version 1;
+
+capability REVIEW_DISCOVERY = bcode.code_review.discovery;
+
+/// Local evidence about how branches relate, and notes about them.
+///
+/// Contributors (git itself, stacking tools such as Graphite) answer from
+/// local state only. Their answers are hints for review-source providers,
+/// which stay authoritative, and annotations the app shows; see
+/// `docs/review-discovery.md`.
+@capability(REVIEW_DISCOVERY)
+@interface-version(1)
+interface review-discovery {
+    /// A contributor's identity.
+    record review-discovery-manifest {
+        /// Stable contributor id, the source of its links and annotations.
+        id: string,
+        /// Display name, shown with its annotations (for example "Graphite").
+        label: string,
+    }
+
+    /// What to discover around.
+    record review-discovery-request {
+        /// Absolute path of the local repository.
+        repo_path: string,
+        /// Branches the client cares about (for example a pull request's head
+        /// branch). A contributor answers about their neighborhood, and may
+        /// answer more when that is as cheap.
+        @default branches: list<string>,
+        /// The repository's default branch, when known.
+        trunk: string?,
+    }
+
+    /// `branch` is stacked on `parent`.
+    record branch-link {
+        /// The child branch.
+        branch: string,
+        /// Its parent branch.
+        parent: string,
+        /// The parent commit the contributor recorded for the link, when it
+        /// records one.
+        parent_oid: string?,
+    }
+
+    /// How much an annotation matters.
+    enum annotation-severity {
+        /// Worth knowing.
+        info,
+        /// Worth acting on.
+        warning,
+    }
+
+    /// A note about a branch.
+    record branch-annotation {
+        /// The branch it is about.
+        branch: string,
+        /// How much it matters.
+        severity: annotation-severity,
+        /// Stable code, unique per contributor (for example `needs_restack`).
+        code: string,
+        /// Human-readable text.
+        message: string,
+    }
+
+    /// A contributor's answer. Each list holds at most
+    /// `REVIEW_DISCOVERY_MAX_ITEMS` entries.
+    record review-discovery-response {
+        /// Parent links the contributor knows.
+        @default links: list<branch-link>,
+        /// Branches likely related to the requested ones whose position is
+        /// unknown.
+        @default related: list<string>,
+        /// Notes about branches.
+        @default annotations: list<branch-annotation>,
+        /// Reference namespaces the answer was read from (`refs/heads/`, say):
+        /// while every reference under them points where it did, the same
+        /// request gets the same answer, so the client may keep it. Empty: not
+        /// to be kept.
+        @default read: list<string>,
+    }
+
+    /// The contributor's id and label.
+    query manifest() -> review-discovery-manifest;
+    /// Links, related branches, and annotations around the requested
+    /// branches. Failures are the call's service error; callers treat them as
+    /// warnings.
+    query discover(request: review-discovery-request) -> review-discovery-response;
+}

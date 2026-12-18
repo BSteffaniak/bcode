@@ -31,7 +31,7 @@ name         = "Code Review"
 [[services]]
 class        = "service"
 description  = "Branches related to a stack by Git history, as review discovery hints"
-interface_id = "bcode.review_discovery/v1"
+interface_id = "review-discovery/v1"
 name         = "Git Review Discovery"
 
 [concurrency]

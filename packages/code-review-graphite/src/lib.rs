@@ -5,7 +5,7 @@
 //! Graphite stack discovery for code review ([`GraphiteDiscovery`], a [`DiscoveryContributor`]).
 //!
 //! The review links this crate and calls it in-process; the Graphite Bcode plugin serves the
-//! same contributor as `bcode.review_discovery/v1` for agents and other plugins.
+//! same contributor as `review-discovery/v1` for agents and other plugins.
 //!
 //! Graphite records each tracked branch's parent in git itself, one JSON blob per branch under
 //! `refs/branch-metadata/<branch>`. This plugin reads those blobs (one `git for-each-ref` and one
@@ -94,7 +94,7 @@ struct Metadata {
 pub fn discover(
     request: &ReviewDiscoveryRequest,
 ) -> Result<ReviewDiscoveryResponse, GraphiteError> {
-    let root = request.repo_path.as_path();
+    let root = std::path::Path::new(&request.repo_path);
     let metadata = read_metadata(root)?;
     if metadata.is_empty() {
         return Ok(ReviewDiscoveryResponse::default());

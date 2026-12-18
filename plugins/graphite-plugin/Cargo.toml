@@ -19,9 +19,6 @@ bcode_code_review_models   = { workspace = true }
 bcode_code_review_provider = { workspace = true }
 bcode_plugin_sdk           = { workspace = true }
 
-[dev-dependencies]
-serde_json = { workspace = true }
-
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
 # component with one of them; workspace builds never select them.

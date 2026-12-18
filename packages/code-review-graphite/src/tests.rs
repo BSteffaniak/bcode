@@ -89,7 +89,7 @@ fn repo() -> (tempfile::TempDir, PathBuf, String) {
 
 fn ask(root: &Path, seeds: &[&str]) -> ReviewDiscoveryResponse {
     discover(&ReviewDiscoveryRequest {
-        repo_path: root.to_path_buf(),
+        repo_path: root.to_string_lossy().into_owned(),
         branches: seeds.iter().map(|seed| (*seed).to_owned()).collect(),
         trunk: None,
     })
@@ -174,23 +174,27 @@ fn unreadable_metadata_is_skipped_and_repositories_without_graphite_answer_nothi
 }
 
 #[test]
-fn the_contributor_answers_through_its_trait_and_as_json() {
-    use bcode_code_review_models::OP_REVIEW_DISCOVERY_DISCOVER;
-    use bcode_code_review_provider::serve_discovery;
+fn the_contributor_answers_through_its_trait_and_its_contract() {
+    use bcode_code_review_models::review_discovery_contract::client::{
+        DiscoverEndpoint, DiscoverRequest,
+    };
+    use bcode_code_review_provider::{
+        TypedServiceEndpoint as _, request_frame, response_of, serve_discovery,
+    };
     let (_dir, root, _) = repo();
     let request = ReviewDiscoveryRequest {
-        repo_path: root,
+        repo_path: root.to_string_lossy().into_owned(),
         branches: vec!["a".into()],
         trunk: None,
     };
     assert_eq!(GraphiteDiscovery.manifest().id, GRAPHITE_DISCOVERY_ID);
     let direct = GraphiteDiscovery.discover(&request).unwrap();
     assert_eq!(links(&direct), [("a", "main"), ("b", "a")]);
-    let served: ReviewDiscoveryResponse = serde_json::from_slice(
+    let served = response_of::<DiscoverEndpoint>(
         &serve_discovery(
             &GraphiteDiscovery,
-            OP_REVIEW_DISCOVERY_DISCOVER,
-            &serde_json::to_vec(&request).unwrap(),
+            DiscoverEndpoint::OPERATION.as_str(),
+            &request_frame::<DiscoverEndpoint>(&DiscoverRequest { request }).unwrap(),
         )
         .unwrap(),
     )

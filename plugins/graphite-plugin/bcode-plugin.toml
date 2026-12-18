@@ -5,7 +5,7 @@ version = "0.0.1"
 [[services]]
 class        = "service"
 description  = "Stack parents and restack warnings from Graphite's branch metadata, as review discovery"
-interface_id = "bcode.review_discovery/v1"
+interface_id = "review-discovery/v1"
 name         = "Graphite Review Discovery"
 
 [concurrency]

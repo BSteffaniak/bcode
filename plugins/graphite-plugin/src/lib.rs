@@ -3,11 +3,11 @@
 #![allow(clippy::multiple_crate_versions)]
 
 //! Graphite stack discovery as a Bcode plugin: serves `bcode_code_review_graphite`'s contributor
-//! as `bcode.review_discovery/v1` for agents and other plugins. The review itself links that crate
+//! as `review-discovery/v1` for agents and other plugins. The review itself links that crate
 //! and calls it in-process.
 
 use bcode_code_review_graphite::GraphiteDiscovery;
-use bcode_code_review_models::REVIEW_DISCOVERY_INTERFACE_ID;
+use bcode_code_review_models::review_discovery_contract as contract;
 use bcode_code_review_provider::serve_discovery;
 use bcode_plugin_sdk::prelude::*;
 
@@ -25,10 +25,10 @@ impl RustPlugin for GraphitePlugin {
     }
 }
 
-/// Handle one `bcode.review_discovery/v1` operation.
+/// Handle one `review-discovery/v1` operation.
 #[must_use]
 pub fn invoke(request: &ServiceRequest) -> ServiceResponse {
-    if request.interface_id != REVIEW_DISCOVERY_INTERFACE_ID {
+    if request.interface_id != contract::INTERFACE_ID.as_str() {
         return ServiceResponse::error(
             "unsupported_interface",
             "unsupported Graphite service interface",
@@ -44,7 +44,13 @@ pub fn invoke(request: &ServiceRequest) -> ServiceResponse {
 /// backend service only; the plugin contributes no frontend or CLI registrations.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    bcode_plugin_sdk::definition::ProductRegistrations::default()
+    bcode_plugin_sdk::definition::ProductRegistrations::default().with_service_contract(
+        bcode_plugin_sdk::definition::ProductServiceContract::new(
+            contract::INTERFACE_ID,
+            contract::SERVICE_CONTRACT,
+            bcode_code_review_models::bpdl::SERVICE_PACKAGES,
+        ),
+    )
 }
 
 // One declaration serves bundled and native packaging; implementations export no ABI symbols.
@@ -56,18 +62,19 @@ bcode_plugin_sdk::define_plugin!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_code_review_models::{OP_REVIEW_DISCOVERY_MANIFEST, ReviewDiscoveryManifest};
+    use contract::client::ManifestEndpoint;
 
     #[test]
     fn the_plugin_serves_the_contributor_on_its_interface_only() {
-        let request = |interface: &str| ServiceRequest {
-            interface_id: interface.into(),
-            operation: OP_REVIEW_DISCOVERY_MANIFEST.into(),
-            payload: b"{}".to_vec(),
+        let request = |interface: &str| {
+            let mut request = bcode_plugin_sdk::endpoint_request::<ManifestEndpoint>(&()).unwrap();
+            interface.clone_into(&mut request.interface_id);
+            request
         };
-        let response = invoke(&request(REVIEW_DISCOVERY_INTERFACE_ID));
+        let response = invoke(&request(contract::INTERFACE_ID.as_str()));
         assert!(response.error.is_none(), "{:?}", response.error);
-        let manifest: ReviewDiscoveryManifest = serde_json::from_slice(&response.payload).unwrap();
+        let manifest =
+            bcode_plugin_sdk::decode_endpoint_response::<ManifestEndpoint>(&response).unwrap();
         assert_eq!(
             manifest.id,
             bcode_code_review_graphite::GRAPHITE_DISCOVERY_ID

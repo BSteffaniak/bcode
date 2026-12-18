@@ -2114,7 +2114,10 @@ dependencies = [
 name = "bcode_code_review_models"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_page_models",
+ "bmux_ipc",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
 ]
@@ -2126,6 +2129,7 @@ dependencies = [
  "bcode_agent_policy",
  "bcode_code_review",
  "bcode_code_review_models",
+ "bcode_code_review_provider",
  "bcode_code_review_ui",
  "bcode_command",
  "bcode_default_agents_plugin",
@@ -2145,6 +2149,7 @@ name = "bcode_code_review_provider"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_code_review_models",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
 ]
@@ -2771,7 +2776,6 @@ dependencies = [
  "bcode_code_review_models",
  "bcode_code_review_provider",
  "bcode_plugin_sdk",
- "serde_json",
 ]
 
 [[package]]

@@ -18,8 +18,8 @@
 use std::sync::{Arc, Mutex};
 
 use bcode_code_review::provider::{
-    DiscoveryContributor, JsonCall, JsonDiscovery, JsonReviewSource, ProviderCallError,
-    ProviderRegistry, ReviewSourceProvider, plugin_manifests,
+    DiscoveryContributor, JsonCall, JsonReviewSource, ProviderCallError, ProviderRegistry,
+    RemoteDiscovery, ReviewSourceProvider, plugin_manifests,
 };
 use bcode_code_review::{DataError, ReviewData, ReviewStore, StoreError};
 use bcode_code_review_models as models;
@@ -461,8 +461,11 @@ impl ReviewServices {
             }
         }
         for (plugin_id, manifest) in found.contributors {
-            let invoke = call(plugin_id, models::REVIEW_DISCOVERY_INTERFACE_ID);
-            registry.add_contributor(Arc::new(JsonDiscovery::new(manifest, invoke)));
+            let invoke = call(
+                plugin_id,
+                models::review_discovery_contract::INTERFACE_ID_STR,
+            );
+            registry.add_contributor(Arc::new(RemoteDiscovery::new(manifest, invoke)));
         }
     }
 

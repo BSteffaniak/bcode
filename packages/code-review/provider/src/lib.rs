@@ -10,21 +10,21 @@
 //!   branches relate, plus notes about them. Hints only.
 //!
 //! Built-in implementations are libraries the review links and calls in-process; the same
-//! implementations are served to Bcode's plugins as JSON operations ([`serve_review_source`],
-//! [`serve_discovery`]), and a plugin's provider can be called through the trait
-//! ([`JsonReviewSource`], [`JsonDiscovery`]). Methods block (they run git and talk to the
+//! implementations are served to Bcode's plugins ([`serve_review_source`] as JSON operations,
+//! [`serve_discovery`] as the generated `review-discovery/v1` contract's checked frames), and a
+//! plugin's provider can be called through the trait ([`JsonReviewSource`], [`RemoteDiscovery`]). Methods block (they run git and talk to the
 //! network); callers run them on blocking threads, which is also how calls proceed in parallel.
 //! See `docs/review-loading-architecture.md`.
 
+use bcode_code_review_models::review_discovery_contract::client as discovery;
 use bcode_code_review_models::{
-    CommentPostRequest, CommentPostedResponse, OP_REVIEW_DISCOVERY_DISCOVER,
-    OP_REVIEW_DISCOVERY_MANIFEST, OP_REVIEW_SOURCE_COMMENT_POST, OP_REVIEW_SOURCE_MANIFEST,
-    OP_REVIEW_SOURCE_PULL_FETCH, OP_REVIEW_SOURCE_PULLS_ACTIVITY, OP_REVIEW_SOURCE_PULLS_FETCH,
-    OP_REVIEW_SOURCE_PULLS_GET, OP_REVIEW_SOURCE_PULLS_HISTORY, OP_REVIEW_SOURCE_PULLS_LIST,
-    OP_REVIEW_SOURCE_PULLS_WATCH, OP_REVIEW_SOURCE_REVIEW_PREVIEW, OP_REVIEW_SOURCE_REVIEW_SUBMIT,
-    OP_REVIEW_SOURCE_STACK_RESOLVE, OP_REVIEW_SOURCE_THREAD_REPLY, OP_REVIEW_SOURCE_THREAD_RESOLVE,
-    REVIEW_SOURCE_ERROR_FAILED, ReviewDiscoveryManifest, ReviewDiscoveryRequest,
-    ReviewDiscoveryResponse, ReviewPreviewResponse, ReviewPullFetchResult,
+    CommentPostRequest, CommentPostedResponse, OP_REVIEW_SOURCE_COMMENT_POST,
+    OP_REVIEW_SOURCE_MANIFEST, OP_REVIEW_SOURCE_PULL_FETCH, OP_REVIEW_SOURCE_PULLS_ACTIVITY,
+    OP_REVIEW_SOURCE_PULLS_FETCH, OP_REVIEW_SOURCE_PULLS_GET, OP_REVIEW_SOURCE_PULLS_HISTORY,
+    OP_REVIEW_SOURCE_PULLS_LIST, OP_REVIEW_SOURCE_PULLS_WATCH, OP_REVIEW_SOURCE_REVIEW_PREVIEW,
+    OP_REVIEW_SOURCE_REVIEW_SUBMIT, OP_REVIEW_SOURCE_STACK_RESOLVE, OP_REVIEW_SOURCE_THREAD_REPLY,
+    OP_REVIEW_SOURCE_THREAD_RESOLVE, REVIEW_SOURCE_ERROR_FAILED, ReviewDiscoveryManifest,
+    ReviewDiscoveryRequest, ReviewDiscoveryResponse, ReviewPreviewResponse, ReviewPullFetchResult,
     ReviewSourceProviderManifest, ReviewSourcePullFetchRequest, ReviewSourcePullsActivityRequest,
     ReviewSourcePullsActivityResponse, ReviewSourcePullsFetchRequest,
     ReviewSourcePullsFetchResponse, ReviewSourcePullsGetRequest, ReviewSourcePullsGetResponse,
@@ -34,6 +34,8 @@ use bcode_code_review_models::{
     ReviewSourceStackResolveResponse, ReviewSubmitRequest, ReviewSubmitResponse,
     ThreadReplyRequest, ThreadResolveRequest, ThreadResolveResponse,
 };
+/// The generated endpoint identity [`request_frame`] and [`response_of`] take.
+pub use bmux_plugin_sdk::TypedServiceEndpoint;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -286,7 +288,7 @@ pub trait ReviewSourceProvider: Send + Sync {
     ) -> ProviderResult<ReviewSourcePullsFetchResponse>;
 }
 
-/// Local evidence about branches (`bcode.review_discovery/v1`). Every method blocks and must
+/// Local evidence about branches (`review-discovery/v1`). Every method blocks and must
 /// stay local and fast.
 pub trait DiscoveryContributor: Send + Sync {
     /// The contributor's id and label.
@@ -350,23 +352,101 @@ pub fn serve_review_source(
     }
 }
 
-/// Answer one `bcode.review_discovery/v1` operation with `contributor` (JSON in, JSON out).
+/// Answer one `review-discovery/v1` operation with `contributor`: its checked request frame
+/// in, its checked response frame out.
 ///
 /// # Errors
-/// As [`serve_review_source`].
+/// [`ERROR_INVALID_REQUEST`] for a request that is not the operation's frame,
+/// [`ERROR_UNSUPPORTED_OPERATION`] for an operation the contract does not define, else the
+/// contributor's failure.
 pub fn serve_discovery(
     contributor: &dyn DiscoveryContributor,
     operation: &str,
     payload: &[u8],
 ) -> ProviderResult<Vec<u8>> {
-    match operation {
-        OP_REVIEW_DISCOVERY_MANIFEST => encode(&contributor.manifest()),
-        OP_REVIEW_DISCOVERY_DISCOVER => encode(&contributor.discover(&decode(payload)?)?),
-        _ => Err(ProviderCallError::new(
+    if operation == discovery::ManifestEndpoint::OPERATION.as_str() {
+        serve::<discovery::ManifestEndpoint>(payload, |()| Ok(contributor.manifest()))
+    } else if operation == discovery::DiscoverEndpoint::OPERATION.as_str() {
+        serve::<discovery::DiscoverEndpoint>(payload, |call| contributor.discover(&call.request))
+    } else {
+        Err(ProviderCallError::new(
             ERROR_UNSUPPORTED_OPERATION,
             format!("unsupported review discovery operation {operation}"),
-        )),
+        ))
     }
+}
+
+/// A blocking service call to one provider: `(operation, checked request frame) → checked
+/// response frame`.
+pub type ServiceCall = Box<dyn Fn(&str, Vec<u8>) -> ProviderResult<Vec<u8>> + Send + Sync>;
+
+/// Answer `E` with `answer`: decode its checked request frame, encode the response's.
+fn serve<E: TypedServiceEndpoint>(
+    payload: &[u8],
+    answer: impl FnOnce(E::Request) -> ProviderResult<E::Response>,
+) -> ProviderResult<Vec<u8>>
+where
+    E::Request: DeserializeOwned,
+    E::Response: Serialize,
+{
+    let request = bmux_plugin_sdk::service_contract::decode_for(
+        E::INTERFACE_ID.as_str(),
+        E::SERVICE_CONTRACT,
+        payload,
+    )
+    .and_then(bmux_plugin_sdk::decode_service_message)
+    .map_err(|error| ProviderCallError::new(ERROR_INVALID_REQUEST, error.to_string()))?;
+    let response = bmux_plugin_sdk::encode_service_message(&answer(request)?)
+        .map_err(|error| ProviderCallError::new(REVIEW_SOURCE_ERROR_FAILED, error.to_string()))?;
+    Ok(bmux_plugin_sdk::service_contract::encode_response(
+        &response,
+    ))
+}
+
+/// `E`'s checked request frame carrying `request`.
+///
+/// # Errors
+/// [`REVIEW_SOURCE_ERROR_FAILED`] when the request cannot be encoded.
+pub fn request_frame<E: TypedServiceEndpoint>(request: &E::Request) -> ProviderResult<Vec<u8>> {
+    bmux_plugin_sdk::encode_service_message(request)
+        .and_then(|payload| {
+            bmux_plugin_sdk::service_contract::encode(
+                E::INTERFACE_ID.as_str(),
+                E::SERVICE_CONTRACT,
+                &payload,
+            )
+        })
+        .map_err(|error| frame_failure::<E>(&error))
+}
+
+/// The response `E`'s checked response frame carries.
+///
+/// # Errors
+/// [`REVIEW_SOURCE_ERROR_FAILED`] when `payload` is not `E`'s response frame.
+pub fn response_of<E: TypedServiceEndpoint>(payload: &[u8]) -> ProviderResult<E::Response> {
+    bmux_plugin_sdk::service_contract::decode_response(payload)
+        .and_then(bmux_plugin_sdk::decode_service_message)
+        .map_err(|error| frame_failure::<E>(&error))
+}
+
+fn frame_failure<E: TypedServiceEndpoint>(
+    error: &bmux_plugin_sdk::PluginError,
+) -> ProviderCallError {
+    ProviderCallError::new(
+        REVIEW_SOURCE_ERROR_FAILED,
+        format!("{}: {error}", E::OPERATION.as_str()),
+    )
+}
+
+/// Call `E` through `invoke` with its checked frames.
+fn call_endpoint<E: TypedServiceEndpoint>(
+    invoke: &ServiceCall,
+    request: &E::Request,
+) -> ProviderResult<E::Response> {
+    response_of::<E>(&invoke(
+        E::OPERATION.as_str(),
+        request_frame::<E>(request)?,
+    )?)
 }
 
 /// A blocking JSON call: `(operation, payload) → response payload`.
@@ -491,21 +571,22 @@ impl ReviewSourceProvider for JsonReviewSource {
     }
 }
 
-/// A discovery contributor reached through JSON operations (for example a Bcode plugin's).
-pub struct JsonDiscovery {
+/// A discovery contributor reached through `review-discovery/v1` (for example a Bcode
+/// plugin's).
+pub struct RemoteDiscovery {
     manifest: ReviewDiscoveryManifest,
-    invoke: JsonCall,
+    invoke: ServiceCall,
 }
 
-impl JsonDiscovery {
+impl RemoteDiscovery {
     /// The contributor `manifest` describes, answering through `invoke`.
     #[must_use]
-    pub fn new(manifest: ReviewDiscoveryManifest, invoke: JsonCall) -> Self {
+    pub fn new(manifest: ReviewDiscoveryManifest, invoke: ServiceCall) -> Self {
         Self { manifest, invoke }
     }
 }
 
-impl DiscoveryContributor for JsonDiscovery {
+impl DiscoveryContributor for RemoteDiscovery {
     fn manifest(&self) -> ReviewDiscoveryManifest {
         self.manifest.clone()
     }
@@ -514,7 +595,12 @@ impl DiscoveryContributor for JsonDiscovery {
         &self,
         request: &ReviewDiscoveryRequest,
     ) -> ProviderResult<ReviewDiscoveryResponse> {
-        call(&self.invoke, OP_REVIEW_DISCOVERY_DISCOVER, request)
+        call_endpoint::<discovery::DiscoverEndpoint>(
+            &self.invoke,
+            &discovery::DiscoverRequest {
+                request: request.clone(),
+            },
+        )
     }
 }
 
@@ -565,24 +651,35 @@ mod tests {
     }
 
     #[test]
-    fn json_round_trips_reach_the_same_answers_as_direct_calls() {
+    fn served_round_trips_reach_the_same_answers_as_direct_calls() {
         let served: Arc<dyn DiscoveryContributor> = Arc::new(Echo);
-        let through_json = JsonDiscovery::new(
-            served.manifest(),
-            Box::new(move |operation, payload| {
-                serve_discovery(served.as_ref(), operation, &payload)
-            }),
-        );
+        let invoke: ServiceCall = Box::new(move |operation, payload| {
+            serve_discovery(served.as_ref(), operation, &payload)
+        });
+        let manifest = response_of::<discovery::ManifestEndpoint>(
+            &invoke(
+                discovery::ManifestEndpoint::OPERATION.as_str(),
+                request_frame::<discovery::ManifestEndpoint>(&()).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let remote = RemoteDiscovery::new(manifest, invoke);
         let request = ReviewDiscoveryRequest {
             repo_path: "/repo".into(),
             branches: vec!["a".into()],
             trunk: None,
         };
-        assert_eq!(through_json.discover(&request), Echo.discover(&request));
-        assert_eq!(through_json.manifest().id, "echo");
+        assert_eq!(remote.discover(&request), Echo.discover(&request));
+        assert_eq!(remote.manifest().id, "echo");
         let unknown = serve_discovery(&Echo, "review_discovery.nope", b"{}").unwrap_err();
         assert_eq!(unknown.code, ERROR_UNSUPPORTED_OPERATION);
-        let invalid = serve_discovery(&Echo, OP_REVIEW_DISCOVERY_DISCOVER, b"nope").unwrap_err();
+        let invalid = serve_discovery(
+            &Echo,
+            discovery::DiscoverEndpoint::OPERATION.as_str(),
+            b"{}",
+        )
+        .unwrap_err();
         assert_eq!(invalid.code, ERROR_INVALID_REQUEST);
         // Review sources answer unknown operations the same way.
         let manifest = ReviewSourceProviderManifest {

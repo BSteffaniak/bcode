@@ -15,8 +15,8 @@ review-source providers).
 | Role | Interface | Answers | Authority |
 | --- | --- | --- | --- |
 | Forge provider | `bcode.review_source/v1` | exact questions about pull requests: by number, by head branch, the open pull requests next to a branch, fetching their commits | authoritative |
-| Discovery contributor | `bcode.review_discovery/v1` | which branches belong together (parent links, related branches) from local evidence | hints only |
-| Enrichment | `bcode.review_discovery/v1` (same response) | annotations on branches: warnings and notes with a stable code | informational |
+| Discovery contributor | `review-discovery/v1` | which branches belong together (parent links, related branches) from local evidence | hints only |
+| Enrichment | `review-discovery/v1` (same response) | annotations on branches: warnings and notes with a stable code | informational |
 
 Discovery and enrichment share one operation because the same evidence usually yields both (a
 stacking tool's metadata names a branch's parent and also knows whether it needs a restack).
@@ -35,15 +35,16 @@ Every contributor is optional and fails soft: an error, a timeout, or an unreada
 that contributor's hints and adds a warning; resolution continues with the others. The forge's
 own branch walk always works alone, so discovery only ever makes resolution faster or richer.
 
-## `bcode.review_discovery/v1`
+## `review-discovery/v1`
 
-Contracts live in `packages/code-review/models` (`review_discovery.rs`) and carry no
-tool-specific fields.
+The contract is declared in BPDL (`packages/code-review/models/bpdl/code-review.bpdl`, generated
+into `bcode_code_review_models::review_discovery_contract`) and carries no tool-specific fields.
+Requests and responses cross as the generated client's checked frames.
 
 | Operation | Request → response |
 | --- | --- |
-| `review_discovery.manifest` | → contributor id (stable, used as the source of its hints and annotations) and label |
-| `review_discovery.discover` | repository path, seed branches, trunk (when known) → `links`, `related`, `annotations` |
+| `manifest` | → contributor id (stable, used as the source of its hints and annotations) and label |
+| `discover` | repository path, seed branches, trunk (when known) → `links`, `related`, `annotations` |
 
 * **Seeds** are the branches the client cares about (a pull request's head branch, the current
   branch). A contributor answers about the seeds' neighborhood; it may return more when that is
@@ -165,7 +166,7 @@ but the resolved sources the review surface receives do not carry stack warnings
 1. Branch-walk stack resolution and lookups by number, URL, or head branch. Done.
 2. One resolution and one fetch per pull request per open; batched, local-first fetching. Done.
 3. Batched branch lookups in the forge provider, driven by hints. Done.
-4. `bcode.review_discovery/v1`, the git topology contributor, and the Graphite plugin, with
+4. `review-discovery/v1`, the git topology contributor, and the Graphite plugin, with
    their warnings on the stack. Done.
 5. Next: stack warnings in the review surface; a per-repository cache of resolved stacks,
    revalidated in the background (one batched query by pull request number); home suggestions

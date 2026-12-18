@@ -19,17 +19,18 @@ crate-type = ["rlib"]
 features = ["tui"]
 
 [dependencies]
-bcode_code_review        = { workspace = true }
-bcode_code_review_models = { workspace = true }
-bcode_code_review_ui     = { workspace = true, optional = true }
-bcode_command            = { workspace = true }
-bcode_forge              = { workspace = true }
-bcode_forge_models       = { workspace = true }
-bcode_plugin_sdk         = { workspace = true, features = ["tui"] }
-bcode_tool               = { workspace = true }
-clap                     = { workspace = true, features = ["derive", "std"], optional = true }
-serde                    = { workspace = true, features = ["derive", "std"] }
-serde_json               = { workspace = true }
+bcode_code_review          = { workspace = true }
+bcode_code_review_models   = { workspace = true }
+bcode_code_review_provider = { workspace = true }
+bcode_code_review_ui       = { workspace = true, optional = true }
+bcode_command              = { workspace = true }
+bcode_forge                = { workspace = true }
+bcode_forge_models         = { workspace = true }
+bcode_plugin_sdk           = { workspace = true, features = ["tui"] }
+bcode_tool                 = { workspace = true }
+clap                       = { workspace = true, features = ["derive", "std"], optional = true }
+serde                      = { workspace = true, features = ["derive", "std"] }
+serde_json                 = { workspace = true }
 
 [dev-dependencies]
 bcode_agent_policy          = { workspace = true }
