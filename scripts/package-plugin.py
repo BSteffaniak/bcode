@@ -25,27 +25,39 @@ def workspace_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
-def selected_sdk_manifest(root: Path | None = None) -> Path:
-    """The `bmux_plugin_sdk` manifest this workspace resolves, as Cargo selected it."""
+def workspace_metadata(root: Path | None = None) -> dict:
+    """`cargo metadata` of this workspace (several seconds in a workspace this size)."""
     root = root or workspace_root()
     result = subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--manifest-path", str(root / "Cargo.toml")],
         check=True, stdout=subprocess.PIPE, text=True, cwd=root)
-    candidates = {Path(package["manifest_path"]) for package in json.loads(result.stdout)["packages"]
+    return json.loads(result.stdout)
+
+
+def selected_sdk_manifest(root: Path | None = None, metadata: dict | None = None) -> Path:
+    """The `bmux_plugin_sdk` manifest this workspace resolves, as Cargo selected it.
+
+    `metadata` is this workspace's `cargo metadata`, when the caller already has it.
+    """
+    metadata = metadata or workspace_metadata(root)
+    candidates = {Path(package["manifest_path"]) for package in metadata["packages"]
                   if package["name"] == SDK_PACKAGE}
     if len(candidates) != 1:
         raise RuntimeError(f"expected one resolved {SDK_PACKAGE}, found {len(candidates)}")
     return candidates.pop()
 
 
-def shared_packager() -> Path:
-    """BMUX's `scripts/package-plugin.py` from the selected SDK's own source tree."""
+def shared_packager(metadata: dict | None = None) -> Path:
+    """BMUX's `scripts/package-plugin.py` from the selected SDK's own source tree.
+
+    `metadata` is this workspace's `cargo metadata`, when the caller already has it.
+    """
     explicit = os.environ.get("BMUX_PLUGIN_PACKAGER")
     if explicit:
         path = Path(explicit).resolve()
     else:
         # <bmux>/packages/plugin-sdk/Cargo.toml -> <bmux>/scripts/package-plugin.py
-        path = selected_sdk_manifest().parents[2] / "scripts/package-plugin.py"
+        path = selected_sdk_manifest(metadata=metadata).parents[2] / "scripts/package-plugin.py"
     if not path.is_file():
         raise RuntimeError(f"selected shared packager is unavailable: {path}")
     return path

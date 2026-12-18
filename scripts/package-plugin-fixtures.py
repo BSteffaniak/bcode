@@ -16,6 +16,15 @@ Backends are also installed in BMUX's packaged layout under
 
 `cargo nextest run` runs this automatically for the tests that need it
 (.config/nextest.toml). Rebuilds are incremental. Python 3.11+.
+
+Run directly or as nextest's setup script, the fixtures build identically, so
+either reuses the other's build: always into this checkout's
+`target/plugin-dylib` and always with this checkout's toolchain (the `rustc`
+on PATH), whatever `CARGO_TARGET_DIR` and `RUSTC` the caller inherited. A
+parent BMUX session, for one, exports both for its own checkout. plug-rt's
+build script reruns whenever `RUSTC` changes (it fingerprints the compiler),
+so building once with `RUSTC` set and once without rebuilt plug-rt and every
+crate above it (the SDKs, Bcode's own crates and the plugins) each time.
 """
 import argparse
 import json
@@ -23,6 +32,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import sys
 
 # (fixture, crate directory, component, extra features, environment variable)
 FIXTURES = [
@@ -40,6 +50,33 @@ FIXTURES = [
 ]
 
 
+def use_checkout_toolchain() -> None:
+    """Build with the `rustc` on PATH (this checkout's toolchain), never an inherited `RUSTC`."""
+    inherited = os.environ.pop("RUSTC", None)
+    checkout = shutil.which("rustc")
+    if inherited and not (checkout and os.path.realpath(shutil.which(inherited) or inherited)
+                          == os.path.realpath(checkout)):
+        print(f"package-plugin-fixtures: ignoring RUSTC={inherited}; building with "
+              f"{checkout} (this checkout's toolchain)", file=sys.stderr)
+
+
+def reuse_workspace_metadata(shared: dict, metadata: dict) -> None:
+    """Answer the packager's `cargo metadata` for this workspace's crates from `metadata`.
+
+    The packager resolves each crate's workspace before building it, which takes
+    several seconds here; every fixture crate is a member of this one workspace.
+    The packager's functions read `cargo_metadata` from `shared`, its globals.
+    """
+    resolve = shared["cargo_metadata"]
+    members = {Path(package["manifest_path"]).resolve() for package in metadata["packages"]
+               if package["id"] in metadata["workspace_members"]}
+
+    def cargo_metadata(manifest: Path) -> dict:
+        return metadata if Path(manifest).resolve() in members else resolve(manifest)
+
+    shared["cargo_metadata"] = cargo_metadata
+
+
 def main() -> None:
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -51,14 +88,18 @@ def main() -> None:
     output.add_argument("--nextest-env", action="store_true",
                         help="append NAME=path lines to $NEXTEST_ENV (nextest setup scripts)")
     args = parser.parse_args()
+    use_checkout_toolchain()
     packaging = runpy.run_path(str(root / "scripts/package-plugin.py"))
-    shared = runpy.run_path(str(packaging["shared_packager"]()))
+    metadata = packaging["workspace_metadata"](root)
+    shared = runpy.run_path(str(packaging["shared_packager"](metadata)))
+    reuse_workspace_metadata(shared, metadata)
     selected = [fixture for fixture in FIXTURES if not args.fixture or fixture[0] in args.fixture]
     destination_root = root / "target/plugin-fixtures"
+    target_dir = root / "target/plugin-dylib"
     environment = {}
     for name, crate, component, features, variable in selected:
         library, _ = shared["build_direct"](root / crate / "Cargo.toml", component, features,
-                                            args.release, None, None, f"bcode-fixture-{name}")
+                                            args.release, None, target_dir, f"bcode-fixture-{name}")
         destination = destination_root / name / library.name
         destination.parent.mkdir(parents=True, exist_ok=True)
         staged = destination.with_name(f".{library.name}.staged")
