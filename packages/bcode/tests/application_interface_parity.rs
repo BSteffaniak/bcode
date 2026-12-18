@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[path = "support/daemon_progress.rs"]
+mod daemon_progress;
+
+use daemon_progress::{
+    ForegroundDaemon, ProgressWatch, STALL_WINDOW, long_running_cpu_readings, process_cpu_reading,
+};
+
 use bcode_session_models::{
     CreateSessionRequest, SessionApplication, SessionApplicationFailure, SessionHistoryDirection,
     SessionInspectionCategory, SessionInspectionPage, SessionInspectionQuery, SessionSummary,
@@ -119,19 +126,36 @@ fn direct_and_ipc_session_application_parity() {
     }
 }
 
+/// A compaction attempt's own diagnostic traces: its lifecycle (started, skipped or
+/// diagnostic, finished) and its persisted structured attempt diagnostics. They are
+/// canonical trace publication, never model input.
+fn is_compaction_diagnostic(event: &bcode_session_models::SessionEvent) -> bool {
+    use bcode_session_models::{SessionTracePayload, SessionTracePhase};
+    let bcode_session_models::SessionEventKind::TraceEvent { trace } = &event.kind else {
+        return false;
+    };
+    match trace.phase {
+        SessionTracePhase::ContextCompactionStarted
+        | SessionTracePhase::ContextCompactionSkipped
+        | SessionTracePhase::ContextCompactionDiagnostic
+        | SessionTracePhase::ContextCompactionFinished => true,
+        SessionTracePhase::ModelProviderEvent => matches!(&trace.payload,
+            SessionTracePayload::ProviderEvent { event_type, .. }
+            if event_type == "compaction_diagnostic_v1"),
+        _ => false,
+    }
+}
+
 fn assert_compaction_input_equal(
     before: &bcode_session_models::SessionHistoryPage,
     after: &bcode_session_models::SessionHistoryPage,
 ) {
     // A no-op emits canonical diagnostics. Preserve all other events exactly;
-    // only the owner's explicit skipped-compaction diagnostic is non-input here.
+    // only the compaction attempt's own diagnostic traces are non-input here.
     let input = |page: &bcode_session_models::SessionHistoryPage| {
         page.events
             .iter()
-            .filter(|event| {
-                !matches!(&event.kind, bcode_session_models::SessionEventKind::TraceEvent { trace }
-            if trace.phase == bcode_session_models::SessionTracePhase::ContextCompactionSkipped)
-            })
+            .filter(|event| !is_compaction_diagnostic(event))
             .cloned()
             .collect::<Vec<_>>()
     };
@@ -155,13 +179,16 @@ fn assert_skipped_trace_appended(
         before.events.as_slice(),
         "existing canonical history is preserved"
     );
+    let appended = &after.events[before.events.len()..];
     assert!(
-        after.events[before.events.len()..]
-            .iter()
-            .all(|event| matches!(&event.kind,
+        appended.iter().all(is_compaction_diagnostic),
+        "only compaction diagnostics may be appended for this empty fixture"
+    );
+    assert!(
+        appended.iter().any(|event| matches!(&event.kind,
         bcode_session_models::SessionEventKind::TraceEvent { trace }
         if trace.phase == bcode_session_models::SessionTracePhase::ContextCompactionSkipped)),
-        "only skipped-compaction diagnostics may be appended for this empty fixture"
+        "the no-op records why it skipped"
     );
     assert_compaction_input_equal(before, after);
 }
@@ -237,6 +264,9 @@ struct DirectEvidence {
     catalog: bcode_session_models::SessionCatalogSnapshot,
 }
 
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
 async fn direct_consumer<A: SessionApplication>(
     application: &A,
     directory: &Path,
@@ -299,9 +329,12 @@ async fn direct_consumer<A: SessionApplication>(
         .inspect_session(created.id, query())
         .await
         .unwrap();
-    assert!(!page.events.is_empty());
+    assert_ne!(page.events, [] as [bcode_session_models::SessionEvent; 0]);
     assert!(!page.has_more);
-    assert!(page.compatibility_issues.is_empty());
+    assert_eq!(
+        page.compatibility_issues,
+        [] as [bcode_session_models::SessionEventCompatibilityIssue; 0]
+    );
     let create_error = application
         .create_session(CreateSessionRequest {
             origin: None,
@@ -437,6 +470,9 @@ async fn direct_consumer<A: SessionApplication>(
     }
 }
 
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
 async fn ipc_consumer(ipc: bcode_client::BcodeClient, direct: DirectEvidence, directory: PathBuf) {
     let catalog = settled_catalog(&ipc, &directory).await;
     assert!(
@@ -478,7 +514,7 @@ async fn ipc_consumer(ipc: bcode_client::BcodeClient, direct: DirectEvidence, di
         "direct note canonical publication is identical through IPC"
     );
     let mut note = direct.note_request.clone();
-    note.note_id = "ipc-note".to_owned();
+    "ipc-note".clone_into(&mut note.note_id);
     SessionApplication::append_presentation_note(&ipc, note.clone())
         .await
         .unwrap();
@@ -712,6 +748,11 @@ async fn command_direct<A: bcode_command::application::CommandApplication>(
     (result, cancellation)
 }
 
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
+// False positive: the callback's services handle has no `Drop` to tighten.
+#[allow(clippy::significant_drop_tightening)]
 async fn host_fixture() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
@@ -723,24 +764,15 @@ async fn host_fixture() {
     // one; the working directory is a 0755 tempdir, so the bind creates `ipc` itself.
     let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.join("ipc").join("parity.sock"));
     let ipc = bcode_client::BcodeClient::new(endpoint.clone());
-    let plugins = bcode_server::load_embedded_plugins(
-        &bcode_plugin::PluginSelection {
-            mode: bcode_plugin::PluginSelectionMode::Explicit,
-            enabled: std::collections::BTreeSet::new(),
-            disabled: std::collections::BTreeSet::new(),
-        },
-        &[],
-    )
-    .unwrap();
     let shutdown = bcode_agent_runtime::CancellationToken::new();
     let signal = shutdown.clone();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let ready: bcode_server::EmbeddedApplicationReady = Box::new(move |application| {
         Box::pin(async move {
-            let _callback_phase = Phase::start("embedded-ready-callback");
             use bcode_daemon_lifecycle::application::RuntimeApplication as _;
             use bcode_model_catalog::application::ModelApplication as _;
             use bcode_session_models::SessionProgressApplication as _;
+            let _callback_phase = Phase::start("embedded-ready-callback");
             let services = application.services_application();
             let models = services.model_catalog_snapshot().await.unwrap();
             assert!(
@@ -788,11 +820,11 @@ async fn host_fixture() {
                 encoded,
             ))
             .unwrap();
-            let framed: Vec<u8> = frames.into_iter().flatten().collect();
+            let wire: Vec<u8> = frames.into_iter().flatten().collect();
             let envelope = bounded_phase(
                 "catalog-raw-frame-reassembly",
                 5,
-                bcode_ipc::recv_envelope(&mut framed.as_slice()),
+                bcode_ipc::recv_envelope(&mut wire.as_slice()),
             )
             .await
             .unwrap();
@@ -829,7 +861,10 @@ async fn host_fixture() {
             let direct = bounded_phase(
                 "direct-session-consumer",
                 20,
-                direct_consumer(&application.session_application(), &directory),
+                Box::pin(direct_consumer(
+                    &application.session_application(),
+                    &directory,
+                )),
             )
             .await;
             let progress = services
@@ -856,12 +891,12 @@ async fn host_fixture() {
             // The borrowed application stays in the startup callback. IPC starts only
             // after returning to the host's accept loop, using owned result evidence.
             let consumer = tokio::spawn(async move {
-                let _ipc_phase = Phase::start("ipc-services-consumer");
                 use bcode_daemon_lifecycle::application::{
                     RuntimeApplication as _, RuntimeShutdownMode,
                 };
                 use bcode_model_catalog::application::ModelApplication as _;
                 use bcode_provider_auth_models::application::AuthPoolApplication as _;
+                let _ipc_phase = Phase::start("ipc-services-consumer");
                 let ipc_progress =
                     bcode_session_models::SessionProgressApplication::session_progress(
                         &ipc,
@@ -939,7 +974,7 @@ async fn host_fixture() {
                 bounded_phase(
                     "ipc-session-consumer",
                     20,
-                    ipc_consumer(ipc.clone(), direct, directory),
+                    Box::pin(ipc_consumer(ipc.clone(), direct, directory)),
                 )
                 .await;
                 let receipt = bounded_phase(
@@ -969,7 +1004,15 @@ async fn host_fixture() {
         bcode_server::run_embedded_with_application(
             endpoint,
             bcode_config::BcodeConfig::default(),
-            plugins,
+            bcode_server::load_embedded_plugins(
+                &bcode_plugin::PluginSelection {
+                    mode: bcode_plugin::PluginSelectionMode::Explicit,
+                    enabled: std::collections::BTreeSet::new(),
+                    disabled: std::collections::BTreeSet::new(),
+                },
+                &[],
+            )
+            .unwrap(),
             bcode_model_catalog::ModelCatalogResolver::embedded(),
             Vec::new(),
             shutdown,
@@ -986,79 +1029,65 @@ async fn host_fixture() {
 
 /// Owns the fixture daemon until all CLI callers have exited; never uses active state.
 struct CliFixture {
-    daemon: std::process::Child,
+    // Held for its drop, which reaps the daemon. Declared before `root` so the
+    // daemon is gone before its state directory is removed.
+    _daemon: ForegroundDaemon,
     root: tempfile::TempDir,
 }
 
-impl Drop for CliFixture {
-    fn drop(&mut self) {
-        reap_child(&mut self.daemon, "cli-fixture-daemon-reap");
-    }
-}
-
 impl CliFixture {
-    fn command(&self) -> Command {
+    fn command(root: &Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_bcode"));
         command
             .env_clear()
-            .env("HOME", self.root.path())
-            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
-            .env("XDG_DATA_HOME", self.root.path().join("data"))
-            .env("BCODE_STATE_DIR", self.root.path().join("state"))
-            .current_dir(self.root.path());
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("BCODE_STATE_DIR", root.join("state"))
+            .current_dir(root);
         command
     }
 
     fn start() -> Self {
-        let _phase = Phase::start("cli-daemon-spawn-and-ready-poll");
+        let _phase = Phase::start("cli-daemon-spawn-and-ready-wait");
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join("bcode.toml"),
             "[plugins]\ndefault = \"none\"\n",
         )
         .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_bcode"));
-        let daemon = command
-            .env_clear()
-            .env("HOME", root.path())
-            .env("XDG_CONFIG_HOME", root.path().join("config"))
-            .env("XDG_DATA_HOME", root.path().join("data"))
-            .env("BCODE_STATE_DIR", root.path().join("state"))
-            .current_dir(root.path())
-            .args(["server", "run"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(root.path().join("daemon.log")).unwrap())
-            .spawn()
-            .unwrap();
-        let mut fixture = Self { daemon, root };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            assert!(
-                fixture.daemon.try_wait().unwrap().is_none(),
-                "fixture daemon exited"
-            );
-            if fixture.run(&["server", "status"]).status.success() {
-                return fixture;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "fixture daemon startup timed out"
-            );
-            std::thread::sleep(Duration::from_millis(25));
+        let log_path = root.path().join("daemon.log");
+        let mut daemon = ForegroundDaemon::new(
+            Self::command(root.path())
+                .args(["server", "run"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::fs::File::create(&log_path).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        daemon.wait_until_ready(&log_path, || {
+            Self::run_at(root.path(), &["server", "status"])
+        });
+        Self {
+            _daemon: daemon,
+            root,
         }
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
+        Self::run_at(self.root.path(), args)
+    }
+
+    fn run_at(root: &Path, args: &[&str]) -> std::process::Output {
+        use std::io::Read as _;
         let operation = format!(
             "cli-{}-{}",
             args.first().copied().unwrap_or("none"),
             args.get(1).copied().unwrap_or("none")
         );
         let _phase = Phase::start(operation.clone());
-        use std::io::Read as _;
-        let mut child = self
-            .command()
+        let mut child = Self::command(root)
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -1081,14 +1110,24 @@ impl CliFixture {
         };
         let stdout = drain(Box::new(child.stdout.take().unwrap()));
         let stderr = drain(Box::new(child.stderr.take().unwrap()));
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // No duration limit: the command, or the daemon it waits on, may be slow
+        // on a loaded machine. It fails as hung only once neither it nor the
+        // fixture daemon has used any CPU time for STALL_WINDOW.
+        let pid = child.id();
+        let mut progress = ProgressWatch::new();
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
-            if Instant::now() >= deadline {
-                reap_child(&mut child, "cli-operation-timeout-reap");
-                panic!("CLI operation timed out: {operation}; effects may be unknown");
+            if progress.stalled(|| {
+                let mut readings = long_running_cpu_readings();
+                readings.push(process_cpu_reading(pid));
+                readings
+            }) {
+                reap_child(&mut child, "cli-operation-hung-reap");
+                panic!(
+                    "CLI operation hung: no progress for {STALL_WINDOW:?}: {operation}; effects may be unknown"
+                );
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -1122,6 +1161,9 @@ impl CliFixture {
 }
 
 #[test]
+// One ordered acceptance scenario: each step depends on the canonical state the
+// previous one left, so splitting it would only scatter that sequence.
+#[allow(clippy::too_many_lines)]
 fn cli_catalog_refresh_note_and_progress_preserve_canonical_history() {
     let fixture = CliFixture::start();
     let created = fixture.json(&["session", "create", "bounded automation", "--json"]);
@@ -1162,7 +1204,7 @@ fn cli_catalog_refresh_note_and_progress_preserve_canonical_history() {
         !output.status.success(),
         "missing-session compaction must not claim completion"
     );
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     let unavailable = fixture.json(&["session", "progress", id, "--json"]);
     assert_eq!(
         unavailable["observation"]["status"], "unavailable",
@@ -1291,7 +1333,7 @@ fn cli_auth_pool_preferences_are_user_state_not_configuration_or_turns() {
         "--json",
     ]);
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("private-invalid-profile-canary"));
     assert_eq!(std::fs::read_to_string(config_path).unwrap(), config);
     assert_eq!(
@@ -1320,7 +1362,7 @@ fn cli_missing_search_maintenance_provider_preserves_canonical_session() {
             !output.status.success(),
             "missing provider must not report maintenance completed"
         );
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert!(!String::from_utf8_lossy(&output.stderr).contains("private-confirmation-canary"));
         assert_eq!(
             history,
