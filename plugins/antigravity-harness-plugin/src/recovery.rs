@@ -1,7 +1,7 @@
 //! Optional `harness-recovery/v1` evidence: exact resume preflight and physical
 //! transport release. Never reconstructs release from a Close acknowledgement alone and never
 //! adopts a most-recent or unrelated native session.
-use crate::transport::AcpError;
+use crate::transport::{AcpError, Clock};
 use crate::{AntigravityHarnessPlugin, PLUGIN_ID, config::Config};
 use bcode_harness_models::{
     HARNESS_RECOVERY_SCHEMA_VERSION, HarnessControlRequest, HarnessInstance, HarnessOpenRequest,
@@ -13,7 +13,7 @@ use bcode_plugin_sdk::prelude::{NativeServiceContext, ServiceResponse};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Bounded wait for the supervisor to reap a just-released native process.
 const REAP_WAIT: Duration = Duration::from_secs(3);
@@ -94,7 +94,7 @@ impl AntigravityHarnessPlugin {
                         }
                         Ok((owner.released.clone(), owner.open.open_id.clone()))
                     })?;
-                validate_release(released, &control)?;
+                validate_release(released, &control, &self.clock)?;
                 HarnessRecoveryResponseKind::TransportReleased {
                     target: control.target,
                     mutation_id: control.mutation_id,
@@ -137,6 +137,7 @@ fn validate_resume(
 fn validate_release(
     released: Option<(HarnessControlRequest, Arc<AtomicBool>)>,
     requested: &HarnessControlRequest,
+    clock: &Clock,
 ) -> Result<(), AcpError> {
     let Some((close, reaped)) = released else {
         return Err(AcpError::Uncertain);
@@ -144,9 +145,9 @@ fn validate_release(
     if close != *requested {
         return Err(AcpError::Uncertain);
     }
-    let deadline = Instant::now() + REAP_WAIT;
+    let deadline = clock.now() + REAP_WAIT;
     while !reaped.load(Ordering::SeqCst) {
-        if Instant::now() >= deadline {
+        if clock.now() >= deadline {
             return Err(AcpError::Uncertain);
         }
         std::thread::sleep(Duration::from_millis(10));

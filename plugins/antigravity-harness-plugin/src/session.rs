@@ -254,6 +254,7 @@ impl AcpSession {
             server.pid(),
             binding.native_session_id.clone(),
             server.wake(),
+            launch.clock.clone(),
         );
         let mut session = Self::from_parts(
             server,

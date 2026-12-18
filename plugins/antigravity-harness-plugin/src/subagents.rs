@@ -11,7 +11,7 @@
 use crate::language_server::{
     self, Client, LsError, STEP_WINDOW, StepWindow, Subagent, WaitingApproval,
 };
-use crate::transport::Wake;
+use crate::transport::{Clock, Wake};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -83,9 +83,10 @@ pub struct SubagentBridge {
 
 impl SubagentBridge {
     /// Start the (idle) bridge for process `pid`, whose logs live under `gemini_dir`, serving
-    /// native conversation `root`. `wake` is notified whenever there is something to read.
+    /// native conversation `root`. `wake` is notified whenever there is something to read;
+    /// `clock` judges the discovery grace.
     #[must_use]
-    pub fn spawn(gemini_dir: PathBuf, pid: u32, root: String, wake: Wake) -> Self {
+    pub fn spawn(gemini_dir: PathBuf, pid: u32, root: String, wake: Wake, clock: Clock) -> Self {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let poller = Poller {
@@ -93,6 +94,7 @@ impl SubagentBridge {
             pid,
             root,
             wake,
+            clock,
             shared: Arc::clone(&shared),
             stop: Arc::clone(&stop),
         };
@@ -175,6 +177,7 @@ struct Poller {
     pid: u32,
     root: String,
     wake: Wake,
+    clock: Clock,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
 }
@@ -191,11 +194,11 @@ impl Poller {
                 std::thread::sleep(SLICE);
                 continue;
             }
-            let since = *active_since.get_or_insert_with(Instant::now);
+            let since = *active_since.get_or_insert_with(|| self.clock.now());
             let Some(found) =
                 port.or_else(|| language_server::discover_port(&self.gemini_dir, self.pid))
             else {
-                if since.elapsed() >= DISCOVERY_GRACE {
+                if self.clock.now().saturating_duration_since(since) >= DISCOVERY_GRACE {
                     self.mark_unavailable();
                 }
                 self.pause(Duration::from_millis(500));

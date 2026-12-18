@@ -2,7 +2,7 @@
 //! Advertised models are not entitlement or proof of successful inference. Discovery and the
 //! native open run without holding plugin state.
 use crate::transport::{AcpError, probe_version, run_bounded_cli};
-use crate::{AntigravityHarnessPlugin, PLUGIN_ID, config::Config, failure, launch};
+use crate::{AntigravityHarnessPlugin, PLUGIN_ID, config::Config, failure};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessModel, HarnessModelEvidence, HarnessModelsRequest,
     HarnessModelsRequestKind, HarnessModelsResponse, HarnessModelsResponseKind,
@@ -107,7 +107,7 @@ impl AntigravityHarnessPlugin {
                         models,
                     });
                 }
-                let launch = launch(
+                let launch = self.native_launch(
                     &request.instance,
                     configuration.auth_working_directory(&request.instance),
                 )?;

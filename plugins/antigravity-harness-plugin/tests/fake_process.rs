@@ -6,7 +6,7 @@ use bcode_antigravity_harness_plugin::auth;
 use bcode_antigravity_harness_plugin::session::AcpSession;
 use bcode_antigravity_harness_plugin::tool_bridge::Queue as ToolQueue;
 use bcode_antigravity_harness_plugin::transport::{
-    AcpError, Launch, probe_version, run_bounded_cli,
+    AcpError, Clock, Launch, Readiness, probe_version, run_bounded_cli,
 };
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAuthBinding, HarnessAuthCustody,
@@ -53,7 +53,32 @@ fn fake_agy_script(_dir: &Path) -> PathBuf {
         .clone()
 }
 
+/// A clock only the test moves. Deadlines judged by it (request timeouts, the cancellation
+/// grace) never pass on their own, however slowly a loaded machine starts the fake `agy`.
+#[derive(Clone)]
+struct HeldClock(Arc<Mutex<Instant>>);
+
+impl HeldClock {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn clock(&self) -> Clock {
+        let now = Arc::clone(&self.0);
+        Clock::injected(move || *now.lock().expect("held clock"))
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.0.lock().expect("held clock") += by;
+    }
+}
+
+/// A launch of the fake `agy` judged by a clock that never moves.
 fn test_launch(dir: &Path) -> Launch {
+    test_launch_with(dir, &HeldClock::new())
+}
+
+fn test_launch_with(dir: &Path, clock: &HeldClock) -> Launch {
     let exe = fake_agy_script(dir);
     let gemini_dir = dir.join("gemini");
     std::fs::create_dir_all(&gemini_dir).expect("mkdir gemini");
@@ -62,7 +87,20 @@ fn test_launch(dir: &Path) -> Launch {
         gemini_dir,
         working_directory: dir.to_path_buf(),
         timeout: Duration::from_secs(10),
+        clock: clock.clock(),
         instructions: None,
+    }
+}
+
+/// A plugin whose native processes are judged by a clock that never moves.
+fn test_plugin() -> AntigravityHarnessPlugin {
+    AntigravityHarnessPlugin::with_clock(HeldClock::new().clock())
+}
+
+/// Wait until the supervisor reaped the native process. Closing stdin ends the fake `agy`.
+fn wait_reaped(reaped: &std::sync::atomic::AtomicBool) {
+    while !reaped.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -77,21 +115,23 @@ fn initial_binding() -> HarnessSessionBinding {
     }
 }
 
+/// Observe until `pred` holds, or until the transport closed and nothing more is queued (no
+/// later observation can arrive then).
 fn drain_until<F>(session: &mut AcpSession, mut pred: F) -> Vec<HarnessObservation>
 where
     F: FnMut(&[HarnessObservation]) -> bool,
 {
     let mut all = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
+    loop {
+        let connected = session.is_connected();
         let (batch, _) = session.observe(16).expect("observe");
+        let drained = batch.is_empty();
         all.extend(batch);
-        if pred(&all) {
+        if pred(&all) || (!connected && drained) {
             return all;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    all
 }
 
 #[test]
@@ -299,10 +339,7 @@ fn open_streaming_configure_permission_cancel_and_resume_lifecycle() {
     let reaped = session.reap_flag();
     session.send_close();
     drop(session);
-    let reap_deadline = Instant::now() + Duration::from_secs(3);
-    while !reaped.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < reap_deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_reaped(&reaped);
     assert!(reaped.load(std::sync::atomic::Ordering::SeqCst));
 
     resume_binding.generation = 2;
@@ -340,8 +377,7 @@ fn drain_until_disconnect(
 ) -> (Vec<HarnessObservation>, Vec<HarnessCompleteness>) {
     let mut all = Vec::new();
     let mut completeness = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
+    loop {
         let (batch, page) = session.observe(8).expect("observe");
         completeness.push(page);
         all.extend(batch);
@@ -355,12 +391,16 @@ fn drain_until_disconnect(
 
 #[test]
 fn ignored_cancel_reaps_only_the_unresponsive_child_without_observation_or_settlement() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let launch = test_launch(tmp.path());
-    let open =
-        || AcpSession::open_with_model(&launch, initial_binding(), false, None).expect("open");
-    let mut stuck = open();
-    let mut responsive = open();
+    let stuck_dir = tempfile::tempdir().expect("tempdir");
+    let responsive_dir = tempfile::tempdir().expect("tempdir");
+    let clock = HeldClock::new();
+    let stuck_launch = test_launch_with(stuck_dir.path(), &clock);
+    let responsive_launch = test_launch_with(responsive_dir.path(), &clock);
+    let open = |launch: &Launch| {
+        AcpSession::open_with_model(launch, initial_binding(), false, None).expect("open")
+    };
+    let mut stuck = open(&stuck_launch);
+    let mut responsive = open(&responsive_launch);
     responsive
         .submit(&submission("finish", "FINISH_ON_CANCEL"))
         .expect("prompt");
@@ -372,13 +412,16 @@ fn ignored_cancel_reaps_only_the_unresponsive_child_without_observation_or_settl
     stuck.interrupt_active(1, None).expect("cancel");
     assert_eq!(stuck.status().activity, HarnessActivity::Running);
 
-    // Neither session is pumped until both cancellation deadlines have passed.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !reaped.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+    // Neither session is pumped until both cancellation deadlines have passed. The clock moves
+    // past them once the stuck agy read its cancel and the responsive one's reply was read
+    // (its prompt sends nothing else, so anything queued is that reply).
+    while !stuck_launch.gemini_dir.join("cancel_seen").exists()
+        || responsive.transport_readiness() == Readiness::Idle
+    {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(launch.gemini_dir.join("cancel_seen").exists());
-    assert!(reaped.load(std::sync::atomic::Ordering::SeqCst));
+    clock.advance(Duration::from_secs(60));
+    wait_reaped(&reaped);
     assert_lost_turn(&mut stuck);
 
     let (events, _) = responsive.observe(16).expect("observe reply");
@@ -538,10 +581,7 @@ fn a_resumed_session_never_reuses_an_earlier_generations_native_correlation() {
     let reaped = first.reap_flag();
     first.send_close();
     drop(first);
-    let reap_deadline = Instant::now() + Duration::from_secs(3);
-    while !reaped.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < reap_deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_reaped(&reaped);
     resume_binding.generation = 2;
     let mut resumed =
         AcpSession::open_with_model(&launch, resume_binding, true, None).expect("resume");
@@ -652,9 +692,8 @@ where
     F: FnMut(&[HarnessObservation]) -> bool,
 {
     let mut all = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
     let mut seq = 0_u64;
-    while Instant::now() < deadline {
+    loop {
         seq += 1;
         let kind = invoke_harness(
             plugin,
@@ -679,11 +718,11 @@ where
             *after = Some(next);
         }
         all.extend(page.observations);
-        if pred(&all) {
+        // Nothing follows the disconnect.
+        if pred(&all) || all.iter().any(is_disconnect_status) {
             return all;
         }
     }
-    all
 }
 
 fn ocr_advertisement() -> ManagedToolAdvertisement {
@@ -706,7 +745,7 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let launch = test_launch(tmp.path());
     let instance = plugin_instance(&launch);
-    let plugin = AntigravityHarnessPlugin::default();
+    let plugin = test_plugin();
 
     let opened = invoke_harness(
         &plugin,
@@ -1065,7 +1104,7 @@ fn empty_bridged_tools_passes_empty_mcp_servers_and_keeps_queue_service_bindable
     let tmp = tempfile::tempdir().expect("tempdir");
     let launch = test_launch(tmp.path());
     let instance = plugin_instance(&launch);
-    let plugin = AntigravityHarnessPlugin::default();
+    let plugin = test_plugin();
 
     let opened = invoke_harness(
         &plugin,
@@ -1188,10 +1227,7 @@ fn bcode_instructions_precede_only_the_first_prompt_of_each_process() {
     let reaped = first.reap_flag();
     first.send_close();
     drop(first);
-    let reap_deadline = Instant::now() + Duration::from_secs(3);
-    while !reaped.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < reap_deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_reaped(&reaped);
     resume_binding.generation = 2;
     let mut resumed =
         AcpSession::open_with_model(&launch, resume_binding, true, None).expect("resume");

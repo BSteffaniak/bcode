@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use transport::{AcpError, Launch};
+use transport::{AcpError, Clock, Launch};
 
 pub(crate) const PLUGIN_ID: &str = "bcode.antigravity-harness";
 /// Auth provider registered by this plugin and required on every instance binding.
@@ -135,6 +135,8 @@ enum OpenPlan {
 #[derive(Default)]
 pub struct AntigravityHarnessPlugin {
     state: Mutex<PluginState>,
+    /// The clock every native process this plugin launches judges its deadlines by.
+    clock: Clock,
 }
 
 impl RustPlugin for AntigravityHarnessPlugin {
@@ -263,6 +265,26 @@ enum ObservationReadiness {
 }
 
 impl AntigravityHarnessPlugin {
+    /// A plugin whose native processes judge their deadlines by `clock` (see [`Clock`]).
+    #[must_use]
+    pub fn with_clock(clock: Clock) -> Self {
+        Self {
+            state: Mutex::default(),
+            clock,
+        }
+    }
+
+    /// [`launch`] judged by this plugin's clock.
+    pub(crate) fn native_launch(
+        &self,
+        instance: &HarnessInstance,
+        cwd: &str,
+    ) -> Result<Launch, AcpError> {
+        let mut launch = launch(instance, cwd)?;
+        launch.clock = self.clock.clone();
+        Ok(launch)
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, PluginState>, AcpError> {
         self.state.lock().map_err(|_| AcpError::Disconnected)
     }
@@ -351,7 +373,8 @@ impl AntigravityHarnessPlugin {
         configuration.validate_instance(instance)?;
         match &request.kind {
             HarnessRequestKind::Inspect => {
-                let launch = launch(instance, configuration.auth_working_directory(instance))?;
+                let launch =
+                    self.native_launch(instance, configuration.auth_working_directory(instance))?;
                 let cached = self
                     .state
                     .lock()
@@ -386,7 +409,8 @@ impl AntigravityHarnessPlugin {
                 if *verify {
                     return Err(AcpError::Unsupported);
                 }
-                let launch = launch(instance, configuration.auth_working_directory(instance))?;
+                let launch =
+                    self.native_launch(instance, configuration.auth_working_directory(instance))?;
                 // If an active, connected ACP session is already running for this exact
                 // instance and its namespace directory exists, native auth is already ready
                 // without spawning a redundant short-lived `agy acp` subprocess.
@@ -454,10 +478,11 @@ impl AntigravityHarnessPlugin {
         selection: Option<&bcode_harness_models::HarnessModelSelection>,
     ) -> Result<(HarnessSessionBinding, Option<String>), AcpError> {
         let plan = self.lock()?.prepare_open(instance, open, selection)?;
-        let (launch, binding, tool_queue) = match plan {
+        let (mut launch, binding, tool_queue) = match plan {
             OpenPlan::Existing(binding, model) => return Ok((binding, model)),
             OpenPlan::Spawn(launch, binding, tool_queue) => (launch, binding, tool_queue),
         };
+        launch.clock = self.clock.clone();
         let result = AcpSession::open_tracked(
             &launch,
             binding,
@@ -543,7 +568,8 @@ impl AntigravityHarnessPlugin {
                 }
             }
         }
-        let launch = launch(instance, configuration.auth_working_directory(instance))?;
+        let launch =
+            self.native_launch(instance, configuration.auth_working_directory(instance))?;
         let status = auth::inspect_status(&launch, &instance.auth)?;
         let complete = status.readiness == AuthReadiness::Ready;
         if complete {
@@ -1226,6 +1252,7 @@ pub(crate) fn launch(instance: &HarnessInstance, cwd: &str) -> Result<Launch, Ac
         gemini_dir: PathBuf::from(&instance.config_namespace),
         working_directory: PathBuf::from(cwd),
         timeout: Duration::from_secs(30),
+        clock: Clock::system(),
         instructions: None,
     })
 }

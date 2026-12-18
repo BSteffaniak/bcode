@@ -5,7 +5,7 @@
 #![cfg(unix)]
 
 use bcode_antigravity_harness_plugin::session::AcpSession;
-use bcode_antigravity_harness_plugin::transport::{Launch, probe_version};
+use bcode_antigravity_harness_plugin::transport::{Clock, Launch, probe_version};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessExecutionEvent, HarnessObservationKind, HarnessPlacement,
     HarnessSessionBinding, HarnessSubmission, HarnessTerminalDisposition,
@@ -30,6 +30,7 @@ fn live_first_turn_against_installed_agy() {
         gemini_dir,
         working_directory: tmp.path().to_path_buf(),
         timeout: Duration::from_secs(30),
+        clock: Clock::system(),
         instructions: None,
     };
     let version = probe_version(&launch).expect("probe agy --version");

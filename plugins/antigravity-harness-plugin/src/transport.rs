@@ -90,6 +90,48 @@ pub enum AcpError {
     Uncertain,
 }
 
+/// The monotonic clock a transport judges its deadlines by: request timeouts, cancellation
+/// and kill graces, the reader drain grace, and the subagent bridge's discovery grace.
+///
+/// The system's, or one a test holds, so that how slowly a loaded machine starts the native
+/// process cannot decide whether a deadline passed first. Waits re-read the clock at least
+/// every 100 ms, so moving an injected clock takes effect without waking anything.
+#[derive(Clone, Default)]
+pub struct Clock(Option<Arc<dyn Fn() -> Instant + Send + Sync>>);
+
+impl Clock {
+    /// The system's monotonic clock.
+    #[must_use]
+    pub const fn system() -> Self {
+        Self(None)
+    }
+
+    /// A clock that reads `now`.
+    #[must_use]
+    pub fn injected(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(now)))
+    }
+
+    /// The current instant.
+    #[must_use]
+    pub fn now(&self) -> Instant {
+        self.0.as_ref().map_or_else(Instant::now, |now| now())
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(if self.0.is_some() {
+            "Clock::injected"
+        } else {
+            "Clock::system"
+        })
+    }
+}
+
+/// How often a wait re-reads its [`Clock`], so an injected clock's moves are noticed.
+const CLOCK_SLICE: Duration = Duration::from_millis(100);
+
 /// Launch specification for one `agy` process.
 #[derive(Debug, Clone)]
 pub struct Launch {
@@ -97,6 +139,8 @@ pub struct Launch {
     pub gemini_dir: PathBuf,
     pub working_directory: PathBuf,
     pub timeout: Duration,
+    /// The clock [`Self::timeout`] and the transport's other deadlines are judged by.
+    pub clock: Clock,
     /// Bcode's instructions for this process. ACP has no system-prompt field, so they are
     /// sent once, as a separate text block before the first prompt after the session is
     /// created or resumed.
@@ -173,12 +217,12 @@ pub fn run_bounded_cli(launch: &Launch, args: &[&str]) -> Result<String, AcpErro
     let out_handle = std::thread::spawn(move || read_bounded_bytes(stdout, 256 * 1024));
     let err_handle = std::thread::spawn(move || read_bounded_bytes(stderr, MAX_STDERR_BYTES));
 
-    let deadline = Instant::now() + launch.timeout;
+    let deadline = launch.clock.now() + launch.timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if launch.clock.now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = out_handle.join();
@@ -369,6 +413,7 @@ pub struct AcpServer {
     wake: Wake,
     next_id: u64,
     timeout: Duration,
+    clock: Clock,
     reaped: Arc<AtomicBool>,
     kill_tx: Option<std::sync::mpsc::Sender<()>>,
     native_version: Option<String>,
@@ -382,6 +427,7 @@ pub struct PendingCall {
     id: u64,
     shared: Shared,
     deadline: Instant,
+    clock: Clock,
     wake: Wake,
     kill_tx: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -419,7 +465,7 @@ impl PendingCall {
                 state.pending_sync.remove(&self.id);
                 return Err(AcpError::Disconnected);
             }
-            let now = Instant::now();
+            let now = self.clock.now();
             if now >= self.deadline {
                 state.pending_sync.remove(&self.id);
                 state.closed = true;
@@ -431,7 +477,7 @@ impl PendingCall {
                 }
                 return Err(AcpError::Uncertain);
             }
-            let wait = (self.deadline - now).min(Duration::from_millis(100));
+            let wait = (self.deadline - now).min(CLOCK_SLICE);
             let Ok((next_state, _)) = self.shared.1.wait_timeout(state, wait) else {
                 return Err(AcpError::Uncertain);
             };
@@ -476,8 +522,16 @@ impl AcpServer {
         let sup_reaped = Arc::clone(&reaped);
         let sup_shared = Arc::clone(&shared);
         let sup_wake = wake.clone();
+        let sup_clock = launch.clock.clone();
         std::thread::spawn(move || {
-            supervise_child(child, &kill_rx, &sup_reaped, &sup_shared, &sup_wake);
+            supervise_child(
+                child,
+                &kill_rx,
+                &sup_reaped,
+                &sup_shared,
+                &sup_wake,
+                &sup_clock,
+            );
         });
 
         // Continuous stderr drainer so child never deadlocks on stderr pipe.
@@ -505,6 +559,7 @@ impl AcpServer {
             wake,
             next_id: 1,
             timeout: launch.timeout,
+            clock: launch.clock.clone(),
             reaped,
             kill_tx: Some(kill_tx),
             native_version: None,
@@ -666,7 +721,8 @@ impl AcpServer {
         let pending = PendingCall {
             id,
             shared: Arc::clone(&self.shared),
-            deadline: Instant::now() + self.timeout,
+            deadline: self.clock.now() + self.timeout,
+            clock: self.clock.clone(),
             wake: self.wake.clone(),
             kill_tx: self.kill_tx.clone(),
         };
@@ -726,7 +782,7 @@ impl AcpServer {
     pub(crate) fn arm_cancel(&self, id: u64) -> Result<(), AcpError> {
         let mut state = self.shared.0.lock().map_err(|_| AcpError::Disconnected)?;
         if let Some(deadline) = state.pending_async.get_mut(&id) {
-            deadline.get_or_insert_with(|| Instant::now() + CANCEL_GRACE);
+            deadline.get_or_insert_with(|| self.clock.now() + CANCEL_GRACE);
         }
         drop(state);
         Ok(())
@@ -1011,6 +1067,7 @@ fn supervise_child(
     reaped: &Arc<AtomicBool>,
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
     wake: &Wake,
+    clock: &Clock,
 ) {
     let mut kill_requested_at: Option<Instant> = None;
     let did_reap = loop {
@@ -1026,7 +1083,7 @@ fn supervise_child(
                 .pending_async
                 .values()
                 .flatten()
-                .any(|deadline| Instant::now() >= *deadline)
+                .any(|deadline| clock.now() >= *deadline)
         {
             state.closed = true;
             shared.1.notify_all();
@@ -1036,10 +1093,10 @@ fn supervise_child(
             break child.wait().is_ok();
         }
         if kill_requested_at.is_none() && kill_rx.try_recv().is_ok() {
-            kill_requested_at = Some(Instant::now());
+            kill_requested_at = Some(clock.now());
         }
         if let Some(since) = kill_requested_at
-            && since.elapsed() >= KILL_GRACE
+            && clock.now().saturating_duration_since(since) >= KILL_GRACE
         {
             let _ = child.kill();
             break child.wait().is_ok();
@@ -1050,17 +1107,20 @@ fn supervise_child(
     // Frames written before exit may still sit in the pipe; let the reader drain them before
     // the transport is closed, otherwise a final reply could be rejected as post-close input.
     // A bounded grace covers descendants that keep the pipe open after the child exits.
-    let deadline = Instant::now() + READER_DRAIN_GRACE;
+    let deadline = clock.now() + READER_DRAIN_GRACE;
     let Ok(mut state) = shared.0.lock() else {
         wake.notify();
         return;
     };
     while !state.reader_done && !state.closed {
-        let now = Instant::now();
+        let now = clock.now();
         if now >= deadline {
             break;
         }
-        let Ok((next, _)) = shared.1.wait_timeout(state, deadline - now) else {
+        let Ok((next, _)) = shared
+            .1
+            .wait_timeout(state, (deadline - now).min(CLOCK_SLICE))
+        else {
             wake.notify();
             return;
         };
