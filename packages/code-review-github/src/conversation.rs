@@ -77,12 +77,15 @@ const GHOST: &str = "ghost";
 pub fn get_activity(
     request: &ReviewSourcePullsActivityRequest,
 ) -> Result<ReviewSourcePullsActivityResponse, ReviewSourceError> {
-    let repository = Repository::resolve(&request.repo_path, request.repository.as_deref())?;
+    let repository = Repository::resolve(
+        std::path::Path::new(&request.repo_path),
+        request.repository.as_deref(),
+    )?;
     if cancelled() {
         return Err(ReviewSourceError::Cancelled);
     }
     let fields = repository
-        .github(&request.repo_path)
+        .github(std::path::Path::new(&request.repo_path))
         .pull_request_fields(
             &repository.0,
             &request.numbers,
@@ -379,7 +382,7 @@ fn fingerprints(
     request: &ReviewSourcePullsWatchRequest,
 ) -> Result<BTreeMap<u64, String>, ReviewSourceError> {
     let fields = repository
-        .github(&request.repo_path)
+        .github(std::path::Path::new(&request.repo_path))
         .pull_request_fields(
             &repository.0,
             &request.numbers,
@@ -436,7 +439,10 @@ fn sleep(duration: Duration, deadline: Instant) -> Result<(), ReviewSourceError>
 pub fn watch_pulls(
     request: &ReviewSourcePullsWatchRequest,
 ) -> Result<ReviewSourcePullsWatchResponse, ReviewSourceError> {
-    let repository = Repository::resolve(&request.repo_path, request.repository.as_deref())?;
+    let repository = Repository::resolve(
+        std::path::Path::new(&request.repo_path),
+        request.repository.as_deref(),
+    )?;
     let deadline = Instant::now() + Duration::from_millis(request.wait_ms);
     let every = interval(&request.settings);
     let mut before: Option<BTreeMap<u64, String>> = request
@@ -496,7 +502,7 @@ fn graphql(
     variables: Value,
 ) -> Result<Value, ReviewSourceError> {
     let value = repository
-        .github(&pull.repo_path)
+        .github(std::path::Path::new(&pull.repo_path))
         .graphql(&repository.0.host, query, variables)?;
     bcode_forge::check_response(&value)?;
     Ok(value)
@@ -546,8 +552,10 @@ fn posted(node: &Value) -> Result<CommentPostedResponse, ReviewSourceError> {
 pub fn reply_to_thread(
     request: &ThreadReplyRequest,
 ) -> Result<CommentPostedResponse, ReviewSourceError> {
-    let repository =
-        Repository::resolve(&request.pull.repo_path, request.pull.repository.as_deref())?;
+    let repository = Repository::resolve(
+        std::path::Path::new(&request.pull.repo_path),
+        request.pull.repository.as_deref(),
+    )?;
     let value = graphql(
         &repository,
         &request.pull,
@@ -563,8 +571,10 @@ pub fn reply_to_thread(
 pub fn resolve_thread(
     request: &ThreadResolveRequest,
 ) -> Result<ThreadResolveResponse, ReviewSourceError> {
-    let repository =
-        Repository::resolve(&request.pull.repo_path, request.pull.repository.as_deref())?;
+    let repository = Repository::resolve(
+        std::path::Path::new(&request.pull.repo_path),
+        request.pull.repository.as_deref(),
+    )?;
     let mutation = if request.resolved {
         "resolveReviewThread"
     } else {
@@ -588,8 +598,10 @@ pub fn resolve_thread(
 pub fn post_comment(
     request: &CommentPostRequest,
 ) -> Result<CommentPostedResponse, ReviewSourceError> {
-    let repository =
-        Repository::resolve(&request.pull.repo_path, request.pull.repository.as_deref())?;
+    let repository = Repository::resolve(
+        std::path::Path::new(&request.pull.repo_path),
+        request.pull.repository.as_deref(),
+    )?;
     let (subject, _) = pull_node(&repository, &request.pull)?;
     let value = graphql(
         &repository,
@@ -791,8 +803,10 @@ fn checked_draft(request: &ReviewSubmitRequest) -> Result<ReviewDraft, ReviewSou
 pub fn preview_review(
     request: &ReviewSubmitRequest,
 ) -> Result<ReviewPreviewResponse, ReviewSourceError> {
-    let repository =
-        Repository::resolve(&request.pull.repo_path, request.pull.repository.as_deref())?;
+    let repository = Repository::resolve(
+        std::path::Path::new(&request.pull.repo_path),
+        request.pull.repository.as_deref(),
+    )?;
     let draft = request
         .bundle
         .as_ref()
@@ -861,7 +875,7 @@ pub fn preview_review(
     }
     Ok(ReviewPreviewResponse {
         preview: out,
-        unplaced: draft.unplaced.len(),
+        unplaced: draft.unplaced.len() as u64,
     })
 }
 
@@ -891,8 +905,10 @@ fn draft_threads(draft: &ReviewDraft) -> Value {
 pub fn submit_review(
     request: &ReviewSubmitRequest,
 ) -> Result<ReviewSubmitResponse, ReviewSourceError> {
-    let repository =
-        Repository::resolve(&request.pull.repo_path, request.pull.repository.as_deref())?;
+    let repository = Repository::resolve(
+        std::path::Path::new(&request.pull.repo_path),
+        request.pull.repository.as_deref(),
+    )?;
     let draft = checked_draft(request)?;
     let body = review_body(&request.body, &draft, request.unplaced_into_body);
     let (pull_id, head) = pull_node(&repository, &request.pull)?;

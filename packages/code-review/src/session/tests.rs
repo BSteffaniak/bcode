@@ -1,28 +1,14 @@
 //! Progressive opening over the fixture's stack (#100 to #103) served by the fake provider.
 
 use super::*;
-use crate::provider::{JsonReviewSource, ReviewSourceProvider};
+use crate::provider::ReviewSourceProvider;
 use crate::testing::fake_provider::{FAKE_PROVIDER, FAKE_PULLS, FAKE_REPOSITORY, FakeProvider};
 use crate::testing::fixture::{FixtureSpec, GitFixture};
-use bcode_code_review_models::{
-    OP_REVIEW_SOURCE_MANIFEST, OP_REVIEW_SOURCE_PULLS_GET, OP_REVIEW_SOURCE_STACK_RESOLVE,
-    ReviewSourceProviderManifest,
-};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 fn registry(fake: &Arc<FakeProvider>) -> ProviderRegistry {
-    let manifest: ReviewSourceProviderManifest = serde_json::from_slice(
-        &fake
-            .answer(OP_REVIEW_SOURCE_MANIFEST, b"{}")
-            .expect("manifest"),
-    )
-    .expect("manifest");
-    let served = Arc::clone(fake);
-    let provider: Arc<dyn ReviewSourceProvider> = Arc::new(JsonReviewSource::new(
-        manifest,
-        Box::new(move |operation, payload| served.answer(operation, &payload)),
-    ));
+    let provider: Arc<dyn ReviewSourceProvider> = Arc::new(fake.remote());
     ProviderRegistry::new().with_source(provider)
 }
 
@@ -182,7 +168,11 @@ fn a_recently_resolved_stack_is_not_resolved_again_and_one_source_is_ready_at_on
     let resolves = |fake: &FakeProvider| {
         fake.calls()
             .iter()
-            .filter(|call| call.starts_with(OP_REVIEW_SOURCE_STACK_RESOLVE))
+            .filter(|call| {
+                call.starts_with(
+                    bcode_code_review_models::review_source_contract::OP_STACK_RESOLVE.as_str(),
+                )
+            })
             .count()
     };
     open_all(&data, &registry, &request);
@@ -228,8 +218,8 @@ fn a_remembered_stack_is_confirmed_in_one_request_and_resolved_again_when_it_cha
     };
     let calls = || {
         (
-            count(OP_REVIEW_SOURCE_STACK_RESOLVE),
-            count(OP_REVIEW_SOURCE_PULLS_GET),
+            count(bcode_code_review_models::review_source_contract::OP_STACK_RESOLVE.as_str()),
+            count(bcode_code_review_models::review_source_contract::OP_PULLS_GET.as_str()),
         )
     };
     // The first open resolves the stack; with no freshness at all, even that is confirmed when
@@ -286,7 +276,11 @@ fn a_layer_opened_on_top_of_a_remembered_stack_is_found_when_confirming() {
     let resolves = fake
         .calls()
         .iter()
-        .filter(|call| call.starts_with(OP_REVIEW_SOURCE_STACK_RESOLVE))
+        .filter(|call| {
+            call.starts_with(
+                bcode_code_review_models::review_source_contract::OP_STACK_RESOLVE.as_str(),
+            )
+        })
         .count();
     assert_eq!(resolves, 2);
 }
@@ -326,7 +320,11 @@ fn a_stopped_open_reports_nothing_more_and_asks_providers_nothing_more() {
     let fetches = fake
         .calls()
         .iter()
-        .filter(|call| call.starts_with("review_source.pull.fetch"))
+        .filter(|call| {
+            call.starts_with(
+                bcode_code_review_models::review_source_contract::OP_PULL_FETCH.as_str(),
+            )
+        })
         .count();
     assert_eq!(fetches, 3, "{:?}", fake.calls());
 }
@@ -355,8 +353,11 @@ fn a_cancelled_open_stops_and_its_provider_sees_it() {
         "{events:#?}"
     );
     assert!(
-        fake.calls()
-            .contains(&format!("{OP_REVIEW_SOURCE_STACK_RESOLVE} cancelled")),
+        fake.calls().contains(&format!(
+            "{op_stack_resolve} cancelled",
+            op_stack_resolve =
+                bcode_code_review_models::review_source_contract::OP_STACK_RESOLVE.as_str()
+        )),
         "{:?}",
         fake.calls()
     );
@@ -374,7 +375,11 @@ fn a_cancelled_open_stops_and_its_provider_sees_it() {
     let confirmations = |fake: &FakeProvider| {
         fake.calls()
             .iter()
-            .filter(|call| call.starts_with(OP_REVIEW_SOURCE_PULLS_GET))
+            .filter(|call| {
+                call.starts_with(
+                    bcode_code_review_models::review_source_contract::OP_PULLS_GET.as_str(),
+                )
+            })
             .count()
     };
     let before = confirmations(&fake);

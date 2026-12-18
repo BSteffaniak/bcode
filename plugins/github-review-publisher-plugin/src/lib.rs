@@ -8,7 +8,7 @@
 //! itself links and calls in-process: the review publisher (`bcode.review_publisher/v1`, which
 //! submits through the provider's `review_source.review.submit`), the read-only review importer
 //! (`bcode.review_importer/v1`, which reads the provider's `review_source.pulls.activity`), and
-//! the review-source provider (`bcode.review_source/v1`) itself.
+//! the review-source provider (`review-source/v1`) itself.
 
 use bcode_code_review_github::{GitHubReviewSource, review_draft};
 use bcode_code_review_models::{
@@ -18,9 +18,9 @@ use bcode_code_review_models::{
     ExternalReviewThreadState, OP_REVIEW_IMPORTER_IMPORT, OP_REVIEW_IMPORTER_MANIFEST,
     OP_REVIEW_PUBLISHER_MANIFEST, OP_REVIEW_PUBLISHER_PREVIEW, OP_REVIEW_PUBLISHER_SUBMIT,
     PublishReviewPreviewResponse, PublishReviewResponse, PullLocator, REVIEW_IMPORTER_INTERFACE_ID,
-    REVIEW_PUBLISHER_INTERFACE_ID, REVIEW_SOURCE_INTERFACE_ID, RemoteAnchor, RemoteThread,
-    ReviewAnchorKind, ReviewBundle, ReviewImporterManifest, ReviewPublisherCapabilities,
-    ReviewPublisherManifest, ReviewSourcePullsActivityRequest, ReviewSubmitRequest, ReviewVerdict,
+    REVIEW_PUBLISHER_INTERFACE_ID, RemoteAnchor, RemoteThread, ReviewAnchorKind, ReviewBundle,
+    ReviewImporterManifest, ReviewPublisherCapabilities, ReviewPublisherManifest,
+    ReviewSourcePullsActivityRequest, ReviewSubmitRequest, ReviewVerdict,
 };
 use bcode_code_review_provider::{ProviderCallError, ReviewSourceProvider};
 use bcode_plugin_sdk::prelude::*;
@@ -39,6 +39,10 @@ const DEFAULT_SUBMIT_EVENT: &str = "COMMENT";
 pub struct GitHubReviewPublisherPlugin;
 
 impl RustPlugin for GitHubReviewPublisherPlugin {
+    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+        product_registrations()
+    }
+
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
             REVIEW_PUBLISHER_INTERFACE_ID => match context.request.operation.as_str() {
@@ -58,14 +62,16 @@ impl RustPlugin for GitHubReviewPublisherPlugin {
                     "unsupported GitHub importer operation",
                 ),
             },
-            REVIEW_SOURCE_INTERFACE_ID => match bcode_code_review_provider::serve_review_source(
-                &GitHubReviewSource,
-                &context.request.operation,
-                &context.request.payload,
-            ) {
-                Ok(payload) => ServiceResponse::ok(payload),
-                Err(error) => ServiceResponse::error(error.code, error.message),
-            },
+            bcode_code_review_models::review_source_contract::INTERFACE_ID_STR => {
+                match bcode_code_review_provider::serve_review_source(
+                    &GitHubReviewSource,
+                    &context.request.operation,
+                    &context.request.payload,
+                ) {
+                    Ok(payload) => ServiceResponse::ok(payload),
+                    Err(error) => ServiceResponse::error(error.code, error.message),
+                }
+            }
             _ => ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported GitHub review interface",
@@ -111,7 +117,7 @@ fn import_for_request(
     let repository = options.resolve_repository()?;
     let number = options.resolve_pull_request()?;
     let activity = GitHubReviewSource.get_activity(&ReviewSourcePullsActivityRequest {
-        repo_path: request.repo_root.clone(),
+        repo_path: request.repo_root.display().to_string(),
         repository: Some(repository.value),
         numbers: vec![number.value],
     })?;
@@ -348,7 +354,9 @@ fn submit_request(
     }
     ReviewSubmitRequest {
         pull: PullLocator {
-            repo_path: std::path::PathBuf::from(&bundle.repo_root),
+            repo_path: std::path::PathBuf::from(&bundle.repo_root)
+                .display()
+                .to_string(),
             repository: Some(repository.to_string()),
             number,
         },
@@ -732,8 +740,21 @@ bcode_plugin_sdk::define_plugin!(
         }],
         manifest_toml: Some(include_str!("../bcode-plugin.toml").into()),
     },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default(),
+    registrations = product_registrations(),
 );
+
+/// The BPDL contracts the plugin serves.
+#[must_use]
+pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+    use bcode_code_review_models::review_source_contract as source;
+    bcode_plugin_sdk::definition::ProductRegistrations::default().with_service_contract(
+        bcode_plugin_sdk::definition::ProductServiceContract::new(
+            source::INTERFACE_ID,
+            source::SERVICE_CONTRACT,
+            bcode_code_review_models::bpdl::SERVICE_PACKAGES,
+        ),
+    )
+}
 
 #[cfg(test)]
 mod tests {

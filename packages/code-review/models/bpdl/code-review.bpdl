@@ -5,6 +5,7 @@ plugin bcode.code_review version 1;
 
 capability REVIEW_DISCOVERY = bcode.code_review.discovery;
 capability CODE_REVIEW = bcode.code_review.service;
+capability REVIEW_SOURCE = bcode.code_review.source;
 
 /// Local evidence about how branches relate, and notes about them.
 ///
@@ -3115,7 +3116,7 @@ interface review-model {
         /// Workspace sources; only included sources are resolved.
         sources: list<review-source>,
         /// Provider answers for pull-request, stack-layer, and stack sources, gathered by the client
-        /// over `bcode.review_source/v1`. A provider-backed source without one resolves to a
+        /// over `review-source/v1`. A provider-backed source without one resolves to a
         /// `provider_required` diagnostic.
         @default provider_resolutions: list<review-source-provider-resolution>,
         /// How folder, glob, file, and repository sources list their files.
@@ -3157,7 +3158,7 @@ interface review-model {
         },
     }
 
-    /// Response payload for `review_source.pull.fetch`: the pull request's commits exist locally.
+    /// Response payload for `pull-fetch`: the pull request's commits exist locally.
     record review-pull-fetch-result {
         /// Pull request number.
         number: u64,
@@ -3171,6 +3172,533 @@ interface review-model {
         base_ref: string,
         /// Full commit id of the base branch.
         base_oid: string,
+    }
+
+    /// Response payload for `review-submit`.
+    record review-submit-response {
+        /// Web page of the review, when there is one.
+        url: string?,
+        /// For a person to read.
+        message: string,
+    }
+
+    /// Request payload for `review-preview` and `review-submit`.
+    record review-submit-request {
+        /// The pull request.
+        pull: pull-locator,
+        /// Verdict.
+        verdict: review-verdict,
+        /// Summary body (markdown), possibly empty.
+        @default body: string,
+        /// The head the review was made against; providers reject a stale head with
+        /// [`REVIEW_SOURCE_ERROR_STALE`] when they can tell.
+        head_oid: string?,
+        /// New inline comments, with their diff lines (the bundle's threads; summary-only threads
+        /// go into the body).
+        bundle: review-bundle?,
+        /// Replies to existing threads held for this review.
+        @default replies: list<held-reply>,
+        /// Put comments that cannot be placed inline into the body instead of failing.
+        @default(true) unplaced_into_body: bool,
+    }
+
+    /// A reply to an existing thread held for a review.
+    record held-reply {
+        /// [`RemoteThread::id`].
+        thread_id: string,
+        /// Body (markdown).
+        body: string,
+    }
+
+    /// Names one pull request of a provider's repository.
+    record pull-locator {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Provider repository identifier; `None` detects it from the repository's remotes.
+        repository: string?,
+        /// Pull request number.
+        number: u64,
+    }
+
+    /// What a submitted review says.
+    enum review-verdict {
+        /// Comments only.
+        comment,
+        /// Approve.
+        approve,
+        /// Ask for changes.
+        request_changes,
+    }
+
+    /// Response payload for `review-preview`.
+    record review-preview-response {
+        /// What would be sent, for a person to read.
+        preview: string,
+        /// Inline comments that would go into the body instead.
+        @default unplaced: u64,
+    }
+
+    /// Response payload for `thread-reply` and `comment-post`.
+    record comment-posted-response {
+        /// The comment as posted.
+        comment: remote-comment,
+    }
+
+    /// Request payload for `comment-post`.
+    record comment-post-request {
+        /// The pull request.
+        pull: pull-locator,
+        /// Body (markdown).
+        body: string,
+    }
+
+    /// Response payload for `thread-resolve`.
+    record thread-resolve-response {
+        /// Whether the thread is resolved now.
+        resolved: bool,
+    }
+
+    /// Request payload for `thread-resolve`.
+    record thread-resolve-request {
+        /// The pull request.
+        pull: pull-locator,
+        /// [`RemoteThread::id`].
+        thread_id: string,
+        /// Resolve (`true`) or reopen.
+        resolved: bool,
+    }
+
+    /// Request payload for `thread-reply`.
+    record thread-reply-request {
+        /// The pull request.
+        pull: pull-locator,
+        /// [`RemoteThread::id`].
+        thread_id: string,
+        /// Body (markdown).
+        body: string,
+    }
+
+    /// Response payload for `pulls-watch`.
+    record review-source-pulls-watch-response {
+        /// Pull requests whose conversation changed (empty when the wait ran out).
+        changed: list<u64>,
+        /// What to pass as the next request's cursor.
+        cursor: string,
+    }
+
+    /// Request payload for `pulls-watch`: wait until a pull request's
+    /// conversation changes since `cursor`, or `wait_ms` passes.
+    record review-source-pulls-watch-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Provider repository identifier; `None` detects it from the repository's remotes.
+        repository: string?,
+        /// Pull requests to watch.
+        numbers: list<u64>,
+        /// What the previous answer returned; `None` starts from now.
+        cursor: string?,
+        /// Longest wait, in milliseconds.
+        wait_ms: u64,
+        /// Provider-specific settings from the review's configuration, passed through.
+        @default settings: json,
+    }
+
+    /// Response payload for `pulls-activity`.
+    record review-source-pulls-activity-response {
+        /// Provider repository identifier.
+        repository: string,
+        /// One per requested pull request the forge knows.
+        activities: list<pull-activity>,
+    }
+
+    /// One pull request's conversation, as the provider saw it.
+    record pull-activity {
+        /// Pull request number.
+        number: u64,
+        /// Title.
+        @default title: string,
+        /// Head commit when read.
+        @default head_oid: string,
+        /// State.
+        @default state: pull-state,
+        /// Author.
+        author: participant?,
+        /// Description (markdown).
+        @default description: string,
+        /// Web page.
+        url: string?,
+        /// Where reviews stand.
+        decision: review-decision?,
+        /// Reviews, oldest first.
+        @default reviews: list<pull-review>,
+        /// Reviewers asked for and not yet answered.
+        @default requested: list<participant>,
+        /// Inline threads.
+        @default threads: list<remote-thread>,
+        /// Conversation comments, oldest first.
+        @default comments: list<remote-comment>,
+        /// Head checks.
+        @default checks: checks,
+        /// What the viewer may do.
+        @default viewer: viewer-abilities,
+        /// Last change, in milliseconds since the Unix epoch.
+        updated_at_ms: u64?,
+    }
+
+    /// A pull request's state.
+    enum pull-state {
+        /// Open for review.
+        @default open,
+        /// Open, but marked as a draft.
+        draft,
+        /// Merged.
+        merged,
+        /// Closed without merging.
+        closed,
+    }
+
+    /// A head commit's checks.
+    record checks {
+        /// Overall state, when the forge reports one.
+        @default state: check-state?,
+        /// Each check, failing first.
+        @default checks: list<check>,
+    }
+
+    /// A check's state.
+    enum check-state {
+        /// Failed (or errored).
+        failing,
+        /// Queued or running.
+        pending,
+        /// Neither passed nor failed (skipped, neutral, cancelled).
+        neutral,
+        /// Passed.
+        passing,
+    }
+
+    /// One check.
+    record check {
+        /// Name.
+        name: string,
+        /// State.
+        state: check-state,
+        /// Web page.
+        url: string?,
+    }
+
+    /// What the viewer may do on a pull request.
+    record viewer-abilities {
+        /// The viewer wrote the pull request (and so cannot approve it on most forges).
+        @default is_author: bool,
+        /// The viewer may submit reviews.
+        @default can_review: bool,
+        /// The viewer may approve or request changes.
+        @default can_judge: bool,
+        /// The viewer may comment.
+        @default can_comment: bool,
+    }
+
+    /// Where a pull request's reviews stand.
+    enum review-decision {
+        /// Approved as required.
+        approved,
+        /// A reviewer asked for changes.
+        changes_requested,
+        /// A review is required and missing.
+        review_required,
+    }
+
+    /// One review.
+    record pull-review {
+        /// Provider identifier.
+        id: string,
+        /// Reviewer.
+        author: participant,
+        /// State.
+        state: review-state,
+        /// Summary body (markdown), possibly empty.
+        @default body: string,
+        /// When it was submitted, in milliseconds since the Unix epoch.
+        at_ms: u64?,
+        /// The head commit it was given on.
+        commit_oid: string?,
+        /// Web page.
+        url: string?,
+    }
+
+    /// The state of one review.
+    enum review-state {
+        /// Approved.
+        approved,
+        /// Asked for changes.
+        changes_requested,
+        /// Commented.
+        commented,
+        /// Dismissed.
+        dismissed,
+        /// Started and not submitted (only the viewer's own).
+        pending,
+    }
+
+    /// Request payload for `pulls-activity`.
+    record review-source-pulls-activity-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Provider repository identifier; `None` detects it from the repository's remotes.
+        repository: string?,
+        /// Pull requests.
+        numbers: list<u64>,
+    }
+
+    /// Response payload for `pulls-fetch`: one result per requested pull request, in
+    /// request order.
+    record review-source-pulls-fetch-response {
+        /// Fetch results.
+        fetched: list<review-pull-fetch-result>,
+    }
+
+    /// Request payload for `pulls-fetch`.
+    record review-source-pulls-fetch-request {
+        /// Absolute path of the local repository.
+        repo_path: string,
+        /// Provider repository identifier; `None` detects it from the repository's remotes.
+        repository: string?,
+        /// Pull requests to make local.
+        pulls: list<review-pull-fetch-target>,
+    }
+
+    /// One pull request of a `pulls-fetch` request.
+    record review-pull-fetch-target {
+        /// Pull request number.
+        number: u64,
+        /// Base branch to fetch with it.
+        base_branch: string,
+        /// Head commit the provider reported, when known: a provider may use a local copy instead of
+        /// fetching it.
+        head_oid: string?,
+        /// Base branch commit the provider reported, when known (as `head_oid`).
+        base_oid: string?,
+    }
+
+    /// Request payload for `pull-fetch`.
+    record review-source-pull-fetch-request {
+        /// Absolute path of the local repository.
+        repo_path: string,
+        /// Provider repository identifier; `None` detects it from the repository's remotes.
+        repository: string?,
+        /// Pull request to fetch.
+        number: u64,
+        /// Base branch to fetch with it; `None` uses the pull request's base branch.
+        base_branch: string?,
+    }
+
+    /// Response payload for `stack-resolve`.
+    record review-source-stack-resolve-response {
+        /// Provider repository identifier the stack belongs to.
+        repository: string,
+        /// The resolved stack.
+        stack: review-stack,
+    }
+
+    /// Request payload for `stack-resolve`.
+    record review-source-stack-resolve-request {
+        /// Absolute path of the local repository.
+        repo_path: string,
+        /// Provider repository identifier; `None` detects it from the repository's remotes.
+        repository: string?,
+        /// Pull request whose stack is resolved.
+        number: u64,
+        /// Most layers to resolve; the chain is cut beyond it with a warning. `None` resolves the
+        /// whole stack.
+        max_layers: u64?,
+        /// Branches that discovery suggests are in the stack. A provider may look them up together
+        /// up front instead of one at a time; hints never decide the stack, so a wrong or missing
+        /// hint changes only the cost.
+        @default hints: list<string>,
+    }
+
+    /// Response payload for `pulls-history`.
+    record review-source-pulls-history-response {
+        /// Provider repository identifier.
+        repository: string,
+        /// One history per requested pull request the forge knows.
+        histories: list<pull-history>,
+    }
+
+    /// One pull request's push history, oldest first.
+    record pull-history {
+        /// Pull request number.
+        number: u64,
+        /// Its pushes.
+        events: list<pull-history-event>,
+    }
+
+    /// A forge's record of one push to a pull request.
+    @tag("kind")
+    variant pull-history-event {
+        /// The head was replaced (a force push, as a rebase or restack makes).
+        force_pushed {
+            /// When, in milliseconds since the Unix epoch.
+            at_ms: u64,
+            /// Who pushed.
+            actor: string?,
+            /// The head before, when the forge still has it.
+            before_oid: string?,
+            /// The head after, when the forge still has it.
+            after_oid: string?,
+        },
+        /// Commits were pushed on top; this is the newest of them.
+        commits_pushed {
+            /// When (the commit's time), in milliseconds since the Unix epoch.
+            at_ms: u64,
+            /// The head after.
+            head_oid: string,
+        },
+        /// The base branch changed.
+        base_changed {
+            /// When, in milliseconds since the Unix epoch.
+            at_ms: u64,
+            /// The base branch before.
+            from: string?,
+            /// The base branch after.
+            to: string?,
+        },
+    }
+
+    /// Request payload for `pulls-history`.
+    record review-source-pulls-history-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Provider repository identifier; `None` detects it from the repository's remotes.
+        repository: string?,
+        /// Pull requests whose history to report.
+        numbers: list<u64>,
+        /// Also make the commits the history names local where the forge still has them, so the
+        /// versions can be compared.
+        @default fetch: bool,
+    }
+
+    /// Response payload for `pulls-get`: every requested number is in exactly one of
+    /// the two lists.
+    record review-source-pulls-get-response {
+        /// Provider repository identifier the pull requests belong to.
+        repository: string,
+        /// The requested pull requests that are open, as they are now.
+        pulls: list<pull-request-summary>,
+        /// The requested numbers that are not open pull requests (closed, merged, or unknown).
+        @default not_open: list<u64>,
+        /// For each branch of `children_of`, its open pull requests whose head branch is in the
+        /// repository itself (a fork's cannot be a stack layer).
+        @default children: map<string, list<pull-request-summary>>,
+    }
+
+    /// Request payload for `pulls-get`.
+    record review-source-pulls-get-request {
+        /// Absolute path of the local repository.
+        repo_path: string,
+        /// Provider repository identifier; `None` detects it from the repository's remotes.
+        repository: string?,
+        /// The pull requests to return.
+        numbers: list<u64>,
+        /// Branches whose open pull requests (those with the branch as their base) to report too: a
+        /// stack's top branch, to see layers opened on top of it.
+        @default children_of: list<string>,
+    }
+
+    /// Response payload for `pulls-list`.
+    record review-source-pulls-list-response {
+        /// Provider repository identifier the list belongs to.
+        repository: string,
+        /// The repository's default branch, when known.
+        default_branch: string?,
+        /// Open pull requests: review requested from me first, then most recently updated.
+        pulls: list<pull-request-summary>,
+    }
+
+    /// Request payload for `pulls-list`.
+    record review-source-pulls-list-request {
+        /// Absolute path of the local repository.
+        repo_path: string,
+        /// Provider repository identifier; `None` detects it from the repository's remotes.
+        repository: string?,
+        /// Look up the open pull requests this names instead of listing recent ones: a pull request
+        /// number (`123`, `#123`) or URL, or an exact head branch name. A repository's recent list
+        /// is bounded, so this finds pull requests that are not in it.
+        query: string?,
+    }
+
+    /// Response payload for `manifest`.
+    record review-source-provider-manifest {
+        /// Stable provider id, stored in pull-request source kinds (`provider`).
+        id: string,
+        /// Display name.
+        label: string,
+        /// Supported operations.
+        @default capabilities: review-source-capabilities,
+        /// Conversation operations (reviews, threads, comments, checks) it serves.
+        @default conversation: conversation-capabilities,
+    }
+
+    /// Operations a review-source provider supports.
+    record review-source-capabilities {
+        /// `pulls-list` is supported.
+        @default pulls_list: bool,
+        /// `stack-resolve` is supported.
+        @default stack_resolve: bool,
+        /// `pull-fetch` is supported.
+        @default pull_fetch: bool,
+        /// Operations that take many items in one call.
+        @default batched: review-source-batch-capabilities,
+    }
+
+    /// Batched operations a review-source provider supports.
+    record review-source-batch-capabilities {
+        /// `pulls-fetch` (several pull requests in one call) is supported.
+        @default pulls_fetch: bool,
+        /// `pulls-get` (several pull requests by number in one call) is supported.
+        @default pulls_get: bool,
+        /// `pulls-history` (several pull requests' push history) is supported.
+        @default pulls_history: bool,
+    }
+
+    /// The conversation operations a provider serves. Everything defaults to unsupported, and the
+    /// review shows no control for what is unsupported.
+    record conversation-capabilities {
+        /// `pulls-activity`.
+        @default activity: bool,
+        /// `pulls-watch`, and how it learns of changes.
+        @default watch: watch-mechanism?,
+        /// `thread-reply`.
+        @default thread_reply: bool,
+        /// `thread-resolve`.
+        @default thread_resolve: bool,
+        /// `comment-post`.
+        @default comment_post: bool,
+        /// `review-preview`.
+        @default review_preview: bool,
+        /// `review-submit`, with the verdicts it accepts.
+        @default verdicts: verdict-support,
+        /// Replies to existing threads can be held in a submitted review.
+        @default replies_in_review: bool,
+    }
+
+    /// How a provider learns that conversations changed (see `pulls-watch`).
+    enum watch-mechanism {
+        /// The forge sends events.
+        push,
+        /// The provider checks a cheap change marker itself, at a pace the forge allows.
+        conditional,
+    }
+
+    /// The verdicts a provider accepts when submitting a review.
+    record verdict-support {
+        /// A review that only comments.
+        @default comment: bool,
+        /// Approval.
+        @default approve: bool,
+        /// A request for changes.
+        @default request_changes: bool,
     }
 }
 
@@ -3295,4 +3823,43 @@ interface code-review {
     command conversation-save(request: review-model.save-review-conversation-request) -> review-model.save-review-conversation-response;
     /// Read a review's snapshot of its pull request threads.
     command conversation-get(request: review-model.get-review-conversation-request) -> review-model.get-review-conversation-response;
+}
+
+/// Pull requests and stacks from a forge or stacking tool, and their
+/// conversations. Providers (for example the GitHub plugin) list pull
+/// requests, resolve stacks, fetch a pull request's commits into the local
+/// repository, and read and write its threads. A failure is the call's service
+/// error with one of the `REVIEW_SOURCE_ERROR_*` codes; see
+/// `docs/review-forge-conversation.md`.
+@capability(REVIEW_SOURCE)
+@interface-version(1)
+interface review-source {
+    /// The provider's identity and what it supports.
+    command manifest() -> review-model.review-source-provider-manifest;
+    /// A repository's open pull requests.
+    command pulls-list(request: review-model.review-source-pulls-list-request) -> review-model.review-source-pulls-list-response;
+    /// Several pull requests by number, as they are now.
+    command pulls-get(request: review-model.review-source-pulls-get-request) -> review-model.review-source-pulls-get-response;
+    /// Several pull requests' push history.
+    command pulls-history(request: review-model.review-source-pulls-history-request) -> review-model.review-source-pulls-history-response;
+    /// The linear stack containing one pull request.
+    command stack-resolve(request: review-model.review-source-stack-resolve-request) -> review-model.review-source-stack-resolve-response;
+    /// Fetch a pull request's head and base commits into the local repository.
+    command pull-fetch(request: review-model.review-source-pull-fetch-request) -> review-model.review-pull-fetch-result;
+    /// Make several pull requests' head and base commits local at once.
+    command pulls-fetch(request: review-model.review-source-pulls-fetch-request) -> review-model.review-source-pulls-fetch-response;
+    /// Several pull requests' conversations in one call.
+    command pulls-activity(request: review-model.review-source-pulls-activity-request) -> review-model.review-source-pulls-activity-response;
+    /// Wait until some pull requests' conversations change.
+    command pulls-watch(request: review-model.review-source-pulls-watch-request) -> review-model.review-source-pulls-watch-response;
+    /// Reply to an inline thread now.
+    command thread-reply(request: review-model.thread-reply-request) -> review-model.comment-posted-response;
+    /// Resolve or reopen an inline thread.
+    command thread-resolve(request: review-model.thread-resolve-request) -> review-model.thread-resolve-response;
+    /// Post a conversation comment.
+    command comment-post(request: review-model.comment-post-request) -> review-model.comment-posted-response;
+    /// Show what submitting a review would send.
+    command review-preview(request: review-model.review-submit-request) -> review-model.review-preview-response;
+    /// Submit a review.
+    command review-submit(request: review-model.review-submit-request) -> review-model.review-submit-response;
 }

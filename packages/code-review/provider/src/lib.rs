@@ -10,20 +10,17 @@
 //!   branches relate, plus notes about them. Hints only.
 //!
 //! Built-in implementations are libraries the review links and calls in-process; the same
-//! implementations are served to Bcode's plugins ([`serve_review_source`] as JSON operations,
-//! [`serve_discovery`] as the generated `review-discovery/v1` contract's checked frames), and a
-//! plugin's provider can be called through the trait ([`JsonReviewSource`], [`RemoteDiscovery`]). Methods block (they run git and talk to the
+//! implementations are served to Bcode's plugins as the generated `review-source/v1` and
+//! `review-discovery/v1` contracts' checked frames ([`serve_review_source`],
+//! [`serve_discovery`]), and a plugin's provider can be called through the trait
+//! ([`RemoteReviewSource`], [`RemoteDiscovery`]). Methods block (they run git and talk to the
 //! network); callers run them on blocking threads, which is also how calls proceed in parallel.
 //! See `docs/review-loading-architecture.md`.
 
 use bcode_code_review_models::review_discovery_contract::client as discovery;
+use bcode_code_review_models::review_source_contract::client as source;
 use bcode_code_review_models::{
-    CommentPostRequest, CommentPostedResponse, OP_REVIEW_SOURCE_COMMENT_POST,
-    OP_REVIEW_SOURCE_MANIFEST, OP_REVIEW_SOURCE_PULL_FETCH, OP_REVIEW_SOURCE_PULLS_ACTIVITY,
-    OP_REVIEW_SOURCE_PULLS_FETCH, OP_REVIEW_SOURCE_PULLS_GET, OP_REVIEW_SOURCE_PULLS_HISTORY,
-    OP_REVIEW_SOURCE_PULLS_LIST, OP_REVIEW_SOURCE_PULLS_WATCH, OP_REVIEW_SOURCE_REVIEW_PREVIEW,
-    OP_REVIEW_SOURCE_REVIEW_SUBMIT, OP_REVIEW_SOURCE_STACK_RESOLVE, OP_REVIEW_SOURCE_THREAD_REPLY,
-    OP_REVIEW_SOURCE_THREAD_RESOLVE, REVIEW_SOURCE_ERROR_FAILED, ReviewDiscoveryManifest,
+    CommentPostRequest, CommentPostedResponse, REVIEW_SOURCE_ERROR_FAILED, ReviewDiscoveryManifest,
     ReviewDiscoveryRequest, ReviewDiscoveryResponse, ReviewPreviewResponse, ReviewPullFetchResult,
     ReviewSourceProviderManifest, ReviewSourcePullFetchRequest, ReviewSourcePullsActivityRequest,
     ReviewSourcePullsActivityResponse, ReviewSourcePullsFetchRequest,
@@ -127,7 +124,7 @@ pub fn cancelled() -> bool {
     CURRENT.with(|current| current.borrow().as_ref().is_some_and(Cancel::is_cancelled))
 }
 
-/// A forge's answers about pull requests (`bcode.review_source/v1`). Every method blocks.
+/// A forge's answers about pull requests (`review-source/v1`). Every method blocks.
 pub trait ReviewSourceProvider: Send + Sync {
     /// The provider's id, label, and capabilities.
     fn manifest(&self) -> ReviewSourceProviderManifest;
@@ -310,46 +307,51 @@ fn unsupported<P: ReviewSourceProvider + ?Sized>(provider: &P, what: &str) -> Pr
     )
 }
 
-fn decode<T: DeserializeOwned>(payload: &[u8]) -> ProviderResult<T> {
-    serde_json::from_slice(payload)
-        .map_err(|error| ProviderCallError::new(ERROR_INVALID_REQUEST, error.to_string()))
-}
-
-fn encode<T: Serialize>(value: &T) -> ProviderResult<Vec<u8>> {
-    serde_json::to_vec(value)
-        .map_err(|error| ProviderCallError::new(REVIEW_SOURCE_ERROR_FAILED, error.to_string()))
-}
-
-/// Answer one `bcode.review_source/v1` operation with `provider` (JSON in, JSON out).
+/// Answer one `review-source/v1` operation with `provider`: its checked request frame in, its
+/// checked response frame out.
 ///
 /// # Errors
-/// [`ERROR_INVALID_REQUEST`] for an unreadable request, [`ERROR_UNSUPPORTED_OPERATION`] for an
-/// unknown operation, else the provider's failure.
+/// [`ERROR_INVALID_REQUEST`] for a request that is not the operation's frame,
+/// [`ERROR_UNSUPPORTED_OPERATION`] for an operation the contract does not define, else the
+/// provider's failure.
 pub fn serve_review_source(
     provider: &dyn ReviewSourceProvider,
     operation: &str,
     payload: &[u8],
 ) -> ProviderResult<Vec<u8>> {
-    match operation {
-        OP_REVIEW_SOURCE_MANIFEST => encode(&provider.manifest()),
-        OP_REVIEW_SOURCE_PULLS_LIST => encode(&provider.list_pulls(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_PULLS_GET => encode(&provider.get_pulls(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_PULLS_HISTORY => encode(&provider.get_history(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_STACK_RESOLVE => encode(&provider.resolve_stack(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_PULL_FETCH => encode(&provider.fetch_pull(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_PULLS_FETCH => encode(&provider.fetch_pulls(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_PULLS_ACTIVITY => encode(&provider.get_activity(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_PULLS_WATCH => encode(&provider.watch_pulls(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_THREAD_REPLY => encode(&provider.reply_to_thread(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_THREAD_RESOLVE => encode(&provider.resolve_thread(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_COMMENT_POST => encode(&provider.post_comment(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_REVIEW_PREVIEW => encode(&provider.preview_review(&decode(payload)?)?),
-        OP_REVIEW_SOURCE_REVIEW_SUBMIT => encode(&provider.submit_review(&decode(payload)?)?),
-        _ => Err(ProviderCallError::new(
-            ERROR_UNSUPPORTED_OPERATION,
-            format!("unsupported review-source operation {operation}"),
-        )),
+    macro_rules! answer {
+        ($($endpoint:ident => $method:ident,)*) => {
+            $(
+                if operation == source::$endpoint::OPERATION.as_str() {
+                    return serve::<source::$endpoint>(payload, |call| {
+                        provider.$method(&call.request)
+                    });
+                }
+            )*
+        };
     }
+    if operation == source::ManifestEndpoint::OPERATION.as_str() {
+        return serve::<source::ManifestEndpoint>(payload, |()| Ok(provider.manifest()));
+    }
+    answer! {
+        PullsListEndpoint => list_pulls,
+        PullsGetEndpoint => get_pulls,
+        PullsHistoryEndpoint => get_history,
+        StackResolveEndpoint => resolve_stack,
+        PullFetchEndpoint => fetch_pull,
+        PullsFetchEndpoint => fetch_pulls,
+        PullsActivityEndpoint => get_activity,
+        PullsWatchEndpoint => watch_pulls,
+        ThreadReplyEndpoint => reply_to_thread,
+        ThreadResolveEndpoint => resolve_thread,
+        CommentPostEndpoint => post_comment,
+        ReviewPreviewEndpoint => preview_review,
+        ReviewSubmitEndpoint => submit_review,
+    }
+    Err(ProviderCallError::new(
+        ERROR_UNSUPPORTED_OPERATION,
+        format!("unsupported review-source operation {operation}"),
+    ))
 }
 
 /// Answer one `review-discovery/v1` operation with `contributor`: its checked request frame
@@ -453,38 +455,21 @@ fn call_endpoint<E: TypedServiceEndpoint>(
     )?)
 }
 
-/// A blocking JSON call: `(operation, payload) → response payload`.
-pub type JsonCall = Box<dyn Fn(&str, Vec<u8>) -> ProviderResult<Vec<u8>> + Send + Sync>;
-
-fn call<Req: Serialize, Resp: DeserializeOwned>(
-    invoke: &JsonCall,
-    operation: &str,
-    request: &Req,
-) -> ProviderResult<Resp> {
-    let response = invoke(operation, encode(request)?)?;
-    serde_json::from_slice(&response).map_err(|error| {
-        ProviderCallError::new(
-            REVIEW_SOURCE_ERROR_FAILED,
-            format!("unexpected {operation} response: {error}"),
-        )
-    })
-}
-
-/// A review-source provider reached through JSON operations (for example a Bcode plugin's).
-pub struct JsonReviewSource {
+/// A review-source provider reached through `review-source/v1` (for example a Bcode plugin's).
+pub struct RemoteReviewSource {
     manifest: ReviewSourceProviderManifest,
-    invoke: JsonCall,
+    invoke: ServiceCall,
 }
 
-impl JsonReviewSource {
+impl RemoteReviewSource {
     /// The provider `manifest` describes, answering through `invoke`.
     #[must_use]
-    pub fn new(manifest: ReviewSourceProviderManifest, invoke: JsonCall) -> Self {
+    pub fn new(manifest: ReviewSourceProviderManifest, invoke: ServiceCall) -> Self {
         Self { manifest, invoke }
     }
 }
 
-impl ReviewSourceProvider for JsonReviewSource {
+impl ReviewSourceProvider for RemoteReviewSource {
     fn manifest(&self) -> ReviewSourceProviderManifest {
         self.manifest.clone()
     }
@@ -493,85 +478,150 @@ impl ReviewSourceProvider for JsonReviewSource {
         &self,
         request: &ReviewSourcePullsListRequest,
     ) -> ProviderResult<ReviewSourcePullsListResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_PULLS_LIST, request)
+        call_endpoint::<source::PullsListEndpoint>(
+            &self.invoke,
+            &source::PullsListRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn get_pulls(
         &self,
         request: &ReviewSourcePullsGetRequest,
     ) -> ProviderResult<ReviewSourcePullsGetResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_PULLS_GET, request)
+        call_endpoint::<source::PullsGetEndpoint>(
+            &self.invoke,
+            &source::PullsGetRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn get_history(
         &self,
         request: &ReviewSourcePullsHistoryRequest,
     ) -> ProviderResult<ReviewSourcePullsHistoryResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_PULLS_HISTORY, request)
+        call_endpoint::<source::PullsHistoryEndpoint>(
+            &self.invoke,
+            &source::PullsHistoryRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn resolve_stack(
         &self,
         request: &ReviewSourceStackResolveRequest,
     ) -> ProviderResult<ReviewSourceStackResolveResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_STACK_RESOLVE, request)
+        call_endpoint::<source::StackResolveEndpoint>(
+            &self.invoke,
+            &source::StackResolveRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn fetch_pull(
         &self,
         request: &ReviewSourcePullFetchRequest,
     ) -> ProviderResult<ReviewPullFetchResult> {
-        call(&self.invoke, OP_REVIEW_SOURCE_PULL_FETCH, request)
+        call_endpoint::<source::PullFetchEndpoint>(
+            &self.invoke,
+            &source::PullFetchRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn fetch_pulls(
         &self,
         request: &ReviewSourcePullsFetchRequest,
     ) -> ProviderResult<ReviewSourcePullsFetchResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_PULLS_FETCH, request)
+        call_endpoint::<source::PullsFetchEndpoint>(
+            &self.invoke,
+            &source::PullsFetchRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn get_activity(
         &self,
         request: &ReviewSourcePullsActivityRequest,
     ) -> ProviderResult<ReviewSourcePullsActivityResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_PULLS_ACTIVITY, request)
+        call_endpoint::<source::PullsActivityEndpoint>(
+            &self.invoke,
+            &source::PullsActivityRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn watch_pulls(
         &self,
         request: &ReviewSourcePullsWatchRequest,
     ) -> ProviderResult<ReviewSourcePullsWatchResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_PULLS_WATCH, request)
+        call_endpoint::<source::PullsWatchEndpoint>(
+            &self.invoke,
+            &source::PullsWatchRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn reply_to_thread(
         &self,
         request: &ThreadReplyRequest,
     ) -> ProviderResult<CommentPostedResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_THREAD_REPLY, request)
+        call_endpoint::<source::ThreadReplyEndpoint>(
+            &self.invoke,
+            &source::ThreadReplyRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn resolve_thread(
         &self,
         request: &ThreadResolveRequest,
     ) -> ProviderResult<ThreadResolveResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_THREAD_RESOLVE, request)
+        call_endpoint::<source::ThreadResolveEndpoint>(
+            &self.invoke,
+            &source::ThreadResolveRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn post_comment(&self, request: &CommentPostRequest) -> ProviderResult<CommentPostedResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_COMMENT_POST, request)
+        call_endpoint::<source::CommentPostEndpoint>(
+            &self.invoke,
+            &source::CommentPostRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn preview_review(
         &self,
         request: &ReviewSubmitRequest,
     ) -> ProviderResult<ReviewPreviewResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_REVIEW_PREVIEW, request)
+        call_endpoint::<source::ReviewPreviewEndpoint>(
+            &self.invoke,
+            &source::ReviewPreviewRequest {
+                request: request.clone(),
+            },
+        )
     }
 
     fn submit_review(&self, request: &ReviewSubmitRequest) -> ProviderResult<ReviewSubmitResponse> {
-        call(&self.invoke, OP_REVIEW_SOURCE_REVIEW_SUBMIT, request)
+        call_endpoint::<source::ReviewSubmitEndpoint>(
+            &self.invoke,
+            &source::ReviewSubmitRequest {
+                request: request.clone(),
+            },
+        )
     }
 }
 
@@ -692,7 +742,7 @@ mod tests {
             capabilities: ReviewSourceCapabilities::default(),
             conversation: bcode_code_review_models::ConversationCapabilities::default(),
         };
-        let source = JsonReviewSource::new(
+        let source = RemoteReviewSource::new(
             manifest,
             Box::new(|operation, _| {
                 Err(ProviderCallError::new(

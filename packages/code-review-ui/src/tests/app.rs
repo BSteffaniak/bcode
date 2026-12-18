@@ -316,11 +316,10 @@ fn the_current_branchs_stack_is_suggested_when_the_recent_list_misses_its_pull_r
     let titles = scenario.surface().home().unwrap().suggestion_titles();
     assert!(titles.contains(&"Stack of #100 (4 layers)"), "{titles:?}");
     assert!(
-        backend
-            .provider()
-            .unwrap()
-            .calls()
-            .contains(&format!("review_source.pulls.list {HEAD_BRANCH}")),
+        backend.provider().unwrap().calls().contains(&format!(
+            "{} {HEAD_BRANCH}",
+            bcode_code_review_models::review_source_contract::OP_PULLS_LIST.as_str()
+        )),
         "{:?}",
         backend.provider().unwrap().calls()
     );
@@ -395,13 +394,10 @@ fn suggestions_follow_repository_state_and_the_provider() {
     settled(&mut scenario);
     let review = scenario.surface().review().expect("review route");
     assert!(review.document().is_some_and(|doc| !doc.is_empty()));
-    assert!(
-        backend
-            .provider()
-            .unwrap()
-            .calls()
-            .contains(&format!("review_source.pull.fetch #{FAKE_REQUESTED}"))
-    );
+    assert!(backend.provider().unwrap().calls().contains(&format!(
+        "{} #{FAKE_REQUESTED}",
+        bcode_code_review_models::review_source_contract::OP_PULL_FETCH.as_str()
+    )));
 
     // A failing provider (no credentials) keeps every local suggestion and says why.
     let backend = Arc::new(

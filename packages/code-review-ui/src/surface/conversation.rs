@@ -184,7 +184,7 @@ impl ReviewSurface {
                     link.pull.provider.clone(),
                     ProviderInfo {
                         label: route.manifest.label.clone(),
-                        capabilities: route.manifest.conversation,
+                        capabilities: route.manifest.conversation.clone(),
                     },
                 );
             }

@@ -961,13 +961,11 @@ fn pull_requests_missing_from_the_recent_list_are_looked_up() {
     let screen = settled(&mut scenario);
     assert!(screen.contains("#103 Layer 103"), "{}", screen.text());
     assert!(!screen.contains(&offer), "{}", screen.text());
-    assert!(
-        backend
-            .provider()
-            .unwrap()
-            .calls()
-            .contains(&format!("review_source.pulls.list {}", STACK_BRANCHES[2]))
-    );
+    assert!(backend.provider().unwrap().calls().contains(&format!(
+        "{} {}",
+        bcode_code_review_models::review_source_contract::OP_PULLS_LIST.as_str(),
+        STACK_BRANCHES[2]
+    )));
     // The found pull request continues like a listed one: its stack resolves.
     assert_eq!(
         scenario.surface().wizard().unwrap().picker().focused(),
@@ -1009,7 +1007,11 @@ fn a_stack_chosen_in_the_wizard_opens_without_resolving_it_again() {
         .unwrap()
         .calls()
         .iter()
-        .filter(|call| call.starts_with(bcode_code_review_models::OP_REVIEW_SOURCE_STACK_RESOLVE))
+        .filter(|call| {
+            call.starts_with(
+                bcode_code_review_models::review_source_contract::OP_STACK_RESOLVE.as_str(),
+            )
+        })
         .count();
     assert_eq!(resolves, 1, "{:?}", backend.provider().unwrap().calls());
 }

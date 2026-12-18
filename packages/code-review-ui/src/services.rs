@@ -18,8 +18,8 @@
 use std::sync::{Arc, Mutex};
 
 use bcode_code_review::provider::{
-    DiscoveryContributor, JsonCall, JsonReviewSource, ProviderCallError, ProviderRegistry,
-    RemoteDiscovery, ReviewSourceProvider, plugin_manifests,
+    DiscoveryContributor, ProviderCallError, ProviderRegistry, RemoteDiscovery, RemoteReviewSource,
+    ReviewSourceProvider, ServiceCall, plugin_manifests,
 };
 use bcode_code_review::{DataError, ReviewData, ReviewStore, StoreError};
 use bcode_code_review_models as models;
@@ -440,7 +440,7 @@ impl ReviewServices {
             return;
         };
         let handle = tokio::runtime::Handle::current();
-        let call = |plugin_id: String, interface: &'static str| -> JsonCall {
+        let call = |plugin_id: String, interface: &'static str| -> ServiceCall {
             let (host, handle) = (Arc::clone(&self.host), handle.clone());
             Box::new(move |operation, payload| {
                 handle
@@ -456,8 +456,11 @@ impl ReviewServices {
         let mut registry = lock(&self.providers);
         for (plugin_id, manifest) in found.sources {
             if registry.source(&manifest.id).is_none() {
-                let invoke = call(plugin_id, models::REVIEW_SOURCE_INTERFACE_ID);
-                registry.add_source(Arc::new(JsonReviewSource::new(manifest, invoke)));
+                let invoke = call(
+                    plugin_id,
+                    bcode_code_review_models::review_source_contract::INTERFACE_ID_STR,
+                );
+                registry.add_source(Arc::new(RemoteReviewSource::new(manifest, invoke)));
             }
         }
         for (plugin_id, manifest) in found.contributors {

@@ -9,9 +9,8 @@ use crate::testing::fixture::{
     FixtureSpec, GitFixture, HEAD_BRANCH, STACK_BRANCHES, STACK_SHARED_FILE,
 };
 use bcode_code_review_models::{
-    AnnotationSeverity, BranchAnnotation, BranchLink, OP_REVIEW_SOURCE_PULL_FETCH,
-    OP_REVIEW_SOURCE_PULLS_FETCH, OP_REVIEW_SOURCE_PULLS_LIST, OP_REVIEW_SOURCE_STACK_RESOLVE,
-    PullRequestSummary, REVIEW_DIAGNOSTIC_PROVIDER_FAILED, REVIEW_DIAGNOSTIC_PROVIDER_REQUIRED,
+    AnnotationSeverity, BranchAnnotation, BranchLink, PullRequestSummary,
+    REVIEW_DIAGNOSTIC_PROVIDER_FAILED, REVIEW_DIAGNOSTIC_PROVIDER_REQUIRED,
     REVIEW_DIAGNOSTIC_UNRESOLVED_REVISION, REVIEW_SOURCE_ERROR_UNAUTHENTICATED,
     ResolveReviewSourcesResponse, ResolvedReviewStack, ResolvedStackLayer, ReviewDiscoveryManifest,
     ReviewDiscoveryRequest, ReviewDiscoveryResponse, ReviewFileHunksRequest, ReviewLineKind,
@@ -127,15 +126,16 @@ impl FakeProvider {
         self.calls.lock().expect("calls").clone()
     }
 
-    /// Answer `review_source.pulls.list` lookups by number from the fixture stack.
+    /// Answer `pulls-list` lookups by number from the fixture stack.
     fn listed(&self, payload: &[u8]) -> ReviewSourcePullsListResponse {
         let request: ReviewSourcePullsListRequest =
             serde_json::from_slice(payload).expect("pulls request");
         let query = request.query.unwrap_or_default();
-        self.calls
-            .lock()
-            .expect("calls")
-            .push(format!("{OP_REVIEW_SOURCE_PULLS_LIST} {query}"));
+        self.calls.lock().expect("calls").push(format!(
+            "{op_pulls_list} {query}",
+            op_pulls_list =
+                bcode_code_review_models::review_source_contract::OP_PULLS_LIST.as_str()
+        ));
         ReviewSourcePullsListResponse {
             repository: FAKE_REPOSITORY.into(),
             default_branch: Some(HEAD_BRANCH.into()),
@@ -148,10 +148,16 @@ impl FakeProvider {
         }
     }
 
-    fn answer(&self, operation: &str, payload: &[u8]) -> Result<Vec<u8>, ProviderCallError> {
+    fn answer(&self, operation: &str, frame: &[u8]) -> Result<Vec<u8>, ProviderCallError> {
+        crate::testing::fake_provider::answer_frame(operation, frame, |json| {
+            self.answer_json(operation, json)
+        })
+    }
+
+    fn answer_json(&self, operation: &str, payload: &[u8]) -> Result<Vec<u8>, ProviderCallError> {
         let encode = |value: &dyn erased::Encode| Ok(value.encode());
         match operation {
-            OP_REVIEW_SOURCE_MANIFEST => {
+            op if op == bcode_code_review_models::review_source_contract::OP_MANIFEST.as_str() => {
                 self.calls.lock().expect("calls").push(operation.into());
                 encode(&ReviewSourceProviderManifest {
                     id: FAKE_PROVIDER.into(),
@@ -169,7 +175,9 @@ impl FakeProvider {
                     conversation: bcode_code_review_models::ConversationCapabilities::default(),
                 })
             }
-            OP_REVIEW_SOURCE_STACK_RESOLVE => {
+            op if op
+                == bcode_code_review_models::review_source_contract::OP_STACK_RESOLVE.as_str() =>
+            {
                 let request: ReviewSourceStackResolveRequest =
                     serde_json::from_slice(payload).expect("stack request");
                 assert_eq!(request.repository.as_deref(), Some(FAKE_REPOSITORY));
@@ -190,7 +198,9 @@ impl FakeProvider {
                     stack: fixture_stack(request.number),
                 })
             }
-            OP_REVIEW_SOURCE_PULL_FETCH => {
+            op if op
+                == bcode_code_review_models::review_source_contract::OP_PULL_FETCH.as_str() =>
+            {
                 let request: ReviewSourcePullFetchRequest =
                     serde_json::from_slice(payload).expect("fetch request");
                 self.calls.lock().expect("calls").push(format!(
@@ -203,8 +213,14 @@ impl FakeProvider {
                 }
                 encode(&self.fetched(request.number, request.base_branch))
             }
-            OP_REVIEW_SOURCE_PULLS_LIST => encode(&self.listed(payload)),
-            OP_REVIEW_SOURCE_PULLS_FETCH => {
+            op if op
+                == bcode_code_review_models::review_source_contract::OP_PULLS_LIST.as_str() =>
+            {
+                encode(&self.listed(payload))
+            }
+            op if op
+                == bcode_code_review_models::review_source_contract::OP_PULLS_FETCH.as_str() =>
+            {
                 assert!(
                     self.batch_fetch,
                     "batched fetch used without the capability"
@@ -276,15 +292,8 @@ fn registry(fake: &FakeProvider) -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
     if fake.enabled {
         let served = fake.clone();
-        let manifest: ReviewSourceProviderManifest = serde_json::from_slice(
-            &fake
-                .answer(OP_REVIEW_SOURCE_MANIFEST, b"{}")
-                .expect("manifest"),
-        )
-        .expect("manifest");
-        registry.add_source(Arc::new(JsonReviewSource::new(
-            manifest,
-            Box::new(move |operation, payload| served.answer(operation, &payload)),
+        registry.add_source(Arc::new(crate::testing::fake_provider::remote_source(
+            Box::new(move |operation, frame| served.answer(operation, &frame)),
         )));
     }
     if fake.discovery.is_some() {
@@ -444,11 +453,18 @@ fn stack_and_pull_request_sources_resolve_through_a_provider() {
     // Each stack layer was fetched with its own base branch.
     let calls = provider.calls();
     assert!(calls.contains(&format!(
-        "{OP_REVIEW_SOURCE_PULL_FETCH} #102 {}",
-        STACK_BRANCHES[0]
+        "{op_pull_fetch} #102 {}",
+        STACK_BRANCHES[0],
+        op_pull_fetch = bcode_code_review_models::review_source_contract::OP_PULL_FETCH.as_str()
     )));
-    assert!(calls.contains(&format!("{OP_REVIEW_SOURCE_PULL_FETCH} #101 {HEAD_BRANCH}")));
-    assert!(calls.contains(&format!("{OP_REVIEW_SOURCE_PULL_FETCH} #103 -")));
+    assert!(calls.contains(&format!(
+        "{op_pull_fetch} #101 {HEAD_BRANCH}",
+        op_pull_fetch = bcode_code_review_models::review_source_contract::OP_PULL_FETCH.as_str()
+    )));
+    assert!(calls.contains(&format!(
+        "{op_pull_fetch} #103 -",
+        op_pull_fetch = bcode_code_review_models::review_source_contract::OP_PULL_FETCH.as_str()
+    )));
 }
 
 #[test]
@@ -476,17 +492,37 @@ fn one_open_resolves_each_stack_once_and_fetches_each_pull_request_once() {
         assert_eq!(response.stacks.len(), 4);
         let calls = provider.calls();
         let count = |prefix: &str| calls.iter().filter(|call| call.starts_with(prefix)).count();
-        assert_eq!(count(OP_REVIEW_SOURCE_STACK_RESOLVE), 1, "{calls:?}");
+        assert_eq!(
+            count(bcode_code_review_models::review_source_contract::OP_STACK_RESOLVE.as_str()),
+            1,
+            "{calls:?}"
+        );
         if batch_fetch {
             // Every layer in one call, planned across all four sources.
-            assert_eq!(count(OP_REVIEW_SOURCE_PULL_FETCH), 0, "{calls:?}");
-            assert!(
-                calls.contains(&format!("{OP_REVIEW_SOURCE_PULLS_FETCH} #101 #102 #103")),
+            assert_eq!(
+                count(bcode_code_review_models::review_source_contract::OP_PULL_FETCH.as_str()),
+                0,
                 "{calls:?}"
             );
-            assert_eq!(count(OP_REVIEW_SOURCE_PULLS_FETCH), 1, "{calls:?}");
+            assert!(
+                calls.contains(&format!(
+                    "{op_pulls_fetch} #101 #102 #103",
+                    op_pulls_fetch =
+                        bcode_code_review_models::review_source_contract::OP_PULLS_FETCH.as_str()
+                )),
+                "{calls:?}"
+            );
+            assert_eq!(
+                count(bcode_code_review_models::review_source_contract::OP_PULLS_FETCH.as_str()),
+                1,
+                "{calls:?}"
+            );
         } else {
-            assert_eq!(count(OP_REVIEW_SOURCE_PULL_FETCH), 3, "{calls:?}");
+            assert_eq!(
+                count(bcode_code_review_models::review_source_contract::OP_PULL_FETCH.as_str()),
+                3,
+                "{calls:?}"
+            );
         }
     }
 }
@@ -532,7 +568,11 @@ fn discovery_hints_go_to_the_provider_and_its_warnings_onto_the_stack() {
     // The head branch is looked up by number, the contributor asked about it, and the provider
     // given its hints.
     assert!(
-        calls.contains(&format!("{OP_REVIEW_SOURCE_PULLS_LIST} 103")),
+        calls.contains(&format!(
+            "{op_pulls_list} 103",
+            op_pulls_list =
+                bcode_code_review_models::review_source_contract::OP_PULLS_LIST.as_str()
+        )),
         "{calls:?}"
     );
     assert!(
@@ -541,15 +581,21 @@ fn discovery_hints_go_to_the_provider_and_its_warnings_onto_the_stack() {
     );
     let resolve = calls
         .iter()
-        .find(|call| call.starts_with(OP_REVIEW_SOURCE_STACK_RESOLVE))
+        .find(|call| {
+            call.starts_with(
+                bcode_code_review_models::review_source_contract::OP_STACK_RESOLVE.as_str(),
+            )
+        })
         .expect("resolved");
     // Hints follow the tool's links up to the trunk and no further: its wrong parent for
     // stack-2 leaves stack-1 out, which costs the provider a lookup, not a wrong stack.
     assert_eq!(
         resolve,
         &format!(
-            "{OP_REVIEW_SOURCE_STACK_RESOLVE} #103 hints {} {HEAD_BRANCH}",
-            STACK_BRANCHES[1]
+            "{op_stack_resolve} #103 hints {} {HEAD_BRANCH}",
+            STACK_BRANCHES[1],
+            op_stack_resolve =
+                bcode_code_review_models::review_source_contract::OP_STACK_RESOLVE.as_str()
         )
     );
     assert_eq!(
@@ -599,9 +645,8 @@ fn a_pull_request_a_provider_reported_before_is_not_looked_up_again_for_discover
     let calls = provider.calls();
     // Discovery starts from the noted head branch without asking the provider for it.
     assert!(
-        !calls
-            .iter()
-            .any(|call| call.starts_with(OP_REVIEW_SOURCE_PULLS_LIST)),
+        !calls.iter().any(|call| call
+            .starts_with(bcode_code_review_models::review_source_contract::OP_PULLS_LIST.as_str())),
         "{calls:?}"
     );
     assert!(
@@ -620,7 +665,7 @@ fn a_pull_request_a_provider_reported_before_is_not_looked_up_again_for_discover
 fn provider_backed_sources_report_provider_required_when_no_provider_is_enabled() {
     let fixture = GitFixture::generate(FixtureSpec::small());
     let repo = fixture.root();
-    // The provider plugin is disabled: nothing serves `bcode.review_source/v1`.
+    // The provider plugin is disabled: nothing serves `review-source/v1`.
     let mut provider = FakeProvider::new(repo);
     provider.enabled = false;
     let mut other = pull_source("other-provider", 103);
@@ -675,7 +720,14 @@ fn provider_backed_sources_report_provider_required_when_no_provider_is_enabled(
         response.diagnostics[0].code,
         REVIEW_DIAGNOSTIC_PROVIDER_REQUIRED
     );
-    assert_eq!(enabled.calls(), vec![OP_REVIEW_SOURCE_MANIFEST.to_string()]);
+    assert_eq!(
+        enabled.calls(),
+        vec![
+            bcode_code_review_models::review_source_contract::OP_MANIFEST
+                .as_str()
+                .to_string()
+        ]
+    );
 
     // Workspaces without provider-backed sources never ask providers anything.
     let registry = registry(&enabled);
@@ -722,7 +774,7 @@ fn provider_failures_and_missing_commits_become_diagnostics() {
     let response = ReviewData::default()
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: repo.to_path_buf().display().to_string(),
+            repo_path: repo.display().to_string(),
             sources: vec![pull_source("pr", 103)],
             provider_resolutions: vec![ReviewSourceProviderResolution {
                 source_id: "pr".into(),
@@ -748,7 +800,7 @@ fn provider_failures_and_missing_commits_become_diagnostics() {
     let response = ReviewData::default()
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
-            repo_path: repo.to_path_buf().display().to_string(),
+            repo_path: repo.display().to_string(),
             sources: vec![layer_source("layer", 102)],
             provider_resolutions: vec![ReviewSourceProviderResolution {
                 source_id: "layer".into(),
@@ -785,7 +837,7 @@ fn attribute(
 ) -> ReviewStackAttributionResponse {
     service
         .stack_attribution(&ReviewStackAttributionRequest {
-            repo_path: repo.to_path_buf().display().to_string(),
+            repo_path: repo.display().to_string(),
             stack: stack.clone(),
             path: path.into(),
             old_path: old_path.map(str::to_string),
@@ -830,7 +882,7 @@ fn whole_stack_attribution_labels_each_layers_region_of_the_shared_file() {
     // its replacement in the same hunk.
     let hunks = service
         .file_hunks_get(&ReviewFileHunksRequest {
-            repo_path: repo.to_path_buf().display().to_string(),
+            repo_path: repo.display().to_string(),
             source: bcode_code_review_models::ResolvedSource {
                 selection: None,
                 source_id: "stack".into(),
@@ -905,7 +957,7 @@ fn attribution_of_the_top_layer_rejects_unconfined_paths_and_empty_stacks() {
     let stack = whole_stack(repo);
     let attribution = ReviewData::default()
         .stack_attribution(&ReviewStackAttributionRequest {
-            repo_path: repo.to_path_buf().display().to_string(),
+            repo_path: repo.display().to_string(),
             stack: stack.clone(),
             path: GitFixture::stack_layer_path(3),
             old_path: None,
@@ -915,7 +967,7 @@ fn attribution_of_the_top_layer_rejects_unconfined_paths_and_empty_stacks() {
 
     // Unconfined paths and malformed stacks are rejected.
     let mut bad = ReviewStackAttributionRequest {
-        repo_path: repo.to_path_buf().display().to_string(),
+        repo_path: repo.display().to_string(),
         stack,
         path: "../outside".into(),
         old_path: None,

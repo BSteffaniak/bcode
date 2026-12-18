@@ -79,7 +79,7 @@ the same code inside Bcode. Its integrations follow the same rule.
   ordinary concurrency, cancellation, and progress. `bcode-review` needs no installed Bcode for
   pull requests or stacks.
 * **Bcode plugins wrap the same crates.** `github-review-publisher-plugin` and `graphite-plugin`
-  keep serving `bcode.review_source/v1` and `review-discovery/v1` for agents and other
+  keep serving `review-source/v1` and `review-discovery/v1` for agents and other
   plugins, as thin adapters over those crates.
 * **Plugins still extend the review.** The registry adds the providers and contributors that a
   running Bcode's plugins offer (the existing host routing), skipping those it already has
@@ -106,16 +106,16 @@ events and cancellation still do not cross the host for plugin-backed providers.
   (bounded LRU) and on disk (see Caches). Immutable, so they are shared freely and need no
   invalidation; a force-push produces new ids and therefore new keys.
 
-### Forge facts (providers, `bcode.review_source/v1`)
+### Forge facts (providers, `review-source/v1`)
 
 * **Facts, not answers.** The client keeps per-repository facts: pull requests by number (head
   and base branches and commits, state, title, updated time) and branch neighborhoods (open pull
   requests from and into a branch). A stack is derived from facts, so resolving a stack whose
   layers are already known costs nothing, and revalidating it is one batched query.
 * **Operations.**
-  * `review_source.pulls.get`: many pull requests by number in one request (new; aliased
+  * `pulls-get`: many pull requests by number in one request (new; aliased
     GraphQL). The revalidation workhorse: one request confirms an 87-layer stack.
-  * `review_source.stack.resolve` with `hints` (exists), `pulls.list` with `query` (exists),
+  * `stack-resolve` with `hints` (exists), `pulls.list` with `query` (exists),
     `pulls.fetch` batched and local-first (exists).
   * Progress for long operations: a cold stack walk reports layers as it finds them, so the rail
     fills in progressively. In-process this is a callback; for plugin-backed providers it needs
@@ -246,7 +246,7 @@ Everything above is built; where it differs from the plan, it says so.
   (`provider::cancelled`, made current with `with_cancel`) stops between its requests: GitHub's
   stack walk does. Plugin-backed providers run their calls in their plugin, so cancelling them
   (and reporting their progress) needs the host to forward both; that is not built.
-* **Forge facts:** `review_source.pulls.get` (GitHub: aliased GraphQL, 50 per request, requests
+* **Forge facts:** `pulls-get` (GitHub: aliased GraphQL, 50 per request, requests
   in parallel), also reporting the pull requests on given branches (`children_of`). Confirming a
   remembered stack asks for every layer and for what targets the top layer's branch: a layer
   closed, rebased onto another branch, or opened on top makes it resolve again. Every

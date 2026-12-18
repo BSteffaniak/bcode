@@ -14,7 +14,7 @@ review-source providers).
 
 | Role | Interface | Answers | Authority |
 | --- | --- | --- | --- |
-| Forge provider | `bcode.review_source/v1` | exact questions about pull requests: by number, by head branch, the open pull requests next to a branch, fetching their commits | authoritative |
+| Forge provider | `review-source/v1` | exact questions about pull requests: by number, by head branch, the open pull requests next to a branch, fetching their commits | authoritative |
 | Discovery contributor | `review-discovery/v1` | which branches belong together (parent links, related branches) from local evidence | hints only |
 | Enrichment | `review-discovery/v1` (same response) | annotations on branches: warnings and notes with a stable code | informational |
 
@@ -65,7 +65,7 @@ Bounds: a contributor returns at most 1,000 links and 1,000 related branches.
 2. It asks every discovery contributor for that seed, in turn, and merges the answers: links are
    kept with their source, related branches are unioned, annotations are kept with their source.
 3. The hints (the seed's connected component in the links, plus related branches) go to the
-   forge provider with `review_source.stack.resolve` (`hints`).
+   forge provider with `stack-resolve` (`hints`).
 4. The provider looks every hinted branch up in batched queries (many branches per request),
    then walks the stack in memory from those answers. A branch the hints missed is looked up on
    its own, so a missing or wrong hint changes the cost, never the result.
@@ -112,9 +112,9 @@ Every layer needs its head and base commits under review-owned refs
 * One open resolves each stack once and fetches each pull request once, however many sources
   (for example "step through every layer") name it.
 * The client plans first: it resolves every source's stack, collects every pull request any
-  source needs, then fetches them in one `review_source.pulls.fetch` per provider (when the
-  provider advertises `batched.pulls_fetch`; otherwise one `review_source.pull.fetch` each).
-* `review_source.pulls.fetch` takes the head and base commits the forge reported. Commits already
+  source needs, then fetches them in one `pulls-fetch` per provider (when the
+  provider advertises `batched.pulls_fetch`; otherwise one `pull-fetch` each).
+* `pulls-fetch` takes the head and base commits the forge reported. Commits already
   present locally (always the case for your own stacks) are pointed at with one
   `git update-ref --stdin`, found with one `git cat-file --batch-check`; the rest come in one
   `git fetch` with all their refspecs. The 87-layer stack above, all local, takes under half a

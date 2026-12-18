@@ -17,7 +17,7 @@ name         = "GitHub Review Importer"
 [[services]]
 class        = "service"
 description  = "Lists GitHub pull requests, detects stacked pull requests, and fetches them for review"
-interface_id = "bcode.review_source/v1"
+interface_id = "review-source/v1"
 name         = "GitHub Review Source"
 
 [concurrency]

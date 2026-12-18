@@ -50,7 +50,7 @@ completed pass, in place, by the same engine.
 * **Version number:** a layer's versions with a change of their own, oldest first, numbered
   `v1..vN` for display. Numbers are derived from the timeline, never stored.
 
-Versions come from the forge's push timeline (`review_source.pulls.history`, fetched when the
+Versions come from the forge's push timeline (`pulls-history`, fetched when the
 version picker, timeline or matrix needs more than the local log), from observation (every stack
 a review resolves or confirms), from branch reflogs, and from looks (below). They are merged and
 deduplicated by head commit.

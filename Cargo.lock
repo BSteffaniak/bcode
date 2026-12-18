@@ -2152,7 +2152,6 @@ dependencies = [
  "bcode_code_review_models",
  "bmux_plugin_sdk",
  "serde",
- "serde_json",
 ]
 
 [[package]]

@@ -617,19 +617,30 @@ fn repositories_are_detected_from_remotes() {
 }
 
 #[test]
-fn the_provider_is_served_as_json_operations() {
-    use bcode_code_review_models::{OP_REVIEW_SOURCE_MANIFEST, OP_REVIEW_SOURCE_PULLS_LIST};
-    use bcode_code_review_provider::serve_review_source;
-    let manifest: ReviewSourceProviderManifest = serde_json::from_slice(
-        &serve_review_source(&GitHubReviewSource, OP_REVIEW_SOURCE_MANIFEST, b"{}").unwrap(),
+fn the_provider_is_served_as_checked_frames() {
+    use bcode_code_review_models::review_source_contract::client as source;
+    use bcode_code_review_provider::{
+        TypedServiceEndpoint as _, request_frame, response_of, serve_review_source,
+    };
+    let manifest = response_of::<source::ManifestEndpoint>(
+        &serve_review_source(
+            &GitHubReviewSource,
+            source::ManifestEndpoint::OPERATION.as_str(),
+            &request_frame::<source::ManifestEndpoint>(&()).unwrap(),
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(manifest.id, PROVIDER_ID);
     assert!(manifest.capabilities.stack_resolve && manifest.capabilities.pull_fetch);
     assert!(manifest.capabilities.batched.pulls_fetch);
-    let unknown = serve_review_source(&GitHubReviewSource, "review_source.nope", b"{}");
+    let unknown = serve_review_source(&GitHubReviewSource, "nope", b"{}");
     assert_eq!(unknown.unwrap_err().code, "unsupported_operation");
-    let invalid = serve_review_source(&GitHubReviewSource, OP_REVIEW_SOURCE_PULLS_LIST, b"no");
+    let invalid = serve_review_source(
+        &GitHubReviewSource,
+        source::PullsListEndpoint::OPERATION.as_str(),
+        b"no",
+    );
     assert_eq!(invalid.unwrap_err().code, "invalid_request");
 }
 

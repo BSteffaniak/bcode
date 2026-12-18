@@ -243,9 +243,8 @@ fn the_bar_and_threads_show_the_conversation_with_buttons_for_what_is_allowed() 
         provider
             .calls()
             .iter()
-            .filter(
-                |call| call.as_str() == bcode_code_review_models::OP_REVIEW_SOURCE_PULLS_ACTIVITY
-            )
+            .filter(|call| call.as_str()
+                == bcode_code_review_models::review_source_contract::OP_PULLS_ACTIVITY.as_str())
             .count()
             >= 2,
         "the change is read back: {:?}",
@@ -779,9 +778,11 @@ fn a_review_going_away_stops_its_provider_watch_at_once() {
     );
     let calls = backend.provider().expect("provider").calls();
     assert!(
-        calls
-            .iter()
-            .any(|call| call == "review_source.pulls.watch cancelled"),
+        calls.iter().any(|call| *call
+            == format!(
+                "{} cancelled",
+                bcode_code_review_models::review_source_contract::OP_PULLS_WATCH.as_str()
+            )),
         "{calls:?}"
     );
 }

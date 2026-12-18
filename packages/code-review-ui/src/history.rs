@@ -139,7 +139,7 @@ pub async fn load(
                 let answer = route
                     .provider
                     .get_history(&ReviewSourcePullsHistoryRequest {
-                        repo_path: repo.clone(),
+                        repo_path: repo.display().to_string(),
                         repository: Some(repository.clone()),
                         numbers: layers.iter().map(|(number, _)| *number).collect(),
                         fetch: true,

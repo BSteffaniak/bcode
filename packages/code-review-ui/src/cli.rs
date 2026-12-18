@@ -611,7 +611,7 @@ async fn publish_review(request: PublishCliRequest) -> Result<(), CliError> {
         };
         let review = ReviewSubmitRequest {
             pull: PullLocator {
-                repo_path: repo,
+                repo_path: repo.display().to_string(),
                 repository: request.repository,
                 number,
             },
@@ -699,7 +699,7 @@ fn current_pull(
     }
     let listed = provider
         .list_pulls(&ReviewSourcePullsListRequest {
-            repo_path: repo.to_path_buf(),
+            repo_path: repo.display().to_string(),
             repository: repository.map(str::to_owned),
             query: Some(branch.clone()),
         })

@@ -6,15 +6,15 @@
 
 use super::fixture::{BASE_BRANCH, HEAD_BRANCH, STACK_BRANCHES};
 use crate::provider::ProviderCallError;
+use bcode_code_review_models::review_source_contract::{self as contract, client as source};
 use bcode_code_review_models::{
-    OP_REVIEW_SOURCE_MANIFEST, OP_REVIEW_SOURCE_PULL_FETCH, OP_REVIEW_SOURCE_PULLS_GET,
-    OP_REVIEW_SOURCE_PULLS_LIST, OP_REVIEW_SOURCE_STACK_RESOLVE, PullRequestSummary,
-    REVIEW_SOURCE_ERROR_PULL_NOT_FOUND, ReviewPullFetchResult, ReviewSourceBatchCapabilities,
-    ReviewSourceCapabilities, ReviewSourceProviderManifest, ReviewSourcePullFetchRequest,
-    ReviewSourcePullsGetRequest, ReviewSourcePullsGetResponse, ReviewSourcePullsListRequest,
-    ReviewSourcePullsListResponse, ReviewSourceStackResolveRequest,
+    PullRequestSummary, REVIEW_SOURCE_ERROR_PULL_NOT_FOUND, ReviewPullFetchResult,
+    ReviewSourceBatchCapabilities, ReviewSourceCapabilities, ReviewSourceProviderManifest,
+    ReviewSourcePullFetchRequest, ReviewSourcePullsGetRequest, ReviewSourcePullsGetResponse,
+    ReviewSourcePullsListRequest, ReviewSourcePullsListResponse, ReviewSourceStackResolveRequest,
     ReviewSourceStackResolveResponse, ReviewStack, ReviewStackLayer,
 };
+use bcode_code_review_provider::{TypedServiceEndpoint as _, serve};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -110,7 +110,7 @@ impl FakeConversation {
         let encode = |value: serde_json::Value| serde_json::to_vec(&value).expect("encodes");
         let request: models::ReviewSubmitRequest =
             serde_json::from_slice(payload).expect("review request");
-        if operation == models::OP_REVIEW_SOURCE_REVIEW_PREVIEW {
+        if operation == contract::OP_REVIEW_PREVIEW.as_str() {
             let comments = request
                 .bundle
                 .as_ref()
@@ -171,8 +171,8 @@ impl FakeConversation {
     ) -> Vec<u8> {
         use bcode_code_review_models as models;
         let encode = |value: serde_json::Value| serde_json::to_vec(&value).expect("encodes");
-        match operation {
-            models::OP_REVIEW_SOURCE_PULLS_ACTIVITY => {
+        if operation == contract::OP_PULLS_ACTIVITY.as_str() {
+            {
                 let request: models::ReviewSourcePullsActivityRequest =
                     serde_json::from_slice(payload).expect("activity request");
                 let activities = request
@@ -194,7 +194,8 @@ impl FakeConversation {
                     .expect("activity"),
                 )
             }
-            models::OP_REVIEW_SOURCE_THREAD_REPLY => {
+        } else if operation == contract::OP_THREAD_REPLY.as_str() {
+            {
                 let request: models::ThreadReplyRequest =
                     serde_json::from_slice(payload).expect("reply request");
                 let comment = self.comment(request.body);
@@ -205,7 +206,8 @@ impl FakeConversation {
                     serde_json::to_value(models::CommentPostedResponse { comment }).expect("reply"),
                 )
             }
-            models::OP_REVIEW_SOURCE_THREAD_RESOLVE => {
+        } else if operation == contract::OP_THREAD_RESOLVE.as_str() {
+            {
                 let request: models::ThreadResolveRequest =
                     serde_json::from_slice(payload).expect("resolve request");
                 self.thread(request.pull.number, &request.thread_id)
@@ -217,7 +219,8 @@ impl FakeConversation {
                     .expect("resolve"),
                 )
             }
-            models::OP_REVIEW_SOURCE_COMMENT_POST => {
+        } else if operation == contract::OP_COMMENT_POST.as_str() {
+            {
                 let request: models::CommentPostRequest =
                     serde_json::from_slice(payload).expect("comment request");
                 let comment = self.comment(request.body);
@@ -229,7 +232,8 @@ impl FakeConversation {
                         .expect("comment"),
                 )
             }
-            _ => self.review(operation, payload),
+        } else {
+            self.review(operation, payload)
         }
     }
 }
@@ -239,7 +243,13 @@ impl FakeProvider {
     fn conversation_capabilities(&self) -> bcode_code_review_models::ConversationCapabilities {
         self.conversation
             .as_ref()
-            .map(|conversation| conversation.lock().expect("conversation lock").capabilities)
+            .map(|conversation| {
+                conversation
+                    .lock()
+                    .expect("conversation lock")
+                    .capabilities
+                    .clone()
+            })
             .unwrap_or_default()
     }
 
@@ -312,17 +322,16 @@ impl FakeProvider {
         operation: &str,
         payload: &[u8],
     ) -> Option<Result<Vec<u8>, ProviderCallError>> {
-        use bcode_code_review_models as models;
         let conversation = self.conversation.as_ref()?;
         let known = [
-            models::OP_REVIEW_SOURCE_PULLS_ACTIVITY,
-            models::OP_REVIEW_SOURCE_THREAD_REPLY,
-            models::OP_REVIEW_SOURCE_THREAD_RESOLVE,
-            models::OP_REVIEW_SOURCE_COMMENT_POST,
-            models::OP_REVIEW_SOURCE_REVIEW_PREVIEW,
-            models::OP_REVIEW_SOURCE_REVIEW_SUBMIT,
+            contract::OP_PULLS_ACTIVITY,
+            contract::OP_THREAD_REPLY,
+            contract::OP_THREAD_RESOLVE,
+            contract::OP_COMMENT_POST,
+            contract::OP_REVIEW_PREVIEW,
+            contract::OP_REVIEW_SUBMIT,
         ];
-        if !known.contains(&operation) {
+        if !known.iter().any(|known| known.as_str() == operation) {
             return None;
         }
         self.calls
@@ -391,7 +400,7 @@ impl FakeProvider {
             .retain(|closed| *closed != number);
     }
 
-    /// Answer `review_source.pulls.get`: the open pull requests among the requested numbers.
+    /// Answer `pulls-get`: the open pull requests among the requested numbers.
     fn get(&self, operation: &str, payload: &[u8]) -> Vec<u8> {
         self.calls
             .lock()
@@ -430,7 +439,7 @@ impl FakeProvider {
         .expect("encodes")
     }
 
-    /// Answer `review_source.pulls.list`: the recent list (without [`Self::unlisted`] pull
+    /// Answer `pulls-list`: the recent list (without [`Self::unlisted`] pull
     /// requests), or the pull requests a `query` names.
     fn pulls(&self, operation: &str, payload: &[u8]) -> Result<Vec<u8>, ProviderCallError> {
         let record = |entry: String| self.calls.lock().expect("calls lock").push(entry);
@@ -592,14 +601,32 @@ impl FakeProvider {
     /// # Panics
     ///
     /// Panics when a request does not decode or the lock is poisoned.
-    pub fn answer(&self, operation: &str, payload: &[u8]) -> Result<Vec<u8>, ProviderCallError> {
+    pub fn answer(&self, operation: &str, frame: &[u8]) -> Result<Vec<u8>, ProviderCallError> {
+        answer_frame(operation, frame, |json| self.answer_json(operation, json))
+    }
+
+    /// The fake as a provider called through `review-source/v1`'s checked frames.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the manifest call fails.
+    #[must_use]
+    pub fn remote(self: &std::sync::Arc<Self>) -> crate::provider::RemoteReviewSource {
+        let served = std::sync::Arc::clone(self);
+        remote_source(Box::new(move |operation, frame| {
+            served.answer(operation, &frame)
+        }))
+    }
+
+    /// Answer one provider operation with its JSON request.
+    fn answer_json(&self, operation: &str, payload: &[u8]) -> Result<Vec<u8>, ProviderCallError> {
         if let Some(answer) = self.converse(operation, payload) {
             return answer;
         }
         let encode = |value: serde_json::Value| Ok(serde_json::to_vec(&value).expect("encodes"));
         let record = |call: String| self.calls.lock().expect("calls lock").push(call);
-        match operation {
-            OP_REVIEW_SOURCE_MANIFEST => {
+        if operation == contract::OP_MANIFEST.as_str() {
+            {
                 record(operation.to_owned());
                 encode(
                     serde_json::to_value(ReviewSourceProviderManifest {
@@ -620,13 +647,16 @@ impl FakeProvider {
                     .expect("manifest"),
                 )
             }
-            bcode_code_review_models::OP_REVIEW_SOURCE_PULLS_WATCH => {
-                self.watch(operation, payload)
-            }
-            OP_REVIEW_SOURCE_PULLS_LIST => self.pulls(operation, payload),
-            OP_REVIEW_SOURCE_PULLS_GET => Ok(self.get(operation, payload)),
-            OP_REVIEW_SOURCE_STACK_RESOLVE => self.stack(operation, payload),
-            OP_REVIEW_SOURCE_PULL_FETCH => {
+        } else if operation == contract::OP_PULLS_WATCH.as_str() {
+            self.watch(operation, payload)
+        } else if operation == contract::OP_PULLS_LIST.as_str() {
+            self.pulls(operation, payload)
+        } else if operation == contract::OP_PULLS_GET.as_str() {
+            Ok(self.get(operation, payload))
+        } else if operation == contract::OP_STACK_RESOLVE.as_str() {
+            self.stack(operation, payload)
+        } else if operation == contract::OP_PULL_FETCH.as_str() {
+            {
                 let request: ReviewSourcePullFetchRequest =
                     serde_json::from_slice(payload).expect("fetch request");
                 record(format!("{operation} #{}", request.number));
@@ -651,10 +681,94 @@ impl FakeProvider {
                     .expect("fetch"),
                 )
             }
-            other => Err(ProviderCallError {
+        } else {
+            Err(ProviderCallError {
                 code: "unknown_operation".to_owned(),
-                message: other.to_owned(),
-            }),
+                message: operation.to_owned(),
+            })
         }
     }
+}
+
+/// Answer `operation`'s checked `review-source/v1` request frame with `answer`, which takes the
+/// request as JSON and returns the response as JSON: what the test providers are written in.
+///
+/// # Errors
+///
+/// `unknown_operation` for an operation the contract does not define, else `answer`'s failure.
+///
+/// # Panics
+///
+/// Panics when `answer`'s response is not the operation's response.
+pub fn answer_frame(
+    operation: &str,
+    frame: &[u8],
+    answer: impl FnOnce(&[u8]) -> Result<Vec<u8>, ProviderCallError>,
+) -> Result<Vec<u8>, ProviderCallError> {
+    /// Answer `E` with the JSON-level answer to its request.
+    fn bridge<E: bcode_code_review_provider::TypedServiceEndpoint>(
+        frame: &[u8],
+        request: impl FnOnce(E::Request) -> serde_json::Value,
+        answer: impl FnOnce(&[u8]) -> Result<Vec<u8>, ProviderCallError>,
+    ) -> Result<Vec<u8>, ProviderCallError>
+    where
+        E::Request: serde::de::DeserializeOwned,
+        E::Response: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        serve::<E>(frame, |call| {
+            let json = serde_json::to_vec(&request(call)).expect("request");
+            Ok(serde_json::from_slice(&answer(&json)?).expect("response"))
+        })
+    }
+    macro_rules! bridged {
+        ($($endpoint:ident),* $(,)?) => {
+            $(
+                if operation == source::$endpoint::OPERATION.as_str() {
+                    return bridge::<source::$endpoint>(
+                        frame,
+                        |call| serde_json::to_value(call.request).expect("request"),
+                        answer,
+                    );
+                }
+            )*
+        };
+    }
+    if operation == source::ManifestEndpoint::OPERATION.as_str() {
+        return bridge::<source::ManifestEndpoint>(frame, |()| serde_json::Value::Null, answer);
+    }
+    bridged!(
+        PullsListEndpoint,
+        PullsGetEndpoint,
+        PullsHistoryEndpoint,
+        StackResolveEndpoint,
+        PullFetchEndpoint,
+        PullsFetchEndpoint,
+        PullsWatchEndpoint,
+        PullsActivityEndpoint,
+        ThreadReplyEndpoint,
+        ThreadResolveEndpoint,
+        CommentPostEndpoint,
+        ReviewPreviewEndpoint,
+        ReviewSubmitEndpoint,
+    );
+    Err(ProviderCallError {
+        code: "unknown_operation".to_owned(),
+        message: operation.to_owned(),
+    })
+}
+
+/// A provider served by `invoke` (checked `review-source/v1` frames), with the manifest it
+/// reports.
+///
+/// # Panics
+///
+/// Panics when the manifest call fails.
+#[must_use]
+pub fn remote_source(invoke: crate::provider::ServiceCall) -> crate::provider::RemoteReviewSource {
+    type Manifest = source::ManifestEndpoint;
+    let frame = bcode_code_review_provider::request_frame::<Manifest>(&()).expect("manifest");
+    let manifest = invoke(Manifest::OPERATION.as_str(), frame)
+        .and_then(|payload| bcode_code_review_provider::response_of::<Manifest>(&payload))
+        .expect("manifest");
+    crate::provider::RemoteReviewSource::new(manifest, invoke)
 }

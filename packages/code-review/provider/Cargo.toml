@@ -14,7 +14,6 @@ version     = { workspace = true }
 bcode_code_review_models = { workspace = true }
 bmux_plugin_sdk          = { workspace = true }
 serde                    = { workspace = true, features = ["derive", "std"] }
-serde_json               = { workspace = true }
 
 [features]
 default          = []

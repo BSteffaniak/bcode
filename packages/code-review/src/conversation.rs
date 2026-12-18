@@ -86,7 +86,7 @@ pub fn fetch_activity(
     let answer = route
         .provider
         .get_activity(&ReviewSourcePullsActivityRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             repository: Some(repository.to_owned()),
             numbers: numbers.to_vec(),
         })?;

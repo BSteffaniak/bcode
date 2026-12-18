@@ -247,7 +247,7 @@ fn buttons(
     let capabilities = cx
         .conversations
         .provider(&link.pull)
-        .map(|provider| provider.capabilities)
+        .map(|provider| provider.capabilities.clone())
         .unwrap_or_default();
     if let Some(activity) = activity {
         if cx.may_judge(&link.pull) && activity.state != PullState::Merged {

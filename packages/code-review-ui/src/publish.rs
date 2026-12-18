@@ -1216,7 +1216,7 @@ fn provider_request(
         .collect();
     let request = bcode_code_review_models::ReviewSubmitRequest {
         pull: bcode_code_review_models::PullLocator {
-            repo_path: context.repo_path.clone(),
+            repo_path: context.repo_path.display().to_string(),
             repository: Some(target.repository.clone()),
             number: target.number,
         },

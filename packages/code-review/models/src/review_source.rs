@@ -1,4 +1,4 @@
-//! Review-source provider interface (`bcode.review_source/v1`) and stack contracts.
+//! Review-source provider interface (`review-source/v1`) and stack contracts.
 //!
 //! Provider plugins (for example the GitHub plugin) list pull requests, detect stacks of
 //! pull requests, and fetch a pull request's commits into the local repository. The code review
@@ -9,27 +9,10 @@
 //! Every type here is provider-neutral: no forge-specific identifiers or fields.
 
 use crate::{
-    PullRequestSummary, ResolvedReviewStack, ReviewPullFetchResult, ReviewStack,
-    ReviewStackAttributionResponse, ReviewStackLayer, ReviewStackLineAttribution,
+    ResolvedReviewStack, ReviewStack, ReviewStackAttributionResponse, ReviewStackLayer,
+    ReviewStackLineAttribution,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-
-/// Review-source provider service interface.
-pub const REVIEW_SOURCE_INTERFACE_ID: &str = "bcode.review_source/v1";
-
-/// Operation that returns a provider's [`ReviewSourceProviderManifest`].
-pub const OP_REVIEW_SOURCE_MANIFEST: &str = "review_source.manifest";
-/// Operation that lists a repository's open pull requests.
-pub const OP_REVIEW_SOURCE_PULLS_LIST: &str = "review_source.pulls.list";
-/// Operation that returns several pull requests by number, as they are now.
-pub const OP_REVIEW_SOURCE_PULLS_GET: &str = "review_source.pulls.get";
-/// Operation that resolves the linear stack containing one pull request.
-pub const OP_REVIEW_SOURCE_STACK_RESOLVE: &str = "review_source.stack.resolve";
-/// Operation that fetches a pull request's head and base commits into the local repository.
-pub const OP_REVIEW_SOURCE_PULL_FETCH: &str = "review_source.pull.fetch";
-/// Operation that makes several pull requests' head and base commits local at once.
-pub const OP_REVIEW_SOURCE_PULLS_FETCH: &str = "review_source.pulls.fetch";
 
 /// Error code: the repository is not served by this provider (for example another host).
 pub const REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY: &str = "unsupported_repository";
@@ -124,133 +107,6 @@ impl ReviewStackLimit {
     }
 }
 
-/// Operations a review-source provider supports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ReviewSourceCapabilities {
-    /// `review_source.pulls.list` is supported.
-    #[serde(default)]
-    pub pulls_list: bool,
-    /// `review_source.stack.resolve` is supported.
-    #[serde(default)]
-    pub stack_resolve: bool,
-    /// `review_source.pull.fetch` is supported.
-    #[serde(default)]
-    pub pull_fetch: bool,
-    /// Operations that take many items in one call.
-    #[serde(default)]
-    pub batched: ReviewSourceBatchCapabilities,
-}
-
-/// Batched operations a review-source provider supports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ReviewSourceBatchCapabilities {
-    /// `review_source.pulls.fetch` (several pull requests in one call) is supported.
-    #[serde(default)]
-    pub pulls_fetch: bool,
-    /// `review_source.pulls.get` (several pull requests by number in one call) is supported.
-    #[serde(default)]
-    pub pulls_get: bool,
-    /// `review_source.pulls.history` (several pull requests' push history) is supported.
-    #[serde(default)]
-    pub pulls_history: bool,
-}
-
-/// Response payload for `review_source.manifest`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourceProviderManifest {
-    /// Stable provider id, stored in pull-request source kinds (`provider`).
-    pub id: String,
-    /// Display name.
-    pub label: String,
-    /// Supported operations.
-    #[serde(default)]
-    pub capabilities: ReviewSourceCapabilities,
-    /// Conversation operations (reviews, threads, comments, checks) it serves.
-    #[serde(default)]
-    pub conversation: crate::ConversationCapabilities,
-}
-
-/// Request payload for `review_source.pulls.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourcePullsListRequest {
-    /// Absolute path of the local repository.
-    pub repo_path: PathBuf,
-    /// Provider repository identifier; `None` detects it from the repository's remotes.
-    #[serde(default)]
-    pub repository: Option<String>,
-    /// Look up the open pull requests this names instead of listing recent ones: a pull request
-    /// number (`123`, `#123`) or URL, or an exact head branch name. A repository's recent list
-    /// is bounded, so this finds pull requests that are not in it.
-    #[serde(default)]
-    pub query: Option<String>,
-}
-
-/// Request payload for `review_source.pulls.get`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourcePullsGetRequest {
-    /// Absolute path of the local repository.
-    pub repo_path: PathBuf,
-    /// Provider repository identifier; `None` detects it from the repository's remotes.
-    #[serde(default)]
-    pub repository: Option<String>,
-    /// The pull requests to return.
-    pub numbers: Vec<u64>,
-    /// Branches whose open pull requests (those with the branch as their base) to report too: a
-    /// stack's top branch, to see layers opened on top of it.
-    #[serde(default)]
-    pub children_of: Vec<String>,
-}
-
-/// Response payload for `review_source.pulls.get`: every requested number is in exactly one of
-/// the two lists.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourcePullsGetResponse {
-    /// Provider repository identifier the pull requests belong to.
-    pub repository: String,
-    /// The requested pull requests that are open, as they are now.
-    pub pulls: Vec<PullRequestSummary>,
-    /// The requested numbers that are not open pull requests (closed, merged, or unknown).
-    #[serde(default)]
-    pub not_open: Vec<u64>,
-    /// For each branch of `children_of`, its open pull requests whose head branch is in the
-    /// repository itself (a fork's cannot be a stack layer).
-    #[serde(default)]
-    pub children: std::collections::BTreeMap<String, Vec<PullRequestSummary>>,
-}
-
-/// Response payload for `review_source.pulls.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourcePullsListResponse {
-    /// Provider repository identifier the list belongs to.
-    pub repository: String,
-    /// The repository's default branch, when known.
-    #[serde(default)]
-    pub default_branch: Option<String>,
-    /// Open pull requests: review requested from me first, then most recently updated.
-    pub pulls: Vec<PullRequestSummary>,
-}
-
-/// Request payload for `review_source.stack.resolve`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourceStackResolveRequest {
-    /// Absolute path of the local repository.
-    pub repo_path: PathBuf,
-    /// Provider repository identifier; `None` detects it from the repository's remotes.
-    #[serde(default)]
-    pub repository: Option<String>,
-    /// Pull request whose stack is resolved.
-    pub number: u64,
-    /// Most layers to resolve; the chain is cut beyond it with a warning. `None` resolves the
-    /// whole stack.
-    #[serde(default)]
-    pub max_layers: Option<usize>,
-    /// Branches that discovery suggests are in the stack. A provider may look them up together
-    /// up front instead of one at a time; hints never decide the stack, so a wrong or missing
-    /// hint changes only the cost.
-    #[serde(default)]
-    pub hints: Vec<String>,
-}
-
 impl ReviewStack {
     /// Return the layer for pull request `number`.
     #[must_use]
@@ -267,66 +123,6 @@ impl ReviewStack {
             .position(|layer| layer.pull.number == number)?;
         Some(&self.layers[..=position])
     }
-}
-
-/// Response payload for `review_source.stack.resolve`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourceStackResolveResponse {
-    /// Provider repository identifier the stack belongs to.
-    pub repository: String,
-    /// The resolved stack.
-    pub stack: ReviewStack,
-}
-
-/// Request payload for `review_source.pull.fetch`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourcePullFetchRequest {
-    /// Absolute path of the local repository.
-    pub repo_path: PathBuf,
-    /// Provider repository identifier; `None` detects it from the repository's remotes.
-    #[serde(default)]
-    pub repository: Option<String>,
-    /// Pull request to fetch.
-    pub number: u64,
-    /// Base branch to fetch with it; `None` uses the pull request's base branch.
-    #[serde(default)]
-    pub base_branch: Option<String>,
-}
-
-/// One pull request of a `review_source.pulls.fetch` request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewPullFetchTarget {
-    /// Pull request number.
-    pub number: u64,
-    /// Base branch to fetch with it.
-    pub base_branch: String,
-    /// Head commit the provider reported, when known: a provider may use a local copy instead of
-    /// fetching it.
-    #[serde(default)]
-    pub head_oid: Option<String>,
-    /// Base branch commit the provider reported, when known (as `head_oid`).
-    #[serde(default)]
-    pub base_oid: Option<String>,
-}
-
-/// Request payload for `review_source.pulls.fetch`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourcePullsFetchRequest {
-    /// Absolute path of the local repository.
-    pub repo_path: PathBuf,
-    /// Provider repository identifier; `None` detects it from the repository's remotes.
-    #[serde(default)]
-    pub repository: Option<String>,
-    /// Pull requests to make local.
-    pub pulls: Vec<ReviewPullFetchTarget>,
-}
-
-/// Response payload for `review_source.pulls.fetch`: one result per requested pull request, in
-/// request order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourcePullsFetchResponse {
-    /// Fetch results.
-    pub fetched: Vec<ReviewPullFetchResult>,
 }
 
 impl ResolvedReviewStack {
@@ -392,6 +188,7 @@ impl ReviewStackLineAttribution {
 mod tests {
     use super::*;
     use crate::ReviewSourceProviderOutcome;
+    use crate::{PullRequestSummary, ReviewSourceCapabilities, ReviewSourceProviderManifest};
 
     fn pull(number: u64) -> PullRequestSummary {
         PullRequestSummary {

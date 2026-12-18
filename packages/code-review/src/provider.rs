@@ -3,7 +3,7 @@
 //! A [`ProviderRegistry`] holds the providers and contributors a review can ask: the built-in
 //! ones the application links and calls in-process (GitHub, git history, Graphite), plus any a
 //! running Bcode offers through its plugins ([`plugin_manifests`] finds them; the application
-//! wraps them as [`JsonReviewSource`] / [`RemoteDiscovery`]). Built-in ones win over plugin ones with
+//! wraps them as [`RemoteReviewSource`] / [`RemoteDiscovery`]). Built-in ones win over plugin ones with
 //! the same id, so nothing built in depends on Bcode.
 //!
 //! Every call here blocks (providers run git and talk to the network); callers run them on
@@ -15,18 +15,18 @@
 
 use bcode_code_review_provider::TypedServiceEndpoint as _;
 pub use bcode_code_review_provider::{
-    Cancel, DiscoveryContributor, JsonCall, JsonReviewSource, ProviderCallError, ProviderResult,
-    RemoteDiscovery, ReviewSourceProvider, ServiceCall, cancelled, with_cancel,
+    Cancel, DiscoveryContributor, ProviderCallError, ProviderResult, RemoteDiscovery,
+    RemoteReviewSource, ReviewSourceProvider, ServiceCall, cancelled, with_cancel,
 };
 
 use bcode_code_review_models::{
-    OP_REVIEW_SOURCE_MANIFEST, PullRequestSummary, REVIEW_SOURCE_ERROR_FAILED,
-    REVIEW_SOURCE_ERROR_PULL_NOT_FOUND, REVIEW_SOURCE_INTERFACE_ID, ResolveReviewSourcesRequest,
-    ReviewDiscoveryManifest, ReviewPullFetchResult, ReviewPullFetchTarget, ReviewSource,
-    ReviewSourceKind, ReviewSourceProviderManifest, ReviewSourceProviderOutcome,
-    ReviewSourceProviderResolution, ReviewSourcePullFetchRequest, ReviewSourcePullsFetchRequest,
-    ReviewSourcePullsGetRequest, ReviewSourcePullsListRequest, ReviewSourcePullsListResponse,
-    ReviewSourceStackResolveRequest, ReviewSourceStackResolveResponse, ReviewStack,
+    PullRequestSummary, REVIEW_SOURCE_ERROR_FAILED, REVIEW_SOURCE_ERROR_PULL_NOT_FOUND,
+    ResolveReviewSourcesRequest, ReviewDiscoveryManifest, ReviewPullFetchResult,
+    ReviewPullFetchTarget, ReviewSource, ReviewSourceKind, ReviewSourceProviderManifest,
+    ReviewSourceProviderOutcome, ReviewSourceProviderResolution, ReviewSourcePullFetchRequest,
+    ReviewSourcePullsFetchRequest, ReviewSourcePullsGetRequest, ReviewSourcePullsListRequest,
+    ReviewSourcePullsListResponse, ReviewSourceStackResolveRequest,
+    ReviewSourceStackResolveResponse, ReviewStack,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -329,7 +329,7 @@ pub fn remembered_stack(
     Some(confirmed)
 }
 
-/// `stack` as its pull requests are now, from one `review_source.pulls.get` for every layer and
+/// `stack` as its pull requests are now, from one `pulls-get` for every layer and
 /// the pull requests targeting the top layer's branch.
 ///
 /// Titles and commits are refreshed. `None` when the stack changed shape and must be resolved
@@ -358,7 +358,7 @@ pub fn confirm_stack(
     let response = route
         .provider
         .get_pulls(&ReviewSourcePullsGetRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             repository: Some(repository.to_owned()),
             numbers: stack.layers.iter().map(|layer| layer.pull.number).collect(),
             children_of: stack
@@ -406,7 +406,7 @@ pub fn confirm_stack(
 
 /// What a cold open needs to show stack layer `number` before its stack is known.
 ///
-/// The pull request alone (one `review_source.pulls.get`), fetched against its own base branch.
+/// The pull request alone (one `pulls-get`), fetched against its own base branch.
 /// Resolved without a stack, the layer is the pull request's diff, which for a layer stacked on
 /// the one below is the same change. `None` when the provider cannot get pull requests by number
 /// or fetch in batches, or fails: the caller resolves the stack instead.
@@ -425,7 +425,7 @@ pub fn quick_layer(
     let response = route
         .provider
         .get_pulls(&ReviewSourcePullsGetRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             repository: Some(repository.to_owned()),
             numbers: vec![number],
             children_of: Vec::new(),
@@ -439,7 +439,7 @@ pub fn quick_layer(
     let fetched = route
         .provider
         .fetch_pulls(&ReviewSourcePullsFetchRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             repository: Some(repository.to_owned()),
             pulls: vec![ReviewPullFetchTarget {
                 number,
@@ -475,20 +475,17 @@ pub async fn plugin_manifests<T: ProviderTransport + Sync>(
     transport: &T,
 ) -> Result<PluginManifests, ProviderCallError> {
     let mut sources = Vec::new();
-    for plugin_id in transport
-        .plugins_serving(REVIEW_SOURCE_INTERFACE_ID)
-        .await?
-    {
-        if let Ok(payload) = transport
-            .invoke(
-                &plugin_id,
-                REVIEW_SOURCE_INTERFACE_ID,
-                OP_REVIEW_SOURCE_MANIFEST,
-                b"{}".to_vec(),
-            )
-            .await
-            && let Ok(manifest) = serde_json::from_slice(&payload)
-        {
+    let source = bcode_code_review_models::review_source_contract::INTERFACE_ID_STR;
+    for plugin_id in transport.plugins_serving(source).await? {
+        type Manifest = bcode_code_review_models::review_source_contract::client::ManifestEndpoint;
+        let manifest = match bcode_code_review_provider::request_frame::<Manifest>(&()) {
+            Ok(request) => transport
+                .invoke(&plugin_id, source, Manifest::OPERATION.as_str(), request)
+                .await
+                .and_then(|payload| bcode_code_review_provider::response_of::<Manifest>(&payload)),
+            Err(error) => Err(error),
+        };
+        if let Ok(manifest) = manifest {
             sources.push((plugin_id, manifest));
         }
     }
@@ -669,7 +666,7 @@ pub fn list_pulls(
     repository: Option<String>,
 ) -> ProviderResult<ReviewSourcePullsListResponse> {
     let listed = route.provider.list_pulls(&ReviewSourcePullsListRequest {
-        repo_path: repo_path.to_path_buf(),
+        repo_path: repo_path.display().to_string(),
         repository,
         query: None,
     })?;
@@ -692,7 +689,7 @@ pub fn lookup_pulls(
     query: &str,
 ) -> ProviderResult<ReviewSourcePullsListResponse> {
     let listed = route.provider.list_pulls(&ReviewSourcePullsListRequest {
-        repo_path: repo_path.to_path_buf(),
+        repo_path: repo_path.display().to_string(),
         repository,
         query: Some(query.to_owned()),
     })?;
@@ -717,10 +714,10 @@ pub fn resolve_stack(
     route
         .provider
         .resolve_stack(&ReviewSourceStackResolveRequest {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             repository,
             number,
-            max_layers,
+            max_layers: max_layers.map(|layers| layers as u64),
             hints,
         })
 }
@@ -820,7 +817,7 @@ impl Target<'_> {
     }
 
     /// Fetch every pull request of `needed` not fetched yet: stack layers in one
-    /// `review_source.pulls.fetch` when the provider supports it, the rest one at a time.
+    /// `pulls-fetch` when the provider supports it, the rest one at a time.
     /// Results (and failures) are kept in `asked`.
     fn fetch_all(&self, asked: &mut Asked, needed: &BTreeSet<FetchKey>) {
         let missing: Vec<&FetchKey> = needed
@@ -850,7 +847,7 @@ impl Target<'_> {
                 .route
                 .provider
                 .fetch_pulls(&ReviewSourcePullsFetchRequest {
-                    repo_path: self.repo_path.to_path_buf(),
+                    repo_path: self.repo_path.display().to_string(),
                     repository: Some(self.repository.to_string()),
                     pulls: batch.iter().map(|(_, target)| target.clone()).collect(),
                 });
@@ -888,7 +885,7 @@ impl Target<'_> {
                 .route
                 .provider
                 .fetch_pull(&ReviewSourcePullFetchRequest {
-                    repo_path: self.repo_path.to_path_buf(),
+                    repo_path: self.repo_path.display().to_string(),
                     repository: Some(self.repository.to_string()),
                     number: key.0,
                     base_branch: key.1.clone(),

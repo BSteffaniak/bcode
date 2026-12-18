@@ -429,7 +429,7 @@ fn drafts_sort_threads_into_inline_comments_and_body_lines() {
 fn submit_request(bundle: Option<ReviewBundle>, into_body: bool) -> ReviewSubmitRequest {
     ReviewSubmitRequest {
         pull: PullLocator {
-            repo_path: PathBuf::from("/nonexistent"),
+            repo_path: (PathBuf::from("/nonexistent")).display().to_string(),
             repository: Some("o/r".into()),
             number: 7,
         },
@@ -505,7 +505,7 @@ fn live_activity_and_an_unchanged_watch() {
     };
     let repo_path = std::env::current_dir().expect("cwd");
     let activity = get_activity(&ReviewSourcePullsActivityRequest {
-        repo_path: repo_path.clone(),
+        repo_path: repo_path.display().to_string(),
         repository: Some(repository.clone()),
         numbers: vec![number],
     })
@@ -523,7 +523,7 @@ fn live_activity_and_an_unchanged_watch() {
         pull.viewer
     );
     let request = |cursor: Option<String>| ReviewSourcePullsWatchRequest {
-        repo_path: repo_path.clone(),
+        repo_path: repo_path.display().to_string(),
         repository: Some(repository.clone()),
         numbers: vec![number],
         cursor,

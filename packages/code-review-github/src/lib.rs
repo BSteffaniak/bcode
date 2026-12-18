@@ -5,7 +5,7 @@
 //! GitHub as a code review source ([`GitHubReviewSource`], a [`ReviewSourceProvider`]).
 //!
 //! The review links this crate and calls it in-process; the GitHub Bcode plugin serves the same
-//! provider as `bcode.review_source/v1` for agents and other plugins.
+//! provider as `review-source/v1` for agents and other plugins.
 //!
 //! Lists open pull requests through `bcode_forge`, detects stacks of pull requests by walking
 //! their base/head branch relationships on GitHub (Graphite-style and GitHub native stacked pull
@@ -171,8 +171,11 @@ impl ReviewSourceProvider for GitHubReviewSource {
         &self,
         request: &ReviewSourcePullsListRequest,
     ) -> ProviderResult<ReviewSourcePullsListResponse> {
-        let repository = Repository::resolve(&request.repo_path, request.repository.as_deref())?;
-        let github = repository.github(&request.repo_path);
+        let repository = Repository::resolve(
+            std::path::Path::new(&request.repo_path),
+            request.repository.as_deref(),
+        )?;
+        let github = repository.github(std::path::Path::new(&request.repo_path));
         let list = match request.query.as_deref().map(str::trim) {
             Some(query) if !query.is_empty() => lookup_pulls(&github, &repository, query)?,
             _ => github
@@ -186,8 +189,11 @@ impl ReviewSourceProvider for GitHubReviewSource {
         &self,
         request: &ReviewSourcePullsGetRequest,
     ) -> ProviderResult<ReviewSourcePullsGetResponse> {
-        let repository = Repository::resolve(&request.repo_path, request.repository.as_deref())?;
-        let github = repository.github(&request.repo_path);
+        let repository = Repository::resolve(
+            std::path::Path::new(&request.repo_path),
+            request.repository.as_deref(),
+        )?;
+        let github = repository.github(std::path::Path::new(&request.repo_path));
         // The pull requests, the branches' children, and the remote's heads (for Graphite's
         // synthetic bases) are asked for at once.
         let wants_children = !request.children_of.is_empty();
@@ -198,7 +204,12 @@ impl ReviewSourceProvider for GitHubReviewSource {
                 scope.spawn(|| github.branches_pull_requests(&repository.0, &request.children_of))
             });
             let heads = heads.then(|| {
-                scope.spawn(|| base_aliases::remote_heads(&repository, &request.repo_path))
+                scope.spawn(|| {
+                    base_aliases::remote_heads(
+                        &repository,
+                        std::path::Path::new(&request.repo_path),
+                    )
+                })
             });
             let found = github.pull_requests_by_number(&repository.0, &request.numbers);
             let children = children.map(|worker| {
@@ -235,8 +246,11 @@ impl ReviewSourceProvider for GitHubReviewSource {
         &self,
         request: &bcode_code_review_models::ReviewSourcePullsHistoryRequest,
     ) -> ProviderResult<bcode_code_review_models::ReviewSourcePullsHistoryResponse> {
-        let repository = Repository::resolve(&request.repo_path, request.repository.as_deref())?;
-        let github = repository.github(&request.repo_path);
+        let repository = Repository::resolve(
+            std::path::Path::new(&request.repo_path),
+            request.repository.as_deref(),
+        )?;
+        let github = repository.github(std::path::Path::new(&request.repo_path));
         let items = github
             .pull_request_histories(&repository.0, &request.numbers)
             .map_err(ReviewSourceError::from)?;
@@ -248,8 +262,12 @@ impl ReviewSourceProvider for GitHubReviewSource {
             })
             .collect();
         if request.fetch {
-            let remote = repository.fetch_remote(&request.repo_path);
-            fetch_versions(&request.repo_path, &remote, &histories);
+            let remote = repository.fetch_remote(std::path::Path::new(&request.repo_path));
+            fetch_versions(
+                std::path::Path::new(&request.repo_path),
+                &remote,
+                &histories,
+            );
         }
         Ok(bcode_code_review_models::ReviewSourcePullsHistoryResponse {
             repository: repository.display(),
@@ -310,12 +328,17 @@ impl ReviewSourceProvider for GitHubReviewSource {
         &self,
         request: &ReviewSourceStackResolveRequest,
     ) -> ProviderResult<ReviewSourceStackResolveResponse> {
-        let repository = Repository::resolve(&request.repo_path, request.repository.as_deref())?;
+        let repository = Repository::resolve(
+            std::path::Path::new(&request.repo_path),
+            request.repository.as_deref(),
+        )?;
         let stack = resolve_stack(
             &repository,
-            &request.repo_path,
+            std::path::Path::new(&request.repo_path),
             request.number,
-            request.max_layers,
+            request
+                .max_layers
+                .map(|layers| usize::try_from(layers).unwrap_or(usize::MAX)),
             &request.hints,
         )?;
         Ok(ReviewSourceStackResolveResponse {
@@ -328,11 +351,14 @@ impl ReviewSourceProvider for GitHubReviewSource {
         &self,
         request: &ReviewSourcePullFetchRequest,
     ) -> ProviderResult<ReviewPullFetchResult> {
-        let repository = Repository::resolve(&request.repo_path, request.repository.as_deref())?;
+        let repository = Repository::resolve(
+            std::path::Path::new(&request.repo_path),
+            request.repository.as_deref(),
+        )?;
         let base_branch = match request.base_branch.clone() {
             Some(base) => base,
             None => repository
-                .github(&request.repo_path)
+                .github(std::path::Path::new(&request.repo_path))
                 .pull_request(&repository.0, request.number)
                 .map_err(ReviewSourceError::from)?
                 .pull_request
@@ -341,9 +367,9 @@ impl ReviewSourceProvider for GitHubReviewSource {
                     ReviewSourceError::PullNotFound(request.number, repository.display())
                 })?,
         };
-        let remote = repository.fetch_remote(&request.repo_path);
+        let remote = repository.fetch_remote(std::path::Path::new(&request.repo_path));
         Ok(fetch_pull(
-            &request.repo_path,
+            std::path::Path::new(&request.repo_path),
             &remote,
             request.number,
             &base_branch,
@@ -354,10 +380,17 @@ impl ReviewSourceProvider for GitHubReviewSource {
         &self,
         request: &ReviewSourcePullsFetchRequest,
     ) -> ProviderResult<ReviewSourcePullsFetchResponse> {
-        let repository = Repository::resolve(&request.repo_path, request.repository.as_deref())?;
-        let remote = repository.fetch_remote(&request.repo_path);
+        let repository = Repository::resolve(
+            std::path::Path::new(&request.repo_path),
+            request.repository.as_deref(),
+        )?;
+        let remote = repository.fetch_remote(std::path::Path::new(&request.repo_path));
         Ok(ReviewSourcePullsFetchResponse {
-            fetched: fetch_pulls(&request.repo_path, &remote, &request.pulls)?,
+            fetched: fetch_pulls(
+                std::path::Path::new(&request.repo_path),
+                &remote,
+                &request.pulls,
+            )?,
         })
     }
 }

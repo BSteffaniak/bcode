@@ -9,9 +9,6 @@ use std::path::PathBuf;
 pub const OP_REVIEW_HISTORY_RECORD: &str = "review.history.record";
 /// Store operation that lists the recorded versions of some pull requests.
 pub const OP_REVIEW_HISTORY_LIST: &str = "review.history.list";
-/// Provider operation that reports pull requests' push history (see
-/// [`ReviewSourcePullsHistoryRequest`]).
-pub const OP_REVIEW_SOURCE_PULLS_HISTORY: &str = "review_source.pulls.history";
 
 /// What saw a layer version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -121,78 +118,6 @@ impl ChangeKind {
     }
 }
 
-/// A forge's record of one push to a pull request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PullHistoryEvent {
-    /// The head was replaced (a force push, as a rebase or restack makes).
-    ForcePushed {
-        /// When, in milliseconds since the Unix epoch.
-        at_ms: u64,
-        /// Who pushed.
-        #[serde(default)]
-        actor: Option<String>,
-        /// The head before, when the forge still has it.
-        #[serde(default)]
-        before_oid: Option<String>,
-        /// The head after, when the forge still has it.
-        #[serde(default)]
-        after_oid: Option<String>,
-    },
-    /// Commits were pushed on top; this is the newest of them.
-    CommitsPushed {
-        /// When (the commit's time), in milliseconds since the Unix epoch.
-        at_ms: u64,
-        /// The head after.
-        head_oid: String,
-    },
-    /// The base branch changed.
-    BaseChanged {
-        /// When, in milliseconds since the Unix epoch.
-        at_ms: u64,
-        /// The base branch before.
-        #[serde(default)]
-        from: Option<String>,
-        /// The base branch after.
-        #[serde(default)]
-        to: Option<String>,
-    },
-}
-
-/// One pull request's push history, oldest first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PullHistory {
-    /// Pull request number.
-    pub number: u64,
-    /// Its pushes.
-    pub events: Vec<PullHistoryEvent>,
-}
-
-/// Request payload for [`OP_REVIEW_SOURCE_PULLS_HISTORY`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourcePullsHistoryRequest {
-    /// Absolute repository path.
-    pub repo_path: PathBuf,
-    /// Provider repository identifier; `None` detects it from the repository's remotes.
-    #[serde(default)]
-    pub repository: Option<String>,
-    /// Pull requests whose history to report.
-    pub numbers: Vec<u64>,
-    /// Also make the commits the history names local where the forge still has them, so the
-    /// versions can be compared.
-    #[serde(default)]
-    pub fetch: bool,
-}
-
-/// Response payload for [`OP_REVIEW_SOURCE_PULLS_HISTORY`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSourcePullsHistoryResponse {
-    /// Provider repository identifier.
-    pub repository: String,
-    /// One history per requested pull request the forge knows.
-    pub histories: Vec<PullHistory>,
-}
-
 /// One version of a layer on its timeline: how it changed, and what it was based on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineVersion {
@@ -265,6 +190,7 @@ pub struct StackTimeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PullHistoryEvent;
 
     #[test]
     fn a_push_says_which_layers_changed_and_how_many_only_moved() {

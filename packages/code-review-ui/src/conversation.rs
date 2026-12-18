@@ -51,7 +51,7 @@ impl PullKey {
     #[must_use]
     pub fn locator(&self, repo_path: &std::path::Path) -> PullLocator {
         PullLocator {
-            repo_path: repo_path.to_path_buf(),
+            repo_path: repo_path.display().to_string(),
             repository: Some(self.repository.clone()),
             number: self.number,
         }
@@ -788,7 +788,7 @@ pub fn remote_notes(
             .collect();
         let capabilities = conversations
             .provider(key)
-            .map(|provider| provider.capabilities)
+            .map(|provider| provider.capabilities.clone())
             .unwrap_or_default();
         notes.push(RemoteNote {
             thread_id,
@@ -959,7 +959,7 @@ pub async fn watch(
                     &registry,
                     &ask.provider,
                     &ReviewSourcePullsWatchRequest {
-                        repo_path: repo,
+                        repo_path: repo.display().to_string(),
                         repository: Some(ask.repository),
                         numbers: ask.numbers,
                         cursor: ask.cursor,

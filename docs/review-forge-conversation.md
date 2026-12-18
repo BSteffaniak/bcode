@@ -81,11 +81,11 @@ advertised by a capability:
 
 | Operation | Capability | What it does |
 | --- | --- | --- |
-| `review_source.pulls.activity` | `activity` | Pull activity for many pull requests in one call (GitHub: one aliased GraphQL request per batch), with a cancellation token like the other batched reads. |
-| `review_source.thread.reply` | `thread_reply` | Reply to a thread now. |
-| `review_source.thread.resolve` | `thread_resolve` | Resolve or reopen a thread. |
-| `review_source.review.submit` | `review_submit { verdicts }` | Submit a review: a verdict, a body, inline comments (`DraftAnchor`s against the head it was reviewed at), and replies to existing threads. |
-| `review_source.comment.post` | `comment_post` | Post a conversation comment. |
+| `pulls-activity` | `activity` | Pull activity for many pull requests in one call (GitHub: one aliased GraphQL request per batch), with a cancellation token like the other batched reads. |
+| `thread-reply` | `thread_reply` | Reply to a thread now. |
+| `thread-resolve` | `thread_resolve` | Resolve or reopen a thread. |
+| `review-submit` | `review_submit { verdicts }` | Submit a review: a verdict, a body, inline comments (`DraftAnchor`s against the head it was reviewed at), and replies to existing threads. |
+| `comment-post` | `comment_post` | Post a conversation comment. |
 
 * **Publishing to the reviewed pull request** goes through `review.submit` on the pull
   request's own provider. The publisher and importer plugin services stay for destinations that
@@ -113,7 +113,7 @@ layer still means one read.
   * a local or remote-tracking ref of a layer moves (a fetch, a push, `gt sync`). The review
     already reads the reflogs; it watches the ref files the same way.
   * the header's refresh button is clicked.
-* **Provider signals** come from a new `review_source.pulls.watch` operation, advertised by a
+* **Provider signals** come from a new `pulls-watch` operation, advertised by a
   `watch` capability that names its mechanism:
   * `push`: the forge sends events. Examples are a streaming endpoint (such as Gerrit's
     `stream-events`), or webhooks through a relay that a team runs.

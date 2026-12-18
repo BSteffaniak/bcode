@@ -649,7 +649,7 @@ mod tests {
         };
         ProviderRoute {
             manifest: manifest.clone(),
-            provider: std::sync::Arc::new(bcode_code_review::provider::JsonReviewSource::new(
+            provider: std::sync::Arc::new(bcode_code_review::provider::RemoteReviewSource::new(
                 manifest,
                 Box::new(|operation, _| {
                     Err(bcode_code_review::provider::ProviderCallError::new(

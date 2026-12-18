@@ -493,21 +493,21 @@ Every diff source resolves to concrete object IDs when a review is opened or ref
 
 ### 4.4 Review-source provider interface (new)
 
-`bcode.review_source/v1` lets provider plugins advertise and resolve pull-request sources, keeping
+`review-source/v1` lets provider plugins advertise and resolve pull-request sources, keeping
 provider behavior out of the code review plugin (same pattern as publisher/importer). Contracts live
 in `packages/code-review/models` (`review_source.rs`) and carry no provider-specific fields.
 
 | Operation | Request → response |
 | --- | --- |
-| `review_source.manifest` | → provider id (stored in source kinds), label, capabilities (`pulls_list`, `stack_resolve`, `pull_fetch`) |
-| `review_source.pulls.list` | repository (or detect from remotes) and an optional `query` → repository, default branch, the 100 most recently updated open `PullRequestSummary` values; with `query` (a number, `#number`, pull request URL, or exact head branch name), only the open pull requests it names, so pull requests outside the recent list can be found (number, title, author, base and head branch, head OID, base OID if known, review requested from me, draft, updated, URL), review-requested-from-me first, then most recently updated |
-| `review_source.stack.resolve` | pull request number → `ReviewStack`: trunk, whether it is the default branch, layers trunk → top (each a summary plus its parent layer), siblings, warnings |
-| `review_source.pull.fetch` | pull request number and optional base branch → `ReviewPullFetchResult`: local head/base refs and their OIDs |
+| `manifest` | → provider id (stored in source kinds), label, capabilities (`pulls_list`, `stack_resolve`, `pull_fetch`) |
+| `pulls-list` | repository (or detect from remotes) and an optional `query` → repository, default branch, the 100 most recently updated open `PullRequestSummary` values; with `query` (a number, `#number`, pull request URL, or exact head branch name), only the open pull requests it names, so pull requests outside the recent list can be found (number, title, author, base and head branch, head OID, base OID if known, review requested from me, draft, updated, URL), review-requested-from-me first, then most recently updated |
+| `stack-resolve` | pull request number → `ReviewStack`: trunk, whether it is the default branch, layers trunk → top (each a summary plus its parent layer), siblings, warnings |
+| `pull-fetch` | pull request number and optional base branch → `ReviewPullFetchResult`: local head/base refs and their OIDs |
 
 * **Client-side routing (deviation from a service-side lookup).** Plugin services cannot call
   other plugin services: the host's nested-service bridge serves host interfaces only. As with
   publisher routing, the client discovers providers (`plugin_services()` filtered by interface,
-  then `review_source.manifest` to match the provider id), asks the matching provider to resolve
+  then `manifest` to match the provider id), asks the matching provider to resolve
   stacks and fetch every needed layer, and sends the answers with `sources-resolve` as
   `provider_resolutions` (`Resolved { stack, fetched }` or `Failed { code, message }`). The
   routing lives in `packages/code-review/src/provider.rs` behind a `ProviderTransport` trait (the review
@@ -1153,7 +1153,7 @@ since phase 7)
   and `target` options still open those directly. Pull request and stack entries ask the first
   enabled provider with the needed capabilities: a number or a URL (its last numeric path
   segment, matched against the providers' pull request URLs, so nothing provider-specific is
-  parsed), the repository from `review_source.pulls.list`, and for `stack` without a reference
+  parsed), the repository from `pulls-list`, and for `stack` without a reference
   the open pull request whose head is the current branch (`repo-state`), resolved to its
   top layer. `resume` without an id opens the most recently updated unarchived review; an
   archived review is refused with a pointer to home.
@@ -1175,8 +1175,8 @@ rows, suggestions; pure and unit-tested), `home/load.rs` (service calls):
 
 * **Loading.** A refresh (first show, returning from a review, `ctrl+r`, terminal focus regain)
   spawns three tasks: `workspace-list` (archived included), `repo-state`, and the
-  first provider's `review_source.pulls.list`; once the branch and its pull request are known,
-  `review_source.stack.resolve` for it. Per-review stats resolve the review's sources without
+  first provider's `pulls-list`; once the branch and its pull request are known,
+  `stack-resolve` for it. Per-review stats resolve the review's sources without
   provider answers (no network; provider-backed sources count as unresolved) and read one index
   page per resolved source for its totals; they load for the visible rows first, then for the most
   recent reviews, two at a time and at most 40 per refresh. A review has new commits when a
@@ -1234,7 +1234,7 @@ confirms title and optional extra sources (composite reviews).
 
 **Stacks (Graphite-style, also GitHub native stacked PRs).** A stack is a linear chain of PRs
 where each PR's base branch is the previous PR's head branch, ending at the default branch.
-Detection uses PR base/head relationships from `review_source.stack.resolve`; no Graphite-specific
+Detection uses PR base/head relationships from `stack-resolve`; no Graphite-specific
 metadata is required.
 
 * **Layer mode (primary):** review one PR against its parent layer, exactly the PR's own diff.
