@@ -167,7 +167,11 @@ Bcode's development checkout configuration is portable.
 
 **Explicit independent-process targeting.** Use
 `DaemonTarget::verify(executable, expected_sha256, location, config_directory).await`,
-then `BcodeClient::for_daemon(target, &config, absolute_working_directory)`. The
+then `BcodeClient::for_daemon_with_launch(target, &config, launch, absolute_working_directory)`
+with the `(config, launch)` pair `bcode_config::recovery::load_config_with_recovery_context`
+returns. A daemon started from configuration files admits session work only from a client
+that names the sources it re-reads to reproduce that configuration; `for_daemon`, which takes a
+configuration object alone, cannot. The
 lifecycle domain verifies the absolute executable's bytes before and after its bounded
 `artifact-id` probe (run once per process and executable digest; later verifications
 reuse the answer for the same verified bytes), selects one exact running daemon in the state/configuration scope,
@@ -195,7 +199,7 @@ explicitly pinned artifact (as `bcode-review` does) calls
 the first `bcode` on `PATH`, verifies its running daemon for the process's state and
 configuration scope with `DaemonTarget::verify`, starts it with that executable's
 `server start` when none is running (`InstalledDaemonStart::Never` only attaches), and returns
-the client from `for_daemon` with the executable it verified, so the app can run Bcode commands
+the client from `for_daemon_with_launch` with the executable it verified, so the app can run Bcode commands
 against the same daemon.
 
 For the repository example, supply existing absolute paths and a trusted SHA-256:

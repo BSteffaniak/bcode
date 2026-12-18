@@ -185,12 +185,14 @@ impl BcodeClient {
             let client = Self::for_daemon_without_runtime_context(target, &config)?;
             return Ok(InstalledBcode { client, executable });
         }
-        let mut client = Self::for_daemon(target, &config, crate::current_working_directory())?;
         // This process loaded the configuration from its own layers, so it can name the
         // sources the daemon re-verifies before admitting session configuration.
-        if let Some(context) = &mut client.runtime_context {
-            context.config_launch = Some(Box::new(launch));
-        }
+        let client = Self::for_daemon_with_launch(
+            target,
+            &config,
+            launch,
+            crate::current_working_directory(),
+        )?;
         Ok(InstalledBcode { client, executable })
     }
 }

@@ -283,7 +283,13 @@ async fn main() -> Result<(), String> {
         cli_config_toml: Some(bcode_config::model_profile_override_toml(&args[5])),
         ..Default::default()
     };
-    let config = bcode_config::load_config_with_overrides(&overrides).map_err(|_| {
+    // Keep the configuration's sources: a daemon started from configuration files admits
+    // session work only from a client naming the sources it re-verifies.
+    let (config, launch) = bcode_config::recovery::load_config_with_recovery_context(
+        &bcode_config::ProcessConfigEnvironment,
+        &overrides,
+    )
+    .map_err(|_| {
         "explicit configuration could not be resolved; no defaults substituted".to_owned()
     })?;
     let selection = config.resolved_model_selection();
@@ -311,7 +317,7 @@ async fn main() -> Result<(), String> {
     )
     .await
     .map_err(|error| error.to_string())?;
-    let client = BcodeClient::for_daemon(target, &config, directory.clone())
+    let client = BcodeClient::for_daemon_with_launch(target, &config, launch, directory.clone())
         .map_err(|error| error.to_string())?;
     run_session(
         &client,

@@ -3020,7 +3020,9 @@ impl BcodeClient {
     /// Construct an independent consumer for an explicitly verified running daemon.
     ///
     /// Configuration and authentication are resolved from the supplied configuration, not
-    /// daemon defaults. This client never launches the consumer executable as a daemon,
+    /// daemon defaults. A configuration object carries no source provenance, so a daemon
+    /// started from configuration files does not admit session work from this client; use
+    /// [`Self::for_daemon_with_launch`] with configuration loaded alongside its sources. This client never launches the consumer executable as a daemon,
     /// even if its availability policy is later changed. Start the selected Bcode artifact
     /// separately using its supported lifecycle command before verifying the target.
     ///
@@ -3041,6 +3043,29 @@ impl BcodeClient {
         }
         let mut client = Self::for_daemon_without_runtime_context(target, config)?;
         client.runtime_context = Some(configured_runtime_context(config, working_directory)?);
+        Ok(client)
+    }
+
+    /// [`Self::for_daemon`] for configuration this process loaded from its own layers.
+    ///
+    /// `config` and `launch` come from one load, as
+    /// [`bcode_config::recovery::load_config_with_recovery_context`] returns them. A daemon
+    /// started from configuration files admits session work only from a client that names
+    /// the sources it re-reads and verifies to reproduce that configuration; `launch` names
+    /// them.
+    ///
+    /// # Errors
+    /// As [`Self::for_daemon`].
+    pub fn for_daemon_with_launch(
+        target: bcode_daemon_lifecycle::DaemonTarget,
+        config: &bcode_config::BcodeConfig,
+        launch: bcode_config::ConfigLaunchContext,
+        working_directory: PathBuf,
+    ) -> Result<Self, ClientError> {
+        let mut client = Self::for_daemon(target, config, working_directory)?;
+        if let Some(context) = &mut client.runtime_context {
+            context.config_launch = Some(Box::new(launch));
+        }
         Ok(client)
     }
 
