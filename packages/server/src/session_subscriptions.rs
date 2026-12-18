@@ -425,6 +425,15 @@ async fn next(state: &Weak<ServerState>, owner: ClientId, source: &mut Source) -
     }
 }
 
+/// Whether the daemon is stopping (or already gone).
+fn stopping(state: &Weak<ServerState>) -> bool {
+    state.upgrade().is_none_or(|state| {
+        state
+            .shutdown_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+    })
+}
+
 async fn pump(
     state: Weak<ServerState>,
     owner: ClientId,
@@ -452,6 +461,11 @@ async fn pump(
             };
             match step {
                 Next::Deliver(payload) => payload,
+                // A daemon that stops closes its sources (activity projections and session
+                // observations end with it). That is not this subscription failing: the
+                // connection's shutdown announcement and close end it, and the client reports
+                // `ConnectionLost` and resubscribes once a daemon is back.
+                Next::DeliverThenEnd(_) if stopping(&state) => break,
                 Next::DeliverThenEnd(payload) => {
                     // A non-terminal last payload is followed by an explicit end.
                     ending = !matches!(payload, Payload::Ended { .. });
