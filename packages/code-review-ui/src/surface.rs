@@ -6283,7 +6283,7 @@ impl View for ReviewSurface {
         self.prepare_ahead();
         self.save(host);
         changed |= self.outstanding_requests() != before || self.notes.pending() != notes_before;
-        changed |= self.toasts.expire(Instant::now());
+        changed |= self.toasts.expire(crate::display_clock::instant());
         changed |= self.animating();
         if changed {
             Action::Redraw

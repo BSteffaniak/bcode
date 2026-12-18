@@ -50,6 +50,7 @@ pub mod composer;
 pub mod config;
 pub mod context;
 pub mod conversation;
+mod display_clock;
 pub mod entry;
 pub mod files;
 pub mod guide;

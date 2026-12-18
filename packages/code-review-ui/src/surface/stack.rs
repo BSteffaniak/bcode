@@ -819,7 +819,7 @@ impl ReviewSurface {
         if let Some(status) = stack_status(
             self.open_progress.filling_note.as_deref(),
             self.open_progress.stack_confirmed_at,
-            std::time::SystemTime::now(),
+            crate::display_clock::wall(),
         ) {
             spans.push(Span::styled(separator, theme.muted));
             spans.push(Span::styled(status, theme.muted));

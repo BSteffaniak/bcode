@@ -237,7 +237,7 @@ impl ReviewSurface {
         let push = self.stack_history.as_ref()?.pushes.last()?;
         Some(format!(
             "last push {}: {}",
-            history::ago(push.at_ms, history::now_ms()),
+            history::ago(push.at_ms, crate::display_clock::wall_ms()),
             bcode_code_review::history::push_summary(push)
         ))
     }

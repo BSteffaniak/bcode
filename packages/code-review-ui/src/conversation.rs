@@ -1136,7 +1136,7 @@ pub fn watch_backoff(failures: u32) -> Duration {
 #[must_use]
 pub fn ago(at_ms: Option<u64>) -> String {
     at_ms.map_or_else(String::new, |at| {
-        crate::history::ago(at, crate::history::now_ms())
+        crate::history::ago(at, crate::display_clock::wall_ms())
     })
 }
 

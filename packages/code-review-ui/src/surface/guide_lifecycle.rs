@@ -313,7 +313,7 @@ impl ReviewSurface {
             return Action::Redraw;
         };
         let theme = &self.theme;
-        let now = crate::history::now_ms();
+        let now = crate::display_clock::wall_ms();
         let current = active.guide.current_version;
         let mut items: Vec<PickerItem> = self
             .guide

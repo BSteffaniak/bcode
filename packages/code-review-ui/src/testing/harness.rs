@@ -1636,6 +1636,9 @@ impl<S: View> Scenario<S> {
     /// Panics when the tokio runtime cannot be built.
     #[must_use]
     pub fn with_shared_host(surface: S, host: Arc<ScriptedHost>, width: u16, height: u16) -> Self {
+        // Frames this test thread draws show times and toasts by a clock that stands still, so
+        // how slowly a loaded machine runs the test cannot change what a frame shows.
+        crate::display_clock::hold();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -1457,7 +1457,7 @@ impl ReviewSurface {
         self.set_status(
             format!(
                 "the stack as it was {} (read-only where it differs from now)",
-                super::super::history::ago(at_ms, super::super::history::now_ms())
+                super::super::history::ago(at_ms, crate::display_clock::wall_ms())
             ),
             StatusSeverity::Info,
         );
@@ -1659,8 +1659,8 @@ impl ReviewSurface {
 
     /// The baseline in words: in full and briefly.
     pub(super) fn baseline_labels(&self) -> [String; 2] {
-        use super::super::history::{ago, now_ms};
-        let now = now_ms();
+        use super::super::history::ago;
+        let now = crate::display_clock::wall_ms();
         if let Some(at) = self.comparing.stack_at {
             let when = ago(at, now);
             return [
@@ -1768,7 +1768,7 @@ impl ReviewSurface {
     /// When the reviewer last looked, in words (`4m ago`, `nothing new`, `not yet`), once
     /// known.
     pub(super) fn last_looked_detail(&self) -> Option<String> {
-        use super::super::history::{ago, now_ms};
+        use super::super::history::ago;
         let newest = self
             .comparing
             .baselines
@@ -1790,7 +1790,7 @@ impl ReviewSurface {
             .values()
             .any(|(_, baseline)| baseline.look().is_some());
         match newest {
-            Some(at) if at > 0 => Some(ago(at, now_ms())),
+            Some(at) if at > 0 => Some(ago(at, crate::display_clock::wall_ms())),
             None if looked => Some("nothing new".to_owned()),
             None if self.comparing.looks.is_some() => Some("not yet".to_owned()),
             _ => None,
@@ -1799,11 +1799,11 @@ impl ReviewSurface {
 
     /// When the stack was last pushed, in words, once known.
     pub(super) fn last_push_detail(&self) -> Option<String> {
-        use super::super::history::{ago, now_ms};
+        use super::super::history::ago;
         self.stack_history
             .as_ref()
             .and_then(|history| history.pushes.last())
-            .map(|push| ago(push.at_ms, now_ms()))
+            .map(|push| ago(push.at_ms, crate::display_clock::wall_ms()))
     }
 
     /// Compare every layer with how it was `ms` ago.

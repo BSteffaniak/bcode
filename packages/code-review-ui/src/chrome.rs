@@ -697,7 +697,7 @@ impl Toasts {
             severity,
             title.into(),
             body,
-            Some(Instant::now() + ttl),
+            Some(crate::display_clock::instant() + ttl),
             None,
         );
     }

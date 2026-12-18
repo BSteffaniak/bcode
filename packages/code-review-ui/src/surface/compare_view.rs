@@ -404,7 +404,7 @@ impl ReviewSurface {
                 .comparing
                 .stack_at()
                 .or_else(|| self.comparing.preview_stack_at())
-                .map(|at| super::super::history::ago(at, super::super::history::now_ms())),
+                .map(|at| super::super::history::ago(at, crate::display_clock::wall_ms())),
             marks: self.mark_options(),
             legend: crate::history::badge_legend(&self.theme.icons),
             guide: self.comparing.active(),
@@ -641,7 +641,7 @@ impl ReviewSurface {
             let text = format!(
                 "push {} of {len}, {}: {}",
                 focus.cursor + 1,
-                super::super::history::ago(push.at_ms, super::super::history::now_ms()),
+                super::super::history::ago(push.at_ms, crate::display_clock::wall_ms()),
                 bcode_code_review::history::push_summary(push)
             );
             self.set_status(text, StatusSeverity::Info);
@@ -697,7 +697,7 @@ impl ReviewSurface {
             looks,
             from,
             to,
-            super::super::history::now_ms(),
+            crate::display_clock::wall_ms(),
             &self.theme,
         )));
     }

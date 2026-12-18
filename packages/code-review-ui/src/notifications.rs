@@ -205,7 +205,7 @@ impl NotificationPanel {
             " Notifications · {} this session ",
             self.notifications.len()
         );
-        let now = now_ms();
+        let now = crate::display_clock::wall_ms();
         let items = self
             .notifications
             .iter()
@@ -341,7 +341,10 @@ impl NotificationPanel {
                         severity_style(theme, notification.severity),
                     ),
                     Span::styled(
-                        format!("  · {}", ago(notification.at_ms, now_ms())),
+                        format!(
+                            "  · {}",
+                            ago(notification.at_ms, crate::display_clock::wall_ms())
+                        ),
                         theme.muted,
                     ),
                 ])];

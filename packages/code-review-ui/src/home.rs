@@ -186,14 +186,6 @@ const fn table_column(column: Column) -> TableColumn<'static> {
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
 /// The review home.
 // Independent flags of loading and presentation state, not a mode.
 #[allow(clippy::struct_excessive_bools)]
@@ -620,7 +612,7 @@ impl Home {
         let before = self.stats_in_flight;
         self.schedule_stats(host);
         changed |= self.stats_in_flight != before;
-        changed |= self.toasts.expire(Instant::now());
+        changed |= self.toasts.expire(crate::display_clock::instant());
         changed |= self.loading() > 0;
         changed
     }
@@ -779,7 +771,7 @@ impl Home {
         self.columns = columns;
         let words = model::filter_words(&self.filter_text());
         self.rows = model::build_rows(&self.items, &self.stats, &words, &self.collapsed);
-        let now = now_ms();
+        let now = crate::display_clock::wall_ms();
         self.table_rows = self
             .rows
             .iter()
@@ -1862,7 +1854,7 @@ impl Home {
         };
         let workspace = &item.workspace;
         let stats = self.stats.get(&workspace.id);
-        let now = now_ms();
+        let now = crate::display_clock::wall_ms();
         let group = model::group_of(item, stats);
         let mut lines = vec![
             Line::from_spans(vec![Span::styled(workspace.title.clone(), theme.title)]),

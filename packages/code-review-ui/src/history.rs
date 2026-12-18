@@ -459,7 +459,7 @@ impl HistoryPanel {
                 theme.muted,
             )])];
         };
-        let now = now_ms();
+        let now = crate::display_clock::wall_ms();
         let columns = timeline.pushes.len() + 1;
         // The columns that fit, keeping the cursor in view.
         let fit = (width.saturating_sub(LABEL_WIDTH + 2) / 2).max(1);
