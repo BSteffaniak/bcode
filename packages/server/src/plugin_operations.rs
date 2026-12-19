@@ -335,6 +335,10 @@ fn require_public_service(interface_id: &str) -> Result<(), PublicPluginError> {
 }
 
 /// The broker plugin's serve interface, whose `serve` operation the host fills in.
+///
+/// Spelled out rather than read from the generated contract: `auth-broker/v1` is generated
+/// inside the broker plugin's implementation crate (`bcode_auth_broker_plugin`, with its HTTP
+/// server and OIDC client), and the daemon core must not depend on a plugin implementation.
 const BROKER_INTERFACE_ID: &str = "auth-broker/v1";
 
 pub async fn invoke_service(
