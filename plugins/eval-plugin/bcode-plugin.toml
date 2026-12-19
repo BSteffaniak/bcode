@@ -575,7 +575,7 @@ keymap_actions = [
 [[services]]
 class        = "service"
 description  = "Versioned SDK evaluation artifact loader"
-interface_id = "bcode.eval.sdk-artifact/v1"
+interface_id = "eval-sdk-artifact/v1"
 name         = "SDK Eval Artifacts"
 
 [[services]]

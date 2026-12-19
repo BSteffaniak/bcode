@@ -1,0 +1,28 @@
+/// SDK evaluation artifacts for plugin-owned visualization and integration.
+/// The SDK writes and validates these artifacts itself; the plugin only loads
+/// them, so the SDK stays usable without it.
+plugin bcode.eval_sdk_artifact version 1;
+
+capability EVAL_SDK_ARTIFACT = bcode.eval_sdk_artifact.load;
+
+/// Load persisted SDK evaluation runs.
+@capability(EVAL_SDK_ARTIFACT)
+@interface-version(1)
+interface eval-sdk-artifact {
+    /// Which run to load.
+    @strict
+    record load-run-request {
+        /// Run directory or `sdk-eval.json` path.
+        path: string,
+    }
+
+    /// One loaded run.
+    record load-run-response {
+        /// The run as its validated `sdk-eval.json` document (`SdkEvalRun`). The run is
+        /// the SDK's persisted artifact format, which the SDK owns and versions itself.
+        run: json,
+    }
+
+    /// Load and validate one persisted SDK evaluation run.
+    query load-run(request: load-run-request) -> load-run-response;
+}

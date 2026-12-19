@@ -24,6 +24,7 @@ bcode_tool                   = { workspace = true }
 bcode_workflow_plugin_models = { workspace = true }
 bcode_xray                   = { workspace = true }
 bcode_xray_models            = { workspace = true }
+bmux_ipc                     = { workspace = true }
 bmux_plugin_sdk              = { workspace = true }
 hex                          = { workspace = true }
 regex                        = { workspace = true, features = ["std"] }
@@ -34,6 +35,9 @@ thiserror                    = { workspace = true, features = ["std"] }
 tokio                        = { workspace = true, features = ["rt", "time"] }
 toml                         = { workspace = true, features = ["parse", "display", "serde"] }
 
+[build-dependencies]
+bcode_bpdl_build = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio    = { workspace = true, features = ["test-util"] }
@@ -41,3 +45,9 @@ tokio    = { workspace = true, features = ["test-util"] }
 [features]
 default          = []
 fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc`; machete cannot
+# trace OUT_DIR.
+# `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
+ignored = ["bcode_bpdl_build", "bmux_ipc"]

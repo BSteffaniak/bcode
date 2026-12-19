@@ -2421,6 +2421,7 @@ dependencies = [
 name = "bcode_eval"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_client",
  "bcode_config",
  "bcode_daemon_lifecycle",
@@ -2434,6 +2435,7 @@ dependencies = [
  "bcode_workflow_plugin_models",
  "bcode_xray",
  "bcode_xray_models",
+ "bmux_ipc",
  "bmux_plugin_sdk",
  "hex",
  "regex",

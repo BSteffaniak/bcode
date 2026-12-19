@@ -62,24 +62,22 @@ pub use sdk::{
     ToolTraceCount, UsageAtMost, load_sdk_eval_run, write_sdk_eval_run,
 };
 
-/// Typed plugin service interface for SDK evaluation artifacts.
-pub const SDK_EVAL_ARTIFACT_INTERFACE_ID: &str = "bcode.eval.sdk-artifact/v1";
-/// Load one persisted SDK evaluation run.
-pub const OP_LOAD_SDK_EVAL_RUN: &str = "load_sdk_eval_run";
-
-/// Typed request for loading one SDK evaluation artifact through a plugin.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LoadSdkEvalRunRequest {
-    /// Run directory or `sdk-eval.json` path.
-    pub path: PathBuf,
+/// The SDK evaluation artifact contract generated from `bpdl/sdk-artifact.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod sdk_artifact_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/sdk_artifact.rs"));
 }
 
-/// Typed response containing one loaded SDK evaluation run.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct LoadSdkEvalRunResponse {
-    /// Loaded run.
-    pub run: SdkEvalRun,
-}
+/// Interface identity, operations and endpoints of `eval-sdk-artifact/v1`: the bundled eval
+/// plugin loads persisted SDK evaluation runs through it.
+pub use sdk_artifact_bpdl::eval_sdk_artifact as sdk_artifact_contract;
 
 use bcode_eval_models::{
     CURRENT_IMPROVEMENT_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION, EvalArtifactRef, EvalBaseline,

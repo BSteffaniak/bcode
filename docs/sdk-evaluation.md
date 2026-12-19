@@ -60,8 +60,10 @@ scores, and final fingerprint. This keeps observability application-owned withou
 telemetry implementation. `write_sdk_eval_run` atomically writes `sdk-eval.json`, and
 `load_sdk_eval_run` validates its schema.
 
-The bundled eval plugin declares the versioned `bcode.eval.sdk-artifact/v1` service. Its typed
-`load_sdk_eval_run` operation loads these artifacts for plugin-owned visualization/integration; the
+The bundled eval plugin serves `eval-sdk-artifact/v1`, declared in
+`packages/eval/bpdl/sdk-artifact.bpdl` and generated into `bcode_eval::sdk_artifact_contract`.
+Its `load-run` query loads these artifacts for plugin-owned visualization/integration and answers
+with the run as its validated `sdk-eval.json` document, which the SDK owns and versions; the
 SDK remains independently usable without enabling or loading the plugin.
 
 This scoring layer does not invoke providers, mutate sessions, or require the TUI or daemon. The

@@ -21,12 +21,8 @@ use bcode_command::{
     CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
     InvokeCommandResponse,
 };
-use bcode_eval::{
-    LoadSdkEvalRunRequest, LoadSdkEvalRunResponse, OP_LOAD_SDK_EVAL_RUN,
-    SDK_EVAL_ARTIFACT_INTERFACE_ID, load_sdk_eval_run,
-};
+use bcode_eval::{load_sdk_eval_run, sdk_artifact_contract};
 use bcode_plugin_sdk::prelude::*;
-use serde::Serialize;
 use std::collections::BTreeSet;
 
 const PLUGIN_ID: &str = "bcode.eval";
@@ -53,7 +49,7 @@ impl RustPlugin for EvalPlugin {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == SDK_EVAL_ARTIFACT_INTERFACE_ID {
+        if context.request.interface_id == sdk_artifact_contract::INTERFACE_ID_STR {
             return invoke_sdk_eval_artifact_service(&context.request);
         }
         if !command_service::is_command_request(&context.request) {
@@ -112,19 +108,22 @@ fn open_latest_command() -> CommandContribution {
     }
 }
 
+type LoadRunEndpoint = sdk_artifact_contract::client::LoadRunEndpoint;
+
 fn invoke_sdk_eval_artifact_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != OP_LOAD_SDK_EVAL_RUN {
-        return ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported SDK eval artifact operation",
-        );
-    }
-    let Ok(request) = serde_json::from_slice::<LoadSdkEvalRunRequest>(&request.payload) else {
-        return ServiceResponse::error("invalid_request", "invalid SDK eval artifact request");
+    let request = match bcode_plugin_sdk::decode_endpoint_request::<LoadRunEndpoint>(request) {
+        Ok(call) => call.request,
+        Err(response) => return response,
     };
-    match load_sdk_eval_run(&request.path) {
-        Ok(run) => json_response(&LoadSdkEvalRunResponse { run }),
-        Err(error) => ServiceResponse::error("artifact_unavailable", error.to_string()),
+    let run = match load_sdk_eval_run(std::path::Path::new(&request.path)) {
+        Ok(run) => run,
+        Err(error) => return ServiceResponse::error("artifact_unavailable", error.to_string()),
+    };
+    match serde_json::to_value(&run) {
+        Ok(run) => bcode_plugin_sdk::endpoint_response::<LoadRunEndpoint>(
+            &sdk_artifact_contract::LoadRunResponse { run },
+        ),
+        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
     }
 }
 
@@ -181,13 +180,6 @@ fn open_picker_effect() -> CommandEffect {
     }
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod shared_definition_tests {
     #[test]
@@ -209,6 +201,11 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         frontend: Some(tui::tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
+    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+        sdk_artifact_contract::INTERFACE_ID,
+        sdk_artifact_contract::SERVICE_CONTRACT,
+        bcode_eval::sdk_artifact_bpdl::SERVICE_PACKAGES,
+    ))
 }
 
 bcode_plugin_sdk::define_plugin!(
@@ -299,19 +296,25 @@ mod tests {
             overall_score: 0.0,
         };
         bcode_eval::write_sdk_eval_run(&directory, &run).expect("write SDK eval artifact");
-        let request = ServiceRequest {
-            interface_id: SDK_EVAL_ARTIFACT_INTERFACE_ID.to_string(),
-            operation: OP_LOAD_SDK_EVAL_RUN.to_string(),
-            payload: serde_json::to_vec(&LoadSdkEvalRunRequest {
-                path: directory.clone(),
-            })
-            .expect("request JSON"),
-        };
+        let request = bcode_plugin_sdk::endpoint_request::<super::LoadRunEndpoint>(
+            &sdk_artifact_contract::client::LoadRunRequest {
+                request: sdk_artifact_contract::LoadRunRequest {
+                    path: directory.to_str().expect("UTF-8 directory").to_owned(),
+                },
+            },
+        )
+        .expect("request frame");
         let response = invoke_sdk_eval_artifact_service(&request);
         assert_eq!(response.error, None);
-        let loaded = serde_json::from_slice::<LoadSdkEvalRunResponse>(&response.payload)
-            .expect("typed response");
-        assert_eq!(loaded.run, run);
+        let loaded =
+            bcode_plugin_sdk::decode_endpoint_response::<super::LoadRunEndpoint>(&response)
+                .expect("response frame");
+        let loaded: bcode_eval::SdkEvalRun = serde_json::from_value(loaded.run).expect("typed run");
+        assert_eq!(loaded, run);
+
+        let mut unchecked = request;
+        unchecked.payload = br#"{"request":{"path":"/tmp"}}"#.to_vec();
+        assert!(invoke_sdk_eval_artifact_service(&unchecked).error.is_some());
         std::fs::remove_dir_all(directory).expect("clean temporary artifact");
     }
 
