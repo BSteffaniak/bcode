@@ -1,11 +1,11 @@
 //! Calls for reports, occurrences, merges and statistics.
 
 use bcode_client::BcodeClient;
+use bcode_feedback_models::contract::client as endpoints;
 use bcode_feedback_models::{
     ClearRegressionRequest, DetachOccurrenceRequest, FeedbackItem, FeedbackStats,
-    MergeFeedbackRequest, OP_CLEAR_REGRESSION, OP_DETACH_OCCURRENCE, OP_MERGE, OP_REPORT,
-    OP_REPORTS, OP_STATS, OP_UNMERGE, ReportFeedbackRequest, ReportQuery, ReportReceipt,
-    StoredReport, UnmergeFeedbackRequest,
+    MergeFeedbackRequest, ReportFeedbackRequest, ReportQuery, ReportReceipt, StoredReport,
+    UnmergeFeedbackRequest,
 };
 
 use crate::{FeedbackClientError, call};
@@ -22,7 +22,7 @@ pub async fn report(
     request
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
-    call(client, OP_REPORT, request).await
+    call::<endpoints::ReportEndpoint>(client, request).await
 }
 
 /// Stored reports, newest first.
@@ -33,7 +33,7 @@ pub async fn reports(
     client: &BcodeClient,
     query: &ReportQuery,
 ) -> Result<Vec<StoredReport>, FeedbackClientError> {
-    call(client, OP_REPORTS, query).await
+    call::<endpoints::ReportsEndpoint>(client, query).await
 }
 
 /// Merge one item into another, as the person. Returns the survivor.
@@ -44,7 +44,7 @@ pub async fn merge(
     client: &BcodeClient,
     request: &MergeFeedbackRequest,
 ) -> Result<FeedbackItem, FeedbackClientError> {
-    call(client, OP_MERGE, request).await
+    call::<endpoints::MergeEndpoint>(client, request).await
 }
 
 /// Undo the merge of an item, as the person. Returns the restored item.
@@ -55,7 +55,7 @@ pub async fn unmerge(
     client: &BcodeClient,
     request: &UnmergeFeedbackRequest,
 ) -> Result<FeedbackItem, FeedbackClientError> {
-    call(client, OP_UNMERGE, request).await
+    call::<endpoints::UnmergeEndpoint>(client, request).await
 }
 
 /// Detach an occurrence, as the person; its report goes back to the intake agent.
@@ -66,7 +66,7 @@ pub async fn detach_occurrence(
     client: &BcodeClient,
     request: &DetachOccurrenceRequest,
 ) -> Result<FeedbackItem, FeedbackClientError> {
-    call(client, OP_DETACH_OCCURRENCE, request).await
+    call::<endpoints::DetachOccurrenceEndpoint>(client, request).await
 }
 
 /// Clear a suspected regression, as the person.
@@ -77,7 +77,7 @@ pub async fn clear_regression(
     client: &BcodeClient,
     request: &ClearRegressionRequest,
 ) -> Result<FeedbackItem, FeedbackClientError> {
-    call(client, OP_CLEAR_REGRESSION, request).await
+    call::<endpoints::ClearRegressionEndpoint>(client, request).await
 }
 
 /// How reports were settled, and what deduplication cost.
@@ -85,5 +85,5 @@ pub async fn clear_regression(
 /// # Errors
 /// [`call`]'s errors.
 pub async fn stats(client: &BcodeClient) -> Result<FeedbackStats, FeedbackClientError> {
-    call(client, OP_STATS, &()).await
+    call::<endpoints::StatsEndpoint>(client, &()).await
 }

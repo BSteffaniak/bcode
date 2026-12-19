@@ -2540,9 +2540,9 @@ dependencies = [
  "bcode_command",
  "bcode_config",
  "bcode_feedback_models",
+ "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_worktree_models",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -2553,6 +2553,9 @@ dependencies = [
 name = "bcode_feedback_models"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
+ "bmux_ipc",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

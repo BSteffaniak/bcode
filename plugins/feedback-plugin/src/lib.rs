@@ -27,29 +27,12 @@ mod worker;
 use std::path::PathBuf;
 
 use bcode_feedback::{FeedbackStore, FeedbackStoreError};
+use bcode_feedback_models::contract::{self, client};
+use bcode_feedback_models::wire::{Operation, Wire as _};
 use bcode_feedback_models::{
-    Actor, AnswerFeedbackRequest, AppRepository, AppRepositoryRequest, AttachFeedbackRequest,
-    ClaimIntakeSessionRequest, DetachFeedbackRequest, EditFeedbackRequest,
-    FEEDBACK_SERVICE_INTERFACE_ID, FeedbackQuery, GetFeedbackRequest,
-    INCOMPATIBLE_INTAKE_CONFIG_KEY, IncompatibleIntake, IntakePolicy, LeaseDueTriageRequest,
-    LeaseTriageRequest, LinkFeedbackRequest, NoteFeedbackRequest, OP_AGENT_NOTE, OP_ANSWER,
-    OP_APP_REPOSITORY, OP_ATTACH, OP_CLAIM_INTAKE_SESSION, OP_DETACH, OP_EDIT, OP_GET,
-    OP_INTAKE_POLICY, OP_INTAKE_SESSION, OP_LEASE_DUE_TRIAGE, OP_LEASE_TRIAGE, OP_LINK, OP_LIST,
-    OP_NOTE, OP_RECORD, OP_RECORD_FOR_TRIAGE, OP_REQUEST_TRIAGE, OP_RESOLVE, OP_SET_STATUS,
-    OP_STARTED_TRIAGES, OP_TRIAGE, OP_TRIAGE_FAILED, OP_TRIAGE_STARTED, OP_TRIAGE_TURN_ENDED,
-    OP_UPDATE, REPOS_CONFIG_KEY, RecordFeedbackRequest, RecordForTriageRequest,
-    RequestTriageRequest, ResolveFeedbackRequest, SetFeedbackStatusRequest, StartedTriageQuery,
-    TriageFailedRequest, TriageFeedbackRequest, TriageStartedRequest, TriageTurnEndedRequest,
-    UpdateFeedbackRequest,
-};
-use bcode_feedback_models::{
-    AdjudicationFailedRequest, AdjudicationStartedRequest, AdjudicationTurnEndedRequest,
-    ClearRegressionRequest, DetachOccurrenceRequest, LeaseAdjudicationRequest,
-    MergeFeedbackRequest, NoticeQuery, NoticesShownRequest, OP_ADJUDICATION_FAILED,
-    OP_ADJUDICATION_STARTED, OP_ADJUDICATION_TURN_ENDED, OP_CLEAR_REGRESSION, OP_DETACH_OCCURRENCE,
-    OP_LEASE_ADJUDICATION, OP_MERGE, OP_NOTICES_SHOWN, OP_PENDING_NOTICES, OP_REPORT, OP_REPORTS,
-    OP_SETTLE_REPORTS, OP_STARTED_ADJUDICATIONS, OP_STATS, OP_UNMERGE, ReportFeedbackRequest,
-    ReportQuery, UnmergeFeedbackRequest,
+    Actor, AppRepository, DetachFeedbackRequest, INCOMPATIBLE_INTAKE_CONFIG_KEY,
+    IncompatibleIntake, IntakePolicy, NoteFeedbackRequest, REPOS_CONFIG_KEY,
+    SetFeedbackStatusRequest,
 };
 use bcode_plugin_sdk::prelude::*;
 use clap::{CommandFactory as _, FromArgMatches as _};
@@ -88,80 +71,139 @@ impl FeedbackPlugin {
         Ok(self.store.as_ref().expect("store opened above"))
     }
 
+    // One arm per store operation of the contract; splitting the dispatch would only scatter it.
+    #[allow(clippy::too_many_lines)]
     fn invoke_store(&mut self, request: &ServiceRequest) -> ServiceResponse {
         let now = now_ms();
         let store = match self.store() {
             Ok(store) => store,
             Err(error) => return store_error(&error),
         };
-        let result = match request.operation.as_str() {
-            OP_RECORD => decode::<RecordFeedbackRequest>(request)
-                .and_then(|payload| encode(store.record(&payload, now))),
-            OP_GET => decode::<GetFeedbackRequest>(request)
-                .and_then(|payload| encode(store.get(payload.id))),
-            OP_LIST => {
-                decode::<FeedbackQuery>(request).and_then(|payload| encode(store.list(&payload)))
+        let operation = request.operation.as_str();
+        let result = match operation {
+            _ if operation == contract::OP_RECORD_FEEDBACK.as_str() => {
+                decode::<client::RecordFeedbackEndpoint>(request).and_then(|payload| {
+                    encode::<client::RecordFeedbackEndpoint>(store.record(&payload, now))
+                })
             }
-            OP_TRIAGE => decode::<TriageFeedbackRequest>(request)
-                .and_then(|payload| encode(store.triage(&payload, now))),
-            OP_SET_STATUS => decode::<SetFeedbackStatusRequest>(request).and_then(|payload| {
-                // Clients of this interface act for the person; agents use feedback tools.
-                let payload = SetFeedbackStatusRequest {
-                    actor: Actor::User,
-                    ..payload
-                };
-                encode(store.set_status(&payload, now))
+            _ if operation == contract::OP_GET.as_str() => decode::<client::GetEndpoint>(request)
+                .and_then(|payload| encode::<client::GetEndpoint>(store.get(payload.id))),
+            _ if operation == contract::OP_LIST_FEEDBACK.as_str() => decode::<
+                client::ListFeedbackEndpoint,
+            >(request)
+            .and_then(|payload| encode::<client::ListFeedbackEndpoint>(store.list(&payload))),
+            _ if operation == contract::OP_TRIAGE.as_str() => {
+                decode::<client::TriageEndpoint>(request).and_then(|payload| {
+                    encode::<client::TriageEndpoint>(store.triage(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_SET_STATUS.as_str() => {
+                decode::<client::SetStatusEndpoint>(request).and_then(|payload| {
+                    // Clients of this interface act for the person; agents use feedback tools.
+                    let payload = SetFeedbackStatusRequest {
+                        actor: Actor::User,
+                        ..payload
+                    };
+                    encode::<client::SetStatusEndpoint>(store.set_status(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_LINK.as_str() => decode::<client::LinkEndpoint>(request)
+                .and_then(|payload| encode::<client::LinkEndpoint>(store.link(&payload, now))),
+            _ if operation == contract::OP_ATTACH.as_str() => {
+                decode::<client::AttachEndpoint>(request).and_then(|payload| {
+                    encode::<client::AttachEndpoint>(store.attach(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_EDIT.as_str() => decode::<client::EditEndpoint>(request)
+                .and_then(|payload| encode::<client::EditEndpoint>(store.edit(&payload, now))),
+            _ if operation == contract::OP_NOTE.as_str() => decode::<client::NoteEndpoint>(request)
+                .and_then(|payload| {
+                    let payload = NoteFeedbackRequest {
+                        actor: Actor::User,
+                        ..payload
+                    };
+                    encode::<client::NoteEndpoint>(store.note(&payload, now))
+                }),
+            _ if operation == contract::OP_AGENT_NOTE.as_str() => {
+                decode::<client::AgentNoteEndpoint>(request).and_then(|payload| {
+                    let payload = NoteFeedbackRequest {
+                        actor: Actor::Agent,
+                        ..payload
+                    };
+                    encode::<client::AgentNoteEndpoint>(store.note(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_ANSWER.as_str() => {
+                decode::<client::AnswerEndpoint>(request).and_then(|payload| {
+                    encode::<client::AnswerEndpoint>(store.answer(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_UPDATE.as_str() => {
+                decode::<client::UpdateEndpoint>(request).and_then(|payload| {
+                    encode::<client::UpdateEndpoint>(store.update(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_DETACH.as_str() => {
+                decode::<client::DetachEndpoint>(request).and_then(|payload| {
+                    let payload = DetachFeedbackRequest {
+                        actor: Actor::User,
+                        ..payload
+                    };
+                    encode::<client::DetachEndpoint>(store.detach(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_INTAKE_SESSION.as_str() => {
+                decode::<client::IntakeSessionEndpoint>(request)
+                    .and_then(|()| encode::<client::IntakeSessionEndpoint>(store.intake_session()))
+            }
+            _ if operation == contract::OP_CLAIM_INTAKE_SESSION.as_str() => decode::<
+                client::ClaimIntakeSessionEndpoint,
+            >(request)
+            .and_then(|payload| {
+                encode::<client::ClaimIntakeSessionEndpoint>(store.claim_intake_session(&payload))
             }),
-            OP_LINK => decode::<LinkFeedbackRequest>(request)
-                .and_then(|payload| encode(store.link(&payload, now))),
-            OP_ATTACH => decode::<AttachFeedbackRequest>(request)
-                .and_then(|payload| encode(store.attach(&payload, now))),
-            OP_EDIT => decode::<EditFeedbackRequest>(request)
-                .and_then(|payload| encode(store.edit(&payload, now))),
-            OP_NOTE => decode::<NoteFeedbackRequest>(request).and_then(|payload| {
-                let payload = NoteFeedbackRequest {
-                    actor: Actor::User,
-                    ..payload
-                };
-                encode(store.note(&payload, now))
+            _ if operation == contract::OP_RECORD_FOR_TRIAGE.as_str() => decode::<
+                client::RecordForTriageEndpoint,
+            >(request)
+            .and_then(|payload| {
+                encode::<client::RecordForTriageEndpoint>(store.record_for_triage(&payload, now))
             }),
-            OP_AGENT_NOTE => decode::<NoteFeedbackRequest>(request).and_then(|payload| {
-                let payload = NoteFeedbackRequest {
-                    actor: Actor::Agent,
-                    ..payload
-                };
-                encode(store.note(&payload, now))
+            _ if operation == contract::OP_REQUEST_TRIAGE.as_str() => {
+                decode::<client::RequestTriageEndpoint>(request).and_then(|payload| {
+                    encode::<client::RequestTriageEndpoint>(store.request_triage(payload.id, now))
+                })
+            }
+            _ if operation == contract::OP_LEASE_TRIAGE.as_str() => {
+                decode::<client::LeaseTriageEndpoint>(request).and_then(|payload| {
+                    encode::<client::LeaseTriageEndpoint>(store.lease_triage(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_LEASE_DUE_TRIAGE.as_str() => {
+                decode::<client::LeaseDueTriageEndpoint>(request).and_then(|payload| {
+                    encode::<client::LeaseDueTriageEndpoint>(store.lease_due_triage(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_TRIAGE_STARTED.as_str() => {
+                decode::<client::TriageStartedEndpoint>(request).and_then(|payload| {
+                    encode::<client::TriageStartedEndpoint>(store.triage_started(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_TRIAGE_FAILED.as_str() => {
+                decode::<client::TriageFailedEndpoint>(request).and_then(|payload| {
+                    encode::<client::TriageFailedEndpoint>(store.triage_failed(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_STARTED_TRIAGES.as_str() => {
+                decode::<client::StartedTriagesEndpoint>(request).and_then(|payload| {
+                    encode::<client::StartedTriagesEndpoint>(store.started_triages(payload))
+                })
+            }
+            _ if operation == contract::OP_TRIAGE_TURN_ENDED.as_str() => decode::<
+                client::TriageTurnEndedEndpoint,
+            >(request)
+            .and_then(|payload| {
+                encode::<client::TriageTurnEndedEndpoint>(store.triage_turn_ended(&payload, now))
             }),
-            OP_ANSWER => decode::<AnswerFeedbackRequest>(request)
-                .and_then(|payload| encode(store.answer(&payload, now))),
-            OP_UPDATE => decode::<UpdateFeedbackRequest>(request)
-                .and_then(|payload| encode(store.update(&payload, now))),
-            OP_DETACH => decode::<DetachFeedbackRequest>(request).and_then(|payload| {
-                let payload = DetachFeedbackRequest {
-                    actor: Actor::User,
-                    ..payload
-                };
-                encode(store.detach(&payload, now))
-            }),
-            OP_INTAKE_SESSION => encode(store.intake_session()),
-            OP_CLAIM_INTAKE_SESSION => decode::<ClaimIntakeSessionRequest>(request)
-                .and_then(|payload| encode(store.claim_intake_session(&payload))),
-            OP_RECORD_FOR_TRIAGE => decode::<RecordForTriageRequest>(request)
-                .and_then(|payload| encode(store.record_for_triage(&payload, now))),
-            OP_REQUEST_TRIAGE => decode::<RequestTriageRequest>(request)
-                .and_then(|payload| encode(store.request_triage(payload.id, now))),
-            OP_LEASE_TRIAGE => decode::<LeaseTriageRequest>(request)
-                .and_then(|payload| encode(store.lease_triage(&payload, now))),
-            OP_LEASE_DUE_TRIAGE => decode::<LeaseDueTriageRequest>(request)
-                .and_then(|payload| encode(store.lease_due_triage(&payload, now))),
-            OP_TRIAGE_STARTED => decode::<TriageStartedRequest>(request)
-                .and_then(|payload| encode(store.triage_started(&payload, now))),
-            OP_TRIAGE_FAILED => decode::<TriageFailedRequest>(request)
-                .and_then(|payload| encode(store.triage_failed(&payload, now))),
-            OP_STARTED_TRIAGES => decode::<StartedTriageQuery>(request)
-                .and_then(|payload| encode(store.started_triages(payload))),
-            OP_TRIAGE_TURN_ENDED => decode::<TriageTurnEndedRequest>(request)
-                .and_then(|payload| encode(store.triage_turn_ended(&payload, now))),
             _ => Err(ServiceResponse::error(
                 "unsupported_operation",
                 "unsupported feedback operation",
@@ -174,6 +216,8 @@ impl FeedbackPlugin {
 impl FeedbackPlugin {
     /// Report, occurrence, merge and adjudication-queue operations, which read the report
     /// policy from configuration. `None` for other operations.
+    // One arm per report operation of the contract; splitting the dispatch would only scatter it.
+    #[allow(clippy::too_many_lines)]
     fn invoke_reports(&mut self, context: &NativeServiceContext) -> Option<ServiceResponse> {
         let request = &context.request;
         let policy = match policy::report_policy(context) {
@@ -182,34 +226,34 @@ impl FeedbackPlugin {
         };
         let now = now_ms();
         let operation = request.operation.as_str();
-        if operation == OP_REPORT {
+        if operation == contract::OP_REPORT.as_str() {
             return Some(
-                decode::<ReportFeedbackRequest>(request)
+                decode::<client::ReportEndpoint>(request)
                     .and_then(|payload| {
                         policy::check_reports_enabled(context, payload.reporter.kind)?;
                         let store = self.store().map_err(|error| store_error(&error))?;
-                        encode(store.report(&payload, &policy, now))
+                        encode::<client::ReportEndpoint>(store.report(&payload, &policy, now))
                     })
                     .unwrap_or_else(|response| response),
             );
         }
         let known = [
-            OP_REPORTS,
-            OP_MERGE,
-            OP_UNMERGE,
-            OP_DETACH_OCCURRENCE,
-            OP_CLEAR_REGRESSION,
-            OP_LEASE_ADJUDICATION,
-            OP_ADJUDICATION_STARTED,
-            OP_ADJUDICATION_FAILED,
-            OP_STARTED_ADJUDICATIONS,
-            OP_ADJUDICATION_TURN_ENDED,
-            OP_PENDING_NOTICES,
-            OP_NOTICES_SHOWN,
-            OP_STATS,
-            OP_SETTLE_REPORTS,
+            contract::OP_REPORTS,
+            contract::OP_MERGE,
+            contract::OP_UNMERGE,
+            contract::OP_DETACH_OCCURRENCE,
+            contract::OP_CLEAR_REGRESSION,
+            contract::OP_LEASE_ADJUDICATION,
+            contract::OP_ADJUDICATION_STARTED,
+            contract::OP_ADJUDICATION_FAILED,
+            contract::OP_STARTED_ADJUDICATIONS,
+            contract::OP_ADJUDICATION_TURN_ENDED,
+            contract::OP_PENDING_NOTICES,
+            contract::OP_NOTICES_SHOWN,
+            contract::OP_STATS,
+            contract::OP_SETTLE_REPORTS,
         ];
-        if !known.contains(&operation) {
+        if !known.iter().any(|known| known.as_str() == operation) {
             return None;
         }
         let store = match self.store() {
@@ -217,37 +261,86 @@ impl FeedbackPlugin {
             Err(error) => return Some(store_error(&error)),
         };
         let result = match operation {
-            OP_REPORTS => {
-                decode::<ReportQuery>(request).and_then(|query| encode(store.reports(&query)))
+            _ if operation == contract::OP_REPORTS.as_str() => {
+                decode::<client::ReportsEndpoint>(request)
+                    .and_then(|query| encode::<client::ReportsEndpoint>(store.reports(&query)))
             }
             // Clients of this interface act for the person.
-            OP_MERGE => decode::<MergeFeedbackRequest>(request)
-                .and_then(|payload| encode(store.merge(&payload, Actor::User, now))),
-            OP_UNMERGE => decode::<UnmergeFeedbackRequest>(request)
-                .and_then(|payload| encode(store.unmerge(&payload, Actor::User, now))),
-            OP_DETACH_OCCURRENCE => {
-                decode::<DetachOccurrenceRequest>(request).and_then(|payload| {
-                    encode(store.detach_occurrence(&payload, Actor::User, &policy, now))
+            _ if operation == contract::OP_MERGE.as_str() => {
+                decode::<client::MergeEndpoint>(request).and_then(|payload| {
+                    encode::<client::MergeEndpoint>(store.merge(&payload, Actor::User, now))
                 })
             }
-            OP_CLEAR_REGRESSION => decode::<ClearRegressionRequest>(request)
-                .and_then(|payload| encode(store.clear_regression(&payload, now))),
-            OP_LEASE_ADJUDICATION => decode::<LeaseAdjudicationRequest>(request)
-                .and_then(|payload| encode(store.lease_adjudication(&payload, now))),
-            OP_ADJUDICATION_STARTED => decode::<AdjudicationStartedRequest>(request)
-                .and_then(|payload| encode(store.adjudication_started(&payload))),
-            OP_ADJUDICATION_FAILED => decode::<AdjudicationFailedRequest>(request)
-                .and_then(|payload| encode(store.adjudication_failed(&payload, &policy, now))),
-            OP_STARTED_ADJUDICATIONS => decode::<StartedTriageQuery>(request)
-                .and_then(|payload| encode(store.started_adjudications(payload.limit))),
-            OP_ADJUDICATION_TURN_ENDED => decode::<AdjudicationTurnEndedRequest>(request)
-                .and_then(|payload| encode(store.adjudication_turn_ended(&payload, &policy, now))),
-            OP_PENDING_NOTICES => decode::<NoticeQuery>(request)
-                .and_then(|payload| encode(store.pending_notices(payload.limit))),
-            OP_NOTICES_SHOWN => decode::<NoticesShownRequest>(request)
-                .and_then(|payload| encode(store.notices_shown(&payload.reports))),
-            OP_STATS => encode(store.stats()),
-            _ => encode(store.settle_received(&policy, now)),
+            _ if operation == contract::OP_UNMERGE.as_str() => {
+                decode::<client::UnmergeEndpoint>(request).and_then(|payload| {
+                    encode::<client::UnmergeEndpoint>(store.unmerge(&payload, Actor::User, now))
+                })
+            }
+            _ if operation == contract::OP_DETACH_OCCURRENCE.as_str() => {
+                decode::<client::DetachOccurrenceEndpoint>(request).and_then(|payload| {
+                    encode::<client::DetachOccurrenceEndpoint>(store.detach_occurrence(
+                        &payload,
+                        Actor::User,
+                        &policy,
+                        now,
+                    ))
+                })
+            }
+            _ if operation == contract::OP_CLEAR_REGRESSION.as_str() => {
+                decode::<client::ClearRegressionEndpoint>(request).and_then(|payload| {
+                    encode::<client::ClearRegressionEndpoint>(store.clear_regression(&payload, now))
+                })
+            }
+            _ if operation == contract::OP_LEASE_ADJUDICATION.as_str() => decode::<
+                client::LeaseAdjudicationEndpoint,
+            >(request)
+            .and_then(|payload| {
+                encode::<client::LeaseAdjudicationEndpoint>(store.lease_adjudication(&payload, now))
+            }),
+            _ if operation == contract::OP_ADJUDICATION_STARTED.as_str() => decode::<
+                client::AdjudicationStartedEndpoint,
+            >(request)
+            .and_then(|payload| {
+                encode::<client::AdjudicationStartedEndpoint>(store.adjudication_started(&payload))
+            }),
+            _ if operation == contract::OP_ADJUDICATION_FAILED.as_str() => {
+                decode::<client::AdjudicationFailedEndpoint>(request).and_then(|payload| {
+                    encode::<client::AdjudicationFailedEndpoint>(
+                        store.adjudication_failed(&payload, &policy, now),
+                    )
+                })
+            }
+            _ if operation == contract::OP_STARTED_ADJUDICATIONS.as_str() => {
+                decode::<client::StartedAdjudicationsEndpoint>(request).and_then(|payload| {
+                    encode::<client::StartedAdjudicationsEndpoint>(
+                        store.started_adjudications(payload.limit),
+                    )
+                })
+            }
+            _ if operation == contract::OP_ADJUDICATION_TURN_ENDED.as_str() => {
+                decode::<client::AdjudicationTurnEndedEndpoint>(request).and_then(|payload| {
+                    encode::<client::AdjudicationTurnEndedEndpoint>(
+                        store.adjudication_turn_ended(&payload, &policy, now),
+                    )
+                })
+            }
+            _ if operation == contract::OP_PENDING_NOTICES.as_str() => {
+                decode::<client::PendingNoticesEndpoint>(request).and_then(|payload| {
+                    encode::<client::PendingNoticesEndpoint>(store.pending_notices(payload.limit))
+                })
+            }
+            _ if operation == contract::OP_NOTICES_SHOWN.as_str() => {
+                decode::<client::NoticesShownEndpoint>(request).and_then(|payload| {
+                    encode::<client::NoticesShownEndpoint>(store.notices_shown(&payload.reports))
+                })
+            }
+            _ if operation == contract::OP_STATS.as_str() => {
+                decode::<client::StatsEndpoint>(request)
+                    .and_then(|()| encode::<client::StatsEndpoint>(store.stats()))
+            }
+            _ => decode::<client::SettleReportsEndpoint>(request).and_then(|()| {
+                encode::<client::SettleReportsEndpoint>(store.settle_received(&policy, now))
+            }),
         };
         Some(result.unwrap_or_else(|response| response))
     }
@@ -292,7 +385,7 @@ impl FeedbackPlugin {
                 "agent resolution is disabled by configuration; record a note instead",
             );
         }
-        let request = match decode::<ResolveFeedbackRequest>(&context.request) {
+        let request = match decode::<client::ResolveEndpoint>(&context.request) {
             Ok(request) => request,
             Err(response) => return response,
         };
@@ -301,7 +394,8 @@ impl FeedbackPlugin {
             Ok(store) => store,
             Err(error) => return store_error(&error),
         };
-        encode(store.set_status(&request.status_request(), now)).unwrap_or_else(|response| response)
+        encode::<client::ResolveEndpoint>(store.set_status(&request.status_request(), now))
+            .unwrap_or_else(|response| response)
     }
 }
 
@@ -334,16 +428,22 @@ impl RustPlugin for FeedbackPlugin {
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
-            FEEDBACK_SERVICE_INTERFACE_ID if context.request.operation == OP_APP_REPOSITORY => {
+            contract::INTERFACE_ID_STR
+                if context.request.operation == contract::OP_APP_REPOSITORY.as_str() =>
+            {
                 app_repository(&context)
             }
-            FEEDBACK_SERVICE_INTERFACE_ID if context.request.operation == OP_INTAKE_POLICY => {
+            contract::INTERFACE_ID_STR
+                if context.request.operation == contract::OP_INTAKE_POLICY.as_str() =>
+            {
                 intake_policy(&context)
             }
-            FEEDBACK_SERVICE_INTERFACE_ID if context.request.operation == OP_RESOLVE => {
+            contract::INTERFACE_ID_STR
+                if context.request.operation == contract::OP_RESOLVE.as_str() =>
+            {
                 self.resolve(&context)
             }
-            FEEDBACK_SERVICE_INTERFACE_ID => match self.invoke_reports(&context) {
+            contract::INTERFACE_ID_STR => match self.invoke_reports(&context) {
                 Some(response) => response,
                 None => self.invoke_store(&context.request),
             },
@@ -390,17 +490,17 @@ fn intake_policy(context: &NativeServiceContext) -> ServiceResponse {
         .and_then(serde_json::Value::as_str)
         .and_then(IncompatibleIntake::parse)
         .unwrap_or_default();
-    ServiceResponse::json(&IntakePolicy {
-        incompatible_intake,
-    })
-    .unwrap_or_else(|_| {
-        ServiceResponse::error("encode_failed", "feedback response encoding failed")
-    })
+    match decode::<client::IntakePolicyEndpoint>(&context.request) {
+        Ok(()) => respond::<client::IntakePolicyEndpoint>(IntakePolicy {
+            incompatible_intake,
+        }),
+        Err(response) => response,
+    }
 }
 
 /// The repository configured for an application in the plugin's `repos` table.
 fn app_repository(context: &NativeServiceContext) -> ServiceResponse {
-    let request = match decode::<AppRepositoryRequest>(&context.request) {
+    let request = match decode::<client::AppRepositoryEndpoint>(&context.request) {
         Ok(request) => request,
         Err(response) => return response,
     };
@@ -413,23 +513,35 @@ fn app_repository(context: &NativeServiceContext) -> ServiceResponse {
         .map(str::trim)
         .filter(|path| !path.is_empty())
         .map(str::to_owned);
-    ServiceResponse::json(&AppRepository { path }).unwrap_or_else(|_| {
-        ServiceResponse::error("encode_failed", "feedback response encoding failed")
-    })
+    respond::<client::AppRepositoryEndpoint>(AppRepository { path })
 }
 
-fn decode<T: serde::de::DeserializeOwned>(request: &ServiceRequest) -> Result<T, ServiceResponse> {
-    request
-        .payload_json::<T>()
-        .map_err(|error| ServiceResponse::error("invalid_request", error.to_string()))
+/// The domain request `E`'s checked request frame carries.
+fn decode<E: Operation>(request: &ServiceRequest) -> Result<E::Asked, ServiceResponse>
+where
+    E::Request: serde::de::DeserializeOwned,
+{
+    let request = bcode_plugin_sdk::decode_endpoint_request::<E>(request)?;
+    E::asked(request).map_err(|error| ServiceResponse::error("invalid_request", error.to_string()))
 }
 
-fn encode<T: serde::Serialize>(
-    result: Result<T, FeedbackStoreError>,
-) -> Result<ServiceResponse, ServiceResponse> {
-    let value = result.map_err(|error| store_error(&error))?;
-    ServiceResponse::json(&value)
-        .map_err(|_| ServiceResponse::error("encode_failed", "feedback response encoding failed"))
+/// Answer `E` with the wire form of `answer`.
+fn respond<E: Operation>(answer: E::Answer) -> ServiceResponse
+where
+    E::Response: serde::Serialize,
+{
+    bcode_plugin_sdk::endpoint_response::<E>(&answer.to_wire())
+}
+
+/// Answer `E` with a store result.
+fn encode<E: Operation>(
+    result: Result<E::Answer, FeedbackStoreError>,
+) -> Result<ServiceResponse, ServiceResponse>
+where
+    E::Response: serde::Serialize,
+{
+    let answer = result.map_err(|error| store_error(&error))?;
+    Ok(respond::<E>(answer))
 }
 
 /// Map a store failure to a stable service error code.
@@ -529,6 +641,11 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         cli: Some(cli_registration()),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
+    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+        contract::INTERFACE_ID,
+        contract::SERVICE_CONTRACT,
+        bcode_feedback_models::bpdl::SERVICE_PACKAGES,
+    ))
 }
 
 bcode_plugin_sdk::define_plugin!(

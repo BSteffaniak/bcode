@@ -5,10 +5,10 @@ use std::time::Duration;
 use bcode_client::{BcodeClient, ClientError};
 use std::fmt::Write as _;
 
+use bcode_feedback_models::contract::client as endpoints;
 use bcode_feedback_models::{
     Actor, ClaimIntakeSessionRequest, FEEDBACK_INTAKE_APP_ID, FeedbackChange, FeedbackItem,
-    IntakeSession, OP_CLAIM_INTAKE_SESSION, OP_INTAKE_SESSION, triage_idempotency_key,
-    validate_instructions,
+    IntakeSession, triage_idempotency_key, validate_instructions,
 };
 use bcode_session_models::{
     SessionEvent, SessionEventKind, SessionHistoryDirection, SessionHistoryQuery, SessionId,
@@ -56,7 +56,7 @@ pub struct IntakeReceipt {
 /// # Errors
 /// [`FeedbackClientError::Intake`] when the session cannot be checked, created, or claimed.
 pub async fn ensure_intake_session(client: &BcodeClient) -> Result<SessionId, FeedbackClientError> {
-    let current: IntakeSession = call(client, OP_INTAKE_SESSION, &()).await?;
+    let current: IntakeSession = call::<endpoints::IntakeSessionEndpoint>(client, &()).await?;
     if let Some(id) = &current.session_id {
         let id: SessionId = id.parse().map_err(|_| {
             FeedbackClientError::Intake(format!("stored intake session {id} is not a session id"))
@@ -137,9 +137,8 @@ async fn claim_new_intake_session(
         .map_err(|error| {
             FeedbackClientError::Intake(format!("creating the intake session: {error}"))
         })?;
-    let claimed: IntakeSession = call(
+    let claimed: IntakeSession = call::<endpoints::ClaimIntakeSessionEndpoint>(
         client,
-        OP_CLAIM_INTAKE_SESSION,
         &ClaimIntakeSessionRequest {
             expected,
             session_id: created.id.to_string(),

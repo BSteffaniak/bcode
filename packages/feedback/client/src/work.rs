@@ -13,10 +13,11 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use bcode_client::BcodeClient;
+use bcode_feedback_models::contract::client as endpoints;
 use bcode_feedback_models::{
     AppRepository, AppRepositoryRequest, FEEDBACK_PLUGIN_ID, FeedbackChange, FeedbackId,
     FeedbackItem, FeedbackLink, FeedbackStatus, GetFeedbackRequest, MAX_WORK_ITEMS,
-    NoteFeedbackRequest, OP_APP_REPOSITORY,
+    NoteFeedbackRequest,
 };
 use bcode_session_models::{
     SessionId, TurnAdmission, TurnAdmissionMetadata, TurnExecutionOptions, TurnId, TurnOrigin,
@@ -123,12 +124,9 @@ pub async fn app_repository(
     client: &BcodeClient,
     app: &str,
 ) -> Result<Option<String>, FeedbackClientError> {
-    let repository: AppRepository = call(
-        client,
-        OP_APP_REPOSITORY,
-        &AppRepositoryRequest { app: app.into() },
-    )
-    .await?;
+    let repository: AppRepository =
+        call::<endpoints::AppRepositoryEndpoint>(client, &AppRepositoryRequest { app: app.into() })
+            .await?;
     Ok(repository.path)
 }
 

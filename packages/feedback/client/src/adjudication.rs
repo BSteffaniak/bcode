@@ -10,14 +10,12 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use bcode_client::{BcodeClient, ClientError};
+use bcode_feedback_models::contract::client as endpoints;
 use bcode_feedback_models::{
     AdjudicationBatch, AdjudicationCase, AdjudicationFailedRequest, AdjudicationStartedRequest,
     AdjudicationTurnEndedRequest, FEEDBACK_INTAKE_APP_ID, FeedbackChange, FeedbackItem,
     LeaseAdjudicationRequest, MAX_ADJUDICATION_BATCH, NoticeQuery, NoticesShownRequest,
-    OP_ADJUDICATION_FAILED, OP_ADJUDICATION_STARTED, OP_ADJUDICATION_TURN_ENDED,
-    OP_LEASE_ADJUDICATION, OP_NOTICES_SHOWN, OP_PENDING_NOTICES, OP_SETTLE_REPORTS,
-    OP_STARTED_ADJUDICATIONS, ReportNotice, ReportReceipt, StartedAdjudication, StartedTriageQuery,
-    bounded_note, clip,
+    ReportNotice, ReportReceipt, StartedAdjudication, StartedTriageQuery, bounded_note, clip,
 };
 use bcode_session_models::{
     SessionEventKind, SessionHistoryDirection, SessionHistoryQuery, SessionId, TurnAdmission,
@@ -62,7 +60,7 @@ Reply with one line per report saying what you decided.";
 pub async fn settle_reports(
     client: &BcodeClient,
 ) -> Result<Vec<ReportReceipt>, FeedbackClientError> {
-    call(client, OP_SETTLE_REPORTS, &()).await
+    call::<endpoints::SettleReportsEndpoint>(client, &()).await
 }
 
 /// Lease and deliver the next batch of reports awaiting the intake agent.
@@ -75,9 +73,8 @@ pub async fn deliver_reports(
     holder: &str,
     ignore_retry_delay: bool,
 ) -> Result<Option<IntakeReceipt>, FeedbackClientError> {
-    let batch: Option<AdjudicationBatch> = call(
+    let batch: Option<AdjudicationBatch> = call::<endpoints::LeaseAdjudicationEndpoint>(
         client,
-        OP_LEASE_ADJUDICATION,
         &LeaseAdjudicationRequest {
             holder: holder.to_owned(),
             lease_ms: u64::try_from(DELIVERY_LEASE.as_millis()).unwrap_or(u64::MAX),
@@ -95,9 +92,8 @@ pub async fn deliver_reports(
     };
     match outcome {
         Ok(receipt) => {
-            let () = call(
+            let () = call::<endpoints::AdjudicationStartedEndpoint>(
                 client,
-                OP_ADJUDICATION_STARTED,
                 &AdjudicationStartedRequest {
                     key: batch.key.clone(),
                     holder: batch.holder.clone(),
@@ -115,9 +111,8 @@ pub async fn deliver_reports(
                 | SubmitFailure::OwnedElsewhere(reason) => (reason, true),
                 SubmitFailure::Invalid(reason) | SubmitFailure::Refused(reason) => (reason, false),
             };
-            let () = call(
+            let () = call::<endpoints::AdjudicationFailedEndpoint>(
                 client,
-                OP_ADJUDICATION_FAILED,
                 &AdjudicationFailedRequest {
                     key: batch.key.clone(),
                     holder: batch.holder.clone(),
@@ -303,9 +298,8 @@ fn candidate_details(out: &mut String, item: &FeedbackItem) {
 /// # Errors
 /// [`call`]'s errors.
 pub async fn check_started_batches(client: &BcodeClient) -> Result<(), FeedbackClientError> {
-    let started: Vec<StartedAdjudication> = call(
+    let started: Vec<StartedAdjudication> = call::<endpoints::StartedAdjudicationsEndpoint>(
         client,
-        OP_STARTED_ADJUDICATIONS,
         &StartedTriageQuery {
             limit: CHECKS_PER_PASS,
         },
@@ -318,9 +312,8 @@ pub async fn check_started_batches(client: &BcodeClient) -> Result<(), FeedbackC
             continue;
         };
         let tokens = turn_tokens(client, &batch.session_id, &batch.turn_id).await;
-        let () = call(
+        let () = call::<endpoints::AdjudicationTurnEndedEndpoint>(
             client,
-            OP_ADJUDICATION_TURN_ENDED,
             &AdjudicationTurnEndedRequest {
                 key: batch.key,
                 turn_id: batch.turn_id,
@@ -379,9 +372,8 @@ async fn turn_tokens(client: &BcodeClient, session_id: &str, turn_id: &str) -> O
 /// # Errors
 /// [`call`]'s errors.
 pub async fn post_notices(client: &BcodeClient) -> Result<usize, FeedbackClientError> {
-    let notices: Vec<ReportNotice> = call(
+    let notices: Vec<ReportNotice> = call::<endpoints::PendingNoticesEndpoint>(
         client,
-        OP_PENDING_NOTICES,
         &NoticeQuery {
             limit: NOTICES_PER_PASS,
         },
@@ -415,12 +407,9 @@ pub async fn post_notices(client: &BcodeClient) -> Result<usize, FeedbackClientE
     }
     let posted = done.len();
     if !done.is_empty() {
-        let () = call(
-            client,
-            OP_NOTICES_SHOWN,
-            &NoticesShownRequest { reports: done },
-        )
-        .await?;
+        let () =
+            call::<endpoints::NoticesShownEndpoint>(client, &NoticesShownRequest { reports: done })
+                .await?;
     }
     Ok(posted)
 }

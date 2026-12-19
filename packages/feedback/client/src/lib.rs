@@ -2,7 +2,7 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! Feedback over a Bcode daemon client: typed `bcode.feedback/v1` calls and intake turns.
+//! Feedback over a Bcode daemon client: typed `feedback/v1` calls and intake turns.
 //!
 //! Every call acts for the person. The intake session is the single long-lived session that
 //! triages new items as follow-up turns, so it keeps what it learns across unrelated items.
@@ -24,12 +24,12 @@ mod work;
 pub mod worker;
 
 use bcode_client::BcodeClient;
+use bcode_feedback_models::contract::client as endpoints;
+use bcode_feedback_models::wire::{Operation, Wire as _};
 use bcode_feedback_models::{
     AnswerFeedbackRequest, AttachFeedbackRequest, DetachFeedbackRequest, EditFeedbackRequest,
-    FEEDBACK_PLUGIN_ID, FEEDBACK_SERVICE_INTERFACE_ID, FeedbackItem, FeedbackPage, FeedbackQuery,
-    GetFeedbackRequest, LinkFeedbackRequest, NoteFeedbackRequest, OP_AGENT_NOTE, OP_ANSWER,
-    OP_ATTACH, OP_DETACH, OP_EDIT, OP_GET, OP_LINK, OP_LIST, OP_NOTE, OP_RECORD, OP_RESOLVE,
-    OP_SET_STATUS, OP_UPDATE, RecordFeedbackRequest, ResolveFeedbackRequest,
+    FEEDBACK_PLUGIN_ID, FeedbackItem, FeedbackPage, FeedbackQuery, GetFeedbackRequest,
+    LinkFeedbackRequest, NoteFeedbackRequest, RecordFeedbackRequest, ResolveFeedbackRequest,
     SetFeedbackStatusRequest, UpdateFeedbackRequest,
 };
 
@@ -119,7 +119,7 @@ pub async fn record(
     request
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
-    call(client, OP_RECORD, request).await
+    call::<endpoints::RecordFeedbackEndpoint>(client, request).await
 }
 
 /// Read one item.
@@ -130,7 +130,7 @@ pub async fn get(
     client: &BcodeClient,
     request: &GetFeedbackRequest,
 ) -> Result<FeedbackItem, FeedbackClientError> {
-    call(client, OP_GET, request).await
+    call::<endpoints::GetEndpoint>(client, request).await
 }
 
 /// List matching items, newest first.
@@ -141,7 +141,7 @@ pub async fn list(
     client: &BcodeClient,
     query: &FeedbackQuery,
 ) -> Result<FeedbackPage, FeedbackClientError> {
-    call(client, OP_LIST, query).await
+    call::<endpoints::ListFeedbackEndpoint>(client, query).await
 }
 
 /// Change an item's status, as the person.
@@ -152,7 +152,7 @@ pub async fn set_status(
     client: &BcodeClient,
     request: &SetFeedbackStatusRequest,
 ) -> Result<FeedbackItem, FeedbackClientError> {
-    call(client, OP_SET_STATUS, request).await
+    call::<endpoints::SetStatusEndpoint>(client, request).await
 }
 
 /// Link one item to another.
@@ -163,7 +163,7 @@ pub async fn link(
     client: &BcodeClient,
     request: &LinkFeedbackRequest,
 ) -> Result<FeedbackItem, FeedbackClientError> {
-    call(client, OP_LINK, request).await
+    call::<endpoints::LinkEndpoint>(client, request).await
 }
 
 /// Copy a file or directory into an item.
@@ -178,7 +178,7 @@ pub async fn attach(
     request
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
-    call(client, OP_ATTACH, request).await
+    call::<endpoints::AttachEndpoint>(client, request).await
 }
 
 /// Replace an item's text as the person, keeping the previous wording in its history.
@@ -192,7 +192,7 @@ pub async fn edit(
     request
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
-    call(client, OP_EDIT, request).await
+    call::<endpoints::EditEndpoint>(client, request).await
 }
 
 /// Add a note as the person.
@@ -206,7 +206,7 @@ pub async fn note(
     request
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
-    call(client, OP_NOTE, request).await
+    call::<endpoints::NoteEndpoint>(client, request).await
 }
 
 /// Add a note written by an agent; it is recorded as the agent's whatever `request.actor`
@@ -221,7 +221,7 @@ pub async fn agent_note(
     request
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
-    call(client, OP_AGENT_NOTE, request).await
+    call::<endpoints::AgentNoteEndpoint>(client, request).await
 }
 
 /// Mark an item resolved by an agent, with how it was resolved, the session and commits, so
@@ -238,7 +238,7 @@ pub async fn resolve(
     request
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
-    call(client, OP_RESOLVE, request).await
+    call::<endpoints::ResolveEndpoint>(client, request).await
 }
 
 /// Answer a triage question as the person.
@@ -253,7 +253,7 @@ pub async fn answer(
     request
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
-    call(client, OP_ANSWER, request).await
+    call::<endpoints::AnswerEndpoint>(client, request).await
 }
 
 /// Set fields and facets as the person.
@@ -267,7 +267,7 @@ pub async fn update(
     request
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
-    call(client, OP_UPDATE, request).await
+    call::<endpoints::UpdateEndpoint>(client, request).await
 }
 
 /// Remove an attachment as the person, deleting its stored copy.
@@ -278,27 +278,29 @@ pub async fn detach(
     client: &BcodeClient,
     request: &DetachFeedbackRequest,
 ) -> Result<FeedbackItem, FeedbackClientError> {
-    call(client, OP_DETACH, request).await
+    call::<endpoints::DetachEndpoint>(client, request).await
 }
 
-/// Call one `bcode.feedback/v1` operation.
+/// Call one `feedback/v1` operation with its checked frames.
 ///
 /// # Errors
 /// * [`FeedbackClientError::Unavailable`] when the daemon or service cannot be reached or
 ///   answers with something undecodable.
 /// * [`FeedbackClientError::Service`] when the service rejects the call.
-pub async fn call<R: serde::de::DeserializeOwned>(
+pub async fn call<E: Operation>(
     client: &BcodeClient,
-    operation: &str,
-    payload: &(impl serde::Serialize + Sync),
-) -> Result<R, FeedbackClientError> {
-    let payload = serde_json::to_vec(payload)
+    asked: &E::Asked,
+) -> Result<E::Answer, FeedbackClientError>
+where
+    E::Asked: Clone + Sync,
+{
+    let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(&E::request(asked.clone()))
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
     let response = client
         .invoke_plugin_service(
             FEEDBACK_PLUGIN_ID.into(),
-            FEEDBACK_SERVICE_INTERFACE_ID.into(),
-            operation.into(),
+            E::INTERFACE_ID.as_str().into(),
+            E::OPERATION.as_str().into(),
             payload,
         )
         .await
@@ -309,9 +311,12 @@ pub async fn call<R: serde::de::DeserializeOwned>(
             message: error.message,
         });
     }
-    serde_json::from_slice(&response.payload).map_err(|error| {
+    let unexpected = |error: String| {
         FeedbackClientError::Unavailable(format!("unexpected feedback service response: {error}"))
-    })
+    };
+    let response = bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response.payload)
+        .map_err(|error| unexpected(error.to_string()))?;
+    E::Answer::from_wire(response).map_err(|error| unexpected(error.to_string()))
 }
 
 #[cfg(test)]

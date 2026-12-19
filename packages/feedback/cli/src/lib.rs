@@ -4,7 +4,7 @@
 
 //! Feedback command line shared by `bcode feedback` and the standalone `bcode-feedback`.
 //!
-//! Every command goes through the daemon's `bcode.feedback/v1` service, acting for the
+//! Every command goes through the daemon's `feedback/v1` service, acting for the
 //! person. `submit` records the item together with the decision to triage it, so neither is
 //! lost when triage cannot run now, then delivers it to the single intake session as a
 //! follow-up turn whose context blocks carry the item id, application and facets. What cannot

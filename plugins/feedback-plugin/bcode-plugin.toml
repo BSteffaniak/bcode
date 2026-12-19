@@ -6,7 +6,7 @@ version    = "0.0.1"
 [[services]]
 class        = "service"
 description  = "Durable feedback store shared by every application"
-interface_id = "bcode.feedback/v1"
+interface_id = "feedback/v1"
 name         = "Feedback Store"
 
 [[services]]

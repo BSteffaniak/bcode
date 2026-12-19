@@ -16,9 +16,10 @@ use std::time::Duration;
 
 use bcode_client::{BcodeClient, ClientError};
 use bcode_feedback_models::FEEDBACK_INTAKE_APP_ID;
+use bcode_feedback_models::contract::client as endpoints;
 use bcode_feedback_models::{
-    IntakeTurnEnding, LeaseDueTriageRequest, OP_LEASE_DUE_TRIAGE, OP_STARTED_TRIAGES,
-    OP_TRIAGE_TURN_ENDED, StartedTriage, StartedTriageQuery, TriageLease, TriageTurnEndedRequest,
+    IntakeTurnEnding, LeaseDueTriageRequest, StartedTriage, StartedTriageQuery, TriageLease,
+    TriageTurnEndedRequest,
 };
 use bcode_session_models::{
     MAX_SESSION_HISTORY_READ_EVENTS, ModelTurnOutcome, SessionEventKind, SessionHistoryDirection,
@@ -165,9 +166,8 @@ async fn deliver_due(
     holder: &str,
     ignore_retry_delay: bool,
 ) -> Result<(), FeedbackClientError> {
-    let leases: Vec<TriageLease> = call(
+    let leases: Vec<TriageLease> = call::<endpoints::LeaseDueTriageEndpoint>(
         client,
-        OP_LEASE_DUE_TRIAGE,
         &LeaseDueTriageRequest {
             holder: holder.to_owned(),
             lease_ms: u64::try_from(DELIVERY_LEASE.as_millis()).unwrap_or(u64::MAX),
@@ -196,9 +196,8 @@ async fn deliver_due(
 }
 
 async fn check_started_turns(client: &BcodeClient) -> Result<(), FeedbackClientError> {
-    let started: Vec<StartedTriage> = call(
+    let started: Vec<StartedTriage> = call::<endpoints::StartedTriagesEndpoint>(
         client,
-        OP_STARTED_TRIAGES,
         &StartedTriageQuery {
             limit: CHECKS_PER_PASS,
         },
@@ -213,9 +212,8 @@ async fn check_started_turns(client: &BcodeClient) -> Result<(), FeedbackClientE
         let Some((ending, detail)) = ending else {
             continue;
         };
-        let _: bcode_feedback_models::FeedbackItem = call(
+        let _: bcode_feedback_models::FeedbackItem = call::<endpoints::TriageTurnEndedEndpoint>(
             client,
-            OP_TRIAGE_TURN_ENDED,
             &TriageTurnEndedRequest {
                 id: started.id,
                 generation: started.generation,

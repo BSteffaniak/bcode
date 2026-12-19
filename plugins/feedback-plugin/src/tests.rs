@@ -1,8 +1,8 @@
+use bcode_feedback_models::contract::client;
+use bcode_feedback_models::wire::{Operation, Wire as _};
 use bcode_feedback_models::{
-    Actor, AppRepository, AppRepositoryRequest, FEEDBACK_SERVICE_INTERFACE_ID, Facet, FeedbackItem,
-    FeedbackPage, FeedbackStatus, NoteFeedbackRequest, OP_AGENT_NOTE, OP_APP_REPOSITORY, OP_GET,
-    OP_LIST, OP_NOTE, OP_RECORD, OP_RESOLVE, OP_SET_STATUS, RecordFeedbackRequest,
-    ResolveFeedbackRequest, SetFeedbackStatusRequest,
+    Actor, AppRepository, AppRepositoryRequest, Facet, FeedbackItem, FeedbackPage, FeedbackStatus,
+    NoteFeedbackRequest, RecordFeedbackRequest, ResolveFeedbackRequest, SetFeedbackStatusRequest,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{ToolInvocationRequest, ToolInvocationResponse};
@@ -63,16 +63,43 @@ fn invocation(response: &ServiceResponse) -> ToolInvocationResponse {
     decode_endpoint_response::<bcode_tool::contract::client::InvokeToolEndpoint>(response).unwrap()
 }
 
-fn service<T: serde::de::DeserializeOwned>(
-    plugin: &mut FeedbackPlugin,
-    operation: &str,
+/// `E`'s checked request frame carrying the domain request `payload` is the JSON of.
+fn feedback_request<E: Operation>(payload: &impl serde::Serialize) -> ServiceRequest
+where
+    E::Asked: serde::de::DeserializeOwned,
+{
+    let asked: E::Asked = serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap();
+    bcode_plugin_sdk::endpoint_request::<E>(&E::request(asked)).unwrap()
+}
+
+fn feedback_context<E: Operation>(
     payload: &impl serde::Serialize,
-) -> Result<T, String> {
-    let response =
-        plugin.invoke_service(context(FEEDBACK_SERVICE_INTERFACE_ID, operation, payload));
+    config: Value,
+) -> NativeServiceContext
+where
+    E::Asked: serde::de::DeserializeOwned,
+{
+    let mut context = context_with_config("unused", "unused", &(), config);
+    context.request = feedback_request::<E>(payload);
+    context
+}
+
+/// The domain answer `E`'s checked response frame carries.
+fn answer<E: Operation>(response: &ServiceResponse) -> E::Answer {
+    E::Answer::from_wire(decode_endpoint_response::<E>(response).unwrap()).unwrap()
+}
+
+fn service<E: Operation>(
+    plugin: &mut FeedbackPlugin,
+    payload: &impl serde::Serialize,
+) -> Result<E::Answer, String>
+where
+    E::Asked: serde::de::DeserializeOwned,
+{
+    let response = plugin.invoke_service(feedback_context::<E>(payload, Value::Null));
     match response.error {
         Some(error) => Err(error.code),
-        None => Ok(serde_json::from_slice(&response.payload).unwrap()),
+        None => Ok(answer::<E>(&response)),
     }
 }
 
@@ -108,9 +135,8 @@ fn plugin() -> (tempfile::TempDir, FeedbackPlugin) {
 }
 
 fn record_sensitive(plugin: &mut FeedbackPlugin) -> FeedbackItem {
-    service(
+    service::<client::RecordFeedbackEndpoint>(
         plugin,
-        OP_RECORD,
         &RecordFeedbackRequest {
             app: "bdata".into(),
             text: "Copy failed with an error".into(),
@@ -132,7 +158,8 @@ fn clients_see_sensitive_values_but_tools_never_do() {
     let (_dir, mut plugin) = plugin();
     let item = record_sensitive(&mut plugin);
 
-    let read: FeedbackItem = service(&mut plugin, OP_GET, &json!({"id": item.id})).unwrap();
+    let read: FeedbackItem =
+        service::<client::GetEndpoint>(&mut plugin, &json!({"id": item.id})).unwrap();
     assert!(
         read.facets
             .iter()
@@ -198,7 +225,8 @@ fn agent_tools_triage_and_resolve_but_cannot_verify() {
     );
     assert!(verify.is_error, "agents must not verify");
 
-    let page: FeedbackPage = service(&mut plugin, OP_LIST, &json!({"limit": 10})).unwrap();
+    let page: FeedbackPage =
+        service::<client::ListFeedbackEndpoint>(&mut plugin, &json!({"limit": 10})).unwrap();
     let stored = &page.items[0];
     assert_eq!(stored.status, FeedbackStatus::AgentResolved);
     assert_eq!(stored.status_change.as_ref().unwrap().by, Actor::Agent);
@@ -212,9 +240,8 @@ fn agent_tools_triage_and_resolve_but_cannot_verify() {
 fn service_status_changes_act_for_the_person_whatever_the_payload_says() {
     let (_dir, mut plugin) = plugin();
     let item = record_sensitive(&mut plugin);
-    let verified: FeedbackItem = service(
+    let verified: FeedbackItem = service::<client::SetStatusEndpoint>(
         &mut plugin,
-        OP_SET_STATUS,
         &SetFeedbackStatusRequest {
             id: item.id,
             status: FeedbackStatus::Verified,
@@ -233,9 +260,8 @@ fn service_status_changes_act_for_the_person_whatever_the_payload_says() {
 fn outside_agents_note_and_resolve_as_agents_but_never_verify() {
     let (_dir, mut plugin) = plugin();
     let item = record_sensitive(&mut plugin);
-    let noted: FeedbackItem = service(
+    let noted: FeedbackItem = service::<client::AgentNoteEndpoint>(
         &mut plugin,
-        OP_AGENT_NOTE,
         &NoteFeedbackRequest {
             id: item.id,
             actor: Actor::User,
@@ -245,9 +271,8 @@ fn outside_agents_note_and_resolve_as_agents_but_never_verify() {
     )
     .unwrap();
     assert_eq!(noted.history.last().unwrap().by, Actor::Agent);
-    let person: FeedbackItem = service(
+    let person: FeedbackItem = service::<client::NoteEndpoint>(
         &mut plugin,
-        OP_NOTE,
         &NoteFeedbackRequest {
             id: item.id,
             actor: Actor::Agent,
@@ -268,7 +293,7 @@ fn outside_agents_note_and_resolve_as_agents_but_never_verify() {
         session_id: Some("run-1".into()),
         commits: vec!["abc1234".into()],
     };
-    let resolved: FeedbackItem = service(&mut plugin, OP_RESOLVE, &resolve).unwrap();
+    let resolved: FeedbackItem = service::<client::ResolveEndpoint>(&mut plugin, &resolve).unwrap();
     assert_eq!(resolved.status, FeedbackStatus::AgentResolved);
     let change = resolved.status_change.unwrap();
     assert_eq!(
@@ -277,9 +302,8 @@ fn outside_agents_note_and_resolve_as_agents_but_never_verify() {
     );
 
     // Once the person verified it, an agent cannot change it.
-    let _: FeedbackItem = service(
+    let _: FeedbackItem = service::<client::SetStatusEndpoint>(
         &mut plugin,
-        OP_SET_STATUS,
         &SetFeedbackStatusRequest {
             id: item.id,
             status: FeedbackStatus::Verified,
@@ -291,14 +315,12 @@ fn outside_agents_note_and_resolve_as_agents_but_never_verify() {
     )
     .unwrap();
     assert_eq!(
-        service::<FeedbackItem>(&mut plugin, OP_RESOLVE, &resolve).unwrap_err(),
+        service::<client::ResolveEndpoint>(&mut plugin, &resolve).unwrap_err(),
         "forbidden"
     );
 
     let other = record_sensitive(&mut plugin);
-    let response = plugin.invoke_service(context_with_config(
-        FEEDBACK_SERVICE_INTERFACE_ID,
-        OP_RESOLVE,
+    let response = plugin.invoke_service(feedback_context::<client::ResolveEndpoint>(
         &ResolveFeedbackRequest {
             id: other.id,
             ..resolve
@@ -326,14 +348,12 @@ fn configuration_maps_applications_to_repositories() {
     let (_dir, mut plugin) = plugin();
     let config = json!({"repos": {"bmux": " ~/src/bmux ", "blank": ""}});
     let mut repository = |app: &str| -> AppRepository {
-        let response = plugin.invoke_service(context_with_config(
-            FEEDBACK_SERVICE_INTERFACE_ID,
-            OP_APP_REPOSITORY,
+        let response = plugin.invoke_service(feedback_context::<client::AppRepositoryEndpoint>(
             &AppRepositoryRequest { app: app.into() },
             config.clone(),
         ));
         assert!(response.error.is_none(), "{:?}", response.error);
-        serde_json::from_slice(&response.payload).unwrap()
+        answer::<client::AppRepositoryEndpoint>(&response)
     };
     assert_eq!(repository("bmux").path.as_deref(), Some("~/src/bmux"));
     assert_eq!(
@@ -346,19 +366,15 @@ fn configuration_maps_applications_to_repositories() {
 
 #[test]
 fn configuration_chooses_what_to_do_with_an_unwritable_intake_session() {
-    use bcode_feedback_models::{IncompatibleIntake, IntakePolicy, OP_INTAKE_POLICY};
+    use bcode_feedback_models::IncompatibleIntake;
     let (_dir, mut plugin) = plugin();
     let mut policy = |config: serde_json::Value| -> IncompatibleIntake {
-        let response = plugin.invoke_service(context_with_config(
-            FEEDBACK_SERVICE_INTERFACE_ID,
-            OP_INTAKE_POLICY,
+        let response = plugin.invoke_service(feedback_context::<client::IntakePolicyEndpoint>(
             &(),
             config,
         ));
         assert!(response.error.is_none(), "{:?}", response.error);
-        serde_json::from_slice::<IntakePolicy>(&response.payload)
-            .unwrap()
-            .incompatible_intake
+        answer::<client::IntakePolicyEndpoint>(&response).incompatible_intake
     };
     assert_eq!(policy(json!({})), IncompatibleIntake::NewSession);
     assert_eq!(
@@ -447,15 +463,13 @@ fn tools_record_and_search_facets_as_key_value_records() {
 #[test]
 fn recording_for_triage_saves_the_request_and_dispatch_operations_are_served() {
     use bcode_feedback_models::{
-        LeaseDueTriageRequest, OP_LEASE_DUE_TRIAGE, OP_RECORD_FOR_TRIAGE, OP_REQUEST_TRIAGE,
-        OP_TRIAGE_FAILED, RecordForTriageRequest, RequestTriageRequest, TriageDispatchState,
+        LeaseDueTriageRequest, RecordForTriageRequest, RequestTriageRequest, TriageDispatchState,
         TriageFailedRequest, TriageIntent, TriageLease,
     };
     let dir = tempfile::tempdir().unwrap();
     let mut plugin = FeedbackPlugin::with_state_dir(dir.path().to_owned());
-    let item: FeedbackItem = service(
+    let item: FeedbackItem = service::<client::RecordForTriageEndpoint>(
         &mut plugin,
-        OP_RECORD_FOR_TRIAGE,
         &RecordForTriageRequest {
             item: RecordFeedbackRequest {
                 app: "bmux".into(),
@@ -469,9 +483,8 @@ fn recording_for_triage_saves_the_request_and_dispatch_operations_are_served() {
     let state = |item: &FeedbackItem| item.triage_dispatch.as_ref().map(|dispatch| dispatch.state);
     assert_eq!(state(&item), Some(TriageDispatchState::Queued));
 
-    let leases: Vec<TriageLease> = service(
+    let leases: Vec<TriageLease> = service::<client::LeaseDueTriageEndpoint>(
         &mut plugin,
-        OP_LEASE_DUE_TRIAGE,
         &LeaseDueTriageRequest {
             holder: "test".into(),
             lease_ms: 60_000,
@@ -481,9 +494,8 @@ fn recording_for_triage_saves_the_request_and_dispatch_operations_are_served() {
     )
     .unwrap();
     assert_eq!(leases.len(), 1);
-    let blocked: FeedbackItem = service(
+    let blocked: FeedbackItem = service::<client::TriageFailedEndpoint>(
         &mut plugin,
-        OP_TRIAGE_FAILED,
         &TriageFailedRequest {
             id: item.id,
             holder: "test".into(),
@@ -494,17 +506,15 @@ fn recording_for_triage_saves_the_request_and_dispatch_operations_are_served() {
     )
     .unwrap();
     assert_eq!(state(&blocked), Some(TriageDispatchState::Blocked));
-    let again: FeedbackItem = service(
+    let again: FeedbackItem = service::<client::RequestTriageEndpoint>(
         &mut plugin,
-        OP_REQUEST_TRIAGE,
         &RequestTriageRequest { id: item.id },
     )
     .unwrap();
     assert_eq!(state(&again), Some(TriageDispatchState::Queued));
 
-    let invalid = service::<FeedbackItem>(
+    let invalid = service::<client::RecordForTriageEndpoint>(
         &mut plugin,
-        OP_RECORD_FOR_TRIAGE,
         &RecordForTriageRequest {
             item: RecordFeedbackRequest {
                 app: "bmux".into(),
@@ -522,14 +532,13 @@ fn recording_for_triage_saves_the_request_and_dispatch_operations_are_served() {
 #[test]
 fn people_edit_answer_and_detach_through_the_service_and_agents_note_and_attach_through_tools() {
     use bcode_feedback_models::{
-        DetachFeedbackRequest, EditFeedbackRequest, FeedbackChange, NoteFeedbackRequest, OP_DETACH,
-        OP_EDIT, OP_NOTE, OP_UPDATE, UpdateFeedbackRequest,
+        DetachFeedbackRequest, EditFeedbackRequest, FeedbackChange, NoteFeedbackRequest,
+        UpdateFeedbackRequest,
     };
     let (dir, mut plugin) = plugin();
     let item = record_sensitive(&mut plugin);
-    let edited: FeedbackItem = service(
+    let edited: FeedbackItem = service::<client::EditEndpoint>(
         &mut plugin,
-        OP_EDIT,
         &EditFeedbackRequest {
             id: item.id,
             text: "clearer wording".into(),
@@ -539,9 +548,8 @@ fn people_edit_answer_and_detach_through_the_service_and_agents_note_and_attach_
     .unwrap();
     assert_eq!(edited.text, "clearer wording");
     // Service callers act for the person, whatever the payload says.
-    let noted: FeedbackItem = service(
+    let noted: FeedbackItem = service::<client::NoteEndpoint>(
         &mut plugin,
-        OP_NOTE,
         &NoteFeedbackRequest {
             id: item.id,
             actor: Actor::Agent,
@@ -553,7 +561,7 @@ fn people_edit_answer_and_detach_through_the_service_and_agents_note_and_attach_
     assert_eq!(noted.history.last().unwrap().by, Actor::User);
     let mut update = UpdateFeedbackRequest::new(item.id);
     update.set.title = Some("Person's title".into());
-    let updated: FeedbackItem = service(&mut plugin, OP_UPDATE, &update).unwrap();
+    let updated: FeedbackItem = service::<client::UpdateEndpoint>(&mut plugin, &update).unwrap();
     assert_eq!(updated.headline(), "Person's title");
 
     let log = dir.path().join("server.log");
@@ -595,9 +603,8 @@ fn people_edit_answer_and_detach_through_the_service_and_agents_note_and_attach_
         FeedbackChange::Edited { previous, .. } if previous == &item.text
     )));
 
-    let detached: FeedbackItem = service(
+    let detached: FeedbackItem = service::<client::DetachEndpoint>(
         &mut plugin,
-        OP_DETACH,
         &DetachFeedbackRequest {
             id: item.id,
             ordinal: 1,
@@ -688,7 +695,8 @@ fn agent_reports_carry_the_calling_session_model_and_profile_and_return_at_once(
             .unwrap()
             .starts_with("received as r-1")
     );
-    let item: FeedbackItem = service(&mut plugin, OP_GET, &json!({"id": first["item"]})).unwrap();
+    let item: FeedbackItem =
+        service::<client::GetEndpoint>(&mut plugin, &json!({"id": first["item"]})).unwrap();
     let reporter = item.reporter.unwrap();
     assert_eq!(reporter.session_id.as_deref(), Some("s-1"));
     assert_eq!(
@@ -747,30 +755,22 @@ fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
             bcode_feedback_models::ReporterKind::Detector,
         ),
     };
-    let response = plugin.invoke_service(context_with_config(
-        FEEDBACK_SERVICE_INTERFACE_ID,
-        bcode_feedback_models::OP_REPORT,
+    let response = plugin.invoke_service(feedback_context::<client::ReportEndpoint>(
         &detector,
         json!({"detectors": "off"}),
     ));
     assert_eq!(response.error.unwrap().code, "forbidden");
 
-    let invalid = plugin.invoke_service(context_with_config(
-        FEEDBACK_SERVICE_INTERFACE_ID,
-        bcode_feedback_models::OP_STATS,
+    let invalid = plugin.invoke_service(feedback_context::<client::StatsEndpoint>(
         &(),
         json!({"attach_threshold": 0.2, "review_threshold": 0.5}),
     ));
     assert_eq!(invalid.error.unwrap().code, "invalid_config");
     let capped = json!({"max_new_per_session": 0});
-    let held = plugin.invoke_service(context_with_config(
-        FEEDBACK_SERVICE_INTERFACE_ID,
-        bcode_feedback_models::OP_REPORT,
-        &detector,
-        capped,
+    let held = plugin.invoke_service(feedback_context::<client::ReportEndpoint>(
+        &detector, capped,
     ));
-    let receipt: bcode_feedback_models::ReportReceipt =
-        serde_json::from_slice(&held.payload).unwrap();
+    let receipt = answer::<client::ReportEndpoint>(&held);
     // A detector report without a session is only held by the daily cap.
     assert_eq!(receipt.state, bcode_feedback_models::ReportState::Filed);
 }

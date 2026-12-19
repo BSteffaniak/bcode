@@ -2,7 +2,7 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! Portable feedback records and the `bcode.feedback/v1` service contract.
+//! Portable feedback records and the `feedback/v1` service contract.
 //!
 //! A feedback item is something a person said about an application, recorded with the
 //! application's own key/value facets. Items are triaged by an agent (title, category,
@@ -28,81 +28,34 @@ pub use history::{
 };
 pub use reports::*;
 
-/// Plugin service interface owning the feedback store.
-pub const FEEDBACK_SERVICE_INTERFACE_ID: &str = "bcode.feedback/v1";
+pub mod wire;
+
+/// The feedback contract generated from `bpdl/feedback.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/feedback.rs"));
+}
+
+/// Interface identity, operations and endpoints of `feedback/v1`, the feedback store's
+/// service. Its generated wire types mirror the domain types below, which convert at the
+/// boundary ([`wire`]).
+pub use bpdl::feedback as contract;
+
 /// Plugin that owns the feedback store.
 pub const FEEDBACK_PLUGIN_ID: &str = "bcode.feedback";
 /// Session origin application id of the feedback intake session.
 pub const FEEDBACK_INTAKE_APP_ID: &str = "bcode.feedback";
 
-/// Record one new item: [`RecordFeedbackRequest`] → [`FeedbackItem`].
-pub const OP_RECORD: &str = "record";
-/// Read one item: [`GetFeedbackRequest`] → [`FeedbackItem`].
-pub const OP_GET: &str = "get";
-/// List matching items newest first: [`FeedbackQuery`] → [`FeedbackPage`].
-pub const OP_LIST: &str = "list";
-/// Replace an item's triage: [`TriageFeedbackRequest`] → [`FeedbackItem`].
-pub const OP_TRIAGE: &str = "triage";
-/// Change an item's status: [`SetFeedbackStatusRequest`] → [`FeedbackItem`].
-pub const OP_SET_STATUS: &str = "set_status";
-/// Link two items: [`LinkFeedbackRequest`] → [`FeedbackItem`] (the source item).
-pub const OP_LINK: &str = "link";
-/// Read the intake session: no payload → [`IntakeSession`].
-pub const OP_INTAKE_SESSION: &str = "intake_session";
-/// Set the intake session if it still matches: [`ClaimIntakeSessionRequest`] → [`IntakeSession`].
-pub const OP_CLAIM_INTAKE_SESSION: &str = "claim_intake_session";
-/// Copy a file or directory into an item: [`AttachFeedbackRequest`] → [`FeedbackItem`].
-pub const OP_ATTACH: &str = "attach";
-/// Replace an item's text, keeping the previous wording: [`EditFeedbackRequest`].
-pub const OP_EDIT: &str = "edit";
-/// Add a note: [`NoteFeedbackRequest`].
-pub const OP_NOTE: &str = "note";
-/// Answer a triage question: [`AnswerFeedbackRequest`].
-pub const OP_ANSWER: &str = "answer";
-/// Set fields and facets as the person: [`UpdateFeedbackRequest`].
-pub const OP_UPDATE: &str = "update";
-/// Remove an attachment: [`DetachFeedbackRequest`].
-pub const OP_DETACH: &str = "detach";
-/// Record an item and its triage decision in one write: [`RecordForTriageRequest`] →
-/// [`FeedbackItem`].
-pub const OP_RECORD_FOR_TRIAGE: &str = "record_for_triage";
-/// Queue an untriaged item for triage, again or for the first time: [`RequestTriageRequest`] →
-/// [`FeedbackItem`].
-pub const OP_REQUEST_TRIAGE: &str = "request_triage";
-/// Take the dispatch lease of one queued item: [`LeaseTriageRequest`] →
-/// an optional [`TriageLease`].
-pub const OP_LEASE_TRIAGE: &str = "lease_triage";
-/// Take the dispatch leases of queued items that are due: [`LeaseDueTriageRequest`] →
-/// a list of [`TriageLease`].
-pub const OP_LEASE_DUE_TRIAGE: &str = "lease_due_triage";
-/// Record that a leased item's intake turn was admitted: [`TriageStartedRequest`] →
-/// [`FeedbackItem`].
-pub const OP_TRIAGE_STARTED: &str = "triage_started";
-/// Record that a leased item's dispatch failed: [`TriageFailedRequest`] → [`FeedbackItem`].
-pub const OP_TRIAGE_FAILED: &str = "triage_failed";
-/// Untriaged items whose intake turn was admitted: [`StartedTriageQuery`] →
-/// a list of [`StartedTriage`].
-pub const OP_STARTED_TRIAGES: &str = "started_triages";
-/// Record that an item's intake turn ended without triaging it: [`TriageTurnEndedRequest`] →
-/// [`FeedbackItem`].
-pub const OP_TRIAGE_TURN_ENDED: &str = "triage_turn_ended";
-/// Mark an item resolved by an agent: [`ResolveFeedbackRequest`] → [`FeedbackItem`].
-///
-/// For agents outside a Bcode session, such as another coding agent using the command line.
-/// Recorded as [`Actor::Agent`]; it never verifies or dismisses.
-pub const OP_RESOLVE: &str = "resolve";
-/// Add a note written by an agent: [`NoteFeedbackRequest`] → [`FeedbackItem`], recorded as
-/// [`Actor::Agent`] whatever the request's actor says.
-pub const OP_AGENT_NOTE: &str = "agent_note";
-/// The repository configured for an application, where agents work on its feedback:
-/// [`AppRepositoryRequest`] → [`AppRepository`].
-pub const OP_APP_REPOSITORY: &str = "app_repository";
-
 /// Plugin configuration table mapping application ids to repository directories, such as
 /// `[plugins.config."bcode.feedback".repos] bmux = "~/src/bmux"`.
 pub const REPOS_CONFIG_KEY: &str = "repos";
-/// Read what to do when this Bcode cannot write the intake session.
-pub const OP_INTAKE_POLICY: &str = "intake_policy";
 /// Plugin configuration key choosing [`IncompatibleIntake`], such as
 /// `[plugins.config."bcode.feedback"] incompatible_intake = "block"`.
 pub const INCOMPATIBLE_INTAKE_CONFIG_KEY: &str = "incompatible_intake";
@@ -1032,7 +985,7 @@ impl ClaimIntakeSessionRequest {
     }
 }
 
-/// Whether an item recorded with [`OP_RECORD_FOR_TRIAGE`] goes to the intake agent.
+/// Whether an item recorded with `record-for-triage` goes to the intake agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TriageIntent {

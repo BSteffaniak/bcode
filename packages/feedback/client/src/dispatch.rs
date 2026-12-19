@@ -11,11 +11,11 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bcode_client::BcodeClient;
+use bcode_feedback_models::contract::client as endpoints;
 use bcode_feedback_models::{
     FeedbackId, FeedbackItem, GetFeedbackRequest, IncompatibleIntake, IntakePolicy,
-    LeaseTriageRequest, OP_GET, OP_INTAKE_POLICY, OP_LEASE_TRIAGE, OP_RECORD_FOR_TRIAGE,
-    OP_REQUEST_TRIAGE, OP_TRIAGE_FAILED, OP_TRIAGE_STARTED, RecordForTriageRequest,
-    RequestTriageRequest, TriageFailedRequest, TriageLease, TriageStartedRequest, bounded_note,
+    LeaseTriageRequest, RecordForTriageRequest, RequestTriageRequest, TriageFailedRequest,
+    TriageLease, TriageStartedRequest, bounded_note,
 };
 use bcode_session_models::SessionId;
 
@@ -60,7 +60,7 @@ pub async fn record_for_triage(
     request
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
-    call(client, OP_RECORD_FOR_TRIAGE, request).await
+    call::<endpoints::RecordForTriageEndpoint>(client, request).await
 }
 
 /// Queue an untriaged item for triage, again or for the first time.
@@ -71,7 +71,7 @@ pub async fn request_triage(
     client: &BcodeClient,
     id: FeedbackId,
 ) -> Result<FeedbackItem, FeedbackClientError> {
-    call(client, OP_REQUEST_TRIAGE, &RequestTriageRequest { id }).await
+    call::<endpoints::RequestTriageEndpoint>(client, &RequestTriageRequest { id }).await
 }
 
 /// Deliver `id` to the intake session now, if it is queued and no other dispatcher holds it.
@@ -90,9 +90,8 @@ pub async fn deliver(
     holder: &str,
     claim: Option<ClaimIntake<'_>>,
 ) -> Result<Delivery, FeedbackClientError> {
-    let lease: Option<TriageLease> = call(
+    let lease: Option<TriageLease> = call::<endpoints::LeaseTriageEndpoint>(
         client,
-        OP_LEASE_TRIAGE,
         &LeaseTriageRequest {
             id,
             holder: holder.to_owned(),
@@ -103,7 +102,7 @@ pub async fn deliver(
     match lease {
         Some(lease) => deliver_leased(client, &lease, claim).await,
         None => Ok(Delivery {
-            item: call(client, OP_GET, &GetFeedbackRequest { id }).await?,
+            item: call::<endpoints::GetEndpoint>(client, &GetFeedbackRequest { id }).await?,
             intake: None,
             failure: None,
         }),
@@ -123,9 +122,8 @@ pub async fn deliver_leased(
 ) -> Result<Delivery, FeedbackClientError> {
     match attempt(client, lease, claim).await {
         Ok(receipt) => {
-            let item = call(
+            let item = call::<endpoints::TriageStartedEndpoint>(
                 client,
-                OP_TRIAGE_STARTED,
                 &TriageStartedRequest {
                     id: lease.item.id,
                     holder: lease.holder.clone(),
@@ -143,9 +141,8 @@ pub async fn deliver_leased(
         }
         Err(failure) => {
             let reason = bounded_note(&failure.reason);
-            let item = call(
+            let item = call::<endpoints::TriageFailedEndpoint>(
                 client,
-                OP_TRIAGE_FAILED,
                 &TriageFailedRequest {
                     id: lease.item.id,
                     holder: lease.holder.clone(),
@@ -200,7 +197,7 @@ async fn attempt(
         }
         Err(AttemptError::Unwritable { session_id, reason }) => (session_id, reason),
     };
-    let policy: IntakePolicy = call(client, OP_INTAKE_POLICY, &())
+    let policy: IntakePolicy = call::<endpoints::IntakePolicyEndpoint>(client, &())
         .await
         .unwrap_or_default();
     match policy.incompatible_intake {

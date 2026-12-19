@@ -37,44 +37,6 @@ pub const MAX_ADJUDICATION_BATCH: usize = 8;
 /// Maximum related items a new item may be linked to by one decision.
 pub const MAX_RELATED: usize = 8;
 
-/// Report a problem the agent itself ran into: [`ReportFeedbackRequest`] → [`ReportReceipt`].
-pub const OP_REPORT: &str = "report";
-/// List stored reports, newest first: [`ReportQuery`] → a list of [`StoredReport`].
-pub const OP_REPORTS: &str = "reports";
-/// Settle a report the intake agent adjudicated: [`AdjudicateReportRequest`] → [`ReportReceipt`].
-pub const OP_ADJUDICATE: &str = "adjudicate";
-/// Merge one item into another: [`MergeFeedbackRequest`] → [`FeedbackItem`] (the survivor).
-pub const OP_MERGE: &str = "merge";
-/// Undo a merge: [`UnmergeFeedbackRequest`] → [`FeedbackItem`] (the restored item).
-pub const OP_UNMERGE: &str = "unmerge";
-/// Detach an occurrence and send its report back to the intake agent:
-/// [`DetachOccurrenceRequest`] → [`FeedbackItem`].
-pub const OP_DETACH_OCCURRENCE: &str = "detach_occurrence";
-/// Clear a suspected regression, as the person: [`ClearRegressionRequest`] → [`FeedbackItem`].
-pub const OP_CLEAR_REGRESSION: &str = "clear_regression";
-/// Lease the next batch of reports for the intake agent: [`LeaseAdjudicationRequest`] → an
-/// optional [`AdjudicationBatch`].
-pub const OP_LEASE_ADJUDICATION: &str = "lease_adjudication";
-/// A leased batch's intake turn was admitted: [`AdjudicationStartedRequest`] → no payload.
-pub const OP_ADJUDICATION_STARTED: &str = "adjudication_started";
-/// A leased batch could not be delivered: [`AdjudicationFailedRequest`] → no payload.
-pub const OP_ADJUDICATION_FAILED: &str = "adjudication_failed";
-/// Batches whose intake turn was admitted and still has undecided reports:
-/// [`StartedTriageQuery`](crate::StartedTriageQuery) → a list of [`StartedAdjudication`].
-pub const OP_STARTED_ADJUDICATIONS: &str = "started_adjudications";
-/// A batch's intake turn ended: [`AdjudicationTurnEndedRequest`] → no payload.
-pub const OP_ADJUDICATION_TURN_ENDED: &str = "adjudication_turn_ended";
-/// Settled reports whose session has not been told yet: [`NoticeQuery`] → a list of
-/// [`ReportNotice`].
-pub const OP_PENDING_NOTICES: &str = "pending_notices";
-/// Mark notices shown: [`NoticesShownRequest`] → no payload.
-pub const OP_NOTICES_SHOWN: &str = "notices_shown";
-/// Counts of how reports were settled: no payload → [`FeedbackStats`].
-pub const OP_STATS: &str = "stats";
-/// Settle reports left received by an interruption, and held reports a cap may now let
-/// through: no payload → a list of [`ReportReceipt`].
-pub const OP_SETTLE_REPORTS: &str = "settle_reports";
-
 /// Plugin configuration key: `"off"` stops agents filing reports.
 pub const AGENT_REPORTS_CONFIG_KEY: &str = "agent_reports";
 /// Plugin configuration key: `"off"` stops detectors filing reports.

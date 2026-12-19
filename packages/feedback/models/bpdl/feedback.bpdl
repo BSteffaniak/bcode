@@ -1,0 +1,1265 @@
+/// Feedback: what a person said about an application, recorded with the
+/// application's own facets, triaged by an agent, linked, deduplicated from
+/// agent and detector reports, and resolved. An agent may resolve an item; only
+/// a person verifies it.
+plugin bcode.feedback version 1;
+
+capability FEEDBACK = bcode.feedback.store;
+
+/// The feedback store's service. The operations share one interface, so every
+/// one is a `command`. Requests are validated whole: out-of-bounds values are
+/// refused, never truncated.
+@capability(FEEDBACK)
+@interface-version(1)
+interface feedback {
+    /// Stable identity of a feedback item, written `fb-<n>`.
+    newtype feedback-id = u64;
+
+    /// Identity of one stored report.
+    newtype report-id = u64;
+
+    /// How reports were settled, and what deduplication cost.
+    record feedback-stats {
+        /// Reports received.
+        @default reports: u64,
+        /// Attached by the filter without a model.
+        @default filter_attached: u64,
+        /// Filed as new by the filter without a model.
+        @default filter_filed: u64,
+        /// Settled by the intake agent.
+        @default llm_decided: u64,
+        /// Of those, attached.
+        @default llm_attached: u64,
+        /// Settled directly by a person or an agent.
+        @default manual: u64,
+        /// Waiting for the intake agent.
+        @default pending: u64,
+        /// Held by a cap on new items.
+        @default held: u64,
+        /// Occurrences the filter attached, still or once.
+        @default automatic_attaches: u64,
+        /// Of those, later detached.
+        @default automatic_detached: u64,
+        /// Merges made.
+        @default merges: u64,
+        /// Of those, undone.
+        @default merges_undone: u64,
+        /// Intake turns spent deciding reports.
+        @default llm_turns: u64,
+        /// Tokens those turns used, where known.
+        @default llm_tokens: u64,
+        /// Filter decisions the intake agent spot-checked.
+        @default audits: u64,
+        /// Of those, where its verdict differed.
+        @default audit_disagreements: u64,
+    }
+
+    /// Notices that were shown, or that can never be shown.
+    record notices-shown-request {
+        /// The reports.
+        reports: list<report-id>,
+    }
+
+    /// One line telling a session what became of its report.
+    record report-notice {
+        /// The report.
+        report: report-id,
+        /// The session that filed it.
+        session_id: string,
+        /// The line, such as `Filed fb-31: page tools missing` or `+1 on fb-31: …`.
+        text: string,
+    }
+
+    /// Ask for settled reports whose session has not been told.
+    record notice-query {
+        /// Most notices, at most [`crate::MAX_DISPATCH_BATCH`].
+        limit: u64,
+    }
+
+    /// A batch's intake turn ended.
+    record adjudication-turn-ended-request {
+        /// The batch.
+        key: string,
+        /// The turn that ended.
+        turn_id: string,
+        /// How it ended.
+        ending: intake-turn-ending,
+        /// Tokens the turn used, when known.
+        tokens: u64?,
+    }
+
+    /// How an intake turn that did not triage its item ended.
+    enum intake-turn-ending {
+        /// The model or its provider failed; deliver a new generation after a growing delay, up
+        /// to [`MAX_FAILED_TRIAGE_TURNS`] turns.
+        failed,
+        /// The turn finished without triaging; deliver a new generation, up to
+        /// [`MAX_TRIAGE_GENERATIONS`] turns.
+        untriaged,
+        /// A person cancelled it; delivery is blocked until they ask again.
+        cancelled,
+    }
+
+    /// An admitted intake turn with reports it has not decided yet.
+    record started-adjudication {
+        /// The batch.
+        key: string,
+        /// The intake session.
+        session_id: string,
+        /// The admitted turn.
+        turn_id: string,
+    }
+
+    /// A leased batch could not be delivered.
+    record adjudication-failed-request {
+        /// The batch.
+        key: string,
+        /// The lease holder.
+        holder: string,
+        /// What went wrong.
+        reason: string,
+        /// Retry after a delay; otherwise its reports are filed as new items.
+        retry: bool,
+    }
+
+    /// A leased batch's intake turn was admitted.
+    record adjudication-started-request {
+        /// The batch.
+        key: string,
+        /// The lease holder.
+        holder: string,
+        /// The intake session.
+        session_id: string,
+        /// The admitted turn.
+        turn_id: string,
+    }
+
+    /// Reports leased together for one intake turn.
+    record adjudication-batch {
+        /// Batch identity; the intake turn's idempotency key derives from it.
+        key: string,
+        /// Delivery generation of the batch, from 1.
+        generation: u32,
+        /// The lease holder.
+        holder: string,
+        /// The reports and their candidates.
+        cases: list<adjudication-case>,
+    }
+
+    /// One report for the intake agent to decide.
+    record adjudication-case {
+        /// The report.
+        report: stored-report,
+        /// The shortlisted items, best first.
+        candidates: list<adjudication-candidate>,
+        /// A spot-check of a decision the filter already made; the decision stands unless the
+        /// intake agent's verdict differs.
+        @default audit: bool,
+    }
+
+    /// One candidate item shown to the intake agent beside a report.
+    record adjudication-candidate {
+        /// The item, redacted, with its history and latest occurrences.
+        item: feedback-item,
+        /// The filter's score against the report, in thousandths.
+        score_permille: u16,
+        /// The filter's signals.
+        @default signals: list<string>,
+    }
+
+    /// One recorded feedback item.
+    record feedback-item {
+        /// Stable identity.
+        id: feedback-id,
+        /// Application the feedback is about.
+        app: string,
+        /// What the person said, verbatim.
+        text: string,
+        /// Application-provided context.
+        @default facets: list<facet>,
+        /// When it was recorded, in Unix milliseconds.
+        created_at_ms: u64,
+        /// When it last changed, in Unix milliseconds.
+        updated_at_ms: u64,
+        /// Whether it has been triaged.
+        triage_state: triage-state,
+        /// Agent interpretation; empty until triaged.
+        triage: triage?,
+        /// Lifecycle state.
+        status: feedback-status,
+        /// Latest status change, absent while it has always been open.
+        status_change: status-change?,
+        /// Outgoing links.
+        @default links: list<feedback-link>,
+        /// Files and directories attached to the item, such as a recording clip.
+        @default attachments: list<feedback-attachment>,
+        /// Automatic triage: whether it was asked for and how far it got. Absent when the item
+        /// was recorded without a decision, such as by an agent or an older client.
+        triage_dispatch: triage-dispatch?,
+        /// Triage fields the person set. [`Self::triage`] already shows them; these say which
+        /// fields are the person's, which triage cannot change.
+        @default overrides: triage-overrides,
+        /// Answers to triage questions, oldest first.
+        @default answers: list<feedback-answer>,
+        /// Every change since it was recorded, oldest first. Filled when one item is read, empty
+        /// in lists.
+        @default history: list<feedback-event>,
+        /// Who filed it; absent for items a person recorded.
+        reporter: reporter?,
+        /// Canonical fingerprint of the problem, when known.
+        fingerprint: fingerprint?,
+        /// How often the problem was reported; absent until a report attaches or files it.
+        occurrence_summary: occurrence-summary?,
+        /// While [`FeedbackStatus::Merged`]: the item it was merged into.
+        merged_into: feedback-id?,
+        /// A person verified it fixed, and it was reported again since; awaiting their decision.
+        @default suspected_regression: bool,
+        /// Latest occurrences, newest first, at most [`MAX_ITEM_OCCURRENCES`]. Filled when one
+        /// item is read, empty in lists.
+        @default occurrences: list<occurrence>,
+    }
+
+    /// The latest status change, with who made it and why.
+    record status-change {
+        /// Who changed the status.
+        by: actor,
+        /// When, in Unix milliseconds.
+        at_ms: u64,
+        /// Explanation, such as how it was fixed.
+        note: string?,
+        /// Session that did the work.
+        session_id: string?,
+        /// Commits that fixed it.
+        @default commits: list<string>,
+    }
+
+    /// Who made a change.
+    enum actor {
+        /// The person giving feedback, through a CLI or application.
+        user,
+        /// A model, through feedback tools.
+        agent,
+    }
+
+    /// Triage fields a person set. Each set field wins over triage until the person clears it.
+    record triage-overrides {
+        /// Title.
+        @default title: string?,
+        /// Category.
+        @default category: string?,
+        /// Severity.
+        @default severity: severity?,
+        /// The whole tag set.
+        @default tags: list<string>?,
+    }
+
+    /// How much an item matters, as judged during triage.
+    enum severity {
+        /// Cosmetic or nice-to-have.
+        low,
+        /// Noticeable friction with a workaround.
+        medium,
+        /// Blocks a workflow or loses work.
+        high,
+        /// Data loss, security, or unusable application.
+        critical,
+    }
+
+    /// A file or directory copied into the feedback store.
+    record feedback-attachment {
+        /// Position on the item, from 1.
+        ordinal: u32,
+        /// Plain name, such as `recording.gif`.
+        name: string,
+        /// File or directory.
+        kind: attachment-kind,
+        /// Media type, such as `image/gif` or `application/x-bmux-recording`.
+        media_type: string,
+        /// Total bytes.
+        bytes: u64,
+        /// What it shows and why it was attached.
+        description: string?,
+        /// Withhold its location from models.
+        @default sensitive: bool,
+        /// Absolute path of the stored copy, or [`REDACTED_VALUE`] for models.
+        path: string,
+        /// When it was attached, in Unix milliseconds.
+        created_at_ms: u64,
+    }
+
+    /// Whether an attachment is one file or a directory tree.
+    enum attachment-kind {
+        /// A regular file.
+        file,
+        /// A directory of regular files, such as a recording in its native format.
+        directory,
+    }
+
+    /// A directed link to another item.
+    record feedback-link {
+        /// Relationship from this item to the target.
+        kind: link-kind,
+        /// The linked item.
+        target: feedback-id,
+    }
+
+    /// Relationship between two items.
+    enum link-kind {
+        /// Reports the same problem as the target.
+        duplicate,
+        /// Shares a cause, area or likely fix with the target.
+        related,
+        /// Is a consequence of the target.
+        caused_by,
+    }
+
+    /// A canonical fingerprint: a vocabulary kind and a normalized subject, written `kind:subject`.
+    newtype fingerprint = string;
+
+    /// The kind half of a canonical fingerprint `kind:subject`.
+    ///
+    /// The vocabulary is versioned by [`FINGERPRINT_VOCABULARY_VERSION`]; adding a kind raises it.
+    enum fingerprint-kind {
+        /// Instructions or docs mention a tool the agent was not offered, or the model called one.
+        tool_unavailable,
+        /// A tool failed in a way that looks like a bug in the application.
+        tool_error,
+        /// A tool rejected its arguments against its own schema.
+        schema_rejected,
+        /// A plugin failed to load.
+        plugin_load_failed,
+        /// Documentation or instructions disagree with how the application behaves.
+        docs_mismatch,
+        /// Output was cut short.
+        output_truncated,
+        /// Permission prompts or rules got in the way.
+        permission_friction,
+        /// Output was confusing or misleading.
+        confusing_output,
+        /// The agent had to repeat a workaround.
+        workaround,
+    }
+
+    /// Who filed something, and from where.
+    record reporter {
+        /// Person, agent or detector.
+        @default kind: reporter-kind,
+        /// Session it came from.
+        @default session_id: string?,
+        /// Model in use, such as `anthropic/claude-opus-5-5`.
+        @default model: string?,
+        /// Agent profile in use, such as `build`.
+        @default profile: string?,
+        /// Version of the reporting application.
+        @default app_version: string?,
+    }
+
+    enum reporter-kind {
+        /// A person, in their own words.
+        @default person,
+        /// An agent, about its own experience of the application.
+        agent,
+        /// The host, which noticed a failure without the model.
+        detector,
+    }
+
+    /// One session's experience of an item's problem.
+    record occurrence {
+        /// Stable identity.
+        id: u64,
+        /// The report it came from.
+        report: report-id?,
+        /// Who reported it.
+        reporter: reporter,
+        /// Application it happened in.
+        app: string,
+        /// When it first happened in this session, in Unix milliseconds.
+        at_ms: u64,
+        /// When it last happened in this session, in Unix milliseconds.
+        last_at_ms: u64,
+        /// Times it happened in this session, from 1.
+        repeat_count: u32,
+        /// Short context: the report's title.
+        context: string,
+        /// The report's evidence, if any.
+        evidence: string?,
+        /// How it was matched.
+        matcher: matcher,
+        /// Match score in thousandths; 1000 for exact matches.
+        score_permille: u16,
+        /// Why it matched, such as `fingerprint:tool_unavailable:page_create`.
+        @default signals: list<string>,
+        /// The item it was on before a merge moved it, if one did.
+        moved_from: feedback-id?,
+    }
+
+    /// How an occurrence was matched to its item.
+    enum matcher {
+        /// The report that created the item.
+        origin,
+        /// Equal canonical fingerprints.
+        fingerprint,
+        /// A fingerprint and entities learned from an earlier decision.
+        alias,
+        /// Deterministic similarity of entities, error template and text.
+        similarity,
+        /// The intake agent decided.
+        llm,
+        /// A person or an agent attached it directly.
+        manual,
+    }
+
+    /// Whether an agent has triaged an item yet.
+    enum triage-state {
+        /// Recorded but not yet triaged.
+        pending,
+        /// Title, category and the rest have been set.
+        triaged,
+    }
+
+    /// Automatic triage of one item: the durable request and its delivery progress.
+    ///
+    /// Delivery is at-least-once per generation and deduplicated by the intake session: every
+    /// attempt of a generation submits the same idempotent turn, so a retry after a lost
+    /// acknowledgement finds the turn already admitted instead of starting another. A new
+    /// generation, and so a new turn, begins only when a turn ended without triaging the item or a
+    /// person asked again.
+    record triage-dispatch {
+        /// Where delivery stands.
+        state: triage-dispatch-state,
+        /// Intake turn generation, from 1.
+        generation: u32,
+        /// Failed delivery attempts since the request or the last admitted turn.
+        attempts: u32,
+        /// When triage was requested, in Unix milliseconds.
+        requested_at_ms: u64,
+        /// When the delivery state last changed, in Unix milliseconds.
+        updated_at_ms: u64,
+        /// While queued: the earliest next attempt, in Unix milliseconds.
+        next_attempt_at_ms: u64?,
+        /// Why the last attempt failed, when it did.
+        last_error: string?,
+        /// While blocked: why delivery stopped.
+        blocked_reason: string?,
+        /// The intake session of the latest admitted turn.
+        session_id: string?,
+        /// The latest admitted intake turn.
+        turn_id: string?,
+    }
+
+    /// How far an item's automatic triage got.
+    enum triage-dispatch-state {
+        /// Waiting to be delivered to the intake agent, now or after a retry delay.
+        queued,
+        /// An intake turn was admitted and has not triaged the item yet.
+        started,
+        /// Delivery stopped; a person must ask again (`feedback triage <id>`).
+        blocked,
+        /// The person asked not to triage it.
+        skipped,
+        /// The item was triaged.
+        completed,
+    }
+
+    /// Lifecycle of an item.
+    ///
+    /// Compatibility: statuses added by newer builds read as [`Self::Unrecognized`]. Such items
+    /// stay listed and readable, keep their stored status, and cannot be changed by this build.
+    enum feedback-status {
+        /// Not yet resolved.
+        open,
+        /// An agent considers it resolved; a person has not verified that.
+        agent_resolved,
+        /// A person verified the resolution.
+        verified,
+        /// A person decided not to act on it.
+        dismissed,
+        /// Merged into another item ([`FeedbackItem::merged_into`]), which carries its occurrences
+        /// and notes. Hidden from lists unless asked for.
+        merged,
+        /// A status a newer build wrote. Never written by this build.
+        unrecognized,
+    }
+
+    /// An answer to one triage question.
+    record feedback-answer {
+        /// The question, as triage asked it.
+        question: string,
+        /// The answer.
+        answer: string,
+        /// When, in Unix milliseconds.
+        at_ms: u64,
+    }
+
+    /// Agent-assigned interpretation of an item.
+    record triage {
+        /// One-line title.
+        @default title: string,
+        /// Restated problem and expectation.
+        @default summary: string?,
+        /// Broad kind, such as `bug`, `ux` or `performance`.
+        @default category: string?,
+        /// How much it matters.
+        @default severity: severity?,
+        /// Free-form labels in `[a-z0-9._-]`.
+        @default tags: list<string>,
+        /// Questions only the person can answer.
+        @default open_questions: list<string>,
+    }
+
+    /// How often and how widely an item's problem happened.
+    record occurrence-summary {
+        /// Reports of it, counting repeats within a session.
+        @default count: u32,
+        /// Distinct sessions that reported it.
+        @default sessions: u32,
+        /// First report, in Unix milliseconds.
+        @default first_seen_ms: u64,
+        /// Latest report, in Unix milliseconds.
+        @default last_seen_ms: u64,
+    }
+
+    /// One change to an item, with who made it and when.
+    record feedback-event {
+        /// When, in Unix milliseconds.
+        at_ms: u64,
+        /// Who made it.
+        by: actor,
+        /// What changed.
+        change: feedback-change,
+    }
+
+    /// What one [`FeedbackEvent`] changed.
+    @tag("change")
+    variant feedback-change {
+        /// The text was replaced; `previous` is the wording before.
+        edited {
+            /// Text before the edit.
+            previous: string,
+            /// Text after the edit.
+            text: string,
+        },
+        /// A note was added.
+        note {
+            /// The note.
+            text: string,
+        },
+        /// A triage question was answered.
+        answered {
+            /// The question, as triage asked it.
+            question: string,
+            /// The answer.
+            answer: string,
+        },
+        /// A person set fields; later triage cannot change them.
+        fields_set {
+            /// The fields and their new values.
+            fields: triage-overrides,
+        },
+        /// A person handed fields back to triage.
+        fields_cleared {
+            /// The fields.
+            fields: list<triage-field>,
+        },
+        /// A facet was added or changed.
+        facet_set {
+            /// The facet as set.
+            facet: facet,
+        },
+        /// A facet was removed.
+        facet_removed {
+            /// Its key.
+            key: string,
+        },
+        /// A file or directory was attached.
+        attached {
+            /// Its position on the item.
+            ordinal: u32,
+            /// Its name.
+            name: string,
+        },
+        /// An attachment was removed and its stored copy deleted.
+        detached {
+            /// Its position on the item.
+            ordinal: u32,
+            /// Its name.
+            name: string,
+        },
+        /// The status changed.
+        status_changed {
+            /// Status before.
+            from: feedback-status,
+            /// Status after.
+            to: feedback-status,
+            /// Why.
+            note: string?,
+        },
+        /// The item was linked to another.
+        linked {
+            /// Relationship from this item.
+            kind: link-kind,
+            /// The other item.
+            target: feedback-id,
+        },
+        /// An agent recorded triage.
+        triaged {
+            /// The title triage gave it.
+            title: string,
+        },
+        /// Triage was asked for again.
+        retriage_requested {
+            /// Why.
+            reason: string,
+        },
+        /// The item was filed from a report.
+        filed {
+            /// The report.
+            report: report-id,
+            /// Who filed it.
+            reporter: reporter-kind,
+        },
+        /// The problem happened again: a report became an occurrence, or repeated one.
+        occurred {
+            /// The occurrence.
+            occurrence: u64,
+            /// The report.
+            report: report-id?,
+            /// How it matched.
+            matcher: matcher,
+            /// Match score in thousandths.
+            score_permille: u16,
+            /// Why it matched.
+            @default signals: list<string>,
+            /// A repeat within a session that already reported it.
+            @default repeat: bool,
+        },
+        /// An occurrence was detached and its report sent back to the intake agent.
+        occurrence_detached {
+            /// The occurrence.
+            occurrence: u64,
+            /// Its report.
+            report: report-id?,
+            /// Why.
+            reason: string?,
+        },
+        /// The intake agent decided what a report is.
+        decided {
+            /// The report.
+            report: report-id,
+            /// `attach`, `new` or `related`.
+            decision: string,
+            /// The agent's reasoning.
+            reasoning: string,
+        },
+        /// This item was merged into another.
+        merged_into {
+            /// The surviving item.
+            survivor: feedback-id,
+            /// The merge.
+            merge: u64,
+            /// Why.
+            reasoning: string,
+        },
+        /// Another item was merged into this one.
+        absorbed {
+            /// The merged item.
+            loser: feedback-id,
+            /// The merge.
+            merge: u64,
+            /// Occurrences that moved here.
+            occurrences: u32,
+            /// Notes that moved here.
+            notes: u32,
+        },
+        /// A merge was undone.
+        merge_undone {
+            /// The merge.
+            merge: u64,
+            /// The other item of the merge.
+            other: feedback-id,
+        },
+        /// The item was verified fixed, then reported again.
+        regression_suspected {
+            /// The report.
+            report: report-id?,
+        },
+        /// A person cleared a suspected regression.
+        regression_cleared,
+        /// A change a newer build recorded; shown as unknown and never written by this build.
+        unrecognized,
+    }
+
+    /// A triage field a person can set.
+    enum triage-field {
+        /// The one-line title.
+        title,
+        /// The broad kind.
+        category,
+        /// How much it matters.
+        severity,
+        /// The labels.
+        tags,
+    }
+
+    /// Application-provided key/value context, such as `bcode.model` or `bdata.connection`.
+    ///
+    /// Sensitive values are stored but replaced by [`REDACTED_VALUE`] wherever a model reads them.
+    record facet {
+        /// Namespaced key in `[a-z0-9._-]`, such as `bdata.connection`.
+        key: string,
+        /// Single-line display value.
+        value: string,
+        /// Withhold the value from models.
+        @default sensitive: bool,
+    }
+
+    /// A report as stored, with how it was settled.
+    record stored-report {
+        /// Identity.
+        id: report-id,
+        /// When it was received, in Unix milliseconds.
+        at_ms: u64,
+        /// What was reported.
+        report: agent-report,
+        /// Who reported it.
+        reporter: reporter,
+        /// The canonical fingerprint, when the report has one.
+        fingerprint: fingerprint?,
+        /// Where it stands.
+        state: report-state,
+        /// The item it was attached to or filed as.
+        item: feedback-id?,
+        /// What settled it.
+        decided_by: decided-by?,
+        /// Best score against existing items, in thousandths, when it was scored.
+        score_permille: u16?,
+        /// Why, such as the signals of the best match or the intake agent's reasoning.
+        @default signals: list<string>,
+        /// Why it is held, while it is.
+        held_reason: string?,
+    }
+
+    /// Where a report stands.
+    enum report-state {
+        /// Saved, not yet compared with existing items.
+        received,
+        /// Waiting for the intake agent to decide.
+        pending,
+        /// Recorded as an occurrence of an existing item.
+        attached,
+        /// Filed as a new item.
+        filed,
+        /// Would create a new item, but a cap on new items was reached; kept for later.
+        held,
+    }
+
+    /// What settled a report.
+    enum decided-by {
+        /// The deterministic filter, without a model.
+        filter,
+        /// The intake agent.
+        llm,
+        /// A person or an agent, directly.
+        manual,
+    }
+
+    /// What an agent or detector ran into, in its own structured words.
+    record agent-report {
+        /// Application it is about, such as `bcode` or `bmux`.
+        app: string,
+        /// One-line title.
+        title: string,
+        /// What happened.
+        what_happened: string,
+        /// What the agent expected instead.
+        expected: string?,
+        /// How it affected the task.
+        impact: string?,
+        /// Supporting evidence, such as an error message or a minimal snippet.
+        evidence: string?,
+        /// Area of the application, such as `tools` or `permissions`.
+        area: string?,
+        /// Free-form fingerprint hint, such as `tool_unavailable:page_create`; canonicalized on
+        /// receipt.
+        fingerprint: string?,
+    }
+
+    /// Lease the next batch of undecided reports.
+    record lease-adjudication-request {
+        /// Who is dispatching, unique per dispatcher.
+        holder: string,
+        /// How long the lease lasts, at most [`crate::MAX_LEASE_MS`].
+        lease_ms: u64,
+        /// Most reports, at most [`MAX_ADJUDICATION_BATCH`].
+        limit: u64,
+        /// Lease even before a retry delay passed, as a dispatcher that just started does.
+        @default ignore_retry_delay: bool,
+    }
+
+    /// Clear an item's suspected regression.
+    record clear-regression-request {
+        /// The item.
+        item: feedback-id,
+    }
+
+    /// Detach an occurrence: its report goes back to the intake agent, and the filter stops
+    /// matching that report's fingerprint and entities to the item.
+    record detach-occurrence-request {
+        /// The item.
+        item: feedback-id,
+        /// The occurrence.
+        occurrence: u64,
+        /// Why it is not this item's problem.
+        reason: string?,
+    }
+
+    /// Undo the merge that merged `item` away.
+    record unmerge-feedback-request {
+        /// The merged item to restore.
+        item: feedback-id,
+        /// Why.
+        reason: string?,
+    }
+
+    /// Merge `loser` into `survivor`: its occurrences and notes move, and it becomes
+    /// [`FeedbackStatus::Merged`](crate::FeedbackStatus::Merged), pointing at the survivor.
+    record merge-feedback-request {
+        /// The item that remains.
+        survivor: feedback-id,
+        /// The item merged away.
+        loser: feedback-id,
+        /// Why they are the same problem.
+        reasoning: string,
+    }
+
+    /// Filters for listing stored reports.
+    record report-query {
+        /// Any of these states; all when empty.
+        @default states: list<report-state>,
+        /// Reports from this session only.
+        session_id: string?,
+        /// Maximum reports returned.
+        limit: u64,
+    }
+
+    /// What filing a report did, at once.
+    record report-receipt {
+        /// The stored report.
+        report: report-id,
+        /// Where it stands.
+        state: report-state,
+        /// The item it was attached to or filed as.
+        item: feedback-id?,
+        /// One line for the reporter, such as `received as r-17; +1 on fb-31`.
+        message: string,
+    }
+
+    /// File a report. The report is saved before anything decides whether it is new.
+    record report-feedback-request {
+        /// The report.
+        report: agent-report,
+        /// Who filed it; an agent or a detector.
+        reporter: reporter,
+    }
+
+    /// The configured intake policy.
+    record intake-policy {
+        /// What to do when this Bcode cannot write the intake session.
+        @default incompatible_intake: incompatible-intake,
+    }
+
+    /// What a Bcode does when the intake session uses storage features it cannot write.
+    enum incompatible-intake {
+        /// Start a fresh intake session this Bcode can write and deliver there.
+        @default new_session,
+        /// Block the item with the reason; a Bcode that can write the session delivers it.
+        block,
+    }
+
+    /// The repository configured for an application.
+    record app-repository {
+        /// Directory as configured, absent when none is configured for the application. A
+        /// leading `~/` is left for the caller to expand.
+        @default path: string?,
+    }
+
+    /// Ask for the repository configured for an application.
+    record app-repository-request {
+        /// Application id, such as `bmux`.
+        app: string,
+    }
+
+    /// Mark an item resolved by an agent, for the person to verify.
+    record resolve-feedback-request {
+        /// The item.
+        id: feedback-id,
+        /// How it was resolved and how to verify it.
+        note: string,
+        /// Session that did the work.
+        session_id: string?,
+        /// Commits that fixed it.
+        @default commits: list<string>,
+    }
+
+    /// An item's admitted intake turn ended without triaging it.
+    record triage-turn-ended-request {
+        /// The item.
+        id: feedback-id,
+        /// The delivered generation.
+        generation: u32,
+        /// The turn that ended.
+        turn_id: string,
+        /// How it ended.
+        ending: intake-turn-ending,
+        /// The turn's outcome, for the person.
+        detail: string,
+    }
+
+    /// An admitted intake turn that has not triaged its item yet.
+    record started-triage {
+        /// The item.
+        id: feedback-id,
+        /// The delivered generation.
+        generation: u32,
+        /// The intake session.
+        session_id: string,
+        /// The admitted turn.
+        turn_id: string,
+    }
+
+    /// List untriaged items whose intake turn was admitted, oldest first.
+    record started-triage-query {
+        /// Most items, at most [`MAX_DISPATCH_BATCH`].
+        limit: u64,
+    }
+
+    /// The leased generation could not be delivered.
+    record triage-failed-request {
+        /// The item.
+        id: feedback-id,
+        /// The lease holder.
+        holder: string,
+        /// The leased generation.
+        generation: u32,
+        /// What went wrong.
+        reason: string,
+        /// Retry after a delay (a transient failure); otherwise delivery is blocked.
+        retry: bool,
+    }
+
+    /// The leased generation's intake turn was admitted.
+    record triage-started-request {
+        /// The item.
+        id: feedback-id,
+        /// The lease holder.
+        holder: string,
+        /// The leased generation.
+        generation: u32,
+        /// The intake session.
+        session_id: string,
+        /// The admitted turn.
+        turn_id: string,
+    }
+
+    /// A leased item to deliver to the intake agent.
+    record triage-lease {
+        /// The item, as stored.
+        item: feedback-item,
+        /// The generation to deliver; its intake turn uses [`TriageLease::idempotency_key`].
+        generation: u32,
+        /// The reporting application's instructions for the intake agent.
+        instructions: string?,
+        /// The lease holder.
+        holder: string,
+    }
+
+    /// Take the dispatch leases of queued items whose retry delay has passed, oldest first.
+    record lease-due-triage-request {
+        /// Who is dispatching, unique per dispatcher.
+        holder: string,
+        /// How long each lease lasts, at most [`MAX_LEASE_MS`].
+        lease_ms: u64,
+        /// Most items, at most [`MAX_DISPATCH_BATCH`].
+        limit: u64,
+        /// Lease queued items even before their retry delay passed, as a dispatcher that just
+        /// started does: the outage that delayed them may be over.
+        @default ignore_retry_delay: bool,
+    }
+
+    /// Take the dispatch lease of one queued item, whether or not its retry delay has passed.
+    record lease-triage-request {
+        /// The item.
+        id: feedback-id,
+        /// Who is dispatching, unique per dispatcher.
+        holder: string,
+        /// How long the lease lasts, at most [`MAX_LEASE_MS`].
+        lease_ms: u64,
+    }
+
+    /// Queue an untriaged item for triage. A blocked or skipped item is queued again; an item whose
+    /// turn was admitted gets a new generation, so a new turn.
+    record request-triage-request {
+        /// The item.
+        id: feedback-id,
+    }
+
+    /// Record an item together with its triage decision, in one write.
+    record record-for-triage-request {
+        /// The item.
+        item: record-feedback-request,
+        /// Whether it goes to the intake agent.
+        triage: triage-intent,
+    }
+
+    /// Whether an item recorded with [`OP_RECORD_FOR_TRIAGE`] goes to the intake agent.
+    @tag("kind")
+    variant triage-intent {
+        /// Queue the item for the intake agent; it is delivered until a turn triages it.
+        requested {
+            /// What the reporting application offers the intake agent, such as its own tools for
+            /// capturing context around the feedback.
+            instructions: string?,
+        },
+        /// Record only. Nothing sends the item to the intake agent unless a person asks.
+        skipped,
+    }
+
+    /// Record a new item.
+    record record-feedback-request {
+        /// Application the feedback is about.
+        app: string,
+        /// What the person said.
+        text: string,
+        /// Application-provided context.
+        @default facets: list<facet>,
+    }
+
+    /// Set the intake session when the current one still equals `expected`.
+    ///
+    /// Concurrent submitters each create a candidate session; exactly one claim wins and the
+    /// others adopt the winner from the response.
+    record claim-intake-session-request {
+        /// The intake session the caller observed, absent when there was none.
+        expected: string?,
+        /// The session to install.
+        session_id: string,
+    }
+
+    /// The single long-lived session that triages new feedback.
+    record intake-session {
+        /// Session id, absent until one has been claimed.
+        @default session_id: string?,
+    }
+
+    /// Remove an attachment and delete its stored copy.
+    record detach-feedback-request {
+        /// The item.
+        id: feedback-id,
+        /// The attachment's position on the item.
+        ordinal: u32,
+        /// Who removes it.
+        actor: actor,
+    }
+
+    /// Set fields and facets of an item, as the person.
+    record update-feedback-request {
+        /// The item.
+        id: feedback-id,
+        /// Fields to set; each then wins over triage.
+        @default set: triage-overrides,
+        /// Tags to add to the item's current tags; the resulting set wins over triage.
+        @default add_tags: list<string>,
+        /// Tags to remove from the item's current tags; the resulting set wins over triage.
+        @default remove_tags: list<string>,
+        /// Fields to hand back to triage.
+        @default clear: list<triage-field>,
+        /// Facets to add or replace.
+        @default set_facets: list<facet>,
+        /// Facet keys to remove.
+        @default remove_facets: list<string>,
+        /// Triage again after the change.
+        @default retriage: bool,
+    }
+
+    /// Answer one of the item's open triage questions.
+    record answer-feedback-request {
+        /// The item.
+        id: feedback-id,
+        /// Which unanswered question, from 1; `None` when the item has exactly one.
+        question: u32?,
+        /// The answer.
+        answer: string,
+        /// Triage again with the answer: `None` re-triages.
+        retriage: bool?,
+    }
+
+    /// Add a note to an item's history.
+    record note-feedback-request {
+        /// The item.
+        id: feedback-id,
+        /// Who writes it.
+        actor: actor,
+        /// The note.
+        text: string,
+        /// Triage again with the note.
+        @default retriage: bool,
+    }
+
+    /// Replace an item's text, keeping the previous wording in its history.
+    record edit-feedback-request {
+        /// The item.
+        id: feedback-id,
+        /// The new text.
+        text: string,
+        /// Triage again: `None` re-triages an item that was triaged or is being triaged.
+        retriage: bool?,
+    }
+
+    /// Copy a file or directory into an item.
+    record attach-feedback-request {
+        /// Item to attach to.
+        id: feedback-id,
+        /// Absolute path of the file or directory to copy. Symbolic links are refused.
+        source: string,
+        /// Plain name for the stored copy.
+        name: string,
+        /// Media type, such as `text/plain`.
+        media_type: string,
+        /// What it shows and why it was attached.
+        description: string?,
+        /// Withhold its location from models.
+        @default sensitive: bool,
+    }
+
+    /// Link one item to another.
+    record link-feedback-request {
+        /// Source item.
+        from: feedback-id,
+        /// Target item.
+        to: feedback-id,
+        /// Relationship from source to target.
+        kind: link-kind,
+    }
+
+    /// Change an item's status.
+    record set-feedback-status-request {
+        /// Item to change.
+        id: feedback-id,
+        /// New status.
+        status: feedback-status,
+        /// Who is changing it.
+        actor: actor,
+        /// Explanation, such as how it was fixed.
+        note: string?,
+        /// Session that did the work.
+        session_id: string?,
+        /// Commits that fixed it.
+        @default commits: list<string>,
+    }
+
+    /// Replace an item's triage.
+    record triage-feedback-request {
+        /// Item to triage.
+        id: feedback-id,
+        /// New triage.
+        triage: triage,
+    }
+
+    /// One page of matching items, newest first.
+    record feedback-page {
+        /// Matching items.
+        @default items: list<feedback-item>,
+        /// Pass as [`FeedbackQuery::before`] to continue; absent when nothing older exists.
+        @default next_before: feedback-id?,
+        /// For orders other than newest: pass as [`FeedbackQuery::offset`] to continue.
+        @default next_offset: u64?,
+    }
+
+    /// Filters for listing items. Every filter that is set must match.
+    record feedback-query {
+        /// Exact application id.
+        app: string?,
+        /// Any of these statuses; all statuses when empty.
+        @default statuses: list<feedback-status>,
+        /// Triage state.
+        triage_state: triage-state?,
+        /// Exact category.
+        category: string?,
+        /// Every one of these tags.
+        @default tags: list<string>,
+        /// Every one of these exact facet key/value pairs.
+        @default facets: list<tuple<string, string>>,
+        /// Case-insensitive substring of the text, title or summary.
+        text: string?,
+        /// Continue after this id (exclusive), from a previous page's `next_before`.
+        before: feedback-id?,
+        /// Maximum items returned.
+        limit: u64,
+        /// Who filed the items.
+        reporter: reporter-kind?,
+        /// Order of the page.
+        @default order: list-order,
+        /// For orders other than newest: skip this many matches, from a previous page's
+        /// `next_offset`.
+        offset: u64?,
+    }
+
+    /// Order of a listed page.
+    enum list-order {
+        /// Newest first.
+        @default newest,
+        /// Most reported first.
+        occurrences,
+        /// Most recently reported first.
+        last_seen,
+    }
+
+    /// Read one item.
+    record get-feedback-request {
+        /// Item to read.
+        id: feedback-id,
+    }
+
+
+    command record-feedback(request: record-feedback-request) -> feedback-item;
+    command get(request: get-feedback-request) -> feedback-item;
+    command list-feedback(request: feedback-query) -> feedback-page;
+    command triage(request: triage-feedback-request) -> feedback-item;
+    command set-status(request: set-feedback-status-request) -> feedback-item;
+    command link(request: link-feedback-request) -> feedback-item;
+    command attach(request: attach-feedback-request) -> feedback-item;
+    command edit(request: edit-feedback-request) -> feedback-item;
+    command note(request: note-feedback-request) -> feedback-item;
+    command agent-note(request: note-feedback-request) -> feedback-item;
+    command answer(request: answer-feedback-request) -> feedback-item;
+    command update(request: update-feedback-request) -> feedback-item;
+    command detach(request: detach-feedback-request) -> feedback-item;
+    command intake-session() -> intake-session;
+    command claim-intake-session(request: claim-intake-session-request) -> intake-session;
+    command record-for-triage(request: record-for-triage-request) -> feedback-item;
+    command request-triage(request: request-triage-request) -> feedback-item;
+    command lease-triage(request: lease-triage-request) -> triage-lease?;
+    command lease-due-triage(request: lease-due-triage-request) -> list<triage-lease>;
+    command triage-started(request: triage-started-request) -> feedback-item;
+    command triage-failed(request: triage-failed-request) -> feedback-item;
+    command started-triages(request: started-triage-query) -> list<started-triage>;
+    command triage-turn-ended(request: triage-turn-ended-request) -> feedback-item;
+    command resolve(request: resolve-feedback-request) -> feedback-item;
+    command app-repository(request: app-repository-request) -> app-repository;
+    command intake-policy() -> intake-policy;
+    command report(request: report-feedback-request) -> report-receipt;
+    command reports(request: report-query) -> list<stored-report>;
+    command merge(request: merge-feedback-request) -> feedback-item;
+    command unmerge(request: unmerge-feedback-request) -> feedback-item;
+    command detach-occurrence(request: detach-occurrence-request) -> feedback-item;
+    command clear-regression(request: clear-regression-request) -> feedback-item;
+    command lease-adjudication(request: lease-adjudication-request) -> adjudication-batch?;
+    command adjudication-started(request: adjudication-started-request) -> unit;
+    command adjudication-failed(request: adjudication-failed-request) -> unit;
+    command started-adjudications(request: started-triage-query) -> list<started-adjudication>;
+    command adjudication-turn-ended(request: adjudication-turn-ended-request) -> unit;
+    command pending-notices(request: notice-query) -> list<report-notice>;
+    command notices-shown(request: notices-shown-request) -> unit;
+    command stats() -> feedback-stats;
+    command settle-reports() -> list<report-receipt>;
+}

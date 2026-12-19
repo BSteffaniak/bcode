@@ -12,10 +12,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use bcode_client::BcodeClient;
+use bcode_feedback_models::contract::client as endpoints;
 use bcode_feedback_models::{
     FeedbackId, FeedbackItem, GetFeedbackRequest, IntakeSession, LeaseTriageRequest,
-    OP_INTAKE_SESSION, OP_LEASE_TRIAGE, RecordFeedbackRequest, RecordForTriageRequest,
-    TriageDispatchState, TriageIntent, TriageLease, TriageState,
+    RecordFeedbackRequest, RecordForTriageRequest, TriageDispatchState, TriageIntent, TriageLease,
+    TriageState,
 };
 use bcode_session_bridge::models::{ToolDescriptor, ToolPolicy, VersionRange};
 use bcode_session_bridge::{BridgeClient, BridgeEvents, FeedbackSubmission};
@@ -158,9 +159,10 @@ async fn wait_until_triaged(client: &BcodeClient, ids: &[FeedbackId]) -> Vec<Fee
 }
 
 async fn intake_session(client: &BcodeClient) -> Option<SessionId> {
-    let session: IntakeSession = bcode_feedback_client::call(client, OP_INTAKE_SESSION, &())
-        .await
-        .expect("intake session");
+    let session: IntakeSession =
+        bcode_feedback_client::call::<endpoints::IntakeSessionEndpoint>(client, &())
+            .await
+            .expect("intake session");
     session.session_id.map(|id| id.parse().expect("session id"))
 }
 
@@ -369,9 +371,8 @@ async fn a_delivery_whose_acknowledgement_was_lost_does_not_start_a_second_turn(
 
     // A dispatcher delivers it, and its turn is admitted, but the dispatcher never learns:
     // it records nothing and its (short) lease runs out.
-    let lease: TriageLease = bcode_feedback_client::call::<Option<TriageLease>>(
+    let lease: TriageLease = bcode_feedback_client::call::<endpoints::LeaseTriageEndpoint>(
         client,
-        OP_LEASE_TRIAGE,
         &LeaseTriageRequest {
             id: item.id,
             holder: "lost".into(),
@@ -648,9 +649,8 @@ async fn started_turn_checks_are_non_owning_and_do_not_steal_intake_leases() {
     )
     .await
     .expect("record");
-    let lease: TriageLease = bcode_feedback_client::call::<Option<TriageLease>>(
+    let lease: TriageLease = bcode_feedback_client::call::<endpoints::LeaseTriageEndpoint>(
         &daemon.client,
-        OP_LEASE_TRIAGE,
         &LeaseTriageRequest {
             id: recorded.id,
             holder: "test".into(),
@@ -660,9 +660,8 @@ async fn started_turn_checks_are_non_owning_and_do_not_steal_intake_leases() {
     .await
     .expect("lease")
     .expect("item leased");
-    let _: FeedbackItem = bcode_feedback_client::call(
+    let _: FeedbackItem = bcode_feedback_client::call::<endpoints::TriageStartedEndpoint>(
         &daemon.client,
-        bcode_feedback_models::OP_TRIAGE_STARTED,
         &bcode_feedback_models::TriageStartedRequest {
             id: recorded.id,
             holder: lease.holder.clone(),
