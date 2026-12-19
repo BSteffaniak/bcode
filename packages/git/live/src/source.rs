@@ -221,10 +221,15 @@ fn forward(result: notify::Result<notify::Event>, sink: &EventSink, counters: &C
 }
 
 /// One native recursive watch per tree. Trees inside another watched tree share its watch.
+///
+/// Each tree's watch is a watcher of its own: a single watcher of several trees restarts its
+/// stream whenever a tree is added or removed (notify's `FSEvents` backend stops the stream and
+/// starts a new one from "now"), losing every event in the other trees meanwhile.
 pub struct RecursiveSource {
-    watcher: notify::RecommendedWatcher,
-    /// Locations asked for, and whether each holds its own native watch.
-    targets: BTreeMap<PathBuf, bool>,
+    sink: EventSink,
+    /// Locations asked for, each with its own native watcher unless another location's covers
+    /// it.
+    targets: BTreeMap<PathBuf, Option<notify::RecommendedWatcher>>,
     counters: Arc<Counters>,
 }
 
@@ -234,20 +239,27 @@ impl RecursiveSource {
     /// # Errors
     /// * [`SourceError`] when the operating system's watcher cannot start.
     pub fn new(sink: EventSink) -> Result<Self, SourceError> {
-        let counters = Arc::new(Counters::default());
-        let counting = counters.clone();
-        let watcher = notify::recommended_watcher(move |result| forward(result, &sink, &counting))?;
         Ok(Self {
-            watcher,
+            sink,
             targets: BTreeMap::new(),
-            counters,
+            counters: Arc::new(Counters::default()),
         })
     }
 
     fn covered(&self, path: &Path) -> bool {
-        self.targets
-            .iter()
-            .any(|(target, native)| *native && target != path && path.starts_with(target))
+        self.targets.iter().any(|(target, watcher)| {
+            watcher.is_some() && target != path && path.starts_with(target)
+        })
+    }
+
+    /// A native watcher of `path` and everything beneath it.
+    fn native(&self, path: &Path) -> Result<notify::RecommendedWatcher, SourceError> {
+        let sink = self.sink.clone();
+        let counting = self.counters.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |result| forward(result, &sink, &counting))?;
+        watcher.watch(path, RecursiveMode::Recursive)?;
+        Ok(watcher)
     }
 }
 
@@ -264,36 +276,35 @@ impl ChangeSource for RecursiveSource {
         if self.targets.contains_key(&target.path) {
             return Ok(());
         }
-        let native = !self.covered(&target.path);
-        if native {
-            self.watcher.watch(&target.path, RecursiveMode::Recursive)?;
-        }
-        self.targets.insert(target.path.clone(), native);
+        let watcher = if self.covered(&target.path) {
+            None
+        } else {
+            Some(self.native(&target.path)?)
+        };
+        self.targets.insert(target.path.clone(), watcher);
         Ok(())
     }
 
     fn unwatch(&mut self, path: &Path) {
-        if self.targets.remove(path) == Some(true) {
-            let _ = self.watcher.unwatch(path);
-            // Trees it covered need their own watch now.
-            let uncovered: Vec<PathBuf> = self
-                .targets
-                .iter()
-                .filter(|(target, native)| !**native && target.starts_with(path))
-                .map(|(target, _)| target.clone())
-                .collect();
-            for target in uncovered {
-                let native = !self.covered(&target);
-                if native
-                    && self
-                        .watcher
-                        .watch(&target, RecursiveMode::Recursive)
-                        .is_ok()
-                {
-                    self.targets.insert(target, true);
-                }
+        let Some(Some(removed)) = self.targets.remove(path) else {
+            return;
+        };
+        // Trees it covered need their own watch now, started before its watch stops so none
+        // of their changes falls between.
+        let uncovered: Vec<PathBuf> = self
+            .targets
+            .iter()
+            .filter(|(target, watcher)| watcher.is_none() && target.starts_with(path))
+            .map(|(target, _)| target.clone())
+            .collect();
+        for target in uncovered {
+            if !self.covered(&target)
+                && let Ok(watcher) = self.native(&target)
+            {
+                self.targets.insert(target, Some(watcher));
             }
         }
+        drop(removed);
     }
 }
 
