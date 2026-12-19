@@ -1479,6 +1479,41 @@ pub async fn record_consumption(
     }
 }
 
+/// Whether the runtime is starting `turn_id`: its submission is the activated oldest one and
+/// the runtime has active work, though the turn is not yet published as current.
+///
+/// Such a turn is live, not interrupted; its actor receives a cancellation once it runs.
+async fn starting_turn(
+    state: &Arc<ServerState>,
+    session_id: bcode_session_models::SessionId,
+    turn_id: &str,
+) -> bool {
+    let runtime = state
+        .session_runtimes
+        .lock()
+        .await
+        .get(&session_id)
+        .cloned();
+    let Some(runtime) = runtime else {
+        return false;
+    };
+    if !runtime.phase.lock().await.has_active_work() {
+        return false;
+    }
+    state
+        .sessions
+        .submission_queue_status(session_id)
+        .await
+        .ok()
+        .and_then(|status| status.oldest)
+        .is_some_and(|record| {
+            matches!(
+                record.status,
+                bcode_session_models::SubmissionStatus::Activated { .. }
+            ) && record.submission.target.turn_id().0 == turn_id
+        })
+}
+
 /// Request canonical turn cancellation through the queued command path.
 pub async fn cancel_turn(
     state: &Arc<ServerState>,
@@ -1516,12 +1551,13 @@ pub async fn cancel_turn(
             .get(&session_id)
             .cloned();
         if let Some(runtime) = runtime {
-            runtime
+            let current = runtime
                 .current_turn
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(|turn| turn.turn_id == turn_id)
+                .is_some_and(|turn| turn.turn_id == turn_id);
+            current || starting_turn(state, session_id, turn_id).await
         } else {
             false
         }
@@ -1531,14 +1567,19 @@ pub async fn cancel_turn(
     if !live_target && let Some(turn_id) = expected_turn_id.as_deref() {
         super::finish_recovered_interaction_cancellation(state, session_id, turn_id).await?;
     }
-    if !live_target
-        && let Some(turn_id) = expected_turn_id.as_deref()
-        && Box::pin(super::submission_recovery::end_interrupted_turn(
+    if !live_target && let Some(turn_id) = expected_turn_id.as_deref() {
+        match Box::pin(super::submission_recovery::end_interrupted_turn(
             state, session_id, turn_id,
         ))
-        .await?
-    {
-        return Ok(true);
+        .await
+        {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            // Recovery refuses a turn that holds execution ownership. One that began
+            // starting after the check above is live: its actor takes the cancellation.
+            Err(_) if starting_turn(state, session_id, turn_id).await => {}
+            Err(error) => return Err(error),
+        }
     }
     super::enqueue_targeted_cancel_turn_command(
         state,
