@@ -14,6 +14,540 @@ use crate::bpdl::blims as wire;
 
 pub use crate::bpdl::blims::CommandContext;
 
+impl From<AgentReport> for wire::AgentReport {
+    fn from(value: AgentReport) -> Self {
+        Self {
+            title: value.title,
+            agent_id: value.agent_id,
+            bullets: value.bullets,
+        }
+    }
+}
+
+impl From<wire::AgentReport> for AgentReport {
+    fn from(value: wire::AgentReport) -> Self {
+        Self {
+            title: value.title,
+            agent_id: value.agent_id,
+            bullets: value.bullets,
+        }
+    }
+}
+
+impl From<AgentReportRequest> for wire::AgentReportRequest {
+    fn from(value: AgentReportRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            agent_id: value.agent_id,
+        }
+    }
+}
+
+impl From<wire::AgentReportRequest> for AgentReportRequest {
+    fn from(value: wire::AgentReportRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            agent_id: value.agent_id,
+        }
+    }
+}
+
+impl From<DepartmentReport> for wire::DepartmentReport {
+    fn from(value: DepartmentReport) -> Self {
+        Self {
+            title: value.title,
+            department_id: value.department_id,
+            bullets: value.bullets,
+        }
+    }
+}
+
+impl From<wire::DepartmentReport> for DepartmentReport {
+    fn from(value: wire::DepartmentReport) -> Self {
+        Self {
+            title: value.title,
+            department_id: value.department_id,
+            bullets: value.bullets,
+        }
+    }
+}
+
+impl From<DepartmentReportRequest> for wire::DepartmentReportRequest {
+    fn from(value: DepartmentReportRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            department_id: value.department_id,
+        }
+    }
+}
+
+impl From<wire::DepartmentReportRequest> for DepartmentReportRequest {
+    fn from(value: wire::DepartmentReportRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            department_id: value.department_id,
+        }
+    }
+}
+
+impl From<MorningReport> for wire::MorningReport {
+    fn from(value: MorningReport) -> Self {
+        Self {
+            title: value.title,
+            bullets: value.bullets,
+        }
+    }
+}
+
+impl From<wire::MorningReport> for MorningReport {
+    fn from(value: wire::MorningReport) -> Self {
+        Self {
+            title: value.title,
+            bullets: value.bullets,
+        }
+    }
+}
+
+impl From<WorldTemplateSelectRequest> for wire::WorldTemplateSelectRequest {
+    fn from(value: WorldTemplateSelectRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            template_id: value.template_id,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<wire::WorldTemplateSelectRequest> for WorldTemplateSelectRequest {
+    fn from(value: wire::WorldTemplateSelectRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            template_id: value.template_id,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<WorldTemplateSummary> for wire::WorldTemplateSummary {
+    fn from(value: WorldTemplateSummary) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            description: value.description,
+            rooms: u64::try_from(value.rooms).unwrap_or(u64::MAX),
+            flavor: value.flavor,
+        }
+    }
+}
+
+impl From<wire::WorldTemplateSummary> for WorldTemplateSummary {
+    fn from(value: wire::WorldTemplateSummary) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            description: value.description,
+            rooms: usize::try_from(value.rooms).unwrap_or(usize::MAX),
+            flavor: value.flavor,
+        }
+    }
+}
+
+impl From<WorldTickRequest> for wire::WorldTickRequest {
+    fn from(value: WorldTickRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            tick_id: value.tick_id,
+            now_ms: value.now_ms,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<wire::WorldTickRequest> for WorldTickRequest {
+    fn from(value: wire::WorldTickRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            tick_id: value.tick_id,
+            now_ms: value.now_ms,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<AvailableInteractions> for wire::AvailableInteractions {
+    fn from(value: AvailableInteractions) -> Self {
+        Self {
+            room_id: value.room_id,
+            interactions: value.interactions.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<wire::AvailableInteractions> for AvailableInteractions {
+    fn from(value: wire::AvailableInteractions) -> Self {
+        Self {
+            room_id: value.room_id,
+            interactions: value.interactions.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<WorldInteraction> for wire::WorldInteraction {
+    fn from(value: WorldInteraction) -> Self {
+        Self {
+            id: value.id,
+            label: value.label,
+            command: value.command,
+            source: value.source,
+        }
+    }
+}
+
+impl From<wire::WorldInteraction> for WorldInteraction {
+    fn from(value: wire::WorldInteraction) -> Self {
+        Self {
+            id: value.id,
+            label: value.label,
+            command: value.command,
+            source: value.source,
+        }
+    }
+}
+
+impl From<WorldMovePlayerRequest> for wire::WorldMovePlayerRequest {
+    fn from(value: WorldMovePlayerRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            room_id: value.room_id,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<wire::WorldMovePlayerRequest> for WorldMovePlayerRequest {
+    fn from(value: wire::WorldMovePlayerRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            room_id: value.room_id,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<WorldSnapshot> for wire::WorldSnapshot {
+    fn from(value: WorldSnapshot) -> Self {
+        Self {
+            theme: value.theme,
+            template_id: value.template_id,
+            width: value.width,
+            height: value.height,
+            player_name: value.player_name,
+            rooms: value.rooms.into_iter().map(Into::into).collect(),
+            agents: value.agents.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<wire::WorldSnapshot> for WorldSnapshot {
+    fn from(value: wire::WorldSnapshot) -> Self {
+        Self {
+            theme: value.theme,
+            template_id: value.template_id,
+            width: value.width,
+            height: value.height,
+            player_name: value.player_name,
+            rooms: value.rooms.into_iter().map(Into::into).collect(),
+            agents: value.agents.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<AgentSnapshot> for wire::AgentSnapshot {
+    fn from(value: AgentSnapshot) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            role: value.role,
+            status: value.status,
+            room_id: value.room_id,
+        }
+    }
+}
+
+impl From<wire::AgentSnapshot> for AgentSnapshot {
+    fn from(value: wire::AgentSnapshot) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            role: value.role,
+            status: value.status,
+            room_id: value.room_id,
+        }
+    }
+}
+
+impl From<RoomSnapshot> for wire::RoomSnapshot {
+    fn from(value: RoomSnapshot) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            purpose: value.purpose,
+            room_kind: value.room_kind,
+            productivity_modifier: value.productivity_modifier,
+            x: value.x,
+            y: value.y,
+            symbol: value.symbol,
+            color: value.color,
+        }
+    }
+}
+
+impl From<wire::RoomSnapshot> for RoomSnapshot {
+    fn from(value: wire::RoomSnapshot) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            purpose: value.purpose,
+            room_kind: value.room_kind,
+            productivity_modifier: value.productivity_modifier,
+            x: value.x,
+            y: value.y,
+            symbol: value.symbol,
+            color: value.color,
+        }
+    }
+}
+
+impl From<ProposalRecordPatchRequest> for wire::ProposalRecordPatchRequest {
+    fn from(value: ProposalRecordPatchRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            proposal_id: value.proposal_id,
+            patch: value.patch,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<wire::ProposalRecordPatchRequest> for ProposalRecordPatchRequest {
+    fn from(value: wire::ProposalRecordPatchRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            proposal_id: value.proposal_id,
+            patch: value.patch,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<ProposalRequest> for wire::ProposalRequest {
+    fn from(value: ProposalRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            proposal_id: value.proposal_id,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<wire::ProposalRequest> for ProposalRequest {
+    fn from(value: wire::ProposalRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            proposal_id: value.proposal_id,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<WorkProposalSummary> for wire::WorkProposalSummary {
+    fn from(value: WorkProposalSummary) -> Self {
+        Self {
+            id: value.id,
+            task_id: value.task_id,
+            initiative_id: value.initiative_id,
+            agent_id: value.agent_id,
+            session_id: value.session_id,
+            worktree_path: value.worktree_path,
+            branch: value.branch,
+            status: value.status,
+            summary: value.summary,
+            validation_notes: value.validation_notes,
+        }
+    }
+}
+
+impl From<wire::WorkProposalSummary> for WorkProposalSummary {
+    fn from(value: wire::WorkProposalSummary) -> Self {
+        Self {
+            id: value.id,
+            task_id: value.task_id,
+            initiative_id: value.initiative_id,
+            agent_id: value.agent_id,
+            session_id: value.session_id,
+            worktree_path: value.worktree_path,
+            branch: value.branch,
+            status: value.status,
+            summary: value.summary,
+            validation_notes: value.validation_notes,
+        }
+    }
+}
+
+impl From<ProposalRegisterRequest> for wire::ProposalRegisterRequest {
+    fn from(value: ProposalRegisterRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            task_id: value.task_id,
+            session_id: value.session_id,
+            worktree_path: value.worktree_path.to_string_lossy().into_owned(),
+            branch: value.branch,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<wire::ProposalRegisterRequest> for ProposalRegisterRequest {
+    fn from(value: wire::ProposalRegisterRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            task_id: value.task_id,
+            session_id: value.session_id,
+            worktree_path: std::path::PathBuf::from(value.worktree_path),
+            branch: value.branch,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<ArtifactInspectRequest> for wire::ArtifactInspectRequest {
+    fn from(value: ArtifactInspectRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            artifact_id: value.artifact_id,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<wire::ArtifactInspectRequest> for ArtifactInspectRequest {
+    fn from(value: wire::ArtifactInspectRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            artifact_id: value.artifact_id,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<ArtifactDetail> for wire::ArtifactDetail {
+    fn from(value: ArtifactDetail) -> Self {
+        Self {
+            id: value.id,
+            initiative_id: value.initiative_id,
+            kind: value.kind,
+            title: value.title,
+            status: value.status,
+            payload_json: value.payload_json,
+        }
+    }
+}
+
+impl From<wire::ArtifactDetail> for ArtifactDetail {
+    fn from(value: wire::ArtifactDetail) -> Self {
+        Self {
+            id: value.id,
+            initiative_id: value.initiative_id,
+            kind: value.kind,
+            title: value.title,
+            status: value.status,
+            payload_json: value.payload_json,
+        }
+    }
+}
+
+impl From<ArtifactCreateRequest> for wire::ArtifactCreateRequest {
+    fn from(value: ArtifactCreateRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            initiative_id: value.initiative_id,
+            kind: value.kind,
+            title: value.title,
+            payload_json: value.payload_json,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<wire::ArtifactCreateRequest> for ArtifactCreateRequest {
+    fn from(value: wire::ArtifactCreateRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            initiative_id: value.initiative_id,
+            kind: value.kind,
+            title: value.title,
+            payload_json: value.payload_json,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+        }
+    }
+}
+
+impl From<ArtifactSummary> for wire::ArtifactSummary {
+    fn from(value: ArtifactSummary) -> Self {
+        Self {
+            id: value.id,
+            initiative_id: value.initiative_id,
+            kind: value.kind,
+            title: value.title,
+            status: value.status,
+        }
+    }
+}
+
+impl From<wire::ArtifactSummary> for ArtifactSummary {
+    fn from(value: wire::ArtifactSummary) -> Self {
+        Self {
+            id: value.id,
+            initiative_id: value.initiative_id,
+            kind: value.kind,
+            title: value.title,
+            status: value.status,
+        }
+    }
+}
+
 impl From<AgentStatsRecord> for wire::AgentStatsRecord {
     fn from(value: AgentStatsRecord) -> Self {
         Self {
@@ -738,30 +1272,6 @@ impl From<wire::AgentRequest> for AgentRequest {
     }
 }
 
-impl From<AgentSnapshot> for wire::AgentSnapshot {
-    fn from(value: AgentSnapshot) -> Self {
-        Self {
-            id: value.id,
-            name: value.name,
-            role: value.role,
-            status: value.status,
-            room_id: value.room_id,
-        }
-    }
-}
-
-impl From<wire::AgentSnapshot> for AgentSnapshot {
-    fn from(value: wire::AgentSnapshot) -> Self {
-        Self {
-            id: value.id,
-            name: value.name,
-            role: value.role,
-            status: value.status,
-            room_id: value.room_id,
-        }
-    }
-}
-
 impl From<CompanyStatus> for wire::CompanyStatus {
     fn from(value: CompanyStatus) -> Self {
         Self {
@@ -841,6 +1351,171 @@ impl From<wire::WorkspaceRequest> for WorkspaceRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_report_crosses_the_contract_unchanged() {
+        let value: AgentReport = serde_json::from_value(
+            serde_json::json!({"title": "sample", "agent_id": "sample", "bullets": ["sample"]}),
+        )
+        .unwrap();
+        let wire = wire::AgentReport::from(value.clone());
+        assert_eq!(AgentReport::from(wire), value);
+    }
+
+    #[test]
+    fn agent_report_request_crosses_the_contract_unchanged() {
+        let value: AgentReportRequest = serde_json::from_value(
+            serde_json::json!({"working_directory": "sample", "agent_id": "sample"}),
+        )
+        .unwrap();
+        let wire = wire::AgentReportRequest::from(value.clone());
+        assert_eq!(AgentReportRequest::from(wire), value);
+    }
+
+    #[test]
+    fn department_report_crosses_the_contract_unchanged() {
+        let value: DepartmentReport = serde_json::from_value(serde_json::json!({"title": "sample", "department_id": "sample", "bullets": ["sample"]})).unwrap();
+        let wire = wire::DepartmentReport::from(value.clone());
+        assert_eq!(DepartmentReport::from(wire), value);
+    }
+
+    #[test]
+    fn department_report_request_crosses_the_contract_unchanged() {
+        let value: DepartmentReportRequest = serde_json::from_value(
+            serde_json::json!({"working_directory": "sample", "department_id": "sample"}),
+        )
+        .unwrap();
+        let wire = wire::DepartmentReportRequest::from(value.clone());
+        assert_eq!(DepartmentReportRequest::from(wire), value);
+    }
+
+    #[test]
+    fn morning_report_crosses_the_contract_unchanged() {
+        let value: MorningReport =
+            serde_json::from_value(serde_json::json!({"title": "sample", "bullets": ["sample"]}))
+                .unwrap();
+        let wire = wire::MorningReport::from(value.clone());
+        assert_eq!(MorningReport::from(wire), value);
+    }
+
+    #[test]
+    fn world_template_select_request_crosses_the_contract_unchanged() {
+        let value: WorldTemplateSelectRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "template_id": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
+        let wire = wire::WorldTemplateSelectRequest::from(value.clone());
+        assert_eq!(WorldTemplateSelectRequest::from(wire), value);
+    }
+
+    #[test]
+    fn world_template_summary_crosses_the_contract_unchanged() {
+        let value: WorldTemplateSummary = serde_json::from_value(serde_json::json!({"id": "sample", "name": "sample", "description": "sample", "rooms": 7, "flavor": "sample"})).unwrap();
+        let wire = wire::WorldTemplateSummary::from(value.clone());
+        assert_eq!(WorldTemplateSummary::from(wire), value);
+    }
+
+    #[test]
+    fn world_tick_request_crosses_the_contract_unchanged() {
+        let value: WorldTickRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "tick_id": "sample", "now_ms": 7, "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
+        let wire = wire::WorldTickRequest::from(value.clone());
+        assert_eq!(WorldTickRequest::from(wire), value);
+    }
+
+    #[test]
+    fn available_interactions_crosses_the_contract_unchanged() {
+        let value: AvailableInteractions = serde_json::from_value(serde_json::json!({"room_id": "sample", "interactions": [{"id": "sample", "label": "sample", "command": "sample", "source": "sample"}]})).unwrap();
+        let wire = wire::AvailableInteractions::from(value.clone());
+        assert_eq!(AvailableInteractions::from(wire), value);
+    }
+
+    #[test]
+    fn world_interaction_crosses_the_contract_unchanged() {
+        let value: WorldInteraction = serde_json::from_value(serde_json::json!({"id": "sample", "label": "sample", "command": "sample", "source": "sample"})).unwrap();
+        let wire = wire::WorldInteraction::from(value.clone());
+        assert_eq!(WorldInteraction::from(wire), value);
+    }
+
+    #[test]
+    fn world_move_player_request_crosses_the_contract_unchanged() {
+        let value: WorldMovePlayerRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "room_id": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
+        let wire = wire::WorldMovePlayerRequest::from(value.clone());
+        assert_eq!(WorldMovePlayerRequest::from(wire), value);
+    }
+
+    #[test]
+    fn world_snapshot_crosses_the_contract_unchanged() {
+        let value: WorldSnapshot = serde_json::from_value(serde_json::json!({"theme": "sample", "template_id": "sample", "width": 7, "height": 7, "player_name": "sample", "rooms": [{"id": "sample", "name": "sample", "purpose": "sample", "room_kind": "sample", "productivity_modifier": 7, "x": 7, "y": 7, "symbol": "sample", "color": "sample"}], "agents": [{"id": "sample", "name": "sample", "role": "sample", "status": "sample", "room_id": "sample"}]})).unwrap();
+        let wire = wire::WorldSnapshot::from(value.clone());
+        assert_eq!(WorldSnapshot::from(wire), value);
+    }
+
+    #[test]
+    fn agent_snapshot_crosses_the_contract_unchanged() {
+        let value: AgentSnapshot = serde_json::from_value(serde_json::json!({"id": "sample", "name": "sample", "role": "sample", "status": "sample", "room_id": "sample"})).unwrap();
+        let wire = wire::AgentSnapshot::from(value.clone());
+        assert_eq!(AgentSnapshot::from(wire), value);
+    }
+
+    #[test]
+    fn room_snapshot_crosses_the_contract_unchanged() {
+        let value: RoomSnapshot = serde_json::from_value(serde_json::json!({"id": "sample", "name": "sample", "purpose": "sample", "room_kind": "sample", "productivity_modifier": 7, "x": 7, "y": 7, "symbol": "sample", "color": "sample"})).unwrap();
+        let wire = wire::RoomSnapshot::from(value.clone());
+        assert_eq!(RoomSnapshot::from(wire), value);
+    }
+
+    #[test]
+    fn proposal_record_patch_request_crosses_the_contract_unchanged() {
+        let value: ProposalRecordPatchRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "proposal_id": "sample", "patch": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
+        let wire = wire::ProposalRecordPatchRequest::from(value.clone());
+        assert_eq!(ProposalRecordPatchRequest::from(wire), value);
+    }
+
+    #[test]
+    fn proposal_request_crosses_the_contract_unchanged() {
+        let value: ProposalRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "proposal_id": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
+        let wire = wire::ProposalRequest::from(value.clone());
+        assert_eq!(ProposalRequest::from(wire), value);
+    }
+
+    #[test]
+    fn work_proposal_summary_crosses_the_contract_unchanged() {
+        let value: WorkProposalSummary = serde_json::from_value(serde_json::json!({"id": "sample", "task_id": "sample", "initiative_id": "sample", "agent_id": "sample", "session_id": "sample", "worktree_path": "sample", "branch": "sample", "status": "sample", "summary": "sample", "validation_notes": "sample"})).unwrap();
+        let wire = wire::WorkProposalSummary::from(value.clone());
+        assert_eq!(WorkProposalSummary::from(wire), value);
+    }
+
+    #[test]
+    fn proposal_register_request_crosses_the_contract_unchanged() {
+        let value: ProposalRegisterRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "task_id": "sample", "session_id": "sample", "worktree_path": "sample", "branch": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
+        let wire = wire::ProposalRegisterRequest::from(value.clone());
+        assert_eq!(ProposalRegisterRequest::from(wire), value);
+    }
+
+    #[test]
+    fn artifact_inspect_request_crosses_the_contract_unchanged() {
+        let value: ArtifactInspectRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "artifact_id": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
+        let wire = wire::ArtifactInspectRequest::from(value.clone());
+        assert_eq!(ArtifactInspectRequest::from(wire), value);
+    }
+
+    #[test]
+    fn artifact_detail_crosses_the_contract_unchanged() {
+        let value: ArtifactDetail = serde_json::from_value(serde_json::json!({"id": "sample", "initiative_id": "sample", "kind": "sample", "title": "sample", "status": "sample", "payload_json": "sample"})).unwrap();
+        let wire = wire::ArtifactDetail::from(value.clone());
+        assert_eq!(ArtifactDetail::from(wire), value);
+    }
+
+    #[test]
+    fn artifact_create_request_crosses_the_contract_unchanged() {
+        let value: ArtifactCreateRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "initiative_id": "sample", "kind": "sample", "title": "sample", "payload_json": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
+        let wire = wire::ArtifactCreateRequest::from(value.clone());
+        assert_eq!(ArtifactCreateRequest::from(wire), value);
+    }
+
+    #[test]
+    fn artifact_summary_crosses_the_contract_unchanged() {
+        let value: ArtifactSummary = serde_json::from_value(serde_json::json!({"id": "sample", "initiative_id": "sample", "kind": "sample", "title": "sample", "status": "sample"})).unwrap();
+        let wire = wire::ArtifactSummary::from(value.clone());
+        assert_eq!(ArtifactSummary::from(wire), value);
+    }
 
     #[test]
     fn agent_stats_record_crosses_the_contract_unchanged() {
@@ -1051,13 +1726,6 @@ mod tests {
         let value: AgentRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "agent_id": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
         let wire = wire::AgentRequest::from(value.clone());
         assert_eq!(AgentRequest::from(wire), value);
-    }
-
-    #[test]
-    fn agent_snapshot_crosses_the_contract_unchanged() {
-        let value: AgentSnapshot = serde_json::from_value(serde_json::json!({"id": "sample", "name": "sample", "role": "sample", "status": "sample", "room_id": "sample"})).unwrap();
-        let wire = wire::AgentSnapshot::from(value.clone());
-        assert_eq!(AgentSnapshot::from(wire), value);
     }
 
     #[test]

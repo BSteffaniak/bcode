@@ -24,6 +24,320 @@ interface blims {
         expected_latest_event_id: i64?,
     }
 
+    /// Focused agent report summary.
+    record agent-report {
+        /// Report title.
+        title: string,
+        /// Agent id.
+        agent_id: string,
+        /// Report bullet items.
+        bullets: list<string>,
+    }
+
+    /// Request for an agent report.
+    record agent-report-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Agent id.
+        agent_id: string,
+    }
+
+    /// Focused department report summary.
+    record department-report {
+        /// Report title.
+        title: string,
+        /// Department id.
+        department_id: string,
+        /// Report bullet items.
+        bullets: list<string>,
+    }
+
+    /// Request for a department report.
+    record department-report-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Department id.
+        department_id: string,
+    }
+
+    /// CEO morning report summary.
+    record morning-report {
+        /// Report title.
+        title: string,
+        /// Report bullet items.
+        bullets: list<string>,
+    }
+
+    /// Request to switch starter office template.
+    record world-template-select-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Starter template id.
+        template_id: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Starter office template summary.
+    record world-template-summary {
+        /// Stable template id.
+        id: string,
+        /// Template display name.
+        name: string,
+        /// Cozy theme summary.
+        description: string,
+        /// Room count.
+        rooms: u64,
+        /// Main productivity flavor.
+        flavor: string,
+    }
+
+    /// Request to advance lightweight world simulation.
+    record world-tick-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Caller tick id for deterministic event correlation.
+        tick_id: string?,
+        /// Optional wall-clock milliseconds supplied by the frontend.
+        now_ms: i64?,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Available interactions for the current player room.
+    record available-interactions {
+        /// Current room id.
+        room_id: string,
+        /// Available interactions.
+        interactions: list<world-interaction>,
+    }
+
+    /// World interaction available to the player.
+    record world-interaction {
+        /// Stable interaction id.
+        id: string,
+        /// Display label.
+        label: string,
+        /// Suggested CLI command.
+        command: string,
+        /// Interaction flavor source, such as agent, room, object, or theme.
+        source: string,
+    }
+
+    /// Request to move the CEO/player avatar.
+    record world-move-player-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Destination room id.
+        room_id: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Snapshot of the currently visible Blims world.
+    record world-snapshot {
+        /// Starter office theme name.
+        theme: string,
+        /// Starter office template id.
+        template_id: string,
+        /// Office map width in terminal cells.
+        width: i64,
+        /// Office map height in terminal cells.
+        height: i64,
+        /// Player avatar display name.
+        player_name: string,
+        /// Starter rooms currently available in the office.
+        rooms: list<room-snapshot>,
+        /// Starter agents currently visible in the office.
+        agents: list<agent-snapshot>,
+    }
+
+    /// Blims world room snapshot.
+    record room-snapshot {
+        /// Stable room identifier.
+        id: string,
+        /// Room display name.
+        name: string,
+        /// Room purpose or productivity modifier.
+        purpose: string,
+        /// Gameplay room kind, such as library/lab/studio/review.
+        room_kind: string,
+        /// Productivity modifier contributed by the room.
+        productivity_modifier: i64,
+        /// X coordinate in the office map.
+        x: i64,
+        /// Y coordinate in the office map.
+        y: i64,
+        /// Visual symbol for terminal frontends.
+        symbol: string,
+        /// Suggested terminal color name.
+        color: string,
+    }
+
+    /// Minimal visible agent state for the initial Blims office.
+    record agent-snapshot {
+        /// Stable agent identifier.
+        id: string,
+        /// Agent display name.
+        name: string,
+        /// Current loose role or job title.
+        role: string,
+        /// Short current status.
+        status: string,
+        /// Current world room identifier.
+        room_id: string,
+    }
+
+    /// Request to record a proposal patch artifact.
+    record proposal-record-patch-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Proposal id.
+        proposal_id: string,
+        /// Patch text.
+        patch: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Request to inspect or update a proposal.
+    record proposal-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Proposal id.
+        proposal_id: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Work proposal summary.
+    record work-proposal-summary {
+        /// Proposal id.
+        id: string,
+        /// Task id.
+        task_id: string,
+        /// Initiative id.
+        initiative_id: string,
+        /// Agent id.
+        agent_id: string,
+        /// Bcode session id.
+        session_id: string,
+        /// Worktree path.
+        worktree_path: string,
+        /// Branch name.
+        branch: string,
+        /// Proposal status.
+        status: string,
+        /// Proposal summary.
+        summary: string,
+        /// Validation notes.
+        validation_notes: string,
+    }
+
+    /// Request to register a task work proposal.
+    record proposal-register-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Task id.
+        task_id: string,
+        /// Session id.
+        session_id: string,
+        /// Worktree path.
+        worktree_path: string,
+        /// Branch name.
+        branch: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Request to inspect an artifact.
+    record artifact-inspect-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Artifact id.
+        artifact_id: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Persisted artifact detail.
+    record artifact-detail {
+        /// Artifact id.
+        id: string,
+        /// Parent initiative id.
+        initiative_id: string,
+        /// Artifact kind.
+        kind: string,
+        /// Artifact title.
+        title: string,
+        /// Artifact status.
+        status: string,
+        /// Artifact payload JSON.
+        payload_json: string,
+    }
+
+    /// Request to create a non-code Blims artifact.
+    record artifact-create-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Parent initiative id.
+        initiative_id: string,
+        /// Artifact kind.
+        kind: string,
+        /// Artifact title.
+        title: string,
+        /// Artifact payload JSON or text.
+        payload_json: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Persisted artifact summary.
+    record artifact-summary {
+        /// Artifact id.
+        id: string,
+        /// Parent initiative id.
+        initiative_id: string,
+        /// Artifact kind.
+        kind: string,
+        /// Artifact title.
+        title: string,
+        /// Artifact status.
+        status: string,
+    }
+
     record agent-stats-record {
         agent_id: string,
         traits: string,
@@ -433,20 +747,6 @@ interface blims {
         expected_latest_event_id: i64?,
     }
 
-    /// Minimal visible agent state for the initial Blims office.
-    record agent-snapshot {
-        /// Stable agent identifier.
-        id: string,
-        /// Agent display name.
-        name: string,
-        /// Current loose role or job title.
-        role: string,
-        /// Short current status.
-        status: string,
-        /// Current world room identifier.
-        room_id: string,
-    }
-
     /// Blims company status summary.
     record company-status {
         /// Current company lifecycle state.
@@ -557,4 +857,50 @@ interface blims {
     command task-work-prompt(request: task-inspect-request) -> task-work-prompt;
     /// `task.record_outcome`.
     command task-record-outcome(request: task-outcome-request, context: command-context?) -> agent-stats-record;
+    /// `artifact.list`.
+    command artifact-list(request: workspace-request) -> list<artifact-summary>;
+    /// `artifact.create`.
+    command artifact-create(request: artifact-create-request, context: command-context?) -> artifact-detail;
+    /// `artifact.inspect`.
+    command artifact-inspect(request: artifact-inspect-request) -> artifact-detail;
+    /// `artifact.approve`.
+    command artifact-approve(request: artifact-inspect-request, context: command-context?) -> artifact-detail;
+    /// `artifact.reject`.
+    command artifact-reject(request: artifact-inspect-request, context: command-context?) -> artifact-detail;
+    /// `artifact.defer`.
+    command artifact-defer(request: artifact-inspect-request, context: command-context?) -> artifact-detail;
+    /// `proposal.register`.
+    command proposal-register(request: proposal-register-request, context: command-context?) -> work-proposal-summary;
+    /// `proposal.list`.
+    command proposal-list(request: workspace-request) -> list<work-proposal-summary>;
+    /// `proposal.inspect`.
+    command proposal-inspect(request: proposal-request) -> work-proposal-summary;
+    /// `proposal.mark_ready`.
+    command proposal-mark-ready(request: proposal-request, context: command-context?) -> work-proposal-summary;
+    /// `proposal.approve`.
+    command proposal-approve(request: proposal-request, context: command-context?) -> work-proposal-summary;
+    /// `proposal.reject`.
+    command proposal-reject(request: proposal-request, context: command-context?) -> work-proposal-summary;
+    /// `proposal.defer`.
+    command proposal-defer(request: proposal-request, context: command-context?) -> work-proposal-summary;
+    /// `proposal.record_patch`.
+    command proposal-record-patch(request: proposal-record-patch-request, context: command-context?) -> artifact-detail;
+    /// `world.snapshot`.
+    command world-snapshot(request: workspace-request) -> world-snapshot;
+    /// `world.move_player`.
+    command world-move-player(request: world-move-player-request, context: command-context?) -> world-snapshot;
+    /// `world.available_interactions`.
+    command world-available-interactions(request: workspace-request) -> available-interactions;
+    /// `world.tick`.
+    command world-tick(request: world-tick-request, context: command-context?) -> world-snapshot;
+    /// `world.template_list`.
+    command world-template-list() -> list<world-template-summary>;
+    /// `world.select_template`.
+    command world-select-template(request: world-template-select-request, context: command-context?) -> world-snapshot;
+    /// `report.morning`.
+    command report-morning(request: workspace-request, context: command-context?) -> morning-report;
+    /// `report.department`.
+    command report-department(request: department-report-request) -> department-report;
+    /// `report.agent`.
+    command report-agent(request: agent-report-request) -> agent-report;
 }
