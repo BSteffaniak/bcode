@@ -1,6 +1,6 @@
 //! Run snapshots and run list entries, projected from the engine's records.
 
-use bcode_workflow::models::{RunRecord, TaskOutcome, TaskRecord, TaskState};
+use bcode_workflow::models::{RunRecord, Schema, TaskOutcome, TaskRecord, TaskState};
 use bcode_workflow::steps::{AGENT_KIND, WAIT_KIND};
 use bcode_workflow::{Engine, EngineError, RunInspection};
 use bcode_workflow_ui_models::{Gate, GateKind, RunSnapshot, RunSummary, TaskDetail};
@@ -56,7 +56,7 @@ fn gates(tasks: &[TaskRecord]) -> Vec<Gate> {
                 step_key: task.step_key.clone(),
                 key: key.clone(),
                 kind,
-                schema: schema.clone(),
+                schema: schema.clone().map(Schema),
                 prompt: prompt.clone(),
             });
         }

@@ -2,7 +2,7 @@ use serde_json::json;
 
 use crate::workflow::{
     Catalog, CatalogEntry, DiscoveryRoot, Format, PackageExport, Readiness, RootKind, RunId,
-    SignalKey, Step, StepKey, StepKind, TemplateSource, WaitStep, Workflow,
+    SignalKey, Step, StepKey, StepKind, TaskId, TemplateSource, WaitStep, Workflow,
 };
 use crate::{AbortTarget, CatalogSnapshot, FeedState, SignalTarget, TaskTarget, approval_value};
 
@@ -113,8 +113,8 @@ fn targets_and_feed_states_round_trip_through_json() {
     assert_eq!(serde_json::from_str::<SignalTarget>(&text).unwrap(), target);
 
     let abort = AbortTarget::Task {
-        run: RunId::from("r1"),
-        task: 4,
+        run: RunId::new("r1"),
+        task: TaskId(4),
     };
     let value = serde_json::to_value(&abort).unwrap();
     assert_eq!(value, json!({"type": "task", "run": "r1", "task": 4}));
@@ -212,7 +212,7 @@ fn a_followed_run_reports_steps_as_they_block_and_continue() {
     assert_eq!(
         changes,
         [BlockedChange::Blocked {
-            task: 2,
+            task: TaskId(2),
             step: "a".into(),
             wait: PersonWait::Permission,
             session: Some("s-a".into()),
@@ -228,11 +228,11 @@ fn a_followed_run_reports_steps_as_they_block_and_continue() {
         changes,
         [
             BlockedChange::Unblocked {
-                task: 2,
+                task: TaskId(2),
                 step: "a".into(),
             },
             BlockedChange::Blocked {
-                task: 3,
+                task: TaskId(3),
                 step: "b".into(),
                 wait: PersonWait::Input,
                 session: Some("s-b".into()),

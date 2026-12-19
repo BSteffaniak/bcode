@@ -162,7 +162,7 @@ async fn snapshot(
         .filter(|document| document.scope == DocumentScope::Run && !document.retired)
         .map(|document| {
             (
-                document.id,
+                document.id.into_inner(),
                 DocumentView {
                     revision: document.revision,
                     kind: document.kind,

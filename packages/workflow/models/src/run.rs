@@ -80,13 +80,13 @@ impl LeaseState {
     /// When the lease expires unless renewed.
     #[must_use]
     pub const fn expires_at(&self) -> Timestamp {
-        self.heartbeat_at.saturating_add(self.ttl_ms)
+        self.heartbeat_at.plus_millis(self.ttl_ms)
     }
 
     /// Whether another owner may acquire the run at `now`.
     #[must_use]
     pub const fn is_available(&self, now: Timestamp) -> bool {
-        self.released || self.expires_at() <= now
+        self.released || self.expires_at().0 <= now.0
     }
 
     /// The token a holder presents with its commits.

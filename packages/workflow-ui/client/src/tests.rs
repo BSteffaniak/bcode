@@ -46,7 +46,7 @@ impl WorkflowService for Flaky {
             run_id: RunId::from(format!("run-{call}")),
             definition: bcode_workflow_ui::models::DefinitionRef::new("d", "h"),
             status: RunStatus::Active,
-            created_at: 0,
+            created_at: Timestamp(0),
             ended_at: None,
             open_gates: 0,
             failed_tasks: 0,

@@ -160,7 +160,7 @@ impl Engine {
                 let idle = core
                     .clock
                     .now()
-                    .saturating_add((core.config.lease_ttl_ms / 3).max(1));
+                    .plus_millis((core.config.lease_ttl_ms / 3).max(1));
                 let wake_at = pass.next_wake.map_or(idle, |wake| wake.min(idle));
                 let notified = core.triggers.wake.notified();
                 tokio::select! {

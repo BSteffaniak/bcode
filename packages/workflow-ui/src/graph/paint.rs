@@ -191,7 +191,7 @@ impl PlaneItems for Scene<'_> {
 fn cluster_summary<'a>(model: &GraphModel, key: &StepKey, styles: &Styles) -> ClusterSummary<'a> {
     let name = model
         .node(key)
-        .map_or_else(|| key.clone(), |node| node.label.clone());
+        .map_or_else(|| key.to_string(), |node| node.label.clone());
     let Some(cluster) = model.cluster(key) else {
         return ClusterSummary::new(name, 0);
     };

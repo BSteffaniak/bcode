@@ -137,14 +137,21 @@ fn parse_input(input: Option<&str>) -> Result<Value> {
 
 /// Parse a task id written `t<N>` or `<N>`.
 fn parse_task(text: &str) -> Option<TaskId> {
-    text.strip_prefix('t').unwrap_or(text).parse().ok()
+    text.strip_prefix('t')
+        .unwrap_or(text)
+        .parse()
+        .ok()
+        .map(TaskId)
 }
 
 /// Parse a signal target: a task id `t<N>` or a step key.
 fn parse_target(text: &str) -> TaskTarget {
     text.strip_prefix('t')
         .and_then(|n| n.parse().ok())
-        .map_or_else(|| TaskTarget::Step(StepKey::from(text)), TaskTarget::Task)
+        .map_or_else(
+            || TaskTarget::Step(StepKey::new(text)),
+            |n| TaskTarget::Task(TaskId(n)),
+        )
 }
 
 fn write_json(

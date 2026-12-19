@@ -43,7 +43,7 @@ impl OwnedRun {
             run,
             next_task: AtomicU64::new(next_task),
             inbox_seq: AtomicU64::new(0),
-            renewed_at: AtomicU64::new(now),
+            renewed_at: AtomicU64::new(now.0),
             child_aborts: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
@@ -66,7 +66,7 @@ impl OwnedRun {
 
     /// Allocate a task identity. Identities are never reused; gaps are allowed.
     pub fn allocate(&self) -> TaskId {
-        self.next_task.fetch_add(1, Ordering::SeqCst)
+        TaskId(self.next_task.fetch_add(1, Ordering::SeqCst))
     }
 }
 

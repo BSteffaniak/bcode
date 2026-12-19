@@ -857,7 +857,8 @@ The daemon serves workflows as the plugin service `workflow/v1`, declared in BPD
 The records it carries are declared there too: the engine's data model (`workflow-model` in
 `packages/workflow/models/bpdl/workflow-contracts.bpdl`) and the UI's snapshots and control
 targets (`workflow-ui-model` in `packages/workflow-ui/models/bpdl/workflow-ui.bpdl`).
-Identities travel as their plain values, and a definition as its canonical JSON.
+Identities are distinct BPDL newtypes (`RunId`, `TaskId`, `StepKey`, `Timestamp`, ...) that
+travel as their plain values, and a definition travels as its canonical JSON.
 `bcode_workflow_ui_client` wraps the service as a typed `WorkflowClient` and as a `ServiceHost`
 that the workflow UI and command line run on. Live views are long polls: `watch-run` returns a
 run's new commits and its state after them, and `watch-runs` and `watch-catalog` return the run

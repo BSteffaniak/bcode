@@ -109,7 +109,7 @@ async fn timeouts_fail_parked_steps_after_aborting_owned_work(backend: Backend) 
         .run
         .id;
     let report = engine.run_until_idle().await.expect("park");
-    assert_eq!(report.next_wake, Some(START + 5_000));
+    assert_eq!(report.next_wake, Some(START.plus_millis(5_000)));
     clock.advance(4_999);
     engine.run_until_idle().await.expect("not yet");
     assert_eq!(
@@ -190,7 +190,7 @@ async fn driving_renews_leases_while_a_phase_runs() {
     let store = Store::new(Backend::Memory).await;
     let (clock, world) = setup();
     let engine = engine(&store, "a", &clock, &world);
-    let release_at = START.saturating_add(TTL * 5);
+    let release_at = START.plus_millis(TTL * 5);
     let workflow = Workflow::new(
         "long",
         vec![plugin("hang", "hang", json!({ "until": release_at }))],
@@ -218,7 +218,7 @@ async fn driving_renews_leases_while_a_phase_runs() {
         tokio::time::sleep(Duration::from_millis(5)).await;
         let lease = run_record(&engine, &run).await.lease.expect("lease");
         assert!(
-            clock.now().saturating_sub(lease.heartbeat_at) < TTL,
+            clock.now().since(lease.heartbeat_at) < TTL,
             "the lease stays fresh while the phase runs"
         );
         assert!(!rival.acquire(&run).await.expect("acquire"));

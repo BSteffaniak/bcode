@@ -405,7 +405,7 @@ impl WorkflowUi {
                 let title = format!("Answer {}", target.key);
                 self.modal = Some(Modal::Signal {
                     target,
-                    form: FormModel::from_schema(title, schema.as_ref()),
+                    form: FormModel::from_schema(title, schema.as_ref().map(|schema| &schema.0)),
                 });
                 self.focus = Pane::Inspector;
             }
@@ -483,9 +483,10 @@ impl WorkflowUi {
         let text = match self.area {
             Area::Discover => self.catalog.selected().map(|e| e.name.clone()),
             Area::Runs => self.runs.open.as_ref().map(|open| {
-                open.graph
-                    .selection()
-                    .map_or_else(|| open.run_id.clone(), |selection| selection.key().clone())
+                open.graph.selection().map_or_else(
+                    || open.run_id.to_string(),
+                    |selection| selection.key().to_string(),
+                )
             }),
             Area::Author => self.author.selected_step(),
         };
@@ -626,7 +627,13 @@ impl WorkflowUi {
     }
 
     /// The gate a run key acts on: the selected step's first, else the run's first.
-    fn gate_target(&self) -> Option<(SignalTarget, GateKind, Option<serde_json::Value>)> {
+    fn gate_target(
+        &self,
+    ) -> Option<(
+        SignalTarget,
+        GateKind,
+        Option<bcode_workflow_models::Schema>,
+    )> {
         let open = self.runs.open.as_ref()?;
         let snapshot = open.live.snapshot()?;
         let gate = match open.graph.selection() {

@@ -13,7 +13,9 @@ use bcode_workflow::catalog::{DiscoveryRequest, discover};
 use bcode_workflow::models::contract::{RuntimeDescription, runtime};
 
 const RUNTIME_INTERFACE_ID: &str = runtime::INTERFACE_ID_STR;
-use bcode_workflow::models::{DiscoveryRoot, Readiness, RootKind, Submission, TaskOutcome};
+use bcode_workflow::models::{
+    DiscoveryRoot, Readiness, RootKind, Submission, TaskOutcome, Timestamp,
+};
 use bcode_workflow::plugin::{
     ContributionOptions, PluginCall, PluginCallError, PluginServices, RUNTIME_DISABLED,
 };
@@ -214,7 +216,7 @@ async fn a_script_whose_runtime_plugin_is_disabled_says_so() {
     let greet = catalog.runnable("greet").expect("the Lua script runs");
 
     let engine = Engine::builder(Arc::new(MemoryStorage::new()), EngineConfig::new("t"))
-        .clock(Arc::new(ManualClock::new(1_000)))
+        .clock(Arc::new(ManualClock::new(Timestamp(1_000))))
         .registry(contributions.registry)
         .build();
     let run = engine

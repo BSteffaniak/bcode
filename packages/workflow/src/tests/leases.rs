@@ -42,13 +42,13 @@ async fn assert_fenced(reader: &dyn StorageReader, run: &RunId) {
                 if let Some((_, previous)) = &current {
                     assert!(epoch > previous, "epochs only grow");
                 }
-                current = Some((owner.clone(), *epoch));
+                current = Some((owner.to_string(), *epoch));
             }
         }
         if let CommitAuthor::Owner { owner, epoch } = &commit.author {
             assert_eq!(
                 current.as_ref(),
-                Some(&(owner.clone(), *epoch)),
+                Some(&(owner.to_string(), *epoch)),
                 "commit {} of {run} was written without the current lease",
                 commit.seq
             );

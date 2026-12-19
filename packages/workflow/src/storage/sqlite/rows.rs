@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use bcode_workflow_models::{
     Commit, DefinitionRef, DocumentId, DocumentRecord, IdempotencyKey, LeaseState, OutputRecord,
-    RunId, RunRecord, SignalKey, SignalRecord, TaskId, TaskRecord, Timestamp, TriggerCursor,
-    Workflow,
+    RunId, RunRecord, SignalKey, SignalRecord, StepKey, TaskId, TaskRecord, Timestamp,
+    TriggerCursor, Workflow,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -72,7 +72,7 @@ pub async fn select_task(
     db.select(TASKS)
         .columns(&["record_json"])
         .where_eq("run_id", run.as_str())
-        .where_eq("task_id", int(task)?)
+        .where_eq("task_id", int(task.0)?)
         .execute_first(db)
         .await?
         .map(|row| decode(&row, "record_json"))
@@ -88,7 +88,7 @@ pub async fn select_signal(
     db.select(SIGNALS)
         .columns(&["record_json"])
         .where_eq("run_id", run.as_str())
-        .where_eq("task_id", int(task)?)
+        .where_eq("task_id", int(task.0)?)
         .where_eq("signal", key.signal.as_str())
         .where_eq("signal_key", key.key.as_str())
         .execute_first(db)
@@ -160,7 +160,7 @@ impl Txn for SqliteTxn {
                 .value("depth", i64::from(run.depth))
                 .value("priority", i64::from(run.policy.priority))
                 .value("pool", optional_text(run.policy.pool.as_deref()))
-                .value("created_at", int(run.created_at)?)
+                .value("created_at", int(run.created_at.0)?)
                 .value("head_seq", int(run.head_seq)?)
                 .value("lease_owner", optional_text(lease_owner))
                 .value("lease_epoch", lease_epoch)
@@ -191,17 +191,20 @@ impl Txn for SqliteTxn {
         if created {
             db.insert(TASKS)
                 .value("run_id", task.run_id.as_str())
-                .value("task_id", int(task.id)?)
+                .value("task_id", int(task.id.0)?)
                 .value(
                     "owner_task_id",
                     task.owner
-                        .map(int)
+                        .map(|owner| int(owner.0))
                         .transpose()?
                         .map_or(DatabaseValue::Null, DatabaseValue::Int64),
                 )
                 .value("kind", task.kind.as_str())
                 .value("status", task.status().as_str())
-                .value("step_key", optional_text(task.step_key.as_deref()))
+                .value(
+                    "step_key",
+                    optional_text(task.step_key.as_ref().map(StepKey::as_str)),
+                )
                 .value("revision", int(task.revision)?)
                 .value("record_json", json)
                 .execute(db)
@@ -212,7 +215,7 @@ impl Txn for SqliteTxn {
                 .value("revision", int(task.revision)?)
                 .value("record_json", json)
                 .where_eq("run_id", task.run_id.as_str())
-                .where_eq("task_id", int(task.id)?)
+                .where_eq("task_id", int(task.id.0)?)
                 .execute(db)
                 .await?;
         }
@@ -234,7 +237,7 @@ impl Txn for SqliteTxn {
         if created {
             db.insert(SIGNALS)
                 .value("run_id", signal.run_id.as_str())
-                .value("task_id", int(signal.task_id)?)
+                .value("task_id", int(signal.task_id.0)?)
                 .value("signal", signal.key.signal.as_str())
                 .value("signal_key", signal.key.key.as_str())
                 .value("state", signal.state.as_str())
@@ -248,7 +251,7 @@ impl Txn for SqliteTxn {
                 .value("revision", int(signal.revision)?)
                 .value("record_json", json)
                 .where_eq("run_id", signal.run_id.as_str())
-                .where_eq("task_id", int(signal.task_id)?)
+                .where_eq("task_id", int(signal.task_id.0)?)
                 .where_eq("signal", signal.key.signal.as_str())
                 .where_eq("signal_key", signal.key.key.as_str())
                 .execute(db)
@@ -313,20 +316,20 @@ impl Txn for SqliteTxn {
             .value("partition_key", partition)
             .value("definition_hash", output.definition.hash.as_str())
             .value("run_id", output.run_id.as_str())
-            .value("task_id", int(output.task_id)?)
+            .value("task_id", int(output.task_id.0)?)
             .value("content_hash", output.content_hash.as_str())
-            .value("at", int(output.at)?)
+            .value("at", int(output.at.0)?)
             .value("record_json", encode(output)?)
             .execute(db)
             .await?;
         db.delete(RUN_OUTPUTS)
             .where_eq("run_id", output.run_id.as_str())
-            .where_eq("task_id", int(output.task_id)?)
+            .where_eq("task_id", int(output.task_id.0)?)
             .execute(db)
             .await?;
         db.insert(RUN_OUTPUTS)
             .value("run_id", output.run_id.as_str())
-            .value("task_id", int(output.task_id)?)
+            .value("task_id", int(output.task_id.0)?)
             .value("step_key", output.step_key.as_str())
             .value("record_json", encode(output)?)
             .execute(db)
@@ -339,7 +342,7 @@ impl Txn for SqliteTxn {
         db.insert(COMMITS)
             .value("run_id", commit.run_id.as_str())
             .value("seq", int(commit.seq)?)
-            .value("at", int(commit.at)?)
+            .value("at", int(commit.at.0)?)
             .value("commit_json", encode(commit)?)
             .execute(db)
             .await?;
@@ -370,7 +373,7 @@ impl Txn for SqliteTxn {
         db.insert(SUBMISSIONS)
             .value("idempotency_key", key.as_str())
             .value("run_id", run.as_str())
-            .value("created_at", int(at)?)
+            .value("created_at", int(at.0)?)
             .execute(db)
             .await?;
         Ok(())
@@ -409,7 +412,7 @@ impl Txn for SqliteTxn {
             .value("name", definition.name.as_str())
             .value("hash", definition.hash.as_str())
             .value("ordinal", int(ordinal + 1)?)
-            .value("pinned_at", int(at)?)
+            .value("pinned_at", int(at.0)?)
             .value("body_json", encode(workflow)?)
             .execute(db)
             .await?;

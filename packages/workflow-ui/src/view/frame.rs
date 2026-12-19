@@ -416,7 +416,7 @@ fn run_item(ui: &WorkflowUi, index: usize, run: &RunSummary, now: Timestamp) -> 
     }
     SelectableListItem::rich(index.to_string(), Line::from_spans(spans)).trailing(
         Line::from_spans(vec![Span::styled(
-            inspector::age(now.saturating_sub(run.created_at)),
+            inspector::age(now.since(run.created_at)),
             styles.muted(),
         )]),
         TrailingPlacement::new(TrailingAlign::Right),

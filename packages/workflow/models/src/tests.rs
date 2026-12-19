@@ -151,7 +151,7 @@ fn task_states_round_trip_with_status_tags() {
         },
         TaskState::Waiting {
             checkpoint: Value::Null,
-            on: vec![2, 3],
+            on: vec![TaskId(2), TaskId(3)],
             policy: JoinPolicy::Any,
         },
         TaskState::Sleeping {
@@ -182,7 +182,7 @@ fn commit_records_round_trip() {
     let commit = Commit {
         run_id: RunId::from("r1"),
         seq: 4,
-        at: 10,
+        at: Timestamp(10),
         author: CommitAuthor::Owner {
             owner: OwnerId::from("daemon-a"),
             epoch: 2,
@@ -199,7 +199,7 @@ fn commit_records_round_trip() {
                 ],
             }),
             CommitRecord::AbortRequested {
-                task: Some(3),
+                task: Some(TaskId(3)),
                 reason: Some("user".into()),
             },
             CommitRecord::RunStatus {
@@ -230,17 +230,17 @@ fn lease_availability_follows_release_and_expiry() {
     let lease = LeaseState {
         owner: OwnerId::from("a"),
         epoch: 1,
-        heartbeat_at: 100,
+        heartbeat_at: Timestamp(100),
         ttl_ms: 50,
         released: false,
     };
-    assert!(!lease.is_available(149));
-    assert!(lease.is_available(150));
+    assert!(!lease.is_available(Timestamp(149)));
+    assert!(lease.is_available(Timestamp(150)));
     let released = LeaseState {
         released: true,
         ..lease
     };
-    assert!(released.is_available(0));
+    assert!(released.is_available(Timestamp(0)));
 }
 
 #[test]
@@ -441,8 +441,8 @@ fn records_stored_before_the_generated_model_still_read() {
     let CommitRecord::Task(task) = &commit.records[0] else {
         panic!("a task record: {commit:?}");
     };
-    assert_eq!(task.id, 3);
-    assert_eq!(task.owner, Some(1));
+    assert_eq!(task.id, TaskId(3));
+    assert_eq!(task.owner, Some(TaskId(1)));
     assert!(task.upstream.is_empty() && task.memos.is_empty());
     assert!(!task.timed_out && !task.abort_requested && !task.aborting);
     assert_eq!(task.status(), TaskStatus::Waiting);
@@ -450,11 +450,47 @@ fn records_stored_before_the_generated_model_still_read() {
     assert_eq!(
         commit.records[1],
         CommitRecord::PlanEdited(PlanEdit {
-            target: Some(3),
+            target: Some(TaskId(3)),
             ops: vec![PlanOp::RemoveStep {
                 key: "lint".to_owned()
             }],
         })
     );
     assert_eq!(round_trip(&commit), commit);
+}
+
+#[test]
+fn identities_travel_as_their_plain_values() {
+    let output = OutputRecord {
+        definition: DefinitionRef::new("review", "abc"),
+        step_key: StepKey::new("plan"),
+        partition_key: Some(PartitionKey::new("p1")),
+        content_hash: "h".to_owned(),
+        code_version: None,
+        upstream: Vec::new(),
+        run_id: RunId::new("run-1"),
+        task_id: TaskId(7),
+        value: json!({ "ok": true }),
+        at: Timestamp(1_700_000_000_000),
+    };
+    let value = serde_json::to_value(&output).expect("value");
+    assert_eq!(value["step_key"], json!("plan"));
+    assert_eq!(value["partition_key"], json!("p1"));
+    assert_eq!(value["run_id"], json!("run-1"));
+    assert_eq!(value["task_id"], json!(7));
+    assert_eq!(value["at"], json!(1_700_000_000_000_u64));
+    assert_eq!(
+        serde_json::from_value::<OutputRecord>(value).expect("reads"),
+        output
+    );
+    assert_eq!(
+        serde_json::to_value(OwnerId::new("daemon-a")).expect("value"),
+        json!("daemon-a")
+    );
+    assert_eq!(
+        serde_json::to_value(DocumentId::new("note")).expect("value"),
+        json!("note")
+    );
+    assert_eq!(task_label(TaskId(3)), "t3");
+    assert_eq!(Timestamp(5).plus_millis(10).since(Timestamp(5)), 10);
 }

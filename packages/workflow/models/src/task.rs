@@ -205,7 +205,7 @@ impl TaskRecord {
     /// When the task's timeout passes: its first start plus its timeout.
     #[must_use]
     pub fn deadline(&self) -> Option<Timestamp> {
-        Some(self.started_at?.saturating_add(self.timeout_ms?))
+        Some(self.started_at?.plus_millis(self.timeout_ms?))
     }
 
     /// The outcome of a terminal record.

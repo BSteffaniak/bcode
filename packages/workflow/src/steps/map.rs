@@ -160,7 +160,7 @@ impl TaskKind for MapKind {
                 ],
             );
             let element = format!("{key}[{index}]");
-            match instantiate_body(runtime, &input.map.body, element, &scope).await? {
+            match instantiate_body(runtime, &input.map.body, element.into(), &scope).await? {
                 Some(spec) => launches.push(spec),
                 None => {
                     progress.skipped.insert(index);

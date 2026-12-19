@@ -122,7 +122,7 @@ fn checked_outcome(record: &TaskRecord, outcome: TaskOutcome) -> TaskOutcome {
     else {
         return outcome;
     };
-    match schema::check_value(schema, result) {
+    match schema::check_value(&schema.0, result) {
         Ok(()) => outcome,
         Err(violations) => TaskOutcome::Failed {
             error: TaskError::terminal(

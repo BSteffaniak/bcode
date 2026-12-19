@@ -101,7 +101,7 @@ pub async fn renew_leases(core: &Core) -> Result<(), EngineError> {
     let owned: Vec<Arc<OwnedRun>> = core.owned.lock().await.values().cloned().collect();
     let interval = core.config.lease_ttl_ms / 3;
     for run in owned {
-        if now.saturating_sub(run.renewed_at.load(Ordering::SeqCst)) < interval {
+        if now.since(Timestamp(run.renewed_at.load(Ordering::SeqCst))) < interval {
             continue;
         }
         match core
@@ -109,7 +109,7 @@ pub async fn renew_leases(core: &Core) -> Result<(), EngineError> {
             .renew_lease(&run.run.id, &run.lease, now)
             .await?
         {
-            LeaseOutcome::Held(_) => run.renewed_at.store(now, Ordering::SeqCst),
+            LeaseOutcome::Held(_) => run.renewed_at.store(now.0, Ordering::SeqCst),
             LeaseOutcome::Refused(_) => core.forget(&run.run.id).await,
         }
     }
@@ -189,7 +189,13 @@ pub async fn acquire(core: &Arc<Core>, run_id: &RunId) -> Result<bool, EngineErr
     let Some(snapshot) = core.storage.snapshot(run_id).await? else {
         return Ok(false);
     };
-    let next_task = snapshot.tasks.iter().map(|task| task.id).max().unwrap_or(0) + 1;
+    let next_task = snapshot
+        .tasks
+        .iter()
+        .map(|task| task.id.0)
+        .max()
+        .unwrap_or(0)
+        + 1;
     let owned = Arc::new(OwnedRun::new(
         lease.clone(),
         snapshot.run.clone(),

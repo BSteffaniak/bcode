@@ -18,7 +18,7 @@ const MINUTE: u64 = 60_000;
 const BINDING: &str = "nightly#cron";
 
 fn at(minutes: u64, seconds: u64) -> Timestamp {
-    MIDNIGHT + minutes * MINUTE + seconds * 1_000
+    Timestamp(MIDNIGHT + minutes * MINUTE + seconds * 1_000)
 }
 
 fn nightly(config: Value) -> Workflow {

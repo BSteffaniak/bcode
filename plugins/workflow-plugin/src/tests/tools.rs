@@ -315,7 +315,7 @@ schema = { type = "object", properties = { approved = { type = "boolean" } } }
         assert!(std::time::Instant::now() < deadline, "{delivered}");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let done = watch_until(&client(&host), &RunId::from(&run), |snapshot| {
+    let done = watch_until(&client(&host), &RunId::new(&run), |snapshot| {
         snapshot.summary.status.is_terminal()
     })
     .await;

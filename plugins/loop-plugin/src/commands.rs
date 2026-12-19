@@ -372,7 +372,7 @@ async fn act<A: PluginApplication>(
             }
             Ok(Reply {
                 text,
-                run: Some(started.run_id),
+                run: Some(started.run_id.to_string()),
             })
         }
         Action::Continue {
@@ -406,7 +406,7 @@ async fn act<A: PluginApplication>(
                             "Answered {template} run {run}; it plans again with your answer.",
                             run = run.run_id
                         ),
-                        run: Some(run.run_id.clone()),
+                        run: Some(run.run_id.to_string()),
                     })
                 }
                 _ => {
@@ -459,7 +459,7 @@ async fn continue_run<A: PluginApplication>(
              iterations.",
             new = started.run_id
         ),
-        run: Some(started.run_id),
+        run: Some(started.run_id.to_string()),
     })
 }
 

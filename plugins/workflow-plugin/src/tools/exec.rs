@@ -9,7 +9,7 @@ use bcode_workflow::catalog::RegisterError;
 use bcode_workflow::models::task_label;
 use bcode_workflow::models::{
     AgentContext, AgentResponse, AgentStep, Body, DefinitionRef, Expr, JoinPolicy, MapStep,
-    PlanEdit, PlanOp, RunId, RunRecord, Schema, SignalKey, Step, StepKind, Submission,
+    PlanEdit, PlanOp, RunId, RunRecord, Schema, SignalKey, Step, StepKey, StepKind, Submission,
     SubmissionTarget, TaskId, TaskOutcome, TaskRecord, Workflow,
 };
 use bcode_workflow::steps::AGENT_KIND;
@@ -174,7 +174,7 @@ struct Context<'a> {
 
 /// A task named as `t<N>`.
 fn task_id(text: &str) -> Option<TaskId> {
-    text.strip_prefix('t')?.parse().ok()
+    text.strip_prefix('t')?.parse().ok().map(TaskId)
 }
 
 /// What a task's outcome says, for a result: status and output or error.
@@ -940,7 +940,7 @@ impl Page<'_> {
 }
 
 fn step_of(task: &TaskRecord) -> Option<&str> {
-    task.step_key.as_deref()
+    task.step_key.as_ref().map(StepKey::as_str)
 }
 
 fn status_of(task: &TaskRecord) -> &'static str {

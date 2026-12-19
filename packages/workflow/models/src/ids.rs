@@ -1,15 +1,18 @@
 //! Identities and timestamps.
 //!
-//! Identities that cross the workflow service are their plain values (the BPDL `workflow-model`
-//! declares them so); the aliases name what a value identifies. [`DefinitionRef`] and
-//! [`SignalKey`] are generated from that declaration and gain their constructors and display
-//! here.
+//! Run, task, document, partition, owner and step identities and timestamps are distinct
+//! newtypes declared by the BPDL `workflow-model`, so a value of one kind can never be passed
+//! where another is expected; each serializes as its plain inner value. [`Timestamp`],
+//! [`DefinitionRef`] and [`SignalKey`] gain their arithmetic, constructors and display here.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::bpdl::workflow_model::{DefinitionRef, SignalKey};
+pub use crate::bpdl::workflow_model::{
+    DocumentId, OwnerId, PartitionKey, RunId, StepKey, TaskId, Timestamp,
+};
 
 macro_rules! string_id {
     ($(#[$meta:meta])* $name:ident) => {
@@ -58,41 +61,36 @@ macro_rules! string_id {
     };
 }
 
-/// One execution of one definition. Each run owns exactly one commit line and one lease.
-pub type RunId = String;
-
-/// A document address within a run.
-pub type DocumentId = String;
-
-/// A stable step path within a definition, such as `review/workers[3]`.
-///
-/// Distinct from [`TaskId`]: the step key names a place in the definition, and the same key
-/// identifies the step across runs.
-pub type StepKey = String;
-
-/// Partition of a step's data, reserved for partitioned (asset-style) pipelines.
-pub type PartitionKey = String;
-
-/// Identity of an engine instance that may hold run leases.
-pub type OwnerId = String;
-
 string_id!(
     /// Caller-chosen key that makes a submission idempotent.
     IdempotencyKey
 );
 
-/// A task identity, unique within its run and allocated in creation order. People read it as
-/// [`task_label`].
-pub type TaskId = u64;
-
 /// How a task identity reads: `t3`.
 #[must_use]
 pub fn task_label(task: TaskId) -> String {
-    format!("t{task}")
+    format!("t{}", task.0)
 }
 
-/// Wall-clock time in milliseconds since the Unix epoch.
-pub type Timestamp = u64;
+impl Timestamp {
+    /// Milliseconds since the Unix epoch.
+    #[must_use]
+    pub const fn millis(self) -> u64 {
+        self.0
+    }
+
+    /// This time plus `millis`, saturating at the maximum.
+    #[must_use]
+    pub const fn plus_millis(self, millis: u64) -> Self {
+        Self(self.0.saturating_add(millis))
+    }
+
+    /// Milliseconds from `earlier` to this time, or zero when `earlier` is later.
+    #[must_use]
+    pub const fn since(self, earlier: Self) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
+}
 
 impl DefinitionRef {
     /// Build a reference from its parts.

@@ -23,10 +23,10 @@
 //!
 //! The records clients read through the workflow service are declared in BPDL (the
 //! `workflow-model` interface of `bpdl/workflow-contracts.bpdl`) and generated into [`bpdl`];
-//! identities among them are their plain values. The canonical definition model stays
-//! hand-written: it is the definition file format and its serialization is a definition's
-//! content hash, so the service carries a definition as its JSON ([`definition_json`],
-//! [`CatalogEntry::workflow`]).
+//! identities among them are distinct newtypes that travel as their plain values. The
+//! canonical definition model stays hand-written: it is the definition file format and its
+//! serialization is a definition's content hash, so the service carries a definition as its
+//! JSON ([`definition_json`], [`CatalogEntry::workflow`]).
 //!
 //! The engine that executes these lives in `bcode_workflow`.
 

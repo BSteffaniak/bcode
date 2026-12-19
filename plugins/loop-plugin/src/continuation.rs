@@ -190,7 +190,7 @@ pub fn continuation(
     let judged = runs::iterations(snapshot);
     let last = judged.last();
     let mut continues = Map::new();
-    continues.insert("run".into(), run.clone().into());
+    continues.insert("run".into(), run.to_string().into());
     continues.insert("iterations".into(), (earlier + judged.len() as u64).into());
     continues.insert(
         "evidence".into(),

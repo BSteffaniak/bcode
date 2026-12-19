@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bcode_workflow::catalog::{DiscoveryRequest, discover};
 use bcode_workflow::models::{
-    DiscoveryRoot, Readiness, RootKind, SignalKey, Submission, TaskOutcome, TaskState,
+    DiscoveryRoot, Readiness, RootKind, SignalKey, Submission, TaskOutcome, TaskState, Timestamp,
 };
 use bcode_workflow::script::ScriptRuntimes;
 use bcode_workflow::script::conformance::{registry, test_limits};
@@ -97,7 +97,7 @@ async fn the_approval_loop_revises_until_approved() {
         Arc::new(MemoryStorage::new()),
         EngineConfig::new("examples"),
     )
-    .clock(Arc::new(ManualClock::new(1_000)))
+    .clock(Arc::new(ManualClock::new(Timestamp(1_000))))
     .registry(kinds)
     .build();
     let run = engine

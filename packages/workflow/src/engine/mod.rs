@@ -407,7 +407,7 @@ impl Engine {
                     .core
                     .clock
                     .now()
-                    .saturating_add((self.core.config.lease_ttl_ms / 3).max(1));
+                    .plus_millis((self.core.config.lease_ttl_ms / 3).max(1));
                 let wake_at = report.next_wake.map_or(renew_at, |wake| wake.min(renew_at));
                 tokio::select! {
                     () = &mut shutdown => return Ok::<(), EngineError>(()),
@@ -431,7 +431,7 @@ impl Engine {
                 .core
                 .clock
                 .now()
-                .saturating_add((self.core.config.lease_ttl_ms / 3).max(1));
+                .plus_millis((self.core.config.lease_ttl_ms / 3).max(1));
             self.core.clock.sleep_until(beat).await;
             let _ = scheduler::renew_leases(&self.core).await;
         }

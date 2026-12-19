@@ -2,7 +2,7 @@
 
 use bcode_workflow_models::{
     AdmissionLimits, AdmissionPolicy, Block, Body, CallStep, ClusterKind, Exhaustion, Expr,
-    JoinPolicy, LoopStep, MapStep, PlanEdit, PlanOp, RunStatus, SignalKey, Step, StepKind,
+    JoinPolicy, LoopStep, MapStep, PlanEdit, PlanOp, RunStatus, SignalKey, Step, StepKey, StepKind,
     TaskOutcome, TaskStatus, WaitStep, Workflow,
 };
 use serde_json::{Value, json};
@@ -75,7 +75,7 @@ async fn map_all_settled_respects_concurrency(backend: Backend) {
     let tasks = engine.reader().tasks(&run).await.expect("tasks");
     let elements: Vec<&str> = tasks
         .iter()
-        .filter_map(|task| task.step_key.as_deref())
+        .filter_map(|task| task.step_key.as_ref().map(StepKey::as_str))
         .filter(|key| key.starts_with("m["))
         .collect();
     assert_eq!(elements, ["m[0]", "m[1]", "m[2]"]);

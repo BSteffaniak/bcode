@@ -2,7 +2,7 @@
 
 use bcode_workflow_models::{
     CommitRecord, Diagnostic, DocumentRecord, DocumentScope, PlanDocument, PlanEdit, RunId,
-    TaskRecord, TaskState, WakeReason,
+    StepKey, TaskRecord, TaskState, WakeReason,
 };
 
 use super::core::Core;
@@ -27,7 +27,7 @@ fn validate_edited(
     let invalid: Vec<Diagnostic> = validate_plan(
         &edited.steps,
         edited.output_from.as_ref(),
-        task.step_key.as_deref(),
+        task.step_key.as_ref().map(StepKey::as_str),
         &scope,
         &*core.expressions,
     )

@@ -244,7 +244,7 @@ fn run_links(runs: &[RunSnapshot]) -> BTreeMap<SessionId, RunLink> {
             };
             links.entry(session).or_insert_with(|| RunLink {
                 run: index,
-                task_id: task.record.id,
+                task_id: task.record.id.get(),
                 step_key: task.record.step_key.as_ref().map(ToString::to_string),
             });
         }
@@ -260,7 +260,7 @@ fn run_session(run: &RunSummary) -> Option<SessionId> {
 
 fn workflow_context(snapshot: &RunSnapshot, link: Option<&RunLink>) -> WorkflowContext {
     WorkflowContext {
-        run_id: snapshot.summary.run_id.clone(),
+        run_id: snapshot.summary.run_id.to_string(),
         definition: Some(snapshot.summary.definition.name.clone()),
         task_id: link.map(|link| link.task_id),
         step_key: link.and_then(|link| link.step_key.clone()),
@@ -301,7 +301,7 @@ fn gate_item(
     run_session: Option<SessionId>,
     relation: Option<AttentionRelation>,
 ) -> AttentionItem {
-    let run_id = snapshot.summary.run_id.clone();
+    let run_id = snapshot.summary.run_id.to_string();
     let task = snapshot.task(gate.task);
     let step_key = gate
         .step_key
@@ -355,7 +355,7 @@ fn gate_item(
         actions.push(AttentionAction::OpenSession);
     }
     AttentionItem {
-        id: gate_item_id(&run_id, gate.task, &gate.key.signal, &gate.key.key),
+        id: gate_item_id(&run_id, gate.task.get(), &gate.key.signal, &gate.key.key),
         kind: AttentionKind::WorkflowGate,
         group: AttentionGroup::of(relation),
         relation,
@@ -364,21 +364,21 @@ fn gate_item(
         workflow: Some(WorkflowContext {
             run_id: run_id.clone(),
             definition: Some(snapshot.summary.definition.name.clone()),
-            task_id: Some(gate.task),
+            task_id: Some(gate.task.get()),
             step_key,
             run_session_id: run_session.map(Into::into),
         }),
         summary,
         detail: detail.join("\n"),
-        since_ms: Some(snapshot.summary.created_at),
+        since_ms: Some(snapshot.summary.created_at.millis()),
         actions,
         source: AttentionSource::WorkflowGate {
             run_id,
-            task_id: gate.task,
+            task_id: gate.task.get(),
             signal: gate.key.signal.clone(),
             key: gate.key.key.clone(),
             gate: kind,
-            schema: gate.schema.clone(),
+            schema: gate.schema.as_ref().map(|schema| schema.0.clone()),
         },
     }
 }

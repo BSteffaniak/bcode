@@ -121,7 +121,7 @@ interface workflow {
     /// The started run.
     record start-run-response {
         /// The run.
-        run_id: string,
+        run_id: model.run-id,
         /// Whether the idempotency key named a run that already existed.
         @default existing: bool,
     }
@@ -129,13 +129,13 @@ interface workflow {
     /// Read one run.
     record inspect-run-request {
         /// The run.
-        run: string,
+        run: model.run-id,
     }
 
     /// Wait for a run's next commits.
     record watch-run-request {
         /// The run.
-        run: string,
+        run: model.run-id,
         /// The newest commit the caller has seen; answer at once with a
         /// snapshot when absent.
         after_seq: u64?,
@@ -172,9 +172,9 @@ interface workflow {
     record run-list-cursor {
         /// The admission time of the last run listed, in milliseconds since
         /// the Unix epoch.
-        created_at: u64,
+        created_at: model.timestamp,
         /// The last run listed.
-        run: string,
+        run: model.run-id,
     }
 
     /// The run list.
@@ -239,14 +239,14 @@ interface workflow {
     /// The run that carries a retry.
     record retry-response {
         /// The new run.
-        run_id: string,
+        run_id: model.run-id,
     }
 
     /// Remove a run's session association. Needs no lease and changes nothing
     /// else.
     record detach-request {
         /// The run.
-        run: string,
+        run: model.run-id,
     }
 
     /// Glance at an agent step's child session: its activity and latest
@@ -260,7 +260,7 @@ interface workflow {
     /// only the daemon driving the run accepts it; others answer `not_owner`.
     record edit-plan-request {
         /// The run.
-        run: string,
+        run: model.run-id,
         /// The edit.
         edit: model.plan-edit,
     }

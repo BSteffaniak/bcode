@@ -178,14 +178,14 @@ impl StartRunRequest {
 mod tests {
     use super::*;
     use crate::ui::{SignalTarget, TaskTarget};
-    use crate::workflow::{RunStatus, SignalKey};
+    use crate::workflow::{RunId, RunStatus, SignalKey, TaskId};
 
     #[test]
     fn requests_round_trip_through_checked_frames() {
         let request = SignalRequest {
             target: SignalTarget {
-                run: "run-1".to_owned(),
-                task: TaskTarget::Task(3),
+                run: RunId::new("run-1"),
+                task: TaskTarget::Task(TaskId(3)),
                 key: SignalKey::new("approval", "approve"),
             },
             value: serde_json::json!({ "approved": true }),

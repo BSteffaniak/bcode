@@ -63,7 +63,7 @@ needs = ["first"]
 input = "steps.first.output + 1"
 "#;
 
-const START: Timestamp = 1_000_000;
+const START: Timestamp = Timestamp(1_000_000);
 const TTL: u64 = 10_000;
 
 /// A scenario's script contract. `ECHO`, `FAIL` and `GATE` stand for [`ECHO_KIND`],

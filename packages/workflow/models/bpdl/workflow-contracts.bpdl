@@ -316,14 +316,43 @@ interface workflow-template {
 /// catalog, diagnostics and trigger health. The workflow service and its
 /// clients exchange these.
 ///
-/// Identities travel as their plain values: run, step, document, partition and
-/// owner identities are strings, task identities are `u64`s allocated in
-/// creation order, and times are `u64` milliseconds since the Unix epoch.
+/// Identities are distinct newtypes, so one kind can never be passed where
+/// another is expected, and each travels as its plain value: run, step,
+/// document, partition and owner identities as strings, task identities as
+/// `u64`s allocated in creation order, and times as `u64` milliseconds since
+/// the Unix epoch.
 /// Definitions (and the steps a plan edit adds) are carried as `json`: the
 /// canonical definition model is a file format whose serialization is the
 /// definition's content hash, and its flattened, recursive steps are declared by
 /// `bcode_workflow_models` itself.
 interface workflow-model {
+    /// One execution of one definition. Each run owns exactly one commit line and one lease.
+    newtype run-id = string;
+
+    /// A document address within a run.
+    newtype document-id = string;
+
+    /// A stable step path within a definition, such as `review/workers[3]`.
+    ///
+    /// Distinct from `task-id`: the step key names a place in the definition, and the same key
+    /// identifies the step across runs.
+    newtype step-key = string;
+
+    /// Partition of a step's data, reserved for partitioned (asset-style) pipelines.
+    newtype partition-key = string;
+
+    /// Identity of an engine instance that may hold run leases.
+    newtype owner-id = string;
+
+    /// A task identity, unique within its run and allocated in creation order.
+    newtype task-id = u64;
+
+    /// Wall-clock time in milliseconds since the Unix epoch.
+    newtype timestamp = u64;
+
+    /// A JSON Schema value.
+    newtype schema = json;
+
     /// A directory scanned for definitions. Lower tiers take precedence; roots sharing a tier have
     /// equal precedence.
     record discovery-root {
@@ -356,9 +385,9 @@ interface workflow-model {
         /// The definition the step belongs to.
         definition: definition-ref,
         /// The step.
-        step_key: string,
+        step_key: step-key,
         /// The partition, when partitioned.
-        partition_key: string?,
+        partition_key: partition-key?,
         /// Lowercase hex content hash of the canonical output value.
         content_hash: string,
         /// The version of the code that produced it, such as `kind@version`.
@@ -366,13 +395,13 @@ interface workflow-model {
         /// The outputs it was computed from.
         @default upstream: list<output-ref>,
         /// The run that produced it.
-        run_id: string,
+        run_id: run-id,
         /// The task that produced it.
-        task_id: u64,
+        task_id: task-id,
         /// The output value.
         value: json,
         /// When it was written.
-        at: u64,
+        at: timestamp,
     }
 
     /// A reference to an output record, used as lineage.
@@ -380,9 +409,9 @@ interface workflow-model {
         /// The definition's name.
         definition: string,
         /// The step.
-        step_key: string,
+        step_key: step-key,
         /// The partition, when partitioned.
-        partition_key: string?,
+        partition_key: partition-key?,
         /// The content hash of the referenced output.
         content_hash: string,
     }
@@ -400,9 +429,9 @@ interface workflow-model {
     /// A signal key's durable state in one task.
     record signal-record {
         /// The run.
-        run_id: string,
+        run_id: run-id,
         /// The addressed task.
-        task_id: u64,
+        task_id: task-id,
         /// The signal key.
         key: signal-key,
         /// The delivered value; absent for an expired key.
@@ -410,7 +439,7 @@ interface workflow-model {
         /// The key's state.
         state: signal-state,
         /// When the value arrived or the key expired.
-        at: u64,
+        at: timestamp,
         /// Write counter, as for task records.
         revision: u64,
     }
@@ -438,9 +467,9 @@ interface workflow-model {
     /// Typed JSON state changed only inside commits.
     record document-record {
         /// The run.
-        run_id: string,
+        run_id: run-id,
         /// The document's address within the run.
-        id: string,
+        id: document-id,
         /// Its scope.
         scope: document-scope,
         /// The document kind, such as `bcode.plan`.
@@ -463,7 +492,7 @@ interface workflow-model {
         /// One task; retired when the task becomes terminal.
         task {
             /// The owning task.
-            task: u64,
+            task: task-id,
         },
     }
 
@@ -486,7 +515,7 @@ interface workflow-model {
         /// The event's identity.
         event_id: string,
         /// When it was handled.
-        at: u64,
+        at: timestamp,
         /// What happened.
         outcome: trigger-event-outcome,
     }
@@ -497,12 +526,12 @@ interface workflow-model {
         /// A new run was admitted.
         admitted {
             /// The run.
-            run_id: string,
+            run_id: run-id,
         },
         /// The event had been admitted before; its run is returned.
         existing {
             /// The run.
-            run_id: string,
+            run_id: run-id,
         },
         /// The event was consumed without a run: its input mapping failed or the run input did not
         /// match the workflow's schema.
@@ -542,14 +571,14 @@ interface workflow-model {
         /// Another engine holds the binding.
         standby {
             /// The holder, when known.
-            holder: string?,
+            holder: owner-id?,
         },
         /// The trigger failed and restarts at `retry_at`.
         backoff {
             /// Consecutive failures.
             attempt: u32,
             /// When it restarts.
-            retry_at: u64,
+            retry_at: timestamp,
             /// The last failure.
             error: string,
         },
@@ -599,7 +628,7 @@ interface workflow-model {
     /// The token a lease holder presents with each commit.
     record lease {
         /// The holder.
-        owner: string,
+        owner: owner-id,
         /// The epoch the holder acquired.
         epoch: u64,
     }
@@ -697,7 +726,7 @@ interface workflow-model {
     /// A run graph at one commit.
     record run-graph {
         /// The run.
-        run_id: string,
+        run_id: run-id,
         /// The commit the graph reflects.
         seq: u64,
         /// Nodes in a stable order: planned order, then creation order.
@@ -711,11 +740,11 @@ interface workflow-model {
     /// A foldable group of nodes produced by a `map`, `loop` or `script`.
     record graph-cluster {
         /// The producing step's node.
-        key: string,
+        key: step-key,
         /// What produced it.
         kind: cluster-kind,
         /// Member nodes in creation order.
-        members: list<string>,
+        members: list<step-key>,
         /// Member count per status, for a folded summary.
         summary: map<string, u64>,
     }
@@ -761,7 +790,7 @@ interface workflow-model {
     /// One node of a run graph.
     record graph-node {
         /// Stable identity across commits and runs of the same definition.
-        step_key: string,
+        step_key: step-key,
         /// Short label, the step's local key.
         label: string,
         /// The step or task kind.
@@ -769,9 +798,9 @@ interface workflow-model {
         /// Displayed status.
         status: node-status,
         /// The task executing the step, once created.
-        task: u64?,
+        task: task-id?,
         /// The cluster the node belongs to.
-        cluster: string?,
+        cluster: step-key?,
         /// Times a crash cut the task off without progress since.
         @default restarts: u32,
         /// Retries used.
@@ -783,9 +812,9 @@ interface workflow-model {
     /// A directed edge between two nodes.
     record graph-edge {
         /// The source node.
-        from: string,
+        from: step-key,
         /// The target node.
-        to: string,
+        to: step-key,
         /// Why the edge exists.
         kind: edge-kind,
     }
@@ -813,7 +842,7 @@ interface workflow-model {
     /// A run's ownership tree at one commit.
     record task-tree {
         /// The run.
-        run_id: string,
+        run_id: run-id,
         /// The commit the tree reflects.
         seq: u64,
         /// The root task, once admitted.
@@ -823,11 +852,11 @@ interface workflow-model {
     /// One task in a task tree.
     record task-tree-node {
         /// The task.
-        task: u64,
+        task: task-id,
         /// Its kind.
         kind: string,
         /// Its step, if it executes one.
-        step_key: string?,
+        step_key: step-key?,
         /// Displayed status.
         status: node-status,
         /// An abort was requested.
@@ -839,19 +868,19 @@ interface workflow-model {
     /// A task's durable record. Writes replace it whole.
     record task-record {
         /// The run the task belongs to.
-        run_id: string,
+        run_id: run-id,
         /// The task's identity within its run.
-        id: u64,
+        id: task-id,
         /// The task kind's name.
         kind: string,
         /// The task kind's version the record was written for.
         version: u32,
         /// The owning task; absent for the run's root task. Immutable.
-        owner: u64?,
+        owner: task-id?,
         /// The definition step this task executes.
-        step_key: string?,
+        step_key: step-key?,
         /// The data partition this task executes.
-        partition_key: string?,
+        partition_key: partition-key?,
         /// The definition whose step this task executes.
         definition: definition-ref?,
         /// Output records this task consumed, recorded as lineage on its own output.
@@ -873,7 +902,7 @@ interface workflow-model {
         @default attempt: u32,
         /// Schema a `completed` result must match; a result that does not is a terminal
         /// `output_schema_violation` failure.
-        output_schema: json?,
+        output_schema: schema?,
         /// Maximum time from first start to outcome, in milliseconds.
         timeout_ms: u64?,
         /// The timeout passed. The task was marked for abort, and an outcome other than
@@ -889,11 +918,11 @@ interface workflow-model {
         /// Times in a row a crash cut the task off without a state change since.
         @default restarts: u32,
         /// When the task was created.
-        created_at: u64,
+        created_at: timestamp,
         /// When the task first started running.
-        started_at: u64?,
+        started_at: timestamp?,
         /// When the task became terminal.
-        ended_at: u64?,
+        ended_at: timestamp?,
         /// Write counter; the first stored version is `1`. Storage refuses a write whose revision
         /// does not follow the stored one.
         revision: u64,
@@ -933,7 +962,7 @@ interface workflow-model {
             /// The checkpoint to resume at.
             checkpoint: json,
             /// The tasks waited on.
-            on: list<u64>,
+            on: list<task-id>,
             /// When the wait ends.
             policy: join-policy,
         },
@@ -942,7 +971,7 @@ interface workflow-model {
             /// The checkpoint to resume at.
             checkpoint: json,
             /// Wake time; absent when only signals wake it.
-            until: u64?,
+            until: timestamp?,
             /// Signal keys that wake it.
             @default signals: list<signal-key>,
         },
@@ -973,7 +1002,7 @@ interface workflow-model {
         /// Tasks the wait named became terminal.
         tasks {
             /// The terminal tasks of the wait at the moment it ended.
-            ended: list<u64>,
+            ended: list<task-id>,
         },
         /// The task's plan was edited while it waited.
         plan_edited,
@@ -1034,11 +1063,11 @@ interface workflow-model {
     /// One entry of a run's commit line.
     record commit {
         /// The run.
-        run_id: string,
+        run_id: run-id,
         /// Position in the run's line, starting at 1.
         seq: u64,
         /// When it was written.
-        at: u64,
+        at: timestamp,
         /// Who wrote it.
         author: commit-author,
         /// What it wrote, applied atomically.
@@ -1061,7 +1090,7 @@ interface workflow-model {
         /// A request to abort a task, or the run's root task.
         abort_requested {
             /// The task to abort; the root task when absent.
-            task: u64?,
+            task: task-id?,
             /// Why.
             reason: string?,
         },
@@ -1073,14 +1102,14 @@ interface workflow-model {
         /// An owner acquired the run's lease.
         lease_acquired {
             /// The new holder.
-            owner: string,
+            owner: owner-id,
             /// Its epoch.
             epoch: u64,
         },
         /// The holder released the run's lease.
         lease_released {
             /// The holder.
-            owner: string,
+            owner: owner-id,
             /// Its epoch.
             epoch: u64,
         },
@@ -1110,7 +1139,7 @@ interface workflow-model {
     /// superseding it, never by rewriting it.
     record plan-edit {
         /// The block task whose plan to edit; the root task when absent.
-        target: u64?,
+        target: task-id?,
         /// The changes, applied in order.
         ops: list<plan-op>,
     }
@@ -1148,7 +1177,7 @@ interface workflow-model {
         /// The run's lease holder at `epoch`.
         owner {
             /// The holder.
-            owner: string,
+            owner: owner-id,
             /// The epoch it held.
             epoch: u64,
         },

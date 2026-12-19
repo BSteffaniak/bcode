@@ -337,7 +337,7 @@ async fn write(runtime: &mut TaskRuntime, next: NextState, attempt: Option<u32>)
 async fn cut_off(runtime: &TaskRuntime) {
     tracing::warn!(
         run = %runtime.owned.run.id,
-        task = runtime.record.id,
+        task = runtime.record.id.0,
         "workflow storage failed mid-phase; recovering the run on the next pass"
     );
     runtime.core.forget(&runtime.owned.run.id).await;
@@ -360,7 +360,7 @@ async fn fail(runtime: &mut TaskRuntime, error: TaskError) {
         .map(|policy| policy.backoff_ms(attempt));
     if let Some(backoff) = retry {
         let checkpoint = runtime.checkpoint().clone();
-        let until: Timestamp = runtime.core.clock.now().saturating_add(backoff);
+        let until: Timestamp = runtime.core.clock.now().plus_millis(backoff);
         write(
             runtime,
             NextState::Sleep {

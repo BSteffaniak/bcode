@@ -87,7 +87,7 @@ fn decode_step(step: &serde_json::Value) -> Result<Step, String> {
 
 #[cfg(test)]
 mod tests {
-    use bcode_workflow_models::{SleepStep, StepKind};
+    use bcode_workflow_models::{SleepStep, StepKind, TaskId};
 
     use super::*;
 
@@ -111,7 +111,7 @@ mod tests {
             steps: vec![step("a", &[]), step("b", &["a"]), step("c", &[])],
             ..PlanDocument::default()
         };
-        plan.started.insert("a".into(), 2);
+        plan.started.insert("a".into(), TaskId(2));
         let edited = apply_edit(
             &plan,
             &[

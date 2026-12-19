@@ -57,8 +57,10 @@ impl TaskKind for CallKind {
                 let started = runtime
                     .start_child_run(input.definition, input.input, input.params)
                     .await?;
-                let winner = runtime.memo(CHILD_RUN, Value::String(started)).await?;
-                RunId::from(winner.as_str().unwrap_or_default())
+                let winner = runtime
+                    .memo(CHILD_RUN, Value::String(started.into_inner()))
+                    .await?;
+                RunId::new(winner.as_str().unwrap_or_default())
             };
             return runtime
                 .sleep(None, vec![call_done_key(&run)], json!({ "phase": "await" }))

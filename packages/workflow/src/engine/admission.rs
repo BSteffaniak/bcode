@@ -48,7 +48,7 @@ fn root_task(
 ) -> TaskRecord {
     TaskRecord {
         run_id: run.clone(),
-        id: 1,
+        id: TaskId(1),
         kind: BLOCK_KIND.into(),
         version: 1,
         owner: None,
@@ -63,7 +63,7 @@ fn root_task(
         effect_open: None,
         retry: None,
         attempt: 0,
-        output_schema: workflow.output.clone().map(|schema| schema.0),
+        output_schema: workflow.output.clone(),
         timeout_ms: None,
         timed_out: false,
         abort_requested: false,

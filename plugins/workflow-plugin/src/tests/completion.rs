@@ -79,9 +79,9 @@ async fn the_argument_completes_workflow_names_and_run_ids() {
         .run_id;
     assert_eq!(
         labels(&host, workspace.clone(), "/workflows run-").await,
-        vec![run.clone()]
+        vec![run.to_string()]
     );
     let everything = labels(&host, None, "/workflows ").await;
     assert!(everything.contains(&"review".to_owned()), "{everything:?}");
-    assert!(everything.contains(&run.clone()), "{everything:?}");
+    assert!(everything.contains(&run.to_string()), "{everything:?}");
 }

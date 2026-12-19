@@ -6,8 +6,9 @@ plugin bcode.workflow_ui version 1;
 import model = bcode.workflow_contracts;
 
 /// The workflow UI's data, built on the engine's `workflow-model`. Identities
-/// travel as their plain values (strings, and `u64` task identities and
-/// millisecond times); a definition is the canonical model's JSON.
+/// are the model's newtypes, which travel as their plain values (strings, and
+/// `u64` task identities and millisecond times); a definition is the canonical
+/// model's JSON.
 interface workflow-ui-model {
     /// What an agent step's session waits on a person for.
     enum person-wait {
@@ -116,21 +117,21 @@ interface workflow-ui-model {
         /// A whole run.
         run {
             /// The run.
-            run: string,
+            run: model.run-id,
         },
         /// One failed task.
         task {
             /// The run.
-            run: string,
+            run: model.run-id,
             /// The task.
-            task: u64,
+            task: model.task-id,
         },
     }
 
     /// Where a signal goes.
     record signal-target {
         /// The run.
-        run: string,
+        run: model.run-id,
         /// The receiving task.
         task: task-target,
         /// The signal.
@@ -142,9 +143,9 @@ interface workflow-ui-model {
     @content("value")
     variant task-target {
         /// The task with this id.
-        task(u64),
+        task(model.task-id),
         /// The live task executing this step.
-        step(string),
+        step(model.step-key),
     }
 
     /// What to abort.
@@ -153,14 +154,14 @@ interface workflow-ui-model {
         /// A whole run.
         run {
             /// The run.
-            run: string,
+            run: model.run-id,
         },
         /// One task and what it owns.
         task {
             /// The run.
-            run: string,
+            run: model.run-id,
             /// The task.
-            task: u64,
+            task: model.task-id,
         },
     }
 
@@ -181,15 +182,15 @@ interface workflow-ui-model {
     /// One run in the run list.
     record run-summary {
         /// The run.
-        run_id: string,
+        run_id: model.run-id,
         /// The definition it runs.
         definition: model.definition-ref,
         /// Its status.
         status: model.run-status,
         /// When it was admitted.
-        created_at: u64,
+        created_at: model.timestamp,
         /// When it ended.
-        ended_at: u64?,
+        ended_at: model.timestamp?,
         /// Gates waiting for a signal.
         @default open_gates: u32,
         /// Tasks that failed or faulted.
@@ -200,7 +201,7 @@ interface workflow-ui-model {
         /// The session that started it.
         session: string?,
         /// The run that called it.
-        parent: string?,
+        parent: model.run-id?,
         /// The directory its steps work in, when the submitter named one.
         working_directory: string?,
         /// Exact tools the person who launched it pre-approved for its agent steps' turns. Absent
@@ -252,21 +253,21 @@ interface workflow-ui-model {
         /// Why.
         error: model.task-error,
         /// When.
-        at: u64,
+        at: model.timestamp,
     }
 
     /// A task waiting for a signal.
     record gate {
         /// The waiting task.
-        task: u64,
+        task: model.task-id,
         /// Its step.
-        step_key: string?,
+        step_key: model.step-key?,
         /// The signal it waits for.
         key: model.signal-key,
         /// What it asks for.
         kind: gate-kind,
         /// Schema of the value, for [`GateKind::Input`].
-        schema: json?,
+        schema: model.schema?,
         /// What to show the person answering.
         prompt: string?,
     }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bcode_workflow_models::{
     DiscoveryRoot, Format, Readiness, RootKind, Schema, Submission, SubmissionTarget, Template,
-    TemplateSource, Workflow,
+    TemplateSource, Timestamp, Workflow,
 };
 use serde_json::{Value, json};
 
@@ -303,7 +303,7 @@ async fn registering_pins_by_hash_and_runs_package_calls() {
         &CelEvaluator::default(),
     );
     let storage = Arc::new(MemoryStorage::new());
-    let at = 1;
+    let at = Timestamp(1);
     let definition = register(&*storage, &catalog, "git/sync", at)
         .await
         .expect("register");
@@ -362,7 +362,7 @@ async fn sqlite_pins_once_per_identity() {
     let storage = crate::storage::SqliteStorage::open(&dir.path().join("wf.db"))
         .await
         .expect("open");
-    let definition = register(&storage, &catalog, "solo", 1)
+    let definition = register(&storage, &catalog, "solo", Timestamp(1))
         .await
         .expect("register");
     let workflow = catalog
@@ -370,7 +370,11 @@ async fn sqlite_pins_once_per_identity() {
         .and_then(bcode_workflow_models::CatalogEntry::workflow);
     assert!(
         !storage
-            .pin_definition(&definition, workflow.as_ref().expect("definition"), 2)
+            .pin_definition(
+                &definition,
+                workflow.as_ref().expect("definition"),
+                Timestamp(2)
+            )
             .await
             .expect("pin again"),
         "an identity is pinned once"

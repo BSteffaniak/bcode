@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use bcode_workflow_models::{TaskId, Timestamp};
+
 use super::*;
 use crate::script::call::ScriptCall;
 
@@ -10,7 +12,7 @@ fn snapshot() -> Snapshot {
         input: json!({ "n": 1 }),
         params: Value::Null,
         limits: ScriptLimits::default(),
-        now: 42,
+        now: Timestamp(42),
         memos: BTreeMap::new(),
         children: BTreeMap::new(),
         documents: BTreeMap::new(),
@@ -60,7 +62,7 @@ fn rejects_bad_and_duplicate_keys() {
 #[test]
 fn a_changed_request_under_a_claimed_key_is_fatal() {
     let mut snapshot = snapshot();
-    let task = 7;
+    let task = TaskId(7);
     snapshot.children.insert(task, None);
     snapshot.memos.insert(
         Execution::claim_name("#0"),
@@ -108,7 +110,7 @@ fn now_after_a_parked_await_needs_a_key() {
     assert_eq!(memos.len(), 1, "{memos:?}");
 
     let mut later = snapshot();
-    later.now = 99;
+    later.now = Timestamp(99);
     later.memos.extend(memos);
     let rerun = ScriptContext::new(later);
     let handle = rerun.spawn(sleep(1)).expect("spawn");
@@ -133,7 +135,7 @@ fn documents_read_their_writes() {
 #[test]
 fn any_records_its_winner_and_aborts_the_rest() {
     let mut snapshot = snapshot();
-    let (first, second) = (1, 2);
+    let (first, second) = (TaskId(1), TaskId(2));
     snapshot.children.insert(first, None);
     snapshot
         .children

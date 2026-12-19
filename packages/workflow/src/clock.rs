@@ -28,15 +28,16 @@ pub struct SystemClock;
 #[async_trait]
 impl Clock for SystemClock {
     fn now(&self) -> Timestamp {
-        SystemTime::now()
+        let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| {
                 u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            })
+            });
+        Timestamp(millis)
     }
 
     async fn sleep_until(&self, at: Timestamp) {
-        let wait = at.saturating_sub(self.now());
+        let wait = at.since(self.now());
         if wait > 0 {
             tokio::time::sleep(Duration::from_millis(wait)).await;
         }
@@ -54,9 +55,9 @@ impl ManualClock {
     /// A clock starting at `start`.
     #[must_use]
     pub fn new(start: Timestamp) -> Self {
-        let (changed, _) = watch::channel(start);
+        let (changed, _) = watch::channel(start.0);
         Self {
-            now: Arc::new(AtomicU64::new(start)),
+            now: Arc::new(AtomicU64::new(start.0)),
             changed: Arc::new(changed),
         }
     }
@@ -69,15 +70,15 @@ impl ManualClock {
 
     /// Set the clock to `at`.
     pub fn set(&self, at: Timestamp) {
-        self.now.store(at, Ordering::SeqCst);
-        self.changed.send_replace(at);
+        self.now.store(at.0, Ordering::SeqCst);
+        self.changed.send_replace(at.0);
     }
 }
 
 #[async_trait]
 impl Clock for ManualClock {
     fn now(&self) -> Timestamp {
-        self.now.load(Ordering::SeqCst)
+        Timestamp(self.now.load(Ordering::SeqCst))
     }
 
     async fn sleep_until(&self, at: Timestamp) {

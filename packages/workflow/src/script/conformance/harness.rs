@@ -138,7 +138,10 @@ impl<'a> Harness<'a> {
             .children(run)
             .await
             .into_iter()
-            .filter_map(|task| task.step_key)
+            .filter_map(|task| {
+                task.step_key
+                    .map(bcode_workflow_models::StepKey::into_inner)
+            })
             .collect();
         keys.sort();
         keys

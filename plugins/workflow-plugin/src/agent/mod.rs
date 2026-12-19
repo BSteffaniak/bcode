@@ -479,7 +479,14 @@ impl AgentKind {
                 profile: step.profile.clone(),
                 model: step.model.clone(),
                 tool_allowlist: tool_allowlist(step),
-                structured_output: structured_output(step, runtime.record().output_schema.as_ref()),
+                structured_output: structured_output(
+                    step,
+                    runtime
+                        .record()
+                        .output_schema
+                        .as_ref()
+                        .map(|schema| &schema.0),
+                ),
                 pre_approved_tools: runtime.run().pre_approved_tools.clone(),
                 recipe: launch_recipe(runtime)?,
             },
@@ -543,7 +550,7 @@ async fn park(
     let delay = FIRST_POLL_MS
         .saturating_mul(1_u64 << polls.min(16))
         .min(MAX_POLL_MS);
-    let until: Timestamp = runtime.now().saturating_add(delay);
+    let until: Timestamp = runtime.now().plus_millis(delay);
     let mut checkpoint = json!({
         "polls": polls + 1,
         "idle_since": idle_since,
@@ -584,7 +591,14 @@ impl AgentKind {
                 profile: step.profile.clone(),
                 model: step.model.clone(),
                 tool_allowlist: tool_allowlist(step),
-                structured_output: structured_output(step, runtime.record().output_schema.as_ref()),
+                structured_output: structured_output(
+                    step,
+                    runtime
+                        .record()
+                        .output_schema
+                        .as_ref()
+                        .map(|schema| &schema.0),
+                ),
                 pre_approved_tools: runtime.run().pre_approved_tools.clone(),
                 recipe: launch_recipe(runtime)?,
             },
@@ -622,7 +636,7 @@ impl AgentKind {
         runtime
             .memo(&turn_memo(attempt, resume), Value::String(turn))
             .await?;
-        let until = runtime.now().saturating_add(FIRST_POLL_MS);
+        let until = runtime.now().plus_millis(FIRST_POLL_MS);
         runtime
             .sleep(
                 Some(until),
@@ -675,10 +689,10 @@ impl TaskKind for AgentKind {
                     .checkpoint()
                     .get("idle_since")
                     .and_then(Value::as_u64)
-                    .unwrap_or_else(|| runtime.now())
+                    .unwrap_or_else(|| runtime.now().0)
             });
             if idle_since
-                .is_some_and(|since| runtime.now().saturating_sub(since) >= LOST_TURN_IDLE_MS)
+                .is_some_and(|since| runtime.now().0.saturating_sub(since) >= LOST_TURN_IDLE_MS)
             {
                 return self.resume(runtime, &step, &session).await;
             }

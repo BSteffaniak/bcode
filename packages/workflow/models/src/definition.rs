@@ -43,10 +43,9 @@ impl From<String> for Expr {
     }
 }
 
-/// A JSON Schema value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Schema(pub Value);
+/// A JSON Schema value, declared by the BPDL `workflow-model` (task records and gates carry
+/// one).
+pub use crate::bpdl::workflow_model::Schema;
 
 /// A canonical workflow definition. Its identity is `(name, content hash)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

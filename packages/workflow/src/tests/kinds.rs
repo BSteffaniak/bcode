@@ -126,7 +126,7 @@ impl TaskKind for Park {
         if runtime.checkpoint().is_null() {
             let until = config["timeout_ms"]
                 .as_u64()
-                .map(|timeout| runtime.now().saturating_add(timeout));
+                .map(|timeout| runtime.now().plus_millis(timeout));
             return runtime.sleep(until, vec![key], json!("parked")).await;
         }
         match runtime.record().state.wake() {
@@ -243,7 +243,11 @@ impl TaskKind for Hang {
 
     async fn run_phase(&self, runtime: &mut TaskRuntime) -> PhaseResult {
         let until = config(runtime)["until"].as_u64().unwrap_or(u64::MAX);
-        runtime.core.clock.sleep_until(until).await;
+        runtime
+            .core
+            .clock
+            .sleep_until(bcode_workflow_models::Timestamp(until))
+            .await;
         runtime.complete(json!("done")).await
     }
 }

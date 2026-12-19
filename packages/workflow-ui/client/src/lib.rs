@@ -780,11 +780,12 @@ impl WorkflowUiHost for ServiceHost {
     }
 
     fn now(&self) -> Timestamp {
-        std::time::SystemTime::now()
+        let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
                 u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            })
+            });
+        Timestamp(millis)
     }
 
     fn subscribe_catalog(&self) -> Result<Feed<CatalogSnapshot>, HostError> {

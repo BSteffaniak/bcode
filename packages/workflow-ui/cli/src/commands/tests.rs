@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use bcode_workflow_ui::models::{
     Catalog, CatalogEntry, DefinitionRef, Diagnostic, DiscoveryRoot, GraphNode, NodeStatus,
-    Readiness, RootKind, RunGraph, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskTree,
-    Workflow, outline,
+    Readiness, RootKind, RunGraph, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskId,
+    TaskTree, Timestamp, Workflow, outline,
 };
 use bcode_workflow_ui::ui_models::{
     AbortTarget, CatalogSnapshot, PersonRequest, PersonRequestKind, PersonWait, RetryTarget,
@@ -25,7 +25,7 @@ fn snapshot(run: &str, status: RunStatus, step: NodeStatus) -> RunSnapshot {
             run_id: run_id.clone(),
             definition: DefinitionRef::new("ship", "abc"),
             status,
-            created_at: 0,
+            created_at: Timestamp(0),
             ended_at: None,
             open_gates: 0,
             failed_tasks: 0,
@@ -43,7 +43,7 @@ fn snapshot(run: &str, status: RunStatus, step: NodeStatus) -> RunSnapshot {
                 label: "build".into(),
                 kind: "sleep".into(),
                 status: step,
-                task: Some(2),
+                task: Some(TaskId(2)),
                 cluster: None,
                 restarts: 0,
                 attempt: 0,
@@ -451,8 +451,8 @@ async fn signals_and_aborts_reach_the_host_with_exact_targets() {
             ),
             (
                 SignalTarget {
-                    run: RunId::from("r9"),
-                    task: TaskTarget::Task(7),
+                    run: RunId::new("r9"),
+                    task: TaskTarget::Task(TaskId(7)),
                     key: SignalKey::new("input", "answer"),
                 },
                 json!(42),
@@ -463,8 +463,8 @@ async fn signals_and_aborts_reach_the_host_with_exact_targets() {
         calls.aborts,
         vec![
             AbortTarget::Task {
-                run: RunId::from("r9"),
-                task: 3,
+                run: RunId::new("r9"),
+                task: TaskId(3),
             },
             AbortTarget::Run {
                 run: RunId::from("r9"),

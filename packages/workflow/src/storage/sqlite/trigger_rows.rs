@@ -30,13 +30,13 @@ pub async fn put_cursor(
         db.insert(TRIGGER_CURSORS)
             .value("binding", cursor.binding.as_str())
             .value("cursor_json", encode(cursor)?)
-            .value("updated_at", int(cursor.updated_at)?)
+            .value("updated_at", int(cursor.updated_at.0)?)
             .execute(db)
             .await?;
     } else {
         db.update(TRIGGER_CURSORS)
             .value("cursor_json", encode(cursor)?)
-            .value("updated_at", int(cursor.updated_at)?)
+            .value("updated_at", int(cursor.updated_at.0)?)
             .where_eq("binding", cursor.binding.as_str())
             .execute(db)
             .await?;
@@ -65,7 +65,7 @@ pub async fn put_lease(
             .value("binding", binding)
             .value("owner", lease.owner.as_str())
             .value("epoch", int(lease.epoch)?)
-            .value("heartbeat_at", int(lease.heartbeat_at)?)
+            .value("heartbeat_at", int(lease.heartbeat_at.0)?)
             .value("lease_json", encode(lease)?)
             .execute(db)
             .await?;
@@ -73,7 +73,7 @@ pub async fn put_lease(
         db.update(TRIGGER_LEASES)
             .value("owner", lease.owner.as_str())
             .value("epoch", int(lease.epoch)?)
-            .value("heartbeat_at", int(lease.heartbeat_at)?)
+            .value("heartbeat_at", int(lease.heartbeat_at.0)?)
             .value("lease_json", encode(lease)?)
             .where_eq("binding", binding)
             .execute(db)

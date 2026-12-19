@@ -306,7 +306,7 @@ pub async fn wait_and_sleep(fixtures: &dyn Fixtures, backend: Backend) {
     harness.settle().await;
     let result = harness.result(&run).await;
     assert_eq!(result["v"], json!("yes"));
-    assert_eq!(result["slept"], json!(signalled.saturating_add(5_000)));
+    assert_eq!(result["slept"], json!(signalled.plus_millis(5_000)));
 }
 
 /// [`Scenario::Context`]: input, parameters, the recorded clock, documents and the log.
@@ -491,7 +491,7 @@ pub async fn outline_in_live_graph(fixtures: &dyn Fixtures, backend: Backend) {
         graph
             .nodes
             .iter()
-            .map(|node| (node.step_key.clone(), node.status))
+            .map(|node| (node.step_key.to_string(), node.status))
             .collect()
     };
     let admitted = harness.engine.inspect(&run).await.expect("inspect").graph;

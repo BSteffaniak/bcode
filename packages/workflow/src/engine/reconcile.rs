@@ -471,7 +471,7 @@ pub fn reconcile(input: Input<'_>) -> Reconciled {
         pass.mark(task.unwrap_or(input.run.root_task), reason);
     }
     if let Some(limit) = input.run.policy.limits.max_wall_time_ms
-        && input.now.saturating_sub(input.run.created_at) > limit
+        && input.now.since(input.run.created_at) > limit
     {
         pass.mark(input.run.root_task, Some("wall_time_exceeded".into()));
     }

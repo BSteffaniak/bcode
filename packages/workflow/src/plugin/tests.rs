@@ -11,8 +11,8 @@ use bcode_workflow_models::contract::{
     TriggerKindsDescription, TriggerPollRequest, TriggerPollResponse, runtime, step, trigger,
 };
 use bcode_workflow_models::{
-    Diagnostic, EffectClass, PluginStep, ScriptStep, Step, StepKind, Submission, TaskOutcome,
-    TriggerBinding, TriggerEvent, Workflow,
+    Diagnostic, EffectClass, PluginStep, ScriptStep, Step, StepKind, Submission, TaskId,
+    TaskOutcome, Timestamp, TriggerBinding, TriggerEvent, Workflow,
 };
 use serde_json::{Value, json};
 
@@ -219,7 +219,7 @@ async fn plugin_steps_run_through_the_contract_and_resume_pending_work() {
         ["contribution_unavailable", "step_kind_skipped"]
     );
 
-    let clock = ManualClock::new(1_000);
+    let clock = ManualClock::new(Timestamp(1_000));
     let (engine, _) = engine(contributions, &clock);
     let workflow = Workflow::new(
         "math",
@@ -341,7 +341,7 @@ async fn plugin_steps_get_the_run_directory_their_aborts_and_lost_work_by_effect
         ContributionOptions::default(),
     )
     .await;
-    let clock = ManualClock::new(1_000);
+    let clock = ManualClock::new(Timestamp(1_000));
     let (engine, storage) = engine(contributions, &clock);
     let submit = |op: &str| {
         let mut submission = Submission::new(
@@ -367,7 +367,7 @@ async fn plugin_steps_get_the_run_directory_their_aborts_and_lost_work_by_effect
     let abort = jobs.aborts.lock().unwrap()[0].clone();
     assert_eq!(
         abort.idempotency_key,
-        format!("{}/{}", aborted.id, crate::models::task_label(2))
+        format!("{}/{}", aborted.id, crate::models::task_label(TaskId(2)))
     );
     assert_eq!(abort.handle, Some(json!({ "job": abort.idempotency_key })));
     assert_eq!(abort.reason.as_deref(), Some("owner cancelled"));
@@ -382,7 +382,7 @@ async fn plugin_steps_get_the_run_directory_their_aborts_and_lost_work_by_effect
     let job = |run: &bcode_workflow_models::RunRecord| {
         let storage = Arc::clone(&storage);
         let run = run.id.clone();
-        async move { storage.task(&run, 2).await.unwrap().unwrap() }
+        async move { storage.task(&run, TaskId(2)).await.unwrap().unwrap() }
     };
     match job(&unsafe_run).await.terminal_outcome() {
         Some(TaskOutcome::Failed { error }) => {
@@ -492,7 +492,7 @@ async fn plugin_triggers_admit_each_event_once_with_its_cursor() {
     assert!(contributions.triggers.get("feed").is_some());
     assert_eq!(codes(&contributions.diagnostics), ["trigger_kind_skipped"]);
 
-    let clock = ManualClock::new(1_000);
+    let clock = ManualClock::new(Timestamp(1_000));
     let (engine, storage) = engine(contributions, &clock);
     let mut workflow = Workflow::new("fed", Vec::new());
     workflow.triggers.push(
@@ -658,7 +658,7 @@ async fn a_disabled_runtime_plugin_leaves_a_clear_diagnostic_instead_of_running(
     assert!(problems[0].message.contains("test.lang-a is disabled"));
     assert!(contributions.runtimes.for_file("x.workflow.a").is_some());
 
-    let clock = ManualClock::new(1_000);
+    let clock = ManualClock::new(Timestamp(1_000));
     let (engine, _) = engine(contributions, &clock);
     let script = |language: &str| {
         let mut step = ScriptStep::new(language, format!("main.{language}"));

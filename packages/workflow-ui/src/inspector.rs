@@ -3,7 +3,7 @@
 //! Rows are built from state each frame. A row may carry a [`RowAction`] with its exact
 //! target (the run, task, gate or step it acts on); activating the row runs that action.
 
-use bcode_workflow_models::{RunId, RunStatus, StepKey, TaskOutcome, TaskState, Timestamp};
+use bcode_workflow_models::{RunId, RunStatus, Schema, StepKey, TaskOutcome, TaskState, Timestamp};
 use bcode_workflow_ui_models::{
     AbortTarget, GateKind, PersonRequestKind, RetryTarget, RunSnapshot, SessionRole, SignalTarget,
     TaskDetail, TaskTarget,
@@ -27,7 +27,7 @@ pub enum RowAction {
     /// Deny a gate.
     Deny(SignalTarget),
     /// Answer a gate with a value (opens a form).
-    Answer(SignalTarget, Option<serde_json::Value>),
+    Answer(SignalTarget, Option<Schema>),
     /// Abort a run or task.
     Abort(AbortTarget),
     /// Retry a run or task.
@@ -530,13 +530,10 @@ fn run_overview(context: &InspectorContext<'_>, snapshot: &RunSnapshot, b: &mut 
     ]));
     b.field(
         "started",
-        format!(
-            "{} ago",
-            age(context.now.saturating_sub(summary.created_at))
-        ),
+        format!("{} ago", age(context.now.since(summary.created_at))),
     );
     if let Some(ended) = summary.ended_at {
-        b.field("took", age(ended.saturating_sub(summary.created_at)));
+        b.field("took", age(ended.since(summary.created_at)));
     }
     if let Some(session) = &summary.session {
         b.field("session", session.clone());
@@ -584,7 +581,7 @@ fn run_overview(context: &InspectorContext<'_>, snapshot: &RunSnapshot, b: &mut 
     if summary.session.is_some() {
         b.action("Detach from the session", RowAction::Detach(run.clone()));
     }
-    b.action("Copy the run id", RowAction::Copy(run.clone()));
+    b.action("Copy the run id", RowAction::Copy(run.to_string()));
 }
 
 fn node_overview(
@@ -614,7 +611,7 @@ fn node_overview(
         b.field("task", crate::models::task_label(task.record.id));
         task_status_line(b, task);
         if let Some(started) = task.record.started_at {
-            b.field("running for", age(context.now.saturating_sub(started)));
+            b.field("running for", age(context.now.since(started)));
         }
     }
     let gates = snapshot.gates_of_step(key).count();
@@ -639,7 +636,7 @@ fn node_overview(
     if let Some(session) = task.and_then(|task| task.child_session.clone()) {
         b.action("Open its session", RowAction::OpenSession(session));
     }
-    b.action("Copy the step key", RowAction::Copy(key.clone()));
+    b.action("Copy the step key", RowAction::Copy(key.to_string()));
 }
 
 fn cluster_overview(open: &crate::state::RunView, key: &StepKey, b: &mut Builder<'_>) {
@@ -722,7 +719,7 @@ fn lineage(
         graph
             .plane()
             .and_then(|plane| plane.placement(item))
-            .map(|placed| placed.id.clone())
+            .map(|placed| placed.id.to_string())
     };
     let lineage = graph.lineage();
     let upstream: Vec<String> = lineage

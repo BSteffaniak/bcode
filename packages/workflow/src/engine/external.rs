@@ -185,7 +185,7 @@ pub async fn spawn_tasks(
             effect_open: None,
             retry: task.retry.or_else(|| owned.run.policy.retry.clone()),
             attempt: 0,
-            output_schema: task.output.map(|schema| schema.0),
+            output_schema: task.output,
             timeout_ms: task.timeout_ms,
             timed_out: false,
             abort_requested: false,

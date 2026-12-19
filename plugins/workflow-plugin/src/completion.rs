@@ -231,7 +231,7 @@ fn offers(host: &WorkflowHost, workspace: Option<PathBuf>) -> Vec<Offer> {
         }
         for run in runs.list.runs {
             offers.push(Offer {
-                label: run.run_id.clone(),
+                label: run.run_id.to_string(),
                 detail: format!("run of {} · {}", run.definition.name, run.status.as_str()),
             });
         }

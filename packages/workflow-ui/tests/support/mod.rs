@@ -14,7 +14,7 @@ use bcode_workflow_ui::models::Submission;
 use bcode_workflow_ui::models::{
     Block, Body, Catalog, CatalogEntry, DefinitionRef, DiscoveryRoot, Expr, JoinPolicy, MapStep,
     NodeStatus, Readiness, RootKind, RunId, RunStatus, Schema, SignalDelivery, SleepStep, Step,
-    StepKind, TaskOutcome, TaskState, TimeoutBehavior, Timestamp, WaitStep, Workflow,
+    StepKey, StepKind, TaskOutcome, TaskState, TimeoutBehavior, Timestamp, WaitStep, Workflow,
 };
 use bcode_workflow_ui::ui_models::{
     AbortTarget, CatalogSnapshot, FeedState, Gate, GateKind, PersonRequest, PersonWait,
@@ -29,7 +29,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::Sender;
 
 /// Engine time at the start of every test.
-pub const START: Timestamp = 1_700_000_000_000;
+pub const START: Timestamp = Timestamp(1_700_000_000_000);
 
 /// A control action the UI asked the host for, with its exact target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,7 +172,7 @@ impl EngineHost {
         let sessions = self.sessions.lock().unwrap().clone();
         let blocked = self.blocked.lock().unwrap().clone();
         for task in &mut snapshot.tasks {
-            let key = task.record.step_key.as_deref();
+            let key = task.record.step_key.as_ref().map(StepKey::as_str);
             if let Some(session) = key.and_then(|key| sessions.get(key)) {
                 task.child_session = Some(session.clone());
             }
@@ -321,7 +321,7 @@ impl WorkflowUiHost for EngineHost {
     }
 
     fn now(&self) -> Timestamp {
-        START + 60_000
+        START.plus_millis(60_000)
     }
 
     fn subscribe_catalog(&self) -> Result<Feed<CatalogSnapshot>, HostError> {
