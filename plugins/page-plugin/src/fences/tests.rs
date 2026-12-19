@@ -83,7 +83,7 @@ fn allowed_resources_are_fetched_when_the_message_completes() {
     assert_eq!(update.page_id.as_str(), "chart");
     assert_eq!(update.message_sequence, 7);
     assert_eq!(update.pending.len(), 0);
-    let page = update.page.as_ref().unwrap();
+    let page = shown(update);
     let html = page.html.clone().unwrap();
     assert!(
         html.contains("src=\"ext/"),
@@ -95,7 +95,7 @@ fn allowed_resources_are_fetched_when_the_message_completes() {
         Some(bcode_page_models::PAGE_STORE_ARTIFACT_ID)
     );
     // The page store serves the library by digest in bounded ranges.
-    let digest = page.libraries[0].asset.digest.clone();
+    let digest = page.libraries[0].asset.digest.0.clone();
     let range = library_range(&bcode_page_models::ReadLibraryRangeRequest {
         artifact_root: dir.path().display().to_string(),
         digest,
@@ -104,7 +104,12 @@ fn allowed_resources_are_fetched_when_the_message_completes() {
     })
     .unwrap();
     assert_eq!(range.total_bytes, b"window.Chart=1;".len() as u64);
-    assert_eq!(range.bytes, b"Char");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&range.bytes_base64)
+            .unwrap(),
+        b"Char"
+    );
     assert_eq!(*fetcher.requests.lock().unwrap(), [CHART]);
     // The same message again (a reopened or replayed session) writes and fetches nothing.
     let again = observe_message(
@@ -136,7 +141,7 @@ fn asked_resources_wait_durably_until_the_user_decides() {
     );
     let fence = FenceResourcesRequest {
         artifact_root: dir.path().display().to_string(),
-        page_id: PageId::new("chart").unwrap(),
+        page_id: "chart".to_owned(),
         source_digest: update.source_digest.clone(),
     };
     // Durable: a fresh plugin process reads the same pending state.
@@ -157,10 +162,8 @@ fn asked_resources_wait_durably_until_the_user_decides() {
     let update = &approved.updates[0];
     assert_eq!(update.pending.len(), 0);
     assert!(
-        update
-            .page
-            .as_ref()
-            .and_then(|page| page.html.as_deref())
+        shown(update)
+            .html
             .is_some_and(|html| html.contains("src=\"ext/"))
     );
     assert_eq!(pending(&fence).unwrap().urls.len(), 0);
@@ -202,7 +205,7 @@ fn denied_resources_are_recorded_as_not_fetched() {
         &ResolveFenceResourcesRequest {
             fence: FenceResourcesRequest {
                 artifact_root: other.path().display().to_string(),
-                page_id: PageId::new("chart").unwrap(),
+                page_id: "chart".to_owned(),
                 source_digest: asked.updates[0].source_digest.clone(),
             },
             approved: false,
@@ -244,7 +247,7 @@ fn a_second_fence_reuses_the_stored_library_without_fetching_or_asking() {
     let first = observe_message(&fetcher, &config, &message(dir.path())).unwrap();
     let fence = FenceResourcesRequest {
         artifact_root: dir.path().display().to_string(),
-        page_id: PageId::new("chart").unwrap(),
+        page_id: "chart".to_owned(),
         source_digest: first.updates[0].source_digest.clone(),
     };
     resolve(
@@ -267,7 +270,8 @@ fn a_second_fence_reuses_the_stored_library_without_fetching_or_asking() {
         0,
         "a stored library is not asked about"
     );
-    let page = update.page.as_ref().expect("the reused library renders");
+    assert!(update.page.is_some(), "the reused library renders");
+    let page = shown(update);
     assert_eq!(page.libraries.len(), 1);
     assert_eq!(fetcher.requests.lock().unwrap().len(), 1, "fetched once");
     assert_eq!(
@@ -284,16 +288,21 @@ fn library_ranges_refuse_unknown_digests() {
     let dir = tempfile::tempdir().unwrap();
     let missing = library_range(&bcode_page_models::ReadLibraryRangeRequest {
         artifact_root: dir.path().display().to_string(),
-        digest: bcode_page_models::AssetDigest("a".repeat(64)),
+        digest: "a".repeat(64),
         offset: 0,
         length: 8,
     });
     assert!(missing.is_err());
     let invalid = library_range(&bcode_page_models::ReadLibraryRangeRequest {
         artifact_root: dir.path().display().to_string(),
-        digest: bcode_page_models::AssetDigest("../x".to_owned()),
+        digest: "../x".to_owned(),
         offset: 0,
         length: 8,
     });
     assert!(invalid.is_err());
+}
+
+/// The page an update shows, read back from its artifact metadata.
+fn shown(update: &bcode_page_models::FenceResourcesUpdate) -> bcode_page_models::PageRef {
+    serde_json::from_value(update.page.clone().expect("a shown page")).expect("a page reference")
 }

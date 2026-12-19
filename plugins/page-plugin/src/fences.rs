@@ -20,12 +20,14 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use base64::Engine as _;
+
 use bcode_page::resources::{SourceDecision, Transport};
 use bcode_page::store::{PageDraft, PageStore};
 use bcode_page_models::{
-    FenceResources, FenceResourcesRequest, FenceResourcesUpdate, ObserveMessageRequest, PageOwner,
-    PagePolicy, PageResourceIssue, PageResourcesResponse, PageVersionRecord, PendingFenceResources,
-    ResolveFenceResourcesRequest,
+    AssetDigest, FenceResources, FenceResourcesRequest, FenceResourcesUpdate,
+    ObserveMessageRequest, PageId, PageOwner, PagePolicy, PageResourceIssue, PageResourcesResponse,
+    PageVersionRecord, PendingFenceResources, ResolveFenceResourcesRequest,
 };
 
 use crate::PluginPageConfig;
@@ -33,6 +35,11 @@ use bcode_page::resources::Fetcher;
 
 /// Why a URL the user denied was not fetched.
 pub const DENIED_BY_USER: &str = "denied by the user";
+
+/// The page a request names, validated.
+fn page_id_of(page_id: &str) -> Result<PageId, String> {
+    PageId::new(page_id).map_err(|error| error.to_string())
+}
 
 fn store_of(root: &str) -> Result<PageStore, String> {
     let root = Path::new(root);
@@ -75,10 +82,17 @@ pub fn library_range(
 ) -> Result<bcode_page_models::LibraryRange, String> {
     let store = store_of(&request.artifact_root)?;
     let (total_bytes, bytes) = store
-        .asset_range(&request.digest, request.offset, request.length)
+        .asset_range(
+            &AssetDigest(request.digest.clone()),
+            request.offset,
+            request.length,
+        )
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "the library is not stored".to_owned())?;
-    Ok(bcode_page_models::LibraryRange { total_bytes, bytes })
+    Ok(bcode_page_models::LibraryRange {
+        total_bytes,
+        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
 }
 
 fn update_of(
@@ -88,13 +102,21 @@ fn update_of(
     let Some(resources) = &record.resources else {
         return Ok(None);
     };
+    let page = shown_page(store, record)?
+        .map(|page| serde_json::to_value(page).map_err(|error| error.to_string()))
+        .transpose()?;
     Ok(Some(FenceResourcesUpdate {
-        page_id: record.page_id.clone(),
+        page_id: record.page_id.as_str().to_owned(),
         source_digest: resources.source_digest.clone(),
         message_sequence: resources.message_sequence,
-        page: shown_page(store, record)?,
+        page,
         pending: resources.pending.clone(),
-        not_fetched: resources.not_fetched.clone(),
+        not_fetched: resources
+            .not_fetched
+            .iter()
+            .cloned()
+            .map(Into::into)
+            .collect(),
         agent_id: resources.agent_id.clone(),
     }))
 }
@@ -247,7 +269,7 @@ pub fn resolve(
     let fence = &request.fence;
     let store = store_of(&fence.artifact_root)?;
     let Some(record) = store
-        .fence_version(&fence.page_id, &fence.source_digest)
+        .fence_version(&page_id_of(&fence.page_id)?, &fence.source_digest)
         .map_err(|error| error.to_string())?
     else {
         return Ok(PageResourcesResponse::default());
@@ -313,7 +335,7 @@ pub fn resolve(
 pub fn pending(request: &FenceResourcesRequest) -> Result<PendingFenceResources, String> {
     let store = store_of(&request.artifact_root)?;
     Ok(store
-        .fence_version(&request.page_id, &request.source_digest)
+        .fence_version(&page_id_of(&request.page_id)?, &request.source_digest)
         .map_err(|error| error.to_string())?
         .and_then(|record| record.resources)
         .map(|resources| PendingFenceResources {

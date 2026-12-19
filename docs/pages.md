@@ -489,7 +489,7 @@ Inline `page` fences are Markdown content and keep rendering unless `[page] inli
 ## For developers
 
 * `bcode_page_models` (leaf): `PageId`, `PageVersion`, `PageSource`, `PagePolicy`, `PageOwner`,
-  `PageRef`, the `bcode.page` artifact schema and the `bcode.page/v1` service contract.
+  `PageRef`, the `bcode.page` artifact schema and the `page/v1` service contract (declared in `packages/page/models/bpdl/page.bpdl`, generated into `bcode_page_models::contract`; a page crosses it as its artifact metadata JSON).
 * `bcode_page`: fence parsing, sanitization (html5ever tokenizer), CSP, export, the store, and
   `resources` (discovery, the source policy, bounded fetching, SRI, rewriting to assets; the
   HTTP fetcher is behind the `fetch` feature).

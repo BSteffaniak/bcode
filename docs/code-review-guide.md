@@ -964,7 +964,7 @@ On the review screen:
   rendered, HTML bodies kept with their parts), findings, and the citations numbered by first use
   and listed at the end with where they are (permalinks as in markdown), how they relate and
   verified, and their excerpt; each citation's badge links to its entry. The page plugin serves
-  it on its own loopback origin (`bcode.page/v1` `serve`) with the same capability token, `Host`
+  it on its own loopback origin (`page/v1` `serve`) with the same capability token, `Host`
   checks and content security policy as any page: network off, scripts as `[page] js` allows. Without the plugin
   the page is written as a self-contained file to the temporary directory and opened.
 * **Templates.** `Guide: walk me through this review, with a template…` (also in the AI menu)

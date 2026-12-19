@@ -372,10 +372,10 @@ TUI adapter), message segments in session view, page blocks in the transcript, t
 * **The browser view is served by the page plugin inside the daemon**, not by the server crate:
   one loopback listener per page (a per-port origin), a capability token in the path, `Host`
   checks against DNS rebinding, CSP from the page policy, SSE live update admitted by script
-  hash. The TUI asks the plugin through the `bcode.page/v1` service and falls back to a file
+  hash. The TUI asks the plugin through the `page/v1` service and falls back to a file
   export when the plugin is disabled or `[page] browser = "file"`.
 * **Fence promotion runs in the page plugin.** The server feeds each completed assistant message
-  with fences to the plugin (`observe_message` on `bcode.page/v1`) off the publishing path; the
+  with fences to the plugin (`observe-message` on `page/v1`) off the publishing path; the
   plugin writes the session's page store (idempotent), fetches what `[page.sources]` allows and
   reports each fence's resource state. The server records it as a `page_resources_resolved`
   event (storage feature `page_resources_resolved`, `compat`) and routes waiting URLs through a
@@ -431,7 +431,7 @@ adapter contract version 6). Deviations from the plan above:
   exactly what the user's own input produced. Only activations caused by the user's input act;
   activations scripts request on their own are dropped with a notice. In the browser view, the
   server cannot observe user activation: posts are token- and origin-checked, bounded and
-  queued, and the terminal that served the page polls them (`take_messages` on `bcode.page/v1`)
+  queued, and the terminal that served the page polls them (`take-messages` on `page/v1`)
   and delivers them the same way.
 * **Persisted `localStorage`** is written by the terminal under the session's page store
   (`pages/storage/<page-id>.json`) for pages whose policy asks for it, like clipboard images

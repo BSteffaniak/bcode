@@ -1,0 +1,161 @@
+/// The page owner: serving agent-authored HTML pages on a local origin,
+/// promoting the `page` fences of assistant messages and fetching the external
+/// resources they ask for, and the page store's libraries.
+plugin bcode.page version 1;
+
+capability PAGE = bcode.page.serve;
+
+/// The page owner's service. The operations share one interface, so every one is a
+/// `command`. A page travels as its stored artifact metadata (`PageRef`'s JSON), which
+/// the page models own and version; a page identity is a string, validated where it is
+/// read.
+@capability(PAGE)
+@interface-version(1)
+interface page {
+    /// A page to serve.
+    record serve-page-request {
+        /// The page rendering to serve: a `PageRef` as its artifact metadata.
+        page: json,
+    }
+
+    /// A served page.
+    record serve-page-response {
+        /// Capability URL of the served page on its local origin.
+        url: string,
+    }
+
+    /// One bounded range of a library in a session's page store.
+    record read-library-range-request {
+        /// The session's artifact directory (absolute).
+        artifact_root: string,
+        /// The library's digest.
+        digest: string,
+        /// First byte.
+        offset: u64,
+        /// Most bytes.
+        length: u32,
+    }
+
+    /// One range of a library.
+    record library-range {
+        /// The library's size.
+        total_bytes: u64,
+        /// The bytes from the requested offset (at most the requested length), base64 with
+        /// the standard alphabet.
+        bytes_base64: string,
+    }
+
+    /// A completed assistant message whose `page` fences to promote.
+    record observe-message-request {
+        /// The session's artifact directory (absolute).
+        artifact_root: string,
+        /// Canonical sequence of the message.
+        message_sequence: u64,
+        /// Creation time of the message, Unix milliseconds.
+        created_at_ms: u64,
+        /// The message text.
+        text: string,
+        /// Agent that authored the message.
+        agent_id: string?,
+    }
+
+    /// One fence of a message, by identity.
+    record fence-resources-request {
+        /// The session's artifact directory (absolute).
+        artifact_root: string,
+        /// Page identity.
+        page_id: string,
+        /// SHA-256 (hex) of the fence's sanitized HTML.
+        source_digest: string,
+    }
+
+    /// The user's decision on the resources a fence waits for.
+    record resolve-fence-resources-request {
+        /// The fence.
+        fence: fence-resources-request,
+        /// Whether the user approved fetching.
+        approved: bool,
+        /// The URLs the decision covers (those the approval listed).
+        urls: list<string>,
+    }
+
+    /// The resources a fence still waits for.
+    record pending-fence-resources {
+        /// Canonical sequence of the message that holds the fence.
+        @default message_sequence: u64,
+        /// URLs waiting for approval.
+        @default urls: list<string>,
+        /// Agent that authored the message.
+        @default agent_id: string?,
+    }
+
+    /// A page resource that was not fetched, and why.
+    record resource-issue {
+        /// The URL.
+        url: string,
+        /// Why it was not fetched.
+        reason: string,
+    }
+
+    /// A fence's resources changed state.
+    record fence-resources-update {
+        /// Page identity.
+        page_id: string,
+        /// SHA-256 (hex) of the fence's sanitized HTML.
+        source_digest: string,
+        /// Canonical sequence of the message that holds the fence.
+        message_sequence: u64,
+        /// The page with what was fetched (a `PageRef`), when a version with resources was
+        /// stored.
+        page: json?,
+        /// URLs waiting for approval.
+        @default pending: list<string>,
+        /// URLs not fetched, with the reason.
+        @default not_fetched: list<resource-issue>,
+        /// Agent that authored the message.
+        agent_id: string?,
+    }
+
+    /// Fences whose resources changed state.
+    record page-resources-response {
+        @default updates: list<fence-resources-update>,
+    }
+
+    /// A `window.bcode.<method>(payload)` call from a served page.
+    record page-bridge-message {
+        /// Page identity.
+        page_id: string,
+        /// Page title, when known.
+        title: string?,
+        /// The bridge method (`send`).
+        method: string,
+        /// The argument as JSON (`null` when absent), at most `MAX_BRIDGE_PAYLOAD_BYTES`.
+        payload: string,
+    }
+
+    /// Messages served pages sent, oldest first.
+    record take-page-messages-response {
+        @default messages: list<page-bridge-message>,
+    }
+
+    /// Serve a page on its own local origin and return its URL.
+    command serve(request: serve-page-request) -> serve-page-response;
+
+    /// Promote the complete `page` fences of a completed assistant message, fetching the
+    /// external resources `[page.sources]` allows.
+    command observe-message(request: observe-message-request) -> page-resources-response;
+
+    /// Fetch (approved) or refuse (denied) the resources a fence waits for.
+    command resolve-fence-resources(request: resolve-fence-resources-request)
+        -> page-resources-response;
+
+    /// The resources a fence still waits for.
+    command pending-fence-resources(request: fence-resources-request)
+        -> pending-fence-resources;
+
+    /// One bounded range of a library in a session's page store.
+    command read-library-range(request: read-library-range-request) -> library-range;
+
+    /// Take the messages served pages sent through `window.bcode.send`, oldest first.
+    command take-messages() -> take-page-messages-response;
+}

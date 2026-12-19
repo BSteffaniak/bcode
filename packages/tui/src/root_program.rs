@@ -15,6 +15,9 @@ use super::effects::TuiEffectResult;
 use super::history_flow;
 use super::invalidation::{InvalidationKey, TemporalRegistry};
 use super::session_flow::ActiveChat;
+use bcode_page_models::contract::client::{
+    ServeEndpoint as PageServeEndpoint, TakeMessagesEndpoint as PageTakeMessagesEndpoint,
+};
 
 /// Typed Bcode event admitted to the root TUI runtime.
 #[allow(dead_code)]
@@ -1051,24 +1054,27 @@ impl BcodeRuntimeModel {
                     }
                 }
             };
-            let url = match (
-                &client,
-                serde_json::to_vec(&bcode_page_models::ServePageRequest {
-                    page: (*page).clone(),
-                }),
-            ) {
-                (Some(client), Ok(payload)) => client
+            let payload = serde_json::to_value(&*page).ok().and_then(|page| {
+                bcode_plugin_sdk::endpoint_request_payload::<PageServeEndpoint>(
+                    &bcode_page_models::contract::client::ServeRequest {
+                        request: bcode_page_models::ServePageRequest { page },
+                    },
+                )
+                .ok()
+            });
+            let url = match (&client, payload) {
+                (Some(client), Some(payload)) => client
                     .invoke_plugin_service(
                         bcode_page_models::PAGE_PLUGIN_ID.to_owned(),
-                        bcode_page_models::PAGE_SERVICE_INTERFACE_ID.to_owned(),
-                        bcode_page_models::OP_SERVE_PAGE.to_owned(),
+                        bcode_page_models::contract::INTERFACE_ID_STR.to_owned(),
+                        bcode_page_models::contract::OP_SERVE.as_str().to_owned(),
                         payload,
                     )
                     .await
                     .ok()
                     .filter(|response| response.error.is_none())
                     .and_then(|response| {
-                        serde_json::from_slice::<bcode_page_models::ServePageResponse>(
+                        bcode_plugin_sdk::decode_endpoint_response_payload::<PageServeEndpoint>(
                             &response.payload,
                         )
                         .ok()
@@ -4741,20 +4747,28 @@ impl BcodeRuntimeModel {
                 bmux_tui_runtime::CommandKey::new("bcode.page.bridge_poll"),
                 async move {
                     tokio::time::sleep(PAGE_BRIDGE_POLL_INTERVAL).await;
-                    let messages = client
-                        .invoke_plugin_service(
-                            bcode_page_models::PAGE_PLUGIN_ID.to_owned(),
-                            bcode_page_models::PAGE_SERVICE_INTERFACE_ID.to_owned(),
-                            bcode_page_models::OP_TAKE_MESSAGES.to_owned(),
-                            b"{}".to_vec(),
-                        )
-                        .await
-                        .ok()
+                    let payload =
+                        bcode_plugin_sdk::endpoint_request_payload::<PageTakeMessagesEndpoint>(&());
+                    let response = match payload {
+                        Ok(payload) => client
+                            .invoke_plugin_service(
+                                bcode_page_models::PAGE_PLUGIN_ID.to_owned(),
+                                bcode_page_models::contract::INTERFACE_ID_STR.to_owned(),
+                                bcode_page_models::contract::OP_TAKE_MESSAGES
+                                    .as_str()
+                                    .to_owned(),
+                                payload,
+                            )
+                            .await
+                            .ok(),
+                        Err(_) => None,
+                    };
+                    let messages = response
                         .filter(|response| response.error.is_none())
                         .and_then(|response| {
-                            serde_json::from_slice::<bcode_page_models::TakePageMessagesResponse>(
-                                &response.payload,
-                            )
+                            bcode_plugin_sdk::decode_endpoint_response_payload::<
+                                PageTakeMessagesEndpoint,
+                            >(&response.payload)
                             .ok()
                         })
                         .map(|response| response.messages)

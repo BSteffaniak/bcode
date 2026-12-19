@@ -13,6 +13,30 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// The page owner's contract generated from `bpdl/page.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/page.rs"));
+}
+
+/// Interface identity, operations and endpoints of `page/v1`, the page owner's service
+/// (serving, fence promotion and resources, library ranges, bridge messages). A page crosses
+/// it as its artifact metadata JSON ([`PageRef`]) and a page identity as a string, which
+/// readers validate into a [`PageId`].
+pub use bpdl::page as contract;
+pub use bpdl::page::{
+    FenceResourcesRequest, FenceResourcesUpdate, LibraryRange, ObserveMessageRequest,
+    PageBridgeMessage, PageResourcesResponse, PendingFenceResources, ReadLibraryRangeRequest,
+    ResolveFenceResourcesRequest, ServePageRequest, ServePageResponse, TakePageMessagesResponse,
+};
+
 /// Tool artifact schema of a page produced by a tool.
 pub const PAGE_ARTIFACT_SCHEMA: &str = "bcode.page";
 /// Current [`PAGE_ARTIFACT_SCHEMA`] version; its metadata is a [`PageRef`].
@@ -23,12 +47,8 @@ pub const PAGE_FENCE_INFO: &str = "page";
 pub const INLINE_PAGE_ID_PREFIX: &str = "inline-";
 /// Longest page identity, in bytes.
 pub const MAX_PAGE_ID_BYTES: usize = 64;
-/// Versioned service interface of the page owner (serving and export).
-pub const PAGE_SERVICE_INTERFACE_ID: &str = "bcode.page/v1";
 /// Plugin identity of the bundled page plugin.
 pub const PAGE_PLUGIN_ID: &str = "bcode.page";
-/// Service operation: serve a page on a local origin and return its URL.
-pub const OP_SERVE_PAGE: &str = "serve";
 
 /// Stable page identity within its owner (a session).
 ///
@@ -389,6 +409,24 @@ pub struct PageResourceIssue {
     pub reason: String,
 }
 
+impl From<contract::ResourceIssue> for PageResourceIssue {
+    fn from(issue: contract::ResourceIssue) -> Self {
+        Self {
+            url: issue.url,
+            reason: issue.reason,
+        }
+    }
+}
+
+impl From<PageResourceIssue> for contract::ResourceIssue {
+    fn from(issue: PageResourceIssue) -> Self {
+        Self {
+            url: issue.url,
+            reason: issue.reason,
+        }
+    }
+}
+
 /// The external resources of a promoted `page` fence.
 ///
 /// What was fetched, what waits for the user's approval and what was not fetched. Stored with
@@ -413,173 +451,15 @@ pub struct FenceResources {
     pub not_fetched: Vec<PageResourceIssue>,
 }
 
-/// Service operation: promote the complete `page` fences of a completed assistant message,
-/// fetching the external resources `[page.sources]` allows ([`ObserveMessageRequest`] →
-/// [`PageResourcesResponse`]).
-pub const OP_OBSERVE_MESSAGE: &str = "observe_message";
-/// Service operation: fetch (approved) or refuse (denied) the resources a fence waits for
-/// ([`ResolveFenceResourcesRequest`] → [`PageResourcesResponse`]).
-pub const OP_RESOLVE_FENCE_RESOURCES: &str = "resolve_fence_resources";
-/// Service operation: the resources a fence still waits for ([`FenceResourcesRequest`] →
-/// [`PendingFenceResources`]).
-pub const OP_PENDING_FENCE_RESOURCES: &str = "pending_fence_resources";
-
 /// Session artifact identity under which the page store serves its libraries.
 ///
 /// Libraries are keyed by digest ([`library_reference_key`]). Pages no tool artifact carries (promoted `page` fences) name it
 /// as their [`PageRef::library_artifact`]; the host routes reads of it to the page owner
-/// ([`OP_READ_LIBRARY_RANGE`]).
+/// (`page/v1`'s `read-library-range`).
 pub const PAGE_STORE_ARTIFACT_ID: &str = "bcode.page.store";
 
-/// Service operation: one bounded range of a library in a session's page store
-/// ([`ReadLibraryRangeRequest`] → [`LibraryRange`]).
-pub const OP_READ_LIBRARY_RANGE: &str = "read_library_range";
-
-/// Request of [`OP_READ_LIBRARY_RANGE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadLibraryRangeRequest {
-    /// The session's artifact directory (absolute).
-    pub artifact_root: String,
-    /// The library.
-    pub digest: AssetDigest,
-    /// First byte.
-    pub offset: u64,
-    /// Most bytes.
-    pub length: u32,
-}
-
-/// Response of [`OP_READ_LIBRARY_RANGE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LibraryRange {
-    /// The library's size.
-    pub total_bytes: u64,
-    /// The bytes from the requested offset (at most the requested length).
-    pub bytes: Vec<u8>,
-}
-
-/// Request of [`OP_OBSERVE_MESSAGE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObserveMessageRequest {
-    /// The session's artifact directory (absolute).
-    pub artifact_root: String,
-    /// Canonical sequence of the message.
-    pub message_sequence: u64,
-    /// Creation time of the message, Unix milliseconds.
-    pub created_at_ms: u64,
-    /// The message text.
-    pub text: String,
-    /// Agent that authored the message.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-}
-
-/// One fence of a message, by identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FenceResourcesRequest {
-    /// The session's artifact directory (absolute).
-    pub artifact_root: String,
-    /// Page identity.
-    pub page_id: PageId,
-    /// SHA-256 (hex) of the fence's sanitized HTML.
-    pub source_digest: String,
-}
-
-/// Request of [`OP_RESOLVE_FENCE_RESOURCES`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResolveFenceResourcesRequest {
-    /// The fence.
-    pub fence: FenceResourcesRequest,
-    /// Whether the user approved fetching.
-    pub approved: bool,
-    /// The URLs the decision covers (those the approval listed).
-    pub urls: Vec<String>,
-}
-
-/// Response of [`OP_PENDING_FENCE_RESOURCES`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingFenceResources {
-    /// Canonical sequence of the message that holds the fence.
-    pub message_sequence: u64,
-    /// URLs waiting for approval.
-    pub urls: Vec<String>,
-    /// Agent that authored the message.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-}
-
-/// A fence's resources changed state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FenceResourcesUpdate {
-    /// Page identity.
-    pub page_id: PageId,
-    /// SHA-256 (hex) of the fence's sanitized HTML.
-    pub source_digest: String,
-    /// Canonical sequence of the message that holds the fence.
-    pub message_sequence: u64,
-    /// The page with what was fetched, when a version with resources was stored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub page: Option<PageRef>,
-    /// URLs waiting for approval.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending: Vec<String>,
-    /// URLs not fetched, with the reason.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub not_fetched: Vec<PageResourceIssue>,
-    /// Agent that authored the message.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-}
-
-/// Response of [`OP_OBSERVE_MESSAGE`] and [`OP_RESOLVE_FENCE_RESOURCES`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PageResourcesResponse {
-    /// Fences whose resources changed state.
-    pub updates: Vec<FenceResourcesUpdate>,
-}
-
-/// Service operation: take the messages served pages sent through `window.bcode.send`.
-///
-/// Messages come oldest first; the caller delivers them to the session the same way as
-/// messages from pages in the terminal.
-pub const OP_TAKE_MESSAGES: &str = "take_messages";
 /// Most bytes of one bridge message payload.
 pub const MAX_BRIDGE_PAYLOAD_BYTES: usize = 16 * 1024;
-
-/// A `window.bcode.<method>(payload)` call from a page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PageBridgeMessage {
-    /// The page.
-    pub page_id: PageId,
-    /// Page title, when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    /// The bridge method (`send`).
-    pub method: String,
-    /// The argument as JSON (`null` when absent), at most [`MAX_BRIDGE_PAYLOAD_BYTES`].
-    pub payload: String,
-}
-
-/// Response of [`OP_TAKE_MESSAGES`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TakePageMessagesResponse {
-    /// Messages, oldest first.
-    #[serde(default)]
-    pub messages: Vec<PageBridgeMessage>,
-}
-
-/// Request of [`OP_SERVE_PAGE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServePageRequest {
-    /// The page rendering to serve.
-    pub page: PageRef,
-}
-
-/// Response of [`OP_SERVE_PAGE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServePageResponse {
-    /// Capability URL of the served page on its local origin.
-    pub url: String,
-}
 
 #[cfg(test)]
 mod tests {

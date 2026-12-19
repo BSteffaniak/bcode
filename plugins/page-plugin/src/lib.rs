@@ -13,7 +13,7 @@
 //!   media) are fetched when a page is written, after the `[page] sources` policy and the
 //!   tool approval allow them (preparation reports the URLs as web operations), and stored as
 //!   page assets ([`bcode_page::resources`]). The result reports what was not fetched.
-//! * Service [`PAGE_SERVICE_INTERFACE_ID`] serves a page on its own localhost origin for the
+//! * Service `page/v1` ([`contract`]) serves a page on its own localhost origin for the
 //!   browser view ([`serve`]).
 //! * The TUI adapter (feature `tui`) renders the artifact's header and embeds the page; the
 //!   host lays it out with `bmux_html_view`. Without this plugin the artifact shows its
@@ -35,9 +35,9 @@ use bcode_page::resources::{
 };
 use bcode_page::store::{AssetInput, PageDraft, PageStore};
 use bcode_page_models::{
-    NetworkPolicy, OP_SERVE_PAGE, PAGE_ARTIFACT_SCHEMA, PAGE_ARTIFACT_SCHEMA_VERSION,
-    PAGE_PLUGIN_ID, PAGE_SERVICE_INTERFACE_ID, PageId, PageOpen, PageOwner, PagePolicy, PageRef,
-    PageVersionRecord, ScriptPolicy, ServePageRequest, ServePageResponse,
+    NetworkPolicy, PAGE_ARTIFACT_SCHEMA, PAGE_ARTIFACT_SCHEMA_VERSION, PAGE_PLUGIN_ID, PageId,
+    PageOpen, PageOwner, PagePolicy, PageRef, PageVersionRecord, ScriptPolicy, ServePageResponse,
+    contract,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
@@ -199,7 +199,7 @@ impl RustPlugin for PagePlugin {
             _ if tool_service::is_tool_request(&context.request) => {
                 self.invoke_tool_service(&context)
             }
-            PAGE_SERVICE_INTERFACE_ID => self.invoke_page_service(&context),
+            contract::INTERFACE_ID_STR => self.invoke_page_service(&context),
             bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => guidance::invoke(&context),
             _ => ServiceResponse::error(
                 "unsupported_interface",
@@ -508,11 +508,6 @@ const fn tool_error(output: String) -> ToolInvocationResponse {
     }
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
-}
-
 /// The tool response of a stored version: a bounded confirmation and a page artifact.
 fn page_response(
     tool_call_id: &str,
@@ -712,69 +707,70 @@ impl PagePlugin {
     }
 
     fn invoke_page_service(&self, context: &NativeServiceContext) -> ServiceResponse {
+        use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
+        use contract::client::{
+            ObserveMessageEndpoint, PendingFenceResourcesEndpoint, ReadLibraryRangeEndpoint,
+            ResolveFenceResourcesEndpoint, ServeEndpoint, TakeMessagesEndpoint,
+        };
         let request = &context.request;
         let config = PluginPageConfig::of(context);
-        match request.operation.as_str() {
-            bcode_page_models::OP_OBSERVE_MESSAGE => {
-                return match request.payload_json::<bcode_page_models::ObserveMessageRequest>() {
-                    Ok(observe) => {
-                        fences::observe_message(self.fetcher.as_ref(), &config, &observe)
-                            .map_or_else(
-                                |error| ServiceResponse::error("observe_failed", error),
-                                |response| json_response(&response),
-                            )
-                    }
-                    Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
-                };
-            }
-            bcode_page_models::OP_RESOLVE_FENCE_RESOURCES => {
-                return match request
-                    .payload_json::<bcode_page_models::ResolveFenceResourcesRequest>()
-                {
-                    Ok(resolve) => fences::resolve(self.fetcher.as_ref(), &config, &resolve)
-                        .map_or_else(
-                            |error| ServiceResponse::error("resolve_failed", error),
-                            |response| json_response(&response),
-                        ),
-                    Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
-                };
-            }
-            bcode_page_models::OP_READ_LIBRARY_RANGE => {
-                return match request.payload_json::<bcode_page_models::ReadLibraryRangeRequest>() {
-                    Ok(read) => fences::library_range(&read).map_or_else(
-                        |error| ServiceResponse::error("read_failed", error),
-                        |range| json_response(&range),
+        let operation = request.operation.as_str();
+        if operation == contract::OP_OBSERVE_MESSAGE.as_str() {
+            return match decode_endpoint_request::<ObserveMessageEndpoint>(request) {
+                Ok(call) => fences::observe_message(self.fetcher.as_ref(), &config, &call.request)
+                    .map_or_else(
+                        |error| ServiceResponse::error("observe_failed", error),
+                        |response| endpoint_response::<ObserveMessageEndpoint>(&response),
                     ),
-                    Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
-                };
-            }
-            bcode_page_models::OP_PENDING_FENCE_RESOURCES => {
-                return match request.payload_json::<bcode_page_models::FenceResourcesRequest>() {
-                    Ok(fence) => fences::pending(&fence).map_or_else(
-                        |error| ServiceResponse::error("pending_failed", error),
-                        |response| json_response(&response),
+                Err(response) => response,
+            };
+        }
+        if operation == contract::OP_RESOLVE_FENCE_RESOURCES.as_str() {
+            return match decode_endpoint_request::<ResolveFenceResourcesEndpoint>(request) {
+                Ok(call) => fences::resolve(self.fetcher.as_ref(), &config, &call.request)
+                    .map_or_else(
+                        |error| ServiceResponse::error("resolve_failed", error),
+                        |response| endpoint_response::<ResolveFenceResourcesEndpoint>(&response),
                     ),
-                    Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
-                };
-            }
-            _ => {}
+                Err(response) => response,
+            };
         }
-        if request.operation == bcode_page_models::OP_TAKE_MESSAGES {
-            return json_response(&bcode_page_models::TakePageMessagesResponse {
-                messages: self.server.take_messages("client"),
-            });
+        if operation == contract::OP_READ_LIBRARY_RANGE.as_str() {
+            return match decode_endpoint_request::<ReadLibraryRangeEndpoint>(request) {
+                Ok(call) => fences::library_range(&call.request).map_or_else(
+                    |error| ServiceResponse::error("read_failed", error),
+                    |range| endpoint_response::<ReadLibraryRangeEndpoint>(&range),
+                ),
+                Err(response) => response,
+            };
         }
-        if request.operation != OP_SERVE_PAGE {
-            return ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported page service operation",
-            );
+        if operation == contract::OP_PENDING_FENCE_RESOURCES.as_str() {
+            return match decode_endpoint_request::<PendingFenceResourcesEndpoint>(request) {
+                Ok(call) => fences::pending(&call.request).map_or_else(
+                    |error| ServiceResponse::error("pending_failed", error),
+                    |response| endpoint_response::<PendingFenceResourcesEndpoint>(&response),
+                ),
+                Err(response) => response,
+            };
         }
-        let serve_request = match request.payload_json::<ServePageRequest>() {
-            Ok(serve_request) => serve_request,
+        if operation == contract::OP_TAKE_MESSAGES.as_str() {
+            return match decode_endpoint_request::<TakeMessagesEndpoint>(request) {
+                Ok(()) => endpoint_response::<TakeMessagesEndpoint>(
+                    &bcode_page_models::TakePageMessagesResponse {
+                        messages: self.server.take_messages("client"),
+                    },
+                ),
+                Err(response) => response,
+            };
+        }
+        let serve_request = match decode_endpoint_request::<ServeEndpoint>(request) {
+            Ok(call) => call.request,
+            Err(response) => return response,
+        };
+        let page = match serde_json::from_value::<PageRef>(serve_request.page) {
+            Ok(page) => page,
             Err(error) => return ServiceResponse::error("invalid_request", error.to_string()),
         };
-        let page = serve_request.page;
         let Some(version) = serve::ServedVersion::of_page_ref(&page, config.cap(&page.policy))
         else {
             return ServiceResponse::error("unavailable", "the page carries no renderable HTML");
@@ -788,7 +784,7 @@ impl PagePlugin {
             Ok(url) => {
                 self.server
                     .set_title("client", page.page_id.as_str(), page.title.clone());
-                json_response(&ServePageResponse { url })
+                endpoint_response::<ServeEndpoint>(&ServePageResponse { url })
             }
             Err(error) => ServiceResponse::error("serve_failed", error.to_string()),
         }
@@ -1167,16 +1163,17 @@ fn tool_definitions() -> Vec<ToolDefinition> {
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     #[cfg(feature = "tui")]
-    {
-        bcode_plugin_sdk::definition::ProductRegistrations {
-            frontend: Some(page_tui_registry),
-            ..bcode_plugin_sdk::definition::ProductRegistrations::default()
-        }
-    }
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
+        frontend: Some(page_tui_registry),
+        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
+    };
     #[cfg(not(feature = "tui"))]
-    {
-        bcode_plugin_sdk::definition::ProductRegistrations::default()
-    }
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
+    registrations.with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+        contract::INTERFACE_ID,
+        contract::SERVICE_CONTRACT,
+        bcode_page_models::bpdl::SERVICE_PACKAGES,
+    ))
 }
 
 bcode_plugin_sdk::define_plugin!(

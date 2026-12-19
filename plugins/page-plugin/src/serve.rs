@@ -455,9 +455,9 @@ fn bridge(page: &Page, stream: &TcpStream, request: &Request) -> std::io::Result
         return respond(stream, 400, "text/plain", &[], b"bad request");
     };
     let payload = post.payload.to_string();
-    let Ok(page_id) = bcode_page_models::PageId::new(page.id.clone()) else {
+    if bcode_page_models::PageId::new(page.id.clone()).is_err() {
         return respond(stream, 400, "text/plain", &[], b"bad request");
-    };
+    }
     if post.method != "send" || payload.len() > bcode_page_models::MAX_BRIDGE_PAYLOAD_BYTES {
         return respond(stream, 400, "text/plain", &[], b"bad request");
     }
@@ -467,7 +467,7 @@ fn bridge(page: &Page, stream: &TcpStream, request: &Request) -> std::io::Result
         return respond(stream, 503, "text/plain", &[], b"busy");
     }
     messages.push_back(bcode_page_models::PageBridgeMessage {
-        page_id,
+        page_id: page.id.clone(),
         title: page
             .title
             .lock()

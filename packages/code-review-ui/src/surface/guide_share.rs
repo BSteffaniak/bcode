@@ -305,36 +305,31 @@ fn guide_page_policy() -> bcode_page::models::PagePolicy {
     }
 }
 
-/// Open `page` in a browser: the page plugin serves it on its own origin (`bcode.page/v1`
+/// Open `page` in a browser: the page plugin serves it on its own origin (`page/v1`
 /// `serve`), or, when no plugin serves pages, a self-contained export in the temporary
 /// directory. Returns what was opened.
 async fn open_page(
     services: &ReviewServices,
     page: bcode_page::models::PageRef,
 ) -> Result<String, String> {
-    use bcode_page::models::{
-        OP_SERVE_PAGE, PAGE_PLUGIN_ID, PAGE_SERVICE_INTERFACE_ID, ServePageRequest,
-        ServePageResponse,
-    };
+    use bcode_page::models::{PAGE_PLUGIN_ID, contract};
     let host = services.host();
     let serving = host
-        .plugins_serving(PAGE_SERVICE_INTERFACE_ID.to_owned())
+        .plugins_serving(contract::INTERFACE_ID_STR.to_owned())
         .await
         .unwrap_or_default();
     let served = if serving.iter().any(|plugin| plugin == PAGE_PLUGIN_ID)
-        && let Ok(payload) = serde_json::to_vec(&ServePageRequest { page: page.clone() })
-        && let Ok(response) = host
-            .invoke_plugin(
-                PAGE_PLUGIN_ID.to_owned(),
-                PAGE_SERVICE_INTERFACE_ID.to_owned(),
-                OP_SERVE_PAGE.to_owned(),
-                payload,
+        && let Ok(page_json) = serde_json::to_value(&page)
+        && let Ok(response) = services
+            .call_plugin::<contract::client::ServeEndpoint>(
+                PAGE_PLUGIN_ID,
+                &contract::client::ServeRequest {
+                    request: contract::ServePageRequest { page: page_json },
+                },
             )
             .await
     {
-        serde_json::from_slice::<ServePageResponse>(&response)
-            .ok()
-            .map(|response| response.url)
+        Some(response.url)
     } else {
         None
     };

@@ -1,7 +1,7 @@
 //! Routing for the external resources of `page` fences.
 //!
-//! The page plugin owns fence promotion and resources ([`bcode_page_models::OP_OBSERVE_MESSAGE`]
-//! and friends); this module only feeds it completed assistant messages, records what it
+//! The page plugin owns fence promotion and resources (`page/v1`'s `observe-message` and
+//! friends, [`bcode_page_models::contract`]); this module only feeds it completed assistant messages, records what it
 //! reports as canonical `page_resources_resolved` events, and routes the URLs a fence waits
 //! for through the normal permission flow: the authoring agent's policy and remembered rules
 //! decide, and otherwise a permission request owned by the fence
@@ -13,11 +13,15 @@
 
 use std::sync::Arc;
 
+use base64::Engine as _;
 use bcode_agent_profile::{AgentDecision, ToolPolicyAuthorizationMetadata, ToolPolicyOperation};
+use bcode_page_models::contract::client::{
+    ObserveMessageEndpoint, PendingFenceResourcesEndpoint, ReadLibraryRangeEndpoint,
+    ResolveFenceResourcesEndpoint,
+};
 use bcode_page_models::{
-    FenceResourcesRequest, FenceResourcesUpdate, ObserveMessageRequest, PAGE_PLUGIN_ID,
-    PAGE_SERVICE_INTERFACE_ID, PageId, PageResourcesResponse, PendingFenceResources,
-    ResolveFenceResourcesRequest,
+    FenceResourcesRequest, FenceResourcesUpdate, ObserveMessageRequest, PAGE_PLUGIN_ID, PageId,
+    PageRef, ResolveFenceResourcesRequest, contract,
 };
 use bcode_session_models::SessionId;
 use bcode_session_models::{PermissionOwner, PermissionSummary, SessionEvent, SessionEventKind};
@@ -87,11 +91,9 @@ async fn observe_now(state: &Arc<ServerState>, event: &SessionEvent) {
     };
     let response = state
         .plugins
-        .invoke_service_json::<_, PageResourcesResponse>(
+        .invoke_endpoint::<ObserveMessageEndpoint>(
             PAGE_PLUGIN_ID,
-            PAGE_SERVICE_INTERFACE_ID,
-            bcode_page_models::OP_OBSERVE_MESSAGE,
-            &request,
+            &contract::client::ObserveMessageRequest { request },
         )
         .await;
     match response {
@@ -111,7 +113,7 @@ async fn apply(
         record(state, session_id, &update).await;
         if !update.pending.is_empty() {
             let owner = PermissionOwner::Page {
-                page_id: update.page_id.to_string(),
+                page_id: update.page_id.clone(),
                 source_digest: update.source_digest.clone(),
                 message_sequence: update.message_sequence,
             };
@@ -133,13 +135,19 @@ async fn apply(
 
 /// Append the canonical event of an update.
 async fn record(state: &ServerState, session_id: SessionId, update: &FenceResourcesUpdate) {
+    // The page crosses as its artifact metadata; a page that does not read back is dropped
+    // from the event rather than recorded half-understood.
+    let page = update
+        .page
+        .clone()
+        .and_then(|page| serde_json::from_value::<PageRef>(page).ok());
     let kind = SessionEventKind::PageResourcesResolved {
-        page_id: update.page_id.to_string(),
+        page_id: update.page_id.clone(),
         source_digest: update.source_digest.clone(),
         message_sequence: update.message_sequence,
-        page: update.page.clone().map(Box::new),
+        page: page.map(Box::new),
         pending: update.pending.clone(),
-        not_fetched: update.not_fetched.clone(),
+        not_fetched: update.not_fetched.iter().cloned().map(Into::into).collect(),
     };
     match state.sessions.append_event(session_id, kind).await {
         Ok(event) => crate::publish_session_event(state, &event).await,
@@ -273,7 +281,7 @@ fn fence_request(
     let root = crate::session_artifact_dir(state, session_id).ok()?;
     Some(FenceResourcesRequest {
         artifact_root: root.display().to_string(),
-        page_id: PageId::new(page_id.clone()).ok()?,
+        page_id: PageId::new(page_id.clone()).ok()?.as_str().to_owned(),
         source_digest: source_digest.clone(),
     })
 }
@@ -291,14 +299,14 @@ async fn resolve(
     };
     let response = state
         .plugins
-        .invoke_service_json::<_, PageResourcesResponse>(
+        .invoke_endpoint::<ResolveFenceResourcesEndpoint>(
             PAGE_PLUGIN_ID,
-            PAGE_SERVICE_INTERFACE_ID,
-            bcode_page_models::OP_RESOLVE_FENCE_RESOURCES,
-            &ResolveFenceResourcesRequest {
-                fence,
-                approved,
-                urls,
+            &contract::client::ResolveFenceResourcesRequest {
+                request: ResolveFenceResourcesRequest {
+                    fence,
+                    approved,
+                    urls,
+                },
             },
         )
         .await;
@@ -329,11 +337,9 @@ pub async fn request_fence_approval(
     let fence = fence_request(state, session_id, &probe)?;
     let pending = state
         .plugins
-        .invoke_service_json::<_, PendingFenceResources>(
+        .invoke_endpoint::<PendingFenceResourcesEndpoint>(
             PAGE_PLUGIN_ID,
-            PAGE_SERVICE_INTERFACE_ID,
-            bcode_page_models::OP_PENDING_FENCE_RESOURCES,
-            &fence,
+            &contract::client::PendingFenceResourcesRequest { request: fence },
         )
         .await
         .ok()?;
@@ -382,21 +388,24 @@ pub async fn read_library_range(
         .map_err(|_| ReadArtifactError::Unavailable)?;
     let range = state
         .plugins
-        .invoke_service_json::<_, bcode_page_models::LibraryRange>(
+        .invoke_endpoint::<ReadLibraryRangeEndpoint>(
             PAGE_PLUGIN_ID,
-            PAGE_SERVICE_INTERFACE_ID,
-            bcode_page_models::OP_READ_LIBRARY_RANGE,
-            &bcode_page_models::ReadLibraryRangeRequest {
-                artifact_root: root.display().to_string(),
-                digest: digest.clone(),
-                offset,
-                length,
+            &contract::client::ReadLibraryRangeRequest {
+                request: bcode_page_models::ReadLibraryRangeRequest {
+                    artifact_root: root.display().to_string(),
+                    digest: digest.0.clone(),
+                    offset,
+                    length,
+                },
             },
         )
         .await
         .map_err(|_| ReadArtifactError::Unavailable)?;
-    if range.bytes.len() > length as usize
-        || offset.saturating_add(range.bytes.len() as u64) > range.total_bytes
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&range.bytes_base64)
+        .map_err(|_| ReadArtifactError::Failed)?;
+    if bytes.len() > length as usize
+        || offset.saturating_add(bytes.len() as u64) > range.total_bytes
     {
         return Err(ReadArtifactError::Failed);
     }
@@ -413,6 +422,6 @@ pub async fn read_library_range(
         availability: None,
         complete: Some(true),
         checksum_sha256: Some(digest.0),
-        bytes: range.bytes,
+        bytes,
     })
 }
