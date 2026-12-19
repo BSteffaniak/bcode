@@ -8,17 +8,17 @@
 
 use bcode_plugin_sdk::{ServiceCancellation, prelude::*};
 use bcode_session_models::SessionId;
+use bcode_session_search::contract::client;
+use bcode_session_search::wire::WireError;
 use bcode_session_search::{
     ApplyBatchOutcome, ApplySearchRecordsRequest, ApplySearchRecordsResponse,
     BatchDeliveryClassification, CURRENT_NORMALIZATION_VERSION, CURRENT_SEARCH_POLICY_VERSION,
-    CURRENT_SEARCH_RECORD_VERSION, OP_APPLY_BATCH, OP_CAPABILITIES, OP_PURGE, OP_REBUILD,
-    OP_REMOVE_SESSION, OP_SEARCH, OP_STATUS, ProviderSearchOutcome, PurgeSessionSearchRequest,
+    CURRENT_SEARCH_RECORD_VERSION, ProviderSearchOutcome, PurgeSessionSearchRequest,
     RebuildSessionSearchRequest, RebuildSessionSearchResponse, RemoveSessionSearchRequest,
-    SESSION_SEARCH_INTERFACE_ID, SearchContentKind, SearchExecutionKind, SearchFeature,
-    SearchField, SearchProviderState, SessionSearchCapabilities, SessionSearchCoverage,
-    SessionSearchHit, SessionSearchQuery, SessionSearchRecord, SessionSearchRequest,
-    SessionSearchResponse, SessionSearchSort, SessionSearchStatus, TextMatchMode,
-    classify_batch_delivery,
+    SearchContentKind, SearchExecutionKind, SearchFeature, SearchField, SearchProviderState,
+    SessionSearchCapabilities, SessionSearchCoverage, SessionSearchHit, SessionSearchQuery,
+    SessionSearchRecord, SessionSearchRequest, SessionSearchResponse, SessionSearchSort,
+    SessionSearchStatus, TextMatchMode, classify_batch_delivery, contract,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -402,7 +402,7 @@ impl ConcurrentRustPlugin for CompressedSessionSearchPlugin {
     }
 
     fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != SESSION_SEARCH_INTERFACE_ID {
+        if context.request.interface_id != contract::INTERFACE_ID_STR {
             return ServiceResponse::error("unsupported_interface", "unsupported interface");
         }
         let mut config = match context.config_or_default::<ProviderConfig>() {
@@ -417,21 +417,37 @@ impl ConcurrentRustPlugin for CompressedSessionSearchPlugin {
         if let Err(error) = config.validate() {
             return error_response(&error);
         }
-        match context.request.operation.as_str() {
-            OP_CAPABILITIES => json_response(&capabilities(&config)),
-            OP_STATUS => json_response(&self.status(&config)),
-            OP_SEARCH => decode_request(&context, |request| {
+        let operation = context.request.operation.as_str();
+        if operation == contract::OP_CAPABILITIES.as_str() {
+            decode_request::<client::CapabilitiesEndpoint>(&context, |()| {
+                respond::<client::CapabilitiesEndpoint>(capabilities(&config))
+            })
+        } else if operation == contract::OP_STATUS.as_str() {
+            decode_request::<client::StatusEndpoint>(&context, |()| {
+                respond::<client::StatusEndpoint>(self.status(&config))
+            })
+        } else if operation == contract::OP_SEARCH.as_str() {
+            decode_request::<client::SearchEndpoint>(&context, |request| {
                 self.search(&config, &request, &context.cancellation)
-            }),
-            OP_APPLY_BATCH => decode_request(&context, |request| {
+            })
+        } else if operation == contract::OP_APPLY_BATCH.as_str() {
+            decode_request::<client::ApplyBatchEndpoint>(&context, |request| {
                 self.apply_batch(&config, &request, &context.cancellation)
-            }),
-            OP_REMOVE_SESSION => {
-                decode_request(&context, |request| self.remove_session(&config, &request))
-            }
-            OP_PURGE => decode_request(&context, |request| self.purge(&config, &request)),
-            OP_REBUILD => decode_request(&context, |request| self.rebuild(&config, &request)),
-            _ => ServiceResponse::error("unsupported_operation", "unsupported operation"),
+            })
+        } else if operation == contract::OP_REMOVE_SESSION.as_str() {
+            decode_request::<client::RemoveSessionEndpoint>(&context, |request| {
+                self.remove_session(&config, &request)
+            })
+        } else if operation == contract::OP_PURGE.as_str() {
+            decode_request::<client::PurgeEndpoint>(&context, |request| {
+                self.purge(&config, &request)
+            })
+        } else if operation == contract::OP_REBUILD.as_str() {
+            decode_request::<client::RebuildEndpoint>(&context, |request| {
+                self.rebuild(&config, &request)
+            })
+        } else {
+            ServiceResponse::error("unsupported_operation", "unsupported operation")
         }
     }
 }
@@ -562,7 +578,7 @@ impl CompressedSessionSearchPlugin {
         match self.with_state(config, |state| {
             apply_batch(state, config, request, cancellation)
         }) {
-            Ok(response) => json_response(&response),
+            Ok(response) => respond::<client::ApplyBatchEndpoint>(response),
             Err(error) => error_response(&error),
         }
     }
@@ -611,7 +627,7 @@ impl CompressedSessionSearchPlugin {
                     }
                     _ => "scan capacity unavailable",
                 };
-                return json_response(&search_response(
+                return respond::<client::SearchEndpoint>(search_response(
                     Vec::new(),
                     outcome,
                     false,
@@ -643,7 +659,7 @@ impl CompressedSessionSearchPlugin {
                 }
                 .into_iter()
                 .collect();
-                json_response(&response)
+                respond::<client::SearchEndpoint>(response)
             }
             Err(error) => error_response(&error),
         }
@@ -696,7 +712,7 @@ impl CompressedSessionSearchPlugin {
                 .clear();
             Ok(())
         }) {
-            Ok(()) => json_response(&serde_json::json!({"removed": true})),
+            Ok(()) => respond::<client::RemoveSessionEndpoint>(()),
             Err(error) => error_response(&error),
         }
     }
@@ -726,9 +742,9 @@ impl CompressedSessionSearchPlugin {
         *guard = None;
         drop(guard);
         match fs::remove_dir_all(root) {
-            Ok(()) => json_response(&serde_json::json!({"purged": true})),
+            Ok(()) => respond::<client::PurgeEndpoint>(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                json_response(&serde_json::json!({"purged": true}))
+                respond::<client::PurgeEndpoint>(())
             }
             Err(error) => error_response(&ProviderError::io(&error)),
         }
@@ -771,7 +787,7 @@ impl CompressedSessionSearchPlugin {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 *guard = Some(state);
                 drop(guard);
-                json_response(&RebuildSessionSearchResponse {
+                respond::<client::RebuildEndpoint>(RebuildSessionSearchResponse {
                     provider_id: PLUGIN_ID.to_owned(),
                     record_schema_version: CURRENT_SEARCH_RECORD_VERSION,
                     normalization_version: CURRENT_NORMALIZATION_VERSION,
@@ -1504,18 +1520,98 @@ impl ProviderError {
 fn error_response(error: &ProviderError) -> ServiceResponse {
     ServiceResponse::error(error.code, bounded_message(&error.message))
 }
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
+/// One `session-search/v1` operation: its generated endpoint and how its wire request reads
+/// into the domain request the provider works with.
+trait Operation: bmux_plugin_sdk::TypedServiceEndpoint
+where
+    Self::Request: serde::de::DeserializeOwned,
+{
+    type Domain;
+
+    fn domain(request: Self::Request) -> Result<Self::Domain, WireError>;
 }
-fn decode_request<T: serde::de::DeserializeOwned>(
-    context: &NativeServiceContext,
-    operation: impl FnOnce(T) -> ServiceResponse,
-) -> ServiceResponse {
-    match context.request.payload_json::<T>() {
-        Ok(request) => operation(request),
-        Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
+
+impl Operation for client::SearchEndpoint {
+    type Domain = SessionSearchRequest;
+
+    fn domain(request: client::SearchRequest) -> Result<Self::Domain, WireError> {
+        request.request.try_into()
     }
+}
+
+impl Operation for client::ApplyBatchEndpoint {
+    type Domain = ApplySearchRecordsRequest;
+
+    fn domain(request: client::ApplyBatchRequest) -> Result<Self::Domain, WireError> {
+        Ok(request.request.into())
+    }
+}
+
+impl Operation for client::RemoveSessionEndpoint {
+    type Domain = RemoveSessionSearchRequest;
+
+    fn domain(request: client::RemoveSessionRequest) -> Result<Self::Domain, WireError> {
+        Ok(request.request.into())
+    }
+}
+
+impl Operation for client::PurgeEndpoint {
+    type Domain = PurgeSessionSearchRequest;
+
+    fn domain(request: client::PurgeRequest) -> Result<Self::Domain, WireError> {
+        Ok(request.request.into())
+    }
+}
+
+impl Operation for client::RebuildEndpoint {
+    type Domain = RebuildSessionSearchRequest;
+
+    fn domain(request: client::RebuildRequest) -> Result<Self::Domain, WireError> {
+        Ok(request.request.into())
+    }
+}
+
+impl Operation for client::CapabilitiesEndpoint {
+    type Domain = ();
+
+    fn domain((): ()) -> Result<Self::Domain, WireError> {
+        Ok(())
+    }
+}
+
+impl Operation for client::StatusEndpoint {
+    type Domain = ();
+
+    fn domain((): ()) -> Result<Self::Domain, WireError> {
+        Ok(())
+    }
+}
+
+/// Decode `E`'s checked request frame and run `operation` on its domain request.
+fn decode_request<E: Operation>(
+    context: &NativeServiceContext,
+    operation: impl FnOnce(E::Domain) -> ServiceResponse,
+) -> ServiceResponse
+where
+    E::Request: serde::de::DeserializeOwned,
+{
+    match bcode_plugin_sdk::decode_endpoint_request::<E>(&context.request) {
+        Ok(request) => match E::domain(request) {
+            Ok(request) => operation(request),
+            Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
+        },
+        Err(response) => response,
+    }
+}
+
+/// Answer `E` with the wire form of a domain response.
+fn respond<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    response: impl Into<E::Response>,
+) -> ServiceResponse
+where
+    E::Response: Serialize,
+{
+    bcode_plugin_sdk::endpoint_response::<E>(&response.into())
 }
 
 bcode_plugin_sdk::define_plugin!(
@@ -1532,7 +1628,12 @@ bcode_plugin_sdk::define_plugin!(
         }],
         manifest_toml: Some(include_str!("../bcode-plugin.toml").into()),
     },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default(),
+    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            contract::INTERFACE_ID,
+            contract::SERVICE_CONTRACT,
+            bcode_session_search::bpdl::SERVICE_PACKAGES,
+        )),
 );
 
 #[cfg(test)]

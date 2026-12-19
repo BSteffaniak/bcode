@@ -2871,7 +2871,7 @@ impl ServerState {
                                 .plugins
                                 .registry()
                                 .service_registry()
-                                .providers_for(bcode_session_search::SESSION_SEARCH_INTERFACE_ID)
+                                .providers_for(bcode_session_search::contract::INTERFACE_ID_STR)
                                 .is_some_and(|providers| !providers.is_empty())
                         {
                             state.session_search_dirty.mark_committed(session_id).await;
@@ -2893,7 +2893,7 @@ impl ServerState {
                                 .plugins
                                 .registry()
                                 .service_registry()
-                                .providers_for(bcode_session_search::SESSION_SEARCH_INTERFACE_ID)
+                                .providers_for(bcode_session_search::contract::INTERFACE_ID_STR)
                                 .is_some_and(|providers| !providers.is_empty())
                         {
                             state.session_search_dirty.mark_rescan_required().await;

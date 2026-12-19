@@ -4760,7 +4760,7 @@ mod tests {
         let maintenance = Response::Ok(ResponsePayload::SessionSearchMaintenance {
             response: bcode_session_search::SessionSearchMaintenanceResponse {
                 provider_id: "bcode.tantivy-session-search".to_owned(),
-                operation: bcode_session_search::OP_PURGE.to_owned(),
+                operation: bcode_session_search::contract::OP_PURGE.as_str().to_owned(),
                 status: bcode_session_search::SessionSearchStatus {
                     provider_id: "bcode.tantivy-session-search".to_owned(),
                     state: bcode_session_search::SearchProviderState::Disabled,

@@ -64,14 +64,17 @@ bounds and must never be reused as ordinary search hydration.
 
 ## Backend-neutral contract
 
-The shared Rust contract is implemented in `packages/session-search` and exposed to plugins as:
-
-```text
-bcode.session_search/v1
-```
+The provider contract is `session-search/v1`, declared in
+`packages/session-search/bpdl/session-search.bpdl` and generated into
+`bcode_session_search::contract`. Providers answer its checked frames and declare it in their
+manifests.
 
 Query operations are `search`, `capabilities`, and `status`. Maintenance operations are
-`apply_batch`, `remove_session`, and `purge`. The contract defines bounded boolean text queries,
+`apply-batch`, `remove-session`, `purge` and `rebuild`; every operation is a command, since an
+interface cannot mix queries and commands. The daemon and providers keep the domain types in
+`packages/session-search` (sets, bounds, validation and the batch digests providers retain) and
+convert at the boundary (`bcode_session_search::wire`); a negated query clause travels as an
+optional clause, and a missing one is refused when it is read. The contract defines bounded boolean text queries,
 explicit terms/phrase/prefix/regex/fuzzy modes, structured session filters, deterministic portable
 sort/cursor envelopes, canonical event locators, provider-local ranks/scores, capability negotiation,
 coverage/freshness/status, normalized errors, and idempotent ingestion batches.

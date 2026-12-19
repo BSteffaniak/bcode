@@ -2262,6 +2262,7 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_session_search",
+ "bmux_plugin_sdk",
  "hex",
  "regex",
  "serde",
@@ -3975,12 +3976,17 @@ dependencies = [
 name = "bcode_session_search"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_harness_models",
  "bcode_session_models",
+ "bmux_ipc",
+ "bmux_plugin_ident",
+ "bmux_plugin_sdk",
  "hex",
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "switchy_uuid",
 ]
 
 [[package]]
@@ -4154,6 +4160,7 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_session_search",
+ "bmux_plugin_sdk",
  "hex",
  "serde",
  "serde_json",

@@ -10,16 +10,17 @@
 
 use bcode_plugin_sdk::{ServiceCancellation, prelude::*};
 use bcode_session_models::SessionId;
+use bcode_session_search::contract::client;
+use bcode_session_search::wire::WireError;
 use bcode_session_search::{
     ApplyBatchOutcome, ApplySearchRecordsRequest, ApplySearchRecordsResponse,
     BatchDeliveryClassification, CURRENT_NORMALIZATION_VERSION, CURRENT_SEARCH_POLICY_VERSION,
-    CURRENT_SEARCH_RECORD_VERSION, OP_APPLY_BATCH, OP_CAPABILITIES, OP_PURGE, OP_REBUILD,
-    OP_REMOVE_SESSION, OP_SEARCH, OP_STATUS, ProviderSearchOutcome, PurgeSessionSearchRequest,
+    CURRENT_SEARCH_RECORD_VERSION, ProviderSearchOutcome, PurgeSessionSearchRequest,
     RebuildSessionSearchRequest, RebuildSessionSearchResponse, RemoveSessionSearchRequest,
-    SESSION_SEARCH_INTERFACE_ID, SearchContentKind, SearchCursor, SearchExecutionKind,
-    SearchFeature, SearchField, SearchProviderState, SessionSearchCapabilities, SessionSearchHit,
-    SessionSearchLocator, SessionSearchRequest, SessionSearchResponse, SessionSearchSort,
-    SessionSearchStatus, TextMatchMode, classify_batch_delivery,
+    SearchContentKind, SearchCursor, SearchExecutionKind, SearchFeature, SearchField,
+    SearchProviderState, SessionSearchCapabilities, SessionSearchHit, SessionSearchLocator,
+    SessionSearchRequest, SessionSearchResponse, SessionSearchSort, SessionSearchStatus,
+    TextMatchMode, classify_batch_delivery, contract,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -405,7 +406,7 @@ impl ConcurrentRustPlugin for TantivySessionSearchPlugin {
     }
 
     fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != SESSION_SEARCH_INTERFACE_ID {
+        if context.request.interface_id != contract::INTERFACE_ID_STR {
             return ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported Tantivy session-search interface",
@@ -423,28 +424,40 @@ impl ConcurrentRustPlugin for TantivySessionSearchPlugin {
         if let Err(error) = config.validate() {
             return error_response(&error);
         }
-        match context.request.operation.as_str() {
-            OP_CAPABILITIES => json_response(&capabilities(&config)),
-            OP_STATUS => json_response(&self.status(&config)),
-            OP_SEARCH => decode_request(&context, |request: SessionSearchRequest| {
+        let operation = context.request.operation.as_str();
+        if operation == contract::OP_CAPABILITIES.as_str() {
+            decode_request::<client::CapabilitiesEndpoint>(&context, |()| {
+                respond::<client::CapabilitiesEndpoint>(capabilities(&config))
+            })
+        } else if operation == contract::OP_STATUS.as_str() {
+            decode_request::<client::StatusEndpoint>(&context, |()| {
+                respond::<client::StatusEndpoint>(self.status(&config))
+            })
+        } else if operation == contract::OP_SEARCH.as_str() {
+            decode_request::<client::SearchEndpoint>(&context, |request| {
                 self.search(&config, &request, &context.cancellation)
-            }),
-            OP_APPLY_BATCH => decode_request(&context, |request: ApplySearchRecordsRequest| {
+            })
+        } else if operation == contract::OP_APPLY_BATCH.as_str() {
+            decode_request::<client::ApplyBatchEndpoint>(&context, |request| {
                 self.apply_batch(&config, &request, &context.cancellation)
-            }),
-            OP_REMOVE_SESSION => decode_request(&context, |request: RemoveSessionSearchRequest| {
+            })
+        } else if operation == contract::OP_REMOVE_SESSION.as_str() {
+            decode_request::<client::RemoveSessionEndpoint>(&context, |request| {
                 self.remove_session(&config, &request)
-            }),
-            OP_PURGE => decode_request(&context, |request: PurgeSessionSearchRequest| {
+            })
+        } else if operation == contract::OP_PURGE.as_str() {
+            decode_request::<client::PurgeEndpoint>(&context, |request| {
                 self.purge(&config, &request)
-            }),
-            OP_REBUILD => decode_request(&context, |request: RebuildSessionSearchRequest| {
+            })
+        } else if operation == contract::OP_REBUILD.as_str() {
+            decode_request::<client::RebuildEndpoint>(&context, |request| {
                 self.rebuild(&config, &request)
-            }),
-            _ => ServiceResponse::error(
+            })
+        } else {
+            ServiceResponse::error(
                 "unsupported_operation",
                 "unsupported Tantivy session-search operation",
-            ),
+            )
         }
     }
 }
@@ -598,7 +611,7 @@ impl TantivySessionSearchPlugin {
             query_fingerprint: search_query_fingerprint(request),
             value: offset.saturating_add(request.limit).to_string(),
         });
-        json_response(&SessionSearchResponse {
+        respond::<client::SearchEndpoint>(SessionSearchResponse {
             provider_id: PLUGIN_ID.to_owned(),
             outcome: ProviderSearchOutcome::Complete,
             hits,
@@ -679,7 +692,7 @@ impl TantivySessionSearchPlugin {
         );
         let operation_digest = match classification {
             BatchDeliveryClassification::Duplicate { .. } => {
-                return json_response(&ApplySearchRecordsResponse {
+                return respond::<client::ApplyBatchEndpoint>(ApplySearchRecordsResponse {
                     batch_id: request.batch_id.clone(),
                     outcome: ApplyBatchOutcome::Duplicate,
                     applied_records: 0,
@@ -687,7 +700,7 @@ impl TantivySessionSearchPlugin {
                 });
             }
             BatchDeliveryClassification::ConflictingDuplicate { .. } => {
-                return json_response(&ApplySearchRecordsResponse {
+                return respond::<client::ApplyBatchEndpoint>(ApplySearchRecordsResponse {
                     batch_id: request.batch_id.clone(),
                     outcome: ApplyBatchOutcome::ConflictingDuplicate,
                     applied_records: 0,
@@ -818,7 +831,7 @@ impl TantivySessionSearchPlugin {
         }
         drop(state);
         drop(writer);
-        json_response(&ApplySearchRecordsResponse {
+        respond::<client::ApplyBatchEndpoint>(ApplySearchRecordsResponse {
             batch_id: request.batch_id.clone(),
             outcome: ApplyBatchOutcome::Applied,
             applied_records: request.records.len(),
@@ -897,7 +910,7 @@ impl TantivySessionSearchPlugin {
         }
         drop(state);
         drop(writer);
-        ServiceResponse::empty()
+        respond::<client::RemoveSessionEndpoint>(())
     }
 
     fn rebuild(
@@ -949,7 +962,7 @@ impl TantivySessionSearchPlugin {
                 }
                 *guard = EngineState::Ready(Arc::new(engine));
                 drop(guard);
-                json_response(&RebuildSessionSearchResponse {
+                respond::<client::RebuildEndpoint>(RebuildSessionSearchResponse {
                     provider_id: PLUGIN_ID.to_owned(),
                     record_schema_version: CURRENT_SEARCH_RECORD_VERSION,
                     normalization_version: CURRENT_NORMALIZATION_VERSION,
@@ -976,7 +989,7 @@ impl TantivySessionSearchPlugin {
             );
         }
         let Some(root) = &config.storage_root else {
-            return ServiceResponse::empty();
+            return respond::<client::PurgeEndpoint>(());
         };
         let _lifecycle = self
             .lifecycle
@@ -998,7 +1011,7 @@ impl TantivySessionSearchPlugin {
         {
             return ServiceResponse::error("purge_failed", error.to_string());
         }
-        ServiceResponse::empty()
+        respond::<client::PurgeEndpoint>(())
     }
 
     fn ready_engine(&self, config: &ProviderConfig) -> Result<Arc<SearchEngine>, ProviderError> {
@@ -1724,22 +1737,98 @@ fn parse_field(value: &str) -> Result<SearchField, ProviderError> {
     .ok_or_else(|| ProviderError::incompatible(format!("unknown stored search field '{value}'")))
 }
 
-fn decode_request<T>(
-    context: &NativeServiceContext,
-    operation: impl FnOnce(T) -> ServiceResponse,
-) -> ServiceResponse
+/// One `session-search/v1` operation: its generated endpoint and how its wire request reads
+/// into the domain request the provider works with.
+trait Operation: bmux_plugin_sdk::TypedServiceEndpoint
 where
-    T: serde::de::DeserializeOwned,
+    Self::Request: serde::de::DeserializeOwned,
 {
-    match context.request.payload_json::<T>() {
-        Ok(request) => operation(request),
-        Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
+    type Domain;
+
+    fn domain(request: Self::Request) -> Result<Self::Domain, WireError>;
+}
+
+impl Operation for client::SearchEndpoint {
+    type Domain = SessionSearchRequest;
+
+    fn domain(request: client::SearchRequest) -> Result<Self::Domain, WireError> {
+        request.request.try_into()
     }
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
+impl Operation for client::ApplyBatchEndpoint {
+    type Domain = ApplySearchRecordsRequest;
+
+    fn domain(request: client::ApplyBatchRequest) -> Result<Self::Domain, WireError> {
+        Ok(request.request.into())
+    }
+}
+
+impl Operation for client::RemoveSessionEndpoint {
+    type Domain = RemoveSessionSearchRequest;
+
+    fn domain(request: client::RemoveSessionRequest) -> Result<Self::Domain, WireError> {
+        Ok(request.request.into())
+    }
+}
+
+impl Operation for client::PurgeEndpoint {
+    type Domain = PurgeSessionSearchRequest;
+
+    fn domain(request: client::PurgeRequest) -> Result<Self::Domain, WireError> {
+        Ok(request.request.into())
+    }
+}
+
+impl Operation for client::RebuildEndpoint {
+    type Domain = RebuildSessionSearchRequest;
+
+    fn domain(request: client::RebuildRequest) -> Result<Self::Domain, WireError> {
+        Ok(request.request.into())
+    }
+}
+
+impl Operation for client::CapabilitiesEndpoint {
+    type Domain = ();
+
+    fn domain((): ()) -> Result<Self::Domain, WireError> {
+        Ok(())
+    }
+}
+
+impl Operation for client::StatusEndpoint {
+    type Domain = ();
+
+    fn domain((): ()) -> Result<Self::Domain, WireError> {
+        Ok(())
+    }
+}
+
+/// Decode `E`'s checked request frame and run `operation` on its domain request.
+fn decode_request<E: Operation>(
+    context: &NativeServiceContext,
+    operation: impl FnOnce(E::Domain) -> ServiceResponse,
+) -> ServiceResponse
+where
+    E::Request: serde::de::DeserializeOwned,
+{
+    match bcode_plugin_sdk::decode_endpoint_request::<E>(&context.request) {
+        Ok(request) => match E::domain(request) {
+            Ok(request) => operation(request),
+            Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
+        },
+        Err(response) => response,
+    }
+}
+
+/// Answer `E` with the wire form of a domain response.
+fn respond<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    response: impl Into<E::Response>,
+) -> ServiceResponse
+where
+    E::Response: Serialize,
+{
+    bcode_plugin_sdk::endpoint_response::<E>(&response.into())
 }
 
 fn error_response(error: &ProviderError) -> ServiceResponse {
@@ -1760,7 +1849,12 @@ bcode_plugin_sdk::define_plugin!(
         }],
         manifest_toml: Some(include_str!("../bcode-plugin.toml").into()),
     },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default(),
+    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            contract::INTERFACE_ID,
+            contract::SERVICE_CONTRACT,
+            bcode_session_search::bpdl::SERVICE_PACKAGES,
+        )),
 );
 
 #[cfg(test)]
@@ -1887,13 +1981,27 @@ mod tests {
             .len()
     }
 
+    /// The domain value a provider response's checked frame carries.
+    fn decoded<W, D>(response: &ServiceResponse) -> Result<D, String>
+    where
+        W: serde::de::DeserializeOwned,
+        D: TryFrom<W>,
+        D::Error: std::fmt::Display,
+    {
+        let wire: W = bmux_plugin_sdk::service_contract::decode_response(&response.payload)
+            .and_then(bmux_plugin_sdk::decode_service_message)
+            .map_err(|error| error.to_string())?;
+        D::try_from(wire).map_err(|error| error.to_string())
+    }
+
     fn service_context(configured_root: &Path, managed_root: &Path) -> NativeServiceContext {
         NativeServiceContext {
             plugin_id: PLUGIN_ID.to_owned(),
             request: ServiceRequest {
-                interface_id: SESSION_SEARCH_INTERFACE_ID.to_owned(),
-                operation: OP_STATUS.to_owned(),
-                payload: Vec::new(),
+                interface_id: contract::INTERFACE_ID_STR.to_owned(),
+                operation: contract::OP_STATUS.as_str().to_owned(),
+                payload: bcode_plugin_sdk::endpoint_request_payload::<client::StatusEndpoint>(&())
+                    .expect("status request"),
             },
             config: PluginConfigContext {
                 config: serde_json::json!({
@@ -2188,7 +2296,8 @@ mod tests {
         conflicting.records[0].normalized_bytes = 9;
         let response = plugin.apply_batch(&config, &conflicting, &ServiceCancellation::default());
         let acknowledgment: ApplySearchRecordsResponse =
-            response.payload_json().expect("conflict acknowledgment");
+            decoded::<contract::ApplySearchRecordsResponse, _>(&response)
+                .expect("conflict acknowledgment");
         assert_eq!(
             acknowledgment.outcome,
             ApplyBatchOutcome::ConflictingDuplicate
@@ -2262,7 +2371,8 @@ mod tests {
         let restarted = TantivySessionSearchPlugin::default();
         let response = restarted.apply_batch(&config, &request, &ServiceCancellation::default());
         let acknowledgment: ApplySearchRecordsResponse =
-            response.payload_json().expect("duplicate acknowledgment");
+            decoded::<contract::ApplySearchRecordsResponse, _>(&response)
+                .expect("duplicate acknowledgment");
         assert_eq!(acknowledgment.outcome, ApplyBatchOutcome::Duplicate);
         let status = restarted.status(&config);
         assert_eq!(status.coverage.len(), 1);
@@ -2535,7 +2645,8 @@ mod tests {
             &ServiceCancellation::default(),
         );
         let search: SessionSearchResponse =
-            search_response.payload_json().expect("search response");
+            decoded::<contract::SessionSearchResponse, _>(&search_response)
+                .expect("search response");
         assert_eq!(search.hits.len(), 1);
         assert_eq!(search.hits[0].locator.sequence, 1);
         assert!(!search.coverage_complete);
@@ -2586,10 +2697,10 @@ mod tests {
                 .is_none()
         );
 
-        let response: SessionSearchResponse = plugin
-            .search(&config, &request("marker"), &ServiceCancellation::default())
-            .payload_json()
-            .expect("search response");
+        let response: SessionSearchResponse = decoded::<contract::SessionSearchResponse, _>(
+            &plugin.search(&config, &request("marker"), &ServiceCancellation::default()),
+        )
+        .expect("search response");
         assert_eq!(response.hits.len(), 2);
         assert_eq!(
             response
@@ -2618,19 +2729,19 @@ mod tests {
 
         let mut first_request = request("needle");
         first_request.limit = 2;
-        let first: SessionSearchResponse = plugin
-            .search(&config, &first_request, &ServiceCancellation::default())
-            .payload_json()
-            .expect("first page");
+        let first: SessionSearchResponse = decoded::<contract::SessionSearchResponse, _>(
+            &plugin.search(&config, &first_request, &ServiceCancellation::default()),
+        )
+        .expect("first page");
         assert_eq!(first.hits.len(), 2);
         let cursor = first.next_cursor.expect("next cursor");
 
         let mut second_request = first_request;
         second_request.cursor = Some(cursor.clone());
-        let second: SessionSearchResponse = plugin
-            .search(&config, &second_request, &ServiceCancellation::default())
-            .payload_json()
-            .expect("second page");
+        let second: SessionSearchResponse = decoded::<contract::SessionSearchResponse, _>(
+            &plugin.search(&config, &second_request, &ServiceCancellation::default()),
+        )
+        .expect("second page");
         assert_eq!(second.hits.len(), 2);
         assert!(second.next_cursor.is_some());
         assert!(first.hits.iter().all(|first_hit| {
@@ -2792,7 +2903,8 @@ mod tests {
             },
         );
         assert!(response.error.is_none());
-        let result: RebuildSessionSearchResponse = response.payload_json().expect("response");
+        let result: RebuildSessionSearchResponse =
+            decoded::<contract::RebuildSessionSearchResponse, _>(&response).expect("response");
         assert_eq!(result.provider_id, PLUGIN_ID);
         assert_eq!(result.record_schema_version, CURRENT_SEARCH_RECORD_VERSION);
         assert!(sentinel.exists());
@@ -2809,7 +2921,8 @@ mod tests {
             &request("rebuild"),
             &ServiceCancellation::default(),
         );
-        let search: SessionSearchResponse = search.payload_json().expect("search");
+        let search: SessionSearchResponse =
+            decoded::<contract::SessionSearchResponse, _>(&search).expect("search");
         assert_eq!(
             search.hits,
             [] as [bcode_session_search::SessionSearchHit; 0]

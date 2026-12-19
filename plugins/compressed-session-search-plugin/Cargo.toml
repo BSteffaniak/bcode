@@ -18,6 +18,7 @@ bcode_confined_fs    = { workspace = true }
 bcode_plugin_sdk     = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_session_search = { workspace = true }
+bmux_plugin_sdk      = { workspace = true }
 hex                  = { workspace = true }
 regex                = { workspace = true, features = ["std", "unicode"] }
 serde                = { workspace = true, features = ["derive", "std"] }

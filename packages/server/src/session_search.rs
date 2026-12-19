@@ -4,15 +4,14 @@ use bcode_session_search::{
     ApplySearchRecordsRequest, ApplySearchRecordsResponse, BackfillSessionSearchRequest,
     FederatedProviderContribution, FederatedProviderReport, FederatedSessionSearchResponse,
     HydratedSessionSearchHit, ListSessionSearchProvidersResponse, MAX_BACKFILL_BATCHES_PER_SESSION,
-    MAX_BACKFILL_SESSIONS, MAX_FEDERATED_PROVIDERS, OP_APPLY_BATCH, OP_CAPABILITIES, OP_PURGE,
-    OP_REBUILD, OP_REMOVE_SESSION, OP_SEARCH, OP_STATUS, PurgeSessionSearchRequest,
-    RebuildSessionSearchRequest, RemoveSessionSearchRequest, SESSION_SEARCH_INTERFACE_ID,
-    SearchCanonicalGeneration, SearchErrorCode, SearchFeature, SearchHitHydrationOutcome,
-    SessionSearchBackfillOutcome, SessionSearchBackfillResponse,
-    SessionSearchBackfillSessionResult, SessionSearchCapabilities, SessionSearchContentRoute,
-    SessionSearchMaintenanceResponse, SessionSearchProviderFailure, SessionSearchProviderInfo,
-    SessionSearchRequest, SessionSearchResponse, SessionSearchServiceError, SessionSearchStatus,
-    aggregate_federated_search, plan_session_search_with_policy_and_routes,
+    MAX_BACKFILL_SESSIONS, MAX_FEDERATED_PROVIDERS, PurgeSessionSearchRequest,
+    RebuildSessionSearchRequest, RemoveSessionSearchRequest, SearchCanonicalGeneration,
+    SearchErrorCode, SearchFeature, SearchHitHydrationOutcome, SessionSearchBackfillOutcome,
+    SessionSearchBackfillResponse, SessionSearchBackfillSessionResult, SessionSearchCapabilities,
+    SessionSearchContentRoute, SessionSearchMaintenanceResponse, SessionSearchProviderFailure,
+    SessionSearchProviderInfo, SessionSearchRequest, SessionSearchResponse,
+    SessionSearchServiceError, SessionSearchStatus, aggregate_federated_search,
+    plan_session_search_with_policy_and_routes,
 };
 use futures::future::join_all;
 use sha2::{Digest as _, Sha256};
@@ -21,6 +20,82 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::ServerState;
+use bcode_session_search::contract::{self, client};
+
+/// How long, and under which cancellation, one provider call may run.
+#[derive(Clone, Copy)]
+enum ProviderCall<'a> {
+    Unbounded,
+    Timeout(Duration),
+    Cancellable(Duration, &'a bcode_plugin_sdk::ServiceCancellation),
+}
+
+/// Call one `session-search/v1` operation on `provider_id` with its checked frames and read the
+/// provider's response into the domain type `D`. A response that is not `E`'s frame, or that
+/// the domain cannot represent, is an `invalid_response` service error.
+async fn call_provider<E, D>(
+    state: &ServerState,
+    provider_id: &str,
+    request: &E::Request,
+    call: ProviderCall<'_>,
+) -> Result<D, bcode_plugin::PluginServiceCallError>
+where
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    D: TryFrom<E::Response>,
+    D::Error: std::fmt::Display,
+{
+    let request = bcode_plugin::endpoint_service_request::<E>(request)?;
+    let scope = bcode_plugin::PluginInvocationScope::Global;
+    let response = match call {
+        ProviderCall::Unbounded => {
+            state
+                .plugins
+                .invoke_service(
+                    provider_id,
+                    request.interface_id,
+                    request.operation,
+                    request.payload,
+                )
+                .await?
+        }
+        ProviderCall::Timeout(timeout) => {
+            state
+                .plugins
+                .invoke_service_scoped_with_timeout(
+                    provider_id,
+                    request.interface_id,
+                    request.operation,
+                    request.payload,
+                    scope,
+                    timeout,
+                )
+                .await?
+        }
+        ProviderCall::Cancellable(timeout, cancellation) => {
+            state
+                .plugins
+                .invoke_service_response_with_bridge_scoped_cancellable(
+                    provider_id,
+                    request.interface_id,
+                    request.operation,
+                    request.payload,
+                    scope,
+                    None,
+                    timeout,
+                    cancellation,
+                )
+                .await?
+        }
+    };
+    let response = bcode_plugin::decode_endpoint_service_response::<E>(&response)?;
+    D::try_from(response).map_err(|error| bcode_plugin::PluginServiceCallError::Service {
+        code: INVALID_RESPONSE.to_owned(),
+        message: error.to_string(),
+    })
+}
+
+/// The service error code of a provider response that does not read back.
+const INVALID_RESPONSE: &str = "invalid_response";
 
 const MAX_DIRTY_SESSION_SEARCH_SESSIONS: usize = 1_024;
 const MAX_INCREMENTAL_BATCHES_PER_SESSION: usize = 16;
@@ -97,14 +172,16 @@ pub async fn purge_provider(
     provider_id: &str,
     confirmation: String,
 ) -> Result<SessionSearchMaintenanceResponse, SessionSearchServiceError> {
-    invoke_provider_maintenance(
+    invoke_provider_maintenance::<client::PurgeEndpoint>(
         state,
         provider_id,
         SearchFeature::Purge,
-        OP_PURGE,
-        &PurgeSessionSearchRequest {
-            provider_id: provider_id.to_owned(),
-            confirmation,
+        &client::PurgeRequest {
+            request: PurgeSessionSearchRequest {
+                provider_id: provider_id.to_owned(),
+                confirmation,
+            }
+            .into(),
         },
     )
     .await
@@ -125,14 +202,16 @@ pub async fn rebuild_provider(
     provider_id: &str,
     confirmation: String,
 ) -> Result<SessionSearchMaintenanceResponse, SessionSearchServiceError> {
-    invoke_provider_maintenance(
+    invoke_provider_maintenance::<client::RebuildEndpoint>(
         state,
         provider_id,
         SearchFeature::Rebuild,
-        OP_REBUILD,
-        &RebuildSessionSearchRequest {
-            provider_id: provider_id.to_owned(),
-            confirmation,
+        &client::RebuildRequest {
+            request: RebuildSessionSearchRequest {
+                provider_id: provider_id.to_owned(),
+                confirmation,
+            }
+            .into(),
         },
     )
     .await
@@ -951,16 +1030,17 @@ pub async fn backfill_provider_with_cancellation(
     })
 }
 
-async fn invoke_provider_maintenance<Q>(
+async fn invoke_provider_maintenance<E>(
     state: &ServerState,
     provider_id: &str,
     required_feature: SearchFeature,
-    operation: &'static str,
-    request: &Q,
+    request: &E::Request,
 ) -> Result<SessionSearchMaintenanceResponse, SessionSearchServiceError>
 where
-    Q: serde::Serialize + Sync,
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
 {
+    let operation_id = E::OPERATION;
+    let operation = operation_id.as_str();
     if !state.session_search_enabled {
         return Err(SessionSearchServiceError {
             code: SearchErrorCode::ProviderUnavailable,
@@ -978,34 +1058,14 @@ where
             retryable: false,
         });
     }
-    let payload = serde_json::to_vec(request).map_err(|error| SessionSearchServiceError {
-        code: SearchErrorCode::InvalidRequest,
-        message: bounded_message(&error.to_string()),
-        retryable: false,
-    })?;
-    let response = state
-        .plugins
-        .invoke_service_scoped_with_timeout(
-            provider_id,
-            SESSION_SEARCH_INTERFACE_ID,
-            operation,
-            payload,
-            bcode_plugin::PluginInvocationScope::Global,
-            MAINTENANCE_TIMEOUT,
-        )
-        .await
-        .map_err(|error| {
-            let error = bcode_plugin::PluginServiceCallError::from(error);
-            maintenance_call_error(&error)
-        })?;
-    if let Some(error) = response.error {
-        return Err(maintenance_call_error(
-            &bcode_plugin::PluginServiceCallError::Service {
-                code: error.code,
-                message: error.message,
-            },
-        ));
-    }
+    call_provider::<E, E::Response>(
+        state,
+        provider_id,
+        request,
+        ProviderCall::Timeout(MAINTENANCE_TIMEOUT),
+    )
+    .await
+    .map_err(|error| maintenance_call_error(&error))?;
     let status = provider_status(state, provider_id).await?;
     Ok(SessionSearchMaintenanceResponse {
         provider_id: provider_id.to_owned(),
@@ -1022,7 +1082,7 @@ async fn provider_capabilities(
         .plugins
         .registry()
         .service_registry()
-        .providers_for(SESSION_SEARCH_INTERFACE_ID)
+        .providers_for(contract::INTERFACE_ID_STR)
         .is_some_and(|providers| providers.contains(provider_id));
     if !registered {
         return Err(SessionSearchServiceError {
@@ -1031,16 +1091,14 @@ async fn provider_capabilities(
             retryable: false,
         });
     }
-    let capabilities = state
-        .plugins
-        .invoke_service_json::<_, SessionSearchCapabilities>(
-            provider_id,
-            SESSION_SEARCH_INTERFACE_ID,
-            OP_CAPABILITIES,
-            &(),
-        )
-        .await
-        .map_err(|error| maintenance_call_error(&error))?;
+    let capabilities: SessionSearchCapabilities = call_provider::<client::CapabilitiesEndpoint, _>(
+        state,
+        provider_id,
+        &(),
+        ProviderCall::Unbounded,
+    )
+    .await
+    .map_err(|error| maintenance_call_error(&error))?;
     if capabilities.provider_id != provider_id {
         return Err(SessionSearchServiceError {
             code: SearchErrorCode::InvalidRequest,
@@ -1062,16 +1120,14 @@ async fn provider_status(
     state: &ServerState,
     provider_id: &str,
 ) -> Result<SessionSearchStatus, SessionSearchServiceError> {
-    let status = state
-        .plugins
-        .invoke_service_json::<_, SessionSearchStatus>(
-            provider_id,
-            SESSION_SEARCH_INTERFACE_ID,
-            OP_STATUS,
-            &(),
-        )
-        .await
-        .map_err(|error| maintenance_call_error(&error))?;
+    let status: SessionSearchStatus = call_provider::<client::StatusEndpoint, _>(
+        state,
+        provider_id,
+        &(),
+        ProviderCall::Unbounded,
+    )
+    .await
+    .map_err(|error| maintenance_call_error(&error))?;
     if status.provider_id != provider_id {
         return Err(SessionSearchServiceError {
             code: SearchErrorCode::InvalidRequest,
@@ -1094,6 +1150,9 @@ fn maintenance_call_error(
 ) -> SessionSearchServiceError {
     let (code, retryable) = match &error {
         bcode_plugin::PluginServiceCallError::ResponseDecode(_) => {
+            (SearchErrorCode::FutureVersion, false)
+        }
+        bcode_plugin::PluginServiceCallError::Service { code, .. } if code == INVALID_RESPONSE => {
             (SearchErrorCode::FutureVersion, false)
         }
         bcode_plugin::PluginServiceCallError::RequestEncode(_) => {
@@ -1131,15 +1190,20 @@ pub(crate) async fn remove_session_from_providers(
         .plugins
         .registry()
         .service_registry()
-        .providers_for(SESSION_SEARCH_INTERFACE_ID)
+        .providers_for(contract::INTERFACE_ID_STR)
         .cloned()
         .unwrap_or_default();
     for provider_id in provider_ids {
-        let payload = match serde_json::to_vec(&RemoveSessionSearchRequest {
-            session_id,
-            expected_generation_fingerprint: expected_generation_fingerprint.clone(),
-        }) {
-            Ok(payload) => payload,
+        let request = match bcode_plugin::endpoint_service_request::<client::RemoveSessionEndpoint>(
+            &client::RemoveSessionRequest {
+                request: RemoveSessionSearchRequest {
+                    session_id,
+                    expected_generation_fingerprint: expected_generation_fingerprint.clone(),
+                }
+                .into(),
+            },
+        ) {
+            Ok(request) => request,
             Err(error) => {
                 tracing::warn!(
                     target: "bcode_server::session_search",
@@ -1155,9 +1219,9 @@ pub(crate) async fn remove_session_from_providers(
             .plugins
             .invoke_service(
                 &provider_id,
-                SESSION_SEARCH_INTERFACE_ID,
-                OP_REMOVE_SESSION,
-                payload,
+                request.interface_id,
+                request.operation,
+                request.payload,
             )
             .await;
         match result {
@@ -1404,6 +1468,7 @@ fn classify_ingestion_call_error(error: bcode_plugin::PluginServiceCallError) ->
                     | "quota_exceeded"
                     | "content_disabled"
                     | "invalid_request"
+                    | INVALID_RESPONSE
             ) =>
         {
             IngestionError::permanent(error)
@@ -1913,52 +1978,28 @@ async fn invoke_apply_batch(
     deadline: Option<Instant>,
     cancellation: Option<&bcode_plugin_sdk::ServiceCancellation>,
 ) -> Result<ApplySearchRecordsResponse, IngestionError> {
-    let response = if let Some(deadline) = deadline {
+    let call = if let Some(deadline) = deadline {
         let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
             return Err(IngestionError::deadline(
                 "historical backfill deadline reached",
             ));
         };
-        if let Some(cancellation) = cancellation {
-            state
-                .plugins
-                .invoke_service_json_scoped_cancellable(
-                    &provider.plugin_id,
-                    SESSION_SEARCH_INTERFACE_ID,
-                    OP_APPLY_BATCH,
-                    request,
-                    bcode_plugin::PluginInvocationScope::Global,
-                    timeout,
-                    cancellation,
-                )
-                .await
-                .map_err(classify_ingestion_call_error)?
-        } else {
-            state
-                .plugins
-                .invoke_service_json_scoped_with_timeout(
-                    &provider.plugin_id,
-                    SESSION_SEARCH_INTERFACE_ID,
-                    OP_APPLY_BATCH,
-                    request,
-                    bcode_plugin::PluginInvocationScope::Global,
-                    timeout,
-                )
-                .await
-                .map_err(classify_ingestion_call_error)?
-        }
+        cancellation.map_or(ProviderCall::Timeout(timeout), |cancellation| {
+            ProviderCall::Cancellable(timeout, cancellation)
+        })
     } else {
-        state
-            .plugins
-            .invoke_service_json(
-                &provider.plugin_id,
-                SESSION_SEARCH_INTERFACE_ID,
-                OP_APPLY_BATCH,
-                request,
-            )
-            .await
-            .map_err(classify_ingestion_call_error)?
+        ProviderCall::Unbounded
     };
+    let response = call_provider::<client::ApplyBatchEndpoint, ApplySearchRecordsResponse>(
+        state,
+        &provider.plugin_id,
+        &client::ApplyBatchRequest {
+            request: request.clone().into(),
+        },
+        call,
+    )
+    .await
+    .map_err(classify_ingestion_call_error)?;
     validate_apply_batch_response(request, response)
 }
 
@@ -2021,7 +2062,7 @@ pub(super) async fn list_providers_cancellable(
         .plugins
         .registry()
         .service_registry()
-        .providers_for(SESSION_SEARCH_INTERFACE_ID)
+        .providers_for(contract::INTERFACE_ID_STR)
         .cloned()
         .unwrap_or_default();
     let mut providers = Vec::new();
@@ -2044,18 +2085,13 @@ pub(super) async fn list_providers_cancellable(
                     continue;
                 }
             };
-        let status = state
-            .plugins
-            .invoke_service_json_scoped_cancellable::<_, SessionSearchStatus>(
-                &plugin_id,
-                SESSION_SEARCH_INTERFACE_ID,
-                OP_STATUS,
-                &(),
-                bcode_plugin::PluginInvocationScope::Global,
-                Duration::from_secs(5),
-                cancellation,
-            )
-            .await;
+        let status = call_provider::<client::StatusEndpoint, SessionSearchStatus>(
+            state,
+            &plugin_id,
+            &(),
+            ProviderCall::Cancellable(Duration::from_secs(5), cancellation),
+        )
+        .await;
         match status {
             Ok(status) if status.provider_id == plugin_id => {
                 if let Err(error) = status.validate() {
@@ -2136,22 +2172,17 @@ async fn discover_provider_capabilities(
     plugin_id: &str,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
 ) -> Result<SessionSearchCapabilities, SessionSearchProviderFailure> {
-    let capabilities = state
-        .plugins
-        .invoke_service_json_scoped_cancellable::<_, SessionSearchCapabilities>(
-            plugin_id,
-            SESSION_SEARCH_INTERFACE_ID,
-            OP_CAPABILITIES,
-            &(),
-            bcode_plugin::PluginInvocationScope::Global,
-            Duration::from_secs(5),
-            cancellation,
-        )
-        .await
-        .map_err(|error| {
-            let (code, retryable) = classify_provider_call_error(&error);
-            provider_failure(plugin_id.to_owned(), code, &error.to_string(), retryable)
-        })?;
+    let capabilities = call_provider::<client::CapabilitiesEndpoint, SessionSearchCapabilities>(
+        state,
+        plugin_id,
+        &(),
+        ProviderCall::Cancellable(Duration::from_secs(5), cancellation),
+    )
+    .await
+    .map_err(|error| {
+        let (code, retryable) = classify_provider_call_error(&error);
+        provider_failure(plugin_id.to_owned(), code, &error.to_string(), retryable)
+    })?;
     if capabilities.provider_id != plugin_id {
         return Err(provider_failure(
             plugin_id.to_owned(),
@@ -2171,11 +2202,16 @@ async fn discover_provider_capabilities(
     Ok(capabilities)
 }
 
-const fn classify_provider_call_error(
+fn classify_provider_call_error(
     error: &bcode_plugin::PluginServiceCallError,
 ) -> (SearchErrorCode, bool) {
     match error {
         bcode_plugin::PluginServiceCallError::ResponseDecode(_) => {
+            (SearchErrorCode::FutureVersion, false)
+        }
+        bcode_plugin::PluginServiceCallError::Service { code, .. }
+            if code.as_str() == INVALID_RESPONSE =>
+        {
             (SearchErrorCode::FutureVersion, false)
         }
         bcode_plugin::PluginServiceCallError::RequestEncode(_) => {
@@ -2239,7 +2275,7 @@ async fn search_provider_with_timeout(
         .plugins
         .registry()
         .service_registry()
-        .providers_for(SESSION_SEARCH_INTERFACE_ID)
+        .providers_for(contract::INTERFACE_ID_STR)
         .is_some_and(|providers| providers.contains(plugin_id));
     if !registered {
         return Err(SessionSearchServiceError {
@@ -2248,20 +2284,18 @@ async fn search_provider_with_timeout(
             retryable: false,
         });
     }
-    let capabilities = state
-        .plugins
-        .invoke_service_json::<_, SessionSearchCapabilities>(
-            plugin_id,
-            SESSION_SEARCH_INTERFACE_ID,
-            OP_CAPABILITIES,
-            &(),
-        )
-        .await
-        .map_err(|error| SessionSearchServiceError {
-            code: SearchErrorCode::ProviderUnavailable,
-            message: bounded_message(&error.to_string()),
-            retryable: true,
-        })?;
+    let capabilities: SessionSearchCapabilities = call_provider::<client::CapabilitiesEndpoint, _>(
+        state,
+        plugin_id,
+        &(),
+        ProviderCall::Unbounded,
+    )
+    .await
+    .map_err(|error| SessionSearchServiceError {
+        code: SearchErrorCode::ProviderUnavailable,
+        message: bounded_message(&error.to_string()),
+        retryable: true,
+    })?;
     if capabilities.provider_id != plugin_id {
         return Err(SessionSearchServiceError {
             code: SearchErrorCode::InvalidRequest,
@@ -2276,43 +2310,29 @@ async fn search_provider_with_timeout(
             message: bounded_message(&error.to_string()),
             retryable: false,
         })?;
-    let payload = serde_json::to_vec(request).map_err(|error| SessionSearchServiceError {
-        code: SearchErrorCode::InvalidRequest,
-        message: bounded_message(&error.to_string()),
-        retryable: false,
-    })?;
-    let response = state
-        .plugins
-        .invoke_service_scoped_with_timeout(
-            plugin_id,
-            SESSION_SEARCH_INTERFACE_ID,
-            OP_SEARCH,
-            payload,
-            bcode_plugin::PluginInvocationScope::Global,
-            timeout,
-        )
-        .await
-        .map_err(|error| {
-            let deadline = matches!(
-                error,
+    let response: SessionSearchResponse = call_provider::<client::SearchEndpoint, _>(
+        state,
+        plugin_id,
+        &client::SearchRequest {
+            request: request.clone().into(),
+        },
+        ProviderCall::Timeout(timeout),
+    )
+    .await
+    .map_err(|error| SessionSearchServiceError {
+        code: if matches!(
+            error,
+            bcode_plugin::PluginServiceCallError::Invoke(
                 bcode_plugin::PluginLoadError::ServiceInvocationTimeout { .. }
-            );
-            SessionSearchServiceError {
-                code: if deadline {
-                    SearchErrorCode::DeadlineExceeded
-                } else {
-                    SearchErrorCode::ProviderUnavailable
-                },
-                message: bounded_message(&error.to_string()),
-                retryable: true,
-            }
-        })?;
-    let response = bcode_plugin::decode_service_response::<SessionSearchResponse>(response)
-        .map_err(|error| SessionSearchServiceError {
-            code: SearchErrorCode::ProviderUnavailable,
-            message: bounded_message(&error.to_string()),
-            retryable: true,
-        })?;
+            )
+        ) {
+            SearchErrorCode::DeadlineExceeded
+        } else {
+            SearchErrorCode::ProviderUnavailable
+        },
+        message: bounded_message(&error.to_string()),
+        retryable: true,
+    })?;
     validate_provider_response(plugin_id, request, &response)?;
     Ok(response)
 }
@@ -2849,7 +2869,7 @@ pub(crate) mod tests {
         "name = \"Session Search Integration Provider\"\n",
         "version = \"0.0.1\"\n\n",
         "[[services]]\n",
-        "interface_id = \"bcode.session_search/v1\"\n",
+        "interface_id = \"session-search/v1\"\n",
         "name = \"Session Search Integration Provider\"\n\n",
         "[concurrency]\n",
         "type = \"concurrent\"\n\n",
@@ -2863,7 +2883,7 @@ pub(crate) mod tests {
         "name = \"Session Search Integration Provider\"\n",
         "version = \"0.0.1\"\n\n",
         "[[services]]\n",
-        "interface_id = \"bcode.session_search/v1\"\n",
+        "interface_id = \"session-search/v1\"\n",
         "name = \"Session Search Integration Provider\"\n\n",
         "[concurrency]\n",
         "type = \"concurrent\"\n\n",
@@ -2877,7 +2897,7 @@ pub(crate) mod tests {
         "name = \"Session Search Integration Provider\"\n",
         "version = \"0.0.1\"\n\n",
         "[[services]]\n",
-        "interface_id = \"bcode.session_search/v1\"\n",
+        "interface_id = \"session-search/v1\"\n",
         "name = \"Session Search Integration Provider\"\n\n",
         "[concurrency]\n",
         "type = \"concurrent\"\n\n",
@@ -2903,7 +2923,7 @@ pub(crate) mod tests {
         "name = \"Session Search Future Provider\"\n",
         "version = \"0.0.1\"\n\n",
         "[[services]]\n",
-        "interface_id = \"bcode.session_search/v1\"\n",
+        "interface_id = \"session-search/v1\"\n",
         "name = \"Session Search Future Provider\"\n\n",
         "[concurrency]\n",
         "type = \"concurrent\"\n\n",
@@ -2917,7 +2937,7 @@ pub(crate) mod tests {
         "name = \"Session Search Future Capability Provider\"\n",
         "version = \"0.0.1\"\n\n",
         "[[services]]\n",
-        "interface_id = \"bcode.session_search/v1\"\n",
+        "interface_id = \"session-search/v1\"\n",
         "name = \"Session Search Future Capability Provider\"\n\n",
         "[concurrency]\n",
         "type = \"concurrent\"\n\n",
@@ -2931,7 +2951,7 @@ pub(crate) mod tests {
         "name = \"Session Search Crash Provider\"\n",
         "version = \"0.0.1\"\n\n",
         "[[services]]\n",
-        "interface_id = \"bcode.session_search/v1\"\n",
+        "interface_id = \"session-search/v1\"\n",
         "name = \"Session Search Crash Provider\"\n\n",
         "[concurrency]\n",
         "type = \"concurrent\"\n\n",
@@ -2946,7 +2966,7 @@ pub(crate) mod tests {
         "name = \"Session Search Unavailable Provider\"\n",
         "version = \"0.0.1\"\n\n",
         "[[services]]\n",
-        "interface_id = \"bcode.session_search/v1\"\n",
+        "interface_id = \"session-search/v1\"\n",
         "name = \"Session Search Unavailable Provider\"\n\n",
         "[concurrency]\n",
         "type = \"concurrent\"\n\n",
@@ -3070,8 +3090,11 @@ pub(crate) mod tests {
         }
     }
 
+    /// A provider response: `value`'s checked response frame.
     fn service_response(value: &impl serde::Serialize) -> ServiceResponse {
-        ServiceResponse::json(value).expect("test service response encodes")
+        let payload =
+            bmux_plugin_sdk::encode_service_message(value).expect("test service response encodes");
+        ServiceResponse::ok(bmux_plugin_sdk::service_contract::encode_response(&payload))
     }
 
     /// Behaviors selected for the providers loaded by the current test.
@@ -3108,17 +3131,24 @@ pub(crate) mod tests {
         provider: &TestProviderInstance,
         context: &NativeServiceContext,
     ) -> ServiceResponse {
-        match context.request.operation.as_str() {
-            OP_CAPABILITIES
-                if matches!(provider.behavior, TestProviderBehavior::FutureCapability) =>
+        let operation = context.request.operation.as_str();
+        match operation {
+            _ if operation == contract::OP_CAPABILITIES.as_str()
+                && matches!(provider.behavior, TestProviderBehavior::FutureCapability) =>
             {
-                let mut value = serde_json::to_value(provider_capabilities(provider.provider_id))
-                    .expect("capabilities encode");
+                let mut value = serde_json::to_value(contract::SessionSearchCapabilities::from(
+                    provider_capabilities(provider.provider_id),
+                ))
+                .expect("capabilities encode");
                 value["features"] = serde_json::json!(["terms", "future_semantic_search"]);
                 service_response(&value)
             }
-            OP_CAPABILITIES => service_response(&provider_capabilities(provider.provider_id)),
-            OP_STATUS => {
+            _ if operation == contract::OP_CAPABILITIES.as_str() => {
+                service_response(&contract::SessionSearchCapabilities::from(
+                    provider_capabilities(provider.provider_id),
+                ))
+            }
+            _ if operation == contract::OP_STATUS.as_str() => {
                 if matches!(provider.behavior, TestProviderBehavior::GatedStatus) {
                     STATUS_STARTED.store(true, Ordering::SeqCst);
                     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -3168,9 +3198,9 @@ pub(crate) mod tests {
                         exclusions: Vec::new(),
                     }];
                 }
-                service_response(&status)
+                service_response(&contract::SessionSearchStatus::from(status))
             }
-            OP_APPLY_BATCH => {
+            _ if operation == contract::OP_APPLY_BATCH.as_str() => {
                 if matches!(provider.behavior, TestProviderBehavior::UnavailableApply) {
                     return unavailable_response();
                 }
@@ -3201,10 +3231,13 @@ pub(crate) mod tests {
                 } {
                     return ServiceResponse::error(code, message);
                 }
-                let request = context
-                    .request
-                    .payload_json::<ApplySearchRecordsRequest>()
-                    .expect("apply batch request");
+                let request = ApplySearchRecordsRequest::from(
+                    bcode_plugin_sdk::decode_endpoint_request::<client::ApplyBatchEndpoint>(
+                        &context.request,
+                    )
+                    .expect("apply batch request")
+                    .request,
+                );
                 if matches!(provider.behavior, TestProviderBehavior::Slow) {
                     SLOW_APPLY_STARTED.store(true, Ordering::SeqCst);
                     let cancelled = context
@@ -3284,29 +3317,31 @@ pub(crate) mod tests {
                 } else {
                     false
                 };
-                service_response(&ApplySearchRecordsResponse {
-                    batch_id: request.batch_id,
-                    outcome: if duplicate {
-                        bcode_session_search::ApplyBatchOutcome::Duplicate
-                    } else {
-                        bcode_session_search::ApplyBatchOutcome::Applied
-                    },
-                    applied_records: request.records.len(),
-                    indexed_through_sequence: request.indexed_through_sequence.unwrap_or_else(
-                        || {
-                            request
-                                .records
-                                .last()
-                                .map_or(0, |record| record.locator.sequence)
+                service_response(&contract::ApplySearchRecordsResponse::from(
+                    ApplySearchRecordsResponse {
+                        batch_id: request.batch_id,
+                        outcome: if duplicate {
+                            bcode_session_search::ApplyBatchOutcome::Duplicate
+                        } else {
+                            bcode_session_search::ApplyBatchOutcome::Applied
                         },
-                    ),
-                })
+                        applied_records: request.records.len(),
+                        indexed_through_sequence: request.indexed_through_sequence.unwrap_or_else(
+                            || {
+                                request
+                                    .records
+                                    .last()
+                                    .map_or(0, |record| record.locator.sequence)
+                            },
+                        ),
+                    },
+                ))
             }
-            OP_REMOVE_SESSION => {
-                let _request = context
-                    .request
-                    .payload_json::<RemoveSessionSearchRequest>()
-                    .expect("remove session request");
+            _ if operation == contract::OP_REMOVE_SESSION.as_str() => {
+                let _request = bcode_plugin_sdk::decode_endpoint_request::<
+                    client::RemoveSessionEndpoint,
+                >(&context.request)
+                .expect("remove session request");
                 REMOVE_SESSION_CALLS.fetch_add(1, Ordering::SeqCst);
                 if matches!(provider.behavior, TestProviderBehavior::RejectCleanup) {
                     ServiceResponse::error(
@@ -3314,38 +3349,40 @@ pub(crate) mod tests {
                         "credential=super-secret cleanup rejection",
                     )
                 } else {
-                    service_response(&serde_json::json!({}))
+                    service_response(&())
                 }
             }
-            OP_PURGE => {
-                let request = context
-                    .request
-                    .payload_json::<PurgeSessionSearchRequest>()
-                    .expect("purge request");
+            _ if operation == contract::OP_PURGE.as_str() => {
+                let request = bcode_plugin_sdk::decode_endpoint_request::<client::PurgeEndpoint>(
+                    &context.request,
+                )
+                .expect("purge request")
+                .request;
                 if request.provider_id != provider.provider_id || request.confirmation != "purge" {
                     ServiceResponse::error("confirmation_required", "exact confirmation required")
                 } else {
-                    ServiceResponse::empty()
+                    service_response(&())
                 }
             }
-            OP_REBUILD => {
-                let request = context
-                    .request
-                    .payload_json::<RebuildSessionSearchRequest>()
-                    .expect("rebuild request");
+            _ if operation == contract::OP_REBUILD.as_str() => {
+                let request = bcode_plugin_sdk::decode_endpoint_request::<client::RebuildEndpoint>(
+                    &context.request,
+                )
+                .expect("rebuild request")
+                .request;
                 if request.provider_id != provider.provider_id || request.confirmation != "rebuild"
                 {
                     ServiceResponse::error("confirmation_required", "exact confirmation required")
                 } else {
-                    service_response(&serde_json::json!({
-                        "provider_id": provider.provider_id,
-                        "record_schema_version": CURRENT_SEARCH_RECORD_VERSION,
-                        "normalization_version": bcode_session_search::CURRENT_NORMALIZATION_VERSION,
-                        "policy_version": bcode_session_search::CURRENT_SEARCH_POLICY_VERSION
-                    }))
+                    service_response(&contract::RebuildSessionSearchResponse {
+                        provider_id: provider.provider_id.to_owned(),
+                        record_schema_version: CURRENT_SEARCH_RECORD_VERSION,
+                        normalization_version: bcode_session_search::CURRENT_NORMALIZATION_VERSION,
+                        policy_version: bcode_session_search::CURRENT_SEARCH_POLICY_VERSION,
+                    })
                 }
             }
-            OP_SEARCH => match provider.behavior {
+            _ if operation == contract::OP_SEARCH.as_str() => match provider.behavior {
                 TestProviderBehavior::Malformed
                 | TestProviderBehavior::FutureStatus
                 | TestProviderBehavior::FutureCapability => ServiceResponse::text("not-json"),
@@ -3359,12 +3396,20 @@ pub(crate) mod tests {
                 | TestProviderBehavior::StaleApply
                 | TestProviderBehavior::GatedStatus
                 | TestProviderBehavior::IncompatiblePolicy => {
-                    match context.request.payload_json::<SessionSearchRequest>() {
-                        Ok(request) => service_response(&provider_search_response(
-                            provider.provider_id,
-                            &request,
-                        )),
-                        Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
+                    match bcode_plugin_sdk::decode_endpoint_request::<client::SearchEndpoint>(
+                        &context.request,
+                    )
+                    .map(|call| SessionSearchRequest::try_from(call.request))
+                    {
+                        Ok(Ok(request)) => {
+                            service_response(&contract::SessionSearchResponse::from(
+                                provider_search_response(provider.provider_id, &request),
+                            ))
+                        }
+                        Ok(Err(error)) => {
+                            ServiceResponse::error("invalid_request", error.to_string())
+                        }
+                        Err(response) => response,
                     }
                 }
                 TestProviderBehavior::Slow => {
@@ -3761,7 +3806,7 @@ pub(crate) mod tests {
             .await
             .expect("purge succeeds");
         assert_eq!(purged.provider_id, FAST_PROVIDER_ID);
-        assert_eq!(purged.operation, OP_PURGE);
+        assert_eq!(purged.operation, contract::OP_PURGE.as_str());
         assert_eq!(purged.status.state, SearchProviderState::Ready);
 
         let rebuilt = rebuild_provider(&state, FAST_PROVIDER_ID, "rebuild".to_owned())
@@ -3769,7 +3814,7 @@ pub(crate) mod tests {
             .expect("rebuild succeeds");
         drop(state);
         assert_eq!(rebuilt.provider_id, FAST_PROVIDER_ID);
-        assert_eq!(rebuilt.operation, OP_REBUILD);
+        assert_eq!(rebuilt.operation, contract::OP_REBUILD.as_str());
     }
 
     #[tokio::test]

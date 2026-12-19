@@ -1,0 +1,384 @@
+/// Backend-neutral session search. Search providers index records the daemon
+/// projects from finalized canonical session state, and answer bounded portable
+/// queries; the daemon federates them. Session ids are `uuid`s.
+plugin bcode.session_search version 1;
+
+capability SESSION_SEARCH = bcode.session_search.provider;
+
+/// One session-search provider. Many providers serve it, each under its own
+/// plugin. The operations share one interface, so every one is a `command`.
+@capability(SESSION_SEARCH)
+@interface-version(1)
+interface session-search {
+    /// Explicit provider-owned rebuild request.
+    ///
+    /// Rebuild discards all current derived state and recreates an empty compatible index. Canonical
+    /// records must subsequently be supplied through bounded ingestion batches.
+    record rebuild-session-search-request {
+        provider_id: string,
+        confirmation: string,
+    }
+
+    /// Explicit provider-owned derived-state purge request.
+    record purge-session-search-request {
+        provider_id: string,
+        confirmation: string,
+    }
+
+    /// Remove one session's provider-owned derived records.
+    record remove-session-search-request {
+        session_id: uuid,
+        expected_generation_fingerprint: string?,
+    }
+
+    /// Durable provider acknowledgment after idempotent batch publication.
+    record apply-search-records-response {
+        batch_id: string,
+        outcome: apply-batch-outcome,
+        applied_records: u64,
+        indexed_through_sequence: u64,
+    }
+
+    /// Explicit duplicate-delivery outcome for one ingestion batch identity.
+    enum apply-batch-outcome {
+        applied,
+        duplicate,
+        conflicting_duplicate,
+    }
+
+    /// Idempotent bounded batch of derived search records.
+    record apply-search-records-request {
+        provider_id: string,
+        batch_id: string,
+        generation: search-canonical-generation,
+        expected_previous_sequence: u64?,
+        /// Normalized text bytes accepted for this session before this batch.
+        ///
+        /// Providers compare this value with their atomically retained session accounting. It bounds a
+        /// session independently of individual record and batch limits; it is not a durable resume
+        /// cursor.
+        @default expected_previous_session_text_bytes: u64,
+        /// Canonical sequence durably accounted for by this batch, including intentionally excluded
+        /// events that produced no records.
+        ///
+        /// Older v1 senders may omit this field; providers then advance through the final record.
+        indexed_through_sequence: u64?,
+        records: list<session-search-record>,
+    }
+
+    /// Trustworthy canonical generation associated with one provider checkpoint.
+    record search-canonical-generation {
+        session_id: uuid,
+        fingerprint: string,
+        last_sequence: u64?,
+    }
+
+    /// Backend-neutral normalized record projected from finalized canonical semantic state.
+    record session-search-record {
+        schema_version: u16,
+        record_id: string,
+        locator: session-search-locator,
+        timestamp_ms: u64,
+        content_kind: search-content-kind,
+        field: search-field?,
+        text: string?,
+        @default attributes: map<string, string>,
+        source_bytes: u64,
+        normalized_bytes: u64,
+        indexed_bytes: u64,
+        truncated: bool,
+        source_range_start: u64?,
+        source_range_end: u64?,
+        /// Zero-based ordinal when one canonical invocation is split into bounded search chunks.
+        chunk_ordinal: u32?,
+        /// Total chunk count when known for the finalized canonical invocation.
+        chunk_count: u32?,
+        normalization_version: u16,
+        policy_version: u16,
+    }
+
+    /// Semantic content category that may be projected and searched.
+    enum search-content-kind {
+        session_title,
+        /// Finalized canonical milestone header and description.
+        milestone,
+        user_message,
+        assistant_message,
+        assistant_reasoning,
+        system_message,
+        shell_command,
+        shell_output,
+        tool_arguments,
+        tool_output,
+        tool_error,
+        permission,
+        runtime_diagnostic,
+        compaction,
+        trace_metadata,
+        artifact_metadata,
+    }
+
+    /// Stable canonical locator returned by every search provider.
+    record session-search-locator {
+        session_id: uuid,
+        sequence: u64,
+        record_id: string?,
+    }
+
+    /// Stable semantic field that matched inside one derived record.
+    enum search-field {
+        title,
+        text,
+        command,
+        standard_output,
+        standard_error,
+        tool_name,
+        tool_arguments,
+        error_message,
+        working_directory,
+        provider,
+        model,
+        agent,
+        source,
+    }
+
+    /// Provider status response.
+    record session-search-status {
+        provider_id: string,
+        state: search-provider-state,
+        record_schema_version: u16,
+        normalization_version: u16,
+        policy_version: u16,
+        index_bytes: u64,
+        quota_bytes: u64,
+        /// Number of provider-owned derived documents currently retained.
+        @default document_count: u64,
+        pending_sessions: u64,
+        @default coverage: list<session-search-coverage>,
+        degraded_reason: string?,
+    }
+
+    /// Provider lifecycle/degraded state.
+    enum search-provider-state {
+        ready,
+        catching_up,
+        stale,
+        rebuilding,
+        degraded,
+        quota_exceeded,
+        corrupt,
+        disabled,
+        unavailable,
+    }
+
+    /// Provider coverage for one session/content set.
+    record session-search-coverage {
+        generation: search-canonical-generation,
+        content_kinds: list<search-content-kind>,
+        indexed_through_sequence: u64?,
+        complete: bool,
+        /// Normalized text bytes durably accepted for this session.
+        @default indexed_text_bytes: u64,
+        @default skipped_records: u64,
+        @default truncated_records: u64,
+        @default exclusions: list<string>,
+    }
+
+    /// Provider capability response.
+    record session-search-capabilities {
+        provider_id: string,
+        execution: search-execution-kind,
+        content_kinds: list<search-content-kind>,
+        features: list<search-feature>,
+        max_hits: u64,
+        max_batch_records: u64,
+        max_batch_text_bytes: u64,
+    }
+
+    /// Backend-neutral optional feature advertised by a provider.
+    enum search-feature {
+        terms,
+        phrase,
+        prefix,
+        regex,
+        fuzzy,
+        structured_filters,
+        highlighting,
+        relevance_sort,
+        incremental_ingestion,
+        historical_backfill,
+        remove_session,
+        rebuild,
+        purge,
+    }
+
+    /// Search execution behavior advertised by a provider.
+    enum search-execution-kind {
+        indexed,
+        scan,
+        remote,
+    }
+
+    /// Bounded terminal provider response.
+    record session-search-response {
+        provider_id: string,
+        outcome: provider-search-outcome,
+        hits: list<session-search-hit>,
+        next_cursor: search-cursor?,
+        query_complete: bool,
+        coverage_complete: bool,
+        @default searched_content: list<search-content-kind>,
+        @default excluded_content: list<search-content-kind>,
+        message: string?,
+    }
+
+    /// Opaque provider cursor scoped to one provider and query fingerprint.
+    record search-cursor {
+        provider_id: string,
+        query_fingerprint: string,
+        value: string,
+    }
+
+    /// Provider execution status for one terminal search response.
+    enum provider-search-outcome {
+        complete,
+        partial,
+        timed_out,
+        cancelled,
+        conflicting_duplicate,
+        unsupported,
+        stale,
+        degraded,
+    }
+
+    /// One bounded provider hit. `provider_score` is opaque and comparable only within this provider's
+    /// response.
+    record session-search-hit {
+        locator: session-search-locator,
+        content_kind: search-content-kind,
+        matched_field: search-field,
+        provider_id: string,
+        provider_rank: u32,
+        provider_score: string?,
+        preview: string?,
+        @default preview_truncated: bool,
+    }
+
+    /// Bounded provider search request.
+    record session-search-request {
+        query: session-search-query,
+        @default filters: session-search-filters,
+        @default sort: session-search-sort,
+        limit: u64,
+        cursor: search-cursor?,
+        deadline_ms: u64?,
+    }
+
+    /// Deterministic portable result ordering.
+    enum session-search-sort {
+        @default provider_relevance,
+        newest_first,
+        oldest_first,
+        session_then_sequence,
+    }
+
+    /// Structured filters interpreted using normalized session semantics.
+    record session-search-filters {
+        @default session_ids: list<uuid>,
+        @default working_directory: string?,
+        @default after_timestamp_ms: u64?,
+        @default before_timestamp_ms: u64?,
+        @default content_kinds: list<search-content-kind>,
+        @default roles: list<search-message-role>,
+        @default inspection_categories: list<inspection-category>,
+        @default tool_names: list<string>,
+        @default tool_statuses: list<string>,
+        @default providers: list<string>,
+        @default models: list<string>,
+        @default agents: list<string>,
+        @default sources: list<string>,
+    }
+
+    /// Stable message role filter.
+    enum search-message-role {
+        user,
+        assistant,
+        system,
+        reasoning,
+    }
+
+    /// Backend-neutral bounded query tree.
+    @tag("type")
+    variant session-search-query {
+        text {
+            text: string,
+            mode: text-match-mode,
+            @default fields: list<search-field>,
+        },
+        and {
+            clauses: list<session-search-query>,
+        },
+        or {
+            clauses: list<session-search-query>,
+        },
+        /// The negated clause. A missing clause is refused when the query is read.
+        not {
+            @boxed clause: session-search-query?,
+        },
+    }
+
+    /// Portable matching behavior for one text clause.
+    enum text-match-mode {
+        terms,
+        phrase,
+        prefix,
+        regex,
+        fuzzy,
+    }
+
+
+    /// High-value semantic event category for bounded session investigation.
+    enum inspection-category {
+        /// Failed terminal tool invocation records and lifecycle events.
+        failed_tool_calls,
+        /// Permission requests and their resolutions.
+        permissions,
+        /// Model, reasoning, agent and working-directory selection changes.
+        selection_changes,
+        /// Durable runtime-work lifecycle and progress events.
+        runtime_work,
+        /// Local and provider-native context compaction boundaries.
+        compactions,
+        /// Durable model-turn, tool-invocation and runtime-work terminal outcomes.
+        terminal_outcomes,
+    }
+
+    /// Durable acknowledgment that a provider-owned rebuild completed.
+    record rebuild-session-search-response {
+        provider_id: string,
+        record_schema_version: u16,
+        normalization_version: u16,
+        policy_version: u16,
+    }
+
+    /// Search with a bounded portable query.
+    command search(request: session-search-request) -> session-search-response;
+
+    /// The provider's advertised capabilities.
+    command capabilities() -> session-search-capabilities;
+
+    /// The provider's lifecycle status and coverage.
+    command status() -> session-search-status;
+
+    /// Apply one idempotent bounded batch of derived records.
+    command apply-batch(request: apply-search-records-request) -> apply-search-records-response;
+
+    /// Remove one session's derived records.
+    command remove-session(request: remove-session-search-request) -> unit;
+
+    /// Purge every derived record the provider owns.
+    command purge(request: purge-session-search-request) -> unit;
+
+    /// Discard and recreate the provider's derived index.
+    command rebuild(request: rebuild-session-search-request) -> rebuild-session-search-response;
+}

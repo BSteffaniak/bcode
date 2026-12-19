@@ -10,6 +10,25 @@
 
 pub mod application;
 pub mod projection;
+pub mod wire;
+
+/// The session-search provider contract generated from `bpdl/session-search.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/session_search.rs"));
+}
+
+/// Interface identity, operations, endpoints and wire types of `session-search/v1`, which
+/// every session-search provider serves. The domain types below convert to and from these at
+/// the boundary ([`wire`]).
+pub use bpdl::session_search as contract;
 
 use bcode_session_models::{SessionId, SessionInspectionCategory};
 use serde::{Deserialize, Serialize};
@@ -17,25 +36,8 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-/// Versioned plugin service interface for session-search providers.
-pub const SESSION_SEARCH_INTERFACE_ID: &str = "bcode.session_search/v1";
-
 /// Maximum providers invoked concurrently for one federated search.
 pub const MAX_FEDERATED_PROVIDERS: usize = 8;
-/// Query a provider for bounded search hits.
-pub const OP_SEARCH: &str = "search";
-/// Return provider capabilities.
-pub const OP_CAPABILITIES: &str = "capabilities";
-/// Return provider state, freshness, and coverage.
-pub const OP_STATUS: &str = "status";
-/// Apply an idempotent bounded batch of derived search records.
-pub const OP_APPLY_BATCH: &str = "apply_batch";
-/// Remove all derived records for one canonical session.
-pub const OP_REMOVE_SESSION: &str = "remove_session";
-/// Explicitly purge provider-owned derived state.
-pub const OP_PURGE: &str = "purge";
-/// Explicitly discard and recreate provider-owned derived state for historical backfill.
-pub const OP_REBUILD: &str = "rebuild";
 /// Maximum providers included in one complete historical-backfill operation.
 pub const MAX_COMPLETE_BACKFILL_PROVIDERS: usize = 64;
 /// Maximum bounded convergence passes for one complete historical-backfill operation.
