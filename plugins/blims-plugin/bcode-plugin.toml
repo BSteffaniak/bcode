@@ -5,7 +5,7 @@ version = "0.0.1"
 [[services]]
 class        = "service"
 description  = "Persistent cozy AI company simulator services"
-interface_id = "bcode.blims/v1"
+interface_id = "blims/v1"
 name         = "Blims Company Simulator"
 
 [concurrency]

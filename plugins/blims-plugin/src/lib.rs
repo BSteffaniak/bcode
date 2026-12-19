@@ -23,6 +23,9 @@ pub mod bpdl {
 
 pub mod wire;
 
+/// Interface identity, operations and endpoints of `blims/v1`, the company's service.
+pub use bpdl::blims as contract;
+
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -35,216 +38,6 @@ use switchy_database::query::{FilterableQuery as _, SortDirection, where_eq};
 use switchy_database::schema::{Column, DataType, create_table};
 use switchy_database::{Database, DatabaseValue, Row};
 use thiserror::Error;
-
-/// Blims plugin service interface id.
-pub const BLIMS_SERVICE_INTERFACE_ID: &str = "bcode.blims/v1";
-
-/// Company status operation.
-pub const OP_COMPANY_STATUS: &str = "company.status";
-
-/// Company create operation.
-pub const OP_COMPANY_CREATE: &str = "company.create";
-
-/// Company load operation.
-pub const OP_COMPANY_LOAD: &str = "company.load";
-
-/// Company pause operation.
-pub const OP_COMPANY_PAUSE: &str = "company.pause";
-
-/// Company resume operation.
-pub const OP_COMPANY_RESUME: &str = "company.resume";
-
-/// Company shutdown operation.
-pub const OP_COMPANY_SHUTDOWN: &str = "company.shutdown";
-
-/// Agent list operation.
-pub const OP_AGENT_LIST: &str = "agent.list";
-
-/// Agent inspect operation.
-pub const OP_AGENT_INSPECT: &str = "agent.inspect";
-
-/// Agent permission get operation.
-pub const OP_AGENT_GET_PERMISSION: &str = "agent.get_permission";
-
-/// Agent permission set operation.
-pub const OP_AGENT_SET_PERMISSION: &str = "agent.set_permission";
-
-/// Agent permission escalation request operation.
-pub const OP_AGENT_REQUEST_PERMISSION: &str = "agent.request_permission";
-
-/// Agent conversation record operation.
-pub const OP_AGENT_RECORD_CONVERSATION: &str = "agent.record_conversation";
-
-/// Agent hire operation.
-pub const OP_AGENT_HIRE: &str = "agent.hire";
-
-/// Agent suspend operation.
-pub const OP_AGENT_SUSPEND: &str = "agent.suspend";
-
-/// Agent fire operation.
-pub const OP_AGENT_FIRE: &str = "agent.fire";
-
-/// Move one agent to a room operation.
-pub const OP_AGENT_MOVE: &str = "agent.move";
-
-/// Agent update contract operation.
-pub const OP_AGENT_UPDATE_CONTRACT: &str = "agent.update_contract";
-
-/// Initiative create operation.
-pub const OP_INITIATIVE_CREATE: &str = "initiative.create";
-
-/// Initiative list operation.
-pub const OP_INITIATIVE_LIST: &str = "initiative.list";
-
-/// Initiative inspect operation.
-pub const OP_INITIATIVE_INSPECT: &str = "initiative.inspect";
-
-/// Initiative set guidance operation.
-pub const OP_INITIATIVE_SET_GUIDANCE: &str = "initiative.set_guidance";
-
-/// Initiative pause operation.
-pub const OP_INITIATIVE_PAUSE: &str = "initiative.pause";
-
-/// Initiative resume operation.
-pub const OP_INITIATIVE_RESUME: &str = "initiative.resume";
-
-/// Guidance set operation.
-pub const OP_GUIDANCE_SET: &str = "guidance.set";
-
-/// Guidance list operation.
-pub const OP_GUIDANCE_LIST: &str = "guidance.list";
-
-/// Initiative planning prompt operation.
-pub const OP_INITIATIVE_PLAN_PROMPT: &str = "initiative.plan_prompt";
-
-/// Initiative plan import operation.
-pub const OP_INITIATIVE_IMPORT_PLAN: &str = "initiative.import_plan";
-
-/// Task list operation.
-pub const OP_TASK_LIST: &str = "task.list";
-
-/// Task inspect operation.
-pub const OP_TASK_INSPECT: &str = "task.inspect";
-
-/// Task work prompt operation.
-pub const OP_TASK_WORK_PROMPT: &str = "task.work_prompt";
-
-/// Artifact list operation.
-pub const OP_ARTIFACT_LIST: &str = "artifact.list";
-
-/// Artifact create operation.
-pub const OP_ARTIFACT_CREATE: &str = "artifact.create";
-
-/// Artifact inspect operation.
-pub const OP_ARTIFACT_INSPECT: &str = "artifact.inspect";
-
-/// Artifact approve operation.
-pub const OP_ARTIFACT_APPROVE: &str = "artifact.approve";
-
-/// Artifact reject operation.
-pub const OP_ARTIFACT_REJECT: &str = "artifact.reject";
-
-/// Artifact defer operation.
-pub const OP_ARTIFACT_DEFER: &str = "artifact.defer";
-
-/// Work proposal register operation.
-pub const OP_PROPOSAL_REGISTER: &str = "proposal.register";
-
-/// Work proposal list operation.
-pub const OP_PROPOSAL_LIST: &str = "proposal.list";
-
-/// Work proposal inspect operation.
-pub const OP_PROPOSAL_INSPECT: &str = "proposal.inspect";
-
-/// Work proposal mark-ready operation.
-pub const OP_PROPOSAL_MARK_READY: &str = "proposal.mark_ready";
-
-/// Work proposal approve operation.
-pub const OP_PROPOSAL_APPROVE: &str = "proposal.approve";
-
-/// Work proposal reject operation.
-pub const OP_PROPOSAL_REJECT: &str = "proposal.reject";
-
-/// Work proposal defer operation.
-pub const OP_PROPOSAL_DEFER: &str = "proposal.defer";
-
-/// Work proposal patch recording operation.
-pub const OP_PROPOSAL_RECORD_PATCH: &str = "proposal.record_patch";
-
-/// Agent talk prompt operation.
-pub const OP_AGENT_TALK_PROMPT: &str = "agent.talk_prompt";
-
-/// World snapshot operation.
-pub const OP_WORLD_SNAPSHOT: &str = "world.snapshot";
-
-/// Move player operation.
-pub const OP_WORLD_MOVE_PLAYER: &str = "world.move_player";
-
-/// Available world interactions operation.
-pub const OP_WORLD_AVAILABLE_INTERACTIONS: &str = "world.available_interactions";
-
-/// Advance lightweight world simulation operation.
-pub const OP_WORLD_TICK: &str = "world.tick";
-
-/// World template list operation.
-pub const OP_WORLD_TEMPLATE_LIST: &str = "world.template_list";
-
-/// World template select operation.
-pub const OP_WORLD_SELECT_TEMPLATE: &str = "world.select_template";
-
-/// Morning report operation.
-pub const OP_REPORT_MORNING: &str = "report.morning";
-
-/// Department report operation.
-pub const OP_REPORT_DEPARTMENT: &str = "report.department";
-
-/// Agent report operation.
-pub const OP_REPORT_AGENT: &str = "report.agent";
-
-/// Event list operation.
-pub const OP_EVENT_LIST: &str = "event.list";
-
-/// Event projection rebuild operation.
-pub const OP_EVENT_REBUILD_PROJECTIONS: &str = "event.rebuild_projections";
-
-/// Frontend-agnostic command submit operation.
-pub const OP_COMMAND_SUBMIT: &str = "command.submit";
-
-/// Operation list operation.
-pub const OP_OPERATION_LIST: &str = "operation.list";
-
-/// Operation claim-next operation.
-pub const OP_OPERATION_CLAIM_NEXT: &str = "operation.claim_next";
-
-/// Operation complete operation.
-pub const OP_OPERATION_COMPLETE: &str = "operation.complete";
-
-/// Operation fail operation.
-pub const OP_OPERATION_FAIL: &str = "operation.fail";
-
-/// Run a claimed operation operation.
-pub const OP_OPERATION_RUN_CLAIMED: &str = "operation.run_claimed";
-
-/// Scheduler tick operation.
-pub const OP_SCHEDULER_TICK: &str = "scheduler.tick";
-
-/// Dashboard projection get operation.
-pub const OP_PROJECTION_DASHBOARD_GET: &str = "projection.dashboard.get";
-
-/// World projection get operation.
-pub const OP_PROJECTION_WORLD_GET: &str = "projection.world.get";
-
-/// Pending AI work projection get operation.
-pub const OP_PROJECTION_AI_WORK_GET: &str = "projection.ai_work.get";
-
-/// Company activity projection get operation.
-pub const OP_PROJECTION_ACTIVITY_GET: &str = "projection.activity.get";
-
-/// CEO inbox projection get operation.
-pub const OP_PROJECTION_CEO_INBOX_GET: &str = "projection.ceo_inbox.get";
-
-/// Record task outcome operation.
-pub const OP_TASK_RECORD_OUTCOME: &str = "task.record_outcome";
 
 /// Blims protocol version for daemon/UI IPC payloads.
 pub const BLIMS_PROTOCOL_VERSION: u16 = 1;
@@ -261,7 +54,7 @@ pub struct BlimsPlugin;
 
 impl RustPlugin for BlimsPlugin {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != BLIMS_SERVICE_INTERFACE_ID {
+        if context.request.interface_id != contract::INTERFACE_ID_STR {
             return ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported Blims service interface",
@@ -275,122 +68,221 @@ impl RustPlugin for BlimsPlugin {
 #[allow(clippy::too_many_lines)]
 fn invoke_blims_service(request: &ServiceRequest) -> ServiceResponse {
     match request.operation.as_str() {
-        OP_COMPANY_STATUS | OP_COMPANY_CREATE | OP_COMPANY_LOAD | OP_COMPANY_PAUSE
-        | OP_COMPANY_RESUME | OP_COMPANY_SHUTDOWN => invoke_company_service(request),
-        OP_AGENT_LIST
-        | OP_AGENT_INSPECT
-        | OP_AGENT_GET_PERMISSION
-        | OP_AGENT_SET_PERMISSION
-        | OP_AGENT_REQUEST_PERMISSION
-        | OP_AGENT_RECORD_CONVERSATION
-        | OP_AGENT_HIRE
-        | OP_AGENT_SUSPEND
-        | OP_AGENT_FIRE
-        | OP_AGENT_MOVE
-        | OP_AGENT_UPDATE_CONTRACT => invoke_agent_service(request),
-        OP_INITIATIVE_CREATE => {
+        operation
+            if is_operation(
+                operation,
+                &[
+                    contract::OP_COMPANY_STATUS,
+                    contract::OP_COMPANY_CREATE,
+                    contract::OP_COMPANY_LOAD,
+                    contract::OP_COMPANY_PAUSE,
+                    contract::OP_COMPANY_RESUME,
+                    contract::OP_COMPANY_SHUTDOWN,
+                ],
+            ) =>
+        {
+            invoke_company_service(request)
+        }
+        operation
+            if is_operation(
+                operation,
+                &[
+                    contract::OP_AGENT_LIST,
+                    contract::OP_AGENT_INSPECT,
+                    contract::OP_AGENT_GET_PERMISSION,
+                    contract::OP_AGENT_SET_PERMISSION,
+                    contract::OP_AGENT_REQUEST_PERMISSION,
+                    contract::OP_AGENT_RECORD_CONVERSATION,
+                    contract::OP_AGENT_HIRE,
+                    contract::OP_AGENT_SUSPEND,
+                    contract::OP_AGENT_FIRE,
+                    contract::OP_AGENT_MOVE,
+                    contract::OP_AGENT_UPDATE_CONTRACT,
+                ],
+            ) =>
+        {
+            invoke_agent_service(request)
+        }
+        operation if is_operation(operation, &[contract::OP_INITIATIVE_CREATE]) => {
             service_initiative_create(request, &EventContext::from_request(request))
         }
-        OP_INITIATIVE_LIST => service_initiative_list(request),
-        OP_INITIATIVE_INSPECT => service_initiative_inspect(request),
-        OP_INITIATIVE_SET_GUIDANCE => {
+        operation if is_operation(operation, &[contract::OP_INITIATIVE_LIST]) => {
+            service_initiative_list(request)
+        }
+        operation if is_operation(operation, &[contract::OP_INITIATIVE_INSPECT]) => {
+            service_initiative_inspect(request)
+        }
+        operation if is_operation(operation, &[contract::OP_INITIATIVE_SET_GUIDANCE]) => {
             service_initiative_set_guidance(request, &EventContext::from_request(request))
         }
-        OP_INITIATIVE_PAUSE => {
+        operation if is_operation(operation, &[contract::OP_INITIATIVE_PAUSE]) => {
             service_initiative_status(request, &EventContext::from_request(request), "paused")
         }
-        OP_INITIATIVE_RESUME => {
+        operation if is_operation(operation, &[contract::OP_INITIATIVE_RESUME]) => {
             service_initiative_status(request, &EventContext::from_request(request), "active")
         }
-        OP_GUIDANCE_SET => service_guidance_set(request, &EventContext::from_request(request)),
-        OP_GUIDANCE_LIST => service_guidance_list(request),
-        OP_INITIATIVE_PLAN_PROMPT => service_initiative_plan_prompt(request),
-        OP_INITIATIVE_IMPORT_PLAN => {
+        operation if is_operation(operation, &[contract::OP_GUIDANCE_SET]) => {
+            service_guidance_set(request, &EventContext::from_request(request))
+        }
+        operation if is_operation(operation, &[contract::OP_GUIDANCE_LIST]) => {
+            service_guidance_list(request)
+        }
+        operation if is_operation(operation, &[contract::OP_INITIATIVE_PLAN_PROMPT]) => {
+            service_initiative_plan_prompt(request)
+        }
+        operation if is_operation(operation, &[contract::OP_INITIATIVE_IMPORT_PLAN]) => {
             service_initiative_import_plan(request, &EventContext::from_request(request))
         }
-        OP_TASK_LIST => service_task_list(request),
-        OP_TASK_INSPECT => service_task_inspect(request),
-        OP_TASK_WORK_PROMPT => service_task_work_prompt(request),
-        OP_TASK_RECORD_OUTCOME => {
+        operation if is_operation(operation, &[contract::OP_TASK_LIST]) => {
+            service_task_list(request)
+        }
+        operation if is_operation(operation, &[contract::OP_TASK_INSPECT]) => {
+            service_task_inspect(request)
+        }
+        operation if is_operation(operation, &[contract::OP_TASK_WORK_PROMPT]) => {
+            service_task_work_prompt(request)
+        }
+        operation if is_operation(operation, &[contract::OP_TASK_RECORD_OUTCOME]) => {
             service_task_record_outcome(request, &EventContext::from_request(request))
         }
-        OP_ARTIFACT_LIST => service_artifact_list(request),
-        OP_ARTIFACT_CREATE => {
+        operation if is_operation(operation, &[contract::OP_ARTIFACT_LIST]) => {
+            service_artifact_list(request)
+        }
+        operation if is_operation(operation, &[contract::OP_ARTIFACT_CREATE]) => {
             service_artifact_create(request, &EventContext::from_request(request))
         }
-        OP_ARTIFACT_INSPECT => service_artifact_inspect(request),
-        OP_ARTIFACT_APPROVE => {
+        operation if is_operation(operation, &[contract::OP_ARTIFACT_INSPECT]) => {
+            service_artifact_inspect(request)
+        }
+        operation if is_operation(operation, &[contract::OP_ARTIFACT_APPROVE]) => {
             service_artifact_status(request, &EventContext::from_request(request), "approved")
         }
-        OP_ARTIFACT_REJECT => {
+        operation if is_operation(operation, &[contract::OP_ARTIFACT_REJECT]) => {
             service_artifact_status(request, &EventContext::from_request(request), "rejected")
         }
-        OP_ARTIFACT_DEFER => {
+        operation if is_operation(operation, &[contract::OP_ARTIFACT_DEFER]) => {
             service_artifact_status(request, &EventContext::from_request(request), "deferred")
         }
-        OP_PROPOSAL_REGISTER => {
+        operation if is_operation(operation, &[contract::OP_PROPOSAL_REGISTER]) => {
             service_proposal_register(request, &EventContext::from_request(request))
         }
-        OP_PROPOSAL_LIST => service_proposal_list(request),
-        OP_PROPOSAL_INSPECT => service_proposal_inspect(request),
-        OP_PROPOSAL_MARK_READY => {
+        operation if is_operation(operation, &[contract::OP_PROPOSAL_LIST]) => {
+            service_proposal_list(request)
+        }
+        operation if is_operation(operation, &[contract::OP_PROPOSAL_INSPECT]) => {
+            service_proposal_inspect(request)
+        }
+        operation if is_operation(operation, &[contract::OP_PROPOSAL_MARK_READY]) => {
             service_proposal_mark_ready(request, &EventContext::from_request(request))
         }
-        OP_PROPOSAL_APPROVE => {
+        operation if is_operation(operation, &[contract::OP_PROPOSAL_APPROVE]) => {
             service_proposal_status(request, &EventContext::from_request(request), "approved")
         }
-        OP_PROPOSAL_REJECT => {
+        operation if is_operation(operation, &[contract::OP_PROPOSAL_REJECT]) => {
             service_proposal_status(request, &EventContext::from_request(request), "rejected")
         }
-        OP_PROPOSAL_DEFER => {
+        operation if is_operation(operation, &[contract::OP_PROPOSAL_DEFER]) => {
             service_proposal_status(request, &EventContext::from_request(request), "deferred")
         }
-        OP_PROPOSAL_RECORD_PATCH => {
+        operation if is_operation(operation, &[contract::OP_PROPOSAL_RECORD_PATCH]) => {
             service_proposal_record_patch(request, &EventContext::from_request(request))
         }
-        OP_AGENT_TALK_PROMPT => service_agent_talk_prompt(request),
-        OP_WORLD_SNAPSHOT => service_world_snapshot(request),
-        OP_WORLD_MOVE_PLAYER => {
+        operation if is_operation(operation, &[contract::OP_AGENT_TALK_PROMPT]) => {
+            service_agent_talk_prompt(request)
+        }
+        operation if is_operation(operation, &[contract::OP_WORLD_SNAPSHOT]) => {
+            service_world_snapshot(request)
+        }
+        operation if is_operation(operation, &[contract::OP_WORLD_MOVE_PLAYER]) => {
             service_world_move_player(request, &EventContext::from_request(request))
         }
-        OP_WORLD_AVAILABLE_INTERACTIONS => service_world_available_interactions(request),
-        OP_WORLD_TICK => service_world_tick(request, &EventContext::from_request(request)),
-        OP_WORLD_TEMPLATE_LIST => service_world_template_list(),
-        OP_WORLD_SELECT_TEMPLATE => {
+        operation if is_operation(operation, &[contract::OP_WORLD_AVAILABLE_INTERACTIONS]) => {
+            service_world_available_interactions(request)
+        }
+        operation if is_operation(operation, &[contract::OP_WORLD_TICK]) => {
+            service_world_tick(request, &EventContext::from_request(request))
+        }
+        operation if is_operation(operation, &[contract::OP_WORLD_TEMPLATE_LIST]) => {
+            service_world_template_list()
+        }
+        operation if is_operation(operation, &[contract::OP_WORLD_SELECT_TEMPLATE]) => {
             service_world_select_template(request, &EventContext::from_request(request))
         }
-        OP_REPORT_MORNING => service_morning_report(request, &EventContext::from_request(request)),
-        OP_REPORT_DEPARTMENT => service_department_report(request),
-        OP_REPORT_AGENT => service_agent_report(request),
-        OP_EVENT_LIST => service_event_list(request),
-        OP_EVENT_REBUILD_PROJECTIONS => service_event_rebuild_projections(request),
-        OP_COMMAND_SUBMIT => service_command_submit(request),
-        OP_OPERATION_LIST => service_operation_list(request),
-        OP_OPERATION_CLAIM_NEXT => service_operation_claim_next(request),
-        OP_OPERATION_COMPLETE => service_operation_complete(request),
-        OP_OPERATION_FAIL => service_operation_fail(request),
-        OP_OPERATION_RUN_CLAIMED => service_operation_run_claimed(request),
-        OP_SCHEDULER_TICK => service_scheduler_tick(request),
-        OP_PROJECTION_DASHBOARD_GET => service_projection_dashboard_get(request),
-        OP_PROJECTION_WORLD_GET => service_projection_world_get(request),
-        OP_PROJECTION_AI_WORK_GET => service_projection_ai_work_get(request),
-        OP_PROJECTION_ACTIVITY_GET => service_projection_activity_get(request),
-        OP_PROJECTION_CEO_INBOX_GET => service_projection_ceo_inbox_get(request),
+        operation if is_operation(operation, &[contract::OP_REPORT_MORNING]) => {
+            service_morning_report(request, &EventContext::from_request(request))
+        }
+        operation if is_operation(operation, &[contract::OP_REPORT_DEPARTMENT]) => {
+            service_department_report(request)
+        }
+        operation if is_operation(operation, &[contract::OP_REPORT_AGENT]) => {
+            service_agent_report(request)
+        }
+        operation if is_operation(operation, &[contract::OP_EVENT_LIST]) => {
+            service_event_list(request)
+        }
+        operation if is_operation(operation, &[contract::OP_EVENT_REBUILD_PROJECTIONS]) => {
+            service_event_rebuild_projections(request)
+        }
+        operation if is_operation(operation, &[contract::OP_COMMAND_SUBMIT]) => {
+            service_command_submit(request)
+        }
+        operation if is_operation(operation, &[contract::OP_OPERATION_LIST]) => {
+            service_operation_list(request)
+        }
+        operation if is_operation(operation, &[contract::OP_OPERATION_CLAIM_NEXT]) => {
+            service_operation_claim_next(request)
+        }
+        operation if is_operation(operation, &[contract::OP_OPERATION_COMPLETE]) => {
+            service_operation_complete(request)
+        }
+        operation if is_operation(operation, &[contract::OP_OPERATION_FAIL]) => {
+            service_operation_fail(request)
+        }
+        operation if is_operation(operation, &[contract::OP_OPERATION_RUN_CLAIMED]) => {
+            service_operation_run_claimed(request)
+        }
+        operation if is_operation(operation, &[contract::OP_SCHEDULER_TICK]) => {
+            service_scheduler_tick(request)
+        }
+        operation if is_operation(operation, &[contract::OP_PROJECTION_DASHBOARD_GET]) => {
+            service_projection_dashboard_get(request)
+        }
+        operation if is_operation(operation, &[contract::OP_PROJECTION_WORLD_GET]) => {
+            service_projection_world_get(request)
+        }
+        operation if is_operation(operation, &[contract::OP_PROJECTION_AI_WORK_GET]) => {
+            service_projection_ai_work_get(request)
+        }
+        operation if is_operation(operation, &[contract::OP_PROJECTION_ACTIVITY_GET]) => {
+            service_projection_activity_get(request)
+        }
+        operation if is_operation(operation, &[contract::OP_PROJECTION_CEO_INBOX_GET]) => {
+            service_projection_ceo_inbox_get(request)
+        }
         _ => ServiceResponse::error("unsupported_operation", "unsupported Blims operation"),
     }
 }
 
 fn invoke_company_service(request: &ServiceRequest) -> ServiceResponse {
     match request.operation.as_str() {
-        OP_COMPANY_STATUS => service_company_status(request),
-        OP_COMPANY_CREATE | OP_COMPANY_LOAD => service_company_create(request),
-        OP_COMPANY_PAUSE => {
+        operation if is_operation(operation, &[contract::OP_COMPANY_STATUS]) => {
+            service_company_status(request)
+        }
+        operation
+            if is_operation(
+                operation,
+                &[contract::OP_COMPANY_CREATE, contract::OP_COMPANY_LOAD],
+            ) =>
+        {
+            service_company_create(request)
+        }
+        operation if is_operation(operation, &[contract::OP_COMPANY_PAUSE]) => {
             service_company_lifecycle(request, &EventContext::from_request(request), "paused")
         }
-        OP_COMPANY_RESUME => {
+        operation if is_operation(operation, &[contract::OP_COMPANY_RESUME]) => {
             service_company_lifecycle(request, &EventContext::from_request(request), "running")
         }
-        OP_COMPANY_SHUTDOWN => {
+        operation if is_operation(operation, &[contract::OP_COMPANY_SHUTDOWN]) => {
             service_company_lifecycle(request, &EventContext::from_request(request), "shutdown")
         }
         _ => ServiceResponse::error(
@@ -402,27 +294,37 @@ fn invoke_company_service(request: &ServiceRequest) -> ServiceResponse {
 
 fn invoke_agent_service(request: &ServiceRequest) -> ServiceResponse {
     match request.operation.as_str() {
-        OP_AGENT_LIST => service_agent_list(request),
-        OP_AGENT_INSPECT => service_agent_inspect(request),
-        OP_AGENT_GET_PERMISSION => service_agent_get_permission(request),
-        OP_AGENT_SET_PERMISSION => {
+        operation if is_operation(operation, &[contract::OP_AGENT_LIST]) => {
+            service_agent_list(request)
+        }
+        operation if is_operation(operation, &[contract::OP_AGENT_INSPECT]) => {
+            service_agent_inspect(request)
+        }
+        operation if is_operation(operation, &[contract::OP_AGENT_GET_PERMISSION]) => {
+            service_agent_get_permission(request)
+        }
+        operation if is_operation(operation, &[contract::OP_AGENT_SET_PERMISSION]) => {
             service_agent_set_permission(request, &EventContext::from_request(request))
         }
-        OP_AGENT_REQUEST_PERMISSION => {
+        operation if is_operation(operation, &[contract::OP_AGENT_REQUEST_PERMISSION]) => {
             service_agent_request_permission(request, &EventContext::from_request(request))
         }
-        OP_AGENT_RECORD_CONVERSATION => {
+        operation if is_operation(operation, &[contract::OP_AGENT_RECORD_CONVERSATION]) => {
             service_agent_record_conversation(request, &EventContext::from_request(request))
         }
-        OP_AGENT_HIRE => service_agent_hire(request, &EventContext::from_request(request)),
-        OP_AGENT_SUSPEND => {
+        operation if is_operation(operation, &[contract::OP_AGENT_HIRE]) => {
+            service_agent_hire(request, &EventContext::from_request(request))
+        }
+        operation if is_operation(operation, &[contract::OP_AGENT_SUSPEND]) => {
             service_agent_employment(request, &EventContext::from_request(request), "suspended")
         }
-        OP_AGENT_FIRE => {
+        operation if is_operation(operation, &[contract::OP_AGENT_FIRE]) => {
             service_agent_employment(request, &EventContext::from_request(request), "fired")
         }
-        OP_AGENT_MOVE => service_agent_move(request, &EventContext::from_request(request)),
-        OP_AGENT_UPDATE_CONTRACT => {
+        operation if is_operation(operation, &[contract::OP_AGENT_MOVE]) => {
+            service_agent_move(request, &EventContext::from_request(request))
+        }
+        operation if is_operation(operation, &[contract::OP_AGENT_UPDATE_CONTRACT]) => {
             service_agent_update_contract(request, &EventContext::from_request(request))
         }
         _ => ServiceResponse::error("unsupported_operation", "unsupported Blims agent operation"),
@@ -536,26 +438,6 @@ impl EventContext {
             expected_latest: request.expected_latest_event_id.or(self.expected_latest),
         }
     }
-}
-
-/// Typed Blims IPC request envelope for future daemon/frontends.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlimsProtocolRequest<T> {
-    /// Protocol version.
-    pub protocol_version: u16,
-    /// Service operation name.
-    pub operation: String,
-    /// Typed request payload.
-    pub payload: T,
-}
-
-/// Typed Blims IPC response envelope for future daemon/frontends.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlimsProtocolResponse<T> {
-    /// Protocol version.
-    pub protocol_version: u16,
-    /// Typed response payload.
-    pub payload: T,
 }
 
 /// Request to inspect or change an agent.
@@ -2153,35 +2035,6 @@ fn default_agent_room() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlimsCommandEnvelope<T> {
-    /// Unique command id supplied by caller or daemon.
-    pub command_id: String,
-    /// Actor issuing the command, such as `ceo` or an agent id.
-    pub actor: String,
-    /// Optional Bcode session id associated with the command.
-    #[serde(default)]
-    pub session_id: Option<String>,
-    /// Expected latest event id for optimistic concurrency.
-    #[serde(default)]
-    pub expected_latest_event_id: Option<i64>,
-    /// Typed command payload.
-    pub payload: T,
-}
-
-impl<T> BlimsCommandEnvelope<T> {
-    fn event_context(&self) -> EventContext {
-        EventContext {
-            correlation: self.command_id.clone(),
-            causation: self
-                .session_id
-                .clone()
-                .unwrap_or_else(|| self.command_id.clone()),
-            expected_latest: self.expected_latest_event_id,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BlimsEventPayload {
     CompanyLifecycleSet {
@@ -2428,17 +2281,17 @@ fn panic_to_blims_error(payload: Box<dyn Any + Send>) -> BlimsStateError {
 }
 
 fn service_company_status(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     json_response(&company_status(&request.working_directory))
 }
 
 fn service_company_create(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
 
     match create_company_state(&request.working_directory) {
@@ -2466,9 +2319,9 @@ fn service_company_lifecycle(
 }
 
 fn service_agent_list(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
 
     match load_company_data(&request.working_directory) {
@@ -2484,9 +2337,9 @@ fn service_agent_list(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_agent_inspect(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<AgentRequest>() {
+    let request = match decode::<AgentRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match inspect_agent(&request) {
         Ok(agent) => json_response(&agent),
@@ -2495,9 +2348,9 @@ fn service_agent_inspect(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_agent_get_permission(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<AgentRequest>() {
+    let request = match decode::<AgentRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match inspect_agent_permission(&request) {
         Ok(permission) => json_response(&permission),
@@ -2621,9 +2474,9 @@ fn service_initiative_create(
 }
 
 fn service_initiative_list(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match list_initiatives(&request.working_directory) {
         Ok(initiatives) => json_response(&initiatives),
@@ -2632,9 +2485,9 @@ fn service_initiative_list(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_initiative_inspect(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<InitiativeInspectRequest>() {
+    let request = match decode::<InitiativeInspectRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match inspect_initiative(&request) {
         Ok(initiative) => json_response(&initiative),
@@ -2686,9 +2539,9 @@ fn service_guidance_set(request: &ServiceRequest, event_context: &EventContext) 
 }
 
 fn service_guidance_list(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match list_guidance(&request.working_directory) {
         Ok(guidance) => json_response(&guidance),
@@ -2697,9 +2550,9 @@ fn service_guidance_list(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_initiative_plan_prompt(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<InitiativePlanPromptRequest>() {
+    let request = match decode::<InitiativePlanPromptRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match build_initiative_plan_prompt(&request) {
         Ok(prompt) => json_response(&prompt),
@@ -2723,9 +2576,9 @@ fn service_initiative_import_plan(
 }
 
 fn service_task_list(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match list_tasks(&request.working_directory) {
         Ok(tasks) => json_response(&tasks),
@@ -2734,9 +2587,9 @@ fn service_task_list(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_task_inspect(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<TaskInspectRequest>() {
+    let request = match decode::<TaskInspectRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match inspect_task(&request) {
         Ok(task) => json_response(&task),
@@ -2745,9 +2598,9 @@ fn service_task_inspect(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_task_work_prompt(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<TaskInspectRequest>() {
+    let request = match decode::<TaskInspectRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match build_task_work_prompt(&request) {
         Ok(prompt) => json_response(&prompt),
@@ -2771,9 +2624,9 @@ fn service_task_record_outcome(
 }
 
 fn service_artifact_list(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match list_artifacts(&request.working_directory) {
         Ok(artifacts) => json_response(&artifacts),
@@ -2797,9 +2650,9 @@ fn service_artifact_create(
 }
 
 fn service_artifact_inspect(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<ArtifactInspectRequest>() {
+    let request = match decode::<ArtifactInspectRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match inspect_artifact(&request) {
         Ok(artifact) => json_response(&artifact),
@@ -2839,9 +2692,9 @@ fn service_proposal_register(
 }
 
 fn service_proposal_list(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match list_proposals(&request.working_directory) {
         Ok(proposals) => json_response(&proposals),
@@ -2850,9 +2703,9 @@ fn service_proposal_list(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_proposal_inspect(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<ProposalRequest>() {
+    let request = match decode::<ProposalRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match inspect_proposal(&request) {
         Ok(proposal) => json_response(&proposal),
@@ -2899,9 +2752,9 @@ fn service_proposal_record_patch(
 }
 
 fn service_agent_talk_prompt(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<AgentTalkPromptRequest>() {
+    let request = match decode::<AgentTalkPromptRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match build_agent_talk_prompt(&request) {
         Ok(prompt) => json_response(&prompt),
@@ -2910,9 +2763,9 @@ fn service_agent_talk_prompt(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_world_snapshot(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
 
     world_snapshot(&request.working_directory).map_or_else(
@@ -2937,9 +2790,9 @@ fn service_world_move_player(
 }
 
 fn service_world_available_interactions(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match available_interactions(&request.working_directory) {
         Ok(interactions) => json_response(&interactions),
@@ -2982,7 +2835,7 @@ fn service_morning_report(
     request: &ServiceRequest,
     event_context: &EventContext,
 ) -> ServiceResponse {
-    let Ok(request) = request.payload_json::<WorkspaceRequest>() else {
+    let Ok(request) = decode::<WorkspaceRequest>(request) else {
         return json_response(&fallback_morning_report());
     };
 
@@ -2993,9 +2846,9 @@ fn service_morning_report(
 }
 
 fn service_department_report(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<DepartmentReportRequest>() {
+    let request = match decode::<DepartmentReportRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     load_company_data(&request.working_directory).map_or_else(
         |error| ServiceResponse::error("state_read_failed", error.to_string()),
@@ -3007,9 +2860,9 @@ fn service_department_report(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_agent_report(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<AgentReportRequest>() {
+    let request = match decode::<AgentReportRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     load_company_data(&request.working_directory).map_or_else(
         |error| ServiceResponse::error("state_read_failed", error.to_string()),
@@ -3021,9 +2874,9 @@ fn service_agent_report(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_event_list(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<EventListRequest>() {
+    let request = match decode::<EventListRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match list_events(&request) {
         Ok(events) => json_response(&events),
@@ -3032,9 +2885,9 @@ fn service_event_list(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_event_rebuild_projections(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match rebuild_projections(&request.working_directory) {
         Ok(report) => json_response(&report),
@@ -3043,9 +2896,9 @@ fn service_event_rebuild_projections(request: &ServiceRequest) -> ServiceRespons
 }
 
 fn service_command_submit(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<CommandSubmitRequest>() {
+    let request = match decode::<CommandSubmitRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match submit_command(&request) {
         Ok(response) => json_response(&response),
@@ -3054,9 +2907,9 @@ fn service_command_submit(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_operation_list(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<OperationListRequest>() {
+    let request = match decode::<OperationListRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match list_operations(&request) {
         Ok(operations) => json_response(&operations),
@@ -3065,9 +2918,9 @@ fn service_operation_list(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_operation_claim_next(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<OperationClaimNextRequest>() {
+    let request = match decode::<OperationClaimNextRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match claim_next_operation(&request) {
         Ok(operation) => json_response(&operation),
@@ -3076,9 +2929,9 @@ fn service_operation_claim_next(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_operation_complete(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<OperationCompleteRequest>() {
+    let request = match decode::<OperationCompleteRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match complete_claimed_operation(&request) {
         Ok(operation) => json_response(&operation),
@@ -3087,9 +2940,9 @@ fn service_operation_complete(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_operation_fail(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<OperationFailRequest>() {
+    let request = match decode::<OperationFailRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match fail_claimed_operation(&request) {
         Ok(operation) => json_response(&operation),
@@ -3098,9 +2951,9 @@ fn service_operation_fail(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_operation_run_claimed(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<OperationRunClaimedRequest>() {
+    let request = match decode::<OperationRunClaimedRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match run_claimed_operation(&request) {
         Ok(operation) => json_response(&operation),
@@ -3109,9 +2962,9 @@ fn service_operation_run_claimed(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_scheduler_tick(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<SchedulerTickRequest>() {
+    let request = match decode::<SchedulerTickRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match scheduler_tick(&request) {
         Ok(report) => json_response(&report),
@@ -3120,9 +2973,9 @@ fn service_scheduler_tick(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_projection_dashboard_get(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match dashboard_projection(&request.working_directory) {
         Ok(projection) => json_response(&projection),
@@ -3131,9 +2984,9 @@ fn service_projection_dashboard_get(request: &ServiceRequest) -> ServiceResponse
 }
 
 fn service_projection_world_get(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<WorkspaceRequest>() {
+    let request = match decode::<WorkspaceRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match world_snapshot(&request.working_directory) {
         Ok(projection) => json_response(&projection),
@@ -3142,9 +2995,9 @@ fn service_projection_world_get(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_projection_ai_work_get(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<AiWorkListRequest>() {
+    let request = match decode::<AiWorkListRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match list_prepared_ai_work(&request) {
         Ok(work) => json_response(&work),
@@ -3153,9 +3006,9 @@ fn service_projection_ai_work_get(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn service_projection_activity_get(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<ActivityListRequest>() {
+    let request = match decode::<ActivityListRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match list_activity_items(&request) {
         Ok(items) => json_response(&items),
@@ -3164,9 +3017,9 @@ fn service_projection_activity_get(request: &ServiceRequest) -> ServiceResponse 
 }
 
 fn service_projection_ceo_inbox_get(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<CeoInboxRequest>() {
+    let request = match decode::<CeoInboxRequest>(request) {
         Ok(request) => request,
-        Err(error) => return invalid_request(&error),
+        Err(response) => return response,
     };
     match list_ceo_inbox_items(&request) {
         Ok(items) => json_response(&items),
@@ -9890,40 +9743,61 @@ fn append_agent_social_bullets(data: &CompanyData, agent: &AgentRecord, bullets:
     }
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("serialization_failed", error.to_string()))
+/// Whether `operation` names one of `ids`.
+fn is_operation(operation: &str, ids: &[bmux_plugin_sdk::OperationId]) -> bool {
+    ids.iter().any(|id| id.as_str() == operation)
 }
 
-fn parse_service_command<T>(
+/// The domain request `request`'s operation carries in its checked frame.
+fn decode<T: wire::Request>(request: &ServiceRequest) -> Result<T, ServiceResponse> {
+    T::from_frame(request).map(|(request, _context)| request)
+}
+
+/// Answer with the checked response frame of a domain response.
+fn json_response<T: wire::Wire + Clone>(value: &T) -> ServiceResponse
+where
+    T::Wire: Serialize,
+{
+    bmux_plugin_sdk::encode_service_message(&value.clone().to_wire()).map_or_else(
+        |error| ServiceResponse::error("serialization_failed", error.to_string()),
+        |payload| ServiceResponse::ok(bmux_plugin_sdk::service_contract::encode_response(&payload)),
+    )
+}
+
+/// A command's domain request and the event context its command context names; a command
+/// without one is recorded under `fallback_context`.
+fn parse_service_command<T: wire::Request>(
     request: &ServiceRequest,
     fallback_context: &EventContext,
-) -> Result<(T, EventContext), BlimsStateError>
-where
-    T: for<'de> Deserialize<'de>,
-{
-    if let Ok(envelope) = request.payload_json::<BlimsCommandEnvelope<T>>() {
-        if envelope.command_id.trim().is_empty() {
-            return Err(BlimsStateError::InvalidCommandEnvelope(
-                "command_id cannot be empty".to_string(),
-            ));
-        }
-        if envelope.actor.trim().is_empty() {
-            return Err(BlimsStateError::InvalidCommandEnvelope(
-                "actor cannot be empty".to_string(),
-            ));
-        }
-        let event_context = envelope.event_context();
-        return Ok((envelope.payload, event_context));
+) -> Result<(T, EventContext), BlimsStateError> {
+    let (payload, context) = T::from_frame(request).map_err(|response| {
+        BlimsStateError::InvalidRequest(
+            response
+                .error
+                .map_or_else(|| "invalid request".to_owned(), |error| error.message),
+        )
+    })?;
+    let Some(context) = context else {
+        return Ok((payload, fallback_context.clone()));
+    };
+    if context.command_id.trim().is_empty() {
+        return Err(BlimsStateError::InvalidCommandEnvelope(
+            "command_id cannot be empty".to_string(),
+        ));
     }
-    request
-        .payload_json::<T>()
-        .map(|payload| (payload, fallback_context.clone()))
-        .map_err(|error| BlimsStateError::InvalidRequest(error.to_string()))
-}
-
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
+    if context.actor.trim().is_empty() {
+        return Err(BlimsStateError::InvalidCommandEnvelope(
+            "actor cannot be empty".to_string(),
+        ));
+    }
+    let event_context = EventContext {
+        causation: context
+            .session_id
+            .unwrap_or_else(|| context.command_id.clone()),
+        correlation: context.command_id,
+        expected_latest: context.expected_latest_event_id,
+    };
+    Ok((payload, event_context))
 }
 
 bcode_plugin_sdk::define_plugin!(
@@ -9945,7 +9819,12 @@ bcode_plugin_sdk::define_plugin!(
     },
     registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
         .with_cli(cli::registration())
-        .with_portable_cli(cli::invoke_structured),
+        .with_portable_cli(cli::invoke_structured)
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            contract::INTERFACE_ID,
+            contract::SERVICE_CONTRACT,
+            bpdl::SERVICE_PACKAGES,
+        )),
 );
 
 #[cfg(test)]
@@ -9983,25 +9862,33 @@ mod tests {
         assert_eq!(snapshot.agents.len(), 3);
     }
 
+    /// Event records as the log stores them today keep reading, and the records they embed
+    /// cross the contract and back unchanged.
     #[test]
-    fn protocol_envelope_round_trips_through_bmux_codec() {
-        let request = BlimsProtocolRequest {
-            protocol_version: BLIMS_PROTOCOL_VERSION,
-            operation: OP_COMPANY_STATUS.to_string(),
-            payload: WorkspaceRequest {
-                working_directory: PathBuf::from("/tmp/blims-repo"),
-                expected_latest_event_id: None,
-                correlation_id: None,
-                causation_id: None,
-            },
+    fn stored_events_read_and_their_records_cross_the_contract_unchanged() {
+        let created: BlimsEventPayload = serde_json::from_str(
+            r#"{"type":"initiative_created","initiative":{"id":"initiative-1","title":"Ship search","description":"Index every session","status":"active","priority":7}}"#,
+        )
+        .expect("stored initiative event should read");
+        let BlimsEventPayload::InitiativeCreated { initiative } = created else {
+            panic!("expected an initiative event");
         };
+        assert_eq!(
+            InitiativeSummary::from(bpdl::blims::InitiativeSummary::from(initiative.clone())),
+            initiative
+        );
 
-        let bytes =
-            bmux_codec::to_positional_vec(&request).expect("protocol request should encode");
-        let decoded: BlimsProtocolRequest<WorkspaceRequest> =
-            bmux_codec::from_positional_bytes(&bytes).expect("protocol request should decode");
-
-        assert_eq!(decoded, request);
+        let outcome: BlimsEventPayload = serde_json::from_str(
+            r#"{"type":"task_outcome_recorded","task_id":"task-1","agent_id":"agent-1","success":true,"summary":"done","stats":{"agent_id":"agent-1","traits":"calm","skills":"rust","energy":80,"morale":70,"focus":60,"confidence":50,"speed_modifier":1,"quality_modifier":2,"risk_modifier":-1,"creativity_modifier":0,"persistence_modifier":3,"collaboration_modifier":1}}"#,
+        )
+        .expect("stored outcome event should read");
+        let BlimsEventPayload::TaskOutcomeRecorded { stats, .. } = outcome else {
+            panic!("expected an outcome event");
+        };
+        assert_eq!(
+            AgentStatsRecord::from(bpdl::blims::AgentStatsRecord::from(stats.clone())),
+            stats
+        );
     }
 
     #[test]

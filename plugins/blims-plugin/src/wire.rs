@@ -11,6 +11,7 @@
 use crate::*;
 
 use crate::bpdl::blims as wire;
+use crate::bpdl::blims::client;
 
 pub use crate::bpdl::blims::CommandContext;
 
@@ -1983,6 +1984,1927 @@ impl From<wire::WorkspaceRequest> for WorkspaceRequest {
             correlation_id: value.correlation_id,
             causation_id: value.causation_id,
         }
+    }
+}
+
+/// A command's domain request and the optional context naming who issued it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command<T> {
+    /// The request.
+    pub request: T,
+    /// Who issued the command, when the caller says.
+    pub context: Option<CommandContext>,
+}
+
+impl<T> Command<T> {
+    /// A command without context.
+    pub const fn new(request: T) -> Self {
+        Self {
+            request,
+            context: None,
+        }
+    }
+}
+
+impl<T> From<T> for Command<T> {
+    fn from(request: T) -> Self {
+        Self::new(request)
+    }
+}
+
+/// A domain value and the generated type it crosses the contract as.
+pub(crate) trait Wire: Sized {
+    /// The generated type.
+    type Wire;
+
+    /// The value as it crosses the contract.
+    fn to_wire(self) -> Self::Wire;
+
+    /// Read a value that crossed the contract.
+    fn from_wire(value: Self::Wire) -> Self;
+}
+
+impl Wire for () {
+    type Wire = ();
+
+    fn to_wire(self) {}
+
+    fn from_wire((): ()) -> Self {}
+}
+
+impl<T: Wire> Wire for Option<T> {
+    type Wire = Option<T::Wire>;
+
+    fn to_wire(self) -> Self::Wire {
+        self.map(T::to_wire)
+    }
+
+    fn from_wire(value: Self::Wire) -> Self {
+        value.map(T::from_wire)
+    }
+}
+
+impl<T: Wire> Wire for Vec<T> {
+    type Wire = Vec<T::Wire>;
+
+    fn to_wire(self) -> Self::Wire {
+        self.into_iter().map(T::to_wire).collect()
+    }
+
+    fn from_wire(value: Self::Wire) -> Self {
+        value.into_iter().map(T::from_wire).collect()
+    }
+}
+
+macro_rules! wire_types {
+    ($($domain:ident),+ $(,)?) => {
+        $(
+            impl Wire for $domain {
+                type Wire = wire::$domain;
+
+                fn to_wire(self) -> Self::Wire {
+                    self.into()
+                }
+
+                fn from_wire(value: Self::Wire) -> Self {
+                    value.into()
+                }
+            }
+        )+
+    };
+}
+
+wire_types!(
+    WorkspaceRequest,
+    CompanyStatus,
+    AgentSnapshot,
+    AgentRequest,
+    AgentPermissionRecord,
+    AgentPermissionUpdateRequest,
+    PermissionEscalationRequest,
+    PermissionEscalationRecord,
+    ConversationRecordRequest,
+    ConversationRecord,
+    AgentHireRequest,
+    AgentMoveRequest,
+    AgentContractUpdateRequest,
+    AgentTalkPromptRequest,
+    AgentTalkPrompt,
+    InitiativeCreateRequest,
+    InitiativeSummary,
+    InitiativeInspectRequest,
+    InitiativeGuidanceRequest,
+    GuidanceSummary,
+    InitiativePlanPromptRequest,
+    InitiativePlanningPrompt,
+    InitiativeImportPlanRequest,
+    AiInitiativePlan,
+    GuidanceSetRequest,
+    TaskSummary,
+    TaskInspectRequest,
+    TaskWorkPrompt,
+    TaskOutcomeRequest,
+    AgentStatsRecord,
+    ArtifactSummary,
+    ArtifactCreateRequest,
+    ArtifactDetail,
+    ArtifactInspectRequest,
+    ProposalRegisterRequest,
+    WorkProposalSummary,
+    ProposalRequest,
+    ProposalRecordPatchRequest,
+    WorldSnapshot,
+    WorldMovePlayerRequest,
+    AvailableInteractions,
+    WorldTickRequest,
+    WorldTemplateSummary,
+    WorldTemplateSelectRequest,
+    MorningReport,
+    DepartmentReportRequest,
+    DepartmentReport,
+    AgentReportRequest,
+    AgentReport,
+    EventListRequest,
+    BlimsEventSummary,
+    ProjectionRebuildReport,
+    CommandSubmitRequest,
+    CommandSubmitResponse,
+    OperationListRequest,
+    BlimsOperationSummary,
+    OperationClaimNextRequest,
+    OperationCompleteRequest,
+    OperationFailRequest,
+    OperationRunClaimedRequest,
+    SchedulerTickRequest,
+    SchedulerTickReport,
+    DashboardProjection,
+    AiWorkListRequest,
+    PreparedAiWorkItem,
+    ActivityListRequest,
+    ActivityItem,
+    CeoInboxRequest,
+    CeoInboxItem
+);
+
+/// One `blims/v1` operation: its generated endpoint and the domain request and response it
+/// carries.
+pub(crate) trait Operation: bmux_plugin_sdk::TypedServiceEndpoint {
+    /// The domain request.
+    type Asked;
+    /// The domain response.
+    type Answer: Wire<Wire = Self::Response>;
+
+    /// The endpoint's request carrying `asked`.
+    fn request(asked: Self::Asked) -> Self::Request;
+
+    /// The domain request an endpoint request carries.
+    fn asked(request: Self::Request) -> Self::Asked;
+}
+
+impl Operation for client::CompanyStatusEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = CompanyStatus;
+
+    fn request(asked: WorkspaceRequest) -> client::CompanyStatusRequest {
+        client::CompanyStatusRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::CompanyStatusRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::CompanyCreateEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = CompanyStatus;
+
+    fn request(asked: WorkspaceRequest) -> client::CompanyCreateRequest {
+        client::CompanyCreateRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::CompanyCreateRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::CompanyLoadEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = CompanyStatus;
+
+    fn request(asked: WorkspaceRequest) -> client::CompanyLoadRequest {
+        client::CompanyLoadRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::CompanyLoadRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::CompanyPauseEndpoint {
+    type Asked = Command<WorkspaceRequest>;
+    type Answer = CompanyStatus;
+
+    fn request(asked: Command<WorkspaceRequest>) -> client::CompanyPauseRequest {
+        client::CompanyPauseRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::CompanyPauseRequest) -> Command<WorkspaceRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::CompanyResumeEndpoint {
+    type Asked = Command<WorkspaceRequest>;
+    type Answer = CompanyStatus;
+
+    fn request(asked: Command<WorkspaceRequest>) -> client::CompanyResumeRequest {
+        client::CompanyResumeRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::CompanyResumeRequest) -> Command<WorkspaceRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::CompanyShutdownEndpoint {
+    type Asked = Command<WorkspaceRequest>;
+    type Answer = CompanyStatus;
+
+    fn request(asked: Command<WorkspaceRequest>) -> client::CompanyShutdownRequest {
+        client::CompanyShutdownRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::CompanyShutdownRequest) -> Command<WorkspaceRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::AgentListEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = Vec<AgentSnapshot>;
+
+    fn request(asked: WorkspaceRequest) -> client::AgentListRequest {
+        client::AgentListRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::AgentListRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::AgentInspectEndpoint {
+    type Asked = AgentRequest;
+    type Answer = AgentSnapshot;
+
+    fn request(asked: AgentRequest) -> client::AgentInspectRequest {
+        client::AgentInspectRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::AgentInspectRequest) -> AgentRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::AgentGetPermissionEndpoint {
+    type Asked = AgentRequest;
+    type Answer = AgentPermissionRecord;
+
+    fn request(asked: AgentRequest) -> client::AgentGetPermissionRequest {
+        client::AgentGetPermissionRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::AgentGetPermissionRequest) -> AgentRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::AgentSetPermissionEndpoint {
+    type Asked = Command<AgentPermissionUpdateRequest>;
+    type Answer = AgentPermissionRecord;
+
+    fn request(asked: Command<AgentPermissionUpdateRequest>) -> client::AgentSetPermissionRequest {
+        client::AgentSetPermissionRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::AgentSetPermissionRequest) -> Command<AgentPermissionUpdateRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::AgentRequestPermissionEndpoint {
+    type Asked = Command<PermissionEscalationRequest>;
+    type Answer = PermissionEscalationRecord;
+
+    fn request(
+        asked: Command<PermissionEscalationRequest>,
+    ) -> client::AgentRequestPermissionRequest {
+        client::AgentRequestPermissionRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(
+        request: client::AgentRequestPermissionRequest,
+    ) -> Command<PermissionEscalationRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::AgentRecordConversationEndpoint {
+    type Asked = Command<ConversationRecordRequest>;
+    type Answer = ConversationRecord;
+
+    fn request(
+        asked: Command<ConversationRecordRequest>,
+    ) -> client::AgentRecordConversationRequest {
+        client::AgentRecordConversationRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(
+        request: client::AgentRecordConversationRequest,
+    ) -> Command<ConversationRecordRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::AgentHireEndpoint {
+    type Asked = Command<AgentHireRequest>;
+    type Answer = AgentSnapshot;
+
+    fn request(asked: Command<AgentHireRequest>) -> client::AgentHireRequest {
+        client::AgentHireRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::AgentHireRequest) -> Command<AgentHireRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::AgentSuspendEndpoint {
+    type Asked = Command<AgentRequest>;
+    type Answer = AgentSnapshot;
+
+    fn request(asked: Command<AgentRequest>) -> client::AgentSuspendRequest {
+        client::AgentSuspendRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::AgentSuspendRequest) -> Command<AgentRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::AgentFireEndpoint {
+    type Asked = Command<AgentRequest>;
+    type Answer = AgentSnapshot;
+
+    fn request(asked: Command<AgentRequest>) -> client::AgentFireRequest {
+        client::AgentFireRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::AgentFireRequest) -> Command<AgentRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::AgentMoveEndpoint {
+    type Asked = Command<AgentMoveRequest>;
+    type Answer = AgentSnapshot;
+
+    fn request(asked: Command<AgentMoveRequest>) -> client::AgentMoveRequest {
+        client::AgentMoveRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::AgentMoveRequest) -> Command<AgentMoveRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::AgentUpdateContractEndpoint {
+    type Asked = Command<AgentContractUpdateRequest>;
+    type Answer = AgentContractUpdateRequest;
+
+    fn request(asked: Command<AgentContractUpdateRequest>) -> client::AgentUpdateContractRequest {
+        client::AgentUpdateContractRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::AgentUpdateContractRequest) -> Command<AgentContractUpdateRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::AgentTalkPromptEndpoint {
+    type Asked = AgentTalkPromptRequest;
+    type Answer = AgentTalkPrompt;
+
+    fn request(asked: AgentTalkPromptRequest) -> client::AgentTalkPromptRequest {
+        client::AgentTalkPromptRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::AgentTalkPromptRequest) -> AgentTalkPromptRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::InitiativeCreateEndpoint {
+    type Asked = Command<InitiativeCreateRequest>;
+    type Answer = InitiativeSummary;
+
+    fn request(asked: Command<InitiativeCreateRequest>) -> client::InitiativeCreateRequest {
+        client::InitiativeCreateRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::InitiativeCreateRequest) -> Command<InitiativeCreateRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::InitiativeListEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = Vec<InitiativeSummary>;
+
+    fn request(asked: WorkspaceRequest) -> client::InitiativeListRequest {
+        client::InitiativeListRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::InitiativeListRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::InitiativeInspectEndpoint {
+    type Asked = InitiativeInspectRequest;
+    type Answer = InitiativeSummary;
+
+    fn request(asked: InitiativeInspectRequest) -> client::InitiativeInspectRequest {
+        client::InitiativeInspectRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::InitiativeInspectRequest) -> InitiativeInspectRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::InitiativeSetGuidanceEndpoint {
+    type Asked = Command<InitiativeGuidanceRequest>;
+    type Answer = GuidanceSummary;
+
+    fn request(asked: Command<InitiativeGuidanceRequest>) -> client::InitiativeSetGuidanceRequest {
+        client::InitiativeSetGuidanceRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::InitiativeSetGuidanceRequest) -> Command<InitiativeGuidanceRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::InitiativePauseEndpoint {
+    type Asked = Command<InitiativeInspectRequest>;
+    type Answer = InitiativeSummary;
+
+    fn request(asked: Command<InitiativeInspectRequest>) -> client::InitiativePauseRequest {
+        client::InitiativePauseRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::InitiativePauseRequest) -> Command<InitiativeInspectRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::InitiativeResumeEndpoint {
+    type Asked = Command<InitiativeInspectRequest>;
+    type Answer = InitiativeSummary;
+
+    fn request(asked: Command<InitiativeInspectRequest>) -> client::InitiativeResumeRequest {
+        client::InitiativeResumeRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::InitiativeResumeRequest) -> Command<InitiativeInspectRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::InitiativePlanPromptEndpoint {
+    type Asked = InitiativePlanPromptRequest;
+    type Answer = InitiativePlanningPrompt;
+
+    fn request(asked: InitiativePlanPromptRequest) -> client::InitiativePlanPromptRequest {
+        client::InitiativePlanPromptRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::InitiativePlanPromptRequest) -> InitiativePlanPromptRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::InitiativeImportPlanEndpoint {
+    type Asked = Command<InitiativeImportPlanRequest>;
+    type Answer = AiInitiativePlan;
+
+    fn request(asked: Command<InitiativeImportPlanRequest>) -> client::InitiativeImportPlanRequest {
+        client::InitiativeImportPlanRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::InitiativeImportPlanRequest) -> Command<InitiativeImportPlanRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::GuidanceSetEndpoint {
+    type Asked = Command<GuidanceSetRequest>;
+    type Answer = GuidanceSummary;
+
+    fn request(asked: Command<GuidanceSetRequest>) -> client::GuidanceSetRequest {
+        client::GuidanceSetRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::GuidanceSetRequest) -> Command<GuidanceSetRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::GuidanceListEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = Vec<GuidanceSummary>;
+
+    fn request(asked: WorkspaceRequest) -> client::GuidanceListRequest {
+        client::GuidanceListRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::GuidanceListRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::TaskListEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = Vec<TaskSummary>;
+
+    fn request(asked: WorkspaceRequest) -> client::TaskListRequest {
+        client::TaskListRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::TaskListRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::TaskInspectEndpoint {
+    type Asked = TaskInspectRequest;
+    type Answer = TaskSummary;
+
+    fn request(asked: TaskInspectRequest) -> client::TaskInspectRequest {
+        client::TaskInspectRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::TaskInspectRequest) -> TaskInspectRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::TaskWorkPromptEndpoint {
+    type Asked = TaskInspectRequest;
+    type Answer = TaskWorkPrompt;
+
+    fn request(asked: TaskInspectRequest) -> client::TaskWorkPromptRequest {
+        client::TaskWorkPromptRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::TaskWorkPromptRequest) -> TaskInspectRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::TaskRecordOutcomeEndpoint {
+    type Asked = Command<TaskOutcomeRequest>;
+    type Answer = AgentStatsRecord;
+
+    fn request(asked: Command<TaskOutcomeRequest>) -> client::TaskRecordOutcomeRequest {
+        client::TaskRecordOutcomeRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::TaskRecordOutcomeRequest) -> Command<TaskOutcomeRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ArtifactListEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = Vec<ArtifactSummary>;
+
+    fn request(asked: WorkspaceRequest) -> client::ArtifactListRequest {
+        client::ArtifactListRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::ArtifactListRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::ArtifactCreateEndpoint {
+    type Asked = Command<ArtifactCreateRequest>;
+    type Answer = ArtifactDetail;
+
+    fn request(asked: Command<ArtifactCreateRequest>) -> client::ArtifactCreateRequest {
+        client::ArtifactCreateRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::ArtifactCreateRequest) -> Command<ArtifactCreateRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ArtifactInspectEndpoint {
+    type Asked = ArtifactInspectRequest;
+    type Answer = ArtifactDetail;
+
+    fn request(asked: ArtifactInspectRequest) -> client::ArtifactInspectRequest {
+        client::ArtifactInspectRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::ArtifactInspectRequest) -> ArtifactInspectRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::ArtifactApproveEndpoint {
+    type Asked = Command<ArtifactInspectRequest>;
+    type Answer = ArtifactDetail;
+
+    fn request(asked: Command<ArtifactInspectRequest>) -> client::ArtifactApproveRequest {
+        client::ArtifactApproveRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::ArtifactApproveRequest) -> Command<ArtifactInspectRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ArtifactRejectEndpoint {
+    type Asked = Command<ArtifactInspectRequest>;
+    type Answer = ArtifactDetail;
+
+    fn request(asked: Command<ArtifactInspectRequest>) -> client::ArtifactRejectRequest {
+        client::ArtifactRejectRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::ArtifactRejectRequest) -> Command<ArtifactInspectRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ArtifactDeferEndpoint {
+    type Asked = Command<ArtifactInspectRequest>;
+    type Answer = ArtifactDetail;
+
+    fn request(asked: Command<ArtifactInspectRequest>) -> client::ArtifactDeferRequest {
+        client::ArtifactDeferRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::ArtifactDeferRequest) -> Command<ArtifactInspectRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ProposalRegisterEndpoint {
+    type Asked = Command<ProposalRegisterRequest>;
+    type Answer = WorkProposalSummary;
+
+    fn request(asked: Command<ProposalRegisterRequest>) -> client::ProposalRegisterRequest {
+        client::ProposalRegisterRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::ProposalRegisterRequest) -> Command<ProposalRegisterRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ProposalListEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = Vec<WorkProposalSummary>;
+
+    fn request(asked: WorkspaceRequest) -> client::ProposalListRequest {
+        client::ProposalListRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::ProposalListRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::ProposalInspectEndpoint {
+    type Asked = ProposalRequest;
+    type Answer = WorkProposalSummary;
+
+    fn request(asked: ProposalRequest) -> client::ProposalInspectRequest {
+        client::ProposalInspectRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::ProposalInspectRequest) -> ProposalRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::ProposalMarkReadyEndpoint {
+    type Asked = Command<ProposalRequest>;
+    type Answer = WorkProposalSummary;
+
+    fn request(asked: Command<ProposalRequest>) -> client::ProposalMarkReadyRequest {
+        client::ProposalMarkReadyRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::ProposalMarkReadyRequest) -> Command<ProposalRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ProposalApproveEndpoint {
+    type Asked = Command<ProposalRequest>;
+    type Answer = WorkProposalSummary;
+
+    fn request(asked: Command<ProposalRequest>) -> client::ProposalApproveRequest {
+        client::ProposalApproveRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::ProposalApproveRequest) -> Command<ProposalRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ProposalRejectEndpoint {
+    type Asked = Command<ProposalRequest>;
+    type Answer = WorkProposalSummary;
+
+    fn request(asked: Command<ProposalRequest>) -> client::ProposalRejectRequest {
+        client::ProposalRejectRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::ProposalRejectRequest) -> Command<ProposalRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ProposalDeferEndpoint {
+    type Asked = Command<ProposalRequest>;
+    type Answer = WorkProposalSummary;
+
+    fn request(asked: Command<ProposalRequest>) -> client::ProposalDeferRequest {
+        client::ProposalDeferRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::ProposalDeferRequest) -> Command<ProposalRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ProposalRecordPatchEndpoint {
+    type Asked = Command<ProposalRecordPatchRequest>;
+    type Answer = ArtifactDetail;
+
+    fn request(asked: Command<ProposalRecordPatchRequest>) -> client::ProposalRecordPatchRequest {
+        client::ProposalRecordPatchRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::ProposalRecordPatchRequest) -> Command<ProposalRecordPatchRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::WorldSnapshotEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = WorldSnapshot;
+
+    fn request(asked: WorkspaceRequest) -> client::WorldSnapshotRequest {
+        client::WorldSnapshotRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::WorldSnapshotRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::WorldMovePlayerEndpoint {
+    type Asked = Command<WorldMovePlayerRequest>;
+    type Answer = WorldSnapshot;
+
+    fn request(asked: Command<WorldMovePlayerRequest>) -> client::WorldMovePlayerRequest {
+        client::WorldMovePlayerRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::WorldMovePlayerRequest) -> Command<WorldMovePlayerRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::WorldAvailableInteractionsEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = AvailableInteractions;
+
+    fn request(asked: WorkspaceRequest) -> client::WorldAvailableInteractionsRequest {
+        client::WorldAvailableInteractionsRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::WorldAvailableInteractionsRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::WorldTickEndpoint {
+    type Asked = Command<WorldTickRequest>;
+    type Answer = WorldSnapshot;
+
+    fn request(asked: Command<WorldTickRequest>) -> client::WorldTickRequest {
+        client::WorldTickRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::WorldTickRequest) -> Command<WorldTickRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::WorldTemplateListEndpoint {
+    type Asked = ();
+    type Answer = Vec<WorldTemplateSummary>;
+
+    fn request((): ()) {}
+
+    fn asked((): ()) {}
+}
+
+impl Operation for client::WorldSelectTemplateEndpoint {
+    type Asked = Command<WorldTemplateSelectRequest>;
+    type Answer = WorldSnapshot;
+
+    fn request(asked: Command<WorldTemplateSelectRequest>) -> client::WorldSelectTemplateRequest {
+        client::WorldSelectTemplateRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::WorldSelectTemplateRequest) -> Command<WorldTemplateSelectRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ReportMorningEndpoint {
+    type Asked = Command<WorkspaceRequest>;
+    type Answer = MorningReport;
+
+    fn request(asked: Command<WorkspaceRequest>) -> client::ReportMorningRequest {
+        client::ReportMorningRequest {
+            request: asked.request.into(),
+            context: asked.context,
+        }
+    }
+
+    fn asked(request: client::ReportMorningRequest) -> Command<WorkspaceRequest> {
+        Command {
+            request: request.request.into(),
+            context: request.context,
+        }
+    }
+}
+
+impl Operation for client::ReportDepartmentEndpoint {
+    type Asked = DepartmentReportRequest;
+    type Answer = DepartmentReport;
+
+    fn request(asked: DepartmentReportRequest) -> client::ReportDepartmentRequest {
+        client::ReportDepartmentRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::ReportDepartmentRequest) -> DepartmentReportRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::ReportAgentEndpoint {
+    type Asked = AgentReportRequest;
+    type Answer = AgentReport;
+
+    fn request(asked: AgentReportRequest) -> client::ReportAgentRequest {
+        client::ReportAgentRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::ReportAgentRequest) -> AgentReportRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::EventListEndpoint {
+    type Asked = EventListRequest;
+    type Answer = Vec<BlimsEventSummary>;
+
+    fn request(asked: EventListRequest) -> client::EventListRequest {
+        client::EventListRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::EventListRequest) -> EventListRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::EventRebuildProjectionsEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = ProjectionRebuildReport;
+
+    fn request(asked: WorkspaceRequest) -> client::EventRebuildProjectionsRequest {
+        client::EventRebuildProjectionsRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::EventRebuildProjectionsRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::CommandSubmitEndpoint {
+    type Asked = CommandSubmitRequest;
+    type Answer = CommandSubmitResponse;
+
+    fn request(asked: CommandSubmitRequest) -> client::CommandSubmitRequest {
+        client::CommandSubmitRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::CommandSubmitRequest) -> CommandSubmitRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::OperationListEndpoint {
+    type Asked = OperationListRequest;
+    type Answer = Vec<BlimsOperationSummary>;
+
+    fn request(asked: OperationListRequest) -> client::OperationListRequest {
+        client::OperationListRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::OperationListRequest) -> OperationListRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::OperationClaimNextEndpoint {
+    type Asked = OperationClaimNextRequest;
+    type Answer = Option<BlimsOperationSummary>;
+
+    fn request(asked: OperationClaimNextRequest) -> client::OperationClaimNextRequest {
+        client::OperationClaimNextRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::OperationClaimNextRequest) -> OperationClaimNextRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::OperationCompleteEndpoint {
+    type Asked = OperationCompleteRequest;
+    type Answer = BlimsOperationSummary;
+
+    fn request(asked: OperationCompleteRequest) -> client::OperationCompleteRequest {
+        client::OperationCompleteRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::OperationCompleteRequest) -> OperationCompleteRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::OperationFailEndpoint {
+    type Asked = OperationFailRequest;
+    type Answer = BlimsOperationSummary;
+
+    fn request(asked: OperationFailRequest) -> client::OperationFailRequest {
+        client::OperationFailRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::OperationFailRequest) -> OperationFailRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::OperationRunClaimedEndpoint {
+    type Asked = OperationRunClaimedRequest;
+    type Answer = BlimsOperationSummary;
+
+    fn request(asked: OperationRunClaimedRequest) -> client::OperationRunClaimedRequest {
+        client::OperationRunClaimedRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::OperationRunClaimedRequest) -> OperationRunClaimedRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::SchedulerTickEndpoint {
+    type Asked = SchedulerTickRequest;
+    type Answer = SchedulerTickReport;
+
+    fn request(asked: SchedulerTickRequest) -> client::SchedulerTickRequest {
+        client::SchedulerTickRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::SchedulerTickRequest) -> SchedulerTickRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::ProjectionDashboardGetEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = DashboardProjection;
+
+    fn request(asked: WorkspaceRequest) -> client::ProjectionDashboardGetRequest {
+        client::ProjectionDashboardGetRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::ProjectionDashboardGetRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::ProjectionWorldGetEndpoint {
+    type Asked = WorkspaceRequest;
+    type Answer = WorldSnapshot;
+
+    fn request(asked: WorkspaceRequest) -> client::ProjectionWorldGetRequest {
+        client::ProjectionWorldGetRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::ProjectionWorldGetRequest) -> WorkspaceRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::ProjectionAiWorkGetEndpoint {
+    type Asked = AiWorkListRequest;
+    type Answer = Vec<PreparedAiWorkItem>;
+
+    fn request(asked: AiWorkListRequest) -> client::ProjectionAiWorkGetRequest {
+        client::ProjectionAiWorkGetRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::ProjectionAiWorkGetRequest) -> AiWorkListRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::ProjectionActivityGetEndpoint {
+    type Asked = ActivityListRequest;
+    type Answer = Vec<ActivityItem>;
+
+    fn request(asked: ActivityListRequest) -> client::ProjectionActivityGetRequest {
+        client::ProjectionActivityGetRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::ProjectionActivityGetRequest) -> ActivityListRequest {
+        request.request.into()
+    }
+}
+
+impl Operation for client::ProjectionCeoInboxGetEndpoint {
+    type Asked = CeoInboxRequest;
+    type Answer = Vec<CeoInboxItem>;
+
+    fn request(asked: CeoInboxRequest) -> client::ProjectionCeoInboxGetRequest {
+        client::ProjectionCeoInboxGetRequest {
+            request: asked.into(),
+        }
+    }
+
+    fn asked(request: client::ProjectionCeoInboxGetRequest) -> CeoInboxRequest {
+        request.request.into()
+    }
+}
+
+/// A domain request decoded from the checked frame of whichever operation carries it, with
+/// the command context when the operation is a command.
+pub(crate) trait Request: Sized {
+    /// Decode the request `request`'s operation carries.
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse>;
+}
+
+fn unsupported_operation() -> bcode_plugin_sdk::ServiceResponse {
+    bcode_plugin_sdk::ServiceResponse::error("unsupported_operation", "unsupported Blims operation")
+}
+
+fn query<E, T>(
+    request: &bcode_plugin_sdk::ServiceRequest,
+) -> Result<(T, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse>
+where
+    E: Operation<Asked = T>,
+    E::Request: serde::de::DeserializeOwned,
+{
+    let request = bcode_plugin_sdk::decode_endpoint_request::<E>(request)?;
+    Ok((E::asked(request), None))
+}
+
+fn command<E, T>(
+    request: &bcode_plugin_sdk::ServiceRequest,
+) -> Result<(T, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse>
+where
+    E: Operation<Asked = Command<T>>,
+    E::Request: serde::de::DeserializeOwned,
+{
+    let request = bcode_plugin_sdk::decode_endpoint_request::<E>(request)?;
+    let command = E::asked(request);
+    Ok((command.request, command.context))
+}
+
+impl Request for WorkspaceRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_COMPANY_STATUS.as_str() {
+            return query::<client::CompanyStatusEndpoint, _>(request);
+        }
+        if operation == wire::OP_COMPANY_CREATE.as_str() {
+            return query::<client::CompanyCreateEndpoint, _>(request);
+        }
+        if operation == wire::OP_COMPANY_LOAD.as_str() {
+            return query::<client::CompanyLoadEndpoint, _>(request);
+        }
+        if operation == wire::OP_COMPANY_PAUSE.as_str() {
+            return command::<client::CompanyPauseEndpoint, _>(request);
+        }
+        if operation == wire::OP_COMPANY_RESUME.as_str() {
+            return command::<client::CompanyResumeEndpoint, _>(request);
+        }
+        if operation == wire::OP_COMPANY_SHUTDOWN.as_str() {
+            return command::<client::CompanyShutdownEndpoint, _>(request);
+        }
+        if operation == wire::OP_AGENT_LIST.as_str() {
+            return query::<client::AgentListEndpoint, _>(request);
+        }
+        if operation == wire::OP_INITIATIVE_LIST.as_str() {
+            return query::<client::InitiativeListEndpoint, _>(request);
+        }
+        if operation == wire::OP_GUIDANCE_LIST.as_str() {
+            return query::<client::GuidanceListEndpoint, _>(request);
+        }
+        if operation == wire::OP_TASK_LIST.as_str() {
+            return query::<client::TaskListEndpoint, _>(request);
+        }
+        if operation == wire::OP_ARTIFACT_LIST.as_str() {
+            return query::<client::ArtifactListEndpoint, _>(request);
+        }
+        if operation == wire::OP_PROPOSAL_LIST.as_str() {
+            return query::<client::ProposalListEndpoint, _>(request);
+        }
+        if operation == wire::OP_WORLD_SNAPSHOT.as_str() {
+            return query::<client::WorldSnapshotEndpoint, _>(request);
+        }
+        if operation == wire::OP_WORLD_AVAILABLE_INTERACTIONS.as_str() {
+            return query::<client::WorldAvailableInteractionsEndpoint, _>(request);
+        }
+        if operation == wire::OP_REPORT_MORNING.as_str() {
+            return command::<client::ReportMorningEndpoint, _>(request);
+        }
+        if operation == wire::OP_EVENT_REBUILD_PROJECTIONS.as_str() {
+            return query::<client::EventRebuildProjectionsEndpoint, _>(request);
+        }
+        if operation == wire::OP_PROJECTION_DASHBOARD_GET.as_str() {
+            return query::<client::ProjectionDashboardGetEndpoint, _>(request);
+        }
+        if operation == wire::OP_PROJECTION_WORLD_GET.as_str() {
+            return query::<client::ProjectionWorldGetEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for AgentRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_AGENT_INSPECT.as_str() {
+            return query::<client::AgentInspectEndpoint, _>(request);
+        }
+        if operation == wire::OP_AGENT_GET_PERMISSION.as_str() {
+            return query::<client::AgentGetPermissionEndpoint, _>(request);
+        }
+        if operation == wire::OP_AGENT_SUSPEND.as_str() {
+            return command::<client::AgentSuspendEndpoint, _>(request);
+        }
+        if operation == wire::OP_AGENT_FIRE.as_str() {
+            return command::<client::AgentFireEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for AgentPermissionUpdateRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_AGENT_SET_PERMISSION.as_str() {
+            return command::<client::AgentSetPermissionEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for PermissionEscalationRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_AGENT_REQUEST_PERMISSION.as_str() {
+            return command::<client::AgentRequestPermissionEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for ConversationRecordRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_AGENT_RECORD_CONVERSATION.as_str() {
+            return command::<client::AgentRecordConversationEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for AgentHireRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_AGENT_HIRE.as_str() {
+            return command::<client::AgentHireEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for AgentMoveRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_AGENT_MOVE.as_str() {
+            return command::<client::AgentMoveEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for AgentContractUpdateRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_AGENT_UPDATE_CONTRACT.as_str() {
+            return command::<client::AgentUpdateContractEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for AgentTalkPromptRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_AGENT_TALK_PROMPT.as_str() {
+            return query::<client::AgentTalkPromptEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for InitiativeCreateRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_INITIATIVE_CREATE.as_str() {
+            return command::<client::InitiativeCreateEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for InitiativeInspectRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_INITIATIVE_INSPECT.as_str() {
+            return query::<client::InitiativeInspectEndpoint, _>(request);
+        }
+        if operation == wire::OP_INITIATIVE_PAUSE.as_str() {
+            return command::<client::InitiativePauseEndpoint, _>(request);
+        }
+        if operation == wire::OP_INITIATIVE_RESUME.as_str() {
+            return command::<client::InitiativeResumeEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for InitiativeGuidanceRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_INITIATIVE_SET_GUIDANCE.as_str() {
+            return command::<client::InitiativeSetGuidanceEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for InitiativePlanPromptRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_INITIATIVE_PLAN_PROMPT.as_str() {
+            return query::<client::InitiativePlanPromptEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for InitiativeImportPlanRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_INITIATIVE_IMPORT_PLAN.as_str() {
+            return command::<client::InitiativeImportPlanEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for GuidanceSetRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_GUIDANCE_SET.as_str() {
+            return command::<client::GuidanceSetEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for TaskInspectRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_TASK_INSPECT.as_str() {
+            return query::<client::TaskInspectEndpoint, _>(request);
+        }
+        if operation == wire::OP_TASK_WORK_PROMPT.as_str() {
+            return query::<client::TaskWorkPromptEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for TaskOutcomeRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_TASK_RECORD_OUTCOME.as_str() {
+            return command::<client::TaskRecordOutcomeEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for ArtifactCreateRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_ARTIFACT_CREATE.as_str() {
+            return command::<client::ArtifactCreateEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for ArtifactInspectRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_ARTIFACT_INSPECT.as_str() {
+            return query::<client::ArtifactInspectEndpoint, _>(request);
+        }
+        if operation == wire::OP_ARTIFACT_APPROVE.as_str() {
+            return command::<client::ArtifactApproveEndpoint, _>(request);
+        }
+        if operation == wire::OP_ARTIFACT_REJECT.as_str() {
+            return command::<client::ArtifactRejectEndpoint, _>(request);
+        }
+        if operation == wire::OP_ARTIFACT_DEFER.as_str() {
+            return command::<client::ArtifactDeferEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for ProposalRegisterRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_PROPOSAL_REGISTER.as_str() {
+            return command::<client::ProposalRegisterEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for ProposalRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_PROPOSAL_INSPECT.as_str() {
+            return query::<client::ProposalInspectEndpoint, _>(request);
+        }
+        if operation == wire::OP_PROPOSAL_MARK_READY.as_str() {
+            return command::<client::ProposalMarkReadyEndpoint, _>(request);
+        }
+        if operation == wire::OP_PROPOSAL_APPROVE.as_str() {
+            return command::<client::ProposalApproveEndpoint, _>(request);
+        }
+        if operation == wire::OP_PROPOSAL_REJECT.as_str() {
+            return command::<client::ProposalRejectEndpoint, _>(request);
+        }
+        if operation == wire::OP_PROPOSAL_DEFER.as_str() {
+            return command::<client::ProposalDeferEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for ProposalRecordPatchRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_PROPOSAL_RECORD_PATCH.as_str() {
+            return command::<client::ProposalRecordPatchEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for WorldMovePlayerRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_WORLD_MOVE_PLAYER.as_str() {
+            return command::<client::WorldMovePlayerEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for WorldTickRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_WORLD_TICK.as_str() {
+            return command::<client::WorldTickEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for WorldTemplateSelectRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_WORLD_SELECT_TEMPLATE.as_str() {
+            return command::<client::WorldSelectTemplateEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for DepartmentReportRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_REPORT_DEPARTMENT.as_str() {
+            return query::<client::ReportDepartmentEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for AgentReportRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_REPORT_AGENT.as_str() {
+            return query::<client::ReportAgentEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for EventListRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_EVENT_LIST.as_str() {
+            return query::<client::EventListEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for CommandSubmitRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_COMMAND_SUBMIT.as_str() {
+            return query::<client::CommandSubmitEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for OperationListRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_OPERATION_LIST.as_str() {
+            return query::<client::OperationListEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for OperationClaimNextRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_OPERATION_CLAIM_NEXT.as_str() {
+            return query::<client::OperationClaimNextEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for OperationCompleteRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_OPERATION_COMPLETE.as_str() {
+            return query::<client::OperationCompleteEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for OperationFailRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_OPERATION_FAIL.as_str() {
+            return query::<client::OperationFailEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for OperationRunClaimedRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_OPERATION_RUN_CLAIMED.as_str() {
+            return query::<client::OperationRunClaimedEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for SchedulerTickRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_SCHEDULER_TICK.as_str() {
+            return query::<client::SchedulerTickEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for AiWorkListRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_PROJECTION_AI_WORK_GET.as_str() {
+            return query::<client::ProjectionAiWorkGetEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for ActivityListRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_PROJECTION_ACTIVITY_GET.as_str() {
+            return query::<client::ProjectionActivityGetEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
+    }
+}
+
+impl Request for CeoInboxRequest {
+    fn from_frame(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<(Self, Option<CommandContext>), bcode_plugin_sdk::ServiceResponse> {
+        let operation = request.operation.as_str();
+        if operation == wire::OP_PROJECTION_CEO_INBOX_GET.as_str() {
+            return query::<client::ProjectionCeoInboxGetEndpoint, _>(request);
+        }
+        Err(unsupported_operation())
     }
 }
 

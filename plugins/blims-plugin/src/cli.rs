@@ -16,6 +16,18 @@ use bmux_tui::component::{Component, Constraints, LayoutCx};
 use bmux_tui::composition::TextBlock;
 use bmux_tui::paint::{LocalRect, PaintCx};
 
+use crate::contract::client;
+use crate::wire::{Operation, Wire as _};
+use crate::{
+    ActivityItem, AgentPermissionRecord, AgentReport, AgentRequest, AgentSnapshot, AgentTalkPrompt,
+    ArtifactDetail, ArtifactInspectRequest, ArtifactSummary, AvailableInteractions, CeoInboxItem,
+    CommandSubmitRequest, CommandSubmitResponse, CompanyStatus, DashboardProjection,
+    DepartmentReport, GuidanceSetRequest, GuidanceSummary, InitiativeCreateRequest,
+    InitiativeGuidanceRequest, InitiativeImportPlanRequest, InitiativeInspectRequest,
+    InitiativePlanPromptRequest, InitiativePlanningPrompt, InitiativeSummary, MorningReport,
+    PreparedAiWorkItem, ProposalRequest, RoomSnapshot, TaskSummary, TaskWorkPrompt,
+    WorkProposalSummary, WorkspaceRequest, WorldInteraction, WorldSnapshot, WorldTemplateSummary,
+};
 use bcode_client::BcodeClient;
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_plugin_sdk::tui::keymap::{KeymapAction, KeymapRegistry, controls::LiteralText};
@@ -36,10 +48,9 @@ use bmux_tui_components::pane::{Pane, PaneComponent, PaneState, PaneStyles};
 use bmux_tui_components::text_view::{TextViewComponent, TextViewPolicy, TextViewStyles};
 use clap::Subcommand;
 use clap::{CommandFactory, FromArgMatches, Parser};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{IsTerminal as _, Write as _};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -515,285 +526,20 @@ pub enum BlimsProposalCommand {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct BlimsWorkspaceRequest {
-    working_directory: PathBuf,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct BlimsInitiativeCreateRequest {
-    working_directory: PathBuf,
-    title: String,
-    description: Option<String>,
-    priority: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct BlimsGuidanceSetRequest {
-    working_directory: PathBuf,
-    guidance: String,
-    strength: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct BlimsInitiativeGuidanceRequest {
-    working_directory: PathBuf,
-    initiative_id: String,
-    guidance: String,
-    strength: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct BlimsInitiativePlanPromptRequest {
-    working_directory: PathBuf,
-    initiative_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct BlimsInitiativeImportPlanRequest {
-    working_directory: PathBuf,
-    initiative_id: String,
-    plan: serde_json::Value,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsCompanyStatus {
-    state: String,
-    message: String,
-    daemon_connected: bool,
-    state_root: PathBuf,
-    database_path: PathBuf,
-    lifecycle_status: String,
-    daemon_namespace: String,
-    daemon_metadata_path: PathBuf,
-    compatibility: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsAgentSnapshot {
-    id: String,
-    name: String,
-    role: String,
-    status: String,
-    room_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct BlimsAgentPermission {
-    agent_id: String,
-    bcode_agent_id: String,
-    command: String,
-    read: String,
-    write: String,
-    edit: String,
-    external_directory: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsRoomSnapshot {
-    id: String,
-    name: String,
-    purpose: String,
-    room_kind: String,
-    productivity_modifier: i64,
-    x: i64,
-    y: i64,
-    symbol: String,
-    color: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsWorldSnapshot {
-    theme: String,
-    template_id: String,
-    width: i64,
-    height: i64,
-    player_name: String,
-    rooms: Vec<BlimsRoomSnapshot>,
-    agents: Vec<BlimsAgentSnapshot>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsWorldInteraction {
-    id: String,
-    label: String,
-    command: String,
-    source: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsWorldTemplateSummary {
-    id: String,
-    name: String,
-    description: String,
-    rooms: usize,
-    flavor: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsAvailableInteractions {
-    room_id: String,
-    interactions: Vec<BlimsWorldInteraction>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsInitiativeSummary {
-    id: String,
-    title: String,
-    description: String,
-    status: String,
-    priority: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsGuidanceSummary {
-    id: String,
-    guidance: String,
-    strength: String,
-    active: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsTaskSummary {
-    id: String,
-    initiative_id: String,
-    title: String,
-    description: String,
-    status: String,
-    assigned_agent_id: String,
-    rationale: String,
-    priority: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsArtifactSummary {
-    id: String,
-    initiative_id: String,
-    kind: String,
-    title: String,
-    status: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsArtifactDetail {
-    id: String,
-    initiative_id: String,
-    kind: String,
-    title: String,
-    status: String,
-    payload_json: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsAgentTalkPrompt {
-    agent_id: String,
-    conversation_id: String,
-    prompt: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsTaskWorkPrompt {
-    task_id: String,
-    agent_id: String,
-    prompt: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsPreparedAiWorkItem {
-    id: String,
-    operation_id: String,
-    kind: String,
-    agent_id: String,
-    task_id: Option<String>,
-    prompt: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsActivityItem {
-    title: String,
-    body: String,
-    actor_id: String,
-    severity: String,
-    action_hint: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsCeoInboxItem {
-    id: String,
-    kind: String,
-    title: String,
-    summary: String,
-    priority: i64,
-    actor_id: String,
-    action_label: String,
-    action_command: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct BlimsWorkProposalSummary {
-    id: String,
-    task_id: String,
-    initiative_id: String,
-    agent_id: String,
-    session_id: String,
-    worktree_path: String,
-    branch: String,
-    status: String,
-    summary: String,
-    validation_notes: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsPlanningPrompt {
-    initiative_id: String,
-    prompt: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsMorningReport {
-    title: String,
-    bullets: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsFocusedReport {
-    title: String,
-    bullets: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsEventSummary {
-    kind: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsDashboardProjection {
-    initiatives: Vec<BlimsInitiativeSummary>,
-    tasks: Vec<BlimsTaskSummary>,
-    proposals: Vec<BlimsWorkProposalSummary>,
-    artifacts: Vec<BlimsArtifactSummary>,
-    guidance: Vec<BlimsGuidanceSummary>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct BlimsCommandSubmitResponse {
-    operation_id: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BlimsWorldSelection {
-    world: BlimsWorldSnapshot,
-    report: BlimsMorningReport,
-    interactions: BlimsAvailableInteractions,
+    world: WorldSnapshot,
+    report: MorningReport,
+    interactions: AvailableInteractions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BlimsCeoDashboardState {
-    initiatives: Vec<BlimsInitiativeSummary>,
-    tasks: Vec<BlimsTaskSummary>,
-    proposals: Vec<BlimsWorkProposalSummary>,
-    artifacts: Vec<BlimsArtifactSummary>,
-    guidance: Vec<BlimsGuidanceSummary>,
+    initiatives: Vec<InitiativeSummary>,
+    tasks: Vec<TaskSummary>,
+    proposals: Vec<WorkProposalSummary>,
+    artifacts: Vec<ArtifactSummary>,
+    guidance: Vec<GuidanceSummary>,
     selected_section: usize,
     selected_item: usize,
     status: String,
@@ -879,7 +625,7 @@ impl BlimsCeoDashboardState {
             .flatten()
     }
 
-    fn update_proposal(&mut self, proposal: BlimsWorkProposalSummary) {
+    fn update_proposal(&mut self, proposal: WorkProposalSummary) {
         if let Some(existing) = self
             .proposals
             .iter_mut()
@@ -889,7 +635,7 @@ impl BlimsCeoDashboardState {
         }
     }
 
-    fn update_artifact(&mut self, artifact: BlimsArtifactDetail) {
+    fn update_artifact(&mut self, artifact: ArtifactDetail) {
         if let Some(existing) = self
             .artifacts
             .iter_mut()
@@ -922,17 +668,24 @@ async fn handle_blims_command(
         BlimsCommand::Status { json } => Box::pin(print_blims_status(output, json)).await?,
         BlimsCommand::Create { json } => Box::pin(create_blims_company(output, json)).await?,
         BlimsCommand::Pause { json } => {
-            print_company_lifecycle_update(output, "company.pause", "Blims company paused", json)
-                .await?;
+            print_company_lifecycle_update::<client::CompanyPauseEndpoint>(
+                output,
+                "Blims company paused",
+                json,
+            )
+            .await?;
         }
         BlimsCommand::Resume { json } => {
-            print_company_lifecycle_update(output, "company.resume", "Blims company resumed", json)
-                .await?;
+            print_company_lifecycle_update::<client::CompanyResumeEndpoint>(
+                output,
+                "Blims company resumed",
+                json,
+            )
+            .await?;
         }
         BlimsCommand::Shutdown { json } => {
-            print_company_lifecycle_update(
+            print_company_lifecycle_update::<client::CompanyShutdownEndpoint>(
                 output,
-                "company.shutdown",
                 "Blims company shut down",
                 json,
             )
@@ -947,11 +700,12 @@ async fn handle_blims_command(
             Box::pin(handle_blims_agent_command(output, command)).await?;
         }
         BlimsCommand::Agents { json } => {
-            let response = call_blims_service("agent.list", blims_workspace_payload()?).await?;
+            let response =
+                call_blims::<client::AgentListEndpoint>(blims_workspace_request()?).await?;
             if json {
                 print_blims_service_response(output, response);
             } else {
-                let agents = decode_blims_response::<Vec<BlimsAgentSnapshot>>(response)?;
+                let agents = response;
                 for agent in agents {
                     output.line(format_args!(
                         "{}\t{}\t{}\t{}\t{}",
@@ -961,11 +715,12 @@ async fn handle_blims_command(
             }
         }
         BlimsCommand::World { json } => {
-            let response = call_blims_service("world.snapshot", blims_workspace_payload()?).await?;
+            let response =
+                call_blims::<client::WorldSnapshotEndpoint>(blims_workspace_request()?).await?;
             if json {
                 print_blims_service_response(output, response);
             } else {
-                let world = decode_blims_response::<BlimsWorldSnapshot>(response)?;
+                let world = response;
                 print_blims_world(output, &world);
             }
         }
@@ -1006,29 +761,29 @@ async fn handle_blims_report_command(
 ) -> Result<(), CliError> {
     match command {
         BlimsCommand::Report { json } => {
-            let response = call_blims_service("report.morning", blims_workspace_payload()?).await?;
-            print_report_response::<BlimsMorningReport>(output, response, json)?;
+            let response =
+                call_blims::<client::ReportMorningEndpoint>(blims_workspace_request()?).await?;
+            print_report_response(output, &response, json);
         }
         BlimsCommand::DepartmentReport {
             department_id,
             json,
         } => {
-            let request = serde_json::json!({
-                "working_directory": std::env::current_dir()?,
-                "department_id": department_id,
-            });
-            let response =
-                call_blims_service("report.department", serde_json::to_vec(&request)?).await?;
-            print_report_response::<BlimsFocusedReport>(output, response, json)?;
+            let request: crate::DepartmentReportRequest =
+                serde_json::from_value(serde_json::json!({
+                    "working_directory": std::env::current_dir()?,
+                    "department_id": department_id,
+                }))?;
+            let response = call_blims::<client::ReportDepartmentEndpoint>(request).await?;
+            print_report_response(output, &response, json);
         }
         BlimsCommand::AgentReport { agent_id, json } => {
-            let request = serde_json::json!({
+            let request: crate::AgentReportRequest = serde_json::from_value(serde_json::json!({
                 "working_directory": std::env::current_dir()?,
                 "agent_id": agent_id,
-            });
-            let response =
-                call_blims_service("report.agent", serde_json::to_vec(&request)?).await?;
-            print_report_response::<BlimsFocusedReport>(output, response, json)?;
+            }))?;
+            let response = call_blims::<client::ReportAgentEndpoint>(request).await?;
+            print_report_response(output, &response, json);
         }
         _ => return Err(CliError::Blims("unsupported report command".into())),
     }
@@ -1041,7 +796,8 @@ async fn handle_blims_agent_command(
 ) -> Result<(), CliError> {
     match command {
         BlimsCommand::Inspect { agent_id, json } => {
-            print_agent_service_result(output, "agent.inspect", &agent_id, json).await?;
+            print_agent_service_result::<client::AgentInspectEndpoint>(output, &agent_id, json)
+                .await?;
         }
         BlimsCommand::Hire {
             agent_id,
@@ -1053,10 +809,12 @@ async fn handle_blims_agent_command(
             hire_blims_agent(output, agent_id, name, role, room_id, json).await?;
         }
         BlimsCommand::Suspend { agent_id, json } => {
-            print_agent_service_result(output, "agent.suspend", &agent_id, json).await?;
+            print_agent_service_result::<client::AgentSuspendEndpoint>(output, &agent_id, json)
+                .await?;
         }
         BlimsCommand::Fire { agent_id, json } => {
-            print_agent_service_result(output, "agent.fire", &agent_id, json).await?;
+            print_agent_service_result::<client::AgentFireEndpoint>(output, &agent_id, json)
+                .await?;
         }
         BlimsCommand::Permissions { agent_id, json } => {
             print_agent_permission(output, &agent_id, json).await?;
@@ -1294,12 +1052,12 @@ fn render_blims_loading(frame: &mut PaintCx<'_, '_>) {
 }
 
 async fn should_show_world_picker() -> Result<bool, CliError> {
-    let request = serde_json::json!({
+    let request: crate::EventListRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "limit": 25_u64,
-    });
-    let response = call_blims_service("event.list", serde_json::to_vec(&request)?).await?;
-    let events = decode_blims_response::<Vec<BlimsEventSummary>>(response)?;
+    }))?;
+    let response = call_blims::<client::EventListEndpoint>(request).await?;
+    let events = response;
     Ok(!events
         .iter()
         .any(|event| event.kind == "world.starter_office_selected"))
@@ -1625,13 +1383,11 @@ async fn handle_blims_tui_dashboard_key(
         Some("blims.dashboard.hint") => dashboard.status = dashboard.selected_action_hint(),
         Some("blims.dashboard.approve") => {
             if let Some(proposal_id) = dashboard.selected_proposal_id() {
-                let proposal =
-                    update_blims_proposal_status("proposal.approve", proposal_id).await?;
+                let proposal = update_blims_proposal_status("approved", proposal_id).await?;
                 dashboard.update_proposal(proposal);
                 dashboard.status = "Proposal approved.".to_string();
             } else if let Some(artifact_id) = dashboard.selected_artifact_id() {
-                let artifact =
-                    update_blims_artifact_status("artifact.approve", artifact_id).await?;
+                let artifact = update_blims_artifact_status("approved", artifact_id).await?;
                 dashboard.update_artifact(artifact);
                 dashboard.status = "Artifact approved.".to_string();
             } else {
@@ -1640,11 +1396,11 @@ async fn handle_blims_tui_dashboard_key(
         }
         Some("blims.dashboard.reject") => {
             if let Some(proposal_id) = dashboard.selected_proposal_id() {
-                let proposal = update_blims_proposal_status("proposal.reject", proposal_id).await?;
+                let proposal = update_blims_proposal_status("rejected", proposal_id).await?;
                 dashboard.update_proposal(proposal);
                 dashboard.status = "Proposal rejected.".to_string();
             } else if let Some(artifact_id) = dashboard.selected_artifact_id() {
-                let artifact = update_blims_artifact_status("artifact.reject", artifact_id).await?;
+                let artifact = update_blims_artifact_status("rejected", artifact_id).await?;
                 dashboard.update_artifact(artifact);
                 dashboard.status = "Artifact rejected.".to_string();
             } else {
@@ -1653,11 +1409,11 @@ async fn handle_blims_tui_dashboard_key(
         }
         Some("blims.dashboard.defer") => {
             if let Some(proposal_id) = dashboard.selected_proposal_id() {
-                let proposal = update_blims_proposal_status("proposal.defer", proposal_id).await?;
+                let proposal = update_blims_proposal_status("deferred", proposal_id).await?;
                 dashboard.update_proposal(proposal);
                 dashboard.status = "Proposal deferred.".to_string();
             } else if let Some(artifact_id) = dashboard.selected_artifact_id() {
-                let artifact = update_blims_artifact_status("artifact.defer", artifact_id).await?;
+                let artifact = update_blims_artifact_status("deferred", artifact_id).await?;
                 dashboard.update_artifact(artifact);
                 dashboard.status = "Artifact deferred.".to_string();
             } else {
@@ -1714,15 +1470,15 @@ enum BlimsTuiMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BlimsWorldTickResult {
-    world: BlimsWorldSnapshot,
-    activity: Vec<BlimsActivityItem>,
-    inbox: Vec<BlimsCeoInboxItem>,
+    world: WorldSnapshot,
+    activity: Vec<ActivityItem>,
+    inbox: Vec<CeoInboxItem>,
 }
 
 #[derive(Debug)]
 enum BlimsBackgroundJob {
     WorldTick(Receiver<Result<BlimsWorldTickResult, CliError>>),
-    PlayerRoomSync(Receiver<Result<BlimsWorldSnapshot, CliError>>),
+    PlayerRoomSync(Receiver<Result<WorldSnapshot, CliError>>),
     WorldTemplateSelect(Receiver<Result<BlimsWorldSelection, CliError>>),
     DashboardLoad(Receiver<Result<BlimsCeoDashboardState, CliError>>, bool),
 }
@@ -1749,15 +1505,15 @@ impl BlimsBackgroundJobs {
 #[derive(Debug)]
 struct BlimsTuiApp {
     keymap: KeymapRegistry,
-    world: BlimsWorldSnapshot,
-    report: BlimsMorningReport,
-    interactions: BlimsAvailableInteractions,
+    world: WorldSnapshot,
+    report: MorningReport,
+    interactions: AvailableInteractions,
     geometry: BlimsWorldGeometry,
-    templates: Vec<BlimsWorldTemplateSummary>,
+    templates: Vec<WorldTemplateSummary>,
     agent_sprites: BTreeMap<String, BlimsAgentSpriteState>,
     live_log: Vec<String>,
-    activity: Vec<BlimsActivityItem>,
-    inbox: Vec<BlimsCeoInboxItem>,
+    activity: Vec<ActivityItem>,
+    inbox: Vec<CeoInboxItem>,
     selected_inbox_item: usize,
     selected_template: usize,
     player_tile: BlimsTilePosition,
@@ -1998,7 +1754,7 @@ impl BlimsTuiApp {
         }
     }
 
-    fn nearby_interactions(&self) -> Vec<BlimsWorldInteraction> {
+    fn nearby_interactions(&self) -> Vec<WorldInteraction> {
         let mut interactions =
             if is_near_current_room(&self.world, self.player_tile, &self.interactions.room_id) {
                 self.interactions.interactions.clone()
@@ -2007,13 +1763,11 @@ impl BlimsTuiApp {
             };
         interactions.extend(self.world.agents.iter().filter_map(|agent| {
             let sprite = self.agent_sprites.get(&agent.id)?;
-            (manhattan_distance(self.player_tile, sprite.position) <= 2).then(|| {
-                BlimsWorldInteraction {
-                    id: format!("talk-{}", agent.id),
-                    label: format!("Talk to {}", agent.name),
-                    command: format!("ai {}", agent.id),
-                    source: "agent".to_string(),
-                }
+            (manhattan_distance(self.player_tile, sprite.position) <= 2).then(|| WorldInteraction {
+                id: format!("talk-{}", agent.id),
+                label: format!("Talk to {}", agent.name),
+                command: format!("ai {}", agent.id),
+                source: "agent".to_string(),
             })
         }));
         interactions
@@ -2191,7 +1945,7 @@ impl BlimsTuiApp {
         dirty
     }
 
-    fn apply_world_snapshot(&mut self, world: BlimsWorldSnapshot) {
+    fn apply_world_snapshot(&mut self, world: WorldSnapshot) {
         self.world = world;
         self.geometry = BlimsWorldGeometry::from_world(&self.world);
         self.sync_agent_targets();
@@ -2261,7 +2015,7 @@ impl BlimsTuiApp {
             .retain(|agent_id, _| self.world.agents.iter().any(|agent| agent.id == *agent_id));
     }
 
-    fn record_world_changes(&mut self, previous: &BlimsWorldSnapshot) {
+    fn record_world_changes(&mut self, previous: &WorldSnapshot) {
         let mut messages = Vec::new();
         for agent in &self.world.agents {
             if let Some(before) = previous.agents.iter().find(|before| before.id == agent.id) {
@@ -2406,21 +2160,21 @@ async fn load_ceo_dashboard(refresh: bool) -> Result<BlimsCeoDashboardState, Cli
     })
 }
 
-async fn load_ceo_dashboard_projection() -> Result<BlimsDashboardProjection, CliError> {
+async fn load_ceo_dashboard_projection() -> Result<DashboardProjection, CliError> {
     let response =
-        call_blims_service("projection.dashboard.get", blims_workspace_payload()?).await?;
-    decode_blims_response::<BlimsDashboardProjection>(response)
+        call_blims::<client::ProjectionDashboardGetEndpoint>(blims_workspace_request()?).await?;
+    Ok(response)
 }
 
 async fn submit_blims_command(
     command: &serde_json::Value,
-) -> Result<BlimsCommandSubmitResponse, CliError> {
+) -> Result<CommandSubmitResponse, CliError> {
     let request = blims_command_request(command)?;
-    let response = call_blims_service("command.submit", serde_json::to_vec(&request)?).await?;
-    decode_blims_response::<BlimsCommandSubmitResponse>(response)
+    let response = call_blims::<client::CommandSubmitEndpoint>(request).await?;
+    Ok(response)
 }
 
-fn blims_command_request(command: &serde_json::Value) -> Result<serde_json::Value, CliError> {
+fn blims_command_request(command: &serde_json::Value) -> Result<CommandSubmitRequest, CliError> {
     let command_type = command
         .get("type")
         .and_then(serde_json::Value::as_str)
@@ -2428,47 +2182,47 @@ fn blims_command_request(command: &serde_json::Value) -> Result<serde_json::Valu
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0_u128, |duration| duration.as_millis());
-    Ok(serde_json::json!({
+    Ok(serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "command_id": format!("tui-{command_type}-{now_ms}"),
         "actor": "ceo",
         "frontend_id": "tui",
         "command": command,
-    }))
+    }))?)
 }
 
-async fn load_blims_world() -> Result<BlimsWorldSnapshot, CliError> {
-    let response = call_blims_service("projection.world.get", blims_workspace_payload()?).await?;
-    decode_blims_response::<BlimsWorldSnapshot>(response)
-}
-
-async fn load_blims_interactions() -> Result<BlimsAvailableInteractions, CliError> {
+async fn load_blims_world() -> Result<WorldSnapshot, CliError> {
     let response =
-        call_blims_service("world.available_interactions", blims_workspace_payload()?).await?;
-    decode_blims_response::<BlimsAvailableInteractions>(response)
+        call_blims::<client::ProjectionWorldGetEndpoint>(blims_workspace_request()?).await?;
+    Ok(response)
 }
 
-async fn load_blims_activity() -> Result<Vec<BlimsActivityItem>, CliError> {
-    let request = serde_json::json!({
+async fn load_blims_interactions() -> Result<AvailableInteractions, CliError> {
+    let response =
+        call_blims::<client::WorldAvailableInteractionsEndpoint>(blims_workspace_request()?)
+            .await?;
+    Ok(response)
+}
+
+async fn load_blims_activity() -> Result<Vec<ActivityItem>, CliError> {
+    let request: crate::ActivityListRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "limit": 12_u64,
-    });
-    let response =
-        call_blims_service("projection.activity.get", serde_json::to_vec(&request)?).await?;
-    decode_blims_response::<Vec<BlimsActivityItem>>(response)
+    }))?;
+    let response = call_blims::<client::ProjectionActivityGetEndpoint>(request).await?;
+    Ok(response)
 }
 
-async fn load_blims_inbox() -> Result<Vec<BlimsCeoInboxItem>, CliError> {
-    let request = serde_json::json!({
+async fn load_blims_inbox() -> Result<Vec<CeoInboxItem>, CliError> {
+    let request: crate::CeoInboxRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "limit": 12_u64,
-    });
-    let response =
-        call_blims_service("projection.ceo_inbox.get", serde_json::to_vec(&request)?).await?;
-    decode_blims_response::<Vec<BlimsCeoInboxItem>>(response)
+    }))?;
+    let response = call_blims::<client::ProjectionCeoInboxGetEndpoint>(request).await?;
+    Ok(response)
 }
 
-async fn move_blims_player_blocking(room_id: &str) -> Result<BlimsWorldSnapshot, CliError> {
+async fn move_blims_player_blocking(room_id: &str) -> Result<WorldSnapshot, CliError> {
     let _operation = submit_blims_command(&serde_json::json!({
         "type": "move_player",
         "room_id": room_id,
@@ -2505,15 +2259,15 @@ async fn tick_blims_world_blocking(tick_count: u64) -> Result<BlimsWorldTickResu
             inbox: load_blims_inbox().await.unwrap_or_default(),
         });
     };
-    let request = serde_json::json!({
+    let request: crate::AgentMoveRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "agent_id": agent_id,
         "room_id": room_id,
         "correlation_id": format!("tui-visible-agent-move-{tick_count}"),
         "causation_id": format!("tui-{tick_count}"),
-    });
-    let response = call_blims_service("agent.move", serde_json::to_vec(&request)?).await?;
-    let moved = decode_blims_response::<BlimsAgentSnapshot>(response)?;
+    }))?;
+    let response = call_blims::<client::AgentMoveEndpoint>(request).await?;
+    let moved = response;
     if let Some(agent) = world.agents.iter_mut().find(|agent| agent.id == moved.id) {
         *agent = moved;
     }
@@ -2524,10 +2278,7 @@ async fn tick_blims_world_blocking(tick_count: u64) -> Result<BlimsWorldTickResu
     })
 }
 
-fn next_visible_agent_move(
-    world: &BlimsWorldSnapshot,
-    tick_count: u64,
-) -> Option<(String, String)> {
+fn next_visible_agent_move(world: &WorldSnapshot, tick_count: u64) -> Option<(String, String)> {
     if world.agents.is_empty() || world.rooms.len() < 2 {
         return None;
     }
@@ -2548,14 +2299,14 @@ fn next_visible_agent_move(
     ))
 }
 
-async fn load_blims_report() -> Result<BlimsMorningReport, CliError> {
-    let response = call_blims_service("report.morning", blims_workspace_payload()?).await?;
-    decode_blims_response::<BlimsMorningReport>(response)
+async fn load_blims_report() -> Result<MorningReport, CliError> {
+    let response = call_blims::<client::ReportMorningEndpoint>(blims_workspace_request()?).await?;
+    Ok(response)
 }
 
-async fn load_world_templates() -> Result<Vec<BlimsWorldTemplateSummary>, CliError> {
-    let response = call_blims_service("world.template_list", blims_workspace_payload()?).await?;
-    decode_blims_response::<Vec<BlimsWorldTemplateSummary>>(response)
+async fn load_world_templates() -> Result<Vec<WorldTemplateSummary>, CliError> {
+    let response = call_blims::<client::WorldTemplateListEndpoint>(()).await?;
+    Ok(response)
 }
 
 fn spawn_blims_background<T>(
@@ -2879,7 +2630,7 @@ fn tile_glyph(app: &BlimsTuiApp, tile: BlimsTilePosition) -> (&'static str, Styl
     ("·", Style::new().fg(Color::Rgb(88, 92, 104)).bg(bg))
 }
 
-fn agent_sprite(agent: &BlimsAgentSnapshot) -> &'static str {
+fn agent_sprite(agent: &AgentSnapshot) -> &'static str {
     match agent.role.as_str() {
         role if role.contains("Engineer") || role.contains("developer") => "E",
         role if role.contains("Designer") || role.contains("Creative") => "D",
@@ -2888,7 +2639,7 @@ fn agent_sprite(agent: &BlimsAgentSnapshot) -> &'static str {
     }
 }
 
-fn room_symbol(room: &BlimsRoomSnapshot) -> &'static str {
+fn room_symbol(room: &RoomSnapshot) -> &'static str {
     match room.symbol.as_str() {
         "🏢" | "⌂" => "⌂",
         "🧠" => "*",
@@ -3712,7 +3463,7 @@ struct BlimsWorldGeometry {
 }
 
 impl BlimsWorldGeometry {
-    fn from_world(world: &BlimsWorldSnapshot) -> Self {
+    fn from_world(world: &WorldSnapshot) -> Self {
         let corridors = corridor_tiles(world);
         let mut walkable = corridors.clone();
         let mut tile_rooms = BTreeMap::new();
@@ -3737,9 +3488,9 @@ impl BlimsWorldGeometry {
 
     fn room_at<'a>(
         &self,
-        world: &'a BlimsWorldSnapshot,
+        world: &'a WorldSnapshot,
         tile: BlimsTilePosition,
-    ) -> Option<&'a BlimsRoomSnapshot> {
+    ) -> Option<&'a RoomSnapshot> {
         let room_id = self.tile_rooms.get(&tile)?;
         world.rooms.iter().find(|room| room.id == *room_id)
     }
@@ -3908,8 +3659,8 @@ impl BlimsAgentSpriteState {
 }
 
 fn keep_conversation_agent_in_place(
-    previous_world: &BlimsWorldSnapshot,
-    next_world: &mut BlimsWorldSnapshot,
+    previous_world: &WorldSnapshot,
+    next_world: &mut WorldSnapshot,
     sprites: &mut BTreeMap<String, BlimsAgentSpriteState>,
     agent_id: &str,
 ) {
@@ -3931,7 +3682,7 @@ fn keep_conversation_agent_in_place(
 }
 
 fn initial_agent_sprites(
-    world: &BlimsWorldSnapshot,
+    world: &WorldSnapshot,
     geometry: &BlimsWorldGeometry,
 ) -> BTreeMap<String, BlimsAgentSpriteState> {
     world
@@ -3944,7 +3695,7 @@ fn initial_agent_sprites(
         .collect()
 }
 
-fn room_tile_rect(room: &BlimsRoomSnapshot) -> BlimsTileRect {
+fn room_tile_rect(room: &RoomSnapshot) -> BlimsTileRect {
     BlimsTileRect {
         x: room.x.max(0),
         y: room.y.max(0),
@@ -3953,7 +3704,7 @@ fn room_tile_rect(room: &BlimsRoomSnapshot) -> BlimsTileRect {
     }
 }
 
-fn room_anchor(room: &BlimsRoomSnapshot) -> BlimsTilePosition {
+fn room_anchor(room: &RoomSnapshot) -> BlimsTilePosition {
     let rect = room_tile_rect(room);
     BlimsTilePosition {
         x: rect.x + rect.width / 2,
@@ -3961,7 +3712,7 @@ fn room_anchor(room: &BlimsRoomSnapshot) -> BlimsTilePosition {
     }
 }
 
-fn player_tile_for_room(world: &BlimsWorldSnapshot, room_id: &str) -> BlimsTilePosition {
+fn player_tile_for_room(world: &WorldSnapshot, room_id: &str) -> BlimsTilePosition {
     world
         .rooms
         .iter()
@@ -3970,9 +3721,9 @@ fn player_tile_for_room(world: &BlimsWorldSnapshot, room_id: &str) -> BlimsTileP
 }
 
 fn agent_tile(
-    world: &BlimsWorldSnapshot,
+    world: &WorldSnapshot,
     geometry: &BlimsWorldGeometry,
-    agent: &BlimsAgentSnapshot,
+    agent: &AgentSnapshot,
 ) -> BlimsTilePosition {
     let base = player_tile_for_room(world, &agent.room_id);
     let offset = stable_tile_offset(&agent.id);
@@ -3994,11 +3745,7 @@ fn stable_tile_offset(id: &str) -> BlimsTilePosition {
     }
 }
 
-fn is_near_current_room(
-    world: &BlimsWorldSnapshot,
-    player: BlimsTilePosition,
-    room_id: &str,
-) -> bool {
+fn is_near_current_room(world: &WorldSnapshot, player: BlimsTilePosition, room_id: &str) -> bool {
     world.rooms.iter().any(|room| {
         room.id == room_id
             && (room_tile_rect(room).contains(player)
@@ -4010,7 +3757,7 @@ const fn manhattan_distance(a: BlimsTilePosition, b: BlimsTilePosition) -> i64 {
     (a.x - b.x).abs() + (a.y - b.y).abs()
 }
 
-fn corridor_tiles(world: &BlimsWorldSnapshot) -> BTreeSet<BlimsTilePosition> {
+fn corridor_tiles(world: &WorldSnapshot) -> BTreeSet<BlimsTilePosition> {
     let mut tiles = BTreeSet::new();
     let points = world.rooms.iter().map(room_anchor).collect::<Vec<_>>();
     for window in points.windows(2) {
@@ -4025,7 +3772,7 @@ fn corridor_tiles(world: &BlimsWorldSnapshot) -> BTreeSet<BlimsTilePosition> {
     tiles
 }
 
-fn world_tile_width(world: &BlimsWorldSnapshot) -> i64 {
+fn world_tile_width(world: &WorldSnapshot) -> i64 {
     world
         .rooms
         .iter()
@@ -4036,7 +3783,7 @@ fn world_tile_width(world: &BlimsWorldSnapshot) -> i64 {
         .max(1)
 }
 
-fn world_tile_height(world: &BlimsWorldSnapshot) -> i64 {
+fn world_tile_height(world: &WorldSnapshot) -> i64 {
     world
         .rooms
         .iter()
@@ -4047,7 +3794,7 @@ fn world_tile_height(world: &BlimsWorldSnapshot) -> i64 {
         .max(1)
 }
 
-fn room_bg(room: &BlimsRoomSnapshot) -> Color {
+fn room_bg(room: &RoomSnapshot) -> Color {
     match room.room_kind.as_str() {
         "planning" | "strategy" => Color::Rgb(38, 31, 58),
         "engineering" => Color::Rgb(24, 38, 50),
@@ -4075,12 +3822,12 @@ async fn start_blims_agent_talk_cli(
 async fn create_blims_agent_conversation(
     agent_id: String,
 ) -> Result<BlimsConversationHandle, CliError> {
-    let request = serde_json::json!({
+    let request: crate::AgentTalkPromptRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "agent_id": agent_id,
-    });
-    let response = call_blims_service("agent.talk_prompt", serde_json::to_vec(&request)?).await?;
-    let prompt = decode_blims_response::<BlimsAgentTalkPrompt>(response)?;
+    }))?;
+    let response = call_blims::<client::AgentTalkPromptEndpoint>(request).await?;
+    let prompt = response;
     let session = create_agent_talk_session(&prompt).await?;
     Ok(BlimsConversationHandle {
         agent_id: prompt.agent_id,
@@ -4090,7 +3837,7 @@ async fn create_blims_agent_conversation(
 }
 
 async fn create_agent_talk_session(
-    prompt: &BlimsAgentTalkPrompt,
+    prompt: &AgentTalkPrompt,
 ) -> Result<bcode_session_models::SessionSummary, CliError> {
     let session = blims_client()
         .create_session(Some(format!("Blims talk: {}", prompt.agent_id)))
@@ -4107,7 +3854,7 @@ async fn create_agent_talk_session(
 }
 
 async fn record_blims_conversation(
-    prompt: &BlimsAgentTalkPrompt,
+    prompt: &AgentTalkPrompt,
     session_id: &SessionId,
 ) -> Result<(), CliError> {
     let _operation = submit_blims_command(&serde_json::json!({
@@ -4122,12 +3869,12 @@ async fn record_blims_conversation(
 }
 
 async fn start_blims_task_work(output: &mut CliOutput, task_id: String) -> Result<(), CliError> {
-    let request = serde_json::json!({
+    let request: crate::TaskInspectRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "task_id": task_id,
-    });
-    let response = call_blims_service("task.work_prompt", serde_json::to_vec(&request)?).await?;
-    let prompt = decode_blims_response::<BlimsTaskWorkPrompt>(response)?;
+    }))?;
+    let response = call_blims::<client::TaskWorkPromptEndpoint>(request).await?;
+    let prompt = response;
     let worktree = create_blims_task_worktree(&prompt).await?;
     let session = worktree.session.as_ref().ok_or_else(|| {
         CliError::Blims("task worktree creation did not return a session".to_string())
@@ -4158,7 +3905,7 @@ async fn start_blims_task_work(output: &mut CliOutput, task_id: String) -> Resul
 }
 
 async fn create_blims_task_worktree(
-    prompt: &BlimsTaskWorkPrompt,
+    prompt: &TaskWorkPrompt,
 ) -> Result<WorktreeCreateResponse, CliError> {
     BcodeClient::default_endpoint()
         .create_worktree(WorktreeCreateRequest {
@@ -4180,23 +3927,23 @@ async fn create_blims_task_worktree(
 }
 
 async fn register_blims_work_proposal(
-    prompt: &BlimsTaskWorkPrompt,
+    prompt: &TaskWorkPrompt,
     worktree: &WorktreeCreateResponse,
     session_id: &SessionId,
     branch: &str,
-) -> Result<BlimsWorkProposalSummary, CliError> {
-    let request = serde_json::json!({
+) -> Result<WorkProposalSummary, CliError> {
+    let request: crate::ProposalRegisterRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "task_id": prompt.task_id,
         "session_id": session_id.to_string(),
         "worktree_path": worktree.path,
         "branch": branch,
-    });
-    let response = call_blims_service("proposal.register", serde_json::to_vec(&request)?).await?;
-    decode_blims_response::<BlimsWorkProposalSummary>(response)
+    }))?;
+    let response = call_blims::<client::ProposalRegisterEndpoint>(request).await?;
+    Ok(response)
 }
 
-fn print_blims_world(output: &mut CliOutput, world: &BlimsWorldSnapshot) {
+fn print_blims_world(output: &mut CliOutput, world: &WorldSnapshot) {
     output.line(format_args!(
         "{} [{}] ({}×{})",
         world.theme, world.template_id, world.width, world.height
@@ -4226,7 +3973,7 @@ fn print_blims_world(output: &mut CliOutput, world: &BlimsWorldSnapshot) {
     }
 }
 
-fn next_room_id(world: &BlimsWorldSnapshot, current_room_id: &str) -> String {
+fn next_room_id(world: &WorldSnapshot, current_room_id: &str) -> String {
     if world.rooms.is_empty() {
         return current_room_id.to_string();
     }
@@ -4234,7 +3981,7 @@ fn next_room_id(world: &BlimsWorldSnapshot, current_room_id: &str) -> String {
     world.rooms[(current + 1) % world.rooms.len()].id.clone()
 }
 
-fn previous_room_id(world: &BlimsWorldSnapshot, current_room_id: &str) -> String {
+fn previous_room_id(world: &WorldSnapshot, current_room_id: &str) -> String {
     if world.rooms.is_empty() {
         return current_room_id.to_string();
     }
@@ -4245,7 +3992,7 @@ fn previous_room_id(world: &BlimsWorldSnapshot, current_room_id: &str) -> String
     world.rooms[previous].id.clone()
 }
 
-fn room_index(world: &BlimsWorldSnapshot, current_room_id: &str) -> usize {
+fn room_index(world: &WorldSnapshot, current_room_id: &str) -> usize {
     world
         .rooms
         .iter()
@@ -4258,7 +4005,7 @@ trait PrintableReport {
     fn bullets(&self) -> &[String];
 }
 
-impl PrintableReport for BlimsMorningReport {
+impl PrintableReport for MorningReport {
     fn title(&self) -> &str {
         &self.title
     }
@@ -4268,7 +4015,7 @@ impl PrintableReport for BlimsMorningReport {
     }
 }
 
-impl PrintableReport for BlimsFocusedReport {
+impl PrintableReport for DepartmentReport {
     fn title(&self) -> &str {
         &self.title
     }
@@ -4278,24 +4025,28 @@ impl PrintableReport for BlimsFocusedReport {
     }
 }
 
-fn print_report_response<T>(
-    output: &mut CliOutput,
-    response: bcode_ipc::PluginServiceResponse,
-    json: bool,
-) -> Result<(), CliError>
+impl PrintableReport for AgentReport {
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn bullets(&self) -> &[String] {
+        &self.bullets
+    }
+}
+
+fn print_report_response<T>(output: &mut CliOutput, report: &T, json: bool)
 where
-    T: PrintableReport + for<'de> Deserialize<'de>,
+    T: PrintableReport + Serialize,
 {
     if json {
-        print_blims_service_response(output, response);
+        print_blims_service_response(output, report);
     } else {
-        let report = decode_blims_response::<T>(response)?;
         output.line(format_args!("{}", report.title()));
         for bullet in report.bullets() {
             output.line(format_args!("* {bullet}"));
         }
     }
-    Ok(())
 }
 
 async fn print_agent_permission(
@@ -4303,16 +4054,15 @@ async fn print_agent_permission(
     agent_id: &str,
     json: bool,
 ) -> Result<(), CliError> {
-    let request = serde_json::json!({
+    let request: crate::AgentRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "agent_id": agent_id,
-    });
-    let response =
-        call_blims_service("agent.get_permission", serde_json::to_vec(&request)?).await?;
+    }))?;
+    let response = call_blims::<client::AgentGetPermissionEndpoint>(request).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let permission = decode_blims_response::<BlimsAgentPermission>(response)?;
+        let permission = response;
         output.line(format_args!("agent: {}", permission.agent_id));
         output.line(format_args!("bcode agent: {}", permission.bcode_agent_id));
         output.line(format_args!("command: {}", permission.command));
@@ -4339,7 +4089,7 @@ async fn set_agent_permission(
     json: bool,
 ) -> Result<(), CliError> {
     let current = load_agent_permission(&agent_id).await?;
-    let request = BlimsAgentPermission {
+    let request = AgentPermissionRecord {
         agent_id,
         bcode_agent_id: bcode_agent_id.unwrap_or(current.bcode_agent_id),
         command: command.unwrap_or(current.command),
@@ -4348,7 +4098,7 @@ async fn set_agent_permission(
         edit: edit.unwrap_or(current.edit),
         external_directory: external_directory.unwrap_or(current.external_directory),
     };
-    let payload = serde_json::json!({
+    let payload: crate::AgentPermissionUpdateRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "agent_id": request.agent_id,
         "bcode_agent_id": request.bcode_agent_id,
@@ -4357,13 +4107,12 @@ async fn set_agent_permission(
         "write": request.write,
         "edit": request.edit,
         "external_directory": request.external_directory,
-    });
-    let response =
-        call_blims_service("agent.set_permission", serde_json::to_vec(&payload)?).await?;
+    }))?;
+    let response = call_blims::<client::AgentSetPermissionEndpoint>(payload).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let permission = decode_blims_response::<BlimsAgentPermission>(response)?;
+        let permission = response;
         output.line(format_args!(
             "permission updated: {} -> command {}, read {}, write {}, edit {}, external {}",
             permission.agent_id,
@@ -4377,21 +4126,20 @@ async fn set_agent_permission(
     Ok(())
 }
 
-async fn load_agent_permission(agent_id: &str) -> Result<BlimsAgentPermission, CliError> {
-    let request = serde_json::json!({
+async fn load_agent_permission(agent_id: &str) -> Result<AgentPermissionRecord, CliError> {
+    let request: crate::AgentRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "agent_id": agent_id,
-    });
-    let response =
-        call_blims_service("agent.get_permission", serde_json::to_vec(&request)?).await?;
-    decode_blims_response::<BlimsAgentPermission>(response)
+    }))?;
+    let response = call_blims::<client::AgentGetPermissionEndpoint>(request).await?;
+    Ok(response)
 }
 async fn print_world_templates(output: &mut CliOutput, json: bool) -> Result<(), CliError> {
-    let response = call_blims_service("world.template_list", blims_workspace_payload()?).await?;
+    let response = call_blims::<client::WorldTemplateListEndpoint>(()).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let templates = decode_blims_response::<Vec<BlimsWorldTemplateSummary>>(response)?;
+        let templates = response;
         for template in templates {
             output.line(format_args!(
                 "{}\t{}\t{} rooms\t{}\t{}",
@@ -4402,30 +4150,24 @@ async fn print_world_templates(output: &mut CliOutput, json: bool) -> Result<(),
     Ok(())
 }
 
-fn validate_world_selection_response(
-    response: &bcode_ipc::PluginServiceResponse,
-) -> Result<(), CliError> {
-    if response.error.is_some() {
-        return Err(CliError::Blims(
-            "World selection could not be confirmed.".into(),
-        ));
-    }
-    let _: BlimsCommandSubmitResponse = serde_json::from_slice(&response.payload)?;
-    Ok(())
+/// A world selection's acknowledgment. A rejection is reported without the service's details,
+/// which may carry provider payloads.
+fn confirm_world_selection(
+    response: Result<CommandSubmitResponse, CliError>,
+) -> Result<CommandSubmitResponse, CliError> {
+    response.map_err(|_| CliError::Blims("World selection could not be confirmed.".into()))
 }
 
 async fn select_world_template_state(
     template_id: String,
-) -> Result<(BlimsWorldSelection, bcode_ipc::PluginServiceResponse), CliError> {
-    let response = call_blims_service(
-        "command.submit",
-        serde_json::to_vec(&blims_command_request(&serde_json::json!({
+) -> Result<(BlimsWorldSelection, CommandSubmitResponse), CliError> {
+    let response = confirm_world_selection(
+        call_blims::<client::CommandSubmitEndpoint>(blims_command_request(&serde_json::json!({
             "type": "select_world_template",
             "template_id": template_id,
-        }))?)?,
-    )
-    .await?;
-    validate_world_selection_response(&response)?;
+        }))?)
+        .await,
+    )?;
     let world = load_blims_world().await?;
     let interactions = load_blims_interactions().await?;
     let report = load_blims_report().await?;
@@ -4457,13 +4199,26 @@ async fn select_world_template(
     Ok(())
 }
 
+/// A lifecycle state as the service names it.
+const fn lifecycle_state_name(state: &crate::CompanyLifecycleState) -> &'static str {
+    match state {
+        crate::CompanyLifecycleState::NotStarted => "not_started",
+        crate::CompanyLifecycleState::Created => "created",
+        crate::CompanyLifecycleState::Paused => "paused",
+        crate::CompanyLifecycleState::Shutdown => "shutdown",
+    }
+}
+
 async fn print_blims_status(output: &mut CliOutput, json: bool) -> Result<(), CliError> {
-    let response = call_blims_service("company.status", blims_workspace_payload()?).await?;
+    let response = call_blims::<client::CompanyStatusEndpoint>(blims_workspace_request()?).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let status = decode_blims_response::<BlimsCompanyStatus>(response)?;
-        output.line(format_args!("Blims: {}", status.state));
+        let status = response;
+        output.line(format_args!(
+            "Blims: {}",
+            lifecycle_state_name(&status.state)
+        ));
         output.line(format_args!("{}", status.message));
         output.line(format_args!(
             "daemon connected: {}",
@@ -4492,11 +4247,11 @@ async fn print_blims_status(output: &mut CliOutput, json: bool) -> Result<(), Cl
 }
 
 async fn create_blims_company(output: &mut CliOutput, json: bool) -> Result<(), CliError> {
-    let response = call_blims_service("company.create", blims_workspace_payload()?).await?;
+    let response = call_blims::<client::CompanyCreateEndpoint>(blims_workspace_request()?).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let status = decode_blims_response::<BlimsCompanyStatus>(response)?;
+        let status = response;
         output.line(format_args!("Blims company created"));
         output.line(format_args!(
             "state root: {}",
@@ -4518,21 +4273,25 @@ async fn create_blims_company(output: &mut CliOutput, json: bool) -> Result<(), 
     Ok(())
 }
 
-async fn print_agent_service_result(
+async fn print_agent_service_result<E>(
     output: &mut CliOutput,
-    operation: &str,
     agent_id: &str,
     json: bool,
-) -> Result<(), CliError> {
-    let request = serde_json::json!({
+) -> Result<(), CliError>
+where
+    E: Operation<Answer = AgentSnapshot>,
+    E::Asked: From<AgentRequest>,
+    E::Request: Serialize,
+{
+    let request: AgentRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "agent_id": agent_id,
-    });
-    let response = call_blims_service(operation, serde_json::to_vec(&request)?).await?;
+    }))?;
+    let response = call_blims::<E>(request).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let agent = decode_blims_response::<BlimsAgentSnapshot>(response)?;
+        let agent = response;
         output.line(format_args!(
             "{} ({}) at {} — {}",
             agent.name, agent.role, agent.room_id, agent.status
@@ -4549,34 +4308,38 @@ async fn hire_blims_agent(
     room_id: String,
     json: bool,
 ) -> Result<(), CliError> {
-    let request = serde_json::json!({
+    let request: crate::AgentHireRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "agent_id": agent_id,
         "name": name,
         "role": role,
         "room_id": room_id,
-    });
-    let response = call_blims_service("agent.hire", serde_json::to_vec(&request)?).await?;
+    }))?;
+    let response = call_blims::<client::AgentHireEndpoint>(request).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let agent = decode_blims_response::<BlimsAgentSnapshot>(response)?;
+        let agent = response;
         output.line(format_args!("agent hired: {} ({})", agent.name, agent.id));
     }
     Ok(())
 }
 
-async fn print_company_lifecycle_update(
+async fn print_company_lifecycle_update<E>(
     output: &mut CliOutput,
-    operation: &str,
     message: &str,
     json: bool,
-) -> Result<(), CliError> {
-    let response = call_blims_service(operation, blims_workspace_payload()?).await?;
+) -> Result<(), CliError>
+where
+    E: Operation<Answer = CompanyStatus>,
+    E::Asked: From<WorkspaceRequest>,
+    E::Request: Serialize,
+{
+    let response = call_blims::<E>(blims_workspace_request()?).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let status = decode_blims_response::<BlimsCompanyStatus>(response)?;
+        let status = response;
         output.line(format_args!("{message}"));
         output.line(format_args!("lifecycle: {}", status.lifecycle_status));
         output.line(format_args!(
@@ -4604,16 +4367,15 @@ async fn print_blims_ai_work(
     limit: u64,
     json: bool,
 ) -> Result<(), CliError> {
-    let request = serde_json::json!({
+    let request: crate::AiWorkListRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "limit": limit,
-    });
-    let response =
-        call_blims_service("projection.ai_work.get", serde_json::to_vec(&request)?).await?;
+    }))?;
+    let response = call_blims::<client::ProjectionAiWorkGetEndpoint>(request).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let work = decode_blims_response::<Vec<BlimsPreparedAiWorkItem>>(response)?;
+        let work = response;
         if work.is_empty() {
             output.line(format_args!("no prepared AI work yet"));
         }
@@ -4650,13 +4412,7 @@ async fn start_blims_prepared_ai_work_detached(work_id: String) -> Result<(), Cl
 
 async fn create_blims_prepared_ai_work_session(
     work_id: &str,
-) -> Result<
-    (
-        BlimsPreparedAiWorkItem,
-        bcode_session_models::SessionSummary,
-    ),
-    CliError,
-> {
+) -> Result<(PreparedAiWorkItem, bcode_session_models::SessionSummary), CliError> {
     let work = load_blims_prepared_ai_work(work_id).await?;
     let session = blims_client()
         .create_session(Some(format!("Blims AI work: {}", work.id)))
@@ -4671,14 +4427,13 @@ async fn create_blims_prepared_ai_work_session(
     Ok((work, session))
 }
 
-async fn load_blims_prepared_ai_work(work_id: &str) -> Result<BlimsPreparedAiWorkItem, CliError> {
-    let request = serde_json::json!({
+async fn load_blims_prepared_ai_work(work_id: &str) -> Result<PreparedAiWorkItem, CliError> {
+    let request: crate::AiWorkListRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "limit": 250_u64,
-    });
-    let response =
-        call_blims_service("projection.ai_work.get", serde_json::to_vec(&request)?).await?;
-    decode_blims_response::<Vec<BlimsPreparedAiWorkItem>>(response)?
+    }))?;
+    let response = call_blims::<client::ProjectionAiWorkGetEndpoint>(request).await?;
+    response
         .into_iter()
         .find(|work| work.id == work_id)
         .ok_or_else(|| CliError::Blims(format!("unknown prepared AI work: {work_id}")))
@@ -4690,11 +4445,12 @@ async fn handle_blims_task_command(
 ) -> Result<(), CliError> {
     match command {
         BlimsTaskCommand::List { json } => {
-            let response = call_blims_service("task.list", blims_workspace_payload()?).await?;
+            let response =
+                call_blims::<client::TaskListEndpoint>(blims_workspace_request()?).await?;
             if json {
                 print_blims_service_response(output, response);
             } else {
-                let tasks = decode_blims_response::<Vec<BlimsTaskSummary>>(response)?;
+                let tasks = response;
                 for task in tasks {
                     output.line(format_args!(
                         "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -4711,19 +4467,15 @@ async fn handle_blims_task_command(
             }
         }
         BlimsTaskCommand::Inspect { task_id, json } => {
-            let request = serde_json::json!({
+            let request: crate::TaskInspectRequest = serde_json::from_value(serde_json::json!({
                 "working_directory": std::env::current_dir()?,
                 "task_id": task_id,
-            });
-            let response =
-                call_blims_service("task.inspect", serde_json::to_vec(&request)?).await?;
+            }))?;
+            let response = call_blims::<client::TaskInspectEndpoint>(request).await?;
             if json {
                 print_blims_service_response(output, response);
             } else {
-                print_task_detail(
-                    output,
-                    &decode_blims_response::<BlimsTaskSummary>(response)?,
-                );
+                print_task_detail(output, &response);
             }
         }
         BlimsTaskCommand::Work { task_id } => {
@@ -4739,11 +4491,12 @@ async fn handle_blims_artifact_command(
 ) -> Result<(), CliError> {
     match command {
         BlimsArtifactCommand::List { json } => {
-            let response = call_blims_service("artifact.list", blims_workspace_payload()?).await?;
+            let response =
+                call_blims::<client::ArtifactListEndpoint>(blims_workspace_request()?).await?;
             if json {
                 print_blims_service_response(output, response);
             } else {
-                let artifacts = decode_blims_response::<Vec<BlimsArtifactSummary>>(response)?;
+                let artifacts = response;
                 for artifact in artifacts {
                     output.line(format_args!(
                         "{}\t{}\t{}\t{}\t{}",
@@ -4757,19 +4510,16 @@ async fn handle_blims_artifact_command(
             }
         }
         BlimsArtifactCommand::Inspect { artifact_id, json } => {
-            let request = serde_json::json!({
-                "working_directory": std::env::current_dir()?,
-                "artifact_id": artifact_id,
-            });
-            let response =
-                call_blims_service("artifact.inspect", serde_json::to_vec(&request)?).await?;
+            let request: crate::ArtifactInspectRequest =
+                serde_json::from_value(serde_json::json!({
+                    "working_directory": std::env::current_dir()?,
+                    "artifact_id": artifact_id,
+                }))?;
+            let response = call_blims::<client::ArtifactInspectEndpoint>(request).await?;
             if json {
                 print_blims_service_response(output, response);
             } else {
-                print_artifact_detail(
-                    output,
-                    &decode_blims_response::<BlimsArtifactDetail>(response)?,
-                );
+                print_artifact_detail(output, &response);
             }
         }
         BlimsArtifactCommand::Apply { artifact_id, yes } => {
@@ -4786,9 +4536,8 @@ async fn handle_blims_artifact_command(
             create_blims_artifact(output, kind, title, initiative_id, payload, file, json).await?;
         }
         BlimsArtifactCommand::Approve { artifact_id, json } => {
-            print_artifact_status_update(
+            print_artifact_status_update::<client::ArtifactApproveEndpoint>(
                 output,
-                "artifact.approve",
                 "artifact approved",
                 artifact_id,
                 json,
@@ -4796,9 +4545,8 @@ async fn handle_blims_artifact_command(
             .await?;
         }
         BlimsArtifactCommand::Reject { artifact_id, json } => {
-            print_artifact_status_update(
+            print_artifact_status_update::<client::ArtifactRejectEndpoint>(
                 output,
-                "artifact.reject",
                 "artifact rejected",
                 artifact_id,
                 json,
@@ -4806,9 +4554,8 @@ async fn handle_blims_artifact_command(
             .await?;
         }
         BlimsArtifactCommand::Defer { artifact_id, json } => {
-            print_artifact_status_update(
+            print_artifact_status_update::<client::ArtifactDeferEndpoint>(
                 output,
-                "artifact.defer",
                 "artifact deferred",
                 artifact_id,
                 json,
@@ -4825,18 +4572,17 @@ async fn handle_blims_proposal_command(
 ) -> Result<(), CliError> {
     match command {
         BlimsProposalCommand::List { json } => {
-            let response = call_blims_service("proposal.list", blims_workspace_payload()?).await?;
+            let response =
+                call_blims::<client::ProposalListEndpoint>(blims_workspace_request()?).await?;
             if json {
                 print_blims_service_response(output, response);
             } else {
-                print_proposal_list(
-                    output,
-                    &decode_blims_response::<Vec<BlimsWorkProposalSummary>>(response)?,
-                );
+                print_proposal_list(output, &response);
             }
         }
         BlimsProposalCommand::Inspect { proposal_id, json } => {
-            let proposal = load_blims_proposal("proposal.inspect", proposal_id).await?;
+            let proposal =
+                load_blims_proposal::<client::ProposalInspectEndpoint>(proposal_id).await?;
             if json {
                 output.line(format_args!("{}", serde_json::to_string_pretty(&proposal)?));
             } else {
@@ -4844,9 +4590,8 @@ async fn handle_blims_proposal_command(
             }
         }
         BlimsProposalCommand::MarkReady { proposal_id, json } => {
-            print_proposal_status_update(
+            print_proposal_status_update::<client::ProposalMarkReadyEndpoint>(
                 output,
-                "proposal.mark_ready",
                 "proposal ready for review",
                 proposal_id,
                 json,
@@ -4854,9 +4599,8 @@ async fn handle_blims_proposal_command(
             .await?;
         }
         BlimsProposalCommand::Approve { proposal_id, json } => {
-            print_proposal_status_update(
+            print_proposal_status_update::<client::ProposalApproveEndpoint>(
                 output,
-                "proposal.approve",
                 "proposal approved",
                 proposal_id,
                 json,
@@ -4864,9 +4608,8 @@ async fn handle_blims_proposal_command(
             .await?;
         }
         BlimsProposalCommand::Reject { proposal_id, json } => {
-            print_proposal_status_update(
+            print_proposal_status_update::<client::ProposalRejectEndpoint>(
                 output,
-                "proposal.reject",
                 "proposal rejected",
                 proposal_id,
                 json,
@@ -4874,9 +4617,8 @@ async fn handle_blims_proposal_command(
             .await?;
         }
         BlimsProposalCommand::Defer { proposal_id, json } => {
-            print_proposal_status_update(
+            print_proposal_status_update::<client::ProposalDeferEndpoint>(
                 output,
-                "proposal.defer",
                 "proposal deferred",
                 proposal_id,
                 json,
@@ -4904,18 +4646,18 @@ async fn create_blims_artifact(
         Some(payload) => payload,
         None => "{}".to_string(),
     };
-    let request = serde_json::json!({
+    let request: crate::ArtifactCreateRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "initiative_id": initiative_id,
         "kind": kind,
         "title": title,
         "payload_json": payload_json,
-    });
-    let response = call_blims_service("artifact.create", serde_json::to_vec(&request)?).await?;
+    }))?;
+    let response = call_blims::<client::ArtifactCreateEndpoint>(request).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let artifact = decode_blims_response::<BlimsArtifactDetail>(response)?;
+        let artifact = response;
         output.line(format_args!(
             "artifact created: {} ({})",
             artifact.title, artifact.id
@@ -4925,22 +4667,26 @@ async fn create_blims_artifact(
     Ok(())
 }
 
-async fn print_artifact_status_update(
+async fn print_artifact_status_update<E>(
     output: &mut CliOutput,
-    operation: &str,
     message: &str,
     artifact_id: String,
     json: bool,
-) -> Result<(), CliError> {
-    let request = serde_json::json!({
+) -> Result<(), CliError>
+where
+    E: Operation<Answer = ArtifactDetail>,
+    E::Asked: From<ArtifactInspectRequest>,
+    E::Request: Serialize,
+{
+    let request: ArtifactInspectRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "artifact_id": artifact_id,
-    });
-    let response = call_blims_service(operation, serde_json::to_vec(&request)?).await?;
+    }))?;
+    let response = call_blims::<E>(request).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let artifact = decode_blims_response::<BlimsArtifactDetail>(response)?;
+        let artifact = response;
         output.line(format_args!("{message}: {}", artifact.id));
         print_artifact_detail(output, &artifact);
     }
@@ -4948,10 +4694,9 @@ async fn print_artifact_status_update(
 }
 
 async fn update_blims_proposal_status(
-    operation: &str,
+    status: &str,
     proposal_id: String,
-) -> Result<BlimsWorkProposalSummary, CliError> {
-    let status = status_from_legacy_operation(operation)?;
+) -> Result<WorkProposalSummary, CliError> {
     let _operation = submit_blims_command(&serde_json::json!({
         "type": "set_proposal_status",
         "proposal_id": proposal_id,
@@ -4967,10 +4712,9 @@ async fn update_blims_proposal_status(
 }
 
 async fn update_blims_artifact_status(
-    operation: &str,
+    status: &str,
     artifact_id: String,
-) -> Result<BlimsArtifactDetail, CliError> {
-    let status = status_from_legacy_operation(operation)?;
+) -> Result<ArtifactDetail, CliError> {
     let _operation = submit_blims_command(&serde_json::json!({
         "type": "set_artifact_status",
         "artifact_id": artifact_id,
@@ -4980,25 +4724,18 @@ async fn update_blims_artifact_status(
     load_blims_artifact(artifact_id).await
 }
 
-fn status_from_legacy_operation(operation: &str) -> Result<&'static str, CliError> {
-    match operation.rsplit('.').next() {
-        Some("approve") => Ok("approved"),
-        Some("reject") => Ok("rejected"),
-        Some("defer") => Ok("deferred"),
-        _ => Err(CliError::Blims(format!(
-            "unsupported status operation: {operation}"
-        ))),
-    }
-}
-
-async fn print_proposal_status_update(
+async fn print_proposal_status_update<E>(
     output: &mut CliOutput,
-    operation: &str,
     message: &str,
     proposal_id: String,
     json: bool,
-) -> Result<(), CliError> {
-    let proposal = load_blims_proposal(operation, proposal_id).await?;
+) -> Result<(), CliError>
+where
+    E: Operation<Answer = WorkProposalSummary>,
+    E::Asked: From<ProposalRequest>,
+    E::Request: Serialize,
+{
+    let proposal = load_blims_proposal::<E>(proposal_id).await?;
     if json {
         output.line(format_args!("{}", serde_json::to_string_pretty(&proposal)?));
     } else {
@@ -5013,19 +4750,18 @@ async fn create_blims_proposal_patch(
     proposal_id: String,
     json: bool,
 ) -> Result<(), CliError> {
-    let proposal = load_blims_proposal("proposal.inspect", proposal_id).await?;
+    let proposal = load_blims_proposal::<client::ProposalInspectEndpoint>(proposal_id).await?;
     let patch = git_diff_for_proposal(&proposal)?;
-    let request = serde_json::json!({
+    let request: crate::ProposalRecordPatchRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "proposal_id": proposal.id,
         "patch": patch,
-    });
-    let response =
-        call_blims_service("proposal.record_patch", serde_json::to_vec(&request)?).await?;
+    }))?;
+    let response = call_blims::<client::ProposalRecordPatchEndpoint>(request).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let artifact = decode_blims_response::<BlimsArtifactDetail>(response)?;
+        let artifact = response;
         output.line(format_args!("patch artifact created: {}", artifact.id));
         output.line(format_args!("initiative: {}", artifact.initiative_id));
     }
@@ -5054,16 +4790,16 @@ async fn apply_blims_patch_artifact(
     Ok(())
 }
 
-async fn load_blims_artifact(artifact_id: String) -> Result<BlimsArtifactDetail, CliError> {
-    let request = serde_json::json!({
+async fn load_blims_artifact(artifact_id: String) -> Result<ArtifactDetail, CliError> {
+    let request: crate::ArtifactInspectRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "artifact_id": artifact_id,
-    });
-    let response = call_blims_service("artifact.inspect", serde_json::to_vec(&request)?).await?;
-    decode_blims_response::<BlimsArtifactDetail>(response)
+    }))?;
+    let response = call_blims::<client::ArtifactInspectEndpoint>(request).await?;
+    Ok(response)
 }
 
-fn patch_from_artifact(artifact: &BlimsArtifactDetail) -> Result<String, CliError> {
+fn patch_from_artifact(artifact: &ArtifactDetail) -> Result<String, CliError> {
     if artifact.kind != "proposal_patch" {
         return Err(CliError::Blims(format!(
             "artifact {} is {}, not proposal_patch",
@@ -5080,7 +4816,7 @@ fn patch_from_artifact(artifact: &BlimsArtifactDetail) -> Result<String, CliErro
 
 fn confirm_patch_apply(
     output: &mut CliOutput,
-    artifact: &BlimsArtifactDetail,
+    artifact: &ArtifactDetail,
 ) -> Result<bool, CliError> {
     output.line(format_args!(
         "About to apply patch artifact {} to the current worktree.",
@@ -5117,7 +4853,7 @@ fn apply_patch_to_current_worktree(patch: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-fn git_diff_for_proposal(proposal: &BlimsWorkProposalSummary) -> Result<String, CliError> {
+fn git_diff_for_proposal(proposal: &WorkProposalSummary) -> Result<String, CliError> {
     let output = Command::new("git")
         .arg("diff")
         .arg("HEAD")
@@ -5133,19 +4869,21 @@ fn git_diff_for_proposal(proposal: &BlimsWorkProposalSummary) -> Result<String, 
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-async fn load_blims_proposal(
-    operation: &str,
-    proposal_id: String,
-) -> Result<BlimsWorkProposalSummary, CliError> {
-    let request = serde_json::json!({
+async fn load_blims_proposal<E>(proposal_id: String) -> Result<WorkProposalSummary, CliError>
+where
+    E: Operation<Answer = WorkProposalSummary>,
+    E::Asked: From<ProposalRequest>,
+    E::Request: Serialize,
+{
+    let request: ProposalRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "proposal_id": proposal_id,
-    });
-    let response = call_blims_service(operation, serde_json::to_vec(&request)?).await?;
-    decode_blims_response::<BlimsWorkProposalSummary>(response)
+    }))?;
+    let response = call_blims::<E>(request).await?;
+    Ok(response)
 }
 
-fn print_task_detail(output: &mut CliOutput, task: &BlimsTaskSummary) {
+fn print_task_detail(output: &mut CliOutput, task: &TaskSummary) {
     output.line(format_args!("{}", task.title));
     output.line(format_args!("id: {}", task.id));
     output.line(format_args!("initiative: {}", task.initiative_id));
@@ -5156,7 +4894,7 @@ fn print_task_detail(output: &mut CliOutput, task: &BlimsTaskSummary) {
     output.line(format_args!("rationale: {}", task.rationale));
 }
 
-fn print_artifact_detail(output: &mut CliOutput, artifact: &BlimsArtifactDetail) {
+fn print_artifact_detail(output: &mut CliOutput, artifact: &ArtifactDetail) {
     output.line(format_args!("{}", artifact.title));
     output.line(format_args!("id: {}", artifact.id));
     output.line(format_args!("initiative: {}", artifact.initiative_id));
@@ -5166,7 +4904,7 @@ fn print_artifact_detail(output: &mut CliOutput, artifact: &BlimsArtifactDetail)
     output.line(format_args!("{}", artifact.payload_json));
 }
 
-fn print_proposal_list(output: &mut CliOutput, proposals: &[BlimsWorkProposalSummary]) {
+fn print_proposal_list(output: &mut CliOutput, proposals: &[WorkProposalSummary]) {
     if proposals.is_empty() {
         output.line(format_args!("no work proposals yet"));
         return;
@@ -5184,7 +4922,7 @@ fn print_proposal_list(output: &mut CliOutput, proposals: &[BlimsWorkProposalSum
     }
 }
 
-fn print_proposal_detail(output: &mut CliOutput, proposal: &BlimsWorkProposalSummary) {
+fn print_proposal_detail(output: &mut CliOutput, proposal: &WorkProposalSummary) {
     output.line(format_args!("{}", proposal.id));
     output.line(format_args!("task: {}", proposal.task_id));
     output.line(format_args!("initiative: {}", proposal.initiative_id));
@@ -5197,7 +4935,7 @@ fn print_proposal_detail(output: &mut CliOutput, proposal: &BlimsWorkProposalSum
     output.line(format_args!("validation: {}", proposal.validation_notes));
 }
 
-fn print_initiative_list(output: &mut CliOutput, initiatives: &[BlimsInitiativeSummary]) {
+fn print_initiative_list(output: &mut CliOutput, initiatives: &[InitiativeSummary]) {
     if initiatives.is_empty() {
         output.line(format_args!("no initiatives yet"));
         return;
@@ -5214,7 +4952,7 @@ fn print_initiative_list(output: &mut CliOutput, initiatives: &[BlimsInitiativeS
     }
 }
 
-fn print_initiative_detail(output: &mut CliOutput, initiative: &BlimsInitiativeSummary) {
+fn print_initiative_detail(output: &mut CliOutput, initiative: &InitiativeSummary) {
     output.line(format_args!("{}", initiative.title));
     output.line(format_args!("id: {}", initiative.id));
     output.line(format_args!("status: {}", initiative.status));
@@ -5248,15 +4986,23 @@ async fn handle_blims_initiative_command(
             initiative_id,
             json,
         } => {
-            print_initiative_status_update(output, "initiative.pause", &initiative_id, json)
-                .await?;
+            print_initiative_status_update::<client::InitiativePauseEndpoint>(
+                output,
+                &initiative_id,
+                json,
+            )
+            .await?;
         }
         BlimsInitiativeCommand::Resume {
             initiative_id,
             json,
         } => {
-            print_initiative_status_update(output, "initiative.resume", &initiative_id, json)
-                .await?;
+            print_initiative_status_update::<client::InitiativeResumeEndpoint>(
+                output,
+                &initiative_id,
+                json,
+            )
+            .await?;
         }
         BlimsInitiativeCommand::PlanPrompt { initiative_id } => {
             let prompt = blims_initiative_plan_prompt(initiative_id).await?;
@@ -5287,17 +5033,20 @@ async fn create_blims_initiative(
     priority: Option<i64>,
     json: bool,
 ) -> Result<(), CliError> {
-    let request = BlimsInitiativeCreateRequest {
+    let request = InitiativeCreateRequest {
         working_directory: std::env::current_dir()?,
         title,
         description,
         priority,
+        expected_latest_event_id: None,
+        correlation_id: None,
+        causation_id: None,
     };
-    let response = call_blims_service("initiative.create", serde_json::to_vec(&request)?).await?;
+    let response = call_blims::<client::InitiativeCreateEndpoint>(request).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let initiative = decode_blims_response::<BlimsInitiativeSummary>(response)?;
+        let initiative = response;
         output.line(format_args!(
             "initiative created: {} ({})",
             initiative.title, initiative.id
@@ -5307,11 +5056,11 @@ async fn create_blims_initiative(
 }
 
 async fn list_blims_initiatives(output: &mut CliOutput, json: bool) -> Result<(), CliError> {
-    let response = call_blims_service("initiative.list", blims_workspace_payload()?).await?;
+    let response = call_blims::<client::InitiativeListEndpoint>(blims_workspace_request()?).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let initiatives = decode_blims_response::<Vec<BlimsInitiativeSummary>>(response)?;
+        let initiatives = response;
         print_initiative_list(output, &initiatives);
     }
     Ok(())
@@ -5322,18 +5071,15 @@ async fn inspect_blims_initiative(
     initiative_id: &str,
     json: bool,
 ) -> Result<(), CliError> {
-    let request = serde_json::json!({
+    let request: crate::InitiativeInspectRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "initiative_id": initiative_id,
-    });
-    let response = call_blims_service("initiative.inspect", serde_json::to_vec(&request)?).await?;
+    }))?;
+    let response = call_blims::<client::InitiativeInspectEndpoint>(request).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        print_initiative_detail(
-            output,
-            &decode_blims_response::<BlimsInitiativeSummary>(response)?,
-        );
+        print_initiative_detail(output, &response);
     }
     Ok(())
 }
@@ -5345,18 +5091,20 @@ async fn set_blims_initiative_guidance(
     strength: String,
     json: bool,
 ) -> Result<(), CliError> {
-    let request = BlimsInitiativeGuidanceRequest {
+    let request = InitiativeGuidanceRequest {
         working_directory: std::env::current_dir()?,
         initiative_id,
         guidance,
         strength,
+        expected_latest_event_id: None,
+        correlation_id: None,
+        causation_id: None,
     };
-    let response =
-        call_blims_service("initiative.set_guidance", serde_json::to_vec(&request)?).await?;
+    let response = call_blims::<client::InitiativeSetGuidanceEndpoint>(request).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        let guidance = decode_blims_response::<BlimsGuidanceSummary>(response)?;
+        let guidance = response;
         output.line(format_args!(
             "initiative guidance set: {}",
             guidance.guidance
@@ -5365,38 +5113,38 @@ async fn set_blims_initiative_guidance(
     Ok(())
 }
 
-async fn print_initiative_status_update(
+async fn print_initiative_status_update<E>(
     output: &mut CliOutput,
-    operation: &str,
     initiative_id: &str,
     json: bool,
-) -> Result<(), CliError> {
-    let request = serde_json::json!({
+) -> Result<(), CliError>
+where
+    E: Operation<Answer = InitiativeSummary>,
+    E::Asked: From<InitiativeInspectRequest>,
+    E::Request: Serialize,
+{
+    let request: InitiativeInspectRequest = serde_json::from_value(serde_json::json!({
         "working_directory": std::env::current_dir()?,
         "initiative_id": initiative_id,
-    });
-    let response = call_blims_service(operation, serde_json::to_vec(&request)?).await?;
+    }))?;
+    let response = call_blims::<E>(request).await?;
     if json {
         print_blims_service_response(output, response);
     } else {
-        print_initiative_detail(
-            output,
-            &decode_blims_response::<BlimsInitiativeSummary>(response)?,
-        );
+        print_initiative_detail(output, &response);
     }
     Ok(())
 }
 
 async fn blims_initiative_plan_prompt(
     initiative_id: String,
-) -> Result<BlimsPlanningPrompt, CliError> {
-    let request = BlimsInitiativePlanPromptRequest {
+) -> Result<InitiativePlanningPrompt, CliError> {
+    let request = InitiativePlanPromptRequest {
         working_directory: std::env::current_dir()?,
         initiative_id,
     };
-    let response =
-        call_blims_service("initiative.plan_prompt", serde_json::to_vec(&request)?).await?;
-    decode_blims_response::<BlimsPlanningPrompt>(response)
+    let response = call_blims::<client::InitiativePlanPromptEndpoint>(request).await?;
+    Ok(response)
 }
 
 async fn start_blims_initiative_plan(
@@ -5438,13 +5186,15 @@ async fn import_blims_initiative_plan(
     } else {
         plan
     };
-    let request = BlimsInitiativeImportPlanRequest {
+    let request = InitiativeImportPlanRequest {
         working_directory: std::env::current_dir()?,
         initiative_id,
         plan: serde_json::from_str(&plan_json)?,
+        expected_latest_event_id: None,
+        correlation_id: None,
+        causation_id: None,
     };
-    let response =
-        call_blims_service("initiative.import_plan", serde_json::to_vec(&request)?).await?;
+    let response = call_blims::<client::InitiativeImportPlanEndpoint>(request).await?;
     print_blims_service_response(output, response);
     Ok(())
 }
@@ -5459,17 +5209,19 @@ async fn handle_blims_guidance_command(
             strength,
             json,
         } => {
-            let request = BlimsGuidanceSetRequest {
+            let request = GuidanceSetRequest {
                 working_directory: std::env::current_dir()?,
                 guidance,
                 strength,
+                expected_latest_event_id: None,
+                correlation_id: None,
+                causation_id: None,
             };
-            let response =
-                call_blims_service("guidance.set", serde_json::to_vec(&request)?).await?;
+            let response = call_blims::<client::GuidanceSetEndpoint>(request).await?;
             if json {
                 print_blims_service_response(output, response);
             } else {
-                let guidance = decode_blims_response::<BlimsGuidanceSummary>(response)?;
+                let guidance = response;
                 output.line(format_args!(
                     "guidance set: {} ({})",
                     guidance.guidance, guidance.strength
@@ -5477,11 +5229,12 @@ async fn handle_blims_guidance_command(
             }
         }
         BlimsGuidanceCommand::List { json } => {
-            let response = call_blims_service("guidance.list", blims_workspace_payload()?).await?;
+            let response =
+                call_blims::<client::GuidanceListEndpoint>(blims_workspace_request()?).await?;
             if json {
                 print_blims_service_response(output, response);
             } else {
-                let guidance = decode_blims_response::<Vec<BlimsGuidanceSummary>>(response)?;
+                let guidance = response;
                 for item in guidance {
                     output.line(format_args!(
                         "{}\t{}\t{}\t{}",
@@ -5494,48 +5247,50 @@ async fn handle_blims_guidance_command(
     Ok(())
 }
 
-fn blims_workspace_payload() -> Result<Vec<u8>, CliError> {
-    let request = BlimsWorkspaceRequest {
+fn blims_workspace_request() -> Result<WorkspaceRequest, CliError> {
+    Ok(WorkspaceRequest {
         working_directory: std::env::current_dir()?,
-    };
-    Ok(serde_json::to_vec(&request)?)
+        expected_latest_event_id: None,
+        correlation_id: None,
+        causation_id: None,
+    })
 }
 
-async fn call_blims_service(
-    operation: &str,
-    payload: Vec<u8>,
-) -> Result<bcode_ipc::PluginServiceResponse, CliError> {
-    blims_client()
-        .call_plugin_service("bcode.blims/v1".to_string(), operation.to_string(), payload)
+/// Call one `blims/v1` operation with its checked frames and read its domain response.
+async fn call_blims<E>(asked: impl Into<E::Asked>) -> Result<E::Answer, CliError>
+where
+    E: Operation,
+    E::Request: Serialize,
+{
+    let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(&E::request(asked.into()))
+        .map_err(|error| CliError::Blims(error.to_string()))?;
+    let response = blims_client()
+        .call_plugin_service(
+            E::INTERFACE_ID.as_str().to_owned(),
+            E::OPERATION.as_str().to_owned(),
+            payload,
+        )
         .await
-        .map_err(CliError::from)
-}
-
-fn decode_blims_response<T: for<'de> Deserialize<'de>>(
-    response: bcode_ipc::PluginServiceResponse,
-) -> Result<T, CliError> {
+        .map_err(CliError::from)?;
     if let Some(error) = response.error {
         return Err(CliError::Blims(format!(
             "{}: {}",
             error.code, error.message
         )));
     }
-    Ok(serde_json::from_slice(&response.payload)?)
+    let response = bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response.payload)
+        .map_err(|error| CliError::Blims(error.to_string()))?;
+    Ok(E::Answer::from_wire(response))
 }
 
-fn print_blims_service_response(
-    output: &mut CliOutput,
-    response: bcode_ipc::PluginServiceResponse,
-) {
-    if let Some(error) = response.error {
-        output.error_line(format_args!("{}: {}", error.code, error.message));
-    } else if !response.payload.is_empty() {
-        output.line(format_args!(
-            "{}",
-            String::from_utf8_lossy(&response.payload)
-        ));
+/// Print a domain response as the `--json` output: its serialized JSON.
+fn print_blims_service_response(output: &mut CliOutput, response: impl Serialize) {
+    match serde_json::to_string(&response) {
+        Ok(json) => output.line(format_args!("{json}")),
+        Err(error) => output.error_line(format_args!("{error}")),
     }
 }
+
 fn paint_blims_component(component: &impl Component, area: Rect, cx: &mut PaintCx<'_, '_>) {
     let layout = component.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
     cx.with_child(
@@ -5550,8 +5305,60 @@ fn paint_blims_component(component: &impl Component, area: Rect, cx: &mut PaintC
 mod keymap_tests {
     use super::*;
 
+    /// `--json` prints the serialized domain response: for a query (`company status`)...
+    #[test]
+    fn json_output_of_a_query_is_its_serialized_domain_response() {
+        use std::path::PathBuf;
+        let status = CompanyStatus {
+            state: crate::CompanyLifecycleState::Paused,
+            message: "Blims company paused".into(),
+            daemon_connected: true,
+            state_root: PathBuf::from("/work/.blims"),
+            database_path: PathBuf::from("/work/.blims/blims.sqlite"),
+            lifecycle_status: "paused".into(),
+            daemon_namespace: "blims".into(),
+            daemon_metadata_path: PathBuf::from("/work/.blims/daemon.json"),
+            compatibility: "blims-protocol-v1".into(),
+        };
+        let mut output = CliOutput::default();
+        print_blims_service_response(&mut output, &status);
+        assert_eq!(
+            output.stdout,
+            concat!(
+                r#"{"state":"paused","message":"Blims company paused","daemon_connected":true,"#,
+                r#""state_root":"/work/.blims","database_path":"/work/.blims/blims.sqlite","#,
+                r#""lifecycle_status":"paused","daemon_namespace":"blims","#,
+                r#""daemon_metadata_path":"/work/.blims/daemon.json","#,
+                r#""compatibility":"blims-protocol-v1"}"#,
+                "\n"
+            )
+        );
+    }
+
+    /// ...and for a command (`initiative create`).
+    #[test]
+    fn json_output_of_a_command_is_its_serialized_domain_response() {
+        let initiative = InitiativeSummary {
+            id: "initiative-1".into(),
+            title: "Ship search".into(),
+            description: "Index every session".into(),
+            status: "active".into(),
+            priority: 7,
+        };
+        let mut output = CliOutput::default();
+        print_blims_service_response(&mut output, &initiative);
+        assert_eq!(
+            output.stdout,
+            concat!(
+                r#"{"id":"initiative-1","title":"Ship search","#,
+                r#""description":"Index every session","status":"active","priority":7}"#,
+                "\n"
+            )
+        );
+    }
+
     fn recovery_app() -> BlimsTuiApp {
-        let world = BlimsWorldSnapshot {
+        let world = WorldSnapshot {
             theme: String::new(),
             template_id: String::new(),
             width: 10,
@@ -5568,11 +5375,11 @@ mod keymap_tests {
             .unwrap(),
             geometry: BlimsWorldGeometry::from_world(&world),
             world,
-            report: BlimsMorningReport {
+            report: MorningReport {
                 title: String::new(),
                 bullets: Vec::new(),
             },
-            interactions: BlimsAvailableInteractions {
+            interactions: AvailableInteractions {
                 room_id: String::new(),
                 interactions: Vec::new(),
             },
@@ -5719,14 +5526,10 @@ mod keymap_tests {
 
     #[test]
     fn rejected_world_selection_is_not_reported_as_success() {
-        let response = bcode_ipc::PluginServiceResponse {
-            payload: serde_json::to_vec(&serde_json::json!({"operation_id": "operation"})).unwrap(),
-            error: Some(bcode_ipc::PluginServiceError {
-                code: "secret-code".into(),
-                message: "secret-provider-payload".into(),
-            }),
-        };
-        let error = validate_world_selection_response(&response).unwrap_err();
+        let error = confirm_world_selection(Err(CliError::Blims(
+            "secret-code: secret-provider-payload".into(),
+        )))
+        .unwrap_err();
         assert!(!error.to_string().contains("secret"));
         let mut app = recovery_app();
         assert!(
@@ -5735,18 +5538,13 @@ mod keymap_tests {
                 .unwrap()
         );
         assert!(app.recovery.mutations_paused);
-        let valid = bcode_ipc::PluginServiceResponse {
-            error: None,
-            ..response
+        let valid = CommandSubmitResponse {
+            command_id: "command".into(),
+            operation_id: "operation".into(),
+            status: crate::BlimsOperationStatus::Queued,
+            priority: crate::BlimsOperationPriority::Interactive,
         };
-        validate_world_selection_response(&valid).unwrap();
-        assert!(
-            validate_world_selection_response(&bcode_ipc::PluginServiceResponse {
-                payload: b"{}".to_vec(),
-                error: None,
-            })
-            .is_err()
-        );
+        assert_eq!(confirm_world_selection(Ok(valid.clone())).unwrap(), valid);
     }
 
     #[test]
@@ -5890,7 +5688,7 @@ mod keymap_tests {
         let mut recovery = BlimsServiceRecovery::default();
         let mut mode = BlimsTuiMode::Office;
         let mut status = String::new();
-        let invalid_response = serde_json::from_str::<BlimsWorldSnapshot>("not json").unwrap_err();
+        let invalid_response = serde_json::from_str::<WorldSnapshot>("not json").unwrap_err();
         for error in [
             CliError::Client(bcode_client::ClientError::UnexpectedResponse),
             CliError::Json(invalid_response),
