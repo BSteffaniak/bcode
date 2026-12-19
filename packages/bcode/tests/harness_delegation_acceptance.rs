@@ -15,8 +15,17 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
+#[path = "fixtures/harness/shared_executable.rs"]
+mod fixture_executable;
 #[path = "fixtures/harness/python.rs"]
 mod fixture_python;
+// This target starts its daemon through `server start`, so the foreground-daemon helpers
+// go unused; it shares only the stall bound and its readings.
+#[allow(dead_code)]
+#[path = "support/daemon_progress.rs"]
+mod daemon_progress;
+
+use daemon_progress::{ProgressWatch, STALL_WINDOW, file_len_reading, process_cpu_reading};
 
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -52,11 +61,11 @@ impl Fixture {
         assert!(!interpreter.chars().any(char::is_whitespace) && interpreter.len() < 240);
         let source = include_str!("fixtures/harness/claude_native.py");
         let (_, body) = source.split_once('\n').unwrap();
-        std::fs::write(&executable, format!("#!{interpreter}\n{body}")).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        fixture_executable::link_warm_executable(
+            &format!("#!{interpreter}\n{body}"),
+            &["--version"],
+            &executable,
+        );
         let quoted = |path: &Path| serde_json::to_string(path.to_str().unwrap()).unwrap();
         let (executable, native_quoted) = (quoted(&executable), quoted(&native));
         // The parent uses only the offline scripted fake provider. The generic harness
@@ -110,6 +119,7 @@ custody = "native_managed"
         );
         let path = root.path().join("bcode.toml");
         std::fs::write(&path, config).unwrap();
+        prepare_daemon_image(root.path(), &path);
         Self {
             root,
             config: path,
@@ -137,15 +147,28 @@ custody = "native_managed"
             .stderr(Stdio::from(err.try_clone().unwrap()))
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(90);
+        // No duration limit: a loaded machine may take any time. The command fails as hung
+        // only once neither it nor the daemon it waits on has shown any progress (CPU time,
+        // output, daemon log or native fixture activity) for STALL_WINDOW.
+        let pid = child.id();
+        let mut progress = ProgressWatch::new();
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
-            if Instant::now() >= deadline {
+            if progress.stalled(|| {
+                let mut readings = self.activity_readings();
+                readings.push(process_cpu_reading(pid));
+                readings.push(Some(out.metadata().unwrap().len().to_string()));
+                readings.push(Some(err.metadata().unwrap().len().to_string()));
+                readings
+            }) {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("bounded CLI operation timed out: {:?}", args.first());
+                panic!(
+                    "CLI operation hung: no progress for {STALL_WINDOW:?}: {:?}",
+                    args.first()
+                );
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -160,6 +183,33 @@ custody = "native_managed"
             stdout,
             stderr,
         }
+    }
+
+    /// Readings that change while the daemon or the native fixture does any work: the
+    /// daemon's log lengths and the fixture's files.
+    fn activity_readings(&self) -> Vec<Option<String>> {
+        let mut readings = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(self.root.path().join("state/logs")) {
+            let mut logs = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>();
+            logs.sort();
+            readings.extend(logs.iter().map(|path| file_len_reading(path)));
+        }
+        readings.push(self.native_reading());
+        readings
+    }
+
+    /// The native fixture's effect files, which it adds as it serves turns.
+    fn native_reading(&self) -> Option<String> {
+        let mut names = std::fs::read_dir(&self.native)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        Some(names.join(","))
     }
 
     fn json(&self, args: &[&str]) -> Value {
@@ -207,7 +257,9 @@ custody = "native_managed"
     }
 
     fn poll_until_settled(&self, parent: &str, child: &str, after: Option<&str>) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(120);
+        // Settling is bounded by progress: the delegated child's summary or the native
+        // fixture's effects must change within STALL_WINDOW.
+        let mut progress = ProgressWatch::new();
         loop {
             let mut arguments = json!({"session_id": child});
             if let Some(after) = after {
@@ -219,7 +271,17 @@ custody = "native_managed"
             if summary["activity"] == "settled" {
                 return summary;
             }
-            if Instant::now() >= deadline {
+            let stalled = progress.stalled(|| {
+                let mut readings = vec![
+                    Some(summary["activity"].to_string()),
+                    Some(summary["cursor"].to_string()),
+                    Some(summary["latest_result"].to_string()),
+                    Some(summary["pending"].to_string()),
+                ];
+                readings.push(self.native_reading());
+                readings
+            });
+            if stalled {
                 let mut logs = String::new();
                 collect_logs(self.root.path(), &mut logs, 0);
                 let history = self.run(&["harness", "history", child, "--limit", "32"]);
@@ -269,6 +331,35 @@ impl Drop for Fixture {
             }
         }
     }
+}
+
+/// Publish and first-execute the daemon image `server start` will launch for `root`'s
+/// state, untimed, as an installer does (`server prepare-image`).
+///
+/// Each state root gets its own image file, and the first execution of a new file waits
+/// while the operating system validates it: on macOS, tens of seconds for this debug image
+/// on a loaded machine, printing nothing. That is not daemon startup and must not count
+/// against the startup budget or a CLI call's deadline.
+fn prepare_daemon_image(root: &Path, config: &Path) {
+    let output = Command::new(env!("CARGO_BIN_EXE_bcode"))
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("BCODE_CONFIG", config)
+        .arg("--state-root")
+        .arg(root.join("state"))
+        .args(["server", "prepare-image"])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "daemon image preparation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Bounded diagnostic tails of daemon log files under the private fixture root.

@@ -5,6 +5,8 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
+#[path = "fixtures/harness/shared_executable.rs"]
+mod fixture_executable;
 #[path = "fixtures/harness/python.rs"]
 mod fixture_python;
 
@@ -245,12 +247,11 @@ impl Cli {
             );
         }
         let (_, body) = source.split_once('\n').unwrap();
-        std::fs::write(&executable, format!("#!{interpreter}\n{body}")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        fixture_executable::link_warm_executable(
+            &format!("#!{interpreter}\n{body}"),
+            &["--version"],
+            &executable,
+        );
         let config = root.path().join("online.toml");
         let offline = root.path().join("offline.toml");
         // JSON string literals are valid TOML basic strings for these paths.
@@ -283,6 +284,7 @@ impl Cli {
         )
         .unwrap();
         record_test_artifact(root.path());
+        prepare_daemon_image(root.path(), &offline);
         let instance = json!({"instance_id":"offline-claude","plugin_id":"bcode.claude-code",
             "executable":executable,"config_namespace":native,
             "auth":{"provider_id":"claude-code","profile":"offline-fixture",
@@ -861,6 +863,35 @@ impl Drop for Cli {
             }
         }
     }
+}
+
+/// Publish and first-execute the daemon image `server start` will launch for `root`'s
+/// state, untimed, as an installer does (`server prepare-image`).
+///
+/// Each state root gets its own image file, and the first execution of a new file waits
+/// while the operating system validates it: on macOS, tens of seconds for this debug image
+/// on a loaded machine, printing nothing. That is not daemon startup and must not count
+/// against the startup budget or a CLI call's deadline; later starts reuse the image.
+fn prepare_daemon_image(root: &Path, config: &Path) {
+    let output = Command::new(env!("CARGO_BIN_EXE_bcode"))
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("BCODE_CONFIG", config)
+        .arg("--state-root")
+        .arg(root.join("state"))
+        .args(["server", "prepare-image"])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "daemon image preparation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 static REQUEST_FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
