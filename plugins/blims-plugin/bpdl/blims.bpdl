@@ -1,0 +1,560 @@
+/// Blims: a simulated company of agents, with its initiatives, tasks,
+/// artifacts, proposals, world and reports, kept as an event log in the
+/// workspace.
+plugin bcode.blims version 1;
+
+capability BLIMS = bcode.blims.company;
+
+/// The Blims company service. The operations share one interface, so every
+/// one is a `command`. An operation that changes the company takes an
+/// optional `command-context` naming the command and its actor.
+@capability(BLIMS)
+@interface-version(1)
+interface blims {
+    /// Who issued a command, for the company's event log.
+    @strict
+    record command-context {
+        /// Unique command id supplied by the caller.
+        command_id: string,
+        /// Actor issuing the command, such as `ceo` or an agent id.
+        actor: string,
+        /// Bcode session the command belongs to.
+        session_id: string?,
+        /// Expected latest event id, for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    record agent-stats-record {
+        agent_id: string,
+        traits: string,
+        skills: string,
+        energy: i64,
+        morale: i64,
+        focus: i64,
+        confidence: i64,
+        speed_modifier: i64,
+        quality_modifier: i64,
+        risk_modifier: i64,
+        creativity_modifier: i64,
+        persistence_modifier: i64,
+        collaboration_modifier: i64,
+    }
+
+    /// Request to record a completed task outcome.
+    record task-outcome-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Task id.
+        task_id: string,
+        /// Whether the task outcome was successful.
+        success: bool,
+        /// Short result summary.
+        summary: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Prompt for starting real task work through Bcode.
+    record task-work-prompt {
+        /// Task id.
+        task_id: string,
+        /// Suggested agent id.
+        agent_id: string,
+        /// Prompt text.
+        prompt: string,
+    }
+
+    /// Request to inspect a task.
+    record task-inspect-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Task id.
+        task_id: string,
+    }
+
+    /// Persisted task summary.
+    record task-summary {
+        /// Task id.
+        id: string,
+        /// Parent initiative id.
+        initiative_id: string,
+        /// Task title.
+        title: string,
+        /// Task description.
+        description: string,
+        /// Task status.
+        status: string,
+        /// Assigned agent id, if any.
+        assigned_agent_id: string,
+        /// Task rationale.
+        rationale: string,
+        /// Current blocker text, if any.
+        blocker: string,
+        /// Task priority. Lower numbers sort first.
+        priority: i64,
+    }
+
+    /// Request to add CEO guidance.
+    record guidance-set-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Guidance text.
+        guidance: string,
+        /// Guidance strength label.
+        @default("strong") strength: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// AI-generated initiative plan contract.
+    record ai-initiative-plan {
+        /// Short plan summary.
+        summary: string,
+        /// Acceptance criteria proposed by AI.
+        @default acceptance_criteria: list<string>,
+        /// Proposed tasks.
+        @default tasks: list<ai-task-proposal>,
+        /// Risks identified by AI.
+        @default risks: list<string>,
+        /// Questions for the CEO.
+        @default questions: list<string>,
+        /// Cozy/fun game opportunities proposed by AI.
+        @default cozy_game_opportunities: list<string>,
+    }
+
+    /// AI-generated task proposal.
+    record ai-task-proposal {
+        /// Task title.
+        title: string,
+        /// Task description.
+        @default description: string,
+        /// Suggested Blims agent owner.
+        suggested_agent_id: string?,
+        /// AI rationale for this task.
+        @default rationale: string,
+        /// Task priority. Lower numbers sort first.
+        @default(100) priority: i64,
+    }
+
+    /// Request to import an AI-generated plan for an initiative.
+    record initiative-import-plan-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Initiative id receiving the plan.
+        initiative_id: string,
+        /// AI-generated plan payload.
+        plan: ai-initiative-plan,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Planning prompt returned for Bcode AI/session orchestration.
+    record initiative-planning-prompt {
+        /// Initiative id.
+        initiative_id: string,
+        /// Prompt text to send to an AI planning session.
+        prompt: string,
+    }
+
+    /// Request to build an AI planning prompt for an initiative.
+    record initiative-plan-prompt-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Initiative id to plan.
+        initiative_id: string,
+    }
+
+    /// Persisted CEO guidance summary.
+    record guidance-summary {
+        /// Guidance id.
+        id: string,
+        /// Guidance text.
+        guidance: string,
+        /// Guidance strength label.
+        strength: string,
+        /// Whether this guidance is active.
+        active: bool,
+    }
+
+    /// Request to add initiative-specific CEO guidance.
+    record initiative-guidance-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Initiative id receiving the guidance.
+        initiative_id: string,
+        /// Guidance text.
+        guidance: string,
+        /// Guidance strength label.
+        @default("strong") strength: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Request to inspect an initiative.
+    record initiative-inspect-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Initiative id.
+        initiative_id: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Persisted initiative summary.
+    record initiative-summary {
+        /// Initiative id.
+        id: string,
+        /// Initiative title.
+        title: string,
+        /// Initiative description.
+        description: string,
+        /// Initiative status.
+        status: string,
+        /// Initiative priority. Lower numbers sort first.
+        priority: i64,
+    }
+
+    /// Request to create a company initiative.
+    record initiative-create-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Initiative title.
+        title: string,
+        /// Optional initiative description.
+        description: string?,
+        /// Optional initiative priority. Lower numbers sort first.
+        priority: i64?,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Agent talk prompt returned for Bcode AI/session orchestration.
+    record agent-talk-prompt {
+        /// Agent id.
+        agent_id: string,
+        /// Conversation id to associate with a Bcode session.
+        conversation_id: string,
+        /// Prompt text to send to an AI conversation session.
+        prompt: string,
+    }
+
+    /// Request to build an AI talk prompt for an agent.
+    record agent-talk-prompt-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Blims agent id.
+        agent_id: string,
+    }
+
+    /// Request to update an agent contract.
+    record agent-contract-update-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Agent id.
+        agent_id: string,
+        /// Responsibilities text.
+        responsibilities: string,
+        /// Restrictions text.
+        restrictions: string,
+        /// Escalation text.
+        escalation: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Request to move a Blims agent to a room.
+    record agent-move-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Agent id.
+        agent_id: string,
+        /// Destination room id.
+        room_id: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Request to hire a new agent.
+    record agent-hire-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// New agent id.
+        agent_id: string,
+        /// Agent display name.
+        name: string,
+        /// Agent role/title.
+        role: string,
+        /// Starting room id.
+        @default("ceo-nook") room_id: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    record conversation-record {
+        id: string,
+        agent_id: string,
+        session_id: string,
+        status: string,
+        summary: string,
+    }
+
+    /// Request to record a conversation session.
+    record conversation-record-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Conversation id.
+        conversation_id: string,
+        /// Agent id.
+        agent_id: string,
+        /// Bcode session id.
+        session_id: string,
+        /// Conversation summary.
+        summary: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    record permission-escalation-record {
+        id: string,
+        agent_id: string,
+        category: string,
+        requested_policy: string,
+        reason: string,
+        status: string,
+    }
+
+    /// Request to ask CEO for a permission escalation.
+    record permission-escalation-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Agent id.
+        agent_id: string,
+        /// Permission category.
+        category: string,
+        /// Requested policy such as allow/ask/deny.
+        requested_policy: string,
+        /// Escalation reason.
+        reason: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Request to update a Blims agent's mapped Bcode permissions.
+    record agent-permission-update-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Agent id.
+        agent_id: string,
+        /// Mapped Bcode agent id.
+        bcode_agent_id: string,
+        /// Command permission policy.
+        command: string,
+        /// Read permission policy.
+        read: string,
+        /// Write permission policy.
+        write: string,
+        /// Edit permission policy.
+        edit: string,
+        /// External directory permission policy.
+        external_directory: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    record agent-permission-record {
+        agent_id: string,
+        bcode_agent_id: string,
+        command: string,
+        read: string,
+        write: string,
+        edit: string,
+        external_directory: string,
+    }
+
+    /// Request to inspect or change an agent.
+    record agent-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Agent id.
+        agent_id: string,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+    }
+
+    /// Minimal visible agent state for the initial Blims office.
+    record agent-snapshot {
+        /// Stable agent identifier.
+        id: string,
+        /// Agent display name.
+        name: string,
+        /// Current loose role or job title.
+        role: string,
+        /// Short current status.
+        status: string,
+        /// Current world room identifier.
+        room_id: string,
+    }
+
+    /// Blims company status summary.
+    record company-status {
+        /// Current company lifecycle state.
+        state: company-lifecycle-state,
+        /// Human-readable status summary.
+        message: string,
+        /// Whether a Blims daemon is currently connected.
+        daemon_connected: bool,
+        /// Resolved Blims state root.
+        state_root: string,
+        /// Resolved Blims `SQLite` database path.
+        database_path: string,
+        /// Persisted lifecycle status for daemon/frontends.
+        lifecycle_status: string,
+        /// Local daemon namespace id for this repo/state root/build.
+        daemon_namespace: string,
+        /// Local daemon metadata path.
+        daemon_metadata_path: string,
+        /// Protocol/build compatibility string.
+        compatibility: string,
+    }
+
+    /// Current Blims company lifecycle state.
+    enum company-lifecycle-state {
+        /// No repo-local Blims company has been created yet.
+        not_started,
+        /// Repo-local Blims company state exists and background work can run.
+        created,
+        /// Company work is temporarily paused.
+        paused,
+        /// Company was cleanly shut down and can be resumed from state.
+        shutdown,
+    }
+
+    /// Request carrying the workspace root for repo-local Blims state.
+    record workspace-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Optional expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+        /// Optional correlation id for event-sourced commands.
+        correlation_id: string?,
+        /// Optional causation id for event-sourced commands.
+        causation_id: string?,
+    }
+
+    /// `company.status`.
+    command company-status(request: workspace-request) -> company-status;
+    /// `company.create`.
+    command company-create(request: workspace-request) -> company-status;
+    /// `company.load`.
+    command company-load(request: workspace-request) -> company-status;
+    /// `company.pause`.
+    command company-pause(request: workspace-request, context: command-context?) -> company-status;
+    /// `company.resume`.
+    command company-resume(request: workspace-request, context: command-context?) -> company-status;
+    /// `company.shutdown`.
+    command company-shutdown(request: workspace-request, context: command-context?) -> company-status;
+    /// `agent.list`.
+    command agent-list(request: workspace-request) -> list<agent-snapshot>;
+    /// `agent.inspect`.
+    command agent-inspect(request: agent-request) -> agent-snapshot;
+    /// `agent.get_permission`.
+    command agent-get-permission(request: agent-request) -> agent-permission-record;
+    /// `agent.set_permission`.
+    command agent-set-permission(request: agent-permission-update-request, context: command-context?) -> agent-permission-record;
+    /// `agent.request_permission`.
+    command agent-request-permission(request: permission-escalation-request, context: command-context?) -> permission-escalation-record;
+    /// `agent.record_conversation`.
+    command agent-record-conversation(request: conversation-record-request, context: command-context?) -> conversation-record;
+    /// `agent.hire`.
+    command agent-hire(request: agent-hire-request, context: command-context?) -> agent-snapshot;
+    /// `agent.suspend`.
+    command agent-suspend(request: agent-request, context: command-context?) -> agent-snapshot;
+    /// `agent.fire`.
+    command agent-fire(request: agent-request, context: command-context?) -> agent-snapshot;
+    /// `agent.move`.
+    command agent-move(request: agent-move-request, context: command-context?) -> agent-snapshot;
+    /// `agent.update_contract`.
+    command agent-update-contract(request: agent-contract-update-request, context: command-context?) -> agent-contract-update-request;
+    /// `agent.talk_prompt`.
+    command agent-talk-prompt(request: agent-talk-prompt-request) -> agent-talk-prompt;
+    /// `initiative.create`.
+    command initiative-create(request: initiative-create-request, context: command-context?) -> initiative-summary;
+    /// `initiative.list`.
+    command initiative-list(request: workspace-request) -> list<initiative-summary>;
+    /// `initiative.inspect`.
+    command initiative-inspect(request: initiative-inspect-request) -> initiative-summary;
+    /// `initiative.set_guidance`.
+    command initiative-set-guidance(request: initiative-guidance-request, context: command-context?) -> guidance-summary;
+    /// `initiative.pause`.
+    command initiative-pause(request: initiative-inspect-request, context: command-context?) -> initiative-summary;
+    /// `initiative.resume`.
+    command initiative-resume(request: initiative-inspect-request, context: command-context?) -> initiative-summary;
+    /// `initiative.plan_prompt`.
+    command initiative-plan-prompt(request: initiative-plan-prompt-request) -> initiative-planning-prompt;
+    /// `initiative.import_plan`.
+    command initiative-import-plan(request: initiative-import-plan-request, context: command-context?) -> ai-initiative-plan;
+    /// `guidance.set`.
+    command guidance-set(request: guidance-set-request, context: command-context?) -> guidance-summary;
+    /// `guidance.list`.
+    command guidance-list(request: workspace-request) -> list<guidance-summary>;
+    /// `task.list`.
+    command task-list(request: workspace-request) -> list<task-summary>;
+    /// `task.inspect`.
+    command task-inspect(request: task-inspect-request) -> task-summary;
+    /// `task.work_prompt`.
+    command task-work-prompt(request: task-inspect-request) -> task-work-prompt;
+    /// `task.record_outcome`.
+    command task-record-outcome(request: task-outcome-request, context: command-context?) -> agent-stats-record;
+}

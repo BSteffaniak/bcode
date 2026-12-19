@@ -22,7 +22,9 @@ bcode_plugin_sdk = { workspace = true, features = ["tui"] }
 bcode_session_models = { workspace = true }
 bcode_worktree_models = { workspace = true }
 bmux_codec = { workspace = true }
+bmux_ipc = { workspace = true }
 bmux_keyboard = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
 bmux_terminal = { workspace = true }
 bmux_tui = { workspace = true, features = ["terminal-io"] }
 bmux_tui_components = { workspace = true, features = [
@@ -39,6 +41,9 @@ switchy_database_connection = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 
+[build-dependencies]
+bcode_bpdl_build = { workspace = true }
+
 [dev-dependencies]
 
 [features]
@@ -48,3 +53,9 @@ default          = []
 dynamic-backend  = []
 dynamic-frontend = []
 fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc` and `bmux_plugin_sdk`;
+# machete cannot trace OUT_DIR.
+# `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
+ignored = ["bcode_bpdl_build", "bmux_ipc", "bmux_plugin_sdk"]

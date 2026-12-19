@@ -1812,6 +1812,7 @@ dependencies = [
 name = "bcode_blims_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_client",
  "bcode_command",
  "bcode_config",
@@ -1820,7 +1821,9 @@ dependencies = [
  "bcode_session_models",
  "bcode_worktree_models",
  "bmux_codec",
+ "bmux_ipc",
  "bmux_keyboard",
+ "bmux_plugin_sdk",
  "bmux_terminal",
  "bmux_tui",
  "bmux_tui_components",

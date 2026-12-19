@@ -8,6 +8,21 @@ pub mod memory;
 
 pub mod cli;
 
+/// The Blims contract generated from `bpdl/blims.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/blims.rs"));
+}
+
+pub mod wire;
+
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
