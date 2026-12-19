@@ -88,14 +88,14 @@ fn sources_are_named_by_template_package_or_root_tier() {
 }
 
 #[test]
-fn snapshots_serialize_as_the_core_catalog_plus_roots() {
+fn snapshots_carry_the_core_catalog_beside_its_roots() {
     let snapshot = CatalogSnapshot::new(Catalog {
         entries: vec![entry(0)],
         ..Catalog::default()
     });
     let value = serde_json::to_value(&snapshot).unwrap();
-    assert_eq!(value["entries"][0]["readiness"], "ready");
-    assert!(value.get("roots").is_none());
+    assert_eq!(value["catalog"]["entries"][0]["readiness"], "ready");
+    assert_eq!(value["roots"], json!([]));
     assert_eq!(
         serde_json::from_value::<CatalogSnapshot>(value).unwrap(),
         snapshot
@@ -147,13 +147,6 @@ fn run_summaries_and_task_details_from_before_blocked_steps_still_decode() {
     }))
     .expect("an older summary decodes");
     assert_eq!(summary.blocked_on_person, 0);
-    assert!(
-        serde_json::to_value(&summary)
-            .unwrap()
-            .get("blocked_on_person")
-            .is_none(),
-        "nothing blocked writes what older readers wrote"
-    );
     let detail: crate::TaskDetail = serde_json::from_value(json!({
         "record": {
             "run_id": "run-1",

@@ -764,7 +764,7 @@ mod tests {
         .await
         .expect("started");
         let request = started(workflows.application());
-        assert!(request.get("pre_approved_tools").is_none(), "{request}");
+        assert_eq!(request["pre_approved_tools"], json!([]), "{request}");
         assert!(reply.text.contains("shell.run (asks"), "{}", reply.text);
         assert!(
             reply.text.contains("--pre-approve-listed"),

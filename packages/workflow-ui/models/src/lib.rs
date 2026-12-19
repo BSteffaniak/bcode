@@ -6,7 +6,9 @@
 //!
 //! A host (the `/workflows` plugin surface, the in-process `bcode workflows` command or the
 //! standalone `bcode-workflows` binary) produces these from the engine and the definition
-//! catalog; the UI and the command line only read them. They are plain serde data:
+//! catalog; the UI and the command line only read them. The data the workflow service carries
+//! is declared in `bpdl/workflow-ui.bpdl` (the `workflow-ui-model` interface) and generated
+//! into [`bpdl`]; this crate adds accessors and helpers:
 //!
 //! * the catalog feed ([`CatalogSnapshot`]), wrapping the core
 //!   [`Catalog`](workflow::Catalog) with the roots it was discovered from;
