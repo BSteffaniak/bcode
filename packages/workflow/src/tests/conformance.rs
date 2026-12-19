@@ -425,8 +425,24 @@ async fn leases_fence_acquire_expire_and_release(backend: Backend) {
         LeaseOutcome::Held(lease("c", 4)),
         "a restarted owner fences its old self"
     );
+    assert_lease_epochs(
+        storage,
+        &run.id,
+        &[
+            ("acquired", 1),
+            ("acquired", 2),
+            ("released", 2),
+            ("acquired", 3),
+            ("acquired", 4),
+        ],
+    )
+    .await;
+}
+
+/// Asserts the lease acquisitions and releases a run's commit history records, in order.
+async fn assert_lease_epochs(storage: &dyn Storage, run: &RunId, expected: &[(&str, u64)]) {
     let kinds: Vec<_> = storage
-        .commits(&run.id, 0, 100)
+        .commits(run, 0, 100)
         .await
         .expect("commits")
         .into_iter()
@@ -437,16 +453,7 @@ async fn leases_fence_acquire_expire_and_release(backend: Backend) {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        kinds,
-        [
-            ("acquired", 1),
-            ("acquired", 2),
-            ("released", 2),
-            ("acquired", 3),
-            ("acquired", 4)
-        ]
-    );
+    assert_eq!(kinds, expected);
 }
 
 async fn deliveries_reach_other_runs_atomically(backend: Backend) {
