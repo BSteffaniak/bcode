@@ -3,8 +3,9 @@ use bcode::{
     StopReason, TextStreamItem, generate_text_builder, stream_text_builder,
 };
 use bcode_model::{
-    ModelTurnRequest, ProviderError, ProviderErrorCategory, ProviderErrorSource,
-    ProviderRequestProjection, ProviderRetryHint, ProviderTurnEvent, TokenUsage,
+    ExactRequestInputTokens, ModelTurnRequest, ProviderError, ProviderErrorCategory,
+    ProviderErrorSource, ProviderRequestProjection, ProviderRetryHint, ProviderTurnEvent,
+    TokenUsage,
 };
 use std::collections::VecDeque;
 
@@ -118,7 +119,9 @@ fn success_events() -> Vec<ProviderTurnEvent> {
             text: "reason".to_string(),
         },
         ProviderTurnEvent::Usage { usage: usage() },
-        ProviderTurnEvent::ExactRequestInputTokens { tokens: 10 },
+        ProviderTurnEvent::ExactRequestInputTokens {
+            tokens: ExactRequestInputTokens::new(10),
+        },
         ProviderTurnEvent::RequestProjection {
             projection: ProviderRequestProjection {
                 context_representation: None,
@@ -158,7 +161,7 @@ fn assert_success_metadata(events: &[AgentEvent]) {
             .any(|event| matches!(event, AgentEvent::Usage(value) if value == &usage()))
     );
     assert!(events.iter().any(
-        |event| matches!(event, AgentEvent::ExactRequestInputTokens(tokens) if *tokens == 10)
+        |event| matches!(event, AgentEvent::ExactRequestInputTokens(tokens) if tokens.get() == 10)
     ));
     assert!(events.iter().any(|event| matches!(
         event,

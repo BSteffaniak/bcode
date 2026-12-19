@@ -35962,7 +35962,7 @@ async fn append_model_turn_finished_event(
 async fn append_exact_request_context_observation(
     state: &ServerState,
     session_id: SessionId,
-    tokens: u64,
+    tokens: bcode_model::ExactRequestInputTokens,
     attempt: Option<&ModelRequestAttempt>,
     provider_turn_id: &str,
 ) {
@@ -35970,7 +35970,7 @@ async fn append_exact_request_context_observation(
         tracing::warn!(
             %session_id,
             provider_turn_id,
-            exact_request_input_tokens = tokens,
+            exact_request_input_tokens = tokens.get(),
             "provider usage was not associated with the active request"
         );
         return;
@@ -35990,7 +35990,7 @@ async fn append_exact_request_context_observation(
             context_epoch: attempt.identity.context_epoch,
         },
         context_through_sequence: attempt.context_through_sequence,
-        context_tokens: bcode_session_models::RequestContextTokenCount::ProviderExact(tokens),
+        context_tokens: bcode_session_models::RequestContextTokenCount::ProviderExact(tokens.get()),
         local_estimate: bcode_session_models::LocalContextEstimate {
             tokens: attempt.local_estimate.tokens,
             algorithm_version: LOCAL_CONTEXT_ESTIMATOR_VERSION,
@@ -45544,7 +45544,7 @@ library = "test"
         append_exact_request_context_observation(
             &state,
             session_id,
-            84,
+            bcode_model::ExactRequestInputTokens::new(84),
             Some(&attempt),
             "provider-turn",
         )

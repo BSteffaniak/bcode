@@ -5586,7 +5586,7 @@ fn process_responses_stream_line(
         processor
             .sink
             .push(ProviderTurnEvent::ExactRequestInputTokens {
-                tokens: u64::from(tokens),
+                tokens: bcode_model::ExactRequestInputTokens::new(u64::from(tokens)),
             });
     }
     match event_type {
@@ -5964,7 +5964,7 @@ fn process_stream_line(
         && let Some(tokens) = usage.input_tokens
     {
         turn.push(ProviderTurnEvent::ExactRequestInputTokens {
-            tokens: u64::from(tokens),
+            tokens: bcode_model::ExactRequestInputTokens::new(u64::from(tokens)),
         });
     }
     for choice in chunk.choices {
@@ -16727,7 +16727,7 @@ mod tests {
 
         assert!(turn.drain().iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 20
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 20
         )));
     }
 

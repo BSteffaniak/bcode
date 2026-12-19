@@ -1480,7 +1480,7 @@ fn process_mantle_openai_line<'a>(
         && let Some(tokens) = usage.input_tokens
     {
         sink.push(ProviderTurnEvent::ExactRequestInputTokens {
-            tokens: u64::from(tokens),
+            tokens: bcode_model::ExactRequestInputTokens::new(u64::from(tokens)),
         });
     }
     let event = match responses::classify_responses_stream_line(line)? {
@@ -2735,7 +2735,9 @@ impl AnthropicMessagesAccumulator {
             .ok()
             .and_then(|usage| usage.pricing_context.request_input_tokens)
         {
-            turn.push(ProviderTurnEvent::ExactRequestInputTokens { tokens });
+            turn.push(ProviderTurnEvent::ExactRequestInputTokens {
+                tokens: bcode_model::ExactRequestInputTokens::new(tokens),
+            });
             self.exact_input_emitted = true;
         }
     }
@@ -2942,7 +2944,9 @@ impl StreamAccumulator {
                         .and_then(|usage| usage.input_tokens);
                     if let Some(input_tokens) = input_tokens {
                         turn.push(ProviderTurnEvent::ExactRequestInputTokens {
-                            tokens: u64::from(input_tokens),
+                            tokens: bcode_model::ExactRequestInputTokens::new(u64::from(
+                                input_tokens,
+                            )),
                         });
                     }
                 }
@@ -8759,7 +8763,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 11
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 11
         )));
     }
 
@@ -8788,7 +8792,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 492
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 492
         )));
     }
 
@@ -9427,7 +9431,7 @@ mod tests {
             |event| matches!(event, ProviderTurnEvent::TextDelta { text } if text == "hello")
         ));
         assert!(events.iter().any(|event| matches!(event, ProviderTurnEvent::ToolCallFinished { call } if call.name == "shell.run" && call.arguments["command"] == "pwd")));
-        assert!(events.iter().any(|event| matches!(event, ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 12)));
+        assert!(events.iter().any(|event| matches!(event, ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 12)));
     }
 
     #[test]
@@ -9496,7 +9500,7 @@ mod tests {
         // 12 + 400 + 80.
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 492
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 492
         )));
         // Normalized input is the complete request total; cache read/write are mutually exclusive
         // subsets, so shared accounting derives 12 ordinary input tokens.
@@ -9735,7 +9739,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 47
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 47
         )));
     }
 
@@ -10071,7 +10075,7 @@ mod tests {
         );
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 31
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 31
         )));
     }
 
@@ -10115,7 +10119,7 @@ mod tests {
         // Bedrock reports non-cached input in `inputTokens`, so complete context is 12 + 400 + 80.
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 492
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 492
         )));
         // Normalized usage exposes complete model-visible input while pricing details preserve
         // Bedrock's native disjoint ordinary/cache buckets.

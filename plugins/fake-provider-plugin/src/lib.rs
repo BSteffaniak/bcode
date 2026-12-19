@@ -2261,7 +2261,7 @@ fn finish_fake_turn(turn: &FakeTurn, text: String, request_input_tokens: u64) {
         },
     });
     turn.push(ProviderTurnEvent::ExactRequestInputTokens {
-        tokens: request_input_tokens,
+        tokens: bcode_model::ExactRequestInputTokens::new(request_input_tokens),
     });
     turn.push(ProviderTurnEvent::TurnFinished {
         stop_reason: StopReason::EndTurn,

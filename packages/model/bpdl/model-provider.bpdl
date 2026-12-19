@@ -1671,6 +1671,9 @@ interface model-provider {
         @default provider_message_contains: string?,
     }
 
+    /// Provider-confirmed complete input-context token count for one request.
+    newtype exact-request-input-tokens = u64;
+
     /// Normalized provider stream event.
     @strict
     @tag("type")
@@ -1721,7 +1724,7 @@ interface model-provider {
         /// Provider-confirmed complete input context for this exact request.
         exact_request_input_tokens {
             /// Provider-confirmed token count of the complete request input.
-            tokens: u64,
+            tokens: exact-request-input-tokens,
         },
         /// Provider reported actual request projection/sending metadata.
         request_projection {

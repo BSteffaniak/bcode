@@ -7137,9 +7137,9 @@ impl FrontendEvent {
             AgentEvent::ToolCallFinished(call) => Some(Self::ToolCallFinished(call.clone())),
             AgentEvent::ToolResult(result) => Some(Self::ToolResult(result.clone())),
             AgentEvent::Usage(usage) => Some(Self::Usage(usage.clone())),
-            AgentEvent::ExactRequestInputTokens(tokens) => {
-                Some(Self::ExactRequestInputTokens { tokens: *tokens })
-            }
+            AgentEvent::ExactRequestInputTokens(tokens) => Some(Self::ExactRequestInputTokens {
+                tokens: tokens.get(),
+            }),
             AgentEvent::ContextCompacted => Some(Self::ContextCompacted),
             AgentEvent::RetryScheduled {
                 message,

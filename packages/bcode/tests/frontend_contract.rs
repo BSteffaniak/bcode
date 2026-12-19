@@ -199,7 +199,7 @@ fn snapshot_materializes_complete_neutral_turn_and_round_trips() {
         AgentEvent::ToolCallFinished(call.clone()),
         AgentEvent::ToolResult(result.clone()),
         AgentEvent::Usage(usage.clone()),
-        AgentEvent::ExactRequestInputTokens(11),
+        AgentEvent::ExactRequestInputTokens(bcode_model::ExactRequestInputTokens::new(11)),
         AgentEvent::Warning("warning".to_string()),
         AgentEvent::Finished {
             stop_reason: StopReason::EndTurn,

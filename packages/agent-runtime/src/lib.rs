@@ -445,7 +445,7 @@ pub enum AgentRuntimeEvent {
     /// Token usage snapshot.
     Usage(TokenUsage),
     /// Provider confirmed complete request-input context usage.
-    ExactRequestInputTokens(u64),
+    ExactRequestInputTokens(bcode_model::ExactRequestInputTokens),
     /// Provider reported actual request projection metadata.
     RequestProjection(ProviderRequestProjection),
     /// Provider compacted the active context while serving the turn.
