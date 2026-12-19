@@ -448,8 +448,8 @@ impl Cli {
         // retained mutation identity, not a command-name-generated request ID.
         let mutation_pointer = match kind["operation"].as_str().unwrap() {
             "open" => Some("/request/open_id"),
-            "submit" => Some("/request/submission/submission_id"),
-            "respond" => Some("/request/response/response_id"),
+            "submit" => Some("/submission/submission_id"),
+            "respond" => Some("/response/response_id"),
             "interrupt" | "close" | "configure" => Some("/request/mutation_id"),
             _ => None,
         };
@@ -584,10 +584,10 @@ impl Cli {
     }
 
     fn send(&self, target: &Value, text: &str) -> Reply {
-        self.call("send", json!({"operation":"submit","request":{"target":target,
+        self.call("send", json!({"operation":"submit","target":target,
             "submission":{"submission_id":"retained-submit","attempt_id":ATTEMPT,
                 "session_id":target["session"]["session_id"],"generation":target["session"]["generation"],
-                "text":text,"placement":{"kind":"next_turn"}}}}),
+                "text":text,"placement":{"kind":"next_turn"}}}),
             target["session"]["session_id"].as_str().unwrap(), None)
     }
 
@@ -598,10 +598,10 @@ impl Cli {
         submission_id: &str,
         attempt_id: &str,
     ) -> Reply {
-        self.call("send", json!({"operation":"submit","request":{"target":target,
+        self.call("send", json!({"operation":"submit","target":target,
             "submission":{"submission_id":submission_id,"attempt_id":attempt_id,
                 "session_id":target["session"]["session_id"],"generation":target["session"]["generation"],
-                "text":text,"placement":{"kind":"next_turn"}}}}),
+                "text":text,"placement":{"kind":"next_turn"}}}),
             target["session"]["session_id"].as_str().unwrap(), None)
     }
 
@@ -725,10 +725,10 @@ impl Cli {
     fn answer(&self, target: &Value, question: &Value, generation: u64) -> Reply {
         self.call(
             "respond",
-            json!({"operation":"respond","request":{"target":target,
+            json!({"operation":"respond","target":target,
             "response":{"response_id":"retained-answer","request_id":question["request_id"],
             "session_id":target["session"]["session_id"],"generation":generation,
-            "value":{"kind":"answer","choice_id":"0","text":""}}}}),
+            "value":{"kind":"answer","choice_id":"0","text":""}}}),
             target["session"]["session_id"].as_str().unwrap(),
             None,
         )
@@ -1390,7 +1390,7 @@ fn mid_session_model_and_permission_mode_changes_are_acknowledged() {
     assert!(model.ok, "model switch failed: {}", model.output);
     assert_eq!(
         model.value["kind"],
-        json!({"kind":"acknowledged","response":{"mutation_id":"configure-model-1"}}),
+        json!({"kind":"acknowledged","mutation_id":"configure-model-1"}),
         "{}",
         model.value
     );
@@ -1403,7 +1403,7 @@ fn mid_session_model_and_permission_mode_changes_are_acknowledged() {
     assert!(mode.ok, "permission mode change failed: {}", mode.output);
     assert_eq!(
         mode.value["kind"],
-        json!({"kind":"acknowledged","response":{"mutation_id":"configure-mode-1"}}),
+        json!({"kind":"acknowledged","mutation_id":"configure-mode-1"}),
         "{}",
         mode.value
     );
@@ -1491,6 +1491,7 @@ fn held_observation_returns_live_stream_before_durable_rich_turn() {
     // Durable observations then finalize reasoning, the native tool, its result and usage.
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut kinds = std::collections::BTreeSet::new();
+    let mut tool_input_shown = false;
     let mut terminal = false;
     while !terminal {
         let page = cli.observe(&target, after.as_deref());
@@ -1500,13 +1501,19 @@ fn held_observation_returns_live_stream_before_durable_rich_turn() {
                 target = json!({"state":"confirmed","session":kind["binding"]});
             }
             kinds.insert(kind["kind"].as_str().unwrap_or_default().to_owned());
+            // The tool appears as running when its block starts streaming, before its input
+            // is complete; the complete assistant frame updates it in place with the input.
             if kind["kind"] == "tool" {
-                assert!(
-                    kind["input_json"]
-                        .as_str()
-                        .is_some_and(|input| input.contains("/fixture/notes.txt")),
-                    "native tool input is retained for display: {kind}"
-                );
+                match kind["input_json"].as_str() {
+                    Some(input) => {
+                        assert!(
+                            input.contains("/fixture/notes.txt"),
+                            "native tool input is retained for display: {kind}"
+                        );
+                        tool_input_shown = true;
+                    }
+                    None => assert_eq!(kind["status"], "running", "{kind}"),
+                }
             }
             if kind["kind"] == "usage" {
                 assert_eq!(kind["input_tokens"], 12);
@@ -1522,6 +1529,10 @@ fn held_observation_returns_live_stream_before_durable_rich_turn() {
             "rich turn must reach a terminal observation; kinds={kinds:?}"
         );
     }
+    assert!(
+        tool_input_shown,
+        "native tool input is retained for display"
+    );
     for expected in ["reasoning", "tool", "tool_result", "usage", "text"] {
         assert!(
             kinds.contains(expected),
@@ -1686,10 +1697,10 @@ fn process_loss_before_native_confirmation_does_not_promote_or_recreate_prepared
     // transport. The request remains tied to the exact original live owner.
     let fresh = cli.call(
         "send",
-        json!({"operation":"submit","request":{
+        json!({"operation":"submit",
         "target":prepared,"submission":{"submission_id":"not-replay-authority",
         "attempt_id":"new-attempt","session_id":SESSION,"generation":1,
-        "text":"fixture-only","placement":{"kind":"next_turn"}}}}),
+        "text":"fixture-only","placement":{"kind":"next_turn"}}}),
         SESSION,
         None,
     );
@@ -1757,7 +1768,7 @@ fn daemon_auth_status_is_sanitized_and_missing_native_admission_blocks_shared_be
             "native status inspection failed; value={} output={}",
             ready.value, ready.output
         );
-        assert_eq!(ready.value["readiness"], "ready");
+        assert_eq!(ready.value["readiness"]["state"], "ready");
         assert_eq!(ready.value["custody"], "native_managed");
         assert_eq!(ready.value["namespace"]["plugin_id"], "bcode.claude-code");
         assert_eq!(
@@ -1777,7 +1788,10 @@ fn daemon_auth_status_is_sanitized_and_missing_native_admission_blocks_shared_be
             "expired status inspection failed: {}",
             expired.output
         );
-        assert_eq!(expired.value["readiness"], "login_required");
+        // A connected native process for the instance answers readiness itself, without a
+        // fresh native `auth status` probe (c17994233); the expired login is observed once no
+        // native process is live, after the restart below.
+        assert_eq!(expired.value["readiness"]["state"], "ready");
         let begin = cli.auth("begin", session_id, false);
         assert!(
             !begin.ok,
@@ -1808,7 +1822,7 @@ fn daemon_auth_status_is_sanitized_and_missing_native_admission_blocks_shared_be
     cli.stop();
     let restarted = cli.auth("status", SESSION, false);
     assert!(restarted.ok, "restart status failed: {}", restarted.output);
-    assert_eq!(restarted.value["readiness"], "login_required");
+    assert_eq!(restarted.value["readiness"]["state"], "login_required");
     assert!(!cli.auth("begin", SESSION, false).ok);
     assert!(!cli.native.join("unexpected-auth-login").exists());
 }
@@ -1843,9 +1857,11 @@ fn client_terminal_handoff_is_offline_one_shot_and_history_clean() {
     assert!(before.ok);
     let before_child = cli.run(&cli.config, &["harness", "history", CHILD, "--limit", "16"]);
     assert!(before_child.ok);
+    // The connected native processes answer readiness themselves, without a fresh native
+    // `auth status` probe (c17994233), so the expiry shows only once none is live (below).
     let status = cli.auth("status", SESSION, false);
     assert!(status.ok);
-    assert_eq!(status.value["readiness"], "login_required");
+    assert_eq!(status.value["readiness"]["state"], "ready");
     let request = cli.root.path().join("terminal-request.json");
     std::fs::write(
         &request,
@@ -1884,7 +1900,7 @@ fn client_terminal_handoff_is_offline_one_shot_and_history_clean() {
     );
     let ready = cli.auth("status", SESSION, false);
     assert!(ready.ok);
-    assert_eq!(ready.value["readiness"], "ready");
+    assert_eq!(ready.value["readiness"]["state"], "ready");
     // Separate process isolates config/state globals and verifies the actual
     // Cargo-built daemon target rather than claiming this test binary's identity.
     std::fs::write(cli.native.join("auth-login-required"), "offline-expired").unwrap();
@@ -1893,7 +1909,7 @@ fn client_terminal_handoff_is_offline_one_shot_and_history_clean() {
     cli.stop();
     let expired = cli.auth("status", SESSION, false);
     assert!(expired.ok);
-    assert_eq!(expired.value["readiness"], "login_required");
+    assert_eq!(expired.value["readiness"]["state"], "login_required");
     // Readonly inspection above does not reacquire the old daemon's prepared
     // transport. Create distinct current-daemon sessions, never replay old opens.
     std::fs::remove_file(cli.native.join("auth-login-required")).unwrap();
@@ -2492,7 +2508,7 @@ async fn finish_terminal_fixture_claim(
         .await
         .unwrap();
     assert_eq!(
-        inspected["readiness"],
+        inspected["readiness"]["state"],
         if ready { "ready" } else { "login_required" }
     );
     assert_eq!(
@@ -2510,7 +2526,7 @@ async fn finish_terminal_fixture_claim(
         let settled = terminal_auth_call(owner, Op::AuthContinue, selection)
             .await
             .unwrap();
-        assert_eq!(settled["readiness"], "ready");
+        assert_eq!(settled["readiness"]["state"], "ready");
         assert_eq!(settled["phase"], "settled");
     }
     terminal_probe_stage("completion:acknowledge");
@@ -2752,12 +2768,12 @@ impl Cli {
                         let response_id = format!("approve-{submission_id}");
                         let approval = self.call(
                             "respond",
-                            json!({"operation":"respond","request":{"target":target,
+                            json!({"operation":"respond","target":target,
                             "response":{"response_id":response_id,
                                 "request_id":interaction["request_id"],
                                 "session_id":interaction["session_id"],
                                 "generation":interaction["generation"],
-                                "value":{"kind":"approval","approved":true}}}}),
+                                "value":{"kind":"approval","approved":true}}}),
                             target["session"]["session_id"].as_str().unwrap(),
                             None,
                         );
@@ -2976,7 +2992,7 @@ fn native_claude_conversation_streams_approves_configures_and_resumes_after_rest
         let reply = cli.configure(&target, mutation, &setting);
         assert_eq!(
             reply.value["kind"],
-            json!({"kind":"acknowledged","response":{"mutation_id":mutation}}),
+            json!({"kind":"acknowledged","mutation_id":mutation}),
             "value={} output={}",
             reply.value,
             reply.output

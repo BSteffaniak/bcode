@@ -216,10 +216,10 @@ fn observe_turn(cli: &LiveCli, target: &mut Value, after: &mut Option<String>, s
     let submission = format!("live-submission-{serial}");
     let attempt = format!("00000000-0000-4000-8000-{serial:012}");
     let expected = format!("BCODE_HOST_LIVE_OK_{serial}");
-    let receipt = cli.call("send", &submission, &json!({"operation":"submit","request":{
+    let receipt = cli.call("send", &submission, &json!({"operation":"submit",
         "target":target,"submission":{"submission_id":submission,"attempt_id":attempt,
         "session_id":SESSION,"generation":1,"text":format!("Reply with exactly {expected}. Do not use tools."),
-        "placement":{"kind":"next_turn"}}}}));
+        "placement":{"kind":"next_turn"}}}));
     assert_eq!(receipt["submission_id"], submission);
     let deadline = Instant::now() + Duration::from_secs(180);
     let (mut text, mut result, mut terminal) = (false, false, false);
@@ -370,10 +370,10 @@ fn submit(cli: &LiveCli, target: &Value, generation: u64, serial: u8, text: &str
     let receipt = cli.call(
         "send",
         &submission,
-        &json!({"operation":"submit","request":{
+        &json!({"operation":"submit",
         "target":target,"submission":{"submission_id":submission,"attempt_id":attempt,
         "session_id":SESSION,"generation":generation,"text":text,
-        "placement":{"kind":"next_turn"}}}}),
+        "placement":{"kind":"next_turn"}}}),
     );
     assert_eq!(receipt["submission_id"], submission);
 }
@@ -417,12 +417,12 @@ fn drive_approving(
                     cli.call(
                         "respond",
                         &response_id,
-                        &json!({"operation":"respond","request":{"target":target,
+                        &json!({"operation":"respond","target":target,
                         "response":{"response_id":response_id,
                             "request_id":interaction["request_id"],
                             "session_id":interaction["session_id"],
                             "generation":interaction["generation"],
-                            "value":{"kind":"approval","approved":true}}}}),
+                            "value":{"kind":"approval","approved":true}}}),
                     );
                 }
                 _ => {}

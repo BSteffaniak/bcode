@@ -195,7 +195,7 @@ def main():
             fail("dedicated_output_missing")
         diagnostic("snapshot_decode")
         value = snapshot(first[2])
-        if value["phase"] != "settled" or value["readiness"] != "ready":
+        if value["phase"] != "settled" or value["readiness"] != {"state": "ready"}:
             fail("reinspection_not_settled_ready")
         if not (root / "terminal-login.finished").exists():
             fail("native_finish_marker_missing")
