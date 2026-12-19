@@ -4545,10 +4545,15 @@ mod tests {
             artifact_updates,
             [] as [(u64, u64, bool, std::string::String); 0]
         );
+        // A semantic-only refresh re-attaches the current checkpoint unchanged, so an update
+        // either repeats the previous checkpoint exactly or advances its revision without
+        // shrinking the committed prefix. The host ignores the repeated checkpoint.
         assert!(
-            artifact_updates
-                .windows(2)
-                .all(|window| { window[1].0 >= window[0].0 && window[1].1 > window[0].1 })
+            artifact_updates.windows(2).all(|window| {
+                window[1] == window[0]
+                    || (!window[0].2 && window[1].0 >= window[0].0 && window[1].1 > window[0].1)
+            }),
+            "artifact checkpoints must repeat or advance: {artifact_updates:?}"
         );
         assert!(artifact_updates.last().expect("final update").2);
         assert_eq!(
