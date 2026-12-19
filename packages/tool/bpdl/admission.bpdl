@@ -1,0 +1,35 @@
+/// Admission a running tool invocation asks its host for before it acts on
+/// the world. The host grants admission only: it never executes a process,
+/// opens a connection or accepts shell text on the invocation's behalf. Each
+/// call travels over the invocation's service bridge, which binds the
+/// caller; the request carries only the normalized facts to authorize.
+plugin bcode.tool_admission version 1;
+
+capability PROCESS_ADMISSION = bcode.tool_admission.process;
+
+/// Caller-bound per-spawn authorization for normalized literal process facts.
+@capability(PROCESS_ADMISSION)
+@interface-version(1)
+interface process-admission {
+    /// One fully constructed literal process, never shell text. The executable
+    /// is authorized under its own `process.<name>` tool selector; its argv
+    /// never grants resource access.
+    @strict
+    record process-operation {
+        /// Executable name or path.
+        executable: string,
+        /// Literal argument vector.
+        arguments: list<string>,
+        /// Working directory, when the process sets one.
+        working_directory: string?,
+        /// Paths the process reads.
+        read_paths: list<string>,
+        /// Paths the process writes.
+        write_paths: list<string>,
+        /// URLs the process fetches.
+        network_urls: list<string>,
+    }
+
+    /// Authorize one fully constructed process before it is spawned.
+    command authorize(operation: process-operation) -> unit;
+}

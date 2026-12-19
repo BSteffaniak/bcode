@@ -32352,7 +32352,8 @@ async fn resolve_server_plugin_bridge_request(
             ServiceBridgeResponse::Service(resolution)
         }
         ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id == bcode_tool::PROCESS_ADMISSION_INTERFACE_ID
+            if request.interface_id
+                == bcode_tool::admission::process_admission::INTERFACE_ID_STR
                 || request.interface_id == bcode_tool::WEB_ADMISSION_INTERFACE_ID =>
         {
             let resolution =
@@ -32429,16 +32430,35 @@ impl Drop for ProcessAgentGuard<'_> {
     }
 }
 
+/// The operation one admission request authorizes. The invocation bridge carries JSON, so
+/// a request is its generated request type's JSON, the form the JSON bridge reads.
 fn decode_external_admission(
     request: &ToolInvocationServiceRequest,
 ) -> Result<bcode_agent_profile::ToolPolicyOperation, String> {
     use bcode_agent_profile::ToolPolicyOperation;
+    use bcode_tool::admission::process_admission;
+    if request.interface_id == process_admission::INTERFACE_ID_STR {
+        if request.operation != process_admission::OP_AUTHORIZE.as_str() {
+            return Err("unsupported external admission".into());
+        }
+        let process_admission::client::AuthorizeRequest { operation } =
+            serde_json::from_value(request.payload.clone())
+                .map_err(|_| "invalid operation".to_owned())?;
+        return Ok(ToolPolicyOperation::Process {
+            executable: operation.executable,
+            arguments: operation.arguments,
+            working_directory: operation.working_directory,
+            read_paths: operation.read_paths,
+            write_paths: operation.write_paths,
+            network_urls: operation.network_urls,
+        });
+    }
+    if request.operation != bcode_tool::OP_AUTHORIZE_WEB {
+        return Err("unsupported external admission".into());
+    }
     let operation: ToolPolicyOperation = serde_json::from_value(request.payload.clone())
         .map_err(|_| "invalid operation".to_owned())?;
     match (&operation, request.interface_id.as_str()) {
-        (ToolPolicyOperation::Process { .. }, bcode_tool::PROCESS_ADMISSION_INTERFACE_ID) => {
-            Ok(operation)
-        }
         (ToolPolicyOperation::Web { url: Some(url) }, bcode_tool::WEB_ADMISSION_INTERFACE_ID)
             if url::Url::parse(url).is_ok_and(|url| {
                 url.scheme() == "https"
@@ -32464,7 +32484,6 @@ async fn admit_plugin_process(
     Ok(
         if request.invocation_id != call.id
             || request.route_id.is_some()
-            || request.operation != bcode_tool::OP_AUTHORIZE_PROCESS
             || cancel_state.is_cancelled()
         {
             ToolInvocationServiceResolution::Cancelled
@@ -32509,7 +32528,8 @@ async fn admit_plugin_process(
             };
             let mut prompt = call.clone();
             prompt.name.clone_from(&process_name);
-            prompt.arguments = request.payload;
+            prompt.arguments = serde_json::to_value(&metadata.operation)
+                .map_err(|_| "invalid process operation".to_owned())?;
             let allowed = match decision.decision {
                 AgentDecision::Allow if !must_ask => true,
                 AgentDecision::Deny => false,
@@ -32535,7 +32555,7 @@ async fn admit_plugin_process(
             };
             if allowed && !cancel_state.is_cancelled() {
                 ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::json!({}),
+                    payload: serde_json::Value::Null,
                 }
             } else {
                 ToolInvocationServiceResolution::Failed {
@@ -77365,6 +77385,55 @@ async fn scoped_permission_response(
 #[cfg(test)]
 mod external_admission_contract_tests {
     use super::*;
+    #[test]
+    fn process_admission_accepts_only_its_contract_request() {
+        use bcode_tool::admission::process_admission;
+        let request = |operation: &str, payload| ToolInvocationServiceRequest {
+            invocation_id: "caller".into(),
+            request_id: "one".into(),
+            route_id: None,
+            interface_id: process_admission::INTERFACE_ID_STR.into(),
+            operation: operation.into(),
+            payload,
+        };
+        let payload = serde_json::to_value(process_admission::client::AuthorizeRequest {
+            operation: process_admission::ProcessOperation {
+                executable: "ffprobe".into(),
+                arguments: vec!["-v".into()],
+                working_directory: None,
+                read_paths: vec!["/work/in.mp4".into()],
+                write_paths: Vec::new(),
+                network_urls: Vec::new(),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            decode_external_admission(&request("authorize", payload.clone())).unwrap(),
+            bcode_agent_profile::ToolPolicyOperation::Process {
+                executable: "ffprobe".into(),
+                arguments: vec!["-v".into()],
+                working_directory: None,
+                read_paths: vec!["/work/in.mp4".into()],
+                write_paths: Vec::new(),
+                network_urls: Vec::new(),
+            }
+        );
+        assert!(decode_external_admission(&request("spawn", payload.clone())).is_err());
+        let mut undeclared = payload;
+        undeclared["operation"]["shell"] = serde_json::json!("ffprobe -v | sh");
+        assert!(decode_external_admission(&request("authorize", undeclared)).is_err());
+        assert!(
+            decode_external_admission(&request(
+                "authorize",
+                serde_json::to_value(bcode_agent_profile::ToolPolicyOperation::Web {
+                    url: Some("https://example.com".into())
+                })
+                .unwrap()
+            ))
+            .is_err()
+        );
+    }
+
     #[test]
     fn web_admission_does_not_accept_process_facts_or_unsafe_urls() {
         let request = |payload| ToolInvocationServiceRequest {

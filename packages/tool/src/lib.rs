@@ -19,15 +19,14 @@ pub use bcode_tool_models::{
     ToolPresentationUpdateError, ToolPresentationUpdateScope,
 };
 pub use contracts::{
-    OP_AUTHORIZE_PROCESS, OP_AUTHORIZE_WEB, PROCESS_ADMISSION_INTERFACE_ID, PreparedToolInvocation,
-    TOOL_ARTIFACT_CONTEXT_SCHEMA, TOOL_ARTIFACT_CONTEXT_SCHEMA_VERSION,
-    TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA, TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA_VERSION,
-    TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA, TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA,
-    TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA_VERSION, TOOL_WORKSPACE_CONTEXT_SCHEMA,
-    TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION, ToolArtifactWriteRequest, ToolArtifactWriteResolution,
-    ToolBcodeRuntimeContext, ToolExecutionOptions, ToolInvocationServiceRequest,
-    ToolInvocationServiceResolution, ToolInvocationServiceRoute, ToolSessionRuntimeContext,
-    WEB_ADMISSION_INTERFACE_ID,
+    OP_AUTHORIZE_WEB, PreparedToolInvocation, TOOL_ARTIFACT_CONTEXT_SCHEMA,
+    TOOL_ARTIFACT_CONTEXT_SCHEMA_VERSION, TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA,
+    TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA_VERSION, TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA,
+    TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA, TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA_VERSION,
+    TOOL_WORKSPACE_CONTEXT_SCHEMA, TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION, ToolArtifactWriteRequest,
+    ToolArtifactWriteResolution, ToolBcodeRuntimeContext, ToolExecutionOptions,
+    ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolInvocationServiceRoute,
+    ToolSessionRuntimeContext, WEB_ADMISSION_INTERFACE_ID,
 };
 
 pub use interaction::{
@@ -51,6 +50,20 @@ pub mod bpdl {
 
 /// Interface identity, operations and endpoints of the generated contract.
 pub use bpdl::tool as contract;
+
+/// The admission contracts generated from `bpdl/admission.bpdl`: what a running invocation
+/// asks its host to authorize over its service bridge.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod admission {
+    include!(concat!(env!("OUT_DIR"), "/admission.rs"));
+}
 pub use bpdl::tool::{
     ImageContent, ImageMetadata, ImageRefContent, ToolArtifact, ToolArtifactRef,
     ToolAuthorizationFact, ToolDefinition, ToolDiscoveryPolicy, ToolHostContextEntry,

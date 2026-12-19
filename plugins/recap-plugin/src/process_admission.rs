@@ -3,6 +3,7 @@ use bcode_plugin_sdk::{
     ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse, ToolPolicyOperation,
 };
 use bcode_recap::process::{ProcessAdmission, ProcessError, ProcessRequest};
+use bcode_tool::admission::process_admission;
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use std::{
     path::{Path, PathBuf},
@@ -95,7 +96,7 @@ impl ProcessAdmission for HostProcessAdmission {
             }
             writes.push(text(&directory)?);
         }
-        let operation = ToolPolicyOperation::Process {
+        let operation = process_admission::ProcessOperation {
             executable,
             arguments,
             working_directory: request.cwd.as_deref().map(text).transpose()?,
@@ -113,10 +114,12 @@ impl ProcessAdmission for HostProcessAdmission {
                         self.sequence.fetch_add(1, Ordering::Relaxed)
                     ),
                     route_id: None,
-                    interface_id: bcode_tool::PROCESS_ADMISSION_INTERFACE_ID.into(),
-                    operation: bcode_tool::OP_AUTHORIZE_PROCESS.into(),
-                    payload: serde_json::to_value(operation)
-                        .map_err(|_| ProcessError::AdmissionDenied)?,
+                    interface_id: process_admission::INTERFACE_ID_STR.into(),
+                    operation: process_admission::OP_AUTHORIZE.as_str().into(),
+                    payload: serde_json::to_value(process_admission::client::AuthorizeRequest {
+                        operation,
+                    })
+                    .map_err(|_| ProcessError::AdmissionDenied)?,
                 },
             ))
             .map_err(|_| ProcessError::AdmissionDenied)?;

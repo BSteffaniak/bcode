@@ -141,11 +141,6 @@ pub struct PreparedToolInvocation {
     pub preparation: ToolPreparationResponse,
 }
 
-/// Caller-bound per-spawn authorization for normalized literal process facts.
-/// This service grants admission only; it never executes a process or accepts shell text.
-pub const PROCESS_ADMISSION_INTERFACE_ID: &str = "bcode.process-admission/v1";
-/// Authorize one fully constructed process operation before spawn.
-pub const OP_AUTHORIZE_PROCESS: &str = "authorize";
 /// Normalized per-request web admission; unknown hosts reject without network effects.
 pub const WEB_ADMISSION_INTERFACE_ID: &str = "bcode.web-admission/v1";
 /// Admit one normalized URL before opening a connection.
