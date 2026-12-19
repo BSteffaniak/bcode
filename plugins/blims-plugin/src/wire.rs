@@ -14,6 +14,780 @@ use crate::bpdl::blims as wire;
 
 pub use crate::bpdl::blims::CommandContext;
 
+impl From<CeoInboxItem> for wire::CeoInboxItem {
+    fn from(value: CeoInboxItem) -> Self {
+        Self {
+            id: value.id,
+            kind: value.kind,
+            title: value.title,
+            summary: value.summary,
+            priority: value.priority,
+            actor_id: value.actor_id,
+            action_label: value.action_label,
+            action_command: value.action_command,
+        }
+    }
+}
+
+impl From<wire::CeoInboxItem> for CeoInboxItem {
+    fn from(value: wire::CeoInboxItem) -> Self {
+        Self {
+            id: value.id,
+            kind: value.kind,
+            title: value.title,
+            summary: value.summary,
+            priority: value.priority,
+            actor_id: value.actor_id,
+            action_label: value.action_label,
+            action_command: value.action_command,
+        }
+    }
+}
+
+impl From<CeoInboxRequest> for wire::CeoInboxRequest {
+    fn from(value: CeoInboxRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            limit: value.limit,
+        }
+    }
+}
+
+impl From<wire::CeoInboxRequest> for CeoInboxRequest {
+    fn from(value: wire::CeoInboxRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            limit: value.limit,
+        }
+    }
+}
+
+impl From<ActivityItem> for wire::ActivityItem {
+    fn from(value: ActivityItem) -> Self {
+        Self {
+            id: value.id,
+            event_id: value.event_id,
+            kind: value.kind,
+            title: value.title,
+            body: value.body,
+            actor_id: value.actor_id,
+            room_id: value.room_id,
+            severity: value.severity,
+            action_hint: value.action_hint,
+        }
+    }
+}
+
+impl From<wire::ActivityItem> for ActivityItem {
+    fn from(value: wire::ActivityItem) -> Self {
+        Self {
+            id: value.id,
+            event_id: value.event_id,
+            kind: value.kind,
+            title: value.title,
+            body: value.body,
+            actor_id: value.actor_id,
+            room_id: value.room_id,
+            severity: value.severity,
+            action_hint: value.action_hint,
+        }
+    }
+}
+
+impl From<ActivityListRequest> for wire::ActivityListRequest {
+    fn from(value: ActivityListRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            limit: value.limit,
+        }
+    }
+}
+
+impl From<wire::ActivityListRequest> for ActivityListRequest {
+    fn from(value: wire::ActivityListRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            limit: value.limit,
+        }
+    }
+}
+
+impl From<PreparedAiWorkItem> for wire::PreparedAiWorkItem {
+    fn from(value: PreparedAiWorkItem) -> Self {
+        Self {
+            id: value.id,
+            operation_id: value.operation_id,
+            kind: value.kind,
+            agent_id: value.agent_id,
+            task_id: value.task_id,
+            prompt: value.prompt,
+        }
+    }
+}
+
+impl From<wire::PreparedAiWorkItem> for PreparedAiWorkItem {
+    fn from(value: wire::PreparedAiWorkItem) -> Self {
+        Self {
+            id: value.id,
+            operation_id: value.operation_id,
+            kind: value.kind,
+            agent_id: value.agent_id,
+            task_id: value.task_id,
+            prompt: value.prompt,
+        }
+    }
+}
+
+impl From<AiWorkListRequest> for wire::AiWorkListRequest {
+    fn from(value: AiWorkListRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            limit: value.limit,
+        }
+    }
+}
+
+impl From<wire::AiWorkListRequest> for AiWorkListRequest {
+    fn from(value: wire::AiWorkListRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            limit: value.limit,
+        }
+    }
+}
+
+impl From<DashboardProjection> for wire::DashboardProjection {
+    fn from(value: DashboardProjection) -> Self {
+        Self {
+            initiatives: value.initiatives.into_iter().map(Into::into).collect(),
+            tasks: value.tasks.into_iter().map(Into::into).collect(),
+            proposals: value.proposals.into_iter().map(Into::into).collect(),
+            artifacts: value.artifacts.into_iter().map(Into::into).collect(),
+            guidance: value.guidance.into_iter().map(Into::into).collect(),
+            latest_event_id: value.latest_event_id,
+            refreshed_by_operation_id: value.refreshed_by_operation_id,
+        }
+    }
+}
+
+impl From<wire::DashboardProjection> for DashboardProjection {
+    fn from(value: wire::DashboardProjection) -> Self {
+        Self {
+            initiatives: value.initiatives.into_iter().map(Into::into).collect(),
+            tasks: value.tasks.into_iter().map(Into::into).collect(),
+            proposals: value.proposals.into_iter().map(Into::into).collect(),
+            artifacts: value.artifacts.into_iter().map(Into::into).collect(),
+            guidance: value.guidance.into_iter().map(Into::into).collect(),
+            latest_event_id: value.latest_event_id,
+            refreshed_by_operation_id: value.refreshed_by_operation_id,
+        }
+    }
+}
+
+impl From<GuidanceSummary> for wire::GuidanceSummary {
+    fn from(value: GuidanceSummary) -> Self {
+        Self {
+            id: value.id,
+            guidance: value.guidance,
+            strength: value.strength,
+            active: value.active,
+        }
+    }
+}
+
+impl From<wire::GuidanceSummary> for GuidanceSummary {
+    fn from(value: wire::GuidanceSummary) -> Self {
+        Self {
+            id: value.id,
+            guidance: value.guidance,
+            strength: value.strength,
+            active: value.active,
+        }
+    }
+}
+
+impl From<ArtifactSummary> for wire::ArtifactSummary {
+    fn from(value: ArtifactSummary) -> Self {
+        Self {
+            id: value.id,
+            initiative_id: value.initiative_id,
+            kind: value.kind,
+            title: value.title,
+            status: value.status,
+        }
+    }
+}
+
+impl From<wire::ArtifactSummary> for ArtifactSummary {
+    fn from(value: wire::ArtifactSummary) -> Self {
+        Self {
+            id: value.id,
+            initiative_id: value.initiative_id,
+            kind: value.kind,
+            title: value.title,
+            status: value.status,
+        }
+    }
+}
+
+impl From<WorkProposalSummary> for wire::WorkProposalSummary {
+    fn from(value: WorkProposalSummary) -> Self {
+        Self {
+            id: value.id,
+            task_id: value.task_id,
+            initiative_id: value.initiative_id,
+            agent_id: value.agent_id,
+            session_id: value.session_id,
+            worktree_path: value.worktree_path,
+            branch: value.branch,
+            status: value.status,
+            summary: value.summary,
+            validation_notes: value.validation_notes,
+        }
+    }
+}
+
+impl From<wire::WorkProposalSummary> for WorkProposalSummary {
+    fn from(value: wire::WorkProposalSummary) -> Self {
+        Self {
+            id: value.id,
+            task_id: value.task_id,
+            initiative_id: value.initiative_id,
+            agent_id: value.agent_id,
+            session_id: value.session_id,
+            worktree_path: value.worktree_path,
+            branch: value.branch,
+            status: value.status,
+            summary: value.summary,
+            validation_notes: value.validation_notes,
+        }
+    }
+}
+
+impl From<TaskSummary> for wire::TaskSummary {
+    fn from(value: TaskSummary) -> Self {
+        Self {
+            id: value.id,
+            initiative_id: value.initiative_id,
+            title: value.title,
+            description: value.description,
+            status: value.status,
+            assigned_agent_id: value.assigned_agent_id,
+            rationale: value.rationale,
+            blocker: value.blocker,
+            priority: value.priority,
+        }
+    }
+}
+
+impl From<wire::TaskSummary> for TaskSummary {
+    fn from(value: wire::TaskSummary) -> Self {
+        Self {
+            id: value.id,
+            initiative_id: value.initiative_id,
+            title: value.title,
+            description: value.description,
+            status: value.status,
+            assigned_agent_id: value.assigned_agent_id,
+            rationale: value.rationale,
+            blocker: value.blocker,
+            priority: value.priority,
+        }
+    }
+}
+
+impl From<InitiativeSummary> for wire::InitiativeSummary {
+    fn from(value: InitiativeSummary) -> Self {
+        Self {
+            id: value.id,
+            title: value.title,
+            description: value.description,
+            status: value.status,
+            priority: value.priority,
+        }
+    }
+}
+
+impl From<wire::InitiativeSummary> for InitiativeSummary {
+    fn from(value: wire::InitiativeSummary) -> Self {
+        Self {
+            id: value.id,
+            title: value.title,
+            description: value.description,
+            status: value.status,
+            priority: value.priority,
+        }
+    }
+}
+
+impl From<SchedulerTickReport> for wire::SchedulerTickReport {
+    fn from(value: SchedulerTickReport) -> Self {
+        Self {
+            claimed: value.claimed.into_iter().map(Into::into).collect(),
+            completed: value.completed.into_iter().map(Into::into).collect(),
+            failed: value.failed.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<wire::SchedulerTickReport> for SchedulerTickReport {
+    fn from(value: wire::SchedulerTickReport) -> Self {
+        Self {
+            claimed: value.claimed.into_iter().map(Into::into).collect(),
+            completed: value.completed.into_iter().map(Into::into).collect(),
+            failed: value.failed.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<BlimsOperationSummary> for wire::BlimsOperationSummary {
+    fn from(value: BlimsOperationSummary) -> Self {
+        Self {
+            id: value.id,
+            command_id: value.command_id,
+            actor: value.actor,
+            frontend_id: value.frontend_id,
+            kind: value.kind,
+            priority: value.priority,
+            status: value.status,
+            result_event_id: value.result_event_id,
+            error: value.error,
+        }
+    }
+}
+
+impl From<wire::BlimsOperationSummary> for BlimsOperationSummary {
+    fn from(value: wire::BlimsOperationSummary) -> Self {
+        Self {
+            id: value.id,
+            command_id: value.command_id,
+            actor: value.actor,
+            frontend_id: value.frontend_id,
+            kind: value.kind,
+            priority: value.priority,
+            status: value.status,
+            result_event_id: value.result_event_id,
+            error: value.error,
+        }
+    }
+}
+
+impl From<SchedulerTickRequest> for wire::SchedulerTickRequest {
+    fn from(value: SchedulerTickRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            worker_id: value.worker_id,
+            limit: value.limit,
+            lease_ms: value.lease_ms,
+        }
+    }
+}
+
+impl From<wire::SchedulerTickRequest> for SchedulerTickRequest {
+    fn from(value: wire::SchedulerTickRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            worker_id: value.worker_id,
+            limit: value.limit,
+            lease_ms: value.lease_ms,
+        }
+    }
+}
+
+impl From<OperationRunClaimedRequest> for wire::OperationRunClaimedRequest {
+    fn from(value: OperationRunClaimedRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            operation_id: value.operation_id,
+        }
+    }
+}
+
+impl From<wire::OperationRunClaimedRequest> for OperationRunClaimedRequest {
+    fn from(value: wire::OperationRunClaimedRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            operation_id: value.operation_id,
+        }
+    }
+}
+
+impl From<OperationFailRequest> for wire::OperationFailRequest {
+    fn from(value: OperationFailRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            operation_id: value.operation_id,
+            error: value.error,
+        }
+    }
+}
+
+impl From<wire::OperationFailRequest> for OperationFailRequest {
+    fn from(value: wire::OperationFailRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            operation_id: value.operation_id,
+            error: value.error,
+        }
+    }
+}
+
+impl From<OperationCompleteRequest> for wire::OperationCompleteRequest {
+    fn from(value: OperationCompleteRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            operation_id: value.operation_id,
+        }
+    }
+}
+
+impl From<wire::OperationCompleteRequest> for OperationCompleteRequest {
+    fn from(value: wire::OperationCompleteRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            operation_id: value.operation_id,
+        }
+    }
+}
+
+impl From<OperationClaimNextRequest> for wire::OperationClaimNextRequest {
+    fn from(value: OperationClaimNextRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            worker_id: value.worker_id,
+            lease_ms: value.lease_ms,
+        }
+    }
+}
+
+impl From<wire::OperationClaimNextRequest> for OperationClaimNextRequest {
+    fn from(value: wire::OperationClaimNextRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            worker_id: value.worker_id,
+            lease_ms: value.lease_ms,
+        }
+    }
+}
+
+impl From<OperationListRequest> for wire::OperationListRequest {
+    fn from(value: OperationListRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            limit: value.limit,
+        }
+    }
+}
+
+impl From<wire::OperationListRequest> for OperationListRequest {
+    fn from(value: wire::OperationListRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            limit: value.limit,
+        }
+    }
+}
+
+impl From<CommandSubmitResponse> for wire::CommandSubmitResponse {
+    fn from(value: CommandSubmitResponse) -> Self {
+        Self {
+            command_id: value.command_id,
+            operation_id: value.operation_id,
+            status: value.status.into(),
+            priority: value.priority.into(),
+        }
+    }
+}
+
+impl From<wire::CommandSubmitResponse> for CommandSubmitResponse {
+    fn from(value: wire::CommandSubmitResponse) -> Self {
+        Self {
+            command_id: value.command_id,
+            operation_id: value.operation_id,
+            status: value.status.into(),
+            priority: value.priority.into(),
+        }
+    }
+}
+
+impl From<BlimsOperationPriority> for wire::BlimsOperationPriority {
+    fn from(value: BlimsOperationPriority) -> Self {
+        match value {
+            BlimsOperationPriority::Interactive => Self::Interactive,
+            BlimsOperationPriority::Foreground => Self::Foreground,
+            BlimsOperationPriority::Background => Self::Background,
+            BlimsOperationPriority::Maintenance => Self::Maintenance,
+        }
+    }
+}
+
+impl From<wire::BlimsOperationPriority> for BlimsOperationPriority {
+    fn from(value: wire::BlimsOperationPriority) -> Self {
+        match value {
+            wire::BlimsOperationPriority::Interactive => Self::Interactive,
+            wire::BlimsOperationPriority::Foreground => Self::Foreground,
+            wire::BlimsOperationPriority::Background => Self::Background,
+            wire::BlimsOperationPriority::Maintenance => Self::Maintenance,
+        }
+    }
+}
+
+impl From<BlimsOperationStatus> for wire::BlimsOperationStatus {
+    fn from(value: BlimsOperationStatus) -> Self {
+        match value {
+            BlimsOperationStatus::Queued => Self::Queued,
+            BlimsOperationStatus::Running => Self::Running,
+            BlimsOperationStatus::Completed => Self::Completed,
+            BlimsOperationStatus::Failed => Self::Failed,
+            BlimsOperationStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<wire::BlimsOperationStatus> for BlimsOperationStatus {
+    fn from(value: wire::BlimsOperationStatus) -> Self {
+        match value {
+            wire::BlimsOperationStatus::Queued => Self::Queued,
+            wire::BlimsOperationStatus::Running => Self::Running,
+            wire::BlimsOperationStatus::Completed => Self::Completed,
+            wire::BlimsOperationStatus::Failed => Self::Failed,
+            wire::BlimsOperationStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<CommandSubmitRequest> for wire::CommandSubmitRequest {
+    fn from(value: CommandSubmitRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            command_id: value.command_id,
+            actor: value.actor,
+            frontend_id: value.frontend_id,
+            session_id: value.session_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+            command: value.command.into(),
+        }
+    }
+}
+
+impl From<wire::CommandSubmitRequest> for CommandSubmitRequest {
+    fn from(value: wire::CommandSubmitRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            command_id: value.command_id,
+            actor: value.actor,
+            frontend_id: value.frontend_id,
+            session_id: value.session_id,
+            expected_latest_event_id: value.expected_latest_event_id,
+            command: value.command.into(),
+        }
+    }
+}
+
+impl From<BlimsCommand> for wire::BlimsCommand {
+    fn from(value: BlimsCommand) -> Self {
+        match value {
+            BlimsCommand::RefreshDashboard => Self::RefreshDashboard,
+            BlimsCommand::MovePlayer { room_id } => Self::MovePlayer { room_id },
+            BlimsCommand::TickWorld { tick_id, now_ms } => Self::TickWorld { tick_id, now_ms },
+            BlimsCommand::SelectWorldTemplate { template_id } => {
+                Self::SelectWorldTemplate { template_id }
+            }
+            BlimsCommand::SetProposalStatus {
+                proposal_id,
+                status,
+            } => Self::SetProposalStatus {
+                proposal_id,
+                status,
+            },
+            BlimsCommand::SetArtifactStatus {
+                artifact_id,
+                status,
+            } => Self::SetArtifactStatus {
+                artifact_id,
+                status,
+            },
+            BlimsCommand::OpenAgentConversation {
+                agent_id,
+                conversation_id,
+                session_id,
+                summary,
+            } => Self::OpenAgentConversation {
+                agent_id,
+                conversation_id,
+                session_id,
+                summary,
+            },
+            BlimsCommand::RecordConversationMessage {
+                conversation_id,
+                agent_id,
+                speaker,
+                message,
+            } => Self::RecordConversationMessage {
+                conversation_id,
+                agent_id,
+                speaker,
+                message,
+            },
+            BlimsCommand::ScheduleCompanyTick { tick_id, now_ms } => {
+                Self::ScheduleCompanyTick { tick_id, now_ms }
+            }
+            BlimsCommand::ScheduleAgentPlanning { agent_id } => {
+                Self::ScheduleAgentPlanning { agent_id }
+            }
+            BlimsCommand::ScheduleTaskWork { task_id } => Self::ScheduleTaskWork { task_id },
+            BlimsCommand::OpenDashboardView => Self::OpenDashboardView,
+            BlimsCommand::CloseDashboardView => Self::CloseDashboardView,
+        }
+    }
+}
+
+impl From<wire::BlimsCommand> for BlimsCommand {
+    fn from(value: wire::BlimsCommand) -> Self {
+        match value {
+            wire::BlimsCommand::RefreshDashboard => Self::RefreshDashboard,
+            wire::BlimsCommand::MovePlayer { room_id } => Self::MovePlayer { room_id },
+            wire::BlimsCommand::TickWorld { tick_id, now_ms } => {
+                Self::TickWorld { tick_id, now_ms }
+            }
+            wire::BlimsCommand::SelectWorldTemplate { template_id } => {
+                Self::SelectWorldTemplate { template_id }
+            }
+            wire::BlimsCommand::SetProposalStatus {
+                proposal_id,
+                status,
+            } => Self::SetProposalStatus {
+                proposal_id,
+                status,
+            },
+            wire::BlimsCommand::SetArtifactStatus {
+                artifact_id,
+                status,
+            } => Self::SetArtifactStatus {
+                artifact_id,
+                status,
+            },
+            wire::BlimsCommand::OpenAgentConversation {
+                agent_id,
+                conversation_id,
+                session_id,
+                summary,
+            } => Self::OpenAgentConversation {
+                agent_id,
+                conversation_id,
+                session_id,
+                summary,
+            },
+            wire::BlimsCommand::RecordConversationMessage {
+                conversation_id,
+                agent_id,
+                speaker,
+                message,
+            } => Self::RecordConversationMessage {
+                conversation_id,
+                agent_id,
+                speaker,
+                message,
+            },
+            wire::BlimsCommand::ScheduleCompanyTick { tick_id, now_ms } => {
+                Self::ScheduleCompanyTick { tick_id, now_ms }
+            }
+            wire::BlimsCommand::ScheduleAgentPlanning { agent_id } => {
+                Self::ScheduleAgentPlanning { agent_id }
+            }
+            wire::BlimsCommand::ScheduleTaskWork { task_id } => Self::ScheduleTaskWork { task_id },
+            wire::BlimsCommand::OpenDashboardView => Self::OpenDashboardView,
+            wire::BlimsCommand::CloseDashboardView => Self::CloseDashboardView,
+        }
+    }
+}
+
+impl From<ProjectionRebuildReport> for wire::ProjectionRebuildReport {
+    fn from(value: ProjectionRebuildReport) -> Self {
+        Self {
+            events_replayed: u64::try_from(value.events_replayed).unwrap_or(u64::MAX),
+            initiatives_projected: u64::try_from(value.initiatives_projected).unwrap_or(u64::MAX),
+            guidance_projected: u64::try_from(value.guidance_projected).unwrap_or(u64::MAX),
+            artifacts_projected: u64::try_from(value.artifacts_projected).unwrap_or(u64::MAX),
+            proposals_projected: u64::try_from(value.proposals_projected).unwrap_or(u64::MAX),
+            tasks_projected: u64::try_from(value.tasks_projected).unwrap_or(u64::MAX),
+            agents_projected: u64::try_from(value.agents_projected).unwrap_or(u64::MAX),
+            departments_projected: u64::try_from(value.departments_projected).unwrap_or(u64::MAX),
+            teams_projected: u64::try_from(value.teams_projected).unwrap_or(u64::MAX),
+            rooms_projected: u64::try_from(value.rooms_projected).unwrap_or(u64::MAX),
+            lifecycle_status: value.lifecycle_status,
+        }
+    }
+}
+
+impl From<wire::ProjectionRebuildReport> for ProjectionRebuildReport {
+    fn from(value: wire::ProjectionRebuildReport) -> Self {
+        Self {
+            events_replayed: usize::try_from(value.events_replayed).unwrap_or(usize::MAX),
+            initiatives_projected: usize::try_from(value.initiatives_projected)
+                .unwrap_or(usize::MAX),
+            guidance_projected: usize::try_from(value.guidance_projected).unwrap_or(usize::MAX),
+            artifacts_projected: usize::try_from(value.artifacts_projected).unwrap_or(usize::MAX),
+            proposals_projected: usize::try_from(value.proposals_projected).unwrap_or(usize::MAX),
+            tasks_projected: usize::try_from(value.tasks_projected).unwrap_or(usize::MAX),
+            agents_projected: usize::try_from(value.agents_projected).unwrap_or(usize::MAX),
+            departments_projected: usize::try_from(value.departments_projected)
+                .unwrap_or(usize::MAX),
+            teams_projected: usize::try_from(value.teams_projected).unwrap_or(usize::MAX),
+            rooms_projected: usize::try_from(value.rooms_projected).unwrap_or(usize::MAX),
+            lifecycle_status: value.lifecycle_status,
+        }
+    }
+}
+
+impl From<BlimsEventSummary> for wire::BlimsEventSummary {
+    fn from(value: BlimsEventSummary) -> Self {
+        Self {
+            id: value.id,
+            event_version: value.event_version,
+            company_id: value.company_id,
+            kind: value.kind,
+            summary: value.summary,
+            payload_json: value.payload_json,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+        }
+    }
+}
+
+impl From<wire::BlimsEventSummary> for BlimsEventSummary {
+    fn from(value: wire::BlimsEventSummary) -> Self {
+        Self {
+            id: value.id,
+            event_version: value.event_version,
+            company_id: value.company_id,
+            kind: value.kind,
+            summary: value.summary,
+            payload_json: value.payload_json,
+            correlation_id: value.correlation_id,
+            causation_id: value.causation_id,
+        }
+    }
+}
+
+impl From<EventListRequest> for wire::EventListRequest {
+    fn from(value: EventListRequest) -> Self {
+        Self {
+            working_directory: value.working_directory.to_string_lossy().into_owned(),
+            limit: value.limit,
+        }
+    }
+}
+
+impl From<wire::EventListRequest> for EventListRequest {
+    fn from(value: wire::EventListRequest) -> Self {
+        Self {
+            working_directory: std::path::PathBuf::from(value.working_directory),
+            limit: value.limit,
+        }
+    }
+}
+
 impl From<AgentReport> for wire::AgentReport {
     fn from(value: AgentReport) -> Self {
         Self {
@@ -380,40 +1154,6 @@ impl From<wire::ProposalRequest> for ProposalRequest {
     }
 }
 
-impl From<WorkProposalSummary> for wire::WorkProposalSummary {
-    fn from(value: WorkProposalSummary) -> Self {
-        Self {
-            id: value.id,
-            task_id: value.task_id,
-            initiative_id: value.initiative_id,
-            agent_id: value.agent_id,
-            session_id: value.session_id,
-            worktree_path: value.worktree_path,
-            branch: value.branch,
-            status: value.status,
-            summary: value.summary,
-            validation_notes: value.validation_notes,
-        }
-    }
-}
-
-impl From<wire::WorkProposalSummary> for WorkProposalSummary {
-    fn from(value: wire::WorkProposalSummary) -> Self {
-        Self {
-            id: value.id,
-            task_id: value.task_id,
-            initiative_id: value.initiative_id,
-            agent_id: value.agent_id,
-            session_id: value.session_id,
-            worktree_path: value.worktree_path,
-            branch: value.branch,
-            status: value.status,
-            summary: value.summary,
-            validation_notes: value.validation_notes,
-        }
-    }
-}
-
 impl From<ProposalRegisterRequest> for wire::ProposalRegisterRequest {
     fn from(value: ProposalRegisterRequest) -> Self {
         Self {
@@ -524,30 +1264,6 @@ impl From<wire::ArtifactCreateRequest> for ArtifactCreateRequest {
     }
 }
 
-impl From<ArtifactSummary> for wire::ArtifactSummary {
-    fn from(value: ArtifactSummary) -> Self {
-        Self {
-            id: value.id,
-            initiative_id: value.initiative_id,
-            kind: value.kind,
-            title: value.title,
-            status: value.status,
-        }
-    }
-}
-
-impl From<wire::ArtifactSummary> for ArtifactSummary {
-    fn from(value: wire::ArtifactSummary) -> Self {
-        Self {
-            id: value.id,
-            initiative_id: value.initiative_id,
-            kind: value.kind,
-            title: value.title,
-            status: value.status,
-        }
-    }
-}
-
 impl From<AgentStatsRecord> for wire::AgentStatsRecord {
     fn from(value: AgentStatsRecord) -> Self {
         Self {
@@ -650,38 +1366,6 @@ impl From<wire::TaskInspectRequest> for TaskInspectRequest {
         Self {
             working_directory: std::path::PathBuf::from(value.working_directory),
             task_id: value.task_id,
-        }
-    }
-}
-
-impl From<TaskSummary> for wire::TaskSummary {
-    fn from(value: TaskSummary) -> Self {
-        Self {
-            id: value.id,
-            initiative_id: value.initiative_id,
-            title: value.title,
-            description: value.description,
-            status: value.status,
-            assigned_agent_id: value.assigned_agent_id,
-            rationale: value.rationale,
-            blocker: value.blocker,
-            priority: value.priority,
-        }
-    }
-}
-
-impl From<wire::TaskSummary> for TaskSummary {
-    fn from(value: wire::TaskSummary) -> Self {
-        Self {
-            id: value.id,
-            initiative_id: value.initiative_id,
-            title: value.title,
-            description: value.description,
-            status: value.status,
-            assigned_agent_id: value.assigned_agent_id,
-            rationale: value.rationale,
-            blocker: value.blocker,
-            priority: value.priority,
         }
     }
 }
@@ -824,28 +1508,6 @@ impl From<wire::InitiativePlanPromptRequest> for InitiativePlanPromptRequest {
     }
 }
 
-impl From<GuidanceSummary> for wire::GuidanceSummary {
-    fn from(value: GuidanceSummary) -> Self {
-        Self {
-            id: value.id,
-            guidance: value.guidance,
-            strength: value.strength,
-            active: value.active,
-        }
-    }
-}
-
-impl From<wire::GuidanceSummary> for GuidanceSummary {
-    fn from(value: wire::GuidanceSummary) -> Self {
-        Self {
-            id: value.id,
-            guidance: value.guidance,
-            strength: value.strength,
-            active: value.active,
-        }
-    }
-}
-
 impl From<InitiativeGuidanceRequest> for wire::InitiativeGuidanceRequest {
     fn from(value: InitiativeGuidanceRequest) -> Self {
         Self {
@@ -894,30 +1556,6 @@ impl From<wire::InitiativeInspectRequest> for InitiativeInspectRequest {
             correlation_id: value.correlation_id,
             causation_id: value.causation_id,
             expected_latest_event_id: value.expected_latest_event_id,
-        }
-    }
-}
-
-impl From<InitiativeSummary> for wire::InitiativeSummary {
-    fn from(value: InitiativeSummary) -> Self {
-        Self {
-            id: value.id,
-            title: value.title,
-            description: value.description,
-            status: value.status,
-            priority: value.priority,
-        }
-    }
-}
-
-impl From<wire::InitiativeSummary> for InitiativeSummary {
-    fn from(value: wire::InitiativeSummary) -> Self {
-        Self {
-            id: value.id,
-            title: value.title,
-            description: value.description,
-            status: value.status,
-            priority: value.priority,
         }
     }
 }
@@ -1353,6 +1991,221 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ceo_inbox_item_crosses_the_contract_unchanged() {
+        let value: CeoInboxItem = serde_json::from_value(serde_json::json!({"id": "sample", "kind": "sample", "title": "sample", "summary": "sample", "priority": 7, "actor_id": "sample", "action_label": "sample", "action_command": "sample"})).unwrap();
+        let wire = wire::CeoInboxItem::from(value.clone());
+        assert_eq!(CeoInboxItem::from(wire), value);
+    }
+
+    #[test]
+    fn ceo_inbox_request_crosses_the_contract_unchanged() {
+        let value: CeoInboxRequest =
+            serde_json::from_value(serde_json::json!({"working_directory": "sample", "limit": 7}))
+                .unwrap();
+        let wire = wire::CeoInboxRequest::from(value.clone());
+        assert_eq!(CeoInboxRequest::from(wire), value);
+    }
+
+    #[test]
+    fn activity_item_crosses_the_contract_unchanged() {
+        let value: ActivityItem = serde_json::from_value(serde_json::json!({"id": "sample", "event_id": 7, "kind": "sample", "title": "sample", "body": "sample", "actor_id": "sample", "room_id": "sample", "severity": "sample", "action_hint": "sample"})).unwrap();
+        let wire = wire::ActivityItem::from(value.clone());
+        assert_eq!(ActivityItem::from(wire), value);
+    }
+
+    #[test]
+    fn activity_list_request_crosses_the_contract_unchanged() {
+        let value: ActivityListRequest =
+            serde_json::from_value(serde_json::json!({"working_directory": "sample", "limit": 7}))
+                .unwrap();
+        let wire = wire::ActivityListRequest::from(value.clone());
+        assert_eq!(ActivityListRequest::from(wire), value);
+    }
+
+    #[test]
+    fn prepared_ai_work_item_crosses_the_contract_unchanged() {
+        let value: PreparedAiWorkItem = serde_json::from_value(serde_json::json!({"id": "sample", "operation_id": "sample", "kind": "sample", "agent_id": "sample", "task_id": "sample", "prompt": "sample"})).unwrap();
+        let wire = wire::PreparedAiWorkItem::from(value.clone());
+        assert_eq!(PreparedAiWorkItem::from(wire), value);
+    }
+
+    #[test]
+    fn ai_work_list_request_crosses_the_contract_unchanged() {
+        let value: AiWorkListRequest =
+            serde_json::from_value(serde_json::json!({"working_directory": "sample", "limit": 7}))
+                .unwrap();
+        let wire = wire::AiWorkListRequest::from(value.clone());
+        assert_eq!(AiWorkListRequest::from(wire), value);
+    }
+
+    #[test]
+    fn dashboard_projection_crosses_the_contract_unchanged() {
+        let value: DashboardProjection = serde_json::from_value(serde_json::json!({"initiatives": [{"id": "sample", "title": "sample", "description": "sample", "status": "sample", "priority": 7}], "tasks": [{"id": "sample", "initiative_id": "sample", "title": "sample", "description": "sample", "status": "sample", "assigned_agent_id": "sample", "rationale": "sample", "blocker": "sample", "priority": 7}], "proposals": [{"id": "sample", "task_id": "sample", "initiative_id": "sample", "agent_id": "sample", "session_id": "sample", "worktree_path": "sample", "branch": "sample", "status": "sample", "summary": "sample", "validation_notes": "sample"}], "artifacts": [{"id": "sample", "initiative_id": "sample", "kind": "sample", "title": "sample", "status": "sample"}], "guidance": [{"id": "sample", "guidance": "sample", "strength": "sample", "active": true}], "latest_event_id": 7, "refreshed_by_operation_id": "sample"})).unwrap();
+        let wire = wire::DashboardProjection::from(value.clone());
+        assert_eq!(DashboardProjection::from(wire), value);
+    }
+
+    #[test]
+    fn guidance_summary_crosses_the_contract_unchanged() {
+        let value: GuidanceSummary = serde_json::from_value(serde_json::json!({"id": "sample", "guidance": "sample", "strength": "sample", "active": true})).unwrap();
+        let wire = wire::GuidanceSummary::from(value.clone());
+        assert_eq!(GuidanceSummary::from(wire), value);
+    }
+
+    #[test]
+    fn artifact_summary_crosses_the_contract_unchanged() {
+        let value: ArtifactSummary = serde_json::from_value(serde_json::json!({"id": "sample", "initiative_id": "sample", "kind": "sample", "title": "sample", "status": "sample"})).unwrap();
+        let wire = wire::ArtifactSummary::from(value.clone());
+        assert_eq!(ArtifactSummary::from(wire), value);
+    }
+
+    #[test]
+    fn work_proposal_summary_crosses_the_contract_unchanged() {
+        let value: WorkProposalSummary = serde_json::from_value(serde_json::json!({"id": "sample", "task_id": "sample", "initiative_id": "sample", "agent_id": "sample", "session_id": "sample", "worktree_path": "sample", "branch": "sample", "status": "sample", "summary": "sample", "validation_notes": "sample"})).unwrap();
+        let wire = wire::WorkProposalSummary::from(value.clone());
+        assert_eq!(WorkProposalSummary::from(wire), value);
+    }
+
+    #[test]
+    fn task_summary_crosses_the_contract_unchanged() {
+        let value: TaskSummary = serde_json::from_value(serde_json::json!({"id": "sample", "initiative_id": "sample", "title": "sample", "description": "sample", "status": "sample", "assigned_agent_id": "sample", "rationale": "sample", "blocker": "sample", "priority": 7})).unwrap();
+        let wire = wire::TaskSummary::from(value.clone());
+        assert_eq!(TaskSummary::from(wire), value);
+    }
+
+    #[test]
+    fn initiative_summary_crosses_the_contract_unchanged() {
+        let value: InitiativeSummary = serde_json::from_value(serde_json::json!({"id": "sample", "title": "sample", "description": "sample", "status": "sample", "priority": 7})).unwrap();
+        let wire = wire::InitiativeSummary::from(value.clone());
+        assert_eq!(InitiativeSummary::from(wire), value);
+    }
+
+    #[test]
+    fn scheduler_tick_report_crosses_the_contract_unchanged() {
+        let value: SchedulerTickReport = serde_json::from_value(serde_json::json!({"claimed": [{"id": "sample", "command_id": "sample", "actor": "sample", "frontend_id": "sample", "kind": "sample", "priority": "sample", "status": "sample", "result_event_id": 7, "error": "sample"}], "completed": [{"id": "sample", "command_id": "sample", "actor": "sample", "frontend_id": "sample", "kind": "sample", "priority": "sample", "status": "sample", "result_event_id": 7, "error": "sample"}], "failed": [{"id": "sample", "command_id": "sample", "actor": "sample", "frontend_id": "sample", "kind": "sample", "priority": "sample", "status": "sample", "result_event_id": 7, "error": "sample"}]})).unwrap();
+        let wire = wire::SchedulerTickReport::from(value.clone());
+        assert_eq!(SchedulerTickReport::from(wire), value);
+    }
+
+    #[test]
+    fn blims_operation_summary_crosses_the_contract_unchanged() {
+        let value: BlimsOperationSummary = serde_json::from_value(serde_json::json!({"id": "sample", "command_id": "sample", "actor": "sample", "frontend_id": "sample", "kind": "sample", "priority": "sample", "status": "sample", "result_event_id": 7, "error": "sample"})).unwrap();
+        let wire = wire::BlimsOperationSummary::from(value.clone());
+        assert_eq!(BlimsOperationSummary::from(wire), value);
+    }
+
+    #[test]
+    fn scheduler_tick_request_crosses_the_contract_unchanged() {
+        let value: SchedulerTickRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "worker_id": "sample", "limit": 7, "lease_ms": 7})).unwrap();
+        let wire = wire::SchedulerTickRequest::from(value.clone());
+        assert_eq!(SchedulerTickRequest::from(wire), value);
+    }
+
+    #[test]
+    fn operation_run_claimed_request_crosses_the_contract_unchanged() {
+        let value: OperationRunClaimedRequest = serde_json::from_value(
+            serde_json::json!({"working_directory": "sample", "operation_id": "sample"}),
+        )
+        .unwrap();
+        let wire = wire::OperationRunClaimedRequest::from(value.clone());
+        assert_eq!(OperationRunClaimedRequest::from(wire), value);
+    }
+
+    #[test]
+    fn operation_fail_request_crosses_the_contract_unchanged() {
+        let value: OperationFailRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "operation_id": "sample", "error": "sample"})).unwrap();
+        let wire = wire::OperationFailRequest::from(value.clone());
+        assert_eq!(OperationFailRequest::from(wire), value);
+    }
+
+    #[test]
+    fn operation_complete_request_crosses_the_contract_unchanged() {
+        let value: OperationCompleteRequest = serde_json::from_value(
+            serde_json::json!({"working_directory": "sample", "operation_id": "sample"}),
+        )
+        .unwrap();
+        let wire = wire::OperationCompleteRequest::from(value.clone());
+        assert_eq!(OperationCompleteRequest::from(wire), value);
+    }
+
+    #[test]
+    fn operation_claim_next_request_crosses_the_contract_unchanged() {
+        let value: OperationClaimNextRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "worker_id": "sample", "lease_ms": 7})).unwrap();
+        let wire = wire::OperationClaimNextRequest::from(value.clone());
+        assert_eq!(OperationClaimNextRequest::from(wire), value);
+    }
+
+    #[test]
+    fn operation_list_request_crosses_the_contract_unchanged() {
+        let value: OperationListRequest =
+            serde_json::from_value(serde_json::json!({"working_directory": "sample", "limit": 7}))
+                .unwrap();
+        let wire = wire::OperationListRequest::from(value.clone());
+        assert_eq!(OperationListRequest::from(wire), value);
+    }
+
+    #[test]
+    fn command_submit_response_crosses_the_contract_unchanged() {
+        let value: CommandSubmitResponse = serde_json::from_value(serde_json::json!({"command_id": "sample", "operation_id": "sample", "status": "queued", "priority": "interactive"})).unwrap();
+        let wire = wire::CommandSubmitResponse::from(value.clone());
+        assert_eq!(CommandSubmitResponse::from(wire), value);
+    }
+
+    #[test]
+    fn blims_operation_priority_crosses_the_contract_unchanged() {
+        let value: BlimsOperationPriority =
+            serde_json::from_value(serde_json::json!("interactive")).unwrap();
+        let wire = wire::BlimsOperationPriority::from(value);
+        assert_eq!(BlimsOperationPriority::from(wire), value);
+    }
+
+    #[test]
+    fn blims_operation_status_crosses_the_contract_unchanged() {
+        let value: BlimsOperationStatus =
+            serde_json::from_value(serde_json::json!("queued")).unwrap();
+        let wire = wire::BlimsOperationStatus::from(value);
+        assert_eq!(BlimsOperationStatus::from(wire), value);
+    }
+
+    #[test]
+    fn command_submit_request_crosses_the_contract_unchanged() {
+        let value: CommandSubmitRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "command_id": "sample", "actor": "sample", "frontend_id": "sample", "session_id": "sample", "expected_latest_event_id": 7, "command": {"type": "refresh_dashboard"}})).unwrap();
+        let wire = wire::CommandSubmitRequest::from(value.clone());
+        assert_eq!(CommandSubmitRequest::from(wire), value);
+    }
+
+    #[test]
+    fn blims_command_crosses_the_contract_unchanged() {
+        let value: BlimsCommand =
+            serde_json::from_value(serde_json::json!({"type": "refresh_dashboard"})).unwrap();
+        let wire = wire::BlimsCommand::from(value.clone());
+        assert_eq!(BlimsCommand::from(wire), value);
+    }
+
+    #[test]
+    fn projection_rebuild_report_crosses_the_contract_unchanged() {
+        let value: ProjectionRebuildReport = serde_json::from_value(serde_json::json!({"events_replayed": 7, "initiatives_projected": 7, "guidance_projected": 7, "artifacts_projected": 7, "proposals_projected": 7, "tasks_projected": 7, "agents_projected": 7, "departments_projected": 7, "teams_projected": 7, "rooms_projected": 7, "lifecycle_status": "sample"})).unwrap();
+        let wire = wire::ProjectionRebuildReport::from(value.clone());
+        assert_eq!(ProjectionRebuildReport::from(wire), value);
+    }
+
+    #[test]
+    fn blims_event_summary_crosses_the_contract_unchanged() {
+        let value: BlimsEventSummary = serde_json::from_value(serde_json::json!({"id": 7, "event_version": 7, "company_id": "sample", "kind": "sample", "summary": "sample", "payload_json": "sample", "correlation_id": "sample", "causation_id": "sample"})).unwrap();
+        let wire = wire::BlimsEventSummary::from(value.clone());
+        assert_eq!(BlimsEventSummary::from(wire), value);
+    }
+
+    #[test]
+    fn event_list_request_crosses_the_contract_unchanged() {
+        let value: EventListRequest =
+            serde_json::from_value(serde_json::json!({"working_directory": "sample", "limit": 7}))
+                .unwrap();
+        let wire = wire::EventListRequest::from(value.clone());
+        assert_eq!(EventListRequest::from(wire), value);
+    }
+
+    #[test]
     fn agent_report_crosses_the_contract_unchanged() {
         let value: AgentReport = serde_json::from_value(
             serde_json::json!({"title": "sample", "agent_id": "sample", "bullets": ["sample"]}),
@@ -1476,13 +2329,6 @@ mod tests {
     }
 
     #[test]
-    fn work_proposal_summary_crosses_the_contract_unchanged() {
-        let value: WorkProposalSummary = serde_json::from_value(serde_json::json!({"id": "sample", "task_id": "sample", "initiative_id": "sample", "agent_id": "sample", "session_id": "sample", "worktree_path": "sample", "branch": "sample", "status": "sample", "summary": "sample", "validation_notes": "sample"})).unwrap();
-        let wire = wire::WorkProposalSummary::from(value.clone());
-        assert_eq!(WorkProposalSummary::from(wire), value);
-    }
-
-    #[test]
     fn proposal_register_request_crosses_the_contract_unchanged() {
         let value: ProposalRegisterRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "task_id": "sample", "session_id": "sample", "worktree_path": "sample", "branch": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
         let wire = wire::ProposalRegisterRequest::from(value.clone());
@@ -1508,13 +2354,6 @@ mod tests {
         let value: ArtifactCreateRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "initiative_id": "sample", "kind": "sample", "title": "sample", "payload_json": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
         let wire = wire::ArtifactCreateRequest::from(value.clone());
         assert_eq!(ArtifactCreateRequest::from(wire), value);
-    }
-
-    #[test]
-    fn artifact_summary_crosses_the_contract_unchanged() {
-        let value: ArtifactSummary = serde_json::from_value(serde_json::json!({"id": "sample", "initiative_id": "sample", "kind": "sample", "title": "sample", "status": "sample"})).unwrap();
-        let wire = wire::ArtifactSummary::from(value.clone());
-        assert_eq!(ArtifactSummary::from(wire), value);
     }
 
     #[test]
@@ -1549,13 +2388,6 @@ mod tests {
         .unwrap();
         let wire = wire::TaskInspectRequest::from(value.clone());
         assert_eq!(TaskInspectRequest::from(wire), value);
-    }
-
-    #[test]
-    fn task_summary_crosses_the_contract_unchanged() {
-        let value: TaskSummary = serde_json::from_value(serde_json::json!({"id": "sample", "initiative_id": "sample", "title": "sample", "description": "sample", "status": "sample", "assigned_agent_id": "sample", "rationale": "sample", "blocker": "sample", "priority": 7})).unwrap();
-        let wire = wire::TaskSummary::from(value.clone());
-        assert_eq!(TaskSummary::from(wire), value);
     }
 
     #[test]
@@ -1607,13 +2439,6 @@ mod tests {
     }
 
     #[test]
-    fn guidance_summary_crosses_the_contract_unchanged() {
-        let value: GuidanceSummary = serde_json::from_value(serde_json::json!({"id": "sample", "guidance": "sample", "strength": "sample", "active": true})).unwrap();
-        let wire = wire::GuidanceSummary::from(value.clone());
-        assert_eq!(GuidanceSummary::from(wire), value);
-    }
-
-    #[test]
     fn initiative_guidance_request_crosses_the_contract_unchanged() {
         let value: InitiativeGuidanceRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "initiative_id": "sample", "guidance": "sample", "strength": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
         let wire = wire::InitiativeGuidanceRequest::from(value.clone());
@@ -1625,13 +2450,6 @@ mod tests {
         let value: InitiativeInspectRequest = serde_json::from_value(serde_json::json!({"working_directory": "sample", "initiative_id": "sample", "correlation_id": "sample", "causation_id": "sample", "expected_latest_event_id": 7})).unwrap();
         let wire = wire::InitiativeInspectRequest::from(value.clone());
         assert_eq!(InitiativeInspectRequest::from(wire), value);
-    }
-
-    #[test]
-    fn initiative_summary_crosses_the_contract_unchanged() {
-        let value: InitiativeSummary = serde_json::from_value(serde_json::json!({"id": "sample", "title": "sample", "description": "sample", "status": "sample", "priority": 7})).unwrap();
-        let wire = wire::InitiativeSummary::from(value.clone());
-        assert_eq!(InitiativeSummary::from(wire), value);
     }
 
     #[test]

@@ -24,6 +24,463 @@ interface blims {
         expected_latest_event_id: i64?,
     }
 
+    /// User-facing CEO inbox item.
+    record ceo-inbox-item {
+        /// Inbox item id.
+        id: string,
+        /// Inbox kind.
+        kind: string,
+        /// Title.
+        title: string,
+        /// Summary.
+        summary: string,
+        /// Priority. Lower is more urgent.
+        priority: i64,
+        /// Optional actor/agent id.
+        actor_id: string,
+        /// User-friendly action label.
+        action_label: string,
+        /// Suggested command/action token.
+        action_command: string,
+    }
+
+    /// Request to list CEO inbox items.
+    record ceo-inbox-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Maximum number of inbox items to return.
+        @default(12) limit: u64,
+    }
+
+    /// Friendly company activity item for frontends.
+    record activity-item {
+        /// Activity id.
+        id: string,
+        /// Source event id.
+        event_id: i64,
+        /// Activity kind.
+        kind: string,
+        /// Short title.
+        title: string,
+        /// Human-friendly body.
+        body: string,
+        /// Optional actor/agent id.
+        actor_id: string,
+        /// Optional room id.
+        room_id: string,
+        /// Severity label.
+        severity: string,
+        /// Suggested action hint.
+        action_hint: string,
+    }
+
+    /// Request to list company activity items.
+    record activity-list-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Maximum number of activity items to return.
+        @default(12) limit: u64,
+    }
+
+    /// Prepared autonomous AI work request for execution adapters/frontends.
+    record prepared-ai-work-item {
+        /// Stable prepared work id.
+        id: string,
+        /// Related operation id.
+        operation_id: string,
+        /// Work kind.
+        kind: string,
+        /// Suggested agent id.
+        agent_id: string,
+        /// Optional task id.
+        task_id: string?,
+        /// Prompt text to send through Bcode AI/session orchestration.
+        prompt: string,
+    }
+
+    /// Request to list prepared AI work items.
+    record ai-work-list-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Maximum number of work items to return.
+        @default(50) limit: u64,
+    }
+
+    /// Dashboard read model shared by all frontends.
+    record dashboard-projection {
+        /// Initiatives visible in CEO dashboard.
+        initiatives: list<initiative-summary>,
+        /// Tasks visible in CEO dashboard.
+        tasks: list<task-summary>,
+        /// Proposals awaiting or recording CEO attention.
+        proposals: list<work-proposal-summary>,
+        /// Non-code artifacts visible in CEO dashboard.
+        artifacts: list<artifact-summary>,
+        /// Active and historic CEO guidance rows.
+        guidance: list<guidance-summary>,
+        /// Latest event id at projection read time.
+        latest_event_id: i64,
+        /// Latest dashboard refresh operation id if known.
+        refreshed_by_operation_id: string?,
+    }
+
+    /// Persisted artifact summary.
+    record artifact-summary {
+        /// Artifact id.
+        id: string,
+        /// Parent initiative id.
+        initiative_id: string,
+        /// Artifact kind.
+        kind: string,
+        /// Artifact title.
+        title: string,
+        /// Artifact status.
+        status: string,
+    }
+
+    /// Persisted task summary.
+    record task-summary {
+        /// Task id.
+        id: string,
+        /// Parent initiative id.
+        initiative_id: string,
+        /// Task title.
+        title: string,
+        /// Task description.
+        description: string,
+        /// Task status.
+        status: string,
+        /// Assigned agent id, if any.
+        assigned_agent_id: string,
+        /// Task rationale.
+        rationale: string,
+        /// Current blocker text, if any.
+        blocker: string,
+        /// Task priority. Lower numbers sort first.
+        priority: i64,
+    }
+
+    /// Persisted initiative summary.
+    record initiative-summary {
+        /// Initiative id.
+        id: string,
+        /// Initiative title.
+        title: string,
+        /// Initiative description.
+        description: string,
+        /// Initiative status.
+        status: string,
+        /// Initiative priority. Lower numbers sort first.
+        priority: i64,
+    }
+
+    /// Persisted CEO guidance summary.
+    record guidance-summary {
+        /// Guidance id.
+        id: string,
+        /// Guidance text.
+        guidance: string,
+        /// Guidance strength label.
+        strength: string,
+        /// Whether this guidance is active.
+        active: bool,
+    }
+
+    /// Work proposal summary.
+    record work-proposal-summary {
+        /// Proposal id.
+        id: string,
+        /// Task id.
+        task_id: string,
+        /// Initiative id.
+        initiative_id: string,
+        /// Agent id.
+        agent_id: string,
+        /// Bcode session id.
+        session_id: string,
+        /// Worktree path.
+        worktree_path: string,
+        /// Branch name.
+        branch: string,
+        /// Proposal status.
+        status: string,
+        /// Proposal summary.
+        summary: string,
+        /// Validation notes.
+        validation_notes: string,
+    }
+
+    /// Scheduler tick response.
+    record scheduler-tick-report {
+        /// Operations claimed by this tick.
+        claimed: list<blims-operation-summary>,
+        /// Operations completed by this tick.
+        completed: list<blims-operation-summary>,
+        /// Operations failed by this tick.
+        failed: list<blims-operation-summary>,
+    }
+
+    /// Durable operation summary.
+    record blims-operation-summary {
+        /// Durable operation id.
+        id: string,
+        /// Command id that created the operation.
+        command_id: string,
+        /// Actor that submitted the command.
+        actor: string,
+        /// Optional frontend id.
+        frontend_id: string,
+        /// Operation kind.
+        kind: string,
+        /// Priority lane.
+        priority: string,
+        /// Current operation status.
+        status: string,
+        /// Optional result event id.
+        result_event_id: i64?,
+        /// Optional error text.
+        error: string,
+    }
+
+    /// Request to let the scheduler claim and run a bounded batch of work.
+    record scheduler-tick-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Worker id.
+        worker_id: string,
+        /// Maximum operations to claim and run.
+        @default(1) limit: u64,
+        /// Lease duration in milliseconds.
+        @default(30000) lease_ms: i64,
+    }
+
+    /// Request to run a claimed operation.
+    record operation-run-claimed-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Durable operation id.
+        operation_id: string,
+    }
+
+    /// Request to fail an operation by id.
+    record operation-fail-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Durable operation id.
+        operation_id: string,
+        /// Error text.
+        error: string,
+    }
+
+    /// Request to complete an operation by id.
+    record operation-complete-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Durable operation id.
+        operation_id: string,
+    }
+
+    /// Request to claim the next queued operation for a worker.
+    record operation-claim-next-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Worker id claiming the operation.
+        worker_id: string,
+        /// Lease duration in milliseconds.
+        @default(30000) lease_ms: i64,
+    }
+
+    /// Request to list durable operations.
+    record operation-list-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Maximum number of operations to return.
+        @default(100) limit: u64,
+    }
+
+    /// Command submission acknowledgement.
+    record command-submit-response {
+        /// Submitted command id.
+        command_id: string,
+        /// Durable operation id created for the command.
+        operation_id: string,
+        /// Current operation status.
+        status: blims-operation-status,
+        /// Operation priority lane.
+        priority: blims-operation-priority,
+    }
+
+    /// Frontend-neutral operation priority.
+    enum blims-operation-priority {
+        /// CEO-visible interactions that should not wait behind simulation work.
+        interactive,
+        /// Foreground work related to currently visible views.
+        foreground,
+        /// Autonomous company simulation work.
+        background,
+        /// Projection rebuilds and housekeeping.
+        maintenance,
+    }
+
+    /// Durable operation status.
+    enum blims-operation-status {
+        /// Command was accepted but not yet started by a worker.
+        queued,
+        /// Operation is actively being processed.
+        running,
+        /// Operation completed and projections/events were updated.
+        completed,
+        /// Operation failed and recorded an error.
+        failed,
+        /// Operation was abandoned by the caller or scheduler.
+        cancelled,
+    }
+
+    /// Request to submit a frontend-neutral Blims command.
+    record command-submit-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Unique command id supplied by the caller.
+        command_id: string,
+        /// Actor issuing the command, such as `ceo` or an agent id.
+        actor: string,
+        /// Optional frontend id, such as `tui` or `web`.
+        frontend_id: string?,
+        /// Optional Bcode session id associated with the command.
+        session_id: string?,
+        /// Expected latest event id for optimistic concurrency.
+        expected_latest_event_id: i64?,
+        /// Typed command payload.
+        command: blims-command,
+    }
+
+    /// Frontend-neutral Blims command payload.
+    @tag("type")
+    variant blims-command {
+        /// Refresh durable CEO dashboard projection data.
+        refresh_dashboard,
+        /// Move the CEO/player avatar to a room.
+        move_player {
+            /// Destination room id.
+            room_id: string,
+        },
+        /// Advance lightweight company/world simulation.
+        tick_world {
+            /// Caller tick id for deterministic event correlation.
+            tick_id: string?,
+            /// Optional wall-clock milliseconds supplied by the frontend/daemon.
+            now_ms: i64?,
+        },
+        select_world_template {
+            /// Starter template id.
+            template_id: string,
+        },
+        set_proposal_status {
+            /// Proposal id.
+            proposal_id: string,
+            /// New proposal status.
+            status: string,
+        },
+        set_artifact_status {
+            /// Artifact id.
+            artifact_id: string,
+            /// New artifact status.
+            status: string,
+        },
+        open_agent_conversation {
+            /// Agent id.
+            agent_id: string,
+            /// Blims conversation id.
+            conversation_id: string,
+            /// Bcode session id.
+            session_id: string,
+            /// Conversation summary.
+            summary: string,
+        },
+        record_conversation_message {
+            /// Blims conversation id.
+            conversation_id: string,
+            /// Agent id.
+            agent_id: string,
+            /// Speaker id or role.
+            speaker: string,
+            /// Message text.
+            message: string,
+        },
+        schedule_company_tick {
+            /// Caller tick id for deterministic event correlation.
+            tick_id: string?,
+            /// Optional wall-clock milliseconds supplied by the daemon.
+            now_ms: i64?,
+        },
+        schedule_agent_planning {
+            /// Agent id.
+            agent_id: string,
+        },
+        schedule_task_work {
+            /// Task id.
+            task_id: string,
+        },
+        /// Record that a frontend opened a dashboard view.
+        open_dashboard_view,
+        /// Record that a frontend closed a dashboard view.
+        close_dashboard_view,
+    }
+
+    /// Result from rebuilding current-state projections from events.
+    record projection-rebuild-report {
+        /// Number of events replayed.
+        events_replayed: u64,
+        /// Number of projected initiatives.
+        initiatives_projected: u64,
+        /// Number of projected guidance rows.
+        guidance_projected: u64,
+        /// Number of projected artifacts.
+        artifacts_projected: u64,
+        /// Number of projected work proposals.
+        proposals_projected: u64,
+        /// Number of projected tasks.
+        tasks_projected: u64,
+        /// Number of projected agents.
+        agents_projected: u64,
+        /// Number of projected departments.
+        departments_projected: u64,
+        /// Number of projected teams.
+        teams_projected: u64,
+        /// Number of projected rooms.
+        rooms_projected: u64,
+        /// Current projected company lifecycle status.
+        lifecycle_status: string,
+    }
+
+    /// Persisted Blims event summary.
+    record blims-event-summary {
+        /// Monotonic database event id.
+        id: i64,
+        /// Event schema version.
+        event_version: i64,
+        /// Company id.
+        company_id: string,
+        /// Event kind.
+        kind: string,
+        /// Human-readable event summary.
+        summary: string,
+        /// Typed event payload JSON.
+        payload_json: string,
+        /// Correlation id linking related events.
+        correlation_id: string,
+        /// Causation id pointing at the triggering event/command.
+        causation_id: string,
+    }
+
+    /// Request to list persisted Blims events.
+    record event-list-request {
+        /// Workspace or repository directory.
+        working_directory: string,
+        /// Maximum number of events to return.
+        @default(100) limit: u64,
+    }
+
     /// Focused agent report summary.
     record agent-report {
         /// Report title.
@@ -230,30 +687,6 @@ interface blims {
         expected_latest_event_id: i64?,
     }
 
-    /// Work proposal summary.
-    record work-proposal-summary {
-        /// Proposal id.
-        id: string,
-        /// Task id.
-        task_id: string,
-        /// Initiative id.
-        initiative_id: string,
-        /// Agent id.
-        agent_id: string,
-        /// Bcode session id.
-        session_id: string,
-        /// Worktree path.
-        worktree_path: string,
-        /// Branch name.
-        branch: string,
-        /// Proposal status.
-        status: string,
-        /// Proposal summary.
-        summary: string,
-        /// Validation notes.
-        validation_notes: string,
-    }
-
     /// Request to register a task work proposal.
     record proposal-register-request {
         /// Workspace or repository directory.
@@ -324,20 +757,6 @@ interface blims {
         expected_latest_event_id: i64?,
     }
 
-    /// Persisted artifact summary.
-    record artifact-summary {
-        /// Artifact id.
-        id: string,
-        /// Parent initiative id.
-        initiative_id: string,
-        /// Artifact kind.
-        kind: string,
-        /// Artifact title.
-        title: string,
-        /// Artifact status.
-        status: string,
-    }
-
     record agent-stats-record {
         agent_id: string,
         traits: string,
@@ -388,28 +807,6 @@ interface blims {
         working_directory: string,
         /// Task id.
         task_id: string,
-    }
-
-    /// Persisted task summary.
-    record task-summary {
-        /// Task id.
-        id: string,
-        /// Parent initiative id.
-        initiative_id: string,
-        /// Task title.
-        title: string,
-        /// Task description.
-        description: string,
-        /// Task status.
-        status: string,
-        /// Assigned agent id, if any.
-        assigned_agent_id: string,
-        /// Task rationale.
-        rationale: string,
-        /// Current blocker text, if any.
-        blocker: string,
-        /// Task priority. Lower numbers sort first.
-        priority: i64,
     }
 
     /// Request to add CEO guidance.
@@ -490,18 +887,6 @@ interface blims {
         initiative_id: string,
     }
 
-    /// Persisted CEO guidance summary.
-    record guidance-summary {
-        /// Guidance id.
-        id: string,
-        /// Guidance text.
-        guidance: string,
-        /// Guidance strength label.
-        strength: string,
-        /// Whether this guidance is active.
-        active: bool,
-    }
-
     /// Request to add initiative-specific CEO guidance.
     record initiative-guidance-request {
         /// Workspace or repository directory.
@@ -532,20 +917,6 @@ interface blims {
         causation_id: string?,
         /// Optional expected latest event id for optimistic concurrency.
         expected_latest_event_id: i64?,
-    }
-
-    /// Persisted initiative summary.
-    record initiative-summary {
-        /// Initiative id.
-        id: string,
-        /// Initiative title.
-        title: string,
-        /// Initiative description.
-        description: string,
-        /// Initiative status.
-        status: string,
-        /// Initiative priority. Lower numbers sort first.
-        priority: i64,
     }
 
     /// Request to create a company initiative.
@@ -903,4 +1274,32 @@ interface blims {
     command report-department(request: department-report-request) -> department-report;
     /// `report.agent`.
     command report-agent(request: agent-report-request) -> agent-report;
+    /// `event.list`.
+    command event-list(request: event-list-request) -> list<blims-event-summary>;
+    /// `event.rebuild_projections`.
+    command event-rebuild-projections(request: workspace-request) -> projection-rebuild-report;
+    /// `command.submit`.
+    command command-submit(request: command-submit-request) -> command-submit-response;
+    /// `operation.list`.
+    command operation-list(request: operation-list-request) -> list<blims-operation-summary>;
+    /// `operation.claim_next`.
+    command operation-claim-next(request: operation-claim-next-request) -> blims-operation-summary?;
+    /// `operation.complete`.
+    command operation-complete(request: operation-complete-request) -> blims-operation-summary;
+    /// `operation.fail`.
+    command operation-fail(request: operation-fail-request) -> blims-operation-summary;
+    /// `operation.run_claimed`.
+    command operation-run-claimed(request: operation-run-claimed-request) -> blims-operation-summary;
+    /// `scheduler.tick`.
+    command scheduler-tick(request: scheduler-tick-request) -> scheduler-tick-report;
+    /// `projection.dashboard.get`.
+    command projection-dashboard-get(request: workspace-request) -> dashboard-projection;
+    /// `projection.world.get`.
+    command projection-world-get(request: workspace-request) -> world-snapshot;
+    /// `projection.ai_work.get`.
+    command projection-ai-work-get(request: ai-work-list-request) -> list<prepared-ai-work-item>;
+    /// `projection.activity.get`.
+    command projection-activity-get(request: activity-list-request) -> list<activity-item>;
+    /// `projection.ceo_inbox.get`.
+    command projection-ceo-inbox-get(request: ceo-inbox-request) -> list<ceo-inbox-item>;
 }
