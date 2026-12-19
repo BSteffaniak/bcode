@@ -55,9 +55,13 @@ struct Live {
 impl Live {
     fn start(path: &Path, config: EngineConfig, source: SourceKind) -> Self {
         let repo = Repository::discover(path, CommandLog::default()).unwrap();
+        Self::start_repository(&repo, config, source)
+    }
+
+    fn start_repository(repo: &Repository, config: EngineConfig, source: SourceKind) -> Self {
         let (sender, updates) = mpsc::channel();
         let session = LocalSession::start(
-            &repo,
+            repo,
             config,
             Some(source),
             std::sync::Arc::new(move |update| {
@@ -259,6 +263,155 @@ fn staging_and_committing_follow_the_index_and_head() {
         live.wait("the unstaged file", |live| {
             live.entry("b.txt").is_some_and(StatusEntry::is_untracked)
         });
+        assert_eq!(live.stats.full_scans, 1, "{source:?}");
+    }
+}
+
+/// A git executable that, the first time it runs a `git status` whose arguments match the
+/// shell pattern `status`, after `armed` is created, runs `before` just before it and
+/// `after` just after it, as another git command racing live state would. Returns the
+/// executable and the file arming it.
+#[cfg(unix)]
+fn racing_git(dir: &Path, status: &str, before: &str, after: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let armed = dir.join("armed");
+    let output = dir.join("status-output");
+    let program = dir.join("git");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             {status})\n\
+             \x20 if rm '{armed}' 2>/dev/null; then\n\
+             \x20   {before} || exit 1\n\
+             \x20   git \"$@\" > '{output}'; code=$?\n\
+             \x20   {after} || exit 1\n\
+             \x20   cat '{output}'; exit $code\n\
+             \x20 fi;;\n\
+             esac\n\
+             exec git \"$@\"\n",
+            armed = armed.display(),
+            output = output.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (program, armed)
+}
+
+/// Staged by `racing_git` around a status read, then unstaged again.
+#[cfg(unix)]
+const STAGE_AROUND: (&str, &str) = ("git add b.txt", "git rm --cached --quiet b.txt");
+
+#[cfg(unix)]
+#[test]
+fn index_writes_around_a_path_check_are_checked_again() {
+    for source in SOURCES {
+        let repo = repository();
+        let path = repo.path();
+        let tools = tempfile::tempdir().unwrap();
+        let (program, armed) = racing_git(
+            tools.path(),
+            "*status*' -- b.txt'",
+            STAGE_AROUND.0,
+            STAGE_AROUND.1,
+        );
+        let racing = Repository::discover(path, CommandLog::default())
+            .unwrap()
+            .with_program(&program);
+        let mut live = Live::start_repository(&racing, counting(), source);
+
+        // The check of the new file reads the index as it was, then a status that sees it
+        // staged; the index is back as it was before the next event comes.
+        std::fs::write(&armed, "").unwrap();
+        std::fs::write(path.join("b.txt"), "b\n").unwrap();
+        live.wait("the status that saw it staged", |live| {
+            live.entry("b.txt")
+                .is_some_and(|entry| entry.index == ChangeKind::Added)
+        });
+        assert!(!armed.exists(), "{source:?}");
+        live.wait("the unstaged file", |live| {
+            live.entry("b.txt").is_some_and(StatusEntry::is_untracked)
+        });
+        assert_eq!(live.stats.full_scans, 1, "{source:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn index_writes_around_a_full_scan_are_checked_again() {
+    for source in SOURCES {
+        let repo = repository();
+        let path = repo.path();
+        std::fs::write(path.join("b.txt"), "b\n").unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let (program, armed) =
+            racing_git(tools.path(), "*' status '*", STAGE_AROUND.0, STAGE_AROUND.1);
+        let racing = Repository::discover(path, CommandLog::default())
+            .unwrap()
+            .with_program(&program);
+        std::fs::write(&armed, "").unwrap();
+        let mut live = Live::start_repository(&racing, counting(), source);
+        assert!(!armed.exists(), "{source:?}");
+        assert!(
+            live.entry("b.txt")
+                .is_some_and(|entry| entry.index == ChangeKind::Added),
+            "{source:?}: the scan saw it staged"
+        );
+        live.wait("the unstaged file", |live| {
+            live.entry("b.txt").is_some_and(StatusEntry::is_untracked)
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn head_moves_around_a_path_check_are_checked_again() {
+    for source in SOURCES {
+        let repo = repository();
+        let path = repo.path();
+        // A commit `HEAD` visits while a status runs, then leaves again.
+        std::fs::write(path.join("a.txt"), "1\n2\n").unwrap();
+        git(path, &["commit", "--quiet", "-am", "visited"]);
+        let visited = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let visited = visited.trim();
+        git(path, &["reset", "--quiet", "--soft", "HEAD~1"]);
+        git(path, &["reset", "--quiet"]);
+        let tools = tempfile::tempdir().unwrap();
+        let (program, armed) = racing_git(
+            tools.path(),
+            "*status*' -- a.txt'",
+            &format!("git update-ref refs/heads/main {visited}"),
+            "git update-ref refs/heads/main HEAD~1",
+        );
+        let racing = Repository::discover(path, CommandLog::default())
+            .unwrap()
+            .with_program(&program);
+        let mut live = Live::start_repository(&racing, counting(), source);
+        let unstaged = |live: &Live| {
+            live.entry("a.txt").is_some_and(|entry| {
+                entry.index == ChangeKind::Unmodified && entry.worktree == ChangeKind::Modified
+            })
+        };
+        assert!(unstaged(&live), "{source:?}");
+
+        std::fs::write(&armed, "").unwrap();
+        std::fs::write(path.join("a.txt"), "1\n2\n").unwrap();
+        live.wait("the status measured against the visited commit", |live| {
+            !unstaged(live)
+        });
+        assert!(!armed.exists(), "{source:?}");
+        live.wait("the edit measured against HEAD again", unstaged);
         assert_eq!(live.stats.full_scans, 1, "{source:?}");
     }
 }

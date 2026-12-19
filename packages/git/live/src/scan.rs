@@ -29,6 +29,12 @@ pub trait StatusScanner: Send {
     /// # Errors
     /// * [`GitError`] when git fails.
     fn full_status(&mut self, repo: &Repository) -> Result<StatusSnapshot, GitError>;
+
+    /// Whether a scan may write the index itself (to save what speeds up the next one), so
+    /// the index file being replaced during a scan does not mean another command changed it.
+    fn rewrites_index(&self) -> bool {
+        false
+    }
 }
 
 /// Plain `git status`.
@@ -69,6 +75,10 @@ impl StatusScanner for FsmonitorScanner {
             }
         }
         PlainScanner.full_status(repo)
+    }
+
+    fn rewrites_index(&self) -> bool {
+        !self.unavailable
     }
 }
 

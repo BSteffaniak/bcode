@@ -216,6 +216,13 @@ impl Repository {
         })
     }
 
+    /// This repository, run with a specific git executable.
+    #[must_use]
+    pub fn with_program(mut self, program: impl Into<OsString>) -> Self {
+        self.runner = self.runner.with_program(program);
+        self
+    }
+
     /// Repository paths.
     #[must_use]
     pub const fn paths(&self) -> &RepoPaths {

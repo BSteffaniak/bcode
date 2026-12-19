@@ -66,7 +66,37 @@ pub struct WorktreeState {
     untracked: BTreeMap<String, CachedCount>,
     /// Index fingerprints, to tell which entries an index rewrite changed.
     index: Option<BTreeMap<String, u64>>,
+    /// Paths whose status was read while the index was being replaced, so it may show an
+    /// index other than the fingerprints do; checked again at the next index change.
+    index_unsettled: BTreeSet<String>,
     head: Option<String>,
+    /// Paths whose status was measured against another `HEAD` than [`Self::head`]
+    /// (everything when it holds the empty path); checked again at the next `HEAD` reading.
+    head_unsettled: BTreeSet<String>,
+}
+
+/// Identity of the index file. git replaces the index by renaming a new file over it, so
+/// any write, even one restoring earlier contents, changes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&metadata),
+        })
+    }
 }
 
 impl WorktreeState {
@@ -90,8 +120,14 @@ impl WorktreeState {
             unstaged: BTreeMap::new(),
             untracked: BTreeMap::new(),
             index: None,
+            index_unsettled: BTreeSet::new(),
             head: None,
+            head_unsettled: BTreeSet::new(),
         }
+    }
+
+    fn index_stamp(&self) -> Option<FileStamp> {
+        FileStamp::of(&self.git_dir.join("index"))
     }
 
     /// Scan everything again.
@@ -100,7 +136,10 @@ impl WorktreeState {
         let modes = self.modes;
         // Readings that tell what changed later are taken before the status they stand for,
         // so they are never newer than it: a change between the two is seen again, not lost.
-        // Each step's independent queries run at once.
+        // Each step's independent queries run at once. Whether another command replaced the
+        // index meanwhile is checked afterwards: the status may then show either index, and
+        // only knowing that keeps a later index matching the earlier reading from hiding it.
+        let stamp = self.index_stamp();
         let (index, head) = std::thread::scope(|scope| {
             let head = scope.spawn(|| repo.rev_parse("HEAD").ok());
             let index = repo.index_fingerprints(None).ok();
@@ -133,8 +172,26 @@ impl WorktreeState {
             )
         });
         let status = status?;
+        let index = if self.index_stamp() == stamp {
+            index
+        } else if scanner.rewrites_index() {
+            // The scan's own write keeps the entries; another command's changes them.
+            repo.index_fingerprints(None)
+                .ok()
+                .filter(|after| index.as_ref() == Some(after))
+        } else {
+            None
+        };
         self.loaded = true;
         self.index = index;
+        self.index_unsettled.clear();
+        // The status names the `HEAD` it measured against; another than the one read
+        // before means `HEAD` moved meanwhile, and may move back before it is read again.
+        self.head_unsettled = if status.branch.oid == head {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([String::new()])
+        };
         self.head = head;
         self.branch = status.branch;
         self.entries = status
@@ -170,6 +227,7 @@ impl WorktreeState {
         let list: Vec<String> = paths.iter().cloned().collect();
         // As in a full scan, the index reading for these paths comes first. `HEAD` is left
         // alone: only a reading of how it moved may advance it, so no move goes unchecked.
+        let stamp = self.index_stamp();
         if self.index.is_some() {
             let fresh = self.repo.index_fingerprints(Some(&list))?;
             if let Some(index) = &mut self.index {
@@ -178,6 +236,9 @@ impl WorktreeState {
             }
         }
         let status = self.repo.status_scoped(StatusScope::Paths(&list))?;
+        if status.branch.oid != self.head {
+            self.head_unsettled.extend(paths.iter().cloned());
+        }
         self.branch = status.branch;
         self.entries.retain(|path, entry| {
             !(covers(&paths, path)
@@ -205,6 +266,12 @@ impl WorktreeState {
             recount(CountTarget::Staged, &mut self.staged)?;
             recount(CountTarget::Unstaged, &mut self.unstaged)?;
         }
+        // Another command replaced the index while these paths were read: what was read may
+        // show an index other than the fingerprints, and a later index matching them would
+        // hide it. That replacement's own event comes after this round and checks them again.
+        if self.index_stamp() != stamp {
+            self.index_unsettled.extend(paths.iter().cloned());
+        }
         self.recount_untracked(Some(&paths));
         Ok(true)
     }
@@ -213,6 +280,7 @@ impl WorktreeState {
     /// reading to compare with.
     pub fn index_changes(&mut self) -> Result<Option<BTreeSet<String>>, GitError> {
         let current = self.repo.index_fingerprints(None)?;
+        let unsettled = std::mem::take(&mut self.index_unsettled);
         let Some(previous) = self.index.replace(current) else {
             return Ok(None);
         };
@@ -228,19 +296,30 @@ impl WorktreeState {
                 .filter(|path| !previous.contains_key(*path))
                 .cloned(),
         );
+        changed.extend(unsettled);
         Ok(Some(changed))
     }
 
     /// How `HEAD` moved since last seen.
     pub fn head_move(&mut self) -> Result<HeadMove, GitError> {
         let current = self.repo.rev_parse("HEAD").ok();
-        if current == self.head {
-            return Ok(HeadMove::Same);
-        }
-        let previous = std::mem::replace(&mut self.head, current.clone());
-        Ok(match (previous, current) {
-            (Some(from), Some(to)) => HeadMove::Paths(self.repo.paths_between(&from, &to)?),
-            _ => HeadMove::Unknown,
+        let mut paths = if current == self.head {
+            Vec::new()
+        } else {
+            let previous = std::mem::replace(&mut self.head, current.clone());
+            let (Some(from), Some(to)) = (previous, current) else {
+                self.head_unsettled.clear();
+                return Ok(HeadMove::Unknown);
+            };
+            self.repo.paths_between(&from, &to)?
+        };
+        // Paths last measured against another `HEAD` are checked too, even when `HEAD` is
+        // back where it was last read.
+        paths.extend(std::mem::take(&mut self.head_unsettled));
+        Ok(if paths.is_empty() {
+            HeadMove::Same
+        } else {
+            HeadMove::Paths(paths)
         })
     }
 
