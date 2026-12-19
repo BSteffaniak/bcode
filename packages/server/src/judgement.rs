@@ -590,7 +590,7 @@ pub async fn validate_setup_selection(
     if !manifest
         .services
         .iter()
-        .any(|service| service.interface_id == judgement::INTERFACE_ID)
+        .any(|service| service.interface_id == judgement::provider_contract::INTERFACE_ID_STR)
     {
         return false;
     }
@@ -627,11 +627,11 @@ pub async fn validate_setup_selection(
     }
     let listing: Result<ModelList, _> = state
         .plugins
-        .invoke_service_json_scoped_with_timeout(
+        .invoke_endpoint_scoped_with_timeout::<judgement::provider_contract::client::ModelsEndpoint>(
             &selection.provider_plugin_id,
-            judgement::INTERFACE_ID,
-            judgement::OP_MODELS,
-            &context,
+            &judgement::provider_contract::client::ModelsRequest {
+                context: context.clone(),
+            },
             PluginInvocationScope::Global,
             DISCOVERY_TIMEOUT,
         )
@@ -680,7 +680,7 @@ async fn setup_catalog_with_config_observed(
         if !manifest
             .services
             .iter()
-            .any(|service| service.interface_id == judgement::INTERFACE_ID)
+            .any(|service| service.interface_id == judgement::provider_contract::INTERFACE_ID_STR)
         {
             continue;
         }
@@ -793,11 +793,11 @@ async fn setup_provider(
     observation.model_listing_invocations += 1;
     let listing: Result<ModelList, _> = state
         .plugins
-        .invoke_service_json_scoped_with_timeout(
+        .invoke_endpoint_scoped_with_timeout::<judgement::provider_contract::client::ModelsEndpoint>(
             plugin_id,
-            judgement::INTERFACE_ID,
-            judgement::OP_MODELS,
-            &discovery_context,
+            &judgement::provider_contract::client::ModelsRequest {
+                context: discovery_context.clone(),
+            },
             PluginInvocationScope::Global,
             DISCOVERY_TIMEOUT,
         )
@@ -899,10 +899,9 @@ async fn invoke_judgement_model_with_config_observed(
             .manifests()
             .get(provider_plugin_id)
             .is_some_and(|manifest| {
-                manifest
-                    .services
-                    .iter()
-                    .any(|service| service.interface_id == judgement::INTERFACE_ID)
+                manifest.services.iter().any(|service| {
+                    service.interface_id == judgement::provider_contract::INTERFACE_ID_STR
+                })
             })
     {
         return Err("judgement provider is not available");
@@ -935,11 +934,11 @@ async fn invoke_judgement_model_with_config_observed(
     observation.model_listing_invocations += 1;
     let listing: ModelList = state
         .plugins
-        .invoke_service_json_scoped_with_timeout(
+        .invoke_endpoint_scoped_with_timeout::<judgement::provider_contract::client::ModelsEndpoint>(
             provider_plugin_id,
-            judgement::INTERFACE_ID,
-            judgement::OP_MODELS,
-            &provider_context,
+            &judgement::provider_contract::client::ModelsRequest {
+                context: provider_context.clone(),
+            },
             PluginInvocationScope::Global,
             DISCOVERY_TIMEOUT,
         )
@@ -962,11 +961,11 @@ async fn invoke_judgement_model_with_config_observed(
     observation.inference_invocations += 1;
     let result: Response = state
         .plugins
-        .invoke_service_json_scoped_with_timeout(
+        .invoke_endpoint_scoped_with_timeout::<judgement::provider_contract::client::JudgeEndpoint>(
             provider_plugin_id,
-            judgement::INTERFACE_ID,
-            judgement::OP_JUDGE,
-            &envelope,
+            &judgement::provider_contract::client::JudgeRequest {
+                request: envelope.clone(),
+            },
             PluginInvocationScope::Global,
             JUDGEMENT_TIMEOUT,
         )

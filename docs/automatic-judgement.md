@@ -61,7 +61,7 @@ exactly once, never an exclusion list.
 
 The application owns resolution, credential delivery, verification caching, cancellation,
 timeouts, and backoff. Consumers own semantic questions and bounded triggers, not HTTP or
-authentication. Providers may advertise `bcode.judgement-verification/v1`; authentication
+authentication. Providers may advertise `judgement-verification/v1`; authentication
 acceptance and exact-model readiness are distinct facts. A model listing is not proof that
 inference can run, and a non-inference request is not guaranteed free.
 

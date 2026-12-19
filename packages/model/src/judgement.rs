@@ -5,20 +5,22 @@
 //! and the selected model before invoking it. None of these types contain provider wire formats.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-/// First compatible version of the judgement model provider plugin service.
-pub const INTERFACE_ID: &str = "bcode.judgement-model-provider/v1";
-/// Discover provider and model judgement capabilities.
-pub const OP_MODELS: &str = "models";
-/// Evaluate a batch of named questions against a single state.
-pub const OP_JUDGE: &str = "judge";
+/// The judgement provider contract, `judgement-model-provider/v1`, generated from
+/// `bpdl/judgement.bpdl`: model discovery and evaluation.
+pub use crate::judgement_bpdl::judgement_model_provider as provider_contract;
+pub use crate::judgement_bpdl::judgement_model_provider::{
+    Answer, Model, ModelList, ProviderRequest, Question, QuestionKind, Request, Response, State,
+    Usage,
+};
+/// The optional provider verification contract, `judgement-verification/v1`.
+pub use crate::judgement_bpdl::judgement_verification as verification_contract;
+pub use crate::judgement_bpdl::judgement_verification::{
+    AuthenticationStatus, ModelReadiness, VerificationMethod, VerificationRequest,
+    VerificationResult,
+};
 
-/// Optional provider-owned authentication and model-readiness verification capability.
-/// Providers may advertise this alongside v1 judgement without changing that interface.
-pub const VERIFICATION_INTERFACE_ID: &str = "bcode.judgement-verification/v1";
-/// Verify credentials and readiness without evaluating application state.
-pub const OP_VERIFY: &str = "verify";
 /// Application operation for advisory, failure-optional judgement.
 pub const OP_OPTIONAL_JUDGE: &str = "optional_judge";
 
@@ -492,71 +494,11 @@ impl TurnJudgementObservation {
     }
 }
 
-/// Transient provider verification envelope. Never persist or echo credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VerificationRequest {
-    /// Exact centrally resolved model.
-    pub model_id: String,
-    /// Host-resolved account context.
-    pub provider_context: crate::ProviderRequestContext,
-}
-
-/// Authentication evidence independent of quota and model readiness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthenticationStatus {
-    /// Upstream accepted these credentials.
-    Accepted,
-    /// Upstream explicitly rejected these credentials.
-    Rejected,
-    /// No conclusive authentication evidence.
-    Unknown,
-}
-
-/// Readiness of the exact requested model; failures must not imply rejected auth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelReadiness {
-    /// Ready for judgement.
-    Ready,
-    /// Model is not available to the account.
-    Unavailable,
-    /// Quota or rate limit prevents use.
-    QuotaLimited,
-    /// Retryable upstream failure.
-    TemporaryFailure,
-    /// Verification is unsupported by this provider.
-    Unsupported,
-    /// Authentication checked, but model readiness was not checked.
-    NotChecked,
-}
-
-/// Provider-owned verification mechanism, without transport details.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VerificationMethod {
-    /// Authentication-only discovery; no inference requested (billing is provider-owned).
-    AuthenticatedDiscovery,
-    /// A fixed harmless lightweight judgement was issued, potentially billed.
-    LightweightJudgement,
-}
-
-/// Secret-free, typed verification result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VerificationResult {
-    /// Provider-owned verification mechanism.
-    pub method: VerificationMethod,
-    /// Authentication evidence.
-    pub authentication: AuthenticationStatus,
-    /// Model readiness evidence.
-    pub model: ModelReadiness,
-}
-
 impl VerificationResult {
     /// Whether authentication and readiness permit a first useful judgement.
     /// `NotChecked` permits use only after independent central capability validation.
     #[must_use]
-    pub const fn is_ready(self) -> bool {
+    pub const fn is_ready(&self) -> bool {
         matches!(self.authentication, AuthenticationStatus::Accepted)
             && matches!(
                 self.model,
@@ -584,7 +526,7 @@ pub struct OptionalRequest {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionalRoute {
-    /// A dedicated `bcode.judgement-model-provider/v1` provider, selected centrally.
+    /// A dedicated `judgement-model-provider/v1` provider, selected centrally.
     #[default]
     Judgement,
     /// The calling session's own conversational model, asked for strict structured output.
@@ -835,18 +777,6 @@ impl Default for OptionalOperationObservation {
 /// This is not a provider plugin interface and must not be routed to providers directly.
 pub const JUDGEMENT_APPLICATION_INTERFACE_ID: &str = "bcode.judgement-application/v1";
 
-/// The semantic operation supported by a judgement model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuestionKind {
-    /// Select an option from a finite set.
-    Choice,
-    /// Rate on an ordered rubric.
-    Score,
-    /// Estimate whether a statement holds.
-    YesNo,
-}
-
 /// One application-checked selection for a non-conversational evaluator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupSelection {
@@ -885,61 +815,6 @@ pub struct SetupProvider {
     pub unavailable_reason: Option<String>,
 }
 
-/// Provider-advertised models and their supported question kinds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelList {
-    /// Provider identifier (not an API URL or credential).
-    pub provider_id: String,
-    /// Question kinds implemented by this provider surface. Model support is checked separately.
-    pub question_kinds: BTreeSet<QuestionKind>,
-    /// Models the provider can serve.
-    pub models: Vec<Model>,
-}
-
-/// Judgement capability for one model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Model {
-    /// Provider-native model ID, resolved by the application catalog.
-    pub model_id: String,
-    /// Question kinds known to be supported. Absence means unsupported, not inferred.
-    pub question_kinds: BTreeSet<QuestionKind>,
-}
-
-/// State to evaluate, kept as JSON-compatible text or structured data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum State {
-    /// Plain text state.
-    Text(String),
-    /// Structured state.
-    Structured(serde_json::Value),
-}
-
-/// One named question. Option IDs and rubric levels are supplied by the caller.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Question {
-    /// Pick exactly one option; map keys are stable caller-owned IDs.
-    Choice {
-        /// The question to ask.
-        instructions: String,
-        /// Option ID to human-readable description.
-        options: BTreeMap<String, String>,
-    },
-    /// Rate against an ordered rubric, from lowest to highest.
-    Score {
-        /// The question to ask.
-        instructions: String,
-        /// Nonempty descriptive ordered levels.
-        levels: Vec<String>,
-    },
-    /// Probability that a statement is true.
-    YesNo {
-        /// Statement or question to evaluate.
-        instructions: String,
-    },
-}
-
 impl Question {
     /// The capability needed to answer this question.
     #[must_use]
@@ -950,75 +825,6 @@ impl Question {
             Self::YesNo { .. } => QuestionKind::YesNo,
         }
     }
-}
-
-/// One non-conversational invocation. Authentication stays in application/provider routing,
-/// never in the judgement state or persisted session messages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Request {
-    /// Selected catalog model ID.
-    pub model_id: String,
-    /// Data to judge.
-    pub state: State,
-    /// Caller-owned question IDs to questions.
-    pub questions: BTreeMap<String, Question>,
-}
-
-/// Provider-side invocation envelope. Applications resolve credentials independently of the
-/// caller's judgement state; provider plugins may not persist or echo this context.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderRequest {
-    /// Judgement request after central model identity resolution.
-    pub judgement: Request,
-    /// Transient, host-resolved credential and provider settings.
-    pub provider_context: crate::ProviderRequestContext,
-}
-
-/// A typed answer. Probability values are in [0, 1], not assertions of certainty.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Answer {
-    /// Selected option, with optional distribution over the requested options.
-    Choice {
-        /// Selected caller-owned option ID.
-        selected: String,
-        /// Probability by option ID, if the provider supplies it.
-        probabilities: Option<BTreeMap<String, f64>>,
-        /// Provider-reported confidence if available.
-        confidence: Option<f64>,
-    },
-    /// Numeric position on the ordered rubric (zero based).
-    Score {
-        /// Rating in the inclusive range from zero to the last rubric level.
-        value: f64,
-        /// Probability for each rubric level in order, if supplied.
-        probabilities: Option<Vec<f64>>,
-        /// Provider-reported confidence if available.
-        confidence: Option<f64>,
-    },
-    /// Estimated probability that the statement is true.
-    YesNo {
-        /// Probability in [0, 1].
-        probability: f64,
-    },
-}
-
-/// Normalized token usage, when supplied by the provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Usage {
-    /// Input token count.
-    pub input_tokens: u64,
-    /// Output token count (may be zero for non-generative models).
-    pub output_tokens: u64,
-}
-
-/// Complete answer set for one request; never a stream of assistant text.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Response {
-    /// Exact caller-owned IDs and corresponding typed answers.
-    pub answers: BTreeMap<String, Answer>,
-    /// Provider-reported usage when available; do not estimate it here.
-    pub usage: Option<Usage>,
 }
 
 /// Defensive contract limit on encoded state and questions (including all strings).
@@ -1200,6 +1006,60 @@ fn valid_confidence(value: Option<f64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    /// Eval capture artifacts store optional-operation observations, which carry the
+    /// contract's usage and question kinds; the generated types read the stored form.
+    #[test]
+    fn stored_observation_reads_through_generated_usage_and_question_kinds() {
+        let stored = serde_json::json!({
+            "outcome": "advice",
+            "discovery_invocations": 1,
+            "model_listing_invocations": 1,
+            "verification_invocations": 1,
+            "inference_invocations": 1,
+            "elapsed_ms": 12,
+            "verification_cache_hit": false,
+            "effective_provider": "bcode.fake-provider",
+            "effective_model": "fake-judgement",
+            "inference_usage": {"input_tokens": 10, "output_tokens": 2},
+            "verification_usage": null,
+            "verification_cost_usd": null,
+            "transport_attempts": null,
+            "decision": {
+                "schema_version": 1,
+                "question_count": 1,
+                "questions": [{"ordinal": 0, "kind": "yes_no", "alternatives": 0}],
+                "omitted_questions": 0,
+                "answers": [{
+                    "question": 0,
+                    "kind": "yes_no",
+                    "value": 0.75,
+                    "selected_option": null,
+                    "probabilities": null,
+                    "omitted_probabilities": 0,
+                    "confidence": null
+                }],
+                "omitted_answers": 0,
+                "producer_omitted_evidence": null,
+                "applied": null
+            }
+        });
+        let observation: OptionalOperationObservation =
+            serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(
+            observation.inference_usage,
+            Some(Usage {
+                input_tokens: 10,
+                output_tokens: 2,
+            })
+        );
+        let decision = observation.decision.as_ref().unwrap();
+        assert_eq!(decision.questions[0].kind, QuestionKind::YesNo);
+        let mut written = serde_json::to_value(&observation).unwrap();
+        written.as_object_mut().unwrap().remove("failure");
+        assert_eq!(written, stored);
+    }
 
     #[test]
     fn observation_failure_is_bounded_optional_and_compatible() {
@@ -1321,11 +1181,11 @@ mod tests {
         };
         let model = Model {
             model_id: "model".into(),
-            question_kinds: BTreeSet::from([
+            question_kinds: vec![
                 QuestionKind::Choice,
                 QuestionKind::Score,
                 QuestionKind::YesNo,
-            ]),
+            ],
         };
         let response = Response {
             answers: BTreeMap::from([
@@ -1370,9 +1230,11 @@ mod tests {
     #[test]
     fn rejects_unsupported_and_inconsistent_answers() {
         let (request, mut model, mut response) = fixture();
-        model.question_kinds.remove(&QuestionKind::Score);
+        model
+            .question_kinds
+            .retain(|kind| *kind != QuestionKind::Score);
         assert!(validate_response(&request, &model, &response).is_err());
-        model.question_kinds.insert(QuestionKind::Score);
+        model.question_kinds.push(QuestionKind::Score);
         response.answers.insert(
             "c".into(),
             Answer::YesNo {
@@ -1393,11 +1255,11 @@ mod tests {
         let (request, model, response) = fixture();
         let mut listing = ModelList {
             provider_id: "fake".into(),
-            question_kinds: BTreeSet::from([QuestionKind::Choice, QuestionKind::YesNo]),
+            question_kinds: vec![QuestionKind::Choice, QuestionKind::YesNo],
             models: vec![model],
         };
         assert!(select_supported_model(&request, &listing).is_err());
-        listing.question_kinds.insert(QuestionKind::Score);
+        listing.question_kinds.push(QuestionKind::Score);
         let selected = select_supported_model(&request, &listing).unwrap();
         validate_response(&request, selected, &response).unwrap();
         listing.models.clear();

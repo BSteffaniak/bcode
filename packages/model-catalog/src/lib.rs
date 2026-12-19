@@ -2448,7 +2448,7 @@ mod tests {
     #[tokio::test]
     async fn judgement_resolution_uses_catalog_identity_and_advertised_capabilities() {
         use bcode_model::judgement::{Model, ModelList, Question, QuestionKind, Request, State};
-        use std::collections::{BTreeMap, BTreeSet};
+        use std::collections::BTreeMap;
 
         let resolver = super::ModelCatalogResolver::embedded();
         let catalog = resolver.catalog_snapshot().await;
@@ -2472,10 +2472,10 @@ mod tests {
         };
         let mut list = ModelList {
             provider_id: "bedrock".into(),
-            question_kinds: BTreeSet::from([QuestionKind::YesNo]),
+            question_kinds: vec![QuestionKind::YesNo],
             models: vec![Model {
                 model_id: canonical.into(),
-                question_kinds: BTreeSet::from([QuestionKind::YesNo]),
+                question_kinds: vec![QuestionKind::YesNo],
             }],
         };
         assert_eq!(
@@ -2501,7 +2501,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        list.question_kinds.insert(QuestionKind::YesNo);
+        list.question_kinds.push(QuestionKind::YesNo);
         list.models[0].question_kinds.clear();
         assert!(
             resolver
@@ -2509,7 +2509,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        list.models[0].question_kinds.insert(QuestionKind::YesNo);
+        list.models[0].question_kinds.push(QuestionKind::YesNo);
         list.provider_id = "wrong".into();
         assert!(
             resolver

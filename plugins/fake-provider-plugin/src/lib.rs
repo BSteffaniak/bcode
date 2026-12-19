@@ -519,8 +519,10 @@ impl FakeProviderPlugin {
         workers.drain()
     }
     fn invoke_provider_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == bcode_model::judgement::INTERFACE_ID
-            || context.request.interface_id == bcode_model::judgement::VERIFICATION_INTERFACE_ID
+        if context.request.interface_id
+            == bcode_model::judgement::provider_contract::INTERFACE_ID_STR
+            || context.request.interface_id
+                == bcode_model::judgement::verification_contract::INTERFACE_ID_STR
         {
             if context.cancellation.is_cancelled() {
                 return ServiceResponse::error("cancelled", "judgement invocation cancelled");

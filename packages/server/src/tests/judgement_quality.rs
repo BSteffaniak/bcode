@@ -448,29 +448,33 @@ impl bcode_plugin_sdk::RustPlugin for CountedProvider {
         {
             REQUESTS.lock().unwrap().push(request.request);
         }
-        if context.request.interface_id == judgement::INTERFACE_ID
-            || context.request.interface_id == judgement::VERIFICATION_INTERFACE_ID
+        let judge = context.request.interface_id == judgement::provider_contract::INTERFACE_ID_STR
+            && context.request.operation == judgement::provider_contract::OP_JUDGE.as_str();
+        if context.request.interface_id == judgement::provider_contract::INTERFACE_ID_STR
+            || context.request.interface_id == judgement::verification_contract::INTERFACE_ID_STR
         {
             let mut calls = CALLS.lock().unwrap();
-            match context.request.operation.as_str() {
-                judgement::OP_MODELS => calls.discovery += 1,
-                judgement::OP_VERIFY => calls.verification += 1,
-                judgement::OP_JUDGE => calls.inference += 1,
-                _ => {}
+            let operation = context.request.operation.as_str();
+            if operation == judgement::provider_contract::OP_MODELS.as_str() {
+                calls.discovery += 1;
+            } else if operation == judgement::verification_contract::OP_VERIFY.as_str() {
+                calls.verification += 1;
+            } else if judge {
+                calls.inference += 1;
             }
         }
-        if context.request.operation == judgement::OP_JUDGE && FAIL.load(Ordering::SeqCst) {
+        if judge && FAIL.load(Ordering::SeqCst) {
             return bcode_plugin_sdk::ServiceResponse::error(
                 "offline_failure",
                 "offline fixture failure",
             );
         }
-        let judged = if context.request.operation == judgement::OP_JUDGE {
-            context
-                .request
-                .payload_json::<judgement::ProviderRequest>()
-                .ok()
-                .map(|envelope| envelope.judgement)
+        let judged = if judge {
+            bcode_plugin_sdk::decode_endpoint_request::<
+                judgement::provider_contract::client::JudgeEndpoint,
+            >(&context.request)
+            .ok()
+            .map(|call| call.request.judgement)
         } else {
             None
         };

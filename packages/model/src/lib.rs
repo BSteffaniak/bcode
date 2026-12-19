@@ -57,6 +57,22 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/model_provider.rs"));
 }
 
+/// The judgement contracts generated from `bpdl/judgement.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod judgement_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/judgement.rs"));
+}
+
+// The judgement contract names the model-provider types it imports by this crate's path.
+extern crate self as bcode_model;
+
 pub use bcode_session_models::{OriginalUsage, ReasoningActivityEvent};
 /// Interface identity, operations, endpoints and provider bindings of the generated contract.
 pub use bpdl::model_provider as contract;

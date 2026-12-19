@@ -13,7 +13,7 @@ use bcode_model::judgement::{
 };
 use bcode_plugin_sdk::ServiceCancellation;
 use bcode_plugin_sdk::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -110,17 +110,23 @@ fn jev_auth_contribution() -> bcode_provider_auth_models::AuthProviderContributi
 }
 
 fn invoke(request: &ServiceRequest, cancellation: &ServiceCancellation) -> ServiceResponse {
-    let verification = request.interface_id == judgement::VERIFICATION_INTERFACE_ID;
-    if request.interface_id != judgement::INTERFACE_ID && !verification {
+    use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
+    use judgement::provider_contract::client::{JudgeEndpoint, ModelsEndpoint};
+    use judgement::verification_contract::client::VerifyEndpoint;
+    let operation = request.operation.as_str();
+    let verification = request.interface_id == judgement::verification_contract::INTERFACE_ID_STR;
+    if verification {
+        if operation != judgement::verification_contract::OP_VERIFY.as_str() {
+            return ServiceResponse::error(
+                "unsupported_operation",
+                "unsupported verification operation",
+            );
+        }
+    } else if request.interface_id != judgement::provider_contract::INTERFACE_ID_STR {
         return ServiceResponse::error("unsupported_interface", "unsupported judgement interface");
-    }
-    if verification && request.operation != judgement::OP_VERIFY {
-        return ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported verification operation",
-        );
-    }
-    if !verification && request.operation == judgement::OP_VERIFY {
+    } else if operation != judgement::provider_contract::OP_MODELS.as_str()
+        && operation != judgement::provider_contract::OP_JUDGE.as_str()
+    {
         return ServiceResponse::error("unsupported_operation", "unsupported judgement operation");
     }
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -129,42 +135,37 @@ fn invoke(request: &ServiceRequest, cancellation: &ServiceCancellation) -> Servi
     else {
         return ServiceResponse::error("runtime_unavailable", "provider runtime unavailable");
     };
-    match request.operation.as_str() {
-        judgement::OP_VERIFY => {
-            let Ok(envelope) = request.payload_json::<judgement::VerificationRequest>() else {
-                return ServiceResponse::error("invalid_request", "invalid verification request");
-            };
-            match runtime.block_on(cancel_on_signal(verify(&envelope), cancellation)) {
-                Ok(result) => encode(&result),
-                Err(error) => ServiceResponse::error("cancelled", error),
-            }
-        }
-        judgement::OP_MODELS => {
-            let Ok(context) = request.payload_json::<ProviderRequestContext>() else {
-                return ServiceResponse::error(
-                    "invalid_request",
-                    "invalid model discovery request",
-                );
-            };
-            match runtime.block_on(cancel_on_signal(discover_models(&context), cancellation)) {
-                Ok(list) => encode(&list),
-                Err(error) => ServiceResponse::error(error, error),
-            }
-        }
-        judgement::OP_JUDGE => {
-            let Ok(envelope) = request.payload_json::<ProviderRequest>() else {
-                return ServiceResponse::error("invalid_request", "invalid judgement request");
-            };
-            match runtime.block_on(diagnostics::scope(async {
-                let result = cancel_on_signal(judge(&envelope), cancellation).await;
-                diagnostics::outcome(&result);
-                result
-            })) {
-                Ok(result) => encode(&result),
-                Err(error) => ServiceResponse::error(error, error),
-            }
-        }
-        _ => ServiceResponse::error("unsupported_operation", "unsupported judgement operation"),
+    if verification {
+        let envelope = match decode_endpoint_request::<VerifyEndpoint>(request) {
+            Ok(call) => call.request,
+            Err(response) => return response,
+        };
+        return match runtime.block_on(cancel_on_signal(verify(&envelope), cancellation)) {
+            Ok(result) => endpoint_response::<VerifyEndpoint>(&result),
+            Err(error) => ServiceResponse::error("cancelled", error),
+        };
+    }
+    if operation == judgement::provider_contract::OP_MODELS.as_str() {
+        let context = match decode_endpoint_request::<ModelsEndpoint>(request) {
+            Ok(call) => call.context,
+            Err(response) => return response,
+        };
+        return match runtime.block_on(cancel_on_signal(discover_models(&context), cancellation)) {
+            Ok(list) => endpoint_response::<ModelsEndpoint>(&list),
+            Err(error) => ServiceResponse::error(error, error),
+        };
+    }
+    let envelope = match decode_endpoint_request::<JudgeEndpoint>(request) {
+        Ok(call) => call.request,
+        Err(response) => return response,
+    };
+    match runtime.block_on(diagnostics::scope(async {
+        let result = cancel_on_signal(judge(&envelope), cancellation).await;
+        diagnostics::outcome(&result);
+        result
+    })) {
+        Ok(result) => endpoint_response::<JudgeEndpoint>(&result),
+        Err(error) => ServiceResponse::error(error, error),
     }
 }
 
@@ -182,12 +183,6 @@ async fn cancel_on_signal<T>(
             () = tokio::time::sleep(Duration::from_millis(20)) => {}
         }
     }
-}
-
-fn encode<T: Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value).unwrap_or_else(|_| {
-        ServiceResponse::error("encode_failed", "provider response encoding failed")
-    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -344,12 +339,12 @@ async fn read_bounded(
     Ok(bytes)
 }
 
-fn supported_kinds() -> BTreeSet<QuestionKind> {
-    BTreeSet::from([
+fn supported_kinds() -> Vec<QuestionKind> {
+    vec![
         QuestionKind::Choice,
         QuestionKind::Score,
         QuestionKind::YesNo,
-    ])
+    ]
 }
 
 async fn discover_models(context: &ProviderRequestContext) -> Result<ModelList, &'static str> {
@@ -871,15 +866,15 @@ mod tests {
     fn cancelled_verification_does_not_issue_a_probe() {
         let signal = ServiceCancellation::default();
         signal.cancel();
-        let request = ServiceRequest {
-            interface_id: judgement::VERIFICATION_INTERFACE_ID.into(),
-            operation: judgement::OP_VERIFY.into(),
-            payload: serde_json::to_vec(&judgement::VerificationRequest {
+        let request = bcode_plugin_sdk::endpoint_request::<
+            judgement::verification_contract::client::VerifyEndpoint,
+        >(&judgement::verification_contract::client::VerifyRequest {
+            request: judgement::VerificationRequest {
                 model_id: MODEL_ALIAS.into(),
                 provider_context: context("http://127.0.0.1:1".into()),
-            })
-            .unwrap(),
-        };
+            },
+        })
+        .unwrap();
         let response = invoke(&request, &signal);
         assert!(response.error.is_some());
     }

@@ -1,6 +1,6 @@
 # TypeSafe Jev judgement provider
 
-Jev implements `bcode.judgement-model-provider/v1`, not the conversational model-provider
+Jev implements `judgement-model-provider/v1`, not the conversational model-provider
 interfaces. It answers bounded Choice, Score, and YesNo questions; it cannot be selected as
 a chat, text-generating, or tool-calling model. The auth provider ID is `jev`; the plugin
 route is `bcode.jev`.
@@ -30,7 +30,7 @@ hosted aliases are universally available.
 
 ## Verification and automatic use
 
-The optional `bcode.judgement-verification/v1` service reports authentication, model readiness,
+The optional `judgement-verification/v1` service reports authentication, model readiness,
 and verification method independently:
 
 * Official authenticated model discovery can prove credential acceptance and model

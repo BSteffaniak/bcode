@@ -1,14 +1,16 @@
 # Judgement model provider contract
 
-`bcode.judgement-model-provider/v1` is a non-conversational typed service, separate from
+`judgement-model-provider/v1` is a non-conversational typed service, separate from
 `model-provider/v1`. It evaluates bounded application state against caller-owned
 question IDs. Advertising it does not grant chat, tool-call, turn-stream, permission, or
-completion capabilities. Portable types live in `bcode_model::judgement`; vendor wire schemas
-are not this contract.
+completion capabilities. The contract is declared in `packages/model/bpdl/judgement.bpdl` and
+generated into `bcode_model::judgement` (`provider_contract`, `verification_contract`); providers
+answer the generated client's checked frames. Vendor wire schemas are not this contract.
 
 ## Provider interface
 
-* `models` returns provider/model question-kind capabilities. Absent support is not inferred.
+* `models` receives the host-resolved `ProviderRequestContext` and returns provider/model
+  question-kind capabilities. Absent support is not inferred. Both operations are commands.
 * `judge` receives a typed `Request` plus transient host-resolved `ProviderRequestContext`.
   `Request` contains `model_id`, `State` (text or structured), and named `Question` values
   (Choice, Score, YesNo). `Response` contains typed answers and optional normalized usage.
@@ -23,7 +25,7 @@ and judgement input must not implicitly become conversational session content.
 
 ## Optional verification interface
 
-Providers may additionally advertise `bcode.judgement-verification/v1`, operation `verify`.
+Providers may additionally advertise `judgement-verification/v1`, operation `verify`.
 `VerificationRequest` names the exact centrally resolved model and transient provider context.
 `VerificationResult` independently reports authentication, model readiness, and verification
 method. Unsupported verification is explicit, not inferred from a successful model listing.

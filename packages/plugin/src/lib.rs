@@ -5065,6 +5065,37 @@ impl PluginRuntimeHost {
         decode_endpoint_service_response::<E>(&response)
     }
 
+    /// Call one operation of a BPDL-generated contract on a loaded plugin with explicit scope
+    /// and a cancellation-propagating timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when invocation fails or times out, the plugin returns a service
+    /// error, or the request or response does not match the endpoint's contract.
+    pub async fn invoke_endpoint_scoped_with_timeout<E>(
+        &self,
+        plugin_id: &str,
+        request: &E::Request,
+        scope: PluginInvocationScope,
+        timeout: std::time::Duration,
+    ) -> Result<E::Response, PluginServiceCallError>
+    where
+        E: bmux_plugin_sdk::TypedServiceEndpoint,
+    {
+        let request = endpoint_service_request::<E>(request)?;
+        let response = self
+            .invoke_service_scoped_with_timeout(
+                plugin_id,
+                request.interface_id,
+                request.operation,
+                request.payload,
+                scope,
+                timeout,
+            )
+            .await?;
+        decode_endpoint_service_response::<E>(&response)
+    }
+
     /// Invoke a service operation on a loaded plugin by ID with JSON payloads and explicit scope.
     ///
     /// # Errors

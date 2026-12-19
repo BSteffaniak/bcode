@@ -369,7 +369,7 @@ fn apply(request: &OptionalRequest, response: &judgement::Response) -> Option<Ad
     // Validate shape again at the plugin boundary without discovering or selecting a model.
     let shape = judgement::Model {
         model_id: request.request.model_id.clone(),
-        question_kinds: BTreeSet::from([judgement::QuestionKind::Choice]),
+        question_kinds: vec![judgement::QuestionKind::Choice],
     };
     judgement::validate_response(&request.request, &shape, response).ok()?;
     let Answer::Choice { selected, .. } = response.answers.get(QUESTION_ID)? else {

@@ -7,7 +7,6 @@
 //! guarantees it; otherwise the same schema is given as plain instructions. Either way the
 //! output is parsed and validated against the judgement contract before it is returned.
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -149,11 +148,11 @@ async fn evaluate(
     };
     let model = judgement::Model {
         model_id: request.model_id.clone(),
-        question_kinds: BTreeSet::from([
+        question_kinds: vec![
             QuestionKind::Choice,
             QuestionKind::Score,
             QuestionKind::YesNo,
-        ]),
+        ],
     };
     if let Err(error) = judgement::validate_response(&request, &model, &response) {
         observation.set_failure(format!("the model's answer was invalid: {error}"));

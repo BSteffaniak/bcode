@@ -1,0 +1,218 @@
+/// Portable, non-conversational judgement: a provider answers typed questions
+/// (choice, score, yes/no) about one bounded state, independently of the
+/// turn-based model-provider interfaces. A provider may implement any nonempty
+/// subset of the question kinds; callers check both the provider and the
+/// selected model before invoking it. None of these types carry provider wire
+/// formats. Bounds and cross-field checks are the hand-written
+/// `validate_request`, `select_supported_model` and `validate_response` in
+/// `bcode_model::judgement`.
+plugin bcode.judgement version 1;
+
+import model = bcode.model_provider;
+
+capability JUDGEMENT_PROVIDER = bcode.judgement.provider;
+
+/// Judgement providers serve this interface: model discovery and evaluation.
+/// The operations share one interface, so each is a `command`.
+@capability(JUDGEMENT_PROVIDER)
+@interface-version(1)
+interface judgement-model-provider {
+    /// The semantic operation supported by a judgement model.
+    enum question-kind {
+        /// Select an option from a finite set.
+        choice,
+        /// Rate on an ordered rubric.
+        score,
+        /// Estimate whether a statement holds.
+        yes-no,
+    }
+
+    /// Judgement capability for one model.
+    record model {
+        /// Provider-native model ID, resolved by the application catalog.
+        model_id: string,
+        /// Question kinds known to be supported, without duplicates. Absence means
+        /// unsupported, not inferred.
+        question_kinds: list<question-kind>,
+    }
+
+    /// Provider-advertised models and their supported question kinds.
+    record model-list {
+        /// Provider identifier (not an API URL or credential).
+        provider_id: string,
+        /// Question kinds implemented by this provider surface, without duplicates. Model
+        /// support is checked separately.
+        question_kinds: list<question-kind>,
+        /// Models the provider can serve.
+        models: list<model>,
+    }
+
+    /// State to evaluate, kept as text or structured data.
+    @tag("kind")
+    @content("value")
+    variant state {
+        /// Plain text state.
+        text(string),
+        /// Structured state.
+        structured(json),
+    }
+
+    /// One named question. Option IDs and rubric levels are supplied by the caller.
+    @tag("kind")
+    variant question {
+        /// Pick exactly one option; map keys are stable caller-owned IDs.
+        choice {
+            /// The question to ask.
+            instructions: string,
+            /// Option ID to human-readable description.
+            options: map<string, string>,
+        },
+        /// Rate against an ordered rubric, from lowest to highest.
+        score {
+            /// The question to ask.
+            instructions: string,
+            /// Nonempty descriptive ordered levels.
+            levels: list<string>,
+        },
+        /// Probability that a statement is true.
+        yes-no {
+            /// Statement or question to evaluate.
+            instructions: string,
+        },
+    }
+
+    /// One non-conversational invocation. Authentication stays in application and
+    /// provider routing, never in the judgement state or persisted session messages.
+    record request {
+        /// Selected catalog model ID.
+        model_id: string,
+        /// Data to judge.
+        state: state,
+        /// Caller-owned question IDs to questions.
+        questions: map<string, question>,
+    }
+
+    /// Provider-side invocation envelope. Applications resolve credentials independently
+    /// of the caller's judgement state; provider plugins may not persist or echo this
+    /// context.
+    record provider-request {
+        /// Judgement request after central model identity resolution.
+        judgement: request,
+        /// Transient, host-resolved credential and provider settings.
+        @secret provider_context: model.provider-request-context,
+    }
+
+    /// A typed answer. Probability values are in [0, 1], not assertions of certainty.
+    @tag("kind")
+    variant answer {
+        /// Selected option, with optional distribution over the requested options.
+        choice {
+            /// Selected caller-owned option ID.
+            selected: string,
+            /// Probability by option ID, if the provider supplies it.
+            probabilities: map<string, f64>?,
+            /// Provider-reported confidence if available.
+            confidence: f64?,
+        },
+        /// Numeric position on the ordered rubric (zero based).
+        score {
+            /// Rating in the inclusive range from zero to the last rubric level.
+            value: f64,
+            /// Probability for each rubric level in order, if supplied.
+            probabilities: list<f64>?,
+            /// Provider-reported confidence if available.
+            confidence: f64?,
+        },
+        /// Estimated probability that the statement is true.
+        yes-no {
+            /// Probability in [0, 1].
+            probability: f64,
+        },
+    }
+
+    /// Normalized token usage, when supplied by the provider.
+    record usage {
+        /// Input token count.
+        input_tokens: u64,
+        /// Output token count (may be zero for non-generative models).
+        output_tokens: u64,
+    }
+
+    /// Complete answer set for one request; never a stream of assistant text.
+    record response {
+        /// Exact caller-owned IDs and corresponding typed answers.
+        answers: map<string, answer>,
+        /// Provider-reported usage when available; never estimated.
+        usage: usage?,
+    }
+
+    /// Discover the provider's models and the question kinds each supports, under the
+    /// host-resolved account context.
+    command models(context: model.provider-request-context) -> model-list;
+
+    /// Evaluate a batch of named questions against a single state.
+    command judge(request: provider-request) -> response;
+}
+
+/// Optional provider-owned authentication and model-readiness verification. A
+/// provider may serve it beside `judgement-model-provider` without changing that
+/// interface.
+@capability(JUDGEMENT_PROVIDER)
+@interface-version(1)
+interface judgement-verification {
+    /// Transient provider verification envelope. Never persist or echo credentials.
+    record verification-request {
+        /// Exact centrally resolved model.
+        model_id: string,
+        /// Host-resolved account context.
+        @secret provider_context: model.provider-request-context,
+    }
+
+    /// Authentication evidence independent of quota and model readiness.
+    enum authentication-status {
+        /// Upstream accepted these credentials.
+        accepted,
+        /// Upstream explicitly rejected these credentials.
+        rejected,
+        /// No conclusive authentication evidence.
+        unknown,
+    }
+
+    /// Readiness of the exact requested model; failures must not imply rejected auth.
+    enum model-readiness {
+        /// Ready for judgement.
+        ready,
+        /// Model is not available to the account.
+        unavailable,
+        /// Quota or rate limit prevents use.
+        quota-limited,
+        /// Retryable upstream failure.
+        temporary-failure,
+        /// Verification is unsupported by this provider.
+        unsupported,
+        /// Authentication checked, but model readiness was not checked.
+        not-checked,
+    }
+
+    /// Provider-owned verification mechanism, without transport details.
+    enum verification-method {
+        /// Authentication-only discovery; no inference requested (billing is
+        /// provider-owned).
+        authenticated-discovery,
+        /// A fixed harmless lightweight judgement was issued, potentially billed.
+        lightweight-judgement,
+    }
+
+    /// Secret-free, typed verification result.
+    record verification-result {
+        /// Provider-owned verification mechanism.
+        method: verification-method,
+        /// Authentication evidence.
+        authentication: authentication-status,
+        /// Model readiness evidence.
+        model: model-readiness,
+    }
+
+    /// Verify credentials and readiness without evaluating application state.
+    command verify(request: verification-request) -> verification-result;
+}

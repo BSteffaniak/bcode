@@ -164,7 +164,7 @@ impl VerificationCache {
         self.entries
             .get(key)
             .filter(|(expiry, _)| *expiry > now)
-            .map(|(_, ready)| *ready)
+            .map(|(_, ready)| ready.clone())
     }
 
     fn put(
@@ -184,7 +184,10 @@ impl VerificationCache {
         self.entries.insert(
             key,
             (
-                now + if ready.is_ok_and(judgement::VerificationResult::is_ready) {
+                now + if ready
+                    .as_ref()
+                    .is_ok_and(judgement::VerificationResult::is_ready)
+                {
                     SUCCESS_TTL
                 } else {
                     FAILURE_BACKOFF
@@ -514,7 +517,7 @@ impl OptionalJudgementAccess {
         if !manifest
             .services
             .iter()
-            .any(|s| s.interface_id == judgement::VERIFICATION_INTERFACE_ID)
+            .any(|s| s.interface_id == judgement::verification_contract::INTERFACE_ID_STR)
         {
             return None;
         }
@@ -542,11 +545,11 @@ impl OptionalJudgementAccess {
         observation.model_listing_invocations += 1;
         let listing: judgement::ModelList = state
             .plugins
-            .invoke_service_json_scoped_with_timeout(
+            .invoke_endpoint_scoped_with_timeout::<judgement::provider_contract::client::ModelsEndpoint>(
                 &selection.provider_plugin_id,
-                judgement::INTERFACE_ID,
-                judgement::OP_MODELS,
-                &context,
+                &judgement::provider_contract::client::ModelsRequest {
+                    context: context.clone(),
+                },
                 PluginInvocationScope::Global,
                 VERIFY_TIMEOUT,
             )
@@ -595,11 +598,11 @@ impl OptionalJudgementAccess {
             observation.verification_invocations += 1;
             let result = state
                 .plugins
-                .invoke_service_json_scoped_with_timeout(
+                .invoke_endpoint_scoped_with_timeout::<judgement::verification_contract::client::VerifyEndpoint>(
                     &selection.provider_plugin_id,
-                    judgement::VERIFICATION_INTERFACE_ID,
-                    judgement::OP_VERIFY,
-                    verification,
+                    &judgement::verification_contract::client::VerifyRequest {
+                        request: verification.clone(),
+                    },
                     PluginInvocationScope::Global,
                     VERIFY_TIMEOUT,
                 )
@@ -608,7 +611,7 @@ impl OptionalJudgementAccess {
             self.cache
                 .lock()
                 .ok()?
-                .put(epoch, key, result, Instant::now());
+                .put(epoch, key, result.clone(), Instant::now());
             result
         };
         Some(result)
@@ -820,17 +823,20 @@ mod tests {
             authentication: judgement::AuthenticationStatus::Accepted,
             model: judgement::ModelReadiness::NotChecked,
         });
-        cache.put(0, [1; 32], ready, now);
+        cache.put(0, [1; 32], ready.clone(), now);
         cache.put(0, [2; 32], Err("temporary"), now);
-        assert_eq!(cache.get(&[1; 32], now + FAILURE_BACKOFF), Some(ready));
+        assert_eq!(
+            cache.get(&[1; 32], now + FAILURE_BACKOFF),
+            Some(ready.clone())
+        );
         assert_eq!(cache.get(&[2; 32], now + FAILURE_BACKOFF), None);
         assert_eq!(cache.get(&[1; 32], now + SUCCESS_TTL), None);
         cache.epoch = 1;
         cache.entries.clear();
-        cache.put(0, [3; 32], ready, now);
+        cache.put(0, [3; 32], ready.clone(), now);
         assert!(cache.entries.is_empty());
         for n in 0..100 {
-            cache.put(1, [n; 32], ready, now);
+            cache.put(1, [n; 32], ready.clone(), now);
         }
         assert!(cache.entries.len() <= MAX_CACHE_ENTRIES);
     }

@@ -40607,7 +40607,7 @@ interface_id = "bcode.loop.tool-result-triage/v1"
 [[services]]
 interface_id = "bcode.session-categorization/v1"
 [[services]]
-interface_id = "bcode.judgement-model-provider/v1"
+interface_id = "judgement-model-provider/v1"
 [runtime]
 type = "native"
 library = "libbcode_test_advisory_boundary.dylib"
@@ -40619,7 +40619,9 @@ abi_version = 5
             &mut self,
             context: bcode_plugin_sdk::NativeServiceContext,
         ) -> bcode_plugin_sdk::ServiceResponse {
-            if context.request.interface_id == bcode_model::judgement::INTERFACE_ID {
+            if context.request.interface_id
+                == bcode_model::judgement::provider_contract::INTERFACE_ID_STR
+            {
                 OPTIONAL_OFF_PROVIDER_CALLS.fetch_add(1, Ordering::SeqCst);
                 return bcode_plugin_sdk::ServiceResponse::error(
                     "unexpected_call",
