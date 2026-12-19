@@ -8,6 +8,12 @@ interface_id          = "model-provider/v1"
 invocation_operations = ["native_web_search", "run_turn"]
 name                  = "OpenAI-Compatible Model Provider"
 
+[[services]]
+class        = "service"
+description  = "Interactive authentication flows and pooling compatibility (`flow`, `pool-compatibility`)"
+interface_id = "auth/v1"
+name         = "OpenAI Authentication"
+
 [concurrency]
 type = "concurrent"
 

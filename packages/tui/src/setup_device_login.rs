@@ -2,7 +2,7 @@
 
 use bcode_provider_auth_models::{
     AuthFlowEffect, AuthFlowOperation, AuthFlowRequest, AuthFlowResponse, AuthFlowStatus,
-    AuthMethodContribution,
+    AuthMethodContribution, auth_contract,
 };
 use std::sync::{
     Arc,
@@ -19,13 +19,14 @@ pub fn pool_compatibility(
     host: &bcode_plugin::PluginHost,
     provider: &bcode_plugin::RegisteredAuthProvider,
 ) -> Result<Option<bcode_provider_auth_models::AuthPoolCompatibility>, &'static str> {
-    pool_compatibility_response(host.invoke_service_json(
+    use bcode_provider_auth_models::auth_contract::client;
+    pool_compatibility_response(host.invoke_endpoint::<client::PoolCompatibilityEndpoint>(
         &provider.plugin_id,
-        bcode_provider_auth_models::AUTH_INTERFACE_ID,
-        bcode_provider_auth_models::OP_AUTH_POOL_COMPATIBILITY,
-        &bcode_provider_auth_models::AuthPoolCompatibilityRequest {
-            schema_version: 1,
-            provider_id: provider.contribution.provider_id.clone(),
+        &client::PoolCompatibilityRequest {
+            request: bcode_provider_auth_models::AuthPoolCompatibilityRequest {
+                schema_version: 1,
+                provider_id: provider.contribution.provider_id.clone(),
+            },
         },
     ))
 }
@@ -320,7 +321,7 @@ fn flow(
         .iter()
         .find(|method| method.method_id() == method_id)
         .ok_or("Unknown authentication method.")?;
-    let AuthMethodContribution::Interactive { operation, .. } = method else {
+    let AuthMethodContribution::Interactive { .. } = method else {
         return Err("Select a device/browser authentication method.");
     };
     let runtime = bcode_config::try_load_runtime_auth_subscriptions().map_err(|_| {
@@ -360,14 +361,8 @@ fn flow(
         if cancel.load(Ordering::Acquire) {
             request.operation = AuthFlowOperation::Cancel;
         }
-        let response = exchange_flow_request(
-            host,
-            &provider.plugin_id,
-            operation,
-            &mut request,
-            cancel,
-            send,
-        )?;
+        let response =
+            exchange_flow_request(host, &provider.plugin_id, &mut request, cancel, send)?;
         let progress = domain_flow.accept(response)?;
         match progress.status {
             AuthFlowStatus::Succeeded => {
@@ -405,10 +400,11 @@ fn flow(
     }
 }
 
+type FlowEndpoint = auth_contract::client::FlowEndpoint;
+
 fn exchange_flow_request(
     host: &bcode_plugin::PluginHost,
     plugin_id: &str,
-    operation: &str,
     request: &mut AuthFlowRequest,
     cancel: &AtomicBool,
     send: &LoginChannel,
@@ -416,12 +412,12 @@ fn exchange_flow_request(
     request
         .validate()
         .map_err(|_| "Invalid authentication request.")?;
-    let response: AuthFlowResponse = host
-        .invoke_service_json(
+    let response = host
+        .invoke_endpoint::<FlowEndpoint>(
             plugin_id,
-            bcode_provider_auth_models::AUTH_INTERFACE_ID,
-            operation,
-            request,
+            &auth_contract::client::FlowRequest {
+                request: request.clone(),
+            },
         )
         .map_err(|error| report_request_failure(&error, send))?;
     response
@@ -431,11 +427,11 @@ fn exchange_flow_request(
         if request.operation != AuthFlowOperation::Cancel {
             request.operation = AuthFlowOperation::Cancel;
             request.state = response.state;
-            let _ = host.invoke_service_json::<_, AuthFlowResponse>(
+            let _ = host.invoke_endpoint::<FlowEndpoint>(
                 plugin_id,
-                bcode_provider_auth_models::AUTH_INTERFACE_ID,
-                operation,
-                request,
+                &auth_contract::client::FlowRequest {
+                    request: request.clone(),
+                },
             );
         }
         return Err("Sign-in cancelled; credentials were not saved.");
@@ -667,7 +663,9 @@ mod tests {
         }
         assert!(
             pool_compatibility_response(Err(bcode_plugin::PluginServiceCallError::Invoke(
-                bcode_plugin::PluginLoadError::ServiceNotRegistered("bcode.auth/v1".to_owned()),
+                bcode_plugin::PluginLoadError::ServiceNotRegistered(
+                    bcode_provider_auth_models::auth_contract::INTERFACE_ID_STR.to_owned(),
+                ),
             ),))
             .unwrap()
             .is_none()

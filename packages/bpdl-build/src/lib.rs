@@ -27,6 +27,11 @@ pub const IMPORTABLE: &[(&str, &str, &str)] = &[
         "::bcode_model::bpdl",
     ),
     (
+        "bcode.provider_auth",
+        "packages/provider-auth/models/bpdl/provider-auth.bpdl",
+        "::bcode_provider_auth_models::provider_auth_bpdl",
+    ),
+    (
         "bcode.provider_auth_managed",
         "packages/provider-auth/models/bpdl/managed-auth.bpdl",
         "::bcode_provider_auth_models::managed::bpdl",

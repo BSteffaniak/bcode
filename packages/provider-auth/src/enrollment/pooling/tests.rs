@@ -20,7 +20,6 @@ fn provider() -> AuthProviderContribution {
             .map(|method| AuthMethodContribution::Interactive {
                 method_id: method.to_owned(),
                 display_name: method.to_owned(),
-                operation: "flow".to_owned(),
                 credentials: vec![],
                 supports_revocation: false,
             })

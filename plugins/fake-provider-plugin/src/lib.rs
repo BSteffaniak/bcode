@@ -275,7 +275,6 @@ fn register_fake_auth_provider(registrar: &AuthRegistrar) -> Result<(), PluginEr
             methods: vec![AuthMethodContribution::Interactive {
                 method_id: FAKE_AUTH_METHOD_ID.to_owned(),
                 display_name: "Fake token".to_owned(),
-                operation: "fake_auth_flow".to_owned(),
                 credentials: ["access_token", "refresh_token", "expires_at"]
                     .into_iter()
                     .map(|credential_id| AuthCredentialStorage {

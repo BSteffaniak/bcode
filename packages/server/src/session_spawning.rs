@@ -806,7 +806,6 @@ mod tests {
                         methods: vec![bcode_plugin::AuthMethodContribution::Interactive {
                             method_id: "login".into(),
                             display_name: "Login".into(),
-                            operation: "login".into(),
                             credentials: Vec::new(),
                             supports_revocation: false,
                         }],

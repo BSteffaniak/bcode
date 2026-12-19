@@ -1,0 +1,142 @@
+/// Plugin-owned interactive authentication. A provider plugin that declares an
+/// interactive method serves these flows; the host renders the normalized
+/// effects and stores only the declared terminal credentials.
+plugin bcode.auth version 1;
+
+import provider_auth = bcode.provider_auth;
+
+capability AUTH = bcode.auth.flow;
+
+/// Interactive authentication flows and subscription pooling compatibility. The
+/// operations share one interface, so every one is a `command`.
+@capability(AUTH)
+@interface-version(1)
+interface auth {
+    /// Interactive authentication flow operation.
+    enum auth-flow-operation {
+        /// Start a new flow.
+        begin,
+        /// Continue a flow from plugin-owned state.
+        continue,
+        /// Cancel a flow and release provider-owned transient resources.
+        cancel,
+    }
+
+    /// Non-secret response to a normalized interactive prompt.
+    record auth-flow-input {
+        /// Prompt ID emitted by the plugin.
+        prompt_id: string,
+        /// User-selected value. Secret inputs use host-managed secret fields instead.
+        value: string,
+    }
+
+    /// Request to begin or continue one plugin-owned interactive authentication flow.
+    record auth-flow-request {
+        /// Contract schema version.
+        schema_version: u16,
+        /// Provider ID selected through the host registry.
+        provider_id: string,
+        /// Provider-local method ID.
+        method_id: string,
+        /// Auth profile selected by the host.
+        profile: string,
+        /// Flow operation.
+        operation: auth-flow-operation,
+        /// Opaque plugin-owned continuation state returned by the preceding step.
+        @default state: string?,
+        /// Non-secret user response keyed by the prompt ID emitted by the preceding step.
+        @default input: auth-flow-input?,
+        /// Whether the user explicitly requested provider verification.
+        @default verify: bool,
+        /// Whether the user explicitly requested remote revocation.
+        @default revoke: bool,
+    }
+
+    /// Lifecycle state of an interactive authentication flow.
+    enum auth-flow-status {
+        /// More host interaction or polling is required.
+        pending,
+        /// Flow completed and returned credentials for host-owned storage.
+        succeeded,
+        /// Flow reached a stable failure.
+        failed,
+        /// Flow was cancelled and cannot be continued.
+        cancelled,
+    }
+
+    /// Renderer-neutral effect produced by an interactive authentication flow.
+    @tag("kind")
+    variant auth-flow-effect {
+        /// Ask the frontend to open a URL.
+        open_browser { url: string },
+        /// Display a device authorization URL and user code.
+        display_device_code {
+            verification_url: string,
+            user_code: string,
+            expires_in_seconds: u64?,
+        },
+        /// Ask for a non-secret selection or confirmation.
+        prompt {
+            prompt_id: string,
+            message: string,
+            @default choices: list<string>,
+        },
+        /// Wait before continuing the flow.
+        wait { millis: u64 },
+        /// Display non-secret informational text.
+        message { message: string },
+        /// Offer an optional hidden paste while the flow keeps polling. Unlike `prompt`,
+        /// this never blocks: frontends keep honoring the following `wait` and continuing
+        /// the flow, and a submitted value arrives in the next continuation as its input.
+        /// The value is sensitive: frontends must not echo, log or retain it.
+        paste_input { prompt_id: string, message: string },
+    }
+
+    /// Result of one bounded interactive authentication flow step.
+    record auth-flow-response {
+        /// Contract schema version.
+        schema_version: u16,
+        /// Flow lifecycle state after applying this step.
+        status: auth-flow-status,
+        /// Opaque state required for a subsequent continue or cancel request.
+        @default state: string?,
+        /// Normalized effects rendered by the host frontend.
+        @default effects: list<auth-flow-effect>,
+        /// Credentials produced by a successful terminal flow, keyed by canonical credential
+        /// ID. Values are transient and handed directly to host-owned secure storage.
+        @default @secret credentials: map<string, string>,
+        /// Non-secret diagnostics for the user or host.
+        @default diagnostics: list<provider_auth.auth-diagnostic>,
+    }
+
+    /// Request to the enabled authentication owner, not an arbitrary provider plugin.
+    @strict
+    record auth-pool-compatibility-request {
+        /// Supported version is one.
+        schema_version: u16,
+        /// Registered authentication provider.
+        provider_id: string,
+    }
+
+    /// Provider-owned compatibility group. Only listed interactive methods qualify.
+    @strict
+    record auth-pool-compatibility {
+        /// Supported version is one.
+        schema_version: u16,
+        /// Registered authentication provider.
+        provider_id: string,
+        /// Stable provider-local account compatibility group.
+        group: string,
+        /// Compatible interactive enrollment methods; secret-field methods never qualify.
+        methods: list<string>,
+    }
+
+    /// Begin, continue or cancel one interactive flow step.
+    command flow(request: auth-flow-request) -> auth-flow-response;
+
+    /// The provider's subscription pooling compatibility group. An owner without it
+    /// answers `unsupported_operation` or `unsupported_provider`; automatic pooling is
+    /// then unavailable.
+    command pool-compatibility(request: auth-pool-compatibility-request)
+        -> auth-pool-compatibility;
+}

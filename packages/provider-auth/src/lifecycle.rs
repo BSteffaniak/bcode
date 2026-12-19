@@ -2529,7 +2529,6 @@ mod tests {
         AuthMethodContribution::Interactive {
             method_id: "browser".to_owned(),
             display_name: "Browser OAuth".to_owned(),
-            operation: "flow".to_owned(),
             credentials: vec![
                 AuthCredentialStorage {
                     credential_id: "access_token".to_owned(),

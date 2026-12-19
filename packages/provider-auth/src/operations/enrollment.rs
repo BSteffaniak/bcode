@@ -388,7 +388,6 @@ mod tests {
         let method = AuthMethodContribution::Interactive {
             method_id: "subscription".into(),
             display_name: "Subscription".into(),
-            operation: "enroll".into(),
             supports_revocation: false,
             credentials: ["access", "refresh", "optional"]
                 .into_iter()

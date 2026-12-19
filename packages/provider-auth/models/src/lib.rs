@@ -18,7 +18,6 @@ pub mod startup;
 pub use refresh::{AuthRefreshBeginRequest, AuthRefreshBeginResponse, AuthRefreshCommitRequest};
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 
 /// Current schema version for authentication provider contributions.
@@ -157,15 +156,35 @@ pub mod provider_auth_bpdl {
 /// Interface identity, operations and endpoints of `provider-auth/v1`, the host's credential
 /// custody service for authentication providers.
 pub use provider_auth_bpdl::provider_auth as host_contract;
+// The generated interactive authentication contract imports `auth-diagnostic` from the
+// provider-auth package by this crate's name.
+extern crate self as bcode_provider_auth_models;
+
+/// The interactive authentication contract generated from `bpdl/auth.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod auth_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/auth.rs"));
+}
+
+/// Interface identity, operations and endpoints of `auth/v1`, which a provider plugin with an
+/// interactive authentication method serves.
+pub use auth_bpdl::auth as auth_contract;
+pub use auth_bpdl::auth::{
+    AuthFlowEffect, AuthFlowInput, AuthFlowOperation, AuthFlowRequest, AuthFlowResponse,
+    AuthFlowStatus,
+};
 pub use provider_auth_bpdl::provider_auth::{
     AuthCredentialUpdateRequest, AuthCredentialUpdateResponse, AuthDiagnostic,
     AuthDiagnosticSeverity, AuthSecurityInspectionRequest, AuthSecurityInspectionResponse,
 };
 
-/// Plugin service interface for normalized interactive authentication flows.
-pub const AUTH_INTERFACE_ID: &str = "bcode.auth/v1";
-/// Operation used to begin, continue, or cancel an interactive authentication flow.
-pub const OP_AUTH_FLOW: &str = "flow";
 /// Current schema version for interactive authentication flow messages.
 pub const AUTH_FLOW_SCHEMA_VERSION: u16 = 1;
 /// Maximum UTF-8 bytes in an identifier.
@@ -329,14 +348,13 @@ pub enum AuthMethodContribution {
         #[serde(default)]
         supports_revocation: bool,
     },
-    /// Plugin-driven normalized interactive flow, such as browser OAuth or device code.
+    /// Plugin-driven normalized interactive flow, such as browser OAuth or device code. The
+    /// plugin serves it as `auth/v1`'s `flow` ([`auth_contract`]).
     Interactive {
         /// Provider-local method ID.
         method_id: String,
         /// Human-readable method name.
         display_name: String,
-        /// Plugin service operation used to begin and continue the flow.
-        operation: String,
         /// Credentials this flow may return for host-owned storage.
         #[serde(default)]
         credentials: Vec<AuthCredentialStorage>,
@@ -359,7 +377,7 @@ impl AuthMethodContribution {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid IDs, text, field counts, duplicate credentials, or operations.
+    /// Returns an error for invalid IDs, text, field counts, or duplicate credentials.
     pub fn validate(&self) -> Result<(), AuthContractError> {
         match self {
             Self::SecretFields {
@@ -388,13 +406,11 @@ impl AuthMethodContribution {
             Self::Interactive {
                 method_id,
                 display_name,
-                operation,
                 credentials,
                 ..
             } => {
                 validate_id("method_id", method_id)?;
                 validate_text("method.display_name", display_name, MAX_AUTH_LABEL_BYTES)?;
-                validate_id("operation", operation)?;
                 validate_count("credentials", credentials.len(), MAX_AUTH_SECRET_FIELDS)?;
                 let mut ids = std::collections::BTreeSet::new();
                 for credential in credentials {
@@ -662,33 +678,6 @@ impl Display for AuthSecretValidationError {
 
 impl std::error::Error for AuthSecretValidationError {}
 
-/// Request to begin or continue one plugin-owned interactive authentication flow.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthFlowRequest {
-    /// Contract schema version.
-    pub schema_version: u16,
-    /// Provider ID selected through the host registry.
-    pub provider_id: String,
-    /// Provider-local method ID.
-    pub method_id: String,
-    /// Auth profile selected by the host.
-    pub profile: String,
-    /// Flow operation.
-    pub operation: AuthFlowOperation,
-    /// Opaque plugin-owned continuation state returned by the preceding step.
-    #[serde(default)]
-    pub state: Option<String>,
-    /// Non-secret user response keyed by the prompt ID emitted by the preceding step.
-    #[serde(default)]
-    pub input: Option<AuthFlowInput>,
-    /// Whether the user explicitly requested provider verification.
-    #[serde(default)]
-    pub verify: bool,
-    /// Whether the user explicitly requested remote revocation.
-    #[serde(default)]
-    pub revoke: bool,
-}
-
 impl AuthFlowRequest {
     /// Validate this flow request against current bounds.
     ///
@@ -726,54 +715,11 @@ impl AuthFlowRequest {
     }
 }
 
-/// Interactive authentication flow operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthFlowOperation {
-    /// Start a new flow.
-    Begin,
-    /// Continue a flow from plugin-owned state.
-    Continue,
-    /// Cancel a flow and release provider-owned transient resources.
-    Cancel,
-}
-
-/// Non-secret response to a normalized interactive prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthFlowInput {
-    /// Prompt ID emitted by the plugin.
-    pub prompt_id: String,
-    /// User-selected value. Secret inputs use host-managed secret fields instead.
-    pub value: String,
-}
-
 impl AuthFlowInput {
     fn validate(&self) -> Result<(), AuthContractError> {
         validate_id("prompt_id", &self.prompt_id)?;
         validate_optional_text("input.value", &self.value, MAX_AUTH_TEXT_BYTES)
     }
-}
-
-/// Result of one bounded interactive authentication flow step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthFlowResponse {
-    /// Contract schema version.
-    pub schema_version: u16,
-    /// Flow lifecycle state after applying this step.
-    pub status: AuthFlowStatus,
-    /// Opaque state required for a subsequent continue or cancel request.
-    #[serde(default)]
-    pub state: Option<String>,
-    /// Normalized effects rendered by the host frontend.
-    #[serde(default)]
-    pub effects: Vec<AuthFlowEffect>,
-    /// Credentials produced by a successful terminal flow, keyed by canonical credential ID.
-    /// Values are transient and must be handed directly to host-owned secure storage.
-    #[serde(default)]
-    pub credentials: BTreeMap<String, String>,
-    /// Non-secret diagnostics for the user or host.
-    #[serde(default)]
-    pub diagnostics: Vec<AuthDiagnostic>,
 }
 
 impl AuthFlowResponse {
@@ -852,56 +798,6 @@ impl AuthFlowResponse {
             _ => Ok(()),
         }
     }
-}
-
-/// Lifecycle state for an interactive authentication flow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthFlowStatus {
-    /// More host interaction or polling is required.
-    Pending,
-    /// Flow completed and returned credentials for host-owned storage.
-    Succeeded,
-    /// Flow reached a stable failure.
-    Failed,
-    /// Flow was cancelled and cannot be continued.
-    Cancelled,
-}
-
-/// Renderer-neutral effect produced by an interactive authentication flow.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AuthFlowEffect {
-    /// Ask the frontend to open a URL.
-    OpenBrowser { url: String },
-    /// Display a device authorization URL and user code.
-    DisplayDeviceCode {
-        verification_url: String,
-        user_code: String,
-        #[serde(default)]
-        expires_in_seconds: Option<u64>,
-    },
-    /// Ask for a non-secret selection or confirmation.
-    Prompt {
-        prompt_id: String,
-        message: String,
-        #[serde(default)]
-        choices: Vec<String>,
-    },
-    /// Wait before continuing the flow.
-    Wait { millis: u64 },
-    /// Display non-secret informational text.
-    Message { message: String },
-    /// Offer an optional hidden paste while the flow keeps polling.
-    ///
-    /// Unlike [`AuthFlowEffect::Prompt`], this never blocks: frontends keep honoring the
-    /// following [`AuthFlowEffect::Wait`] and continuing the flow. When the user submits a
-    /// value, the next continuation carries it as [`AuthFlowInput`] with this `prompt_id`.
-    /// Providers use it to complete a browser sign-in finished on another device, for
-    /// example by accepting the redirected callback URL. The value is sensitive: frontends
-    /// must not echo, log, or retain it. Providers may repeat the effect on every pending
-    /// response; frontends present it once per `prompt_id`.
-    PasteInput { prompt_id: String, message: String },
 }
 
 impl AuthFlowEffect {
@@ -1198,6 +1094,7 @@ mod tests {
     }
 
     use super::*;
+    use std::collections::BTreeMap;
 
     fn exa_contribution() -> AuthProviderContribution {
         AuthProviderContribution {
@@ -1231,7 +1128,6 @@ mod tests {
         AuthMethodContribution::Interactive {
             method_id: "browser".to_owned(),
             display_name: "Browser OAuth".to_owned(),
-            operation: "flow".to_owned(),
             credentials: vec![
                 AuthCredentialStorage {
                     credential_id: "access_token".to_owned(),
@@ -1392,7 +1288,6 @@ mod tests {
             .map(|index| AuthMethodContribution::Interactive {
                 method_id: format!("method-{index}"),
                 display_name: "Method".to_owned(),
-                operation: "auth-flow".to_owned(),
                 credentials: Vec::new(),
                 supports_revocation: false,
             })

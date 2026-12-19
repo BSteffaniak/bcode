@@ -25,7 +25,6 @@ fn provider() -> RegisteredAuthProvider {
                 .map(|id| AuthMethodContribution::Interactive {
                     method_id: id.to_owned(),
                     display_name: format!("Use {id}"),
-                    operation: "flow".to_owned(),
                     credentials: Vec::new(),
                     supports_revocation: false,
                 })

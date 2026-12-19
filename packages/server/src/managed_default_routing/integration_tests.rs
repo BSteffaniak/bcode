@@ -1,12 +1,13 @@
 //! End-to-end domain receipt -> authoritative names -> request snapshot, without vault effects.
 use super::{
-    AuthPoolCompatibility, ManagedDefaultRoute, ManagedDefaultSelection, State,
-    mint_managed_default_with_runtime, refresh, refresh_snapshot,
+    ManagedDefaultRoute, ManagedDefaultSelection, State, mint_managed_default_with_runtime,
+    refresh, refresh_snapshot,
 };
 use crate::SessionManager;
 use bcode_config::{
     AuthPoolConfig, AuthProfileConfig, RuntimeAuthSubscriptionPool, RuntimeAuthSubscriptionProfile,
 };
+use bcode_provider_auth_models::AuthPoolCompatibility;
 use bcode_provider_auth_models::{AuthMethodContribution, AuthProviderContribution};
 use std::collections::BTreeMap;
 
@@ -19,7 +20,6 @@ fn provider() -> AuthProviderContribution {
         methods: vec![AuthMethodContribution::Interactive {
             method_id: "browser".into(),
             display_name: "Browser".into(),
-            operation: "flow".into(),
             credentials: vec![],
             supports_revocation: false,
         }],

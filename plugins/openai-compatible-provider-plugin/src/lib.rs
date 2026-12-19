@@ -63,10 +63,10 @@ use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_plugin_sdk::prelude::*;
 use bcode_provider_auth::auth_pool_state;
 use bcode_provider_auth_models::{
-    AUTH_FLOW_SCHEMA_VERSION, AUTH_INTERFACE_ID, AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
-    AuthCredentialStorage, AuthDiagnostic, AuthDiagnosticSeverity, AuthFlowEffect,
-    AuthFlowOperation, AuthFlowRequest, AuthFlowResponse, AuthFlowStatus, AuthMethodContribution,
-    AuthProviderContribution, AuthSecretField, AuthSecretValidation,
+    AUTH_FLOW_SCHEMA_VERSION, AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION, AuthCredentialStorage,
+    AuthDiagnostic, AuthDiagnosticSeverity, AuthFlowEffect, AuthFlowOperation, AuthFlowRequest,
+    AuthFlowResponse, AuthFlowStatus, AuthMethodContribution, AuthProviderContribution,
+    AuthSecretField, AuthSecretValidation, auth_contract,
 };
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
@@ -101,7 +101,6 @@ const OPENAI_CODEX_DEVICE_VERIFICATION_URL: &str = "https://auth.openai.com/code
 const OPENAI_CODEX_DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
 const OPENAI_CODEX_SCOPE: &str = "openid profile email offline_access";
 const OPENAI_CODEX_OAUTH_PORT: u16 = 1455;
-const OPENAI_AUTH_FLOW_OPERATION: &str = "flow";
 const OPENAI_BROWSER_PROMPT_ID: &str = "callback_url";
 const OPENAI_BROWSER_WAIT_MILLIS: u64 = 500;
 const OPENAI_BROWSER_MAX_POLLS: u16 = 1_200;
@@ -867,7 +866,6 @@ fn openai_browser_auth_method() -> AuthMethodContribution {
     AuthMethodContribution::Interactive {
         method_id: "chatgpt".to_owned(),
         display_name: "ChatGPT browser OAuth".to_owned(),
-        operation: OPENAI_AUTH_FLOW_OPERATION.to_owned(),
         credentials: openai_oauth_credential_storage(),
         supports_revocation: false,
     }
@@ -877,7 +875,6 @@ fn openai_device_auth_method() -> AuthMethodContribution {
     AuthMethodContribution::Interactive {
         method_id: "device".to_owned(),
         display_name: "ChatGPT device code".to_owned(),
-        operation: OPENAI_AUTH_FLOW_OPERATION.to_owned(),
         credentials: openai_oauth_credential_storage(),
         supports_revocation: false,
     }
@@ -1394,14 +1391,12 @@ fn prompt_cache_point_count(request: &ModelTurnRequest) -> usize {
 
 impl OpenAiCompatibleProviderPlugin {
     fn invoke_auth_service(&self, request: &ServiceRequest) -> ServiceResponse {
-        if request.operation == bcode_provider_auth_models::OP_AUTH_POOL_COMPATIBILITY {
-            let Ok(input) =
-                request.payload_json::<bcode_provider_auth_models::AuthPoolCompatibilityRequest>()
-            else {
-                return ServiceResponse::error(
-                    "invalid_request",
-                    "invalid pool compatibility request",
-                );
+        type PoolEndpoint = auth_contract::client::PoolCompatibilityEndpoint;
+        type FlowEndpoint = auth_contract::client::FlowEndpoint;
+        if request.operation == auth_contract::OP_POOL_COMPATIBILITY.as_str() {
+            let input = match bcode_plugin_sdk::decode_endpoint_request::<PoolEndpoint>(request) {
+                Ok(call) => call.request,
+                Err(response) => return response,
             };
             if input.validate().is_err() || input.provider_id != "openai" {
                 return ServiceResponse::error(
@@ -1409,22 +1404,18 @@ impl OpenAiCompatibleProviderPlugin {
                     "unsupported pool compatibility request",
                 );
             }
-            return json_response(&bcode_provider_auth_models::AuthPoolCompatibility {
-                schema_version: 1,
-                provider_id: "openai".to_owned(),
-                group: "subscription".to_owned(),
-                methods: vec!["chatgpt".to_owned(), "device".to_owned()],
-            });
-        }
-        if request.operation != OPENAI_AUTH_FLOW_OPERATION {
-            return ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported OpenAI authentication operation",
+            return bcode_plugin_sdk::endpoint_response::<PoolEndpoint>(
+                &bcode_provider_auth_models::AuthPoolCompatibility {
+                    schema_version: 1,
+                    provider_id: "openai".to_owned(),
+                    group: "subscription".to_owned(),
+                    methods: vec!["chatgpt".to_owned(), "device".to_owned()],
+                },
             );
         }
-        let request = match request.payload_json::<AuthFlowRequest>() {
-            Ok(request) => request,
-            Err(error) => return ServiceResponse::error("invalid_auth_flow", error.to_string()),
+        let request = match bcode_plugin_sdk::decode_endpoint_request::<FlowEndpoint>(request) {
+            Ok(call) => call.request,
+            Err(response) => return response,
         };
         if let Err(error) = request.validate() {
             return ServiceResponse::error("invalid_auth_flow", error.to_string());
@@ -1456,8 +1447,10 @@ impl OpenAiCompatibleProviderPlugin {
             }
         };
         match runtime.block_on(future) {
-            Ok(Ok(response)) => json_response(&response),
-            Ok(Err(error)) => json_response(&auth_flow_failure(&error)),
+            Ok(Ok(response)) => bcode_plugin_sdk::endpoint_response::<FlowEndpoint>(&response),
+            Ok(Err(error)) => {
+                bcode_plugin_sdk::endpoint_response::<FlowEndpoint>(&auth_flow_failure(&error))
+            }
             Err(error) => ServiceResponse::error("auth_runtime_failed", error.to_string()),
         }
     }
@@ -1787,7 +1780,7 @@ impl OpenAiCompatibleProviderPlugin {
     }
 
     fn invoke_provider_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == AUTH_INTERFACE_ID {
+        if context.request.interface_id == auth_contract::INTERFACE_ID_STR {
             return self.invoke_auth_service(&context.request);
         }
         model_provider_service::serve(self, context)
@@ -10188,13 +10181,6 @@ fn provider_error(
     }
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10810,30 +10796,31 @@ mod tests {
 
     #[test]
     fn pool_compatibility_is_plugin_owned_and_excludes_api_keys() {
+        type PoolEndpoint = auth_contract::client::PoolCompatibilityEndpoint;
         let plugin = OpenAiCompatibleProviderPlugin::default();
-        let request = ServiceRequest {
-            interface_id: AUTH_INTERFACE_ID.to_owned(),
-            operation: bcode_provider_auth_models::OP_AUTH_POOL_COMPATIBILITY.to_owned(),
-            payload: serde_json::to_vec(
-                &bcode_provider_auth_models::AuthPoolCompatibilityRequest {
-                    schema_version: 1,
-                    provider_id: "openai".to_owned(),
+        let pool_request = |schema_version| {
+            bcode_plugin_sdk::endpoint_request::<PoolEndpoint>(
+                &auth_contract::client::PoolCompatibilityRequest {
+                    request: bcode_provider_auth_models::AuthPoolCompatibilityRequest {
+                        schema_version,
+                        provider_id: "openai".to_owned(),
+                    },
                 },
             )
-            .unwrap(),
+            .unwrap()
         };
-        let response = plugin.invoke_auth_service(&request);
-        assert!(response.error.is_none());
-        let capability: bcode_provider_auth_models::AuthPoolCompatibility =
-            serde_json::from_slice(&response.payload).unwrap();
+        let response = plugin.invoke_auth_service(&pool_request(1));
+        let capability =
+            bcode_plugin_sdk::decode_endpoint_response::<PoolEndpoint>(&response).unwrap();
         capability.validate().unwrap();
         assert_eq!(capability.methods, ["chatgpt", "device"]);
         assert_eq!(capability.group, "subscription");
-        let invalid = ServiceRequest {
-            payload: br#"{"schema_version":2,"provider_id":"openai"}"#.to_vec(),
-            ..request
+        assert!(plugin.invoke_auth_service(&pool_request(2)).error.is_some());
+        let unchecked = ServiceRequest {
+            payload: br#"{"request":{"schema_version":1,"provider_id":"openai"}}"#.to_vec(),
+            ..pool_request(1)
         };
-        assert!(plugin.invoke_auth_service(&invalid).error.is_some());
+        assert!(plugin.invoke_auth_service(&unchecked).error.is_some());
     }
 
     #[test]
@@ -17763,5 +17750,11 @@ mod tests {
 
 bcode_plugin_sdk::define_plugin!(
     concurrent OpenAiCompatibleProviderPlugin,
-    include_str!("../bcode-plugin.toml")
+    include_str!("../bcode-plugin.toml"),
+    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            auth_contract::INTERFACE_ID,
+            auth_contract::SERVICE_CONTRACT,
+            bcode_provider_auth_models::auth_bpdl::SERVICE_PACKAGES,
+        )),
 );

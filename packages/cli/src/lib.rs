@@ -10178,13 +10178,14 @@ fn auth_pool_compatibility(
     host: &bcode_plugin::PluginHost,
     provider: &bcode_plugin::RegisteredAuthProvider,
 ) -> Result<Option<bcode_provider_auth_models::AuthPoolCompatibility>, CliError> {
-    auth_pool_compatibility_response(host.invoke_service_json(
+    use bcode_provider_auth_models::auth_contract::client;
+    auth_pool_compatibility_response(host.invoke_endpoint::<client::PoolCompatibilityEndpoint>(
         &provider.plugin_id,
-        bcode_provider_auth_models::AUTH_INTERFACE_ID,
-        bcode_provider_auth_models::OP_AUTH_POOL_COMPATIBILITY,
-        &bcode_provider_auth_models::AuthPoolCompatibilityRequest {
-            schema_version: 1,
-            provider_id: provider.contribution.provider_id.clone(),
+        &client::PoolCompatibilityRequest {
+            request: bcode_provider_auth_models::AuthPoolCompatibilityRequest {
+                schema_version: 1,
+                provider_id: provider.contribution.provider_id.clone(),
+            },
         },
     ))
 }
@@ -10455,8 +10456,7 @@ async fn run_auth_interactive_flow(
     verify: bool,
     revoke: bool,
 ) -> Result<BTreeMap<String, String>, CliError> {
-    let bcode_provider_auth_models::AuthMethodContribution::Interactive { operation, .. } = method
-    else {
+    let bcode_provider_auth_models::AuthMethodContribution::Interactive { .. } = method else {
         if verify || revoke {
             return Err(CliError::LoginProfile(
                 "This provider method does not define an interactive verification/revocation flow."
@@ -10487,7 +10487,7 @@ async fn run_auth_interactive_flow(
             match surface.poll_input()? {
                 bcode_tui::auth_inline::AuthStatusInput::Cancelled => {
                     drop(status.take());
-                    cancel_auth_flow(host, provider, operation, &request)?;
+                    cancel_auth_flow(host, provider, &request)?;
                     return Err(CliError::AuthFlowCancelled);
                 }
                 bcode_tui::auth_inline::AuthStatusInput::Submitted(value) => {
@@ -10502,11 +10502,11 @@ async fn run_auth_interactive_flow(
             .validate()
             .map_err(|error| CliError::LoginProfile(error.to_string()))?;
         let response = host
-            .invoke_service_json::<_, bcode_provider_auth_models::AuthFlowResponse>(
+            .invoke_endpoint::<bcode_provider_auth_models::auth_contract::client::FlowEndpoint>(
                 &provider.plugin_id,
-                bcode_provider_auth_models::AUTH_INTERFACE_ID,
-                operation,
-                &request,
+                &bcode_provider_auth_models::auth_contract::client::FlowRequest {
+                    request: request.clone(),
+                },
             )
             .map_err(plugin_service_call_error)?;
         // Validate and report diagnostics before returning terminal failures;
@@ -10627,7 +10627,7 @@ async fn run_auth_interactive_flow(
                                     drop(status.take());
                                     let mut cancellation = request.clone();
                                     cancellation.state.clone_from(&response.state);
-                                    cancel_auth_flow(host, provider, operation, &cancellation)?;
+                                    cancel_auth_flow(host, provider, &cancellation)?;
                                     return Err(CliError::AuthFlowCancelled);
                                 }
                                 bcode_tui::auth_inline::AuthStatusInput::Submitted(value) => {
@@ -10779,18 +10779,15 @@ impl AuthFlowSession {
 fn cancel_auth_flow(
     host: &bcode_plugin::PluginHost,
     provider: &bcode_plugin::RegisteredAuthProvider,
-    operation: &str,
     request: &bcode_provider_auth_models::AuthFlowRequest,
 ) -> Result<(), CliError> {
     let mut request = request.clone();
     request.operation = bcode_provider_auth_models::AuthFlowOperation::Cancel;
     request.input = None;
     let response = host
-        .invoke_service_json::<_, bcode_provider_auth_models::AuthFlowResponse>(
+        .invoke_endpoint::<bcode_provider_auth_models::auth_contract::client::FlowEndpoint>(
             &provider.plugin_id,
-            bcode_provider_auth_models::AUTH_INTERFACE_ID,
-            operation,
-            &request,
+            &bcode_provider_auth_models::auth_contract::client::FlowRequest { request },
         )
         .map_err(plugin_service_call_error)?;
     response
@@ -21124,7 +21121,6 @@ mod auth_cli_tests {
         bcode_provider_auth_models::AuthMethodContribution::Interactive {
             method_id: method_id.to_owned(),
             display_name: method_id.to_owned(),
-            operation: "flow".to_owned(),
             credentials: Vec::new(),
             supports_revocation: false,
         }

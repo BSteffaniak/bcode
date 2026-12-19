@@ -6,10 +6,7 @@ use bcode_provider_auth::managed_pool::{
     ManagedDefaultRoute, ManagedDefaultSelection, mint_managed_default_with_runtime,
     refresh_managed_default, resolve_managed_member,
 };
-use bcode_provider_auth_models::{
-    AUTH_INTERFACE_ID, AuthPoolCompatibility, AuthPoolCompatibilityRequest,
-    OP_AUTH_POOL_COMPATIBILITY,
-};
+use bcode_provider_auth_models::{AuthPoolCompatibilityRequest, auth_contract};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default)]
@@ -330,13 +327,13 @@ async fn discover_receipt(
         }
         let declaration = state
             .plugins
-            .invoke_service_json::<_, AuthPoolCompatibility>(
+            .invoke_endpoint::<auth_contract::client::PoolCompatibilityEndpoint>(
                 &registered.plugin_id,
-                AUTH_INTERFACE_ID,
-                OP_AUTH_POOL_COMPATIBILITY,
-                &AuthPoolCompatibilityRequest {
-                    schema_version: 1,
-                    provider_id: registered.contribution.provider_id.clone(),
+                &auth_contract::client::PoolCompatibilityRequest {
+                    request: AuthPoolCompatibilityRequest {
+                        schema_version: 1,
+                        provider_id: registered.contribution.provider_id.clone(),
+                    },
                 },
             )
             .await;

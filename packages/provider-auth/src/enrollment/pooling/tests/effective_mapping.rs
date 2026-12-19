@@ -25,7 +25,6 @@ fn mapped_provider(secret: bool) -> AuthProviderContribution {
         AuthMethodContribution::Interactive {
             method_id: "browser".to_owned(),
             display_name: "Browser".to_owned(),
-            operation: "flow".to_owned(),
             credentials: vec![
                 AuthCredentialStorage {
                     credential_id: "token".to_owned(),

@@ -349,7 +349,6 @@ async fn revoke(
         AuthMethodContribution,
     };
     let Some(AuthMethodContribution::Interactive {
-        operation,
         supports_revocation: true,
         ..
     }) = registered
@@ -371,18 +370,38 @@ async fn revoke(
         verify: false,
         revoke: true,
     };
-    let response = state
-        .plugins
-        .invoke_service_json_scoped_with_timeout::<_, AuthFlowResponse>(
-            &registered.plugin_id,
-            bcode_provider_auth_models::AUTH_INTERFACE_ID,
-            operation,
-            &request,
-            bcode_plugin::PluginInvocationScope::session(format!("account-lifecycle-{client}"))
-                .with_client_id(client.to_string()),
-            Duration::from_secs(30),
-        )
-        .await;
+    let scope = bcode_plugin::PluginInvocationScope::session(format!("account-lifecycle-{client}"))
+        .with_client_id(client.to_string());
+    let response: Result<AuthFlowResponse, _> = bcode_plugin_sdk::call_endpoint::<
+        bcode_provider_auth_models::auth_contract::client::FlowEndpoint,
+        _,
+        _,
+    >(
+        |call: bcode_plugin_sdk::ServiceRequest| {
+            let scope = scope.clone();
+            async move {
+                state
+                    .plugins
+                    .invoke_service_scoped_with_timeout(
+                        &registered.plugin_id,
+                        call.interface_id,
+                        call.operation,
+                        call.payload,
+                        scope,
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .unwrap_or_else(|error| {
+                        bcode_plugin::ServiceResponse::error(
+                            "plugin_invocation_failed",
+                            error.to_string(),
+                        )
+                    })
+            }
+        },
+        &bcode_provider_auth_models::auth_contract::client::FlowRequest { request },
+    )
+    .await;
     match response {
         Ok(mut response) => {
             let complete = response.validate().is_ok()

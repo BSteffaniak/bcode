@@ -138,7 +138,7 @@ async fn run_with_host(
     use std::io::Write as _;
 
     let provider = crate::registered_auth_provider(host, &options.provider_id)?;
-    let (retained, flow_operation) = acquire_custody(&provider, operation, &options)?;
+    let retained = acquire_custody(&provider, operation, &options)?;
     if operation == SetupOperation::Readiness {
         let readiness = retained.enrollment_readiness().map_err(|_| {
             setup_error("Custody policy, identity or durable state requires maintenance.")
@@ -168,7 +168,7 @@ async fn run_with_host(
     };
     let mut enrollment = retained.begin_enrollment(mode)
         .map_err(|_| setup_error("Enrollment was not admitted. Unsupported factors, competing ownership or unresolved durable state require maintenance/reconnect."))?;
-    drive_enrollment(host, &provider.plugin_id, &flow_operation, &mut enrollment).await?;
+    drive_enrollment(host, &provider.plugin_id, &mut enrollment).await?;
     retained.complete_enrollment(enrollment)
         .map_err(|_| setup_error("Credential publication is unresolved; custody remains blocked. Do not retry the exchange; explicitly reconnect after settling prior work."))?;
     // This read happens only after the durable commit. No implicit remote probe uses a rotating
@@ -194,13 +194,7 @@ fn acquire_custody(
     provider: &bcode_plugin::RegisteredAuthProvider,
     operation: SetupOperation,
     options: &SetupOptions,
-) -> Result<
-    (
-        bcode_provider_auth::operations::RetainedAuthRequestCustody,
-        String,
-    ),
-    CliError,
-> {
+) -> Result<bcode_provider_auth::operations::RetainedAuthRequestCustody, CliError> {
     let config = bcode_config::load_config()?;
     let runtime = bcode_config::load_runtime_auth_subscriptions();
     // Explicit resolution through the shared application boundary: no profile preparation,
@@ -217,18 +211,12 @@ fn acquire_custody(
     })?;
     validate_profile(&resolved, &options.provider_id, &provider.plugin_id)?;
     let method = crate::resolved_auth_method(provider, &resolved)?.clone();
-    let bcode_provider_auth_models::AuthMethodContribution::Interactive {
-        operation: flow_operation,
-        ..
-    } = &method
-    else {
+    let bcode_provider_auth_models::AuthMethodContribution::Interactive { .. } = &method else {
         return Err(setup_error(
             "Broker custody requires a registered subscription enrollment method, not an API key.",
         ));
     };
-    let flow_operation = flow_operation.clone();
-    let retained = open_selected_custody(provider, operation, options, resolved, method)?;
-    Ok((retained, flow_operation))
+    open_selected_custody(provider, operation, options, resolved, method)
 }
 
 #[cfg(target_os = "linux")]
@@ -342,12 +330,12 @@ fn confirm(operation: SetupOperation) -> Result<(), CliError> {
 async fn drive_enrollment(
     host: &bcode_plugin::PluginHost,
     owner: &str,
-    operation: &str,
     enrollment: &mut bcode_provider_auth::operations::CustodyEnrollment,
 ) -> Result<(), CliError> {
     drive_with(enrollment, |request| {
-        host.invoke_service_json::<_, bcode_provider_auth_models::AuthFlowResponse>(
-            owner, bcode_provider_auth_models::AUTH_INTERFACE_ID, operation, request,
+        host.invoke_endpoint::<bcode_provider_auth_models::auth_contract::client::FlowEndpoint>(
+            owner,
+            &bcode_provider_auth_models::auth_contract::client::FlowRequest { request: request.clone() },
         ).map_err(|_| setup_error("Provider enrollment outcome is unresolved; do not reissue the exchange. Explicit reconnect is required."))
     }, |effect| {
         // Broker enrollment answers only blocking prompts; an optional paste offer is not shown.

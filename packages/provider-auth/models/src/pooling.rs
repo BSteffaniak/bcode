@@ -1,37 +1,6 @@
 //! Plugin-owned subscription pooling compatibility contracts.
 
-use serde::{Deserialize, Serialize};
-
-/// Optional authentication service operation. Unsupported means automatic pooling is unavailable.
-///
-/// Owners without the authentication service may return `unsupported_interface`; owners without
-/// this operation or provider may return `unsupported_operation` or `unsupported_provider`.
-/// Other failures and malformed responses must not be interpreted as missing capability.
-pub const OP_AUTH_POOL_COMPATIBILITY: &str = "pool_compatibility";
-
-/// Request to the enabled authentication owner, not an arbitrary provider plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthPoolCompatibilityRequest {
-    /// Supported version is one.
-    pub schema_version: u16,
-    /// Registered authentication provider.
-    pub provider_id: String,
-}
-
-/// Provider-owned compatibility group. Only listed interactive methods qualify.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthPoolCompatibility {
-    /// Supported version is one.
-    pub schema_version: u16,
-    /// Registered authentication provider.
-    pub provider_id: String,
-    /// Stable provider-local account compatibility group.
-    pub group: String,
-    /// Compatible interactive enrollment methods; secret-field methods never qualify.
-    pub methods: Vec<String>,
-}
+pub use crate::auth_bpdl::auth::{AuthPoolCompatibility, AuthPoolCompatibilityRequest};
 
 impl AuthPoolCompatibilityRequest {
     /// Validate the request before capability lookup.

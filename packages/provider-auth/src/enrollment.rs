@@ -378,7 +378,6 @@ mod tests {
             methods: vec![AuthMethodContribution::Interactive {
                 method_id: "browser".to_owned(),
                 display_name: "Browser".to_owned(),
-                operation: "auth.browser".to_owned(),
                 credentials: Vec::new(),
                 supports_revocation: false,
             }],
@@ -495,7 +494,6 @@ mod tests {
             methods: vec![AuthMethodContribution::Interactive {
                 method_id: "browser".to_owned(),
                 display_name: "Browser".to_owned(),
-                operation: "auth.browser".to_owned(),
                 credentials: Vec::new(),
                 supports_revocation: false,
             }],

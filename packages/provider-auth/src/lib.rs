@@ -2139,7 +2139,6 @@ mod tests {
                 bcode_provider_auth_models::AuthMethodContribution::Interactive {
                     method_id: "chatgpt".to_owned(),
                     display_name: "ChatGPT".to_owned(),
-                    operation: "flow".to_owned(),
                     credentials: [
                         ("access_token", "BCODE_OPENAI_CODEX_ACCESS_TOKEN"),
                         ("refresh_token", "BCODE_OPENAI_CODEX_REFRESH_TOKEN"),

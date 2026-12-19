@@ -7323,7 +7323,6 @@ library = "libweb_search.dylib"
                 bcode_provider_auth_models::AuthMethodContribution::Interactive {
                     method_id: "browser".to_owned(),
                     display_name: "Browser".to_owned(),
-                    operation: "login".to_owned(),
                     credentials: Vec::new(),
                     supports_revocation: false,
                 },
@@ -7351,7 +7350,6 @@ library = "libweb_search.dylib"
                 bcode_provider_auth_models::AuthMethodContribution::Interactive {
                     method_id: "flow".to_owned(),
                     display_name: "Flow".to_owned(),
-                    operation: "flow".to_owned(),
                     credentials: Vec::new(),
                     supports_revocation: false,
                 },

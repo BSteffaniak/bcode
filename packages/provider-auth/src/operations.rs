@@ -855,7 +855,6 @@ mod tests {
         AuthMethodContribution::Interactive {
             method_id: "chatgpt".to_owned(),
             display_name: "ChatGPT".to_owned(),
-            operation: "flow".to_owned(),
             credentials: [
                 ("access_token", "ACCESS_TOKEN"),
                 ("refresh_token", "REFRESH_TOKEN"),
