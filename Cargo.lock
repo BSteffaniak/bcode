@@ -4692,7 +4692,6 @@ dependencies = [
  "bcode_workflow_ui",
  "bcode_workflow_ui_cli",
  "bmux_tui",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
