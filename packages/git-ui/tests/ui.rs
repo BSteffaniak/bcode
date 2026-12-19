@@ -2730,11 +2730,23 @@ fn a_failed_push_marks_its_branch() {
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     });
+    // Time stands still unless the test moves it: how long the inline push, the reload after
+    // it and the popup take on a loaded machine must not expire the result mark early.
+    let clock = bcode_git_ui::ActivityClock::manual();
+    harness.app.set_activity_clock(clock.clone());
     harness.keys(&["3", "shift+p"]);
     // Close the error popup to see the row behind it.
     harness.keys(&["escape"]);
     let screen = harness.screen(160, 40);
     assert!(main_row(&screen).contains("✗ failed"), "{screen}");
+    // The mark stays until its moment (the default 1500 ms) is up, then goes.
+    clock.advance(std::time::Duration::from_millis(1499));
+    harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
+    assert!(main_row(&harness.screen(160, 40)).contains("✗ failed"));
+    clock.advance(std::time::Duration::from_millis(1));
+    harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
+    let screen = harness.screen(160, 40);
+    assert!(!main_row(&screen).contains("failed"), "{screen}");
 }
 
 #[test]
