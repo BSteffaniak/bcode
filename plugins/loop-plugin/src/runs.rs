@@ -1,5 +1,5 @@
 //! Starting, following and stopping loop and goal runs through the daemon's workflow service
-//! (`bcode.workflow/v1`), and describing their progress.
+//! (`workflow/v1`), and describing their progress.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -9,16 +9,16 @@ use bcode_client::BcodeClient;
 use bcode_plugin_sdk::application::{PluginApplication, PluginApplicationFailure};
 use bcode_workflow_models::{RunId, RunStatus, SignalDelivery, TaskOutcome};
 use bcode_workflow_plugin_models::approvals::{ApprovalPreview, PreviewApprovalsRequest};
+use bcode_workflow_plugin_models::contract::client as endpoint;
 use bcode_workflow_plugin_models::ui::{
     AbortTarget, RunSnapshot, RunSummary, SignalTarget, TaskTarget,
 };
+use bcode_workflow_plugin_models::workflow::contract::TypedServiceEndpoint;
 use bcode_workflow_plugin_models::{
-    AbortRequest, InspectRunRequest, ListRunsRequest, MAX_WATCH_WAIT_MS, RunListResponse,
-    SignalRequest, SignalResponse, StartRunRequest, StartRunResponse, WORKFLOW_PLUGIN_ID,
-    WORKFLOW_SERVICE_INTERFACE_ID, WatchRunRequest, WatchRunResponse, op,
+    AbortRequest, InspectRunRequest, ListRunsRequest, MAX_WATCH_WAIT_MS, SignalRequest,
+    StartRunRequest, StartRunResponse, WORKFLOW_PLUGIN_ID, WatchRunRequest, WatchRunResponse,
+    contract,
 };
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::continuation;
@@ -72,17 +72,20 @@ impl<A: PluginApplication> Workflows<A> {
         &self.application
     }
 
-    async fn call<Q: Serialize + Sync, R: DeserializeOwned>(
+    /// Call `E` of `workflow/v1` with `request` through its checked frames.
+    async fn call<E: TypedServiceEndpoint>(
         &self,
-        operation: &str,
-        request: &Q,
-    ) -> Result<R, String> {
-        let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+        request: &E::Request,
+    ) -> Result<E::Response, String> {
+        let operation_id = E::OPERATION;
+        let operation = operation_id.as_str();
+        let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(request)
+            .map_err(|error| error.to_string())?;
         let response = match self
             .application
             .invoke_plugin_service(
                 WORKFLOW_PLUGIN_ID.to_owned(),
-                WORKFLOW_SERVICE_INTERFACE_ID.to_owned(),
+                E::INTERFACE_ID.as_str().to_owned(),
                 operation.to_owned(),
                 payload,
             )
@@ -94,7 +97,7 @@ impl<A: PluginApplication> Workflows<A> {
         if let Some(error) = response.error {
             return Err(error.message);
         }
-        serde_json::from_slice(&response.payload)
+        bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response.payload)
             .map_err(|error| format!("unreadable {operation} response: {error}"))
     }
 
@@ -108,7 +111,7 @@ impl<A: PluginApplication> Workflows<A> {
             .map(|services| {
                 services.iter().any(|service| {
                     service.plugin_id == WORKFLOW_PLUGIN_ID
-                        && service.interface_id == WORKFLOW_SERVICE_INTERFACE_ID
+                        && service.interface_id == contract::INTERFACE_ID.as_str()
                 })
             });
         if offered == Ok(false) {
@@ -131,13 +134,12 @@ impl<A: PluginApplication> Workflows<A> {
         template: &str,
         workspace: Option<PathBuf>,
     ) -> Result<ApprovalPreview, String> {
-        self.call(
-            op::PREVIEW_APPROVALS,
-            &PreviewApprovalsRequest {
+        self.call::<endpoint::PreviewApprovalsEndpoint>(&endpoint::PreviewApprovalsRequest {
+            request: PreviewApprovalsRequest {
                 definition: template.to_owned(),
-                workspace,
+                workspace: workspace.map(|path| path.to_string_lossy().into_owned()),
             },
-        )
+        })
         .await
     }
 
@@ -178,7 +180,10 @@ impl<A: PluginApplication> Workflows<A> {
     ///
     /// * The service's refusal or a transport failure, as text.
     pub async fn start(&self, request: &StartRunRequest) -> Result<StartRunResponse, String> {
-        self.call(op::START, request).await
+        self.call::<endpoint::StartRunEndpoint>(&endpoint::StartRunRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// Read a run.
@@ -187,8 +192,10 @@ impl<A: PluginApplication> Workflows<A> {
     ///
     /// * The service's refusal or a transport failure, as text.
     pub async fn inspect(&self, run: &RunId) -> Result<RunSnapshot, String> {
-        self.call(op::INSPECT, &InspectRunRequest { run: run.clone() })
-            .await
+        self.call::<endpoint::InspectRunEndpoint>(&endpoint::InspectRunRequest {
+            request: InspectRunRequest { run: run.clone() },
+        })
+        .await
     }
 
     /// Wait for a run's commits after `after_seq`.
@@ -201,14 +208,13 @@ impl<A: PluginApplication> Workflows<A> {
         run: &RunId,
         after_seq: Option<u64>,
     ) -> Result<WatchRunResponse, String> {
-        self.call(
-            op::WATCH_RUN,
-            &WatchRunRequest {
+        self.call::<endpoint::WatchRunEndpoint>(&endpoint::WatchRunRequest {
+            request: WatchRunRequest {
                 run: run.clone(),
                 after_seq,
                 wait_ms: WATCH_WAIT_MS,
             },
-        )
+        })
         .await
     }
 
@@ -218,16 +224,13 @@ impl<A: PluginApplication> Workflows<A> {
     ///
     /// * The service's refusal or a transport failure, as text.
     pub async fn abort(&self, run: &RunId, reason: &str) -> Result<(), String> {
-        let _done: Value = self
-            .call(
-                op::ABORT,
-                &AbortRequest {
-                    target: AbortTarget::Run { run: run.clone() },
-                    reason: Some(reason.to_owned()),
-                },
-            )
-            .await?;
-        Ok(())
+        self.call::<endpoint::AbortEndpoint>(&endpoint::AbortRequest {
+            request: AbortRequest {
+                target: AbortTarget::Run { run: run.clone() },
+                reason: Some(reason.to_owned()),
+            },
+        })
+        .await
     }
 
     /// Answer the clarification question `run` waits on with `answer`.
@@ -244,10 +247,9 @@ impl<A: PluginApplication> Workflows<A> {
                 snapshot.summary.definition.name
             ));
         };
-        let response: SignalResponse = self
-            .call(
-                op::SIGNAL,
-                &SignalRequest {
+        let response = self
+            .call::<endpoint::SignalEndpoint>(&endpoint::SignalRequest {
+                request: SignalRequest {
                     target: SignalTarget {
                         run: run.clone(),
                         task: TaskTarget::Task(gate.task),
@@ -255,7 +257,7 @@ impl<A: PluginApplication> Workflows<A> {
                     },
                     value: continuation::answer_value(answer),
                 },
-            )
+            })
             .await?;
         match response.delivery {
             SignalDelivery::Delivered => Ok(()),
@@ -288,7 +290,7 @@ impl<A: PluginApplication> Workflows<A> {
         }
         let mut request = continuation::continuation(&snapshot, max_iterations)?;
         if request.workspace.is_none() {
-            request.workspace.clone_from(&launch.workspace);
+            request.workspace = launch.workspace_text();
         }
         // The continuation acts with the selection of whoever continues it.
         request.execution_recipe = launch.execution.recipe()?;
@@ -305,15 +307,14 @@ impl<A: PluginApplication> Workflows<A> {
         template: &str,
         session: &str,
     ) -> Result<Option<RunSummary>, String> {
-        let list: RunListResponse = self
-            .call(
-                op::LIST_RUNS,
-                &ListRunsRequest {
+        let list = self
+            .call::<endpoint::ListRunsEndpoint>(&endpoint::ListRunsRequest {
+                request: ListRunsRequest {
                     status: None,
                     limit: Some(200),
                     before: None,
                 },
-            )
+            })
             .await?;
         Ok(list
             .list
@@ -377,12 +378,12 @@ impl LaunchExecution {
     ///
     /// * The selection cannot be recorded: starting would silently use the daemon's
     ///   configuration instead.
-    pub fn recipe(
-        &self,
-    ) -> Result<Option<Box<bcode_session_models::SubmissionExecutionDescriptor>>, String> {
+    pub fn recipe(&self) -> Result<Option<Value>, String> {
         match self {
             Self::Daemon => Ok(None),
-            Self::Recipe(recipe) => Ok(Some(recipe.clone())),
+            Self::Recipe(recipe) => serde_json::to_value(recipe)
+                .map(Some)
+                .map_err(|error| format!("the model selection was not recorded: {error}")),
             Self::Unavailable(reason) => Err(format!(
                 "the run would act with your model selection, but {reason}"
             )),
@@ -391,6 +392,14 @@ impl LaunchExecution {
 }
 
 impl Launch {
+    /// The workspace as the workflow service carries it.
+    #[must_use]
+    pub fn workspace_text(&self) -> Option<String> {
+        self.workspace
+            .as_deref()
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+
     /// The start request for `template` with `params`.
     ///
     /// # Errors
@@ -399,7 +408,7 @@ impl Launch {
     pub fn request(&self, template: &str, params: Value) -> Result<StartRunRequest, String> {
         Ok(StartRunRequest {
             params,
-            workspace: self.workspace.clone(),
+            workspace: self.workspace_text(),
             session: self.session.clone(),
             pre_approved_tools: self.pre_approved_tools.clone(),
             execution_recipe: self.execution.recipe()?,

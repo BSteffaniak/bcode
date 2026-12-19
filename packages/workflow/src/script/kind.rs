@@ -71,7 +71,7 @@ impl ScriptKind {
     /// The document id of a script task's log.
     #[must_use]
     pub fn log_document(task: TaskId) -> DocumentId {
-        DocumentId::new(format!(
+        DocumentId::from(format!(
             "bcode.script.log/{}",
             crate::models::task_label(task)
         ))
@@ -162,7 +162,7 @@ async fn snapshot(
         .filter(|document| document.scope == DocumentScope::Run && !document.retired)
         .map(|document| {
             (
-                document.id.into_inner(),
+                document.id,
                 DocumentView {
                     revision: document.revision,
                     kind: document.kind,
@@ -228,8 +228,8 @@ enum Next {
 
 fn child_step_key(task_key: Option<&StepKey>, key: &str) -> StepKey {
     task_key.map_or_else(
-        || StepKey::new(key),
-        |prefix| StepKey::new(format!("{prefix}/{key}")),
+        || StepKey::from(key),
+        |prefix| StepKey::from(format!("{prefix}/{key}")),
     )
 }
 
@@ -270,7 +270,7 @@ async fn document_writes(
     let mut documents: Vec<DocumentWrite> = std::mem::take(&mut execution.documents)
         .into_iter()
         .map(|(id, set)| DocumentWrite {
-            id: DocumentId::new(id),
+            id: DocumentId::from(id),
             scope: DocumentScope::Run,
             kind: set
                 .base

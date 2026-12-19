@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use bcode_workflow_models::{
     AdmissionPolicy, CommitAuthor, CommitRecord, DefinitionRef, DocumentId, DocumentRecord,
     DocumentScope, EffectClass, IdempotencyKey, LeaseState, OutputRecord, OwnerId, RunId,
-    RunParent, RunRecord, RunStatus, SignalKey, SignalRecord, SignalState, StepKey, TaskId,
-    TaskRecord, TaskState, Timestamp, TriggerCursor, Workflow,
+    RunParent, RunRecord, RunStatus, SignalKey, SignalRecord, SignalState, StepKey, TaskRecord,
+    TaskState, TriggerCursor, Workflow,
 };
 use serde_json::{Value, json};
 
@@ -27,10 +27,10 @@ pub(super) fn definition() -> (Workflow, DefinitionRef) {
 pub(super) fn task(run: &RunId, id: u64, owner: Option<u64>) -> TaskRecord {
     TaskRecord {
         run_id: run.clone(),
-        id: TaskId(id),
+        id,
         kind: "test.echo".into(),
         version: 1,
-        owner: owner.map(TaskId),
+        owner,
         step_key: None,
         partition_key: None,
         definition: None,
@@ -57,14 +57,14 @@ pub(super) fn task(run: &RunId, id: u64, owner: Option<u64>) -> TaskRecord {
 }
 
 pub(super) fn run_record(id: &str, owner: &str, parent: Option<(&RunId, &RunId)>) -> RunRecord {
-    let id = RunId::new(id);
+    let id = RunId::from(id);
     RunRecord {
         definition: definition().1,
         status: RunStatus::Active,
-        root_task: TaskId(1),
+        root_task: 1,
         parent: parent.map(|(run, _)| RunParent {
             run_id: run.clone(),
-            task_id: TaskId(1),
+            task_id: 1,
         }),
         root_run: parent.map_or_else(|| id.clone(), |(_, root)| root.clone()),
         depth: u32::from(parent.is_some()),
@@ -75,7 +75,7 @@ pub(super) fn run_record(id: &str, owner: &str, parent: Option<(&RunId, &RunId)>
         pre_approved_tools: Vec::new(),
         launch_context: None,
         lease: Some(LeaseState {
-            owner: OwnerId::new(owner),
+            owner: OwnerId::from(owner),
             epoch: 1,
             heartbeat_at: START,
             ttl_ms: 1_000,
@@ -108,7 +108,7 @@ pub(super) async fn admit(
 
 pub(super) fn lease(owner: &str, epoch: u64) -> crate::models::Lease {
     crate::models::Lease {
-        owner: OwnerId::new(owner),
+        owner: OwnerId::from(owner),
         epoch,
     }
 }
@@ -141,7 +141,7 @@ async fn admission_pins_definitions_and_is_idempotent(backend: Backend) {
     }
     assert!(
         storage
-            .run(&RunId::new("r2"))
+            .run(&RunId::from("r2"))
             .await
             .expect("read")
             .is_none()
@@ -184,7 +184,7 @@ async fn stale_leases_and_conflicts_store_nothing(backend: Backend) {
         .commit(batch(
             &run.id,
             Authority::Lease(lease("a", 7)),
-            vec![CommitRecord::Task(Box::new(root.clone()))],
+            vec![CommitRecord::Task(root.clone())],
         ))
         .await
         .expect("commit");
@@ -199,8 +199,8 @@ async fn stale_leases_and_conflicts_store_nothing(backend: Backend) {
             &run.id,
             Authority::Lease(lease("a", 1)),
             vec![
-                CommitRecord::Task(Box::new(root.clone())),
-                CommitRecord::Task(Box::new(conflicting)),
+                CommitRecord::Task(root.clone()),
+                CommitRecord::Task(conflicting),
             ],
         ))
         .await
@@ -209,11 +209,7 @@ async fn stale_leases_and_conflicts_store_nothing(backend: Backend) {
         partial,
         CommitOutcome::Refused(Refusal::Conflict(_))
     ));
-    let stored = storage
-        .task(&run.id, TaskId(1))
-        .await
-        .expect("read")
-        .expect("root");
+    let stored = storage.task(&run.id, 1).await.expect("read").expect("root");
     assert_eq!(stored.revision, 1, "a refused batch writes nothing");
     assert_eq!(
         storage
@@ -229,17 +225,14 @@ async fn stale_leases_and_conflicts_store_nothing(backend: Backend) {
             &run.id,
             Authority::Lease(lease("a", 1)),
             vec![
-                CommitRecord::Task(Box::new(root)),
-                CommitRecord::Task(Box::new(task(&run.id, 2, Some(1)))),
+                CommitRecord::Task(root),
+                CommitRecord::Task(task(&run.id, 2, Some(1))),
             ],
         ))
         .await
         .expect("commit");
     assert_eq!(ok, CommitOutcome::Stored { seq: 2 });
-    let children = storage
-        .children(&run.id, TaskId(1))
-        .await
-        .expect("children");
+    let children = storage.children(&run.id, 1).await.expect("children");
     assert_eq!(children.len(), 1);
 }
 
@@ -256,7 +249,7 @@ async fn terminal_tasks_never_change(backend: Backend) {
         .commit(batch(
             &run.id,
             Authority::Lease(lease("a", 1)),
-            vec![CommitRecord::Task(Box::new(child.clone()))],
+            vec![CommitRecord::Task(child.clone())],
         ))
         .await
         .expect("commit");
@@ -266,7 +259,7 @@ async fn terminal_tasks_never_change(backend: Backend) {
         .commit(batch(
             &run.id,
             Authority::Lease(lease("a", 1)),
-            vec![CommitRecord::Task(Box::new(child))],
+            vec![CommitRecord::Task(child)],
         ))
         .await
         .expect("commit");
@@ -285,7 +278,7 @@ async fn external_writers_may_only_append_inputs(backend: Backend) {
         .commit(batch(
             &run.id,
             Authority::External,
-            vec![CommitRecord::Task(Box::new(task(&run.id, 2, Some(1))))],
+            vec![CommitRecord::Task(task(&run.id, 2, Some(1)))],
         ))
         .await
         .expect("commit");
@@ -295,7 +288,7 @@ async fn external_writers_may_only_append_inputs(backend: Backend) {
     ));
     let signal = SignalRecord {
         run_id: run.id.clone(),
-        task_id: TaskId(1),
+        task_id: 1,
         key: SignalKey::new("s", "k"),
         value: Some(json!(1)),
         state: SignalState::Delivered,
@@ -307,15 +300,10 @@ async fn external_writers_may_only_append_inputs(backend: Backend) {
         Authority::External,
         vec![CommitRecord::Signal(signal.clone())],
     );
-    delivery
-        .preconditions
-        .push(Precondition::TaskLive(TaskId(9)));
+    delivery.preconditions.push(Precondition::TaskLive(9));
     let missing = storage.commit(delivery.clone()).await.expect("commit");
-    assert_eq!(
-        missing,
-        CommitOutcome::Refused(Refusal::TaskNotFound(TaskId(9)))
-    );
-    delivery.preconditions = vec![Precondition::TaskLive(TaskId(1))];
+    assert_eq!(missing, CommitOutcome::Refused(Refusal::TaskNotFound(9)));
+    delivery.preconditions = vec![Precondition::TaskLive(1)];
     assert!(matches!(
         storage.commit(delivery.clone()).await.expect("commit"),
         CommitOutcome::Stored { .. }
@@ -329,7 +317,7 @@ async fn external_writers_may_only_append_inputs(backend: Backend) {
             &run.id,
             Authority::Lease(lease("a", 1)),
             vec![CommitRecord::LeaseReleased {
-                owner: OwnerId::new("a"),
+                owner: OwnerId::from("a"),
                 epoch: 1,
             }],
         ))
@@ -340,7 +328,7 @@ async fn external_writers_may_only_append_inputs(backend: Backend) {
         CommitOutcome::Refused(Refusal::NotPermitted(_))
     ));
     assert_eq!(
-        storage.signals(&run.id, TaskId(1)).await.expect("signals"),
+        storage.signals(&run.id, 1).await.expect("signals"),
         vec![signal]
     );
 }
@@ -350,9 +338,9 @@ async fn leases_fence_acquire_expire_and_release(backend: Backend) {
     let storage = &*store.storage;
     let run = run_record("r1", "a", None);
     admit(storage, run.clone(), None).await;
-    let b = OwnerId::new("b");
+    let b = OwnerId::from("b");
     let busy = storage
-        .acquire_lease(&run.id, &b, START.plus_millis(999), 1_000)
+        .acquire_lease(&run.id, &b, START + 999, 1_000)
         .await
         .expect("acquire");
     assert!(matches!(
@@ -361,13 +349,13 @@ async fn leases_fence_acquire_expire_and_release(backend: Backend) {
     ));
     assert!(matches!(
         storage
-            .renew_lease(&run.id, &lease("a", 1), START.plus_millis(500))
+            .renew_lease(&run.id, &lease("a", 1), START + 500)
             .await
             .expect("renew"),
         LeaseOutcome::Held(_)
     ));
     let still_busy = storage
-        .acquire_lease(&run.id, &b, START.plus_millis(1_200), 1_000)
+        .acquire_lease(&run.id, &b, START + 1_200, 1_000)
         .await
         .expect("acquire");
     assert!(matches!(
@@ -375,12 +363,12 @@ async fn leases_fence_acquire_expire_and_release(backend: Backend) {
         LeaseOutcome::Refused(Refusal::LeaseBusy { .. })
     ));
     let taken = storage
-        .acquire_lease(&run.id, &b, START.plus_millis(1_500), 1_000)
+        .acquire_lease(&run.id, &b, START + 1_500, 1_000)
         .await
         .expect("acquire");
     assert_eq!(taken, LeaseOutcome::Held(lease("b", 2)));
     let stale = storage
-        .renew_lease(&run.id, &lease("a", 1), START.plus_millis(1_600))
+        .renew_lease(&run.id, &lease("a", 1), START + 1_600)
         .await
         .expect("renew");
     assert!(matches!(
@@ -401,18 +389,18 @@ async fn leases_fence_acquire_expire_and_release(backend: Backend) {
     ));
     assert!(matches!(
         storage
-            .release_lease(&run.id, &lease("b", 2), START.plus_millis(1_700))
+            .release_lease(&run.id, &lease("b", 2), START + 1_700)
             .await
             .expect("release"),
         LeaseOutcome::Held(_)
     ));
     let released = storage
-        .acquire_lease(&run.id, &OwnerId::new("c"), START.plus_millis(1_701), 1_000)
+        .acquire_lease(&run.id, &OwnerId::from("c"), START + 1_701, 1_000)
         .await
         .expect("acquire");
     assert_eq!(released, LeaseOutcome::Held(lease("c", 3)));
     let same_owner = storage
-        .acquire_lease(&run.id, &OwnerId::new("c"), START.plus_millis(1_702), 1_000)
+        .acquire_lease(&run.id, &OwnerId::from("c"), START + 1_702, 1_000)
         .await
         .expect("acquire");
     assert_eq!(
@@ -461,7 +449,7 @@ async fn deliveries_reach_other_runs_atomically(backend: Backend) {
     ));
     let delivery = SignalRecord {
         run_id: parent.id.clone(),
-        task_id: TaskId(1),
+        task_id: 1,
         key: SignalKey::new("bcode.call.done", "child"),
         value: Some(json!("done")),
         state: SignalState::Delivered,
@@ -477,7 +465,7 @@ async fn deliveries_reach_other_runs_atomically(backend: Backend) {
     );
     ending.deliveries.push(delivery.clone());
     ending.deliveries.push(SignalRecord {
-        task_id: TaskId(42),
+        task_id: 42,
         ..delivery.clone()
     });
     assert!(matches!(
@@ -489,7 +477,7 @@ async fn deliveries_reach_other_runs_atomically(backend: Backend) {
     assert_eq!(ended.ended_at, Some(START));
     assert_eq!(
         storage
-            .signal(&parent.id, TaskId(1), &delivery.key)
+            .signal(&parent.id, 1, &delivery.key)
             .await
             .expect("signal"),
         Some(delivery)
@@ -534,8 +522,8 @@ async fn projections_documents_and_outputs(backend: Backend) {
     admit(storage, run.clone(), None).await;
     let document = DocumentRecord {
         run_id: run.id.clone(),
-        id: DocumentId::new("plan/1"),
-        scope: DocumentScope::Task { task: TaskId(1) },
+        id: DocumentId::from("plan/1"),
+        scope: DocumentScope::Task { task: 1 },
         kind: "bcode.plan".into(),
         version: 1,
         value: json!({ "steps": [] }),
@@ -544,13 +532,13 @@ async fn projections_documents_and_outputs(backend: Backend) {
     };
     let output = |hash: &str, partition: Option<&str>| OutputRecord {
         definition: run.definition.clone(),
-        step_key: StepKey::new("s"),
-        partition_key: partition.map(crate::models::PartitionKey::new),
+        step_key: StepKey::from("s"),
+        partition_key: partition.map(crate::models::PartitionKey::from),
         content_hash: hash.into(),
         code_version: None,
         upstream: Vec::new(),
         run_id: run.id.clone(),
-        task_id: TaskId(1),
+        task_id: 1,
         value: json!(hash),
         at: START,
     };
@@ -590,8 +578,8 @@ async fn projections_documents_and_outputs(backend: Backend) {
     let partition = storage
         .outputs(&OutputQuery {
             definition: "conf".into(),
-            step_key: Some(StepKey::new("s")),
-            partition_key: Some(crate::models::PartitionKey::new("2026-01")),
+            step_key: Some(StepKey::from("s")),
+            partition_key: Some(crate::models::PartitionKey::from("2026-01")),
         })
         .await
         .expect("outputs");
@@ -633,13 +621,13 @@ async fn run_outputs_stay_with_their_run(backend: Backend) {
     admit(storage, run.clone(), None).await;
     let output = |hash: &str, partition: Option<&str>| OutputRecord {
         definition: run.definition.clone(),
-        step_key: StepKey::new("s"),
-        partition_key: partition.map(crate::models::PartitionKey::new),
+        step_key: StepKey::from("s"),
+        partition_key: partition.map(crate::models::PartitionKey::from),
         content_hash: hash.into(),
         code_version: None,
         upstream: Vec::new(),
         run_id: run.id.clone(),
-        task_id: TaskId(1),
+        task_id: 1,
         value: json!(hash),
         at: START,
     };
@@ -693,7 +681,7 @@ async fn cursors_run_pages_and_snapshots(backend: Backend) {
     let cursor = TriggerCursor {
         binding: "nightly#cron".into(),
         cursor: json!({ "tick": 3 }),
-        updated_at: Timestamp(5),
+        updated_at: 5,
         revision: 1,
         last_event: None,
     };
@@ -740,7 +728,7 @@ async fn cursors_run_pages_and_snapshots(backend: Backend) {
     let page = storage
         .runs(&RunQuery {
             status: Some(RunStatus::Active),
-            after: Some(RunId::new("r1")),
+            after: Some(RunId::from("r1")),
             limit: 2,
             ..RunQuery::default()
         })
@@ -767,7 +755,7 @@ async fn runs_list_newest_first_in_pages(backend: Backend) {
         admit(
             storage,
             RunRecord {
-                created_at: Timestamp(created),
+                created_at: created,
                 ..run_record(&format!("t{index}"), "a", None)
             },
             None,
@@ -786,7 +774,7 @@ async fn runs_list_newest_first_in_pages(backend: Backend) {
             })
             .await
             .expect("runs");
-        seen.extend(page.iter().map(|run| run.id.to_string()));
+        seen.extend(page.iter().map(|run| run.id.clone()));
         match page.last() {
             Some(last) if page.len() == 2 => before = Some(RunCursor::after_run(last)),
             _ => break,
@@ -865,13 +853,13 @@ async fn sqlite_upgrades_version_two_with_its_latest_outputs() {
     admit(&storage, run.clone(), None).await;
     let output = OutputRecord {
         definition: run.definition.clone(),
-        step_key: StepKey::new("s"),
+        step_key: StepKey::from("s"),
         partition_key: None,
         content_hash: "h1".into(),
         code_version: None,
         upstream: Vec::new(),
         run_id: run.id.clone(),
-        task_id: TaskId(1),
+        task_id: 1,
         value: json!(1),
         at: START,
     };

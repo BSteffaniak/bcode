@@ -386,7 +386,7 @@ async fn durable_sleep_survives_reopen(backend: Backend) {
             .run
             .id;
         let report = first.run_until_idle().await.expect("sleep");
-        assert_eq!(report.next_wake, Some(START.plus_millis(60_000)));
+        assert_eq!(report.next_wake, Some(START + 60_000));
         first.shutdown().await.expect("release");
         run
     };
@@ -571,7 +571,7 @@ async fn retries_apply_only_to_transient_failures(backend: Backend) {
     let flaky = task_by_step(&engine, &run, "flaky").await;
     assert_eq!(flaky.attempt, 1);
     assert!(
-        matches!(flaky.state, TaskState::Sleeping { until: Some(until), .. } if until == START.plus_millis(100))
+        matches!(flaky.state, TaskState::Sleeping { until: Some(until), .. } if until == START + 100)
     );
     clock.advance(100);
     engine.run_until_idle().await.expect("attempt 2");
@@ -701,13 +701,13 @@ async fn concurrency_limits_and_pool_priority(backend: Backend) {
     assert_eq!(report.invoked, 1);
     let high_root = engine
         .reader()
-        .task(&high, bcode_workflow_models::TaskId(1))
+        .task(&high, 1)
         .await
         .expect("read")
         .expect("root");
     let low_root = engine
         .reader()
-        .task(&low, bcode_workflow_models::TaskId(1))
+        .task(&low, 1)
         .await
         .expect("read")
         .expect("root");

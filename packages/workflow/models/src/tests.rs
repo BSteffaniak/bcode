@@ -151,7 +151,7 @@ fn task_states_round_trip_with_status_tags() {
         },
         TaskState::Waiting {
             checkpoint: Value::Null,
-            on: vec![TaskId(2), TaskId(3)],
+            on: vec![2, 3],
             policy: JoinPolicy::Any,
         },
         TaskState::Sleeping {
@@ -180,11 +180,11 @@ fn task_states_round_trip_with_status_tags() {
 #[test]
 fn commit_records_round_trip() {
     let commit = Commit {
-        run_id: RunId::new("r1"),
+        run_id: RunId::from("r1"),
         seq: 4,
-        at: Timestamp(10),
+        at: 10,
         author: CommitAuthor::Owner {
-            owner: OwnerId::new("daemon-a"),
+            owner: OwnerId::from("daemon-a"),
             epoch: 2,
         },
         records: vec![
@@ -199,7 +199,7 @@ fn commit_records_round_trip() {
                 ],
             }),
             CommitRecord::AbortRequested {
-                task: Some(TaskId(3)),
+                task: Some(3),
                 reason: Some("user".into()),
             },
             CommitRecord::RunStatus {
@@ -228,19 +228,19 @@ fn retry_backoff_grows_and_caps() {
 #[test]
 fn lease_availability_follows_release_and_expiry() {
     let lease = LeaseState {
-        owner: OwnerId::new("a"),
+        owner: OwnerId::from("a"),
         epoch: 1,
-        heartbeat_at: Timestamp(100),
+        heartbeat_at: 100,
         ttl_ms: 50,
         released: false,
     };
-    assert!(!lease.is_available(Timestamp(149)));
-    assert!(lease.is_available(Timestamp(150)));
+    assert!(!lease.is_available(149));
+    assert!(lease.is_available(150));
     let released = LeaseState {
         released: true,
         ..lease
     };
-    assert!(released.is_available(Timestamp(0)));
+    assert!(released.is_available(0));
 }
 
 #[test]
@@ -395,4 +395,66 @@ fn step_abort_requests_round_trip() {
         reason: Some("stop".into()),
     };
     assert_eq!(round_trip(&abort), abort);
+}
+
+/// Records the engine stored before the model was generated from BPDL left empty lists, maps
+/// and `false` flags out; they still read, and an equal record writes the same fields back.
+#[test]
+fn records_stored_before_the_generated_model_still_read() {
+    let stored = json!({
+        "run_id": "run-1",
+        "seq": 4,
+        "at": 1_700_000_000_000_u64,
+        "author": { "type": "owner", "owner": "daemon-a", "epoch": 2 },
+        "records": [
+            {
+                "type": "task",
+                "run_id": "run-1",
+                "id": 3,
+                "kind": "bcode.block",
+                "version": 1,
+                "owner": 1,
+                "step_key": "plan",
+                "input": null,
+                "state": {
+                    "status": "waiting",
+                    "checkpoint": { "phase": 1 },
+                    "on": [4, 5],
+                    "policy": "fail_fast"
+                },
+                "effect": "idempotent",
+                "retry": { "max_attempts": 3, "initial_backoff_ms": 10, "multiplier_percent": 200 },
+                "created_at": 5,
+                "started_at": 6,
+                "revision": 2
+            },
+            {
+                "type": "plan_edited",
+                "target": 3,
+                "ops": [{ "op": "remove_step", "key": "lint" }]
+            },
+            { "type": "run_status", "status": "active" },
+            { "type": "session_detached" }
+        ]
+    });
+    let commit: Commit = serde_json::from_value(stored).expect("a stored commit reads");
+    let CommitRecord::Task(task) = &commit.records[0] else {
+        panic!("a task record: {commit:?}");
+    };
+    assert_eq!(task.id, 3);
+    assert_eq!(task.owner, Some(1));
+    assert!(task.upstream.is_empty() && task.memos.is_empty());
+    assert!(!task.timed_out && !task.abort_requested && !task.aborting);
+    assert_eq!(task.status(), TaskStatus::Waiting);
+    assert_eq!(task.deadline(), None);
+    assert_eq!(
+        commit.records[1],
+        CommitRecord::PlanEdited(PlanEdit {
+            target: Some(3),
+            ops: vec![PlanOp::RemoveStep {
+                key: "lint".to_owned()
+            }],
+        })
+    );
+    assert_eq!(round_trip(&commit), commit);
 }

@@ -72,7 +72,7 @@ fn discover_in(dir: &Path, fixtures: &dyn Fixtures) -> bcode_workflow_models::Ca
     scripts.register(fixtures.runtime());
     let request = DiscoveryRequest {
         roots: vec![DiscoveryRoot {
-            path: dir.to_path_buf(),
+            path: dir.to_string_lossy().into_owned(),
             kind: RootKind::Workspace,
             tier: 0,
         }],
@@ -108,7 +108,7 @@ pub fn static_definition(fixtures: &dyn Fixtures) {
         "{:#?}",
         entry.diagnostics
     );
-    let exported = entry.definition.clone().expect("a definition");
+    let exported = entry.workflow().expect("a definition");
     assert_eq!(exported, toml.workflow);
     assert_eq!(entry.hash.as_deref(), Some(toml.hash().as_str()));
     for format in Format::ALL {
@@ -204,7 +204,7 @@ fn discover_files(
     scripts.register(fixtures.runtime());
     let request = DiscoveryRequest {
         roots: vec![DiscoveryRoot {
-            path: dir.path().to_path_buf(),
+            path: dir.path().to_string_lossy().into_owned(),
             kind: RootKind::Workspace,
             tier: 0,
         }],

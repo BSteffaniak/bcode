@@ -162,7 +162,7 @@ impl WorkflowUi {
             Area::Author => {
                 let keys = self.author.step_keys();
                 if let Some(key) = self.author.cursor.selected().and_then(|i| keys.get(i)) {
-                    let selection = Selection::Node(bcode_workflow_models::StepKey::new(key));
+                    let selection = Selection::Node(bcode_workflow_models::StepKey::from(key));
                     self.author.graph.select(Some(selection));
                     if let Some(item) = self.author.graph.selected_item() {
                         self.author.graph.select_item(item, now);

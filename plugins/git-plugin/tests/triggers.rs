@@ -409,7 +409,10 @@ async fn examples(plugin: &Arc<GitPlugin>) -> bcode_workflow::models::Catalog {
     bcode_workflow::catalog::discover(
         &bcode_workflow::catalog::DiscoveryRequest {
             roots: vec![bcode_workflow::models::DiscoveryRoot {
-                path: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/workflows"),
+                path: Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../examples/workflows")
+                    .to_string_lossy()
+                    .into_owned(),
                 kind: bcode_workflow::models::RootKind::Repository,
                 tier: 0,
             }],
@@ -435,7 +438,7 @@ async fn the_commit_review_example_binds_and_reviews_in_the_committed_repository
 
     // Bind the example's own `main` binding to a scratch repository.
     let repo = repository();
-    let mut workflow = entry.definition.clone().expect("a definition");
+    let mut workflow = entry.workflow().expect("a definition");
     let mut binding = workflow
         .triggers
         .iter()

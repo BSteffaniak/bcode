@@ -191,33 +191,30 @@ impl PlaneItems for Scene<'_> {
 fn cluster_summary<'a>(model: &GraphModel, key: &StepKey, styles: &Styles) -> ClusterSummary<'a> {
     let name = model
         .node(key)
-        .map_or_else(|| key.to_string(), |node| node.label.clone());
+        .map_or_else(|| key.clone(), |node| node.label.clone());
     let Some(cluster) = model.cluster(key) else {
         return ClusterSummary::new(name, 0);
     };
     let count = cluster.members.len();
     let worst = cluster
-        .summary
-        .iter()
-        .filter(|(_, n)| **n > 0)
-        .map(|(status, _)| *status)
+        .counts()
+        .filter(|(_, n)| *n > 0)
+        .map(|(status, _)| status)
         .max_by_key(|status| attention(*status))
         .unwrap_or(NodeStatus::Planned);
     let breakdown = cluster
-        .summary
-        .iter()
-        .filter(|(_, n)| **n > 0)
+        .counts()
+        .filter(|(_, n)| *n > 0)
         .map(|(status, n)| {
             (
-                usize::try_from(*n).unwrap_or(usize::MAX),
-                styles.status_ink(*status),
+                usize::try_from(n).unwrap_or(usize::MAX),
+                styles.status_ink(status),
             )
         })
         .collect();
     let status = cluster
-        .summary
-        .iter()
-        .filter(|(_, n)| **n > 0)
+        .counts()
+        .filter(|(_, n)| *n > 0)
         .map(|(status, n)| format!("{n} {}", status.as_str()))
         .collect::<Vec<_>>()
         .join(" · ");

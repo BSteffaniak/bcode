@@ -6,7 +6,7 @@ version    = "0.0.1"
 [[services]]
 class        = "service"
 description  = "Durable workflow engine: catalog, runs, watches, control actions and triggers"
-interface_id = "bcode.workflow/v1"
+interface_id = "workflow/v1"
 name         = "Workflows"
 
 [[services]]

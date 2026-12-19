@@ -87,7 +87,7 @@ fn item_regions(hits: &HitMap, prefix: &str) -> BTreeMap<ItemId, Rect> {
 fn item_of(ui: &WorkflowUi, key: &str) -> ItemId {
     ui.graph()
         .and_then(|graph| graph.plane())
-        .and_then(|plane| plane.item_of(&StepKey::new(key)))
+        .and_then(|plane| plane.item_of(&StepKey::from(key)))
         .unwrap_or_else(|| panic!("{key} is placed"))
 }
 
@@ -318,16 +318,16 @@ async fn clusters_fold_into_summaries_and_unfold() {
     click(&mut ui, center(rect));
     key(&mut ui, "space");
     let graph = ui.graph().unwrap();
-    assert!(graph.folded().contains(&StepKey::new("fan")));
+    assert!(graph.folded().contains(&StepKey::from("fan")));
     assert_eq!(
         graph.selection(),
-        Some(&Selection::Cluster(StepKey::new("fan")))
+        Some(&Selection::Cluster(StepKey::from("fan")))
     );
     let fold_item = graph.selected_item().expect("the fold is placed");
     let fold = graph.plane().unwrap().fold(fold_item).expect("a fold");
     // Both started elements and the steps inside their bodies.
-    assert!(fold.members.contains(&StepKey::new("fan[0]")));
-    assert!(fold.members.contains(&StepKey::new("fan[1]")));
+    assert!(fold.members.contains(&StepKey::from("fan[0]")));
+    assert!(fold.members.contains(&StepKey::from("fan[1]")));
     assert!(
         fold.members
             .iter()
@@ -343,7 +343,7 @@ async fn clusters_fold_into_summaries_and_unfold() {
     assert!(graph.folded().is_empty());
     assert_eq!(
         graph.selection(),
-        Some(&Selection::Node(StepKey::new("fan[0]")))
+        Some(&Selection::Node(StepKey::from("fan[0]")))
     );
     assert!(
         graph
@@ -369,7 +369,7 @@ async fn keyboard_moves_the_selection_along_the_graph() {
     assert_eq!(ui.graph().unwrap().selected_item(), Some(build));
     key(&mut ui, "l");
     let selected = ui.graph().unwrap().selection().cloned();
-    assert_eq!(selected, Some(Selection::Node(StepKey::new("fan"))));
+    assert_eq!(selected, Some(Selection::Node(StepKey::from("fan"))));
     key(&mut ui, "h");
     assert_eq!(ui.graph().unwrap().selected_item(), Some(build));
     key(&mut ui, "enter");
@@ -598,7 +598,7 @@ async fn editing_round_trips_into_the_workflow_model() {
     mouse(&mut ui, MouseEventKind::Drag(MouseButton::Left), to);
     mouse(&mut ui, MouseEventKind::Up(MouseButton::Left), to);
     let graph = ui.graph().unwrap();
-    let pinned = graph.pins().get(&StepKey::new("approve")).copied();
+    let pinned = graph.pins().get(&StepKey::from("approve")).copied();
     assert!(pinned.is_some(), "the dropped step is pinned");
     let rect = graph.plane().unwrap().index.rect(approve).unwrap();
     assert_eq!((rect.x, rect.y), pinned.unwrap());

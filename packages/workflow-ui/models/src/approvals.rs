@@ -7,70 +7,10 @@
 //! make them ask for each distinct agent (profile and tool allowlist) the definition's agent
 //! steps use. Agents a script or a later plan revision starts use the default agent.
 
+pub use crate::{
+    AgentApprovals, ApprovalLikelihood, ApprovalPreview, ApprovalTool, PreviewApprovalsRequest,
+};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
-
-use serde::{Deserialize, Serialize};
-
-/// Read what `definition`'s agents will likely ask about.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreviewApprovalsRequest {
-    /// The catalog entry's name, as for a start.
-    pub definition: String,
-    /// The workspace the catalog is resolved in. Must be absolute.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<PathBuf>,
-}
-
-/// How likely a tool is to ask, from its rules alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalLikelihood {
-    /// Its fallback rule asks: most calls ask.
-    Asks,
-    /// A rule for particular commands, paths or URLs asks.
-    MayAsk,
-}
-
-/// One tool that will likely ask.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalTool {
-    /// Exact tool name: what `--pre-approve` takes.
-    pub tool: String,
-    /// How likely it asks.
-    pub likelihood: ApprovalLikelihood,
-    /// Why, in a short phrase from the policy owner.
-    pub reason: String,
-}
-
-/// One distinct agent the run's agent steps use.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentApprovals {
-    /// The steps using it (their keys); empty for agents only scripts start.
-    pub steps: Vec<String>,
-    /// The agent profile the steps name; the default agent when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    /// The steps' tool allowlist; every tool the agent enables when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_allowlist: Option<Vec<String>>,
-    /// The tools that will likely ask, in tool-name order.
-    pub tools: Vec<ApprovalTool>,
-}
-
-/// What a run's agents will likely ask about.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalPreview {
-    /// The distinct agents, in step order.
-    pub agents: Vec<AgentApprovals>,
-    /// Whether scripts start agents the definition does not name statically.
-    #[serde(default)]
-    pub dynamic_agents: bool,
-    /// Why the preview may be incomplete (no policy owner answered, a `call` step runs another
-    /// workflow, ...).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
-}
 
 impl ApprovalPreview {
     /// Every listed tool once, in name order: what `--pre-approve-listed` pre-approves.

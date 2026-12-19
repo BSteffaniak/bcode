@@ -372,13 +372,13 @@ async fn act<A: PluginApplication>(
             }
             Ok(Reply {
                 text,
-                run: Some(started.run_id.to_string()),
+                run: Some(started.run_id),
             })
         }
         Action::Continue {
             run: Some(run),
             max,
-        } => continue_run(workflows, template, &RunId::new(run), max, launch).await,
+        } => continue_run(workflows, template, &RunId::from(run), max, launch).await,
         Action::Status | Action::Stop | Action::Continue { run: None, .. } | Action::Answer(_) => {
             let Some(session) = launch.session.as_deref() else {
                 return Err(format!(
@@ -406,7 +406,7 @@ async fn act<A: PluginApplication>(
                             "Answered {template} run {run}; it plans again with your answer.",
                             run = run.run_id
                         ),
-                        run: Some(run.run_id.to_string()),
+                        run: Some(run.run_id.clone()),
                     })
                 }
                 _ => {
@@ -459,7 +459,7 @@ async fn continue_run<A: PluginApplication>(
              iterations.",
             new = started.run_id
         ),
-        run: Some(started.run_id.to_string()),
+        run: Some(started.run_id),
     })
 }
 
@@ -517,7 +517,9 @@ mod tests {
     use bcode_plugin_sdk::application::{
         PluginApplicationFailure, PluginServiceContext, PluginServiceResponse, PluginServiceSummary,
     };
-    use bcode_workflow_plugin_models::{WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID, op};
+    use bcode_workflow_plugin_models::WORKFLOW_PLUGIN_ID;
+    use bcode_workflow_plugin_models::contract::{self, client as endpoint};
+    use bcode_workflow_plugin_models::workflow::contract::TypedServiceEndpoint;
     use serde_json::json;
     use std::future::{Future, ready};
 
@@ -551,7 +553,7 @@ mod tests {
         fn serving(run: Value) -> Self {
             Self {
                 run: Some(run),
-                ..Self::offering(&[(WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID)])
+                ..Self::offering(&[(WORKFLOW_PLUGIN_ID, contract::INTERFACE_ID.as_str())])
             }
         }
 
@@ -559,32 +561,62 @@ mod tests {
             self.calls.lock().unwrap().clone()
         }
 
-        fn serve(&self, operation: &str, payload: &[u8]) -> PluginServiceResponse {
-            let request: Value = serde_json::from_slice(payload).expect("a JSON request");
+        /// Record `E`'s request frame as its JSON request and answer `answer` in `E`'s response
+        /// frame.
+        fn answer<E: TypedServiceEndpoint>(&self, payload: &[u8], answer: Value) -> Vec<u8>
+        where
+            E::Request: serde::de::DeserializeOwned,
+            E::Response: serde::Serialize + serde::de::DeserializeOwned,
+        {
+            let call = bcode_plugin_sdk::decode_endpoint_request_payload::<E>(payload)
+                .expect("a request frame");
+            let request = serde_json::to_value(&call).expect("a JSON request");
             self.calls
                 .lock()
                 .unwrap()
-                .push((operation.to_owned(), request));
+                .push((E::OPERATION.as_str().to_owned(), request["request"].clone()));
+            let response: E::Response = serde_json::from_value(answer).expect("a response");
+            bcode_plugin_sdk::endpoint_response::<E>(&response).payload
+        }
+
+        fn serve(&self, operation: &str, payload: &[u8]) -> PluginServiceResponse {
             let run = self.run.clone().unwrap_or_default();
-            let answer = match operation {
-                op::LIST_RUNS => json!({ "revision": "1", "list": { "runs": [run["summary"]] } }),
-                op::INSPECT => run,
-                op::SIGNAL => json!({ "delivery": "delivered" }),
-                op::START => json!({ "run_id": "run-2", "status": "active" }),
-                op::PREVIEW_APPROVALS => json!({
-                    "agents": [{
-                        "steps": ["planning/plan", "work/implement"],
-                        "tools": [{
-                            "tool": "shell.run",
-                            "likelihood": "asks",
-                            "reason": "asks before shell commands no rule allows",
-                        }],
-                    }],
-                }),
+            let payload = match operation {
+                op if op == contract::OP_LIST_RUNS.as_str() => self
+                    .answer::<endpoint::ListRunsEndpoint>(
+                        payload,
+                        json!({ "revision": "1", "list": { "runs": [run["summary"]] } }),
+                    ),
+                op if op == contract::OP_INSPECT_RUN.as_str() => {
+                    self.answer::<endpoint::InspectRunEndpoint>(payload, run)
+                }
+                op if op == contract::OP_SIGNAL.as_str() => self
+                    .answer::<endpoint::SignalEndpoint>(
+                        payload,
+                        json!({ "delivery": "delivered" }),
+                    ),
+                op if op == contract::OP_START_RUN.as_str() => {
+                    self.answer::<endpoint::StartRunEndpoint>(payload, json!({ "run_id": "run-2" }))
+                }
+                op if op == contract::OP_PREVIEW_APPROVALS.as_str() => {
+                    self.answer::<endpoint::PreviewApprovalsEndpoint>(
+                        payload,
+                        json!({
+                            "agents": [{
+                                "steps": ["planning/plan", "work/implement"],
+                                "tools": [{
+                                    "tool": "shell.run",
+                                    "likelihood": "asks",
+                                    "reason": "asks before shell commands no rule allows",
+                                }],
+                            }],
+                        }),
+                    )
+                }
                 other => panic!("unexpected operation {other}"),
             };
             PluginServiceResponse {
-                payload: serde_json::to_vec(&answer).expect("encode"),
+                payload,
                 error: None,
             }
         }
@@ -715,7 +747,7 @@ mod tests {
             daemon
                 .calls()
                 .into_iter()
-                .find(|(operation, _)| operation == op::START)
+                .find(|(operation, _)| operation == contract::OP_START_RUN.as_str())
                 .map(|(_, request)| request)
                 .expect("a start")
         };
@@ -779,7 +811,7 @@ mod tests {
                 .application()
                 .calls()
                 .iter()
-                .all(|(operation, _)| operation != op::PREVIEW_APPROVALS)
+                .all(|(operation, _)| operation != contract::OP_PREVIEW_APPROVALS.as_str())
         );
     }
 
@@ -805,7 +837,7 @@ mod tests {
 
     #[tokio::test]
     async fn other_routing_failures_are_reported_as_the_daemon_gave_them() {
-        let enabled = Daemon::offering(&[(WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID)]);
+        let enabled = Daemon::offering(&[(WORKFLOW_PLUGIN_ID, contract::INTERFACE_ID.as_str())]);
         let error = act(
             &Workflows::over(enabled),
             templates::LOOP,
@@ -854,7 +886,10 @@ mod tests {
         }))
         .request(templates::GOAL, json!({ "objective": "ship it" }))
         .expect("a recorded selection starts");
-        assert_eq!(request.execution_recipe, Some(recipe()));
+        assert_eq!(
+            request.execution_recipe().unwrap().map(Box::new),
+            Some(recipe())
+        );
         let error = launch(Some(bcode_command::CallerExecution::Unavailable {
             reason: "it reads XAI_API_KEY from the shell".into(),
         }))
@@ -970,7 +1005,7 @@ mod tests {
         let workflows_calls = workflows_calls(&workflows);
         let (_, signal) = workflows_calls
             .iter()
-            .find(|(operation, _)| operation == op::SIGNAL)
+            .find(|(operation, _)| operation == contract::OP_SIGNAL.as_str())
             .expect("a signal");
         assert_eq!(
             signal,
@@ -1033,7 +1068,7 @@ mod tests {
         assert!(
             workflows_calls(&workflows)
                 .iter()
-                .all(|(operation, _)| operation != op::START),
+                .all(|(operation, _)| operation != contract::OP_START_RUN.as_str()),
             "nothing started"
         );
     }

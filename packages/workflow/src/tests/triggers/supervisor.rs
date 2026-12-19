@@ -40,7 +40,7 @@ fn backoff(health: &TriggerHealth) -> (u32, u64) {
     match health {
         TriggerHealth::Backoff {
             attempt, retry_at, ..
-        } => (*attempt, retry_at.0),
+        } => (*attempt, *retry_at),
         other => panic!("expected backoff, found {other:?}"),
     }
 }
@@ -58,10 +58,10 @@ async fn failed_triggers_restart_with_backoff(backend: Backend) {
 
     let pass = engine.supervise_triggers().await.expect("pass");
     assert_eq!((pass.started, pass.failed), (0, 1));
-    assert_eq!(pass.next_wake, Some(START.plus_millis(1_000)));
+    assert_eq!(pass.next_wake, Some(START + 1_000));
     assert_eq!(
         backoff(&health_of(&engine, BINDING).await),
-        (1, START.0 + 1_000)
+        (1, START + 1_000)
     );
     engine.supervise_triggers().await.expect("early pass");
     assert_eq!(source.starts("a"), 1, "no restart before the backoff ends");
@@ -70,7 +70,7 @@ async fn failed_triggers_restart_with_backoff(backend: Backend) {
     engine.supervise_triggers().await.expect("pass");
     assert_eq!(
         backoff(&health_of(&engine, BINDING).await),
-        (2, START.0 + 3_000)
+        (2, START + 3_000)
     );
     clock.advance(2_000);
     let pass = engine.supervise_triggers().await.expect("pass");
@@ -88,7 +88,7 @@ async fn failed_triggers_restart_with_backoff(backend: Backend) {
         async move { engine.supervise_triggers().await.expect("pass").failed == 1 }
     })
     .await;
-    let now = crate::Clock::now(&clock).0;
+    let now = crate::Clock::now(&clock);
     assert_eq!(
         backoff(&health_of(&engine, BINDING).await),
         (1, now + 1_000)
@@ -189,7 +189,7 @@ async fn one_engine_runs_a_binding_and_another_takes_over_on_expiry() {
     source.push(json!(2));
     let pass = b.supervise_triggers().await.expect("pass");
     assert_eq!(pass.started, 0, "the lease has not expired");
-    assert_eq!(pass.next_wake, Some(START.plus_millis(TTL)));
+    assert_eq!(pass.next_wake, Some(START.saturating_add(TTL)));
 
     clock.advance(TTL);
     let pass = b.supervise_triggers().await.expect("takeover");

@@ -1,4 +1,4 @@
-//! The operations of `bcode.workflow/v1`, run on the host's runtime.
+//! The operations of `workflow/v1`, run on the host's runtime.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,20 +6,21 @@ use std::time::{Duration, Instant};
 
 use bcode_workflow::catalog::RegisterError;
 use bcode_workflow::hash::content_hash;
-use bcode_workflow::models::{Diagnostic, Format, RunId, Submission, SubmissionTarget, TaskId};
+use bcode_workflow::models::contract::TypedServiceEndpoint;
+use bcode_workflow::models::{Diagnostic, Format, RunId, Submission, SubmissionTarget};
 use bcode_workflow::representation;
 use bcode_workflow::storage::{RunCursor, RunOrder, RunQuery};
 use bcode_workflow::{EngineError, TriggerError};
 use bcode_workflow_plugin_models::approvals::{ApprovalPreview, PreviewApprovalsRequest};
+use bcode_workflow_plugin_models::contract::client as endpoint;
 use bcode_workflow_plugin_models::{
-    AbortRequest, CatalogRequest, CatalogResponse, DetachRequest, Done, EditPlanRequest,
-    EmitTriggerEventRequest, EmitTriggerEventResponse, EmittedTriggerEvent, InspectRunRequest,
-    ListRunsRequest, MAX_RUN_LIST, MAX_WATCH_COMMITS, MAX_WATCH_WAIT_MS, RetryRequest,
-    RetryResponse, RunLaunchContext, RunListCursor, RunListResponse, SaveDefinitionRequest,
-    SaveDefinitionResponse, SignalRequest, SignalResponse, StartRunRequest, StartRunResponse,
-    TriggerStatusRequest, TriggerStatusResponse, ValidateRequest, ValidateResponse,
-    WatchCatalogRequest, WatchCatalogResponse, WatchRunRequest, WatchRunResponse, WatchRunsRequest,
-    WatchRunsResponse, error, op,
+    AbortRequest, CatalogRequest, CatalogResponse, EmitTriggerEventRequest,
+    EmitTriggerEventResponse, EmittedTriggerEvent, ListRunsRequest, MAX_RUN_LIST,
+    MAX_WATCH_COMMITS, MAX_WATCH_WAIT_MS, RetryRequest, RetryResponse, RunLaunchContext,
+    RunListCursor, RunListResponse, SaveDefinitionRequest, SaveDefinitionResponse, SignalRequest,
+    SignalResponse, StartRunRequest, StartRunResponse, TriggerStatusResponse, ValidateRequest,
+    ValidateResponse, WatchCatalogRequest, WatchCatalogResponse, WatchRunRequest, WatchRunResponse,
+    WatchRunsRequest, WatchRunsResponse, contract, error,
 };
 use bcode_workflow_ui_models::{
     AbortTarget, CatalogSnapshot, RetryTarget, RunList, RunSnapshot, TaskTarget,
@@ -73,9 +74,10 @@ fn engine_failure(failure: EngineError) -> ServiceFailure {
         EngineError::RunNotFound(run) => {
             ServiceFailure::new(error::NOT_FOUND, format!("no run {run}"))
         }
-        EngineError::TaskNotFound(task) => {
-            ServiceFailure::new(error::NOT_FOUND, format!("no task t{}", task.0))
-        }
+        EngineError::TaskNotFound(task) => ServiceFailure::new(
+            error::NOT_FOUND,
+            format!("no task {}", bcode_workflow::models::task_label(task)),
+        ),
         EngineError::DefinitionNotFound(name) => {
             ServiceFailure::new(error::NOT_FOUND, format!("no definition {name}"))
         }
@@ -106,23 +108,33 @@ fn trigger_failure(failure: TriggerError) -> ServiceFailure {
     }
 }
 
-fn decode<T: DeserializeOwned>(payload: &[u8]) -> Result<T> {
-    let payload = if payload.is_empty() { b"{}" } else { payload };
-    serde_json::from_slice(payload)
+/// The request of `E`'s checked frame.
+fn decode<E: TypedServiceEndpoint>(payload: &[u8]) -> Result<E::Request>
+where
+    E::Request: DeserializeOwned,
+{
+    bcode_plugin_sdk::decode_endpoint_request_payload::<E>(payload)
         .map_err(|failure| ServiceFailure::new(error::INVALID_REQUEST, failure.to_string()))
 }
 
-fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    serde_json::to_vec(value)
-        .map_err(|failure| ServiceFailure::new(error::FAILED, failure.to_string()))
+/// `E`'s checked response frame carrying `value`.
+fn encode<E: TypedServiceEndpoint>(value: &E::Response) -> Result<Vec<u8>>
+where
+    E::Response: Serialize,
+{
+    let response = bcode_plugin_sdk::endpoint_response::<E>(value);
+    match response.error {
+        Some(failure) => Err(ServiceFailure::new(error::FAILED, failure.message)),
+        None => Ok(response.payload),
+    }
 }
 
 fn wait_of(wait_ms: u64) -> Duration {
     Duration::from_millis(wait_ms.min(MAX_WATCH_WAIT_MS))
 }
 
-fn absolute(path: Option<PathBuf>, what: &str) -> Result<Option<PathBuf>> {
-    match path {
+fn absolute(path: Option<String>, what: &str) -> Result<Option<PathBuf>> {
+    match path.map(PathBuf::from) {
         Some(path) if !path.is_absolute() => Err(rejected(format!(
             "{what} must be an absolute path: {}",
             path.display()
@@ -131,61 +143,102 @@ fn absolute(path: Option<PathBuf>, what: &str) -> Result<Option<PathBuf>> {
     }
 }
 
-/// Run `operation` on `hosted`.
+/// Run `operation` of `workflow/v1` on `hosted`: `payload` is the operation's checked request
+/// frame, and the answer its checked response frame.
 pub(super) async fn dispatch(
     hosted: Arc<Hosted>,
     operation: String,
     payload: Vec<u8>,
 ) -> Result<Vec<u8>> {
     let hosted = &*hosted;
+    let payload = payload.as_slice();
     match operation.as_str() {
-        op::CATALOG => encode(&catalog(hosted, decode(&payload)?).await?),
-        op::WATCH_CATALOG => encode(&watch_catalog(hosted, decode(&payload)?).await?),
-        op::VALIDATE => encode(&validate(hosted, decode(&payload)?).await?),
-        op::SAVE_DEFINITION => encode(&save_definition(decode(&payload)?)?),
-        op::START => encode(&start(hosted, decode(&payload)?).await?),
-        op::INSPECT => {
-            let request: InspectRunRequest = decode(&payload)?;
-            encode(&inspect(hosted, &request.run).await?)
+        op if op == contract::OP_CATALOG.as_str() => {
+            let call = decode::<endpoint::CatalogEndpoint>(payload)?;
+            encode::<endpoint::CatalogEndpoint>(&catalog(hosted, call.request).await?)
         }
-        op::WATCH_RUN => encode(&watch_run(hosted, decode(&payload)?).await?),
-        op::LIST_RUNS => encode(&list_runs(hosted, &decode(&payload)?).await?),
-        op::WATCH_RUNS => encode(&watch_runs(hosted, decode(&payload)?).await?),
-        op::ABORT => {
-            abort(hosted, decode(&payload)?).await?;
-            encode(&Done {})
+        op if op == contract::OP_WATCH_CATALOG.as_str() => {
+            let call = decode::<endpoint::WatchCatalogEndpoint>(payload)?;
+            encode::<endpoint::WatchCatalogEndpoint>(&watch_catalog(hosted, call.request).await?)
         }
-        op::SIGNAL => encode(&signal(hosted, decode(&payload)?).await?),
-        op::RETRY => encode(&retry(hosted, decode(&payload)?).await?),
-        op::DETACH => {
-            let request: DetachRequest = decode(&payload)?;
+        op if op == contract::OP_VALIDATE.as_str() => {
+            let call = decode::<endpoint::ValidateEndpoint>(payload)?;
+            encode::<endpoint::ValidateEndpoint>(&validate(hosted, call.request).await?)
+        }
+        op if op == contract::OP_SAVE_DEFINITION.as_str() => {
+            let call = decode::<endpoint::SaveDefinitionEndpoint>(payload)?;
+            encode::<endpoint::SaveDefinitionEndpoint>(&save_definition(call.request)?)
+        }
+        op if op == contract::OP_START_RUN.as_str() => {
+            let call = decode::<endpoint::StartRunEndpoint>(payload)?;
+            encode::<endpoint::StartRunEndpoint>(&start(hosted, call.request).await?)
+        }
+        op if op == contract::OP_INSPECT_RUN.as_str() => {
+            let call = decode::<endpoint::InspectRunEndpoint>(payload)?;
+            encode::<endpoint::InspectRunEndpoint>(&inspect(hosted, &call.request.run).await?)
+        }
+        op if op == contract::OP_WATCH_RUN.as_str() => {
+            let call = decode::<endpoint::WatchRunEndpoint>(payload)?;
+            encode::<endpoint::WatchRunEndpoint>(&watch_run(hosted, call.request).await?)
+        }
+        op if op == contract::OP_LIST_RUNS.as_str() => {
+            let call = decode::<endpoint::ListRunsEndpoint>(payload)?;
+            encode::<endpoint::ListRunsEndpoint>(&list_runs(hosted, &call.request).await?)
+        }
+        op if op == contract::OP_WATCH_RUNS.as_str() => {
+            let call = decode::<endpoint::WatchRunsEndpoint>(payload)?;
+            encode::<endpoint::WatchRunsEndpoint>(&watch_runs(hosted, call.request).await?)
+        }
+        op if op == contract::OP_ABORT.as_str() => {
+            let call = decode::<endpoint::AbortEndpoint>(payload)?;
+            abort(hosted, call.request).await?;
+            encode::<endpoint::AbortEndpoint>(&())
+        }
+        op if op == contract::OP_SIGNAL.as_str() => {
+            let call = decode::<endpoint::SignalEndpoint>(payload)?;
+            encode::<endpoint::SignalEndpoint>(&signal(hosted, call.request).await?)
+        }
+        op if op == contract::OP_RETRY.as_str() => {
+            let call = decode::<endpoint::RetryEndpoint>(payload)?;
+            encode::<endpoint::RetryEndpoint>(&retry(hosted, call.request).await?)
+        }
+        op if op == contract::OP_DETACH.as_str() => {
+            let call = decode::<endpoint::DetachEndpoint>(payload)?;
             hosted
                 .engine
-                .detach_session(&request.run)
+                .detach_session(&call.request.run)
                 .await
                 .map_err(engine_failure)?;
-            encode(&Done {})
+            encode::<endpoint::DetachEndpoint>(&())
         }
-        op::EDIT_PLAN => {
-            let request: EditPlanRequest = decode(&payload)?;
+        op if op == contract::OP_EDIT_PLAN.as_str() => {
+            let call = decode::<endpoint::EditPlanEndpoint>(payload)?;
             hosted
                 .engine
-                .edit_plan(&request.run, request.edit)
+                .edit_plan(&call.request.run, call.request.edit)
                 .await
                 .map_err(engine_failure)?;
-            encode(&Done {})
+            encode::<endpoint::EditPlanEndpoint>(&())
         }
-        op::TRIGGER_STATUS => {
-            let _: TriggerStatusRequest = decode(&payload)?;
+        op if op == contract::OP_TRIGGER_STATUS.as_str() => {
+            decode::<endpoint::TriggerStatusEndpoint>(payload)?;
             let bindings = hosted
                 .engine
                 .trigger_status()
                 .await
                 .map_err(engine_failure)?;
-            encode(&TriggerStatusResponse { bindings })
+            encode::<endpoint::TriggerStatusEndpoint>(&TriggerStatusResponse { bindings })
         }
-        op::EMIT_TRIGGER_EVENT => encode(&emit(hosted, decode(&payload)?).await?),
-        op::PREVIEW_APPROVALS => encode(&preview_approvals(hosted, decode(&payload)?).await?),
+        op if op == contract::OP_EMIT_TRIGGER_EVENT.as_str() => {
+            let call = decode::<endpoint::EmitTriggerEventEndpoint>(payload)?;
+            encode::<endpoint::EmitTriggerEventEndpoint>(&emit(hosted, call.request).await?)
+        }
+        op if op == contract::OP_PREVIEW_APPROVALS.as_str() => {
+            let call = decode::<endpoint::PreviewApprovalsEndpoint>(payload)?;
+            encode::<endpoint::PreviewApprovalsEndpoint>(
+                &preview_approvals(hosted, call.request).await?,
+            )
+        }
         other => Err(ServiceFailure::new(
             error::UNSUPPORTED_OPERATION,
             format!("unknown workflow operation {other}"),
@@ -238,7 +291,7 @@ async fn validate(hosted: &Hosted, request: ValidateRequest) -> Result<ValidateR
     };
     let snapshot = hosted
         .discover(vec![bcode_workflow::models::DiscoveryRoot {
-            path: directory,
+            path: directory.to_string_lossy().into_owned(),
             kind: bcode_workflow::models::RootKind::Repository,
             tier: 0,
         }])
@@ -251,7 +304,7 @@ async fn validate(hosted: &Hosted, request: ValidateRequest) -> Result<ValidateR
         .catalog
         .entries
         .iter()
-        .find(|entry| entry.path.as_deref().is_some_and(matches))
+        .find(|entry| entry.path.as_deref().map(Path::new).is_some_and(matches))
     {
         return Ok(ValidateResponse {
             diagnostics: entry.diagnostics.clone(),
@@ -292,6 +345,8 @@ async fn validate(hosted: &Hosted, request: ValidateRequest) -> Result<ValidateR
 }
 
 fn save_definition(request: SaveDefinitionRequest) -> Result<SaveDefinitionResponse> {
+    let workflow: bcode_workflow::models::Workflow = serde_json::from_value(request.workflow)
+        .map_err(|failure| rejected(format!("invalid definition: {failure}")))?;
     let path = match (
         absolute(request.path, "path")?,
         absolute(request.workspace, "workspace")?,
@@ -300,11 +355,11 @@ fn save_definition(request: SaveDefinitionRequest) -> Result<SaveDefinitionRespo
         (None, Some(workspace)) => workspace
             .join(".bcode")
             .join("workflows")
-            .join(format!("{}.workflow.toml", request.workflow.name)),
+            .join(format!("{}.workflow.toml", workflow.name)),
         (None, None) => return Err(rejected("a save needs a path or a workspace")),
     };
     let format = Format::from_workflow_path(&path).unwrap_or(Format::Toml);
-    let text = representation::to_string(&request.workflow, format)
+    let text = representation::to_string(&workflow, format)
         .map_err(|failure| rejected(failure.to_string()))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -312,7 +367,9 @@ fn save_definition(request: SaveDefinitionRequest) -> Result<SaveDefinitionRespo
     }
     std::fs::write(&path, text)
         .map_err(|failure| ServiceFailure::new(error::FAILED, failure.to_string()))?;
-    Ok(SaveDefinitionResponse { path })
+    Ok(SaveDefinitionResponse {
+        path: path.to_string_lossy().into_owned(),
+    })
 }
 
 /// Register the catalog entry `name` and return its pinned identity.
@@ -364,6 +421,9 @@ async fn preview_approvals(
 }
 
 async fn start(hosted: &Hosted, request: StartRunRequest) -> Result<StartRunResponse> {
+    let recipe = request
+        .execution_recipe()
+        .map_err(|error| rejected(format!("invalid launch context: {error}")))?;
     let workspace = absolute(request.workspace, "workspace")?;
     // Checked before anything is registered or admitted: a list a turn would refuse is refused
     // when the person chooses it, not when an agent step first runs.
@@ -393,9 +453,8 @@ async fn start(hosted: &Hosted, request: StartRunRequest) -> Result<StartRunResp
         session: request.session,
         working_directory: workspace,
         pre_approved_tools: request.pre_approved_tools,
-        launch_context: request
-            .execution_recipe
-            .map(|recipe| serde_json::to_value(RunLaunchContext::new(Some(recipe))))
+        launch_context: recipe
+            .map(|recipe| serde_json::to_value(RunLaunchContext::new(Some(Box::new(recipe)))))
             .transpose()
             .map_err(|error| rejected(format!("invalid launch context: {error}")))?,
     };
@@ -583,7 +642,7 @@ async fn retry(hosted: &Hosted, request: RetryRequest) -> Result<RetryResponse> 
     if let RetryTarget::Task { task, .. } = &request.target
         && !inspection.tasks.iter().any(|record| record.id == *task)
     {
-        return Err(engine_failure(EngineError::TaskNotFound(TaskId(task.0))));
+        return Err(engine_failure(EngineError::TaskNotFound(*task)));
     }
     let root = inspection
         .tasks
@@ -632,7 +691,7 @@ async fn emit(
         emitted: emitted
             .into_iter()
             .map(|event| EmittedTriggerEvent {
-                binding: event.binding,
+                binding: event.binding.to_string(),
                 outcome: event.outcome,
             })
             .collect(),

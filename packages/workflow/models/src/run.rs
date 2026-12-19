@@ -6,27 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    DefinitionRef, IdempotencyKey, OwnerId, PartitionKey, RetryPolicy, RunId, TaskId, TaskOutcome,
-    Timestamp, Workflow,
+    DefinitionRef, IdempotencyKey, Lease, OwnerId, PartitionKey, RetryPolicy, RunId, RunStatus,
+    TaskId, TaskOutcome, Timestamp, Workflow,
 };
-
-/// A run's lifecycle status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunStatus {
-    /// The run's root task is live.
-    Active,
-    /// The root task completed.
-    Completed,
-    /// The root task failed.
-    Failed,
-    /// The root task was aborted.
-    Aborted,
-    /// The root task was orphaned.
-    Orphaned,
-    /// The root task faulted.
-    Faulted,
-}
 
 impl RunStatus {
     /// Stable lowercase name, as serialized.
@@ -98,12 +80,12 @@ impl LeaseState {
     /// When the lease expires unless renewed.
     #[must_use]
     pub const fn expires_at(&self) -> Timestamp {
-        self.heartbeat_at.plus_millis(self.ttl_ms)
+        self.heartbeat_at.saturating_add(self.ttl_ms)
     }
 
     /// Whether another owner may acquire the run at `now`.
     #[must_use]
-    pub fn is_available(&self, now: Timestamp) -> bool {
+    pub const fn is_available(&self, now: Timestamp) -> bool {
         self.released || self.expires_at() <= now
     }
 
@@ -115,15 +97,6 @@ impl LeaseState {
             epoch: self.epoch,
         }
     }
-}
-
-/// The token a lease holder presents with each commit.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Lease {
-    /// The holder.
-    pub owner: OwnerId,
-    /// The epoch the holder acquired.
-    pub epoch: u64,
 }
 
 /// Limits pinned at admission. Every limit is optional; there are no built-in ceilings.

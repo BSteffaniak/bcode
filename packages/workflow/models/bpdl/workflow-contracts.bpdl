@@ -310,3 +310,852 @@ interface workflow-template {
     /// The templates the plugin contributes.
     query describe() -> templates-description;
 }
+
+/// The engine's data model that clients read: durable records and the commit
+/// line they are written in, renderer-neutral run projections, the discovered
+/// catalog, diagnostics and trigger health. The workflow service and its
+/// clients exchange these.
+///
+/// Identities travel as their plain values: run, step, document, partition and
+/// owner identities are strings, task identities are `u64`s allocated in
+/// creation order, and times are `u64` milliseconds since the Unix epoch.
+/// Definitions (and the steps a plan edit adds) are carried as `json`: the
+/// canonical definition model is a file format whose serialization is the
+/// definition's content hash, and its flattened, recursive steps are declared by
+/// `bcode_workflow_models` itself.
+interface workflow-model {
+    /// A directory scanned for definitions. Lower tiers take precedence; roots sharing a tier have
+    /// equal precedence.
+    record discovery-root {
+        /// The directory.
+        path: string,
+        /// What the root is.
+        kind: root-kind,
+        /// Its precedence; lower wins.
+        tier: u32,
+    }
+
+    /// Where a discovery root sits in the precedence order.
+    enum root-kind {
+        /// `<workspace>/.bcode/workflows`.
+        workspace_bcode,
+        /// `<workspace>/workflows`.
+        workspace,
+        /// A configured repository root.
+        repository,
+        /// `<config_dir>/workflows`.
+        config,
+        /// `<state_dir>/workflows`.
+        state,
+    }
+
+    /// The durable record of a completed step's output, written atomically with its completion.
+    ///
+    /// Inspection, lineage, caching and change cascades read this one record.
+    record output-record {
+        /// The definition the step belongs to.
+        definition: definition-ref,
+        /// The step.
+        step_key: string,
+        /// The partition, when partitioned.
+        partition_key: string?,
+        /// Lowercase hex content hash of the canonical output value.
+        content_hash: string,
+        /// The version of the code that produced it, such as `kind@version`.
+        code_version: string?,
+        /// The outputs it was computed from.
+        @default upstream: list<output-ref>,
+        /// The run that produced it.
+        run_id: string,
+        /// The task that produced it.
+        task_id: u64,
+        /// The output value.
+        value: json,
+        /// When it was written.
+        at: u64,
+    }
+
+    /// A reference to an output record, used as lineage.
+    record output-ref {
+        /// The definition's name.
+        definition: string,
+        /// The step.
+        step_key: string,
+        /// The partition, when partitioned.
+        partition_key: string?,
+        /// The content hash of the referenced output.
+        content_hash: string,
+    }
+
+    /// The exact identity of a definition: its name and content hash.
+    ///
+    /// Runs and `call` steps pin this identity, so dispatch never re-resolves "latest".
+    record definition-ref {
+        /// The definition's name.
+        name: string,
+        /// Lowercase hex content hash of the canonical definition.
+        hash: string,
+    }
+
+    /// A signal key's durable state in one task.
+    record signal-record {
+        /// The run.
+        run_id: string,
+        /// The addressed task.
+        task_id: u64,
+        /// The signal key.
+        key: signal-key,
+        /// The delivered value; absent for an expired key.
+        value: json?,
+        /// The key's state.
+        state: signal-state,
+        /// When the value arrived or the key expired.
+        at: u64,
+        /// Write counter, as for task records.
+        revision: u64,
+    }
+
+    /// The key of one signal wait: the signal's name and the key that names the wait.
+    ///
+    /// One key serves one wait. A second wait for the same signal uses a new key.
+    record signal-key {
+        /// The signal's name, such as `approval`.
+        signal: string,
+        /// The key of one wait, such as `deploy-1`.
+        key: string,
+    }
+
+    /// The state of one signal key in one task.
+    enum signal-state {
+        /// A value arrived and no wake used it yet.
+        delivered,
+        /// A wake used the value.
+        consumed,
+        /// The sleep's deadline came before any value.
+        expired,
+    }
+
+    /// Typed JSON state changed only inside commits.
+    record document-record {
+        /// The run.
+        run_id: string,
+        /// The document's address within the run.
+        id: string,
+        /// Its scope.
+        scope: document-scope,
+        /// The document kind, such as `bcode.plan`.
+        kind: string,
+        /// The kind's schema version.
+        version: u32,
+        /// The value.
+        value: json,
+        /// Retired documents keep their last value but accept no more writes.
+        @default retired: bool,
+        /// Write counter, as for task records.
+        revision: u64,
+    }
+
+    /// Where a document lives.
+    @tag("type")
+    variant document-scope {
+        /// The whole run.
+        run,
+        /// One task; retired when the task becomes terminal.
+        task {
+            /// The owning task.
+            task: u64,
+        },
+    }
+
+    /// The outcome of delivering a signal.
+    enum signal-delivery {
+        /// Durably accepted. Not necessarily consumed yet.
+        delivered,
+        /// The key already holds a value.
+        duplicate,
+        /// The task is no longer live, or the key expired.
+        closed,
+        /// No such run or task.
+        not_found,
+        /// The key or value is invalid.
+        invalid,
+    }
+
+    /// The last event a binding handled.
+    record trigger-event-summary {
+        /// The event's identity.
+        event_id: string,
+        /// When it was handled.
+        at: u64,
+        /// What happened.
+        outcome: trigger-event-outcome,
+    }
+
+    /// What happened to one event.
+    @tag("type")
+    variant trigger-event-outcome {
+        /// A new run was admitted.
+        admitted {
+            /// The run.
+            run_id: string,
+        },
+        /// The event had been admitted before; its run is returned.
+        existing {
+            /// The run.
+            run_id: string,
+        },
+        /// The event was consumed without a run: its input mapping failed or the run input did not
+        /// match the workflow's schema.
+        rejected {
+            /// Why.
+            reason: string,
+        },
+    }
+
+    /// A binding's status on one engine.
+    record trigger-status {
+        /// The binding.
+        binding: string,
+        /// The trigger kind.
+        kind: string,
+        /// Health on this engine.
+        health: trigger-health,
+        /// The binding's lease, when this engine holds it.
+        lease: lease?,
+        /// The durable cursor, as of the last status refresh.
+        cursor: json?,
+        /// The last event this engine handled for the binding.
+        last_event: trigger-event-summary?,
+        /// Restarts after failures since the binding was last healthy.
+        @default restarts: u32,
+        /// Problems with the binding found when it was registered.
+        @default diagnostics: list<diagnostic>,
+    }
+
+    /// The health of one binding on one engine.
+    @tag("state")
+    variant trigger-health {
+        /// Known but not started yet.
+        pending,
+        /// This engine holds the binding and its trigger is running.
+        running,
+        /// Another engine holds the binding.
+        standby {
+            /// The holder, when known.
+            holder: string?,
+        },
+        /// The trigger failed and restarts at `retry_at`.
+        backoff {
+            /// Consecutive failures.
+            attempt: u32,
+            /// When it restarts.
+            retry_at: u64,
+            /// The last failure.
+            error: string,
+        },
+        /// The binding cannot start until its definition or configuration changes.
+        failed {
+            /// Why.
+            error: string,
+        },
+        /// The trigger finished on its own and produces no more events.
+        finished,
+    }
+
+    /// One finding about a definition or source.
+    record diagnostic {
+        /// How serious it is.
+        severity: severity,
+        /// Stable machine-readable code, such as `unknown_need` or `invalid_schema`.
+        code: string,
+        /// Human-readable description.
+        message: string,
+        /// The step path the finding is about, such as `review/workers/inspect`.
+        step: string?,
+        /// The field the finding is about, such as `needs` or `policy.retry`.
+        field: string?,
+        /// Where in the source text it was found, when the parser reports positions.
+        location: source-location?,
+    }
+
+    /// How serious a diagnostic is. Ordered from most to least severe.
+    enum severity {
+        /// The definition cannot run.
+        error,
+        /// The definition can run, but probably not as intended.
+        warning,
+        /// Informational, such as a shadowed source.
+        info,
+    }
+
+    /// A position in a source text. Lines and columns start at 1; columns count characters.
+    record source-location {
+        /// The line.
+        line: u32,
+        /// The column.
+        column: u32,
+    }
+
+    /// The token a lease holder presents with each commit.
+    record lease {
+        /// The holder.
+        owner: string,
+        /// The epoch the holder acquired.
+        epoch: u64,
+    }
+
+    /// Every discovered definition, package and template.
+    record catalog {
+        /// Entries in precedence order, then by name and path.
+        @default entries: list<catalog-entry>,
+        /// Discovered packages.
+        @default packages: list<catalog-package>,
+        /// Findings not about one entry, such as an unreadable root or a truncated scan.
+        @default diagnostics: list<diagnostic>,
+    }
+
+    /// A discovered package.
+    record catalog-package {
+        /// The package name; the directory name when the manifest is unreadable.
+        name: string,
+        /// The version label.
+        version: string?,
+        /// The package directory.
+        path: string,
+        /// The manifest's format.
+        format: workflow-template.format,
+        /// The root's precedence tier.
+        tier: u32,
+        /// The members' content hashes.
+        lock: map<string, string>,
+        /// The members.
+        members: list<package-member>,
+        /// Findings about the manifest.
+        @default diagnostics: list<diagnostic>,
+    }
+
+    /// One member of a discovered package.
+    record package-member {
+        /// The member file, relative to the package directory.
+        path: string,
+        /// The definition's content hash, when it parsed.
+        hash: string?,
+        /// The definition, when it parsed.
+        definition: json?,
+        /// Findings about the member.
+        @default diagnostics: list<diagnostic>,
+    }
+
+
+    /// One discovered definition.
+    record catalog-entry {
+        /// The name the entry is run by: the definition name, or `<package>/<export>` for a
+        /// package export.
+        name: string,
+        /// The source file; absent for templates.
+        path: string?,
+        /// The source file's format, for a definition file.
+        format: workflow-template.format?,
+        /// The script runtime's language, for a script file such as `review.workflow.js`.
+        language: string?,
+        /// The root's precedence tier; templates rank after every root.
+        tier: u32,
+        /// The package export this entry is.
+        package: package-export?,
+        /// The plugin that contributed this template.
+        template: template-source?,
+        /// The definition's content hash, when it parsed.
+        hash: string?,
+        /// Whether it can be run.
+        readiness: readiness,
+        /// Findings about it.
+        @default diagnostics: list<diagnostic>,
+        /// The definition, when it parsed.
+        definition: json?,
+        /// The static outline of its steps, for previews.
+        outline: run-graph?,
+    }
+
+    /// Which plugin contributed a template.
+    record template-source {
+        /// The contributing plugin.
+        plugin: string,
+    }
+
+    /// Whether a catalog entry can be run.
+    enum readiness {
+        /// Valid and selected for its name.
+        ready,
+        /// The source has errors; see the entry's diagnostics.
+        invalid,
+        /// Another source of equal precedence has the same name.
+        ambiguous,
+        /// A source of higher precedence has the same name.
+        shadowed,
+    }
+
+    /// A run graph at one commit.
+    record run-graph {
+        /// The run.
+        run_id: string,
+        /// The commit the graph reflects.
+        seq: u64,
+        /// Nodes in a stable order: planned order, then creation order.
+        nodes: list<graph-node>,
+        /// Edges.
+        edges: list<graph-edge>,
+        /// Clusters.
+        clusters: list<graph-cluster>,
+    }
+
+    /// A foldable group of nodes produced by a `map`, `loop` or `script`.
+    record graph-cluster {
+        /// The producing step's node.
+        key: string,
+        /// What produced it.
+        kind: cluster-kind,
+        /// Member nodes in creation order.
+        members: list<string>,
+        /// Member count per status, for a folded summary.
+        summary: map<string, u64>,
+    }
+
+    /// What produced a cluster.
+    enum cluster-kind {
+        /// A `map` fan-out.
+        map,
+        /// A `loop`'s iterations.
+        loop,
+        /// The children a script created or declares.
+        script,
+    }
+
+    /// A node's displayed status.
+    enum node-status {
+        /// In the plan; no task yet.
+        planned,
+        /// The step's guard was false.
+        skipped,
+        /// Waiting to be reserved.
+        pending,
+        /// Running.
+        running,
+        /// Parked on other tasks.
+        waiting,
+        /// Parked on time or signals.
+        sleeping,
+        /// Outcome held while owned work drains.
+        completing,
+        /// Completed.
+        completed,
+        /// Failed.
+        failed,
+        /// Aborted.
+        aborted,
+        /// Orphaned.
+        orphaned,
+        /// Faulted.
+        faulted,
+    }
+
+    /// One node of a run graph.
+    record graph-node {
+        /// Stable identity across commits and runs of the same definition.
+        step_key: string,
+        /// Short label, the step's local key.
+        label: string,
+        /// The step or task kind.
+        kind: string,
+        /// Displayed status.
+        status: node-status,
+        /// The task executing the step, once created.
+        task: u64?,
+        /// The cluster the node belongs to.
+        cluster: string?,
+        /// Times a crash cut the task off without progress since.
+        @default restarts: u32,
+        /// Retries used.
+        @default attempt: u32,
+        /// An abort was requested.
+        @default abort_requested: bool,
+    }
+
+    /// A directed edge between two nodes.
+    record graph-edge {
+        /// The source node.
+        from: string,
+        /// The target node.
+        to: string,
+        /// Why the edge exists.
+        kind: edge-kind,
+    }
+
+    /// Why an edge exists.
+    enum edge-kind {
+        /// The target needs the source's output.
+        needs,
+        /// The source task owns the target task.
+        owns,
+    }
+
+    /// Which package export a catalog entry is.
+    record package-export {
+        /// The package name.
+        package: string,
+        /// The package version label.
+        version: string,
+        /// The export name.
+        export: string,
+        /// The member file the export names.
+        member: string,
+    }
+
+    /// A run's ownership tree at one commit.
+    record task-tree {
+        /// The run.
+        run_id: string,
+        /// The commit the tree reflects.
+        seq: u64,
+        /// The root task, once admitted.
+        root: task-tree-node?,
+    }
+
+    /// One task in a task tree.
+    record task-tree-node {
+        /// The task.
+        task: u64,
+        /// Its kind.
+        kind: string,
+        /// Its step, if it executes one.
+        step_key: string?,
+        /// Displayed status.
+        status: node-status,
+        /// An abort was requested.
+        @default abort_requested: bool,
+        /// Owned tasks in creation order.
+        @default children: list<task-tree-node>,
+    }
+
+    /// A task's durable record. Writes replace it whole.
+    record task-record {
+        /// The run the task belongs to.
+        run_id: string,
+        /// The task's identity within its run.
+        id: u64,
+        /// The task kind's name.
+        kind: string,
+        /// The task kind's version the record was written for.
+        version: u32,
+        /// The owning task; absent for the run's root task. Immutable.
+        owner: u64?,
+        /// The definition step this task executes.
+        step_key: string?,
+        /// The data partition this task executes.
+        partition_key: string?,
+        /// The definition whose step this task executes.
+        definition: definition-ref?,
+        /// Output records this task consumed, recorded as lineage on its own output.
+        @default upstream: list<output-ref>,
+        /// The task's input.
+        input: json,
+        /// The task's state.
+        state: task-state,
+        /// First-writer-wins values kept through checkpoints and dropped at `completing` or
+        /// `terminal`.
+        @default memos: map<string, json>,
+        /// The task's effect class, fixed at creation.
+        @default effect: workflow-step.effect-class,
+        /// Set while a phase is inside an external effect, between its intent and outcome commits.
+        effect_open: string?,
+        /// Retry policy for transient failures.
+        retry: retry-policy?,
+        /// Retries used so far.
+        @default attempt: u32,
+        /// Schema a `completed` result must match; a result that does not is a terminal
+        /// `output_schema_violation` failure.
+        output_schema: json?,
+        /// Maximum time from first start to outcome, in milliseconds.
+        timeout_ms: u64?,
+        /// The timeout passed. The task was marked for abort, and an outcome other than
+        /// `completed` becomes a `timeout` failure.
+        @default timed_out: bool,
+        /// An abort was requested. Abort marks are never cleared.
+        @default abort_requested: bool,
+        /// Why the abort was requested.
+        abort_reason: string?,
+        /// The abort handler has started. Parks made from here on end only on their own wake
+        /// conditions.
+        @default aborting: bool,
+        /// Times in a row a crash cut the task off without a state change since.
+        @default restarts: u32,
+        /// When the task was created.
+        created_at: u64,
+        /// When the task first started running.
+        started_at: u64?,
+        /// When the task became terminal.
+        ended_at: u64?,
+        /// Write counter; the first stored version is `1`. Storage refuses a write whose revision
+        /// does not follow the stored one.
+        revision: u64,
+    }
+
+    /// Retry policy for transient failures.
+    record retry-policy {
+        /// Total attempts including the first. `1` means no retries.
+        max_attempts: u32,
+        /// Backoff before the first retry, in milliseconds.
+        @default initial_backoff_ms: u64,
+        /// Upper bound on any backoff, in milliseconds.
+        max_backoff_ms: u64?,
+        /// Backoff growth factor per retry, in percent. `200` doubles each time.
+        @default(200) multiplier_percent: u32,
+    }
+
+    /// A task's durable state.
+    @tag("status")
+    variant task-state {
+        /// Ready to be reserved at `checkpoint`.
+        pending {
+            /// The phase checkpoint to resume at.
+            checkpoint: json,
+            /// Why it woke from its last park, kept while it runs at that checkpoint.
+            wake: wake-reason?,
+        },
+        /// Reserved by an invocation.
+        running {
+            /// The current phase checkpoint.
+            checkpoint: json,
+            /// Why it woke from its last park.
+            wake: wake-reason?,
+        },
+        /// Parked until tasks it waits on settle, as `policy` says.
+        waiting {
+            /// The checkpoint to resume at.
+            checkpoint: json,
+            /// The tasks waited on.
+            on: list<u64>,
+            /// When the wait ends.
+            policy: join-policy,
+        },
+        /// Parked until `until`, or until a listed signal key holds an unused value.
+        sleeping {
+            /// The checkpoint to resume at.
+            checkpoint: json,
+            /// Wake time; absent when only signals wake it.
+            until: u64?,
+            /// Signal keys that wake it.
+            @default signals: list<signal-key>,
+        },
+        /// Outcome decided; held until the task's owned work is no longer live.
+        completing {
+            /// The held outcome.
+            outcome: task-outcome,
+        },
+        /// Final. Never reopened.
+        terminal {
+            /// The task's outcome.
+            outcome: task-outcome,
+        },
+    }
+
+    /// Why parked work runs again. Written by the scheduler when it ends a wait or sleep.
+    @tag("reason")
+    variant wake-reason {
+        /// The sleep's `until` was reached and it listed no signals.
+        time,
+        /// The sleep's `until` was reached before any listed signal arrived.
+        expired,
+        /// A value under a listed signal key woke the sleep. The key is now consumed.
+        signal {
+            /// The key whose value woke the task.
+            key: signal-key,
+        },
+        /// Tasks the wait named became terminal.
+        tasks {
+            /// The terminal tasks of the wait at the moment it ended.
+            ended: list<u64>,
+        },
+        /// The task's plan was edited while it waited.
+        plan_edited,
+    }
+
+    /// The final outcome of a task.
+    @tag("status")
+    variant task-outcome {
+        /// The task finished and produced a result.
+        completed {
+            /// The task's result.
+            result: json,
+        },
+        /// The task's own code decided it failed.
+        failed {
+            /// Why it failed.
+            error: task-error,
+        },
+        /// The task's abort handler ran and decided the outcome.
+        aborted {
+            /// Why it was aborted.
+            reason: string?,
+        },
+        /// The task was aborted while no code could take it, so no abort handler ran and external
+        /// effects it started may remain uncleaned.
+        orphaned {
+            /// The blocked reason, such as `missing_task` or `task_too_old`.
+            reason: string,
+        },
+        /// The engine ended the task because its code misbehaved.
+        faulted {
+            /// The fault.
+            error: task-error,
+        },
+    }
+
+    /// A task failure.
+    record task-error {
+        /// The failure's class.
+        class: workflow-step.failure-class,
+        /// Stable machine-readable code, such as `interrupted` or `timeout`.
+        code: string,
+        /// Human-readable description.
+        message: string,
+        /// Optional structured detail.
+        detail: json?,
+    }
+
+    enum join-policy {
+        /// Resume once every task is terminal.
+        @default all_settled,
+        /// Resume once every task is terminal; the first non-completed outcome aborts the others.
+        fail_fast,
+        /// Resume once at least one task is terminal.
+        any,
+    }
+
+    /// One entry of a run's commit line.
+    record commit {
+        /// The run.
+        run_id: string,
+        /// Position in the run's line, starting at 1.
+        seq: u64,
+        /// When it was written.
+        at: u64,
+        /// Who wrote it.
+        author: commit-author,
+        /// What it wrote, applied atomically.
+        records: list<commit-record>,
+    }
+
+    /// A typed record within a commit.
+    @tag("type")
+    variant commit-record {
+        /// A task record, replacing the stored one whole.
+        task(task-record),
+        /// A signal key's state, replacing the stored one whole.
+        signal(signal-record),
+        /// A document, replacing the stored one whole.
+        document(document-record),
+        /// A step's output.
+        output(output-record),
+        /// A plan edit applied to work that has not started.
+        plan_edited(plan-edit),
+        /// A request to abort a task, or the run's root task.
+        abort_requested {
+            /// The task to abort; the root task when absent.
+            task: u64?,
+            /// Why.
+            reason: string?,
+        },
+        /// The run's status changed.
+        run_status {
+            /// The new status.
+            status: run-status,
+        },
+        /// An owner acquired the run's lease.
+        lease_acquired {
+            /// The new holder.
+            owner: string,
+            /// Its epoch.
+            epoch: u64,
+        },
+        /// The holder released the run's lease.
+        lease_released {
+            /// The holder.
+            owner: string,
+            /// Its epoch.
+            epoch: u64,
+        },
+        /// The run's session association was removed.
+        session_detached,
+    }
+
+    /// A run's lifecycle status.
+    enum run-status {
+        /// The run's root task is live.
+        active,
+        /// The root task completed.
+        completed,
+        /// The root task failed.
+        failed,
+        /// The root task was aborted.
+        aborted,
+        /// The root task was orphaned.
+        orphaned,
+        /// The root task faulted.
+        faulted,
+    }
+
+    /// A typed edit of the steps a block task has not started.
+    ///
+    /// Edits may touch only work that has not started. Started work is changed by aborting or
+    /// superseding it, never by rewriting it.
+    record plan-edit {
+        /// The block task whose plan to edit; the root task when absent.
+        target: u64?,
+        /// The changes, applied in order.
+        ops: list<plan-op>,
+    }
+
+    /// One change to a plan's steps that have not started.
+    @tag("op")
+    variant plan-op {
+        /// Add a new step.
+        add_step {
+            /// The step.
+            step: json,
+        },
+        /// Replace a step that has not started.
+        replace_step {
+            /// The replacement, matched by key.
+            step: json,
+        },
+        /// Remove a step that has not started.
+        remove_step {
+            /// The step's key within the plan.
+            key: string,
+        },
+        /// Rewire a step that has not started.
+        set_needs {
+            /// The step's key within the plan.
+            key: string,
+            /// Its new dependencies.
+            needs: list<string>,
+        },
+    }
+
+    /// Who wrote a commit.
+    @tag("type")
+    variant commit-author {
+        /// The run's lease holder at `epoch`.
+        owner {
+            /// The holder.
+            owner: string,
+            /// The epoch it held.
+            epoch: u64,
+        },
+        /// A caller without execution authority. Only inputs to the run are accepted this way:
+        /// signal deliveries, abort requests and session detachment.
+        external,
+        /// The admission that created the run.
+        admission,
+    }
+}

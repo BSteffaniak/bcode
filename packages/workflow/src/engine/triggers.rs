@@ -92,7 +92,7 @@ impl Engine {
         let mut sources = Vec::new();
         let mut diagnostics = Vec::new();
         for entry in &catalog.entries {
-            let Some(workflow) = &entry.definition else {
+            let Some(workflow) = entry.workflow() else {
                 continue;
             };
             if !entry.readiness.is_runnable()
@@ -160,7 +160,7 @@ impl Engine {
                 let idle = core
                     .clock
                     .now()
-                    .plus_millis((core.config.lease_ttl_ms / 3).max(1));
+                    .saturating_add((core.config.lease_ttl_ms / 3).max(1));
                 let wake_at = pass.next_wake.map_or(idle, |wake| wake.min(idle));
                 let notified = core.triggers.wake.notified();
                 tokio::select! {

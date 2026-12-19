@@ -289,7 +289,7 @@ impl Catalog {
         let entry = self.selected()?;
         let graph = entry.outline.clone().or_else(|| {
             entry
-                .definition
+                .workflow()
                 .as_ref()
                 .map(bcode_workflow_models::outline)
         })?;

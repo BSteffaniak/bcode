@@ -21,8 +21,8 @@ fn label(key: &StepKey) -> String {
 
 fn prefixed(prefix: Option<&StepKey>, key: &str) -> StepKey {
     prefix.map_or_else(
-        || StepKey::new(key),
-        |prefix| StepKey::new(format!("{prefix}/{key}")),
+        || StepKey::from(key),
+        |prefix| StepKey::from(format!("{prefix}/{key}")),
     )
 }
 
@@ -229,7 +229,10 @@ impl GraphBuilder {
             cluster.summary.clear();
             for member in &cluster.members {
                 if let Some(status) = statuses.get(member) {
-                    *cluster.summary.entry(*status).or_default() += 1;
+                    *cluster
+                        .summary
+                        .entry(status.as_str().to_owned())
+                        .or_default() += 1;
                 }
             }
         }

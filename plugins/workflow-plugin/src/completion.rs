@@ -23,9 +23,8 @@ use bcode_plugin_sdk::workspace_access::{
 };
 use bcode_plugin_sdk::{NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
-use bcode_workflow_plugin_models::{
-    CatalogRequest, CatalogResponse, ListRunsRequest, RunListResponse, op,
-};
+use bcode_workflow_plugin_models::contract::client as endpoint;
+use bcode_workflow_plugin_models::{CatalogRequest, ListRunsRequest};
 
 use crate::host::WorkflowHost;
 
@@ -193,10 +192,13 @@ pub fn search(
 /// Everything the argument can name, catalog entries first.
 fn offers(host: &WorkflowHost, workspace: Option<PathBuf>) -> Vec<Offer> {
     let mut offers: Vec<Offer> = Vec::new();
-    let catalog = serde_json::to_vec(&CatalogRequest { workspace })
-        .ok()
-        .and_then(|payload| host.call(op::CATALOG, &payload).ok())
-        .and_then(|payload| serde_json::from_slice::<CatalogResponse>(&payload).ok());
+    let catalog = host
+        .call_endpoint::<endpoint::CatalogEndpoint>(&endpoint::CatalogRequest {
+            request: CatalogRequest {
+                workspace: workspace.map(|path| path.to_string_lossy().into_owned()),
+            },
+        })
+        .ok();
     if let Some(catalog) = catalog {
         for entry in catalog.snapshot.entries() {
             offers.push(Offer {
@@ -208,14 +210,15 @@ fn offers(host: &WorkflowHost, workspace: Option<PathBuf>) -> Vec<Offer> {
             });
         }
     }
-    let runs = serde_json::to_vec(&ListRunsRequest {
-        status: None,
-        limit: Some(RECENT_RUNS),
-        before: None,
-    })
-    .ok()
-    .and_then(|payload| host.call(op::LIST_RUNS, &payload).ok())
-    .and_then(|payload| serde_json::from_slice::<RunListResponse>(&payload).ok());
+    let runs = host
+        .call_endpoint::<endpoint::ListRunsEndpoint>(&endpoint::ListRunsRequest {
+            request: ListRunsRequest {
+                status: None,
+                limit: Some(RECENT_RUNS),
+                before: None,
+            },
+        })
+        .ok();
     if let Some(runs) = runs {
         for run in &runs.list.runs {
             let name = &run.definition.name;
@@ -228,7 +231,7 @@ fn offers(host: &WorkflowHost, workspace: Option<PathBuf>) -> Vec<Offer> {
         }
         for run in runs.list.runs {
             offers.push(Offer {
-                label: run.run_id.to_string(),
+                label: run.run_id.clone(),
                 detail: format!("run of {} · {}", run.definition.name, run.status.as_str()),
             });
         }

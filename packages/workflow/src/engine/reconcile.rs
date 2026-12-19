@@ -471,7 +471,7 @@ pub fn reconcile(input: Input<'_>) -> Reconciled {
         pass.mark(task.unwrap_or(input.run.root_task), reason);
     }
     if let Some(limit) = input.run.policy.limits.max_wall_time_ms
-        && input.now.since(input.run.created_at) > limit
+        && input.now.saturating_sub(input.run.created_at) > limit
     {
         pass.mark(input.run.root_task, Some("wall_time_exceeded".into()));
     }
@@ -491,7 +491,7 @@ pub fn reconcile(input: Input<'_>) -> Reconciled {
     for id in &pass.changed {
         let task = pass.tasks.get_mut(id).expect("changed task exists");
         task.revision = pass.revisions[id] + 1;
-        records.push(CommitRecord::Task(Box::new(task.clone())));
+        records.push(CommitRecord::Task(task.clone()));
     }
     records.extend(pass.signal_writes.into_values().map(CommitRecord::Signal));
     records.extend(pass.finalized.records);

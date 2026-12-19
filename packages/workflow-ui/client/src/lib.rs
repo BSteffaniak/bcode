@@ -4,8 +4,9 @@
 
 //! The workflow UI and command line over the daemon's workflow service.
 //!
-//! The workflow plugin hosts the engine in the daemon and serves it as `bcode.workflow/v1`
-//! (requests and responses in `bcode_workflow_plugin_models`). This crate is the client side:
+//! The workflow plugin hosts the engine in the daemon and serves it as `workflow/v1` (its BPDL
+//! contract is generated into `bcode_workflow_plugin_models::contract`). This crate is the
+//! client side:
 //!
 //! * [`WorkflowService`]: one call of the service; [`DaemonService`] makes it through a
 //!   [`BcodeClient`], and tests or embedders can answer it in process;
@@ -36,15 +37,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bcode_client::BcodeClient;
+use bcode_workflow_plugin_models::contract::client as endpoint;
+use bcode_workflow_plugin_models::workflow::contract::TypedServiceEndpoint;
 use bcode_workflow_plugin_models::{
-    AbortRequest, CatalogRequest, CatalogResponse, DetachRequest, Done, EditPlanRequest,
+    AbortRequest, CatalogRequest, CatalogResponse, DetachRequest, EditPlanRequest,
     EmitTriggerEventRequest, EmitTriggerEventResponse, InspectRunRequest, ListRunsRequest,
     MAX_WATCH_WAIT_MS, RetryRequest, RetryResponse, RunListResponse, SaveDefinitionRequest,
     SaveDefinitionResponse, SessionGlanceRequest, SignalRequest, SignalResponse, StartRunRequest,
-    StartRunResponse, TriggerStatusRequest, TriggerStatusResponse, ValidateRequest,
-    ValidateResponse, WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID, WatchCatalogRequest,
+    StartRunResponse, ValidateRequest, ValidateResponse, WORKFLOW_PLUGIN_ID, WatchCatalogRequest,
     WatchCatalogResponse, WatchRunRequest, WatchRunResponse, WatchRunsRequest, WatchRunsResponse,
-    error, op,
+    contract, error,
 };
 use bcode_workflow_ui::models::{
     Diagnostic, PlanEdit, RunId, SignalDelivery, Timestamp, TriggerStatus, Workflow,
@@ -57,8 +59,6 @@ use bcode_workflow_ui::{
     ComponentTheme, Feed, FeedEvent, HostError, HostFuture, HostTask, Redraw, WorkflowUiHost,
 };
 use bcode_workflow_ui_cli::{EmittedBinding, EmittedSignal, WorkflowCliHost};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
 /// How long each watch call waits on the service.
@@ -70,9 +70,8 @@ const FEED_CAPACITY: usize = 16;
 /// Longest delay between reconnection attempts.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 
-/// One call of the workflow service: an operation from
-/// [`op`](bcode_workflow_plugin_models::op) with its JSON request, answered with the JSON
-/// response.
+/// One call of the workflow service (`workflow/v1`): an operation with its checked request
+/// frame, answered with its checked response frame.
 #[async_trait]
 pub trait WorkflowService: Send + Sync + 'static {
     /// Make the call.
@@ -155,7 +154,7 @@ impl WorkflowService for DaemonService {
             .client
             .invoke_plugin_service(
                 WORKFLOW_PLUGIN_ID.to_owned(),
-                WORKFLOW_SERVICE_INTERFACE_ID.to_owned(),
+                contract::INTERFACE_ID.as_str().to_owned(),
                 operation.to_owned(),
                 payload,
             )
@@ -195,15 +194,19 @@ impl WorkflowClient {
         Self::new(Arc::new(DaemonService::default_endpoint()))
     }
 
-    async fn call<Q: Serialize + Sync, R: DeserializeOwned>(
+    async fn call<E: TypedServiceEndpoint>(
         &self,
-        operation: &str,
-        request: &Q,
-    ) -> Result<R, HostError> {
-        let payload = serde_json::to_vec(request)
-            .map_err(|failure| HostError::failed(failure.to_string()))?;
+        request: &E::Request,
+    ) -> Result<E::Response, HostError>
+    where
+        E::Request: Sync,
+    {
+        let operation_id = E::OPERATION;
+        let operation = operation_id.as_str();
+        let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(request)
+            .map_err(|failure| HostError::failed(format!("unencodable {operation}: {failure}")))?;
         let response = self.service.call(operation, payload).await?;
-        serde_json::from_slice(&response).map_err(|failure| {
+        bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response).map_err(|failure| {
             HostError::failed(format!("unreadable {operation} response: {failure}"))
         })
     }
@@ -214,7 +217,10 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn catalog(&self, request: &CatalogRequest) -> Result<CatalogResponse, HostError> {
-        self.call(op::CATALOG, request).await
+        self.call::<endpoint::CatalogEndpoint>(&endpoint::CatalogRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// Wait for the catalog to change.
@@ -226,7 +232,10 @@ impl WorkflowClient {
         &self,
         request: &WatchCatalogRequest,
     ) -> Result<WatchCatalogResponse, HostError> {
-        self.call(op::WATCH_CATALOG, request).await
+        self.call::<endpoint::WatchCatalogEndpoint>(&endpoint::WatchCatalogRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// Validate a definition file.
@@ -235,7 +244,10 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn validate(&self, request: &ValidateRequest) -> Result<ValidateResponse, HostError> {
-        self.call(op::VALIDATE, request).await
+        self.call::<endpoint::ValidateEndpoint>(&endpoint::ValidateRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// Write a definition.
@@ -247,7 +259,10 @@ impl WorkflowClient {
         &self,
         request: &SaveDefinitionRequest,
     ) -> Result<SaveDefinitionResponse, HostError> {
-        self.call(op::SAVE_DEFINITION, request).await
+        self.call::<endpoint::SaveDefinitionEndpoint>(&endpoint::SaveDefinitionRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// Start a run.
@@ -256,7 +271,10 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn start(&self, request: &StartRunRequest) -> Result<StartRunResponse, HostError> {
-        self.call(op::START, request).await
+        self.call::<endpoint::StartRunEndpoint>(&endpoint::StartRunRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// What the agents of the run a start would launch will likely ask about. Read-only.
@@ -268,7 +286,10 @@ impl WorkflowClient {
         &self,
         request: &PreviewApprovalsRequest,
     ) -> Result<ApprovalPreview, HostError> {
-        self.call(op::PREVIEW_APPROVALS, request).await
+        self.call::<endpoint::PreviewApprovalsEndpoint>(&endpoint::PreviewApprovalsRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// Read a run.
@@ -277,8 +298,10 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn inspect(&self, run: &RunId) -> Result<RunSnapshot, HostError> {
-        self.call(op::INSPECT, &InspectRunRequest { run: run.clone() })
-            .await
+        self.call::<endpoint::InspectRunEndpoint>(&endpoint::InspectRunRequest {
+            request: InspectRunRequest { run: run.clone() },
+        })
+        .await
     }
 
     /// Wait for a run's next commits.
@@ -290,7 +313,10 @@ impl WorkflowClient {
         &self,
         request: &WatchRunRequest,
     ) -> Result<WatchRunResponse, HostError> {
-        self.call(op::WATCH_RUN, request).await
+        self.call::<endpoint::WatchRunEndpoint>(&endpoint::WatchRunRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// List runs.
@@ -299,7 +325,10 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn list_runs(&self, request: &ListRunsRequest) -> Result<RunListResponse, HostError> {
-        self.call(op::LIST_RUNS, request).await
+        self.call::<endpoint::ListRunsEndpoint>(&endpoint::ListRunsRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// Wait for the run list to change.
@@ -311,7 +340,10 @@ impl WorkflowClient {
         &self,
         request: &WatchRunsRequest,
     ) -> Result<WatchRunsResponse, HostError> {
-        self.call(op::WATCH_RUNS, request).await
+        self.call::<endpoint::WatchRunsEndpoint>(&endpoint::WatchRunsRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// Request an abort.
@@ -320,7 +352,10 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn abort(&self, request: &AbortRequest) -> Result<(), HostError> {
-        self.call::<_, Done>(op::ABORT, request).await.map(|_| ())
+        self.call::<endpoint::AbortEndpoint>(&endpoint::AbortRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// Deliver a signal.
@@ -329,7 +364,10 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn signal(&self, request: &SignalRequest) -> Result<SignalResponse, HostError> {
-        self.call(op::SIGNAL, request).await
+        self.call::<endpoint::SignalEndpoint>(&endpoint::SignalRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// Retry a run or task in a new run.
@@ -338,7 +376,10 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn retry(&self, request: &RetryRequest) -> Result<RetryResponse, HostError> {
-        self.call(op::RETRY, request).await
+        self.call::<endpoint::RetryEndpoint>(&endpoint::RetryRequest {
+            request: request.clone(),
+        })
+        .await
     }
 
     /// Detach a run from its session.
@@ -347,9 +388,10 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn detach(&self, run: &RunId) -> Result<(), HostError> {
-        self.call::<_, Done>(op::DETACH, &DetachRequest { run: run.clone() })
-            .await
-            .map(|_| ())
+        self.call::<endpoint::DetachEndpoint>(&endpoint::DetachRequest {
+            request: DetachRequest { run: run.clone() },
+        })
+        .await
     }
 
     /// Glance at an agent step's session.
@@ -358,12 +400,11 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn session_glance(&self, session: &str) -> Result<SessionGlance, HostError> {
-        self.call(
-            op::SESSION_GLANCE,
-            &SessionGlanceRequest {
+        self.call::<endpoint::SessionGlanceEndpoint>(&endpoint::SessionGlanceRequest {
+            request: SessionGlanceRequest {
                 session: session.to_owned(),
             },
-        )
+        })
         .await
     }
 
@@ -373,15 +414,13 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn edit_plan(&self, run: &RunId, edit: PlanEdit) -> Result<(), HostError> {
-        self.call::<_, Done>(
-            op::EDIT_PLAN,
-            &EditPlanRequest {
+        self.call::<endpoint::EditPlanEndpoint>(&endpoint::EditPlanRequest {
+            request: EditPlanRequest {
                 run: run.clone(),
                 edit,
             },
-        )
+        })
         .await
-        .map(|_| ())
     }
 
     /// Trigger binding statuses.
@@ -390,7 +429,7 @@ impl WorkflowClient {
     ///
     /// * [`HostError`] as [`WorkflowService::call`].
     pub async fn trigger_status(&self) -> Result<Vec<TriggerStatus>, HostError> {
-        self.call::<_, TriggerStatusResponse>(op::TRIGGER_STATUS, &TriggerStatusRequest {})
+        self.call::<endpoint::TriggerStatusEndpoint>(&())
             .await
             .map(|response| response.bindings)
     }
@@ -404,7 +443,10 @@ impl WorkflowClient {
         &self,
         request: &EmitTriggerEventRequest,
     ) -> Result<EmitTriggerEventResponse, HostError> {
-        self.call(op::EMIT_TRIGGER_EVENT, request).await
+        self.call::<endpoint::EmitTriggerEventEndpoint>(&endpoint::EmitTriggerEventRequest {
+            request: request.clone(),
+        })
+        .await
     }
 }
 
@@ -738,12 +780,11 @@ impl WorkflowUiHost for ServiceHost {
     }
 
     fn now(&self) -> Timestamp {
-        let millis = std::time::SystemTime::now()
+        std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
                 u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            });
-        Timestamp(millis)
+            })
     }
 
     fn subscribe_catalog(&self) -> Result<Feed<CatalogSnapshot>, HostError> {
@@ -754,7 +795,7 @@ impl WorkflowUiHost for ServiceHost {
             .spawn(run_feed(sink, None, move |after: Option<String>| {
                 let client = client.clone();
                 let request = WatchCatalogRequest {
-                    workspace: workspace.clone(),
+                    workspace: workspace.as_deref().map(path_text),
                     wait_ms: if after.is_some() { WATCH_WAIT_MS } else { 0 },
                     after_revision: after,
                 };
@@ -773,9 +814,13 @@ impl WorkflowUiHost for ServiceHost {
             .spawn(run_feed(sink, None, move |after: Option<String>| {
                 let client = client.clone();
                 let request = WatchRunsRequest {
+                    query: ListRunsRequest {
+                        status: None,
+                        limit: None,
+                        before: None,
+                    },
                     wait_ms: if after.is_some() { WATCH_WAIT_MS } else { 0 },
                     after_revision: after,
-                    ..WatchRunsRequest::default()
                 };
                 async move {
                     let response = client.watch_runs(&request).await?;
@@ -814,7 +859,7 @@ impl WorkflowUiHost for ServiceHost {
             definition: request.definition,
             input: request.input,
             params: serde_json::Value::Null,
-            workspace: self.options.workspace.clone(),
+            workspace: self.options.workspace.as_deref().map(path_text),
             session: self.options.session.clone(),
             idempotency_key: None,
             pre_approved_tools: request.pre_approved_tools,
@@ -822,10 +867,10 @@ impl WorkflowUiHost for ServiceHost {
         };
         Box::pin(async move {
             if launch_selection != LaunchSelection::Daemon {
-                request.execution_recipe = Some(Box::new(
+                let recipe =
                     client_execution_recipe(launch_selection == LaunchSelection::ClientOnTerminal)
-                        .await?,
-                ));
+                        .await?;
+                request = request.with_execution_recipe(&recipe);
             }
             Ok(client.start(&request).await?.run_id)
         })
@@ -926,12 +971,16 @@ impl WorkflowUiHost for ServiceHost {
                 .map_or_else(|| path.clone(), |workspace| workspace.join(&path)),
             other => other.unwrap_or_default(),
         };
-        let request = SaveDefinitionRequest {
-            path: (!path.as_os_str().is_empty()).then_some(path),
-            workspace: self.options.workspace.clone(),
-            workflow,
-        };
-        Box::pin(async move { Ok(client.save_definition(&request).await?.path) })
+        let workspace = self.options.workspace.as_deref().map(path_text);
+        Box::pin(async move {
+            let request = SaveDefinitionRequest {
+                path: (!path.as_os_str().is_empty()).then(|| path_text(&path)),
+                workspace,
+                workflow: serde_json::to_value(&workflow)
+                    .map_err(|failure| HostError::failed(failure.to_string()))?,
+            };
+            Ok(PathBuf::from(client.save_definition(&request).await?.path))
+        })
     }
 
     fn copy_to_clipboard(&self, text: &str) -> Result<(), HostError> {
@@ -979,7 +1028,7 @@ impl WorkflowUiHost for ServiceHost {
 impl WorkflowCliHost for ServiceHost {
     fn preview_approvals(&self, definition: String) -> HostFuture<ApprovalPreview> {
         let client = self.client.clone();
-        let workspace = self.options.workspace.clone();
+        let workspace = self.options.workspace.as_deref().map(path_text);
         Box::pin(async move {
             client
                 .preview_approvals(&PreviewApprovalsRequest {
@@ -999,7 +1048,9 @@ impl WorkflowCliHost for ServiceHost {
         };
         Box::pin(async move {
             Ok(client
-                .validate(&ValidateRequest { path })
+                .validate(&ValidateRequest {
+                    path: path_text(&path),
+                })
                 .await?
                 .diagnostics)
         })
@@ -1052,3 +1103,8 @@ impl WorkflowCliHost for ServiceHost {
 
 #[cfg(test)]
 mod tests;
+
+/// A path as the workflow service carries it.
+fn path_text(path: &std::path::Path) -> String {
+    path.to_string_lossy().into_owned()
+}

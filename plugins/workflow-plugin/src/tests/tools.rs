@@ -247,7 +247,7 @@ async fn runs_started_from_a_step_are_its_child_runs() {
     .await);
     assert_eq!(started["status"], "completed", "{started}");
     assert_eq!(started["output"], json!({ "n": 1 }));
-    let child = RunId::new(started["run"].as_str().expect("run id"));
+    let child = RunId::from(started["run"].as_str().expect("run id"));
     let child_overview = ok(&call(
         &host,
         Some(&session),
@@ -315,7 +315,7 @@ schema = { type = "object", properties = { approved = { type = "boolean" } } }
         assert!(std::time::Instant::now() < deadline, "{delivered}");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let done = watch_until(&client(&host), &RunId::new(&run), |snapshot| {
+    let done = watch_until(&client(&host), &RunId::from(&run), |snapshot| {
         snapshot.summary.status.is_terminal()
     })
     .await;

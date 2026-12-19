@@ -14,7 +14,7 @@ use crate::storage::{Storage, StorageReader};
 pub use crate::testing::{Backend, CrashMode, CrashStorage, Store};
 use crate::{Engine, EngineConfig};
 
-pub const START: Timestamp = Timestamp(1_000_000);
+pub const START: Timestamp = 1_000_000;
 pub const TTL: u64 = 10_000;
 
 pub fn config(owner: &str) -> EngineConfig {

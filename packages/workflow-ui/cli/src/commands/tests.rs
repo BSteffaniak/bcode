@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use bcode_workflow_ui::models::{
     Catalog, CatalogEntry, DefinitionRef, Diagnostic, DiscoveryRoot, GraphNode, NodeStatus,
-    Readiness, RootKind, RunGraph, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskId,
-    TaskTree, Timestamp, Workflow, outline,
+    Readiness, RootKind, RunGraph, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskTree,
+    Workflow, outline,
 };
 use bcode_workflow_ui::ui_models::{
     AbortTarget, CatalogSnapshot, PersonRequest, PersonRequestKind, PersonWait, RetryTarget,
@@ -19,13 +19,13 @@ use serde_json::{Value, json};
 use crate::{Outcome, WorkflowCliHost, WorkflowsArgs, WorkflowsCommand, execute};
 
 fn snapshot(run: &str, status: RunStatus, step: NodeStatus) -> RunSnapshot {
-    let run_id = RunId::new(run);
+    let run_id = RunId::from(run);
     RunSnapshot {
         summary: RunSummary {
             run_id: run_id.clone(),
             definition: DefinitionRef::new("ship", "abc"),
             status,
-            created_at: Timestamp(0),
+            created_at: 0,
             ended_at: None,
             open_gates: 0,
             failed_tasks: 0,
@@ -39,11 +39,11 @@ fn snapshot(run: &str, status: RunStatus, step: NodeStatus) -> RunSnapshot {
             run_id: run_id.clone(),
             seq: 1,
             nodes: vec![GraphNode {
-                step_key: StepKey::new("build"),
+                step_key: StepKey::from("build"),
                 label: "build".into(),
                 kind: "sleep".into(),
                 status: step,
-                task: Some(TaskId(2)),
+                task: Some(2),
                 cluster: None,
                 restarts: 0,
                 attempt: 0,
@@ -107,7 +107,7 @@ impl WorkflowUiHost for FakeHost {
         let definition = Workflow::new("ship", Vec::new());
         let entry = CatalogEntry {
             name: definition.name.clone(),
-            path: Some(PathBuf::from("/w/workflows/ship.workflow.toml")),
+            path: Some("/w/workflows/ship.workflow.toml".to_owned()),
             format: None,
             language: None,
             tier: 1,
@@ -117,14 +117,14 @@ impl WorkflowUiHost for FakeHost {
             readiness: Readiness::Ready,
             diagnostics: Vec::new(),
             outline: Some(outline(&definition)),
-            definition: Some(definition),
+            definition: bcode_workflow_ui::models::definition_json(&definition),
         };
         let snapshot = CatalogSnapshot::new(Catalog {
             entries: vec![entry],
             ..Catalog::default()
         })
         .with_roots(vec![DiscoveryRoot {
-            path: PathBuf::from("/w/workflows"),
+            path: "/w/workflows".to_owned(),
             kind: RootKind::Workspace,
             tier: 1,
         }]);
@@ -154,7 +154,7 @@ impl WorkflowUiHost for FakeHost {
             if rejected {
                 Err(HostError::rejected("no definition named missing"))
             } else {
-                Ok(RunId::new("r1"))
+                Ok(RunId::from("r1"))
             }
         })
     }
@@ -270,9 +270,10 @@ impl WorkflowCliHost for FakeHost {
                     binding: bcode_workflow_ui::models::BindingId::new(
                         &format!("on-{target}"),
                         &target,
-                    ),
+                    )
+                    .to_string(),
                     outcome: bcode_workflow_ui::models::TriggerEventOutcome::Admitted {
-                        run_id: RunId::new("r42"),
+                        run_id: RunId::from("r42"),
                     },
                 }],
             })
@@ -442,16 +443,16 @@ async fn signals_and_aborts_reach_the_host_with_exact_targets() {
         vec![
             (
                 SignalTarget {
-                    run: RunId::new("r9"),
-                    task: TaskTarget::Step(StepKey::new("approve")),
+                    run: RunId::from("r9"),
+                    task: TaskTarget::Step(StepKey::from("approve")),
                     key: SignalKey::new("approval", "approve"),
                 },
                 json!({"approved": true}),
             ),
             (
                 SignalTarget {
-                    run: RunId::new("r9"),
-                    task: TaskTarget::Task(TaskId(7)),
+                    run: RunId::from("r9"),
+                    task: TaskTarget::Task(7),
                     key: SignalKey::new("input", "answer"),
                 },
                 json!(42),
@@ -462,11 +463,11 @@ async fn signals_and_aborts_reach_the_host_with_exact_targets() {
         calls.aborts,
         vec![
             AbortTarget::Task {
-                run: RunId::new("r9"),
-                task: TaskId(3),
+                run: RunId::from("r9"),
+                task: 3,
             },
             AbortTarget::Run {
-                run: RunId::new("r9"),
+                run: RunId::from("r9"),
             },
         ]
     );

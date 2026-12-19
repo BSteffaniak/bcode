@@ -1,10 +1,8 @@
-use std::path::PathBuf;
-
 use serde_json::json;
 
 use crate::workflow::{
     Catalog, CatalogEntry, DiscoveryRoot, Format, PackageExport, Readiness, RootKind, RunId,
-    SignalKey, Step, StepKey, StepKind, TaskId, TemplateSource, WaitStep, Workflow,
+    SignalKey, Step, StepKey, StepKind, TemplateSource, WaitStep, Workflow,
 };
 use crate::{AbortTarget, CatalogSnapshot, FeedState, SignalTarget, TaskTarget, approval_value};
 
@@ -28,7 +26,7 @@ fn entry(tier: u32) -> CatalogEntry {
     let definition = workflow();
     CatalogEntry {
         name: definition.name.clone(),
-        path: Some(PathBuf::from("deploy.workflow.toml")),
+        path: Some("deploy.workflow.toml".to_owned()),
         format: Some(Format::Toml),
         language: None,
         tier,
@@ -38,7 +36,7 @@ fn entry(tier: u32) -> CatalogEntry {
         readiness: Readiness::Ready,
         diagnostics: Vec::new(),
         outline: Some(crate::workflow::outline(&definition)),
-        definition: Some(definition),
+        definition: crate::workflow::definition_json(&definition),
     }
 }
 
@@ -46,12 +44,12 @@ fn entry(tier: u32) -> CatalogEntry {
 fn sources_are_named_by_template_package_or_root_tier() {
     let roots = vec![
         DiscoveryRoot {
-            path: PathBuf::from("/w/.bcode/workflows"),
+            path: "/w/.bcode/workflows".to_owned(),
             kind: RootKind::WorkspaceBcode,
             tier: 0,
         },
         DiscoveryRoot {
-            path: PathBuf::from("/c/workflows"),
+            path: "/c/workflows".to_owned(),
             kind: RootKind::Config,
             tier: 3,
         },
@@ -107,16 +105,16 @@ fn snapshots_serialize_as_the_core_catalog_plus_roots() {
 #[test]
 fn targets_and_feed_states_round_trip_through_json() {
     let target = SignalTarget {
-        run: RunId::new("r1"),
-        task: TaskTarget::Step(StepKey::new("approve")),
+        run: RunId::from("r1"),
+        task: TaskTarget::Step(StepKey::from("approve")),
         key: SignalKey::new("approval", "approve"),
     };
     let text = serde_json::to_string(&target).unwrap();
     assert_eq!(serde_json::from_str::<SignalTarget>(&text).unwrap(), target);
 
     let abort = AbortTarget::Task {
-        run: RunId::new("r1"),
-        task: TaskId(4),
+        run: RunId::from("r1"),
+        task: 4,
     };
     let value = serde_json::to_value(&abort).unwrap();
     assert_eq!(value, json!({"type": "task", "run": "r1", "task": 4}));
@@ -221,7 +219,7 @@ fn a_followed_run_reports_steps_as_they_block_and_continue() {
     assert_eq!(
         changes,
         [BlockedChange::Blocked {
-            task: TaskId(2),
+            task: 2,
             step: "a".into(),
             wait: PersonWait::Permission,
             session: Some("s-a".into()),
@@ -237,11 +235,11 @@ fn a_followed_run_reports_steps_as_they_block_and_continue() {
         changes,
         [
             BlockedChange::Unblocked {
-                task: TaskId(2),
+                task: 2,
                 step: "a".into(),
             },
             BlockedChange::Blocked {
-                task: TaskId(3),
+                task: 3,
                 step: "b".into(),
                 wait: PersonWait::Input,
                 session: Some("s-b".into()),

@@ -93,16 +93,16 @@ async fn gate_decisions_signal_the_waiting_task() {
         [
             Call::Signal {
                 target: SignalTarget {
-                    run: RunId::new("run-1"),
-                    task: TaskTarget::Task(TaskId(4)),
+                    run: RunId::from("run-1"),
+                    task: TaskTarget::Task(4),
                     key: SignalKey::new("approval", "ship"),
                 },
                 value: approval_value(false),
             },
             Call::Signal {
                 target: SignalTarget {
-                    run: RunId::new("run-1"),
-                    task: TaskTarget::Task(TaskId(5)),
+                    run: RunId::from("run-1"),
+                    task: TaskTarget::Task(5),
                     key: SignalKey::new("details", "form"),
                 },
                 value: json!({ "name": "x" }),

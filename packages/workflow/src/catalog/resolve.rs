@@ -6,7 +6,7 @@ use bcode_workflow_models::{CatalogEntry, Diagnostic, Readiness};
 
 fn describe(entry: &CatalogEntry) -> String {
     match (&entry.path, &entry.template) {
-        (Some(path), _) => path.display().to_string(),
+        (Some(path), _) => path.clone(),
         (None, Some(template)) => format!("the template from plugin {}", template.plugin),
         (None, None) => entry.name.clone(),
     }

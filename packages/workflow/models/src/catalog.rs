@@ -1,11 +1,13 @@
 //! Definition sources, packages, templates and the discovered catalog.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Diagnostic, Format, RunGraph, Schema, Workflow};
+use crate::{
+    Catalog, CatalogEntry, CatalogPackage, Format, Readiness, RootKind, TemplateSource, Workflow,
+};
 
 /// The infix that marks a standalone definition file: `<name>.workflow.<extension>`.
 pub const WORKFLOW_FILE_INFIX: &str = ".workflow.";
@@ -89,22 +91,6 @@ impl std::fmt::Display for Format {
     }
 }
 
-/// Where a discovery root sits in the precedence order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RootKind {
-    /// `<workspace>/.bcode/workflows`.
-    WorkspaceBcode,
-    /// `<workspace>/workflows`.
-    Workspace,
-    /// A configured repository root.
-    Repository,
-    /// `<config_dir>/workflows`.
-    Config,
-    /// `<state_dir>/workflows`.
-    State,
-}
-
 impl RootKind {
     /// Stable lowercase name, as serialized.
     #[must_use]
@@ -117,32 +103,6 @@ impl RootKind {
             Self::State => "state",
         }
     }
-}
-
-/// A directory scanned for definitions. Lower tiers take precedence; roots sharing a tier have
-/// equal precedence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscoveryRoot {
-    /// The directory.
-    pub path: PathBuf,
-    /// What the root is.
-    pub kind: RootKind,
-    /// Its precedence; lower wins.
-    pub tier: u32,
-}
-
-/// Whether a catalog entry can be run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Readiness {
-    /// Valid and selected for its name.
-    Ready,
-    /// The source has errors; see the entry's diagnostics.
-    Invalid,
-    /// Another source of equal precedence has the same name.
-    Ambiguous,
-    /// A source of higher precedence has the same name.
-    Shadowed,
 }
 
 impl Readiness {
@@ -193,65 +153,6 @@ pub struct PackageManifest {
     pub lock: Option<PackageLock>,
 }
 
-/// Which package export a catalog entry is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackageExport {
-    /// The package name.
-    pub package: String,
-    /// The package version label.
-    pub version: String,
-    /// The export name.
-    pub export: String,
-    /// The member file the export names.
-    pub member: String,
-}
-
-/// One member of a discovered package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackageMember {
-    /// The member file, relative to the package directory.
-    pub path: String,
-    /// The definition's content hash, when it parsed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash: Option<String>,
-    /// The definition, when it parsed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub definition: Option<Workflow>,
-    /// Findings about the member.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-/// A discovered package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogPackage {
-    /// The package name; the directory name when the manifest is unreadable.
-    pub name: String,
-    /// The version label.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    /// The package directory.
-    pub path: PathBuf,
-    /// The manifest's format.
-    pub format: Format,
-    /// The root's precedence tier.
-    pub tier: u32,
-    /// The members' content hashes.
-    pub lock: PackageLock,
-    /// The members.
-    pub members: Vec<PackageMember>,
-    /// Findings about the manifest.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-/// Which plugin contributed a template.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct TemplateSource {
-    /// The contributing plugin.
-    pub plugin: String,
-}
-
 /// A parameterized definition contributed by a plugin. Its `params` schema describes what a
 /// caller supplies when instantiating it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,70 +163,39 @@ pub struct Template {
     pub workflow: Workflow,
 }
 
-/// One discovered definition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogEntry {
-    /// The name the entry is run by: the definition name, or `<package>/<export>` for a
-    /// package export.
-    pub name: String,
-    /// The source file; absent for templates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<PathBuf>,
-    /// The source file's format, for a definition file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub format: Option<Format>,
-    /// The script runtime's language, for a script file such as `review.workflow.js`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    /// The root's precedence tier; templates rank after every root.
-    pub tier: u32,
-    /// The package export this entry is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package: Option<PackageExport>,
-    /// The plugin that contributed this template.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub template: Option<TemplateSource>,
-    /// The definition's content hash, when it parsed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash: Option<String>,
-    /// Whether it can be run.
-    pub readiness: Readiness,
-    /// Findings about it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<Diagnostic>,
-    /// The definition, when it parsed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub definition: Option<Workflow>,
-    /// The static outline of its steps, for previews.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outline: Option<RunGraph>,
+/// A definition as catalog entries, package members and run snapshots carry it: the canonical
+/// model's JSON.
+#[must_use]
+pub fn definition_json(workflow: &Workflow) -> Option<serde_json::Value> {
+    serde_json::to_value(workflow).ok()
+}
+
+impl crate::PackageMember {
+    /// The member's parsed definition, when it parsed: the canonical model it carries as JSON.
+    #[must_use]
+    pub fn workflow(&self) -> Option<Workflow> {
+        serde_json::from_value(self.definition.clone()?).ok()
+    }
 }
 
 impl CatalogEntry {
     /// The definition's description, when it parsed and has one.
     #[must_use]
     pub fn description(&self) -> Option<&str> {
-        self.definition.as_ref()?.description.as_deref()
+        self.definition.as_ref()?.get("description")?.as_str()
     }
 
-    /// The schema of the run input, when the definition declares one.
+    /// The JSON Schema of the run input, when the definition declares one.
     #[must_use]
-    pub fn input_schema(&self) -> Option<&Schema> {
-        self.definition.as_ref()?.input.as_ref()
+    pub fn input_schema(&self) -> Option<&serde_json::Value> {
+        self.definition.as_ref()?.get("input")
     }
-}
 
-/// Every discovered definition, package and template.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct Catalog {
-    /// Entries in precedence order, then by name and path.
-    pub entries: Vec<CatalogEntry>,
-    /// Discovered packages.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub packages: Vec<CatalogPackage>,
-    /// Findings not about one entry, such as an unreadable root or a truncated scan.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<Diagnostic>,
+    /// The parsed definition, when it parsed: the canonical model the entry carries as JSON.
+    #[must_use]
+    pub fn workflow(&self) -> Option<Workflow> {
+        serde_json::from_value(self.definition.clone()?).ok()
+    }
 }
 
 impl Catalog {

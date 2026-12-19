@@ -5,7 +5,7 @@
 //! Only active runs are searched, and only their live agent tasks.
 
 use bcode_workflow::Engine;
-use bcode_workflow::models::{RunId, RunRecord, RunStatus, StepKey, TaskId, TaskRecord};
+use bcode_workflow::models::{RunId, RunRecord, RunStatus, TaskId, TaskRecord};
 use bcode_workflow::steps::AGENT_KIND;
 use bcode_workflow::storage::RunQuery;
 
@@ -39,7 +39,7 @@ impl Caller {
     /// The step key, when the task executes one.
     #[must_use]
     pub fn step_key(&self) -> Option<&str> {
-        self.task.step_key.as_ref().map(StepKey::as_str)
+        self.task.step_key.as_deref()
     }
 }
 

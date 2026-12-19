@@ -61,8 +61,8 @@ pub fn child_scope(scope: &Value, extra: &[(&str, Value)]) -> Value {
 #[must_use]
 pub fn step_path(prefix: Option<&StepKey>, key: &str) -> StepKey {
     prefix.map_or_else(
-        || StepKey::new(key),
-        |prefix| StepKey::new(format!("{prefix}/{key}")),
+        || StepKey::from(key),
+        |prefix| StepKey::from(format!("{prefix}/{key}")),
     )
 }
 
@@ -298,7 +298,9 @@ pub async fn instantiate(
     };
     let partition_key = match &step.partition {
         Some(mapping) => match evaluate(runtime, &name, mapping.key.source(), variables)? {
-            Value::String(partition) if !partition.is_empty() => Some(PartitionKey::new(partition)),
+            Value::String(partition) if !partition.is_empty() => {
+                Some(PartitionKey::from(partition))
+            }
             other => {
                 return Err(expression_failure(
                     &name,

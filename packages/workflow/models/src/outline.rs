@@ -35,7 +35,7 @@ pub fn outline_block(steps: &[Step], prefix: Option<&StepKey>) -> RunGraph {
     let mut outline = Outline::default();
     outline.block(steps, prefix, None);
     RunGraph {
-        run_id: RunId::new(""),
+        run_id: RunId::from(""),
         seq: 0,
         nodes: outline.nodes,
         edges: outline.edges.into_iter().collect(),
@@ -45,8 +45,8 @@ pub fn outline_block(steps: &[Step], prefix: Option<&StepKey>) -> RunGraph {
 
 fn prefixed(prefix: Option<&StepKey>, key: &str) -> StepKey {
     prefix.map_or_else(
-        || StepKey::new(key),
-        |prefix| StepKey::new(format!("{prefix}/{key}")),
+        || StepKey::from(key),
+        |prefix| StepKey::from(format!("{prefix}/{key}")),
     )
 }
 
@@ -172,7 +172,7 @@ impl Outline {
                 key,
                 kind,
                 members,
-                summary: BTreeMap::from([(NodeStatus::Planned, count)]),
+                summary: BTreeMap::from([(NodeStatus::Planned.as_str().to_owned(), count)]),
             },
         );
     }
@@ -190,8 +190,8 @@ mod tests {
 
     fn edge(from: &str, to: &str, kind: EdgeKind) -> GraphEdge {
         GraphEdge {
-            from: StepKey::new(from),
-            to: StepKey::new(to),
+            from: StepKey::from(from),
+            to: StepKey::from(to),
             kind,
         }
     }
@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(graph.clusters.len(), 1);
         assert_eq!(graph.clusters[0].kind, ClusterKind::Map);
         assert_eq!(graph.clusters[0].members.len(), 2);
-        assert_eq!(graph.clusters[0].summary[&NodeStatus::Planned], 2);
+        assert_eq!(graph.clusters[0].summary["planned"], 2);
         let needs = graph
             .edges
             .iter()
@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(graph.clusters.len(), 1);
         assert_eq!(graph.clusters[0].kind, ClusterKind::Script);
         assert_eq!(graph.clusters[0].members.len(), 2);
-        assert_eq!(graph.clusters[0].summary[&NodeStatus::Planned], 2);
+        assert_eq!(graph.clusters[0].summary["planned"], 2);
         assert!(
             graph
                 .edges

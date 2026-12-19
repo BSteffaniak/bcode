@@ -18,7 +18,7 @@ const MINUTE: u64 = 60_000;
 const BINDING: &str = "nightly#cron";
 
 fn at(minutes: u64, seconds: u64) -> Timestamp {
-    Timestamp(MIDNIGHT + minutes * MINUTE + seconds * 1_000)
+    MIDNIGHT + minutes * MINUTE + seconds * 1_000
 }
 
 fn nightly(config: Value) -> Workflow {
@@ -58,9 +58,7 @@ async fn wait_for_tick(store: &Store, tick: Timestamp) {
     let storage = Arc::clone(&store.storage);
     eventually(&format!("the cursor to reach {tick:?}"), || {
         let storage = Arc::clone(&storage);
-        async move {
-            cursor_of(&*storage, BINDING).await == Some(json!({ "last_tick_ms": tick.0 }))
-        }
+        async move { cursor_of(&*storage, BINDING).await == Some(json!({ "last_tick_ms": tick })) }
     })
     .await;
 }

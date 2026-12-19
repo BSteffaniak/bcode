@@ -78,14 +78,14 @@ pub struct Plan {
 }
 
 fn to_datetime(at: Timestamp, timezone: Tz) -> Option<DateTime<Tz>> {
-    let millis = i64::try_from(at.0).ok()?;
+    let millis = i64::try_from(at).ok()?;
     Utc.timestamp_millis_opt(millis)
         .single()
         .map(|utc| utc.with_timezone(&timezone))
 }
 
 fn to_timestamp(at: &DateTime<Tz>) -> Option<Timestamp> {
-    u64::try_from(at.timestamp_millis()).ok().map(Timestamp)
+    u64::try_from(at.timestamp_millis()).ok()
 }
 
 impl CronSchedule {
@@ -174,7 +174,7 @@ impl CronSchedule {
         let Some(&newest) = due.last() else {
             return Plan::default();
         };
-        let on_time = now.since(newest) <= self.grace_ms;
+        let on_time = now.saturating_sub(newest) <= self.grace_ms;
         let fires = match self.missed {
             MissedPolicy::Skip => on_time
                 .then_some(Fire {
@@ -215,8 +215,8 @@ impl CronSchedule {
             cursor(fire.tick),
             json!({
                 "scheduled_at": at.to_rfc3339_opts(SecondsFormat::Secs, true),
-                "scheduled_at_ms": fire.tick.0,
-                "fired_at_ms": now.0,
+                "scheduled_at_ms": fire.tick,
+                "fired_at_ms": now,
                 "missed": fire.missed,
                 "schedule": self.pattern,
             }),
@@ -225,14 +225,13 @@ impl CronSchedule {
 }
 
 fn cursor(tick: Timestamp) -> Value {
-    json!({ "last_tick_ms": tick.0 })
+    json!({ "last_tick_ms": tick })
 }
 
 fn last_tick(cursor: Option<&Value>) -> Option<Timestamp> {
     cursor
         .and_then(|cursor| cursor.get("last_tick_ms"))
         .and_then(Value::as_u64)
-        .map(Timestamp)
 }
 
 /// The `cron` kind.

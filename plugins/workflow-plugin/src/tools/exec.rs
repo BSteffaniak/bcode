@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use bcode_tool::{ToolArtifact, ToolInvocationResponse, ToolInvocationResult};
 use bcode_workflow::catalog::RegisterError;
+use bcode_workflow::models::task_label;
 use bcode_workflow::models::{
     AgentContext, AgentResponse, AgentStep, Body, DefinitionRef, Expr, JoinPolicy, MapStep,
-    PlanEdit, PlanOp, RunId, RunRecord, Schema, SignalKey, Step, StepKey, StepKind, Submission,
+    PlanEdit, PlanOp, RunId, RunRecord, Schema, SignalKey, Step, StepKind, Submission,
     SubmissionTarget, TaskId, TaskOutcome, TaskRecord, Workflow,
 };
 use bcode_workflow::steps::AGENT_KIND;
@@ -173,11 +174,7 @@ struct Context<'a> {
 
 /// A task named as `t<N>`.
 fn task_id(text: &str) -> Option<TaskId> {
-    text.strip_prefix('t')?.parse().ok().map(TaskId)
-}
-
-fn task_label(id: TaskId) -> String {
-    format!("t{}", id.0)
+    text.strip_prefix('t')?.parse().ok()
 }
 
 /// What a task's outcome says, for a result: status and output or error.
@@ -408,7 +405,7 @@ impl Context<'_> {
     /// The run `named`, or the caller's.
     async fn target_run(&self, named: Option<&str>) -> ToolResult<RunRecord> {
         match (named, &self.caller) {
-            (Some(run), _) => self.run_record(&RunId::new(run)).await,
+            (Some(run), _) => self.run_record(&RunId::from(run)).await,
             (None, Some(caller)) => self.run_record(caller.run_id()).await,
             (None, None) => Err("name the `run`: this session is not a workflow step".into()),
         }
@@ -943,7 +940,7 @@ impl Page<'_> {
 }
 
 fn step_of(task: &TaskRecord) -> Option<&str> {
-    task.step_key.as_ref().map(StepKey::as_str)
+    task.step_key.as_deref()
 }
 
 fn status_of(task: &TaskRecord) -> &'static str {
@@ -1109,7 +1106,7 @@ fn run_card(snapshot: &RunSnapshot) -> Value {
                     .record
                     .step_key
                     .as_ref()
-                    .map_or_else(|| bcode_workflow::models::task_label(task.record.id), ToString::to_string),
+                    .map_or_else(|| task_label(task.record.id), ToString::to_string),
                 "waiting_on": wait,
             })
         })

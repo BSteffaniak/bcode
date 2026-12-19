@@ -12,9 +12,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{
-    Diagnostic, IdempotencyKey, Lease, OwnerId, RunId, Timestamp, TriggerBinding, TriggerEvent,
-};
+use crate::{IdempotencyKey, RunId, TriggerBinding, TriggerEvent, TriggerEventOutcome};
 
 /// The separator between a binding's workflow and its name in a [`BindingId`].
 pub const BINDING_SEPARATOR: char = '#';
@@ -123,28 +121,6 @@ pub struct WebhookDelivery {
     pub token_verified: bool,
 }
 
-/// What happened to one event.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum TriggerEventOutcome {
-    /// A new run was admitted.
-    Admitted {
-        /// The run.
-        run_id: RunId,
-    },
-    /// The event had been admitted before; its run is returned.
-    Existing {
-        /// The run.
-        run_id: RunId,
-    },
-    /// The event was consumed without a run: its input mapping failed or the run input did not
-    /// match the workflow's schema.
-    Rejected {
-        /// Why.
-        reason: String,
-    },
-}
-
 impl TriggerEventOutcome {
     /// The event's run, unless it was rejected.
     #[must_use]
@@ -154,73 +130,4 @@ impl TriggerEventOutcome {
             Self::Rejected { .. } => None,
         }
     }
-}
-
-/// The last event a binding handled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerEventSummary {
-    /// The event's identity.
-    pub event_id: String,
-    /// When it was handled.
-    pub at: Timestamp,
-    /// What happened.
-    pub outcome: TriggerEventOutcome,
-}
-
-/// The health of one binding on one engine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum TriggerHealth {
-    /// Known but not started yet.
-    Pending,
-    /// This engine holds the binding and its trigger is running.
-    Running,
-    /// Another engine holds the binding.
-    Standby {
-        /// The holder, when known.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        holder: Option<OwnerId>,
-    },
-    /// The trigger failed and restarts at `retry_at`.
-    Backoff {
-        /// Consecutive failures.
-        attempt: u32,
-        /// When it restarts.
-        retry_at: Timestamp,
-        /// The last failure.
-        error: String,
-    },
-    /// The binding cannot start until its definition or configuration changes.
-    Failed {
-        /// Why.
-        error: String,
-    },
-    /// The trigger finished on its own and produces no more events.
-    Finished,
-}
-
-/// A binding's status on one engine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerStatus {
-    /// The binding.
-    pub binding: BindingId,
-    /// The trigger kind.
-    pub kind: String,
-    /// Health on this engine.
-    pub health: TriggerHealth,
-    /// The binding's lease, when this engine holds it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease: Option<Lease>,
-    /// The durable cursor, as of the last status refresh.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<Value>,
-    /// The last event this engine handled for the binding.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_event: Option<TriggerEventSummary>,
-    /// Restarts after failures since the binding was last healthy.
-    #[serde(default)]
-    pub restarts: u32,
-    /// Problems with the binding found when it was registered.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<Diagnostic>,
 }

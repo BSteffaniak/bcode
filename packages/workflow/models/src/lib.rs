@@ -49,15 +49,22 @@ mod script;
 mod task;
 mod trigger;
 
+/// The data model clients read, generated from the `workflow-model` interface of
+/// `bpdl/workflow-contracts.bpdl`; this crate adds their constructors and accessors.
+pub use bpdl::workflow_model::{
+    Catalog, CatalogEntry, CatalogPackage, ClusterKind, Commit, CommitAuthor, CommitRecord,
+    DefinitionRef, Diagnostic, DiscoveryRoot, DocumentRecord, DocumentScope, EdgeKind,
+    GraphCluster, GraphEdge, GraphNode, JoinPolicy, Lease, NodeStatus, OutputRecord, OutputRef,
+    PackageExport, PackageMember, PlanEdit, PlanOp, Readiness, RetryPolicy, RootKind, RunGraph,
+    RunStatus, Severity, SignalDelivery, SignalKey, SignalRecord, SignalState, SourceLocation,
+    TaskError, TaskOutcome, TaskRecord, TaskState, TaskTree, TaskTreeNode, TemplateSource,
+    TriggerEventOutcome, TriggerEventSummary, TriggerHealth, TriggerStatus, WakeReason,
+};
 pub use catalog::{
-    Catalog, CatalogEntry, CatalogPackage, DiscoveryRoot, PACKAGE_MANIFEST_STEM, PackageExport,
-    PackageLock, PackageManifest, PackageMember, Readiness, RootKind, Template, TemplateSource,
-    WORKFLOW_FILE_INFIX,
+    PACKAGE_MANIFEST_STEM, PackageLock, PackageManifest, Template, WORKFLOW_FILE_INFIX,
+    definition_json,
 };
-pub use commit::{
-    Commit, CommitAuthor, CommitRecord, DocumentRecord, DocumentScope, OutputRecord, OutputRef,
-    PlanDocument, PlanEdit, PlanOp, SignalDelivery, SignalRecord, SignalState, TriggerCursor,
-};
+pub use commit::{PlanDocument, TriggerCursor};
 pub use contract::{EffectClass, FailureClass, Format, TriggerEvent};
 pub use definition::{
     AgentContext, AgentResponse, AgentStep, Block, Body, CallStep, Exhaustion, Expr, LoopStep,
@@ -65,28 +72,19 @@ pub use definition::{
     SleepStep, Step, StepKind, TimeoutBehavior, ToolPolicy, TriggerBinding, WaitStep, Workflow,
     WorkflowPolicy, step_key_problem,
 };
-pub use diagnostic::{Diagnostic, Severity, SourceLocation, has_errors};
+pub use diagnostic::has_errors;
 pub use ids::{
-    DefinitionRef, DocumentId, IdempotencyKey, OwnerId, PartitionKey, RunId, SignalKey, StepKey,
-    TaskId, Timestamp, task_label,
+    DocumentId, IdempotencyKey, OwnerId, PartitionKey, RunId, StepKey, TaskId, Timestamp,
+    task_label,
 };
 pub use outline::{outline, outline_block};
-pub use projection::{
-    ClusterKind, EdgeKind, GraphCluster, GraphEdge, GraphNode, NodeStatus, RunGraph, TaskTree,
-    TaskTreeNode,
-};
 pub use run::{
-    AdmissionLimits, AdmissionPolicy, Lease, LeaseState, RunParent, RunRecord, RunStatus,
-    Submission, SubmissionTarget,
+    AdmissionLimits, AdmissionPolicy, LeaseState, RunParent, RunRecord, Submission,
+    SubmissionTarget,
 };
 pub use script::{OutlineStep, ScriptOutline};
-pub use task::{
-    JoinPolicy, RetryPolicy, TaskError, TaskOutcome, TaskRecord, TaskState, TaskStatus, WakeReason,
-};
-pub use trigger::{
-    BINDING_SEPARATOR, BindingId, ConfiguredBinding, TriggerEventOutcome, TriggerEventSummary,
-    TriggerHealth, TriggerStatus, WebhookDelivery,
-};
+pub use task::TaskStatus;
+pub use trigger::{BINDING_SEPARATOR, BindingId, ConfiguredBinding, WebhookDelivery};
 
 #[cfg(test)]
 mod tests;

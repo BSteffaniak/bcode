@@ -150,7 +150,7 @@ pub async fn admit<T: Txn + ?Sized>(
             "root task must be a new task of the run".into(),
         )));
     }
-    let mut records = vec![CommitRecord::Task(Box::new(root_task.clone()))];
+    let mut records = vec![CommitRecord::Task(root_task.clone())];
     if let Some(lease) = &run.lease {
         records.push(CommitRecord::LeaseAcquired {
             owner: lease.owner.clone(),

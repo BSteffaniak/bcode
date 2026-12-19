@@ -117,9 +117,7 @@ impl TaskKind for LoopKind {
         );
         let output = match child {
             None => {
-                match instantiate_body(runtime, &input.step.body, iteration_key.into(), &scope)
-                    .await?
-                {
+                match instantiate_body(runtime, &input.step.body, iteration_key, &scope).await? {
                     Some(spec) => {
                         return await_iteration(runtime, Some(spec), None, checkpoint).await;
                     }

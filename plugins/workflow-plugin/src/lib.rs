@@ -7,8 +7,8 @@
 //! * [`host`]: the engine's thread in the daemon, with its store in bcode's state directory,
 //!   run driving, lease heartbeats, trigger supervision and catalog discovery from the
 //!   standard roots;
-//! * the `bcode.workflow/v1` service, whose requests and responses are in
-//!   `bcode_workflow_plugin_models`;
+//! * the `workflow/v1` service, whose BPDL contract is generated into
+//!   `bcode_workflow_plugin_models::contract`, answered with its checked frames;
 //! * [`registration`]: the step kinds, script runtimes and trigger kinds the engine is built
 //!   with, collected from the enabled plugins through [`plugin_services`];
 //! * [`agent`]: the `agent` step, a child bcode session;
@@ -41,7 +41,7 @@ use bcode_plugin_sdk::prelude::*;
 use bcode_workflow::PluginServices;
 use bcode_workflow::models::Diagnostic;
 use bcode_workflow::plugin::ContributionOptions;
-use bcode_workflow_plugin_models::{WORKFLOW_SERVICE_INTERFACE_ID, error};
+use bcode_workflow_plugin_models::{contract, error};
 
 use crate::agent::sessions::{AgentSessions, ApplicationSessions, CandidateSessions, Release};
 use crate::config::WorkflowConfig;
@@ -247,7 +247,7 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
         if context.request.interface_id == bcode_plugin_sdk::composer::COMPOSER_INTERFACE_ID {
             return complete(self.host().as_deref(), &context);
         }
-        if context.request.interface_id != WORKFLOW_SERVICE_INTERFACE_ID {
+        if context.request.interface_id != contract::INTERFACE_ID.as_str() {
             return ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported workflow plugin service interface",
@@ -259,7 +259,7 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
                 "the workflow engine is not hosted in this process",
             );
         };
-        if context.request.operation == bcode_workflow_plugin_models::op::SESSION_GLANCE {
+        if context.request.operation == contract::OP_SESSION_GLANCE.as_str() {
             return session_glance(&host, &context.request);
         }
         match host.call(&context.request.operation, &context.request.payload) {
@@ -356,9 +356,10 @@ fn invoke_command(request: &ServiceRequest) -> ServiceResponse {
 
 /// Answer a glance at an agent step's session, read through this process's daemon clients.
 fn session_glance(host: &WorkflowHost, request: &ServiceRequest) -> ServiceResponse {
-    let Ok(request) = request.payload_json::<bcode_workflow_plugin_models::SessionGlanceRequest>()
-    else {
-        return ServiceResponse::error(error::INVALID_REQUEST, "invalid session glance request");
+    type Glance = bcode_workflow_plugin_models::contract::client::SessionGlanceEndpoint;
+    let request = match bcode_plugin_sdk::decode_endpoint_request::<Glance>(request) {
+        Ok(call) => call.request,
+        Err(refused) => return refused,
     };
     let clients = match daemon_clients() {
         Ok(clients) => clients,
@@ -368,11 +369,7 @@ fn session_glance(host: &WorkflowHost, request: &ServiceRequest) -> ServiceRespo
     for client in clients {
         let session = request.session.clone();
         match host.run_blocking(async move { glance::read(&client, &session).await }) {
-            Ok(Ok(glance)) => {
-                return ServiceResponse::json(&glance).unwrap_or_else(|failure| {
-                    ServiceResponse::error(error::FAILED, failure.to_string())
-                });
-            }
+            Ok(Ok(glance)) => return bcode_plugin_sdk::endpoint_response::<Glance>(&glance),
             Ok(Err(message)) => failures.push(message),
             Err(failure) => return ServiceResponse::error(failure.code, failure.message),
         }
@@ -418,6 +415,11 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
     .with_composer(completion::composer_registry)
+    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+        contract::INTERFACE_ID,
+        contract::SERVICE_CONTRACT,
+        bcode_workflow_plugin_models::bpdl::SERVICE_PACKAGES,
+    ))
 }
 
 bcode_plugin_sdk::define_plugin!(

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bcode_workflow::catalog::{DiscoveryRequest, discover};
 use bcode_workflow::models::{
-    ClusterKind, DiscoveryRoot, Readiness, RootKind, Submission, TaskOutcome, Timestamp,
+    ClusterKind, DiscoveryRoot, Readiness, RootKind, Submission, TaskOutcome,
 };
 use bcode_workflow::script::ScriptRuntimes;
 use bcode_workflow::script::conformance::{registry, test_limits};
@@ -45,7 +45,7 @@ async fn the_review_example_fans_out_and_reports() {
     let catalog = discover(
         &DiscoveryRequest {
             roots: vec![DiscoveryRoot {
-                path: scripts(),
+                path: scripts().to_string_lossy().into_owned(),
                 kind: RootKind::Repository,
                 tier: 0,
             }],
@@ -73,12 +73,12 @@ async fn the_review_example_fans_out_and_reports() {
         Arc::new(MemoryStorage::new()),
         EngineConfig::new("examples"),
     )
-    .clock(Arc::new(ManualClock::new(Timestamp(1_000))))
+    .clock(Arc::new(ManualClock::new(1_000)))
     .registry(kinds)
     .build();
     let run = engine
         .submit(Submission::new(
-            entry.definition.clone().expect("a definition"),
+            entry.workflow().expect("a definition"),
             json!({ "files": ["src/a.rs", "src/b.rs"] }),
         ))
         .await

@@ -4636,10 +4636,13 @@ dependencies = [
 name = "bcode_workflow_plugin_models"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_inbox_plugin_models",
  "bcode_session_models",
  "bcode_workflow_models",
  "bcode_workflow_ui_models",
+ "bmux_ipc",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
 ]
@@ -4682,6 +4685,7 @@ dependencies = [
  "async-trait",
  "bcode_client",
  "bcode_config_layers",
+ "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_tui_theme",
  "bcode_workflow_plugin_models",
@@ -4699,7 +4703,10 @@ dependencies = [
 name = "bcode_workflow_ui_models"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_workflow_models",
+ "bmux_ipc",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
 ]

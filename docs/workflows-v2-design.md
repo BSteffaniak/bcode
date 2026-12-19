@@ -669,7 +669,7 @@ CLI tree that is owned by the plugin.
   and bcode's exit key in that chat returns to the suspended surface with its state, so the
   selection is where it was.
 * The inspector's Session tab shows a glance at the agent step's session: its activity and
-  latest messages (`SessionGlance`, service operation `session.glance`, read from one bounded
+  latest messages (`SessionGlance`, service operation `session-glance`, read from one bounded
   backward history page and the session's activity), refreshed every two seconds while the tab
   shows it. bcode's session view cannot be embedded, because the component depends on no
   bcode crate; the glance is plain data any host can show. The `workflows.*` keymap
@@ -704,8 +704,8 @@ CLI tree that is owned by the plugin.
 | `packages/workflow` | The engine: commit line, lease, scheduler, storage, built-in step kinds, the `manual`/`cron`/`signal` triggers, TOML/YAML codecs, discovery |
 | `packages/workflow-ui` (+ `cli`, `standalone`) | The UI component, the shared CLI parser, and the `bcode-workflows` binary |
 | `packages/workflow-ui/models` | Host-neutral UI view types shared by the component and its hosts. A leaf crate. |
-| `packages/workflow-ui/client` | The `bcode.workflow/v1` service client the CLI and the standalone binary use |
-| `plugins/workflow-plugin` (+ `models`) | Product surface: commands, `/workflows`, CLI registration, agent tools, the `agent` step adapter; `models` holds the service's request and response types |
+| `packages/workflow-ui/client` | The `workflow/v1` service client the CLI and the standalone binary use |
+| `plugins/workflow-plugin` (+ `models`) | Product surface: commands, `/workflows`, CLI registration, agent tools, the `agent` step adapter; `models` holds the service's BPDL contract (`workflow/v1`) |
 | `plugins/workflow-js-plugin`, `plugins/workflow-lua-plugin` | Script runtimes |
 | Existing plugins | Contribute steps (`shell.exec`, `loop.judge`) and triggers (`git`/`fs`) |
 
@@ -736,10 +736,12 @@ the trigger kinds and the templates, with a diagnostic for everything skipped.
   activated by short-lived local hosts, so the engine starts on its own only in the process
   registered as the daemon of its state directory; elsewhere it starts only when a service call
   reaches it.
-* The service is `bcode.workflow/v1`, with its models in `plugins/workflow-plugin/models`. Plugin
-  services answer requests and cannot push, so live views are long polls with a cursor: `run.watch`
-  returns the commits after the caller's sequence number plus a fresh snapshot, and `runs.watch`
-  and `catalog.watch` return the list or catalog when its revision changes.
+* The service is `workflow/v1`, declared in `plugins/workflow-plugin/models/bpdl/workflow.bpdl`
+  over the BPDL `workflow-model` and `workflow-ui-model` records, so callers and the plugin
+  exchange checked frames. Plugin services answer requests and cannot push, so live views are
+  long polls with a cursor: `watch-run` returns the commits after the caller's sequence number
+  plus a fresh snapshot, and `watch-runs` and `watch-catalog` return the list or catalog when its
+  revision changes.
 * `packages/workflow-ui/client` implements `WorkflowUiHost` and `WorkflowCliHost` over the
   service, through `BcodeClient` or any other transport. `bcode workflows` runs on it, and so can
   `/workflows` and `bcode-workflows`.
@@ -806,12 +808,12 @@ the trigger kinds and the templates, with a diagnostic for everything skipped.
   `loop.judge` step through `workflow-step/v1`. Loop state travels between iterations as the
   judge's output (`previous`): feedback, the no-progress count and goal checkpoints. Swarm mode
   asks the working agent to use `workflow.spawn`. The commands `/loop`, `/goal` and `bcode goal`
-  stay as thin launchers over `run.start`, and link to the run in `/workflows` instead of owning
+  stay as thin launchers over `start-run`, and link to the run in `/workflows` instead of owning
   a UI. A goal whose planner needs the user parks on a `clarification` wait and plans again
   with the answer. Continuing a finished loop or goal starts a new run whose `continues`
   parameter names the earlier run and carries its state; the earlier run is never changed.
-* **Eval** gets a `workflow` executor that starts any catalog entry through `run.start` in an
-  isolated daemon and observes it through `run.watch` and `run.inspect`, capturing outcome,
+* **Eval** gets a `workflow` executor that starts any catalog entry through `start-run` in an
+  isolated daemon and observes it through `watch-run` and `inspect-run`, capturing outcome,
   timing and every step's output. The swarm suites are ported with loop and goal variants.
 * **Code review and git sync** become example packages: shell plus agent steps plus `call`, with a
   `git.commit` and a `cron` binding. Trigger bindings gained a `working_directory` mapping so

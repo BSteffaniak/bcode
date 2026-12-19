@@ -29,7 +29,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::Sender;
 
 /// Engine time at the start of every test.
-pub const START: Timestamp = Timestamp(1_700_000_000_000);
+pub const START: Timestamp = 1_700_000_000_000;
 
 /// A control action the UI asked the host for, with its exact target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,7 +172,7 @@ impl EngineHost {
         let sessions = self.sessions.lock().unwrap().clone();
         let blocked = self.blocked.lock().unwrap().clone();
         for task in &mut snapshot.tasks {
-            let key = task.record.step_key.as_ref().map(|key| key.as_str());
+            let key = task.record.step_key.as_deref();
             if let Some(session) = key.and_then(|key| sessions.get(key)) {
                 task.child_session = Some(session.clone());
             }
@@ -198,10 +198,10 @@ const WORKSPACE_ROOT: &str = "workflows";
 pub fn workspace_entry(definition: Workflow) -> CatalogEntry {
     CatalogEntry {
         name: definition.name.clone(),
-        path: Some(PathBuf::from(format!(
+        path: Some(format!(
             "{WORKSPACE_ROOT}/{}.workflow.toml",
             definition.name
-        ))),
+        )),
         format: None,
         language: None,
         tier: 0,
@@ -210,7 +210,7 @@ pub fn workspace_entry(definition: Workflow) -> CatalogEntry {
         hash: None,
         readiness: Readiness::Ready,
         diagnostics: Vec::new(),
-        definition: Some(definition),
+        definition: bcode_workflow_ui::models::definition_json(&definition),
         outline: None,
     }
 }
@@ -221,7 +221,7 @@ fn catalog_snapshot(entries: Vec<CatalogEntry>) -> CatalogSnapshot {
         ..Catalog::default()
     })
     .with_roots(vec![DiscoveryRoot {
-        path: PathBuf::from(WORKSPACE_ROOT),
+        path: WORKSPACE_ROOT.to_owned(),
         kind: RootKind::Workspace,
         tier: 0,
     }])
@@ -239,7 +239,7 @@ async fn submit(
         .unwrap()
         .iter()
         .find(|entry| entry.name == name)
-        .and_then(|entry| entry.definition.clone())
+        .and_then(|entry| entry.workflow())
         .ok_or_else(|| HostError::rejected(format!("no definition named {name}")))?;
     let submitted = engine
         .submit(Submission::new(definition, input))
@@ -321,7 +321,7 @@ impl WorkflowUiHost for EngineHost {
     }
 
     fn now(&self) -> Timestamp {
-        Timestamp(START.0 + 60_000)
+        START + 60_000
     }
 
     fn subscribe_catalog(&self) -> Result<Feed<CatalogSnapshot>, HostError> {

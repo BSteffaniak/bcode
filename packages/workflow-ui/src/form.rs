@@ -7,7 +7,6 @@
 
 use std::cell::RefCell;
 
-use bcode_workflow_models::Schema;
 use bmux_text_edit::TextEditBuffer;
 use bmux_tui_components::form::{Form, FormFieldItem, FormState};
 use bmux_tui_components::text_input::{TextInputPolicy, TextInputState};
@@ -178,9 +177,8 @@ impl FormModel {
     /// A form for a value matching `schema`: one field per property of an object schema
     /// (required properties marked, defaults prefilled), else a single JSON field.
     #[must_use]
-    pub fn from_schema(title: impl Into<String>, schema: Option<&Schema>) -> Self {
+    pub fn from_schema(title: impl Into<String>, schema: Option<&Value>) -> Self {
         let object = schema
-            .map(|schema| &schema.0)
             .filter(|schema| schema.get("type").and_then(Value::as_str) == Some("object"))
             .and_then(|schema| {
                 let properties = schema.get("properties")?.as_object()?;
@@ -188,7 +186,7 @@ impl FormModel {
             });
         let Some((schema, properties)) = object else {
             let text = schema
-                .and_then(|s| s.0.get("default"))
+                .and_then(|s| s.get("default"))
                 .map(ToString::to_string)
                 .unwrap_or_default();
             let field = Field::new("value", "Value", FieldKind::Json, &text);
@@ -314,8 +312,8 @@ mod tests {
 
     use super::*;
 
-    fn schema() -> Schema {
-        Schema(json!({
+    fn schema() -> Value {
+        json!({
             "type": "object",
             "required": ["branch"],
             "properties": {
@@ -323,7 +321,7 @@ mod tests {
                 "count": {"type": "integer", "default": 2},
                 "dry": {"type": "boolean"}
             }
-        }))
+        })
     }
 
     #[test]

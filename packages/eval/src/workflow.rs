@@ -15,14 +15,15 @@ use bcode_eval_models::{
     EvalArtifactRef, EvalCase, EvalDiagnostic, EvalDiagnosticSeverity, EvalMeasurementSet,
     EvalObservation, EvalSuite, EvalVariant, WORKFLOW_PROMPT_PLACEHOLDER, WorkflowEvalConfig,
 };
+use bcode_workflow_plugin_models::contract::client as endpoint;
 use bcode_workflow_plugin_models::ui::{AbortTarget, RunSnapshot};
+use bcode_workflow_plugin_models::workflow::contract::TypedServiceEndpoint;
 use bcode_workflow_plugin_models::workflow::{RunId, RunStatus, TaskOutcome, TaskState};
 use bcode_workflow_plugin_models::{
     AbortRequest, InspectRunRequest, MAX_WATCH_WAIT_MS, StartRunRequest, StartRunResponse,
-    WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID, WatchRunRequest, WatchRunResponse, op,
+    WORKFLOW_PLUGIN_ID, WatchRunRequest,
 };
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::{
@@ -139,17 +140,20 @@ struct Service {
 }
 
 impl Service {
-    async fn call<Q: Serialize + Sync, R: DeserializeOwned>(
+    /// Call `E` of `workflow/v1` with `request` through its checked frames.
+    async fn call<E: TypedServiceEndpoint>(
         &self,
-        operation: &str,
-        request: &Q,
-    ) -> Result<R, EvalError> {
-        let payload = serde_json::to_vec(request)?;
+        request: &E::Request,
+    ) -> Result<E::Response, EvalError> {
+        let operation_id = E::OPERATION;
+        let operation = operation_id.as_str();
+        let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(request)
+            .map_err(|error| EvalError::Client(format!("workflow {operation}: {error}")))?;
         let response = self
             .client
             .invoke_plugin_service(
                 WORKFLOW_PLUGIN_ID.to_owned(),
-                WORKFLOW_SERVICE_INTERFACE_ID.to_owned(),
+                E::INTERFACE_ID.as_str().to_owned(),
                 operation.to_owned(),
                 payload,
             )
@@ -161,7 +165,8 @@ impl Service {
                 error.message, error.code
             )));
         }
-        Ok(serde_json::from_slice(&response.payload)?)
+        bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response.payload)
+            .map_err(|error| EvalError::Client(format!("workflow {operation} response: {error}")))
     }
 }
 
@@ -198,8 +203,8 @@ fn steps(snapshot: &RunSnapshot) -> Vec<StepCapture> {
         .map(|detail| {
             let record = &detail.record;
             let outcome = record.terminal_outcome();
-            let started = record.started_at.map(|at| at.0);
-            let ended = record.ended_at.map(|at| at.0);
+            let started = record.started_at;
+            let ended = record.ended_at;
             StepCapture {
                 step_key: record.step_key.as_ref().map(|key| key.as_str().to_owned()),
                 task: bcode_workflow_plugin_models::workflow::task_label(record.id),
@@ -335,23 +340,24 @@ async fn follow(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let snapshot: RunSnapshot = service
-                .call(op::INSPECT, &InspectRunRequest { run: run.clone() })
+            let snapshot = service
+                .call::<endpoint::InspectRunEndpoint>(&endpoint::InspectRunRequest {
+                    request: InspectRunRequest { run: run.clone() },
+                })
                 .await?;
             return Ok((snapshot, true));
         }
         let wait = u64::try_from(remaining.as_millis())
             .unwrap_or(u64::MAX)
             .min(WATCH_WAIT_MS);
-        let response: WatchRunResponse = service
-            .call(
-                op::WATCH_RUN,
-                &WatchRunRequest {
+        let response = service
+            .call::<endpoint::WatchRunEndpoint>(&endpoint::WatchRunRequest {
+                request: WatchRunRequest {
                     run: run.clone(),
                     after_seq: after,
                     wait_ms: wait,
                 },
-            )
+            })
             .await?;
         after = Some(response.head_seq);
         if let Some(snapshot) = response.snapshot
@@ -399,7 +405,7 @@ async fn execute_async(
         definition: config.definition.clone(),
         input: with_prompt(&config.input, &prompt),
         params: with_prompt(&config.params, &prompt),
-        workspace: Some(workspace.canonicalize()?),
+        workspace: Some(workspace.canonicalize()?.to_string_lossy().into_owned()),
         session: None,
         idempotency_key: None,
         // Eval runs keep the evaluated permission behavior: nothing is pre-approved.
@@ -425,7 +431,11 @@ async fn execute_async(
             .ensure_daemon_available()
             .await
             .map_err(|error| EvalError::Client(error.to_string()))?;
-        let started: StartRunResponse = service.call(op::START, &request).await?;
+        let started = service
+            .call::<endpoint::StartRunEndpoint>(&endpoint::StartRunRequest {
+                request: request.clone(),
+            })
+            .await?;
         append_observation(
             rep_dir,
             &EvalObservation {
@@ -436,16 +446,15 @@ async fn execute_async(
         )?;
         let (snapshot, timed_out) = follow(&service, &started.run_id, start + allowance).await?;
         if timed_out {
-            let _: Value = service
-                .call(
-                    op::ABORT,
-                    &AbortRequest {
+            service
+                .call::<endpoint::AbortEndpoint>(&endpoint::AbortRequest {
+                    request: AbortRequest {
                         target: AbortTarget::Run {
                             run: started.run_id.clone(),
                         },
                         reason: Some("eval deadline exceeded".into()),
                     },
-                )
+                })
                 .await?;
         }
         Ok((started, snapshot, timed_out))

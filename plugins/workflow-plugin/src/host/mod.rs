@@ -137,7 +137,7 @@ impl std::fmt::Debug for HostOptions {
 #[must_use]
 pub fn process_owner() -> OwnerId {
     let instance = uuid::Uuid::new_v4().simple().to_string();
-    OwnerId::new(format!(
+    OwnerId::from(format!(
         "bcode-{}-{}-{}",
         bcode_ipc::daemon_namespace(),
         std::process::id(),
@@ -179,12 +179,16 @@ impl Hosted {
         let mut roots = self.roots(None);
         for workspace in &self.config.trigger_workspaces {
             roots.push(DiscoveryRoot {
-                path: workspace.join(".bcode").join("workflows"),
+                path: workspace
+                    .join(".bcode")
+                    .join("workflows")
+                    .to_string_lossy()
+                    .into_owned(),
                 kind: RootKind::WorkspaceBcode,
                 tier: 0,
             });
             roots.push(DiscoveryRoot {
-                path: workspace.join("workflows"),
+                path: workspace.join("workflows").to_string_lossy().into_owned(),
                 kind: RootKind::Workspace,
                 tier: 1,
             });
@@ -421,8 +425,9 @@ impl WorkflowHost {
         }
     }
 
-    /// Run service `operation` with a JSON `payload`, blocking the calling thread. Call it
-    /// from a thread that is not driving an async runtime.
+    /// Run service `operation` with its checked request frame `payload`, blocking the calling
+    /// thread, and answer its checked response frame. Call it from a thread that is not driving
+    /// an async runtime.
     ///
     /// # Errors
     ///
@@ -436,6 +441,24 @@ impl WorkflowHost {
         ));
         futures::executor::block_on(task)
             .map_err(|join| ServiceFailure::new(error::FAILED, join.to_string()))?
+    }
+
+    /// Call `E` with `request`, blocking the calling thread, through its checked frames. Call
+    /// it from a thread that is not driving an async runtime.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::call`], and `invalid_request` or `invalid_response` for a frame `E` does not
+    ///   describe.
+    pub fn call_endpoint<E: bcode_workflow::models::contract::TypedServiceEndpoint>(
+        &self,
+        request: &E::Request,
+    ) -> Result<E::Response, ServiceFailure> {
+        let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(request)
+            .map_err(|failure| ServiceFailure::new(error::INVALID_REQUEST, failure.to_string()))?;
+        let response = self.call(E::OPERATION.as_str(), &payload)?;
+        bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response)
+            .map_err(|failure| ServiceFailure::new("invalid_response", failure.to_string()))
     }
 
     /// Run `future` on the engine's runtime, blocking the calling thread until it finishes.
@@ -453,7 +476,7 @@ impl WorkflowHost {
             .map_err(|join| ServiceFailure::new(error::FAILED, join.to_string()))
     }
 
-    /// Run service `operation` with a JSON `payload`.
+    /// Run service `operation` with its checked request frame `payload`.
     ///
     /// # Errors
     ///

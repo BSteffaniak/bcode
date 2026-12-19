@@ -2,19 +2,7 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-
-/// How serious a diagnostic is. Ordered from most to least severe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Severity {
-    /// The definition cannot run.
-    Error,
-    /// The definition can run, but probably not as intended.
-    Warning,
-    /// Informational, such as a shadowed source.
-    Info,
-}
+use crate::{Diagnostic, Severity, SourceLocation};
 
 impl Severity {
     /// Stable lowercase name, as serialized.
@@ -26,15 +14,6 @@ impl Severity {
             Self::Info => "info",
         }
     }
-}
-
-/// A position in a source text. Lines and columns start at 1; columns count characters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct SourceLocation {
-    /// The line.
-    pub line: u32,
-    /// The column.
-    pub column: u32,
 }
 
 impl SourceLocation {
@@ -68,26 +47,6 @@ impl fmt::Display for SourceLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.line, self.column)
     }
-}
-
-/// One finding about a definition or source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Diagnostic {
-    /// How serious it is.
-    pub severity: Severity,
-    /// Stable machine-readable code, such as `unknown_need` or `invalid_schema`.
-    pub code: String,
-    /// Human-readable description.
-    pub message: String,
-    /// The step path the finding is about, such as `review/workers/inspect`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<String>,
-    /// The field the finding is about, such as `needs` or `policy.retry`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
-    /// Where in the source text it was found, when the parser reports positions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<SourceLocation>,
 }
 
 impl Diagnostic {
@@ -148,7 +107,7 @@ impl Diagnostic {
     #[must_use]
     pub fn place(&self) -> Option<String> {
         let parts: Vec<String> = [
-            self.location.map(|location| location.to_string()),
+            self.location.as_ref().map(ToString::to_string),
             self.step.as_ref().map(|step| format!("step {step}")),
             self.field.as_ref().map(|field| format!("field {field}")),
         ]

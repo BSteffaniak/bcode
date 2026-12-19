@@ -1,0 +1,340 @@
+/// The workflow service: the durable workflow engine the workflow plugin
+/// (`bcode.workflow`) hosts in the daemon, for the workflow UI, the command
+/// line, agents and other plugins.
+plugin bcode.workflow version 1;
+
+import model = bcode.workflow_contracts;
+import ui = bcode.workflow_ui;
+
+capability WORKFLOW = bcode.workflow.service;
+
+/// Discover, validate and save definitions; start, inspect, watch and control
+/// runs; read and feed trigger bindings.
+///
+/// Live views are long polls with a cursor: `watch-run` waits until a run has
+/// commits after `after_seq`, and `watch-runs` and `watch-catalog` wait until
+/// the run list or catalog revision differs from `after_revision`. A watch
+/// answers at its deadline with nothing new; the caller asks again with the
+/// same cursor. Waits are clamped to `MAX_WATCH_WAIT_MS`.
+///
+/// A failure is the call's service error with one of the codes in
+/// `bcode_workflow_plugin_models::error`. Every operation is a command: an
+/// interface cannot mix queries and commands, and starting or controlling a
+/// run changes state.
+@capability(WORKFLOW)
+@interface-version(1)
+interface workflow {
+    /// The definition catalog as seen from one workspace.
+    record catalog-request {
+        /// The workspace whose `.bcode/workflows` and `workflows` roots are
+        /// scanned; only the configured, user and plugin sources when absent.
+        /// Must be absolute.
+        @default workspace: string?,
+    }
+
+    /// The discovered catalog.
+    record catalog-response {
+        /// Changes whenever the snapshot does.
+        revision: string,
+        /// The catalog and the roots it was discovered from.
+        snapshot: ui.catalog-snapshot,
+    }
+
+    /// Wait for the catalog to change.
+    record watch-catalog-request {
+        /// As the catalog request's `workspace`.
+        @default workspace: string?,
+        /// The revision the caller has; answer at once when absent.
+        @default after_revision: string?,
+        /// How long to wait for a change, clamped to `MAX_WATCH_WAIT_MS`.
+        @default wait_ms: u64,
+    }
+
+    /// The catalog when it changed.
+    record watch-catalog-response {
+        /// The current revision.
+        revision: string,
+        /// The catalog, when its revision differs from the caller's.
+        snapshot: ui.catalog-snapshot?,
+    }
+
+    /// Check a definition file without registering it.
+    record validate-request {
+        /// The file, absolute.
+        path: string,
+    }
+
+    /// What validation found.
+    record validate-response {
+        /// Every finding; empty when the definition is valid.
+        @default diagnostics: list<model.diagnostic>,
+    }
+
+    /// Write a definition to disk.
+    record save-definition-request {
+        /// Where to write, absolute. When absent the file is
+        /// `<workspace>/.bcode/workflows/<name>.workflow.toml`.
+        path: string?,
+        /// The workspace a pathless save goes to.
+        workspace: string?,
+        /// The definition, in the canonical definition model
+        /// (`bcode_workflow_models::Workflow`).
+        workflow: json,
+    }
+
+    /// Where a definition was written.
+    record save-definition-response {
+        /// The file.
+        path: string,
+    }
+
+    /// Start a run of a catalog entry.
+    record start-run-request {
+        /// The catalog entry's name (`<package>/<export>` for a package
+        /// export).
+        definition: string,
+        /// The run input.
+        @default input: json,
+        /// The definition parameters.
+        @default params: json,
+        /// The workspace the catalog is resolved in and the run's steps work
+        /// in. Must be absolute.
+        workspace: string?,
+        /// The session to associate the run with. Agent steps start their
+        /// sessions as its children.
+        session: string?,
+        /// Resubmitting with the same key returns the existing run.
+        idempotency_key: string?,
+        /// Exact tool names the person launching the run pre-approved for its
+        /// agent steps' turns: those tools do not ask in this run's agent
+        /// sessions, where the agent policy would otherwise ask. Never set it
+        /// without the person choosing it; `preview-approvals` is what to show
+        /// them first. Child runs, retries and continuations do not inherit it.
+        @default pre_approved_tools: list<string>,
+        /// The launching client's model selection, as a secret-free recipe
+        /// (`bcode_session_models::SubmissionExecutionDescriptor`). The run's
+        /// agent steps act with it, resolving credentials again for every
+        /// turn; without it they use the daemon's configuration.
+        execution_recipe: json?,
+    }
+
+    /// The started run.
+    record start-run-response {
+        /// The run.
+        run_id: string,
+        /// Whether the idempotency key named a run that already existed.
+        @default existing: bool,
+    }
+
+    /// Read one run.
+    record inspect-run-request {
+        /// The run.
+        run: string,
+    }
+
+    /// Wait for a run's next commits.
+    record watch-run-request {
+        /// The run.
+        run: string,
+        /// The newest commit the caller has seen; answer at once with a
+        /// snapshot when absent.
+        after_seq: u64?,
+        /// How long to wait for a commit, clamped to `MAX_WATCH_WAIT_MS`.
+        @default wait_ms: u64,
+    }
+
+    /// A run's commits after the caller's cursor, and its state at the newest
+    /// of them.
+    record watch-run-response {
+        /// The run's newest commit; the next request's `after_seq`.
+        head_seq: u64,
+        /// Commits after the caller's cursor, oldest first, at most
+        /// `MAX_WATCH_COMMITS`. Empty for a request without a cursor.
+        @default commits: list<model.commit>,
+        /// Whether more commits followed those returned.
+        @default more_commits: bool,
+        /// The run at `head_seq`; absent when nothing was committed before the
+        /// deadline.
+        @boxed snapshot: ui.run-snapshot?,
+    }
+
+    /// List runs, newest first.
+    record list-runs-request {
+        /// Only runs with this status.
+        @default status: model.run-status?,
+        /// At most this many, capped at `MAX_RUN_LIST`.
+        @default limit: u32?,
+        /// Only runs older than this position: the previous page's `next`.
+        @default before: run-list-cursor?,
+    }
+
+    /// A position in the newest-first run list.
+    record run-list-cursor {
+        /// The admission time of the last run listed, in milliseconds since
+        /// the Unix epoch.
+        created_at: u64,
+        /// The last run listed.
+        run: string,
+    }
+
+    /// The run list.
+    record run-list-response {
+        /// Changes whenever the list does.
+        revision: string,
+        /// The runs, newest first.
+        list: ui.run-list,
+        /// Where the next page starts, when older runs may follow.
+        next: run-list-cursor?,
+    }
+
+    /// Wait for the run list to change.
+    record watch-runs-request {
+        /// Which runs.
+        @default query: list-runs-request,
+        /// The revision the caller has; answer at once when absent.
+        @default after_revision: string?,
+        /// How long to wait for a change, clamped to `MAX_WATCH_WAIT_MS`.
+        @default wait_ms: u64,
+    }
+
+    /// The run list when it changed.
+    record watch-runs-response {
+        /// The current revision.
+        revision: string,
+        /// The runs, when the revision differs from the caller's.
+        list: ui.run-list?,
+    }
+
+    /// Request an abort. Needs no lease.
+    record abort-request {
+        /// A run or one task.
+        target: ui.abort-target,
+        /// Why.
+        reason: string?,
+    }
+
+    /// Deliver a signal to a task, or to the live task of a step. Needs no
+    /// lease.
+    record signal-request {
+        /// Where.
+        target: ui.signal-target,
+        /// The value.
+        @default value: json,
+    }
+
+    /// What a signal delivery did.
+    record signal-response {
+        /// The outcome.
+        delivery: model.signal-delivery,
+    }
+
+    /// Retry a run or a failed task. Either way a new run of the same pinned
+    /// definition starts with the original run's input and session; the
+    /// original run is left as it ended.
+    record retry-request {
+        /// What failed.
+        target: ui.retry-target,
+    }
+
+    /// The run that carries a retry.
+    record retry-response {
+        /// The new run.
+        run_id: string,
+    }
+
+    /// Remove a run's session association. Needs no lease and changes nothing
+    /// else.
+    record detach-request {
+        /// The run.
+        run: string,
+    }
+
+    /// Glance at an agent step's child session: its activity and latest
+    /// messages.
+    record session-glance-request {
+        /// The session.
+        session: string,
+    }
+
+    /// Edit steps of a run that have not started. Needs the run's lease, so
+    /// only the daemon driving the run accepts it; others answer `not_owner`.
+    record edit-plan-request {
+        /// The run.
+        run: string,
+        /// The edit.
+        edit: model.plan-edit,
+    }
+
+    /// Trigger binding statuses.
+    record trigger-status-response {
+        /// One per registered binding, by identity.
+        @default bindings: list<model.trigger-status>,
+    }
+
+    /// Emit a named external event, as `bcode workflows signal <name>` does.
+    record emit-trigger-event-request {
+        /// A signal name, reaching every `signal` binding with that name, or
+        /// one binding's identity (`<workflow>#<binding>`).
+        target: string,
+        /// The event's identity; emitting it again returns the run it started.
+        /// The service generates one when absent.
+        event_id: string?,
+        /// The event payload.
+        @default payload: json,
+    }
+
+    /// What an emitted event did on one binding.
+    record emitted-trigger-event {
+        /// The binding's identity, `<workflow>#<binding>`.
+        binding: string,
+        /// What happened.
+        outcome: model.trigger-event-outcome,
+    }
+
+    /// What an emitted event did.
+    record emit-trigger-event-response {
+        /// The event's identity.
+        event_id: string,
+        /// One entry per binding reached.
+        @default emitted: list<emitted-trigger-event>,
+    }
+
+    /// The discovered catalog.
+    command catalog(request: catalog-request) -> catalog-response;
+    /// Wait for the catalog to change.
+    command watch-catalog(request: watch-catalog-request) -> watch-catalog-response;
+    /// Check a definition file without registering it.
+    command validate(request: validate-request) -> validate-response;
+    /// Write a definition to disk in the format its path names (TOML by
+    /// default).
+    command save-definition(request: save-definition-request) -> save-definition-response;
+    /// Start a run of a catalog entry.
+    command start-run(request: start-run-request) -> start-run-response;
+    /// What the agents of the run a start would launch will likely ask about.
+    /// Read-only; grants nothing.
+    command preview-approvals(request: ui.preview-approvals-request) -> ui.approval-preview;
+    /// Read one run.
+    command inspect-run(request: inspect-run-request) -> ui.run-snapshot;
+    /// Wait for a run's next commits.
+    command watch-run(request: watch-run-request) -> watch-run-response;
+    /// List runs, newest first.
+    command list-runs(request: list-runs-request) -> run-list-response;
+    /// Wait for the run list to change.
+    command watch-runs(request: watch-runs-request) -> watch-runs-response;
+    /// Request an abort.
+    command abort(request: abort-request) -> unit;
+    /// Deliver a signal.
+    command signal(request: signal-request) -> signal-response;
+    /// Retry a run or a failed task in a new run.
+    command retry(request: retry-request) -> retry-response;
+    /// Remove a run's session association.
+    command detach(request: detach-request) -> unit;
+    /// Glance at an agent step's child session.
+    command session-glance(request: session-glance-request) -> ui.session-glance;
+    /// Edit steps of a run that have not started.
+    command edit-plan(request: edit-plan-request) -> unit;
+    /// Every trigger binding's status on the answering daemon.
+    command trigger-status() -> trigger-status-response;
+    /// Emit a named external event to `signal` bindings.
+    command emit-trigger-event(request: emit-trigger-event-request) -> emit-trigger-event-response;
+}

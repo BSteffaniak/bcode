@@ -27,7 +27,7 @@ const MAX_PLAN_RACES: usize = 8;
 /// The address of a block task's plan document.
 #[must_use]
 pub fn plan_document_id(task: TaskId) -> DocumentId {
-    DocumentId::new(format!("plan/{}", task.0))
+    DocumentId::from(format!("plan/{task}"))
 }
 
 /// The plan a block starts with, from its inline steps or its pinned definition.

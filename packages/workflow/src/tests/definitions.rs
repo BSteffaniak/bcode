@@ -176,11 +176,9 @@ async fn plan_edits_are_validated(backend: Backend) {
             &run,
             PlanEdit {
                 target: None,
-                ops: vec![PlanOp::AddStep {
-                    step: Box::new(
-                        plugin("extra", "echo", Value::Null).with_input("steps.after.output"),
-                    ),
-                }],
+                ops: vec![PlanOp::add_step(
+                    &plugin("extra", "echo", Value::Null).with_input("steps.after.output"),
+                )],
             },
         )
         .await
@@ -191,13 +189,11 @@ async fn plan_edits_are_validated(backend: Backend) {
             &run,
             PlanEdit {
                 target: None,
-                ops: vec![PlanOp::AddStep {
-                    step: Box::new(
-                        plugin("extra", "echo", Value::Null)
-                            .with_needs(["after"])
-                            .with_input("steps.after.output"),
-                    ),
-                }],
+                ops: vec![PlanOp::add_step(
+                    &plugin("extra", "echo", Value::Null)
+                        .with_needs(["after"])
+                        .with_input("steps.after.output"),
+                )],
             },
         )
         .await

@@ -239,12 +239,12 @@ impl WorkflowUi {
                             self.author.graph.unpin(&key, now);
                             self.author
                                 .graph
-                                .pin(StepKey::new(new_key.clone()), x, y, now);
+                                .pin(StepKey::from(new_key.clone()), x, y, now);
                         }
                         self.refresh_author(now);
                         self.author
                             .graph
-                            .select(Some(Selection::Node(StepKey::new(new_key))));
+                            .select(Some(Selection::Node(StepKey::from(new_key))));
                         self.plane_selection_changed();
                     }
                     Err(error) => {
@@ -483,10 +483,9 @@ impl WorkflowUi {
         let text = match self.area {
             Area::Discover => self.catalog.selected().map(|e| e.name.clone()),
             Area::Runs => self.runs.open.as_ref().map(|open| {
-                open.graph.selection().map_or_else(
-                    || open.run_id.to_string(),
-                    |selection| selection.key().to_string(),
-                )
+                open.graph
+                    .selection()
+                    .map_or_else(|| open.run_id.clone(), |selection| selection.key().clone())
             }),
             Area::Author => self.author.selected_step(),
         };
@@ -522,11 +521,11 @@ impl WorkflowUi {
         let Some(entry) = self.catalog.selected() else {
             return;
         };
-        let Some(definition) = entry.definition.clone() else {
+        let Some(definition) = entry.workflow() else {
             self.say(format!("{} has no editable definition", entry.name), true);
             return;
         };
-        let path = entry.path.clone();
+        let path = entry.path.clone().map(std::path::PathBuf::from);
         self.author.workflow = Some(definition);
         self.author.path = path;
         self.author.dirty = false;
@@ -555,7 +554,7 @@ impl WorkflowUi {
         self.refresh_author(now);
         self.author
             .graph
-            .select(Some(Selection::Node(StepKey::new(key))));
+            .select(Some(Selection::Node(StepKey::from(key))));
         self.plane_selection_changed();
     }
 
@@ -566,7 +565,7 @@ impl WorkflowUi {
         match model::remove_step(workflow, key) {
             Ok(_) => {
                 self.author.dirty = true;
-                self.author.graph.unpin(&StepKey::new(key), now);
+                self.author.graph.unpin(&StepKey::from(key), now);
                 self.author.graph.select(None);
                 self.refresh_author(now);
             }
@@ -609,7 +608,7 @@ impl WorkflowUi {
             })
             .collect();
         self.modal = Some(Modal::EditStep {
-            key: StepKey::new(key),
+            key: StepKey::from(key),
             form: FormModel::new(format!("Edit {key}"), fields, Shape::Object),
         });
         self.focus = Pane::Inspector;
@@ -627,13 +626,7 @@ impl WorkflowUi {
     }
 
     /// The gate a run key acts on: the selected step's first, else the run's first.
-    fn gate_target(
-        &self,
-    ) -> Option<(
-        SignalTarget,
-        GateKind,
-        Option<bcode_workflow_models::Schema>,
-    )> {
+    fn gate_target(&self) -> Option<(SignalTarget, GateKind, Option<serde_json::Value>)> {
         let open = self.runs.open.as_ref()?;
         let snapshot = open.live.snapshot()?;
         let gate = match open.graph.selection() {

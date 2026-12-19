@@ -33,20 +33,35 @@ mod targets;
 
 pub use bcode_workflow_models as workflow;
 
+/// The workflow UI data generated from `bpdl/workflow-ui.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/workflow_ui.rs"));
+}
+
+/// The data the UI and its hosts exchange, generated from the `workflow-ui-model` interface;
+/// this crate adds their constructors and accessors.
+pub use bpdl::workflow_ui_model::{
+    AbortTarget, AgentApprovals, ApprovalLikelihood, ApprovalPreview, ApprovalTool, AttemptFailure,
+    CatalogSnapshot, Gate, GateKind, PersonWait, PreviewApprovalsRequest, RetryTarget, RunList,
+    RunSnapshot, RunSummary, SessionActivity, SessionGlance, SessionMessage, SessionRole,
+    SignalTarget, TaskDetail, TaskTarget,
+};
+
 pub use attention::{
-    BlockedChange, BlockedSteps, PersonRequest, PersonRequestKind, PersonWait, blocked_lines,
-    unblocked_line,
+    BlockedChange, BlockedSteps, PersonRequest, PersonRequestKind, blocked_lines, unblocked_line,
 };
-pub use catalog::CatalogSnapshot;
 pub use feed::FeedState;
-pub use runs::{
-    AttemptFailure, Gate, GateKind, RunList, RunSnapshot, RunSummary, TaskDetail, approval_value,
-};
-pub use session::{
-    MAX_GLANCE_MESSAGES, MAX_GLANCE_TEXT, SessionActivity, SessionGlance, SessionMessage,
-    SessionRole, glance_text,
-};
-pub use targets::{AbortTarget, RetryTarget, SignalTarget, StartRun, TaskTarget};
+pub use runs::approval_value;
+pub use session::{MAX_GLANCE_MESSAGES, MAX_GLANCE_TEXT, glance_text};
+pub use targets::StartRun;
 
 #[cfg(test)]
 mod tests;

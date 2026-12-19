@@ -46,6 +46,16 @@ pub const IMPORTABLE: &[(&str, &str, &str)] = &[
         "packages/tool/bpdl/tool.bpdl",
         "::bcode_tool::bpdl",
     ),
+    (
+        "bcode.workflow_contracts",
+        "packages/workflow/models/bpdl/workflow-contracts.bpdl",
+        "::bcode_workflow_models::bpdl",
+    ),
+    (
+        "bcode.workflow_ui",
+        "packages/workflow-ui/models/bpdl/workflow-ui.bpdl",
+        "::bcode_workflow_ui_models::bpdl",
+    ),
 ];
 
 /// Generate the contract at `schema_path` (relative to the calling crate) into

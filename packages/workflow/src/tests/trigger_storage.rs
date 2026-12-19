@@ -1,6 +1,6 @@
 //! Storage conformance for trigger cursors and binding leases.
 
-use bcode_workflow_models::{IdempotencyKey, OwnerId, RunId, Timestamp, TriggerCursor};
+use bcode_workflow_models::{IdempotencyKey, OwnerId, RunId, TriggerCursor};
 use serde_json::json;
 
 use super::conformance::{definition, lease, run_record, task};
@@ -51,8 +51,8 @@ async fn stored_cursor(storage: &dyn Storage) -> Option<TriggerCursor> {
 async fn binding_leases_follow_run_lease_rules(backend: Backend) {
     let store = Store::new(backend).await;
     let storage = &*store.storage;
-    let a = OwnerId::new("a");
-    let b = OwnerId::new("b");
+    let a = OwnerId::from("a");
+    let b = OwnerId::from("b");
     let held = storage
         .acquire_trigger_lease(BINDING, &a, START, 1_000)
         .await
@@ -60,43 +60,43 @@ async fn binding_leases_follow_run_lease_rules(backend: Backend) {
     assert_eq!(held, LeaseOutcome::Held(lease("a", 1)));
     assert!(matches!(
         storage
-            .acquire_trigger_lease(BINDING, &b, START.plus_millis(500), 1_000)
+            .acquire_trigger_lease(BINDING, &b, START + 500, 1_000)
             .await
             .expect("busy"),
         LeaseOutcome::Refused(Refusal::LeaseBusy { .. })
     ));
     storage
-        .renew_trigger_lease(BINDING, &lease("a", 1), START.plus_millis(900))
+        .renew_trigger_lease(BINDING, &lease("a", 1), START + 900)
         .await
         .expect("renew");
     assert!(matches!(
         storage
-            .acquire_trigger_lease(BINDING, &b, START.plus_millis(1_500), 1_000)
+            .acquire_trigger_lease(BINDING, &b, START + 1_500, 1_000)
             .await
             .expect("still held after renewal"),
         LeaseOutcome::Refused(Refusal::LeaseBusy { .. })
     ));
     assert_eq!(
         storage
-            .acquire_trigger_lease(BINDING, &b, START.plus_millis(1_901), 1_000)
+            .acquire_trigger_lease(BINDING, &b, START + 1_901, 1_000)
             .await
             .expect("expired"),
         LeaseOutcome::Held(lease("b", 2))
     );
     assert!(matches!(
         storage
-            .renew_trigger_lease(BINDING, &lease("a", 1), START.plus_millis(2_000))
+            .renew_trigger_lease(BINDING, &lease("a", 1), START + 2_000)
             .await
             .expect("stale renew"),
         LeaseOutcome::Refused(Refusal::StaleLease { .. })
     ));
     storage
-        .release_trigger_lease(BINDING, &lease("b", 2), START.plus_millis(2_000))
+        .release_trigger_lease(BINDING, &lease("b", 2), START + 2_000)
         .await
         .expect("release");
     assert_eq!(
         storage
-            .acquire_trigger_lease(BINDING, &a, START.plus_millis(2_001), 1_000)
+            .acquire_trigger_lease(BINDING, &a, START + 2_001, 1_000)
             .await
             .expect("released"),
         LeaseOutcome::Held(lease("a", 3))
@@ -113,7 +113,7 @@ async fn admission_and_cursor_move_together(backend: Backend) {
     let store = Store::new(backend).await;
     let storage = &*store.storage;
     storage
-        .acquire_trigger_lease(BINDING, &OwnerId::new("a"), START, 1_000)
+        .acquire_trigger_lease(BINDING, &OwnerId::from("a"), START, 1_000)
         .await
         .expect("acquire");
     let owned = |cursor| TriggerAdvance {
@@ -133,7 +133,7 @@ async fn admission_and_cursor_move_together(backend: Backend) {
     ));
     assert!(
         storage
-            .run(&RunId::new("r2"))
+            .run(&RunId::from("r2"))
             .await
             .expect("read")
             .is_none()
@@ -142,14 +142,14 @@ async fn admission_and_cursor_move_together(backend: Backend) {
 
     // Re-admitting an admitted event returns its run and still advances the cursor.
     match admit_with(storage, "r3", "trigger/nightly#cron/1", owned(cursor(1, 2))).await {
-        AdmitOutcome::Existing(run) => assert_eq!(run.id, RunId::new("r1")),
+        AdmitOutcome::Existing(run) => assert_eq!(run.id, RunId::from("r1")),
         other => panic!("expected the existing run: {other:?}"),
     }
     assert_eq!(stored_cursor(storage).await, Some(cursor(1, 2)));
 
     // A writer whose binding lease was taken over is fenced off.
     storage
-        .acquire_trigger_lease(BINDING, &OwnerId::new("b"), START.plus_millis(5_000), 1_000)
+        .acquire_trigger_lease(BINDING, &OwnerId::from("b"), START + 5_000, 1_000)
         .await
         .expect("takeover");
     assert!(matches!(
@@ -158,7 +158,7 @@ async fn admission_and_cursor_move_together(backend: Backend) {
     ));
     assert!(
         storage
-            .run(&RunId::new("r4"))
+            .run(&RunId::from("r4"))
             .await
             .expect("read")
             .is_none()
@@ -183,10 +183,7 @@ async fn admission_and_cursor_move_together(backend: Backend) {
         AdvanceOutcome::Advanced
     );
     let stored = stored_cursor(storage).await.expect("cursor");
-    assert_eq!(
-        (stored.revision, stored.updated_at),
-        (3, Timestamp(START.0))
-    );
+    assert_eq!((stored.revision, stored.updated_at), (3, START));
 }
 
 both_backends!(
@@ -256,7 +253,7 @@ async fn sqlite_upgrades_version_one_stores_in_place() {
     );
     assert_eq!(
         upgraded
-            .acquire_trigger_lease(BINDING, &OwnerId::new("a"), START, 1_000)
+            .acquire_trigger_lease(BINDING, &OwnerId::from("a"), START, 1_000)
             .await
             .expect("lease table exists"),
         LeaseOutcome::Held(lease("a", 1))

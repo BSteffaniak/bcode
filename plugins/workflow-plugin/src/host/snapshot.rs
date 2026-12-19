@@ -1,6 +1,6 @@
 //! Run snapshots and run list entries, projected from the engine's records.
 
-use bcode_workflow::models::{RunRecord, Schema, TaskOutcome, TaskRecord, TaskState};
+use bcode_workflow::models::{RunRecord, TaskOutcome, TaskRecord, TaskState};
 use bcode_workflow::steps::{AGENT_KIND, WAIT_KIND};
 use bcode_workflow::{Engine, EngineError, RunInspection};
 use bcode_workflow_ui_models::{Gate, GateKind, RunSnapshot, RunSummary, TaskDetail};
@@ -56,7 +56,7 @@ fn gates(tasks: &[TaskRecord]) -> Vec<Gate> {
                 step_key: task.step_key.clone(),
                 key: key.clone(),
                 kind,
-                schema: schema.clone().map(Schema),
+                schema: schema.clone(),
                 prompt: prompt.clone(),
             });
         }
@@ -118,7 +118,10 @@ pub fn summary(run: &RunRecord, tasks: &[TaskRecord]) -> RunSummary {
         blocked_on_person: u32::try_from(blocked).unwrap_or(u32::MAX),
         session: run.session.clone(),
         parent: run.parent.as_ref().map(|parent| parent.run_id.clone()),
-        working_directory: run.working_directory.clone(),
+        working_directory: run
+            .working_directory
+            .as_deref()
+            .map(|path| path.to_string_lossy().into_owned()),
         pre_approved_tools: run.pre_approved_tools.clone(),
     }
 }
@@ -176,7 +179,9 @@ pub async fn snapshot(
         tasks,
         gates,
         outputs,
-        definition,
+        definition: definition
+            .as_ref()
+            .and_then(bcode_workflow::models::definition_json),
         input,
         output,
         error,

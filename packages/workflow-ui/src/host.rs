@@ -135,12 +135,11 @@ pub trait WorkflowUiHost: Send + Sync {
 
     /// Now, in the engine's milliseconds since the epoch, for run ages.
     fn now(&self) -> Timestamp {
-        let millis = std::time::SystemTime::now()
+        std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
                 u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            });
-        Timestamp(millis)
+            })
     }
 
     /// Follow the definition catalog.

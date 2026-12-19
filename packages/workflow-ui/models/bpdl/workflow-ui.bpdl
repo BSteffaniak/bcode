@@ -1,0 +1,281 @@
+/// What the workflow UI and its hosts exchange: the catalog feed, the run list,
+/// one run's live view, the exact targets of control actions, a glance at an
+/// agent step's session, and the approvals a run's agents will likely ask for.
+plugin bcode.workflow_ui version 1;
+
+import model = bcode.workflow_contracts;
+
+/// The workflow UI's data, built on the engine's `workflow-model`. Identities
+/// travel as their plain values (strings, and `u64` task identities and
+/// millisecond times); a definition is the canonical model's JSON.
+interface workflow-ui-model {
+    /// What an agent step's session waits on a person for.
+    enum person-wait {
+        /// A tool call waits for a permission decision.
+        permission,
+        /// The agent asked a question or waits for a form to be filled in.
+        input,
+    }
+
+    /// What a run's agents will likely ask about.
+    record approval-preview {
+        /// The distinct agents, in step order.
+        @default agents: list<agent-approvals>,
+        /// Whether scripts start agents the definition does not name statically.
+        @default dynamic_agents: bool,
+        /// Why the preview may be incomplete (no policy owner answered, a `call` step runs another
+        /// workflow, ...).
+        @default notes: list<string>,
+    }
+
+    /// One distinct agent the run's agent steps use.
+    record agent-approvals {
+        /// The steps using it (their keys); empty for agents only scripts start.
+        steps: list<string>,
+        /// The agent profile the steps name; the default agent when absent.
+        profile: string?,
+        /// The steps' tool allowlist; every tool the agent enables when absent.
+        tool_allowlist: list<string>?,
+        /// The tools that will likely ask, in tool-name order.
+        tools: list<approval-tool>,
+    }
+
+    /// One tool that will likely ask.
+    record approval-tool {
+        /// Exact tool name: what `--pre-approve` takes.
+        tool: string,
+        /// How likely it asks.
+        likelihood: approval-likelihood,
+        /// Why, in a short phrase from the policy owner.
+        reason: string,
+    }
+
+    /// How likely a tool is to ask, from its rules alone.
+    enum approval-likelihood {
+        /// Its fallback rule asks: most calls ask.
+        asks,
+        /// A rule for particular commands, paths or URLs asks.
+        may_ask,
+    }
+
+    /// Read what `definition`'s agents will likely ask about.
+    record preview-approvals-request {
+        /// The catalog entry's name, as for a start.
+        definition: string,
+        /// The workspace the catalog is resolved in. Must be absolute.
+        workspace: string?,
+    }
+
+    /// What an agent step's session is doing and its latest messages, oldest first.
+    record session-glance {
+        /// The session.
+        @default session: string,
+        /// What it is doing now.
+        @default activity: session-activity,
+        /// Its latest messages, at most [`MAX_GLANCE_MESSAGES`], oldest first.
+        @default messages: list<session-message>,
+    }
+
+    /// What a session is doing now.
+    enum session-activity {
+        /// No turn is running.
+        @default idle,
+        /// A turn waits to run.
+        queued,
+        /// A turn is running.
+        running,
+        /// A turn waits for a permission decision.
+        waiting_for_permission,
+        /// A turn waits for the user's input.
+        waiting_for_input,
+    }
+
+    /// One message of a glance.
+    record session-message {
+        /// Who it is from.
+        role: session-role,
+        /// Its text, at most [`MAX_GLANCE_TEXT`] characters.
+        text: string,
+        /// The agent is still writing it.
+        @default streaming: bool,
+    }
+
+    /// Who a message is from.
+    enum session-role {
+        /// The prompt or a user message.
+        user,
+        /// The agent's text.
+        assistant,
+        /// A tool the agent called; the text names it.
+        tool,
+    }
+
+    /// What to retry. The host decides how (a new run with the same input, for example).
+    @tag("type")
+    variant retry-target {
+        /// A whole run.
+        run {
+            /// The run.
+            run: string,
+        },
+        /// One failed task.
+        task {
+            /// The run.
+            run: string,
+            /// The task.
+            task: u64,
+        },
+    }
+
+    /// Where a signal goes.
+    record signal-target {
+        /// The run.
+        run: string,
+        /// The receiving task.
+        task: task-target,
+        /// The signal.
+        key: model.signal-key,
+    }
+
+    /// A task named by its id or by the step it executes.
+    @tag("by")
+    @content("value")
+    variant task-target {
+        /// The task with this id.
+        task(u64),
+        /// The live task executing this step.
+        step(string),
+    }
+
+    /// What to abort.
+    @tag("type")
+    variant abort-target {
+        /// A whole run.
+        run {
+            /// The run.
+            run: string,
+        },
+        /// One task and what it owns.
+        task {
+            /// The run.
+            run: string,
+            /// The task.
+            task: u64,
+        },
+    }
+
+    /// The whole catalog at one moment, with the roots it was discovered from.
+    record catalog-snapshot {
+        /// The discovered catalog: entries in precedence order, packages and findings.
+        @default catalog: model.catalog,
+        /// The roots scanned, in tier order. They name a file entry's source by its tier.
+        @default roots: list<model.discovery-root>,
+    }
+
+    /// The run list at one moment, newest first.
+    record run-list {
+        /// Runs in display order.
+        @default runs: list<run-summary>,
+    }
+
+    /// One run in the run list.
+    record run-summary {
+        /// The run.
+        run_id: string,
+        /// The definition it runs.
+        definition: model.definition-ref,
+        /// Its status.
+        status: model.run-status,
+        /// When it was admitted.
+        created_at: u64,
+        /// When it ended.
+        ended_at: u64?,
+        /// Gates waiting for a signal.
+        @default open_gates: u32,
+        /// Tasks that failed or faulted.
+        @default failed_tasks: u32,
+        /// Agent steps blocked on a person: their session waits for a permission decision or an
+        /// answer ([`TaskDetail::waiting_on`]). Absent from older services, which read as 0.
+        @default blocked_on_person: u32,
+        /// The session that started it.
+        session: string?,
+        /// The run that called it.
+        parent: string?,
+        /// The directory its steps work in, when the submitter named one.
+        working_directory: string?,
+        /// Exact tools the person who launched it pre-approved for its agent steps' turns. Absent
+        /// from older services and runs without any.
+        @default pre_approved_tools: list<string>,
+    }
+
+    /// One run as the run view shows it, at one commit.
+    record run-snapshot {
+        /// The run's list entry.
+        summary: run-summary,
+        /// The run graph, keyed by step.
+        graph: model.run-graph,
+        /// The ownership tree.
+        tree: model.task-tree,
+        /// Every task, in creation order.
+        @default tasks: list<task-detail>,
+        /// Gates waiting for a signal.
+        @default gates: list<gate>,
+        /// Output records the run produced, for lineage.
+        @default outputs: list<model.output-record>,
+        /// The pinned definition.
+        definition: json?,
+        /// The run input.
+        @default input: json,
+        /// The run output, once it completed.
+        output: json?,
+        /// Why it failed, once it failed.
+        error: model.task-error?,
+    }
+
+    /// One task with what the inspector shows beyond its record.
+    record task-detail {
+        /// The durable record.
+        record: model.task-record,
+        /// Earlier attempts that failed, oldest first.
+        @default failures: list<attempt-failure>,
+        /// The child session an agent step runs in.
+        child_session: string?,
+        /// What the agent step's session waited on a person for when the step last looked, while
+        /// the task is live. An observation for display; it never affects the task's status.
+        waiting_on: person-wait?,
+    }
+
+    /// A failed attempt of a task.
+    record attempt-failure {
+        /// The attempt that failed (0 for the first).
+        attempt: u32,
+        /// Why.
+        error: model.task-error,
+        /// When.
+        at: u64,
+    }
+
+    /// A task waiting for a signal.
+    record gate {
+        /// The waiting task.
+        task: u64,
+        /// Its step.
+        step_key: string?,
+        /// The signal it waits for.
+        key: model.signal-key,
+        /// What it asks for.
+        kind: gate-kind,
+        /// Schema of the value, for [`GateKind::Input`].
+        schema: json?,
+        /// What to show the person answering.
+        prompt: string?,
+    }
+
+    /// What a gate asks for.
+    enum gate-kind {
+        /// A yes or no answer ([`approval_value`]).
+        approval,
+        /// A value matching the gate's schema.
+        input,
+    }
+}

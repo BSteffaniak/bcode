@@ -5,20 +5,8 @@
 //! [`Diagnostic`](crate::workflow::Diagnostic)); this module only adds the discovery roots the
 //! UI names sources by.
 
-use serde::{Deserialize, Serialize};
-
+use crate::CatalogSnapshot;
 use crate::workflow::{Catalog, CatalogEntry, DiscoveryRoot};
-
-/// The whole catalog at one moment, with the roots it was discovered from.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct CatalogSnapshot {
-    /// The discovered catalog: entries in precedence order, packages and findings.
-    #[serde(flatten)]
-    pub catalog: Catalog,
-    /// The roots scanned, in tier order. They name a file entry's source by its tier.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub roots: Vec<DiscoveryRoot>,
-}
 
 impl CatalogSnapshot {
     /// A snapshot of `catalog` without root information.

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bcode_workflow_models::{
     DiscoveryRoot, Format, Readiness, RootKind, Schema, Submission, SubmissionTarget, Template,
-    TemplateSource, Timestamp, Workflow,
+    TemplateSource, Workflow,
 };
 use serde_json::{Value, json};
 
@@ -24,7 +24,7 @@ fn sleep_workflow(name: &str) -> String {
 
 fn root(path: &Path, tier: u32) -> DiscoveryRoot {
     DiscoveryRoot {
-        path: path.to_path_buf(),
+        path: path.to_string_lossy().into_owned(),
         kind: RootKind::Repository,
         tier,
     }
@@ -44,7 +44,7 @@ fn standard_roots_follow_precedence() {
     );
     let listed: Vec<(String, u32)> = roots
         .iter()
-        .map(|root| (root.path.display().to_string(), root.tier))
+        .map(|root| (root.path.clone(), root.tier))
         .collect();
     assert_eq!(
         listed,
@@ -117,7 +117,7 @@ fn discovers_files_by_precedence_with_diagnostics() {
         catalog
             .runnable("shared")
             .and_then(|entry| entry.path.as_deref()),
-        Some(high.join("shared.workflow.toml").as_path())
+        Some(high.join("shared.workflow.toml").to_string_lossy().as_ref())
     );
     assert_eq!(readiness(&catalog, "only-low"), [Readiness::Ready]);
     assert_eq!(
@@ -191,16 +191,13 @@ fn packages_export_members_with_a_lock() {
         catalog.entries
     );
     let package = catalog.package("git").expect("package");
-    assert_eq!(package.lock.members.len(), 3);
+    assert_eq!(package.lock.len(), 3);
     let sync = catalog.runnable("git/sync").expect("sync");
     assert_eq!(
         sync.package.as_ref().map(|export| export.export.as_str()),
         Some("sync")
     );
-    assert_eq!(
-        sync.hash.as_ref(),
-        package.lock.members.get("sync.workflow.toml")
-    );
+    assert_eq!(sync.hash.as_ref(), package.lock.get("sync.workflow.toml"));
 }
 
 #[test]
@@ -306,7 +303,7 @@ async fn registering_pins_by_hash_and_runs_package_calls() {
         &CelEvaluator::default(),
     );
     let storage = Arc::new(MemoryStorage::new());
-    let at = Timestamp(1);
+    let at = 1;
     let definition = register(&*storage, &catalog, "git/sync", at)
         .await
         .expect("register");
@@ -365,19 +362,15 @@ async fn sqlite_pins_once_per_identity() {
     let storage = crate::storage::SqliteStorage::open(&dir.path().join("wf.db"))
         .await
         .expect("open");
-    let definition = register(&storage, &catalog, "solo", Timestamp(1))
+    let definition = register(&storage, &catalog, "solo", 1)
         .await
         .expect("register");
     let workflow = catalog
         .runnable("solo")
-        .and_then(|entry| entry.definition.clone());
+        .and_then(bcode_workflow_models::CatalogEntry::workflow);
     assert!(
         !storage
-            .pin_definition(
-                &definition,
-                workflow.as_ref().expect("definition"),
-                Timestamp(2)
-            )
+            .pin_definition(&definition, workflow.as_ref().expect("definition"), 2)
             .await
             .expect("pin again"),
         "an identity is pinned once"

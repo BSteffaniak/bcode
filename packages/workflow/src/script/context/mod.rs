@@ -687,7 +687,7 @@ impl ScriptContext {
         {
             return Ok(recorded);
         }
-        let now = state.snapshot.now.millis();
+        let now = state.snapshot.now;
         state.execution.memos.push((name, json!(now)));
         Ok(now)
     }

@@ -282,7 +282,7 @@ A run's agents can be launched with some tools pre-approved, so they pause less 
 person launching the run chooses them, and only for that run:
 
 * **Preview.** Before starting, the launchers ask the workflow service what the run's agents will
-  likely ask about (`run.preview_approvals`, read-only). The service reads the definition's agent
+  likely ask about (`preview-approvals`, read-only). The service reads the definition's agent
   steps (grouped by profile and `tools.allow`) and asks the agent policy owner
   (`bcode.agent-profile/v1` `preview_tool_approvals`) which of each agent's tools its rules make
   ask: an exact `ask` rule, or the shell, file write/edit/read and web rule categories whose
@@ -851,17 +851,23 @@ config = { schedule = "0 3 * * *" }
 
 ### Programmatic access
 
-The daemon serves workflows as the plugin service `bcode.workflow/v1`. Its requests and
-responses are in `bcode_workflow_plugin_models`. `bcode_workflow_ui_client` wraps it as a
-typed `WorkflowClient` and as a `ServiceHost` that the workflow UI and command line run on.
-Live views are long polls: `run.watch` returns a run's new commits and its state after them,
-and `runs.watch` and `catalog.watch` return the run list or catalog when they change.
+The daemon serves workflows as the plugin service `workflow/v1`, declared in BPDL
+(`plugins/workflow-plugin/models/bpdl/workflow.bpdl`) and generated into
+`bcode_workflow_plugin_models::contract`; callers exchange the generated client's checked frames.
+The records it carries are declared there too: the engine's data model (`workflow-model` in
+`packages/workflow/models/bpdl/workflow-contracts.bpdl`) and the UI's snapshots and control
+targets (`workflow-ui-model` in `packages/workflow-ui/models/bpdl/workflow-ui.bpdl`).
+Identities travel as their plain values, and a definition as its canonical JSON.
+`bcode_workflow_ui_client` wraps the service as a typed `WorkflowClient` and as a `ServiceHost`
+that the workflow UI and command line run on. Live views are long polls: `watch-run` returns a
+run's new commits and its state after them, and `watch-runs` and `watch-catalog` return the run
+list or catalog when they change.
 
 ## Evaluating workflows
 
 `bcode eval` runs workflows with the `workflow` executor. Each repetition starts a run in an
 isolated daemon (the variant's `config_toml` overlay applies, as for agent variants), working
-in the case workspace, follows it through `run.watch` until it ends or the case deadline
+in the case workspace, follows it through `watch-run` until it ends or the case deadline
 passes (then it aborts the run), and captures:
 
 * `workflow-run.json`: the final run snapshot;
@@ -1099,7 +1105,7 @@ schedule.
 A template is a definition contributed by a plugin, ranked after every root. It must declare
 a `params` schema, which describes what a caller supplies when running it; a template without
 one is not runnable. A file with the same name shadows the template. Start one with its
-parameters (`run.start` with `params` through the service); its source is listed in the
+parameters (`start-run` with `params` through the service); its source is listed in the
 catalog entry's `template`.
 
 Plugins contribute templates through `workflow-template/v1` (see

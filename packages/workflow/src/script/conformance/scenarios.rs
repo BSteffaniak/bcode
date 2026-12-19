@@ -306,10 +306,7 @@ pub async fn wait_and_sleep(fixtures: &dyn Fixtures, backend: Backend) {
     harness.settle().await;
     let result = harness.result(&run).await;
     assert_eq!(result["v"], json!("yes"));
-    assert_eq!(
-        result["slept"],
-        json!(signalled.plus_millis(5_000).millis())
-    );
+    assert_eq!(result["slept"], json!(signalled.saturating_add(5_000)));
 }
 
 /// [`Scenario::Context`]: input, parameters, the recorded clock, documents and the log.
@@ -329,11 +326,11 @@ pub async fn context(fixtures: &dyn Fixtures, backend: Backend) {
         result.get("params").cloned().unwrap_or(Value::Null),
         Value::Null
     );
-    assert_eq!(result["now"], json!(START.millis()));
+    assert_eq!(result["now"], json!(START));
     assert_eq!(result["doc"], json!({ "n": 3 }));
     let reader = harness.engine.reader();
     let note = reader
-        .document(&run, &bcode_workflow_models::DocumentId::new("note"))
+        .document(&run, &bcode_workflow_models::DocumentId::from("note"))
         .await
         .expect("read")
         .expect("the note document");
@@ -435,7 +432,7 @@ pub async fn concurrent_keyed(fixtures: &dyn Fixtures, backend: Backend) {
     let mut opened_at = Vec::new();
     for (gate, value) in [("g2", "two"), ("g1", "one")] {
         harness.clock.advance(1_000);
-        opened_at.push(harness.clock.now().millis());
+        opened_at.push(harness.clock.now());
         harness.open(&run, gate, json!(value)).await;
         harness.settle().await;
     }
@@ -494,7 +491,7 @@ pub async fn outline_in_live_graph(fixtures: &dyn Fixtures, backend: Backend) {
         graph
             .nodes
             .iter()
-            .map(|node| (node.step_key.to_string(), node.status))
+            .map(|node| (node.step_key.clone(), node.status))
             .collect()
     };
     let admitted = harness.engine.inspect(&run).await.expect("inspect").graph;

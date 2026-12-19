@@ -43,7 +43,7 @@ impl RunView {
         for record in &commit.records {
             match record {
                 CommitRecord::Task(task) => {
-                    self.tasks.insert(task.id, (**task).clone());
+                    self.tasks.insert(task.id, task.clone());
                 }
                 CommitRecord::Document(document) => {
                     self.documents.insert(document.id.clone(), document.clone());

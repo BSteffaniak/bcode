@@ -110,7 +110,7 @@ impl Poller {
                 return Ok(());
             }
             if let Some(retry_after) = response.retry_after_ms.filter(|ms| *ms > 0) {
-                let at = self.sink.now().plus_millis(retry_after);
+                let at = self.sink.now().saturating_add(retry_after);
                 let clock = Arc::clone(self.sink.clock());
                 tokio::select! {
                     () = stop.stopped() => return Ok(()),

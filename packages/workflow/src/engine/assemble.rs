@@ -122,7 +122,7 @@ fn checked_outcome(record: &TaskRecord, outcome: TaskOutcome) -> TaskOutcome {
     else {
         return outcome;
     };
-    match schema::check_value(&schema.0, result) {
+    match schema::check_value(schema, result) {
         Ok(()) => outcome,
         Err(violations) => TaskOutcome::Failed {
             error: TaskError::terminal(
@@ -355,7 +355,7 @@ pub async fn task_commit(
             child.abort_requested = true;
             child.abort_reason = Some("aborted by owner".into());
             child.revision += 1;
-            extra.push(CommitRecord::Task(Box::new(child)));
+            extra.push(CommitRecord::Task(child));
         }
     }
     for write in ops.documents {
@@ -373,12 +373,8 @@ pub async fn task_commit(
     let mut draft = Draft { record, extra };
     let deliveries = transition(core, owned, current, &mut draft, &ops.children, next, now).await?;
     let Draft { record, extra } = draft;
-    let mut records = vec![CommitRecord::Task(Box::new(record.clone()))];
-    records.extend(
-        ops.children
-            .into_iter()
-            .map(|child| CommitRecord::Task(Box::new(child))),
-    );
+    let mut records = vec![CommitRecord::Task(record.clone())];
+    records.extend(ops.children.into_iter().map(CommitRecord::Task));
     records.extend(extra);
     Ok((
         CommitBatch {

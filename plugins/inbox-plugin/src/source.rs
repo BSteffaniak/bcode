@@ -7,14 +7,13 @@
 use async_trait::async_trait;
 use bcode_client::BcodeClient;
 use bcode_session_models::{PendingToolExchangeSummary, PermissionSummary, SessionId};
+use bcode_workflow_plugin_models::contract::client as endpoint;
 use bcode_workflow_plugin_models::ui::{RunSnapshot, RunSummary, SignalTarget};
+use bcode_workflow_plugin_models::workflow::contract::TypedServiceEndpoint;
 use bcode_workflow_plugin_models::workflow::{RunId, RunStatus, SignalDelivery};
 use bcode_workflow_plugin_models::{
-    InspectRunRequest, ListRunsRequest, MAX_RUN_LIST, RunListResponse, SignalRequest,
-    SignalResponse, WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID, op,
+    InspectRunRequest, ListRunsRequest, MAX_RUN_LIST, SignalRequest, WORKFLOW_PLUGIN_ID,
 };
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 
 /// What the inbox shows about a session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,27 +85,39 @@ impl DaemonSource {
         self.client.release_idle_connections();
     }
 
-    async fn workflow<Q: Serialize + Sync, R: DeserializeOwned>(
+    /// Call `E` of `workflow/v1` with `request` through its checked frames.
+    async fn workflow<E: TypedServiceEndpoint>(
         &self,
-        operation: &str,
-        request: &Q,
-    ) -> Result<R, String> {
-        let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
-        let response = self
-            .client
-            .invoke_plugin_service(
-                WORKFLOW_PLUGIN_ID.to_owned(),
-                WORKFLOW_SERVICE_INTERFACE_ID.to_owned(),
-                operation.to_owned(),
-                payload,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        if let Some(failure) = response.error {
-            return Err(format!("{}: {}", failure.code, failure.message));
-        }
-        serde_json::from_slice(&response.payload)
-            .map_err(|error| format!("unreadable workflow {operation} response: {error}"))
+        request: &E::Request,
+    ) -> Result<E::Response, String> {
+        bcode_plugin_sdk::call_endpoint::<E, _, _>(
+            |call: bcode_plugin_sdk::ServiceRequest| async move {
+                match self
+                    .client
+                    .invoke_plugin_service(
+                        WORKFLOW_PLUGIN_ID.to_owned(),
+                        call.interface_id,
+                        call.operation,
+                        call.payload,
+                    )
+                    .await
+                {
+                    Ok(response) => bcode_plugin_sdk::ServiceResponse {
+                        payload: response.payload,
+                        error: response.error.map(|error| bcode_plugin_sdk::ServiceError {
+                            code: error.code,
+                            message: error.message,
+                        }),
+                    },
+                    Err(error) => {
+                        bcode_plugin_sdk::ServiceResponse::error("unavailable", error.to_string())
+                    }
+                }
+            },
+            request,
+        )
+        .await
+        .map_err(|failure| format!("{}: {}", failure.code, failure.message))
     }
 }
 
@@ -127,22 +138,23 @@ impl InboxSource for DaemonSource {
     }
 
     async fn active_runs(&self) -> Result<Vec<RunSummary>, String> {
-        let response: RunListResponse = self
-            .workflow(
-                op::LIST_RUNS,
-                &ListRunsRequest {
+        let response = self
+            .workflow::<endpoint::ListRunsEndpoint>(&endpoint::ListRunsRequest {
+                request: ListRunsRequest {
                     status: Some(RunStatus::Active),
                     limit: Some(MAX_RUN_LIST),
                     before: None,
                 },
-            )
+            })
             .await?;
         Ok(response.list.runs)
     }
 
     async fn inspect_run(&self, run: &RunId) -> Result<RunSnapshot, String> {
-        self.workflow(op::INSPECT, &InspectRunRequest { run: run.clone() })
-            .await
+        self.workflow::<endpoint::InspectRunEndpoint>(&endpoint::InspectRunRequest {
+            request: InspectRunRequest { run: run.clone() },
+        })
+        .await
     }
 
     async fn session(&self, session_id: SessionId) -> Result<SessionInfo, String> {
@@ -174,8 +186,10 @@ impl InboxSource for DaemonSource {
         target: SignalTarget,
         value: serde_json::Value,
     ) -> Result<SignalDelivery, String> {
-        let response: SignalResponse = self
-            .workflow(op::SIGNAL, &SignalRequest { target, value })
+        let response = self
+            .workflow::<endpoint::SignalEndpoint>(&endpoint::SignalRequest {
+                request: SignalRequest { target, value },
+            })
             .await?;
         Ok(response.delivery)
     }

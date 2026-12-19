@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bcode_workflow_ui::HOST_ERROR_FAILED;
-use bcode_workflow_ui::models::{RunStatus, Timestamp};
+use bcode_workflow_ui::models::RunStatus;
 use bcode_workflow_ui::ui_models::RunSummary;
 
 use super::*;
@@ -30,17 +30,23 @@ struct Flaky {
 #[async_trait]
 impl WorkflowService for Flaky {
     async fn call(&self, operation: &str, payload: Vec<u8>) -> Result<Vec<u8>, HostError> {
-        assert_eq!(operation, op::WATCH_RUNS);
-        let request: WatchRunsRequest = serde_json::from_slice(&payload).expect("request");
+        type Watch = bcode_workflow_plugin_models::contract::client::WatchRunsEndpoint;
+        assert_eq!(
+            operation,
+            bcode_workflow_plugin_models::contract::OP_WATCH_RUNS.as_str()
+        );
+        let request = bcode_plugin_sdk::decode_endpoint_request_payload::<Watch>(&payload)
+            .expect("request")
+            .request;
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call < self.failures {
             return Err(HostError::failed("daemon away"));
         }
         let summary = RunSummary {
-            run_id: RunId::new(format!("run-{call}")),
+            run_id: RunId::from(format!("run-{call}")),
             definition: bcode_workflow_ui::models::DefinitionRef::new("d", "h"),
             status: RunStatus::Active,
-            created_at: Timestamp(0),
+            created_at: 0,
             ended_at: None,
             open_gates: 0,
             failed_tasks: 0,
@@ -57,7 +63,7 @@ impl WorkflowService for Flaky {
             }),
             revision,
         };
-        Ok(serde_json::to_vec(&response).expect("encode"))
+        Ok(bcode_plugin_sdk::endpoint_response::<Watch>(&response).payload)
     }
 }
 
@@ -85,7 +91,7 @@ async fn a_feed_reports_disconnection_and_resynchronizes() {
     let Some(FeedEvent::Snapshot(list)) = feed.events.recv().await else {
         panic!("a snapshot after resynchronizing");
     };
-    assert_eq!(list.runs[0].run_id, RunId::new("run-1"));
+    assert_eq!(list.runs[0].run_id, RunId::from("run-1"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

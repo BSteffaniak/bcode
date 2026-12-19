@@ -424,7 +424,7 @@ impl WorkflowUi {
         }
         if target.starts_with(RUN_ID_PREFIX) {
             self.set_area(Area::Runs, now);
-            self.open_run(RunId::new(target));
+            self.open_run(RunId::from(target));
             return;
         }
         self.set_area(Area::Discover, now);
@@ -465,7 +465,7 @@ impl WorkflowUi {
             .any(|run| run.run_id.as_str() == target)
         {
             self.set_area(Area::Runs, now);
-            self.open_run(RunId::new(target));
+            self.open_run(RunId::from(target));
         } else {
             self.say(format!("no workflow or run is named {target}"), true);
         }

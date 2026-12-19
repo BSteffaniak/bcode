@@ -75,10 +75,10 @@ fn entry(
         Readiness::Ready
     };
     let hash = loaded.hash();
-    let definition = loaded.document.map(|document| document.workflow);
+    let workflow = loaded.document.map(|document| document.workflow);
     CatalogEntry {
         name,
-        path,
+        path: path.map(|path| path.to_string_lossy().into_owned()),
         format,
         language: loaded.language,
         tier,
@@ -87,8 +87,10 @@ fn entry(
         hash,
         readiness,
         diagnostics: loaded.diagnostics,
-        outline: definition.as_ref().map(outline),
-        definition,
+        outline: workflow.as_ref().map(outline),
+        definition: workflow
+            .as_ref()
+            .and_then(bcode_workflow_models::definition_json),
     }
 }
 
@@ -224,7 +226,7 @@ impl Scanner<'_> {
             Err(error) => {
                 self.catalog.diagnostics.push(Diagnostic::warning(
                     "unreadable_root",
-                    format!("cannot list {}: {error}", root.path.display()),
+                    format!("cannot list {}: {error}", root.path),
                 ));
                 return;
             }
@@ -244,8 +246,7 @@ impl Scanner<'_> {
                 "scan_truncated",
                 format!(
                     "{} has more than {} entries; the rest were not scanned",
-                    root.path.display(),
-                    self.limits.max_entries_per_root
+                    root.path, self.limits.max_entries_per_root
                 ),
             ));
         }
@@ -342,16 +343,16 @@ impl Scanner<'_> {
         self.catalog.packages.push(CatalogPackage {
             name: name.clone(),
             version: None,
-            path: path.to_path_buf(),
+            path: path.to_string_lossy().into_owned(),
             format,
             tier,
-            lock: PackageLock::default(),
+            lock: std::collections::BTreeMap::new(),
             members: Vec::new(),
             diagnostics: diagnostics.clone(),
         });
         self.catalog.entries.push(CatalogEntry {
             name,
-            path: Some(path.to_path_buf()),
+            path: Some(path.to_string_lossy().into_owned()),
             format: Some(format),
             language: None,
             tier,
@@ -390,7 +391,9 @@ impl Scanner<'_> {
             members.push(PackageMember {
                 path: member.clone(),
                 hash: loaded.hash(),
-                definition: loaded.workflow().cloned(),
+                definition: loaded
+                    .workflow()
+                    .and_then(bcode_workflow_models::definition_json),
                 diagnostics: loaded.diagnostics.clone(),
             });
             loaded_members.push((member.clone(), loaded));
@@ -443,10 +446,10 @@ impl Scanner<'_> {
         self.catalog.packages.push(CatalogPackage {
             name: manifest.name,
             version: Some(manifest.version),
-            path: path.to_path_buf(),
+            path: path.to_string_lossy().into_owned(),
             format,
             tier,
-            lock,
+            lock: lock.members,
             members,
             diagnostics,
         });

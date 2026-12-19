@@ -8,7 +8,7 @@ use bcode_inbox_plugin_models::{
     AttentionAction, AttentionItem, AttentionSource, GateKind, InboxSnapshot,
 };
 use bcode_workflow_plugin_models::ui::{SignalTarget, TaskTarget, approval_value};
-use bcode_workflow_plugin_models::workflow::{RunId, SignalDelivery, SignalKey, TaskId};
+use bcode_workflow_plugin_models::workflow::{RunId, SignalDelivery, SignalKey};
 use serde_json::Value;
 
 use crate::error::InboxError;
@@ -157,8 +157,8 @@ pub async fn decide(
                 Decision::Answer(value) => (value, "Answered"),
             };
             let target = SignalTarget {
-                run: RunId::new(run_id.clone()),
-                task: TaskTarget::Task(TaskId(*task_id)),
+                run: RunId::from(run_id.clone()),
+                task: TaskTarget::Task(*task_id),
                 key: SignalKey::new(signal.clone(), key.clone()),
             };
             let delivery = source.signal(target, value).await.map_err(|error| {

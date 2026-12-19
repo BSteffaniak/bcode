@@ -337,7 +337,7 @@ async fn write(runtime: &mut TaskRuntime, next: NextState, attempt: Option<u32>)
 async fn cut_off(runtime: &TaskRuntime) {
     tracing::warn!(
         run = %runtime.owned.run.id,
-        task = runtime.record.id.0,
+        task = runtime.record.id,
         "workflow storage failed mid-phase; recovering the run on the next pass"
     );
     runtime.core.forget(&runtime.owned.run.id).await;
@@ -360,7 +360,7 @@ async fn fail(runtime: &mut TaskRuntime, error: TaskError) {
         .map(|policy| policy.backoff_ms(attempt));
     if let Some(backoff) = retry {
         let checkpoint = runtime.checkpoint().clone();
-        let until: Timestamp = runtime.core.clock.now().plus_millis(backoff);
+        let until: Timestamp = runtime.core.clock.now().saturating_add(backoff);
         write(
             runtime,
             NextState::Sleep {
@@ -402,9 +402,7 @@ async fn time_out(runtime: &mut TaskRuntime) {
             run_id: runtime.owned.run.id.clone(),
             authority: Authority::Lease(runtime.owned.lease.clone()),
             preconditions: Vec::new(),
-            records: vec![bcode_workflow_models::CommitRecord::Task(Box::new(
-                record.clone(),
-            ))],
+            records: vec![bcode_workflow_models::CommitRecord::Task(record.clone())],
             deliveries: Vec::new(),
             at: runtime.core.clock.now(),
         };
@@ -435,9 +433,7 @@ async fn handover(runtime: &mut TaskRuntime) {
         run_id: runtime.owned.run.id.clone(),
         authority: Authority::Lease(runtime.owned.lease.clone()),
         preconditions: Vec::new(),
-        records: vec![bcode_workflow_models::CommitRecord::Task(Box::new(
-            record.clone(),
-        ))],
+        records: vec![bcode_workflow_models::CommitRecord::Task(record.clone())],
         deliveries: Vec::new(),
         at: runtime.core.clock.now(),
     };

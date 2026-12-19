@@ -2,7 +2,7 @@
 
 use bcode_workflow_models::{
     AdmissionLimits, AdmissionPolicy, Block, Body, CallStep, ClusterKind, Exhaustion, Expr,
-    JoinPolicy, LoopStep, MapStep, PlanEdit, PlanOp, RunStatus, SignalKey, Step, StepKey, StepKind,
+    JoinPolicy, LoopStep, MapStep, PlanEdit, PlanOp, RunStatus, SignalKey, Step, StepKind,
     TaskOutcome, TaskStatus, WaitStep, Workflow,
 };
 use serde_json::{Value, json};
@@ -75,7 +75,7 @@ async fn map_all_settled_respects_concurrency(backend: Backend) {
     let tasks = engine.reader().tasks(&run).await.expect("tasks");
     let elements: Vec<&str> = tasks
         .iter()
-        .filter_map(|task| task.step_key.as_ref().map(StepKey::as_str))
+        .filter_map(|task| task.step_key.as_deref())
         .filter(|key| key.starts_with("m["))
         .collect();
     assert_eq!(elements, ["m[0]", "m[1]", "m[2]"]);
@@ -408,7 +408,7 @@ async fn aborting_a_call_aborts_the_child_run_first(backend: Backend) {
     engine.run_until_idle().await.expect("park");
     let call = task_by_step(&engine, &run, "call").await;
     let child =
-        crate::models::RunId::new(call.memos["child_run"].as_str().expect("child run memo"));
+        crate::models::RunId::from(call.memos["child_run"].as_str().expect("child run memo"));
     assert_ne!(child, inner);
     assert_eq!(status_of(&engine, &child).await, RunStatus::Active);
     engine
@@ -474,14 +474,10 @@ async fn plan_edits_change_only_unstarted_work(backend: Backend) {
                 target: None,
                 ops: vec![
                     PlanOp::RemoveStep { key: "b".into() },
-                    PlanOp::AddStep {
-                        step: Box::new(plugin("c", "echo", json!({ "value": "c" }))),
-                    },
-                    PlanOp::AddStep {
-                        step: Box::new(
-                            plugin("d", "echo", json!({ "value": "d" })).with_needs(["a"]),
-                        ),
-                    },
+                    PlanOp::add_step(&plugin("c", "echo", json!({ "value": "c" }))),
+                    PlanOp::add_step(
+                        &plugin("d", "echo", json!({ "value": "d" })).with_needs(["a"]),
+                    ),
                 ],
             },
         )

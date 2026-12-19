@@ -49,16 +49,18 @@ pub fn apply_edit(plan: &PlanDocument, ops: &[PlanOp]) -> Result<PlanDocument, S
     for op in ops {
         match op {
             PlanOp::AddStep { step } => {
+                let step = decode_step(step)?;
                 if position(&edited.steps, &step.key).is_some() {
                     return Err(format!("step {:?} already exists", step.key));
                 }
-                edited.steps.push((**step).clone());
+                edited.steps.push(step);
             }
             PlanOp::ReplaceStep { step } => {
+                let step = decode_step(step)?;
                 untouched(&step.key)?;
                 let index = position(&edited.steps, &step.key)
                     .ok_or_else(|| format!("no step {:?}", step.key))?;
-                edited.steps[index] = (**step).clone();
+                edited.steps[index] = step;
             }
             PlanOp::RemoveStep { key } => {
                 untouched(key)?;
@@ -78,9 +80,14 @@ pub fn apply_edit(plan: &PlanDocument, ops: &[PlanOp]) -> Result<PlanDocument, S
     Ok(edited)
 }
 
+/// A plan edit's step, which the edit carries in the canonical definition model's JSON.
+fn decode_step(step: &serde_json::Value) -> Result<Step, String> {
+    serde_json::from_value(step.clone()).map_err(|error| format!("invalid step: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
-    use bcode_workflow_models::{SleepStep, StepKind, TaskId};
+    use bcode_workflow_models::{SleepStep, StepKind};
 
     use super::*;
 
@@ -104,13 +111,11 @@ mod tests {
             steps: vec![step("a", &[]), step("b", &["a"]), step("c", &[])],
             ..PlanDocument::default()
         };
-        plan.started.insert("a".into(), TaskId(2));
+        plan.started.insert("a".into(), 2);
         let edited = apply_edit(
             &plan,
             &[
-                PlanOp::AddStep {
-                    step: Box::new(step("d", &["a", "b"])),
-                },
+                PlanOp::add_step(&step("d", &["a", "b"])),
                 PlanOp::RemoveStep { key: "c".into() },
                 PlanOp::SetNeeds {
                     key: "b".into(),
@@ -122,15 +127,7 @@ mod tests {
         let keys: Vec<_> = edited.steps.iter().map(|step| step.key.as_str()).collect();
         assert_eq!(keys, ["a", "b", "d"]);
         assert!(apply_edit(&plan, &[PlanOp::RemoveStep { key: "a".into() }]).is_err());
-        assert!(
-            apply_edit(
-                &plan,
-                &[PlanOp::ReplaceStep {
-                    step: Box::new(step("a", &[]))
-                }]
-            )
-            .is_err()
-        );
+        assert!(apply_edit(&plan, &[PlanOp::replace_step(&step("a", &[]))]).is_err());
         assert!(apply_edit(&plan, &[PlanOp::RemoveStep { key: "a".into() }]).is_err());
         assert!(
             apply_edit(

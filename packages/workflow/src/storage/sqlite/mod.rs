@@ -143,7 +143,7 @@ impl StorageReader for SqliteStorage {
                     .sort("created_at", SortDirection::Desc)
                     .sort("run_id", SortDirection::Desc);
                 if let Some(before) = &query.before {
-                    let created = int(before.created_at.0)?;
+                    let created = int(before.created_at)?;
                     select = select.where_or(vec![
                         Box::new(where_lt("created_at", created)),
                         Box::new(where_and(vec![
@@ -170,7 +170,7 @@ impl StorageReader for SqliteStorage {
             .execute_first(db)
             .await?
             .and_then(|row| match row.get("run_id") {
-                Some(DatabaseValue::String(run)) => Some(RunId::new(run)),
+                Some(DatabaseValue::String(run)) => Some(RunId::from(run)),
                 _ => None,
             }))
     }
@@ -248,7 +248,7 @@ impl StorageReader for SqliteStorage {
             .select(TASKS)
             .columns(&["record_json"])
             .where_eq("run_id", run.as_str())
-            .where_eq("owner_task_id", int(owner.0)?)
+            .where_eq("owner_task_id", int(owner)?)
             .sort("task_id", SortDirection::Asc)
             .execute(db)
             .await?;
@@ -261,7 +261,7 @@ impl StorageReader for SqliteStorage {
             .select(SIGNALS)
             .columns(&["record_json"])
             .where_eq("run_id", run.as_str())
-            .where_eq("task_id", int(task.0)?)
+            .where_eq("task_id", int(task)?)
             .sort("signal", SortDirection::Asc)
             .sort("signal_key", SortDirection::Asc)
             .execute(db)

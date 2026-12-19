@@ -165,7 +165,7 @@ pub async fn spawn_tasks(
             task: id,
             step_key: step_key.as_str().to_owned(),
         });
-        records.push(CommitRecord::Task(Box::new(TaskRecord {
+        records.push(CommitRecord::Task(TaskRecord {
             run_id: run.clone(),
             id,
             kind: kind.to_owned(),
@@ -185,7 +185,7 @@ pub async fn spawn_tasks(
             effect_open: None,
             retry: task.retry.or_else(|| owned.run.policy.retry.clone()),
             attempt: 0,
-            output_schema: task.output,
+            output_schema: task.output.map(|schema| schema.0),
             timeout_ms: task.timeout_ms,
             timed_out: false,
             abort_requested: false,
@@ -196,7 +196,7 @@ pub async fn spawn_tasks(
             started_at: None,
             ended_at: None,
             revision: 1,
-        })));
+        }));
     }
     let group = JoinGroup {
         policy: join,
@@ -204,7 +204,7 @@ pub async fn spawn_tasks(
     };
     records.push(CommitRecord::Document(DocumentRecord {
         run_id: run.clone(),
-        id: DocumentId::new(format!("join/{}/{}", parent.0, group.tasks[0].0)),
+        id: DocumentId::from(format!("join/{}/{}", parent, group.tasks[0])),
         scope: DocumentScope::Task { task: parent },
         kind: JOIN_DOCUMENT_KIND.to_owned(),
         version: 1,

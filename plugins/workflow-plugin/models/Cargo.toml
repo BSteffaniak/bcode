@@ -1,7 +1,7 @@
 [package]
 authors     = { workspace = true }
 categories  = ["development-tools"]
-description = "Requests and responses of the bcode workflow service (`bcode.workflow/v1`)"
+description = "The bcode workflow service contract (`workflow/v1`)"
 edition     = { workspace = true }
 keywords    = ["bcode", "workflow"]
 license     = { workspace = true }
@@ -12,12 +12,23 @@ version     = { workspace = true }
 
 [dependencies]
 bcode_inbox_plugin_models = { workspace = true }
-bcode_session_models     = { workspace = true }
-bcode_workflow_models    = { workspace = true }
-bcode_workflow_ui_models = { workspace = true }
-serde                    = { workspace = true, features = ["derive", "std"] }
-serde_json               = { workspace = true, features = ["std"] }
+bcode_session_models      = { workspace = true }
+bcode_workflow_models     = { workspace = true }
+bcode_workflow_ui_models  = { workspace = true }
+bmux_ipc                  = { workspace = true }
+bmux_plugin_sdk           = { workspace = true }
+serde                     = { workspace = true, features = ["derive", "std"] }
+serde_json                = { workspace = true, features = ["std"] }
+
+[build-dependencies]
+bcode_bpdl_build = { workspace = true }
 
 [features]
 default          = []
 fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc` and `bmux_plugin_sdk`;
+# machete cannot trace OUT_DIR. `bcode_bpdl_build` runs only in build.rs, which machete cannot
+# trace.
+ignored = ["bcode_bpdl_build", "bmux_ipc", "bmux_plugin_sdk"]

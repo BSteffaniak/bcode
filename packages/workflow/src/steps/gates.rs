@@ -1,7 +1,7 @@
 //! `bcode.wait` and `bcode.sleep`: durable parks on signals and time.
 
 use async_trait::async_trait;
-use bcode_workflow_models::{SignalKey, TaskError, TimeoutBehavior, Timestamp, WakeReason};
+use bcode_workflow_models::{SignalKey, TaskError, TimeoutBehavior, WakeReason};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -35,7 +35,7 @@ impl TaskKind for WaitKind {
         if phase(runtime.checkpoint()) == "start" {
             let until = input
                 .timeout_ms
-                .map(|timeout| runtime.now().plus_millis(timeout));
+                .map(|timeout| runtime.now().saturating_add(timeout));
             return runtime
                 .sleep(until, vec![key], json!({ "phase": "woke" }))
                 .await;
@@ -86,8 +86,8 @@ impl TaskKind for SleepKind {
         let input: SleepInput = parse(runtime.input(), "sleep input")?;
         let now = runtime.now();
         let until = match (input.until, input.duration_ms) {
-            (Some(until), _) => Timestamp(until),
-            (None, Some(duration)) => now.plus_millis(duration),
+            (Some(until), _) => until,
+            (None, Some(duration)) => now.saturating_add(duration),
             (None, None) => now,
         };
         if until <= now {

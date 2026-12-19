@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use bcode_workflow_ui::models::{BindingId, Diagnostic, TriggerEventOutcome, TriggerStatus};
+use bcode_workflow_ui::models::{Diagnostic, TriggerEventOutcome, TriggerStatus};
 use bcode_workflow_ui::ui_models::approvals::ApprovalPreview;
 use bcode_workflow_ui::{HostError, HostFuture, WorkflowUiHost};
 use clap::{Args, Parser, Subcommand};
@@ -73,8 +73,8 @@ impl From<Outcome> for ExitCode {
 /// What an emitted named event did on one trigger binding.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EmittedBinding {
-    /// The binding.
-    pub binding: BindingId,
+    /// The binding's identity, `<workflow>#<binding>`.
+    pub binding: String,
     /// What happened.
     pub outcome: TriggerEventOutcome,
 }

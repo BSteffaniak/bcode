@@ -33,7 +33,7 @@ impl Positions {
         let mut path = path;
         loop {
             if let Some(location) = self.positions.get(path) {
-                return Some(*location);
+                return Some(location.clone());
             }
             let cut = path.rfind(['.', '['])?;
             path = &path[..cut];

@@ -1,11 +1,15 @@
 //! Identities and timestamps.
 //!
-//! Run, task, document and step identities are distinct types so a value of one kind can never
-//! be passed where another is expected. Every identity serializes as its plain inner value.
+//! Identities that cross the workflow service are their plain values (the BPDL `workflow-model`
+//! declares them so); the aliases name what a value identifies. [`DefinitionRef`] and
+//! [`SignalKey`] are generated from that declaration and gain their constructors and display
+//! here.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+use crate::bpdl::workflow_model::{DefinitionRef, SignalKey};
 
 macro_rules! string_id {
     ($(#[$meta:meta])* $name:ident) => {
@@ -54,84 +58,41 @@ macro_rules! string_id {
     };
 }
 
-string_id!(
-    /// One execution of one definition. Each run owns exactly one commit line and one lease.
-    RunId
-);
-string_id!(
-    /// A document address within a run.
-    DocumentId
-);
-string_id!(
-    /// A stable step path within a definition, such as `review/workers[3]`.
-    ///
-    /// Distinct from [`TaskId`]: the step key names a place in the definition, and the same key
-    /// identifies the step across runs.
-    StepKey
-);
-string_id!(
-    /// Partition of a step's data, reserved for partitioned (asset-style) pipelines.
-    PartitionKey
-);
+/// One execution of one definition. Each run owns exactly one commit line and one lease.
+pub type RunId = String;
+
+/// A document address within a run.
+pub type DocumentId = String;
+
+/// A stable step path within a definition, such as `review/workers[3]`.
+///
+/// Distinct from [`TaskId`]: the step key names a place in the definition, and the same key
+/// identifies the step across runs.
+pub type StepKey = String;
+
+/// Partition of a step's data, reserved for partitioned (asset-style) pipelines.
+pub type PartitionKey = String;
+
+/// Identity of an engine instance that may hold run leases.
+pub type OwnerId = String;
+
 string_id!(
     /// Caller-chosen key that makes a submission idempotent.
     IdempotencyKey
 );
-string_id!(
-    /// Identity of an engine instance that may hold run leases.
-    OwnerId
-);
 
-/// A task identity, unique within its run and allocated in creation order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TaskId(pub u64);
+/// A task identity, unique within its run and allocated in creation order. People read it as
+/// [`task_label`].
+pub type TaskId = u64;
 
-impl TaskId {
-    /// The numeric value.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
+/// How a task identity reads: `t3`.
+#[must_use]
+pub fn task_label(task: TaskId) -> String {
+    format!("t{task}")
 }
 
 /// Wall-clock time in milliseconds since the Unix epoch.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(transparent)]
-pub struct Timestamp(pub u64);
-
-impl Timestamp {
-    /// Milliseconds since the Unix epoch.
-    #[must_use]
-    pub const fn millis(self) -> u64 {
-        self.0
-    }
-
-    /// This time plus `millis`, saturating at the maximum.
-    #[must_use]
-    pub const fn plus_millis(self, millis: u64) -> Self {
-        Self(self.0.saturating_add(millis))
-    }
-
-    /// Milliseconds from `earlier` to this time, or zero when `earlier` is later.
-    #[must_use]
-    pub const fn since(self, earlier: Self) -> u64 {
-        self.0.saturating_sub(earlier.0)
-    }
-}
-
-/// The exact identity of a definition: its name and content hash.
-///
-/// Runs and `call` steps pin this identity, so dispatch never re-resolves "latest".
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct DefinitionRef {
-    /// The definition's name.
-    pub name: String,
-    /// Lowercase hex content hash of the canonical definition.
-    pub hash: String,
-}
+pub type Timestamp = u64;
 
 impl DefinitionRef {
     /// Build a reference from its parts.
@@ -148,17 +109,6 @@ impl fmt::Display for DefinitionRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}@{}", self.name, self.hash)
     }
-}
-
-/// The key of one signal wait: the signal's name and the key that names the wait.
-///
-/// One key serves one wait. A second wait for the same signal uses a new key.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct SignalKey {
-    /// The signal's name, such as `approval`.
-    pub signal: String,
-    /// The key of one wait, such as `deploy-1`.
-    pub key: String,
 }
 
 impl SignalKey {
@@ -178,8 +128,29 @@ impl fmt::Display for SignalKey {
     }
 }
 
-/// How a task identity reads: `t3`.
-#[must_use]
-pub fn task_label(task: TaskId) -> String {
-    format!("t{}", task.0)
+/// Orders and hashes a generated record by its fields, in declaration order, as the derive
+/// would: the generated types derive equality only.
+macro_rules! ordered_by_fields {
+    ($name:ident { $($field:ident),+ }) => {
+        impl PartialOrd for $name {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for $name {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                ($(&self.$field),+).cmp(&($(&other.$field),+))
+            }
+        }
+
+        impl std::hash::Hash for $name {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                $(self.$field.hash(state);)+
+            }
+        }
+    };
 }
+
+ordered_by_fields!(DefinitionRef { name, hash });
+ordered_by_fields!(SignalKey { signal, key });

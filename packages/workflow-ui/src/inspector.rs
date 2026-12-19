@@ -3,7 +3,7 @@
 //! Rows are built from state each frame. A row may carry a [`RowAction`] with its exact
 //! target (the run, task, gate or step it acts on); activating the row runs that action.
 
-use bcode_workflow_models::{RunId, RunStatus, Schema, StepKey, TaskOutcome, TaskState, Timestamp};
+use bcode_workflow_models::{RunId, RunStatus, StepKey, TaskOutcome, TaskState, Timestamp};
 use bcode_workflow_ui_models::{
     AbortTarget, GateKind, PersonRequestKind, RetryTarget, RunSnapshot, SessionRole, SignalTarget,
     TaskDetail, TaskTarget,
@@ -27,7 +27,7 @@ pub enum RowAction {
     /// Deny a gate.
     Deny(SignalTarget),
     /// Answer a gate with a value (opens a form).
-    Answer(SignalTarget, Option<Schema>),
+    Answer(SignalTarget, Option<serde_json::Value>),
     /// Abort a run or task.
     Abort(AbortTarget),
     /// Retry a run or task.
@@ -225,9 +225,9 @@ fn discover(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
             ]));
             b.field("source", context.catalog.source_of(entry));
             if let Some(path) = &entry.path {
-                b.field("file", path.display().to_string());
+                b.field("file", path.clone());
             }
-            if let Some(definition) = &entry.definition {
+            if let Some(definition) = &entry.workflow() {
                 b.field("steps", definition.steps.len().to_string());
                 if let Some(version) = &definition.version {
                     b.field("version", version.clone());
@@ -265,7 +265,7 @@ fn discover(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
         _ => match entry.input_schema() {
             Some(schema) => {
                 b.heading("Input schema");
-                b.json(&schema.0);
+                b.json(schema);
             }
             None => b.muted("This workflow declares no input schema."),
         },
@@ -530,10 +530,13 @@ fn run_overview(context: &InspectorContext<'_>, snapshot: &RunSnapshot, b: &mut 
     ]));
     b.field(
         "started",
-        format!("{} ago", age(context.now.since(summary.created_at))),
+        format!(
+            "{} ago",
+            age(context.now.saturating_sub(summary.created_at))
+        ),
     );
     if let Some(ended) = summary.ended_at {
-        b.field("took", age(ended.since(summary.created_at)));
+        b.field("took", age(ended.saturating_sub(summary.created_at)));
     }
     if let Some(session) = &summary.session {
         b.field("session", session.clone());
@@ -581,7 +584,7 @@ fn run_overview(context: &InspectorContext<'_>, snapshot: &RunSnapshot, b: &mut 
     if summary.session.is_some() {
         b.action("Detach from the session", RowAction::Detach(run.clone()));
     }
-    b.action("Copy the run id", RowAction::Copy(run.to_string()));
+    b.action("Copy the run id", RowAction::Copy(run.clone()));
 }
 
 fn node_overview(
@@ -598,7 +601,7 @@ fn node_overview(
         b.muted("The step is gone.");
         return;
     };
-    b.heading(node.step_key.to_string());
+    b.heading(node.step_key.clone());
     b.field("kind", node.kind.clone());
     b.line(Line::from_spans(vec![
         Span::styled("status: ", b.styles.muted()),
@@ -611,7 +614,7 @@ fn node_overview(
         b.field("task", crate::models::task_label(task.record.id));
         task_status_line(b, task);
         if let Some(started) = task.record.started_at {
-            b.field("running for", age(context.now.since(started)));
+            b.field("running for", age(context.now.saturating_sub(started)));
         }
     }
     let gates = snapshot.gates_of_step(key).count();
@@ -636,7 +639,7 @@ fn node_overview(
     if let Some(session) = task.and_then(|task| task.child_session.clone()) {
         b.action("Open its session", RowAction::OpenSession(session));
     }
-    b.action("Copy the step key", RowAction::Copy(key.to_string()));
+    b.action("Copy the step key", RowAction::Copy(key.clone()));
 }
 
 fn cluster_overview(open: &crate::state::RunView, key: &StepKey, b: &mut Builder<'_>) {
@@ -649,11 +652,11 @@ fn cluster_overview(open: &crate::state::RunView, key: &StepKey, b: &mut Builder
         model.node(key).map_or(key.as_str(), |n| n.label.as_str()),
         cluster.members.len()
     ));
-    for (status, count) in &cluster.summary {
+    for (status, count) in cluster.counts() {
         b.line(Line::from_spans(vec![
             Span::styled(
-                format!("{} {:<10}", status_glyph(*status), status.as_str()),
-                Style::new().fg(b.styles.status_ink(*status)),
+                format!("{} {:<10}", status_glyph(status), status.as_str()),
+                Style::new().fg(b.styles.status_ink(status)),
             ),
             Span::styled(count.to_string(), b.styles.text()),
         ]));
@@ -719,7 +722,7 @@ fn lineage(
         graph
             .plane()
             .and_then(|plane| plane.placement(item))
-            .map(|placed| placed.id.to_string())
+            .map(|placed| placed.id.clone())
     };
     let lineage = graph.lineage();
     let upstream: Vec<String> = lineage
@@ -768,7 +771,7 @@ fn lineage(
         }
     }
     if let Some(step) = snapshot
-        .definition
+        .workflow()
         .as_ref()
         .and_then(|d| d.steps.iter().find(|s| s.key == key.as_str()))
         && let Ok(value) = serde_json::to_value(step)
@@ -803,10 +806,14 @@ fn author(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
                 b.blank();
                 b.action("Edit fields…", RowAction::EditStep(key.clone()));
                 b.action("Remove the step", RowAction::RemoveStep(key.clone()));
-                if author.graph.pins().contains_key(&StepKey::new(key.clone())) {
+                if author
+                    .graph
+                    .pins()
+                    .contains_key(&StepKey::from(key.clone()))
+                {
                     b.action(
                         "Let the layout place it",
-                        RowAction::Unpin(StepKey::new(key)),
+                        RowAction::Unpin(StepKey::from(key)),
                     );
                 }
             }

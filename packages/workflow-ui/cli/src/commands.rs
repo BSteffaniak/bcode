@@ -137,21 +137,14 @@ fn parse_input(input: Option<&str>) -> Result<Value> {
 
 /// Parse a task id written `t<N>` or `<N>`.
 fn parse_task(text: &str) -> Option<TaskId> {
-    text.strip_prefix('t')
-        .unwrap_or(text)
-        .parse()
-        .ok()
-        .map(TaskId)
+    text.strip_prefix('t').unwrap_or(text).parse().ok()
 }
 
 /// Parse a signal target: a task id `t<N>` or a step key.
 fn parse_target(text: &str) -> TaskTarget {
     text.strip_prefix('t')
         .and_then(|n| n.parse().ok())
-        .map_or_else(
-            || TaskTarget::Step(StepKey::new(text)),
-            |n| TaskTarget::Task(TaskId(n)),
-        )
+        .map_or_else(|| TaskTarget::Step(StepKey::from(text)), TaskTarget::Task)
 }
 
 fn write_json(
@@ -357,7 +350,7 @@ async fn deliver_signal(
     let delivery = host
         .signal(
             SignalTarget {
-                run: RunId::new(run),
+                run: RunId::from(run),
                 task,
                 key,
             },
@@ -489,7 +482,7 @@ async fn command_outcome(
         }
         WorkflowsCommand::Inspect { run, output } => {
             let mut feed = host
-                .subscribe_run(RunId::new(run.clone()))
+                .subscribe_run(RunId::from(run.clone()))
                 .map_err(|error| host_failure("inspect", &error))?;
             let snapshot = next_snapshot(&mut feed, &format!("run {run}")).await?;
             if output.json {
@@ -502,7 +495,7 @@ async fn command_outcome(
         WorkflowsCommand::Watch { run, output } => {
             follow(
                 host.as_ref(),
-                RunId::new(run),
+                RunId::from(run),
                 output,
                 output.json,
                 output.json,
@@ -554,7 +547,7 @@ async fn command_outcome(
             Ok(Outcome::Completed)
         }
         WorkflowsCommand::Abort { run, task, reason } => {
-            let run = RunId::new(run);
+            let run = RunId::from(run);
             let target = match task {
                 Some(task) => AbortTarget::Task {
                     run,

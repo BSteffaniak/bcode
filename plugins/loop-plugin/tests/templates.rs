@@ -198,7 +198,7 @@ async fn engine(storage: Arc<dyn Storage>, agent: Arc<Agent>) -> (Engine, Catalo
 async fn start(engine: &Engine, catalog: &Catalog, name: &str, params: Value) -> RunId {
     let definition = catalog
         .runnable(name)
-        .and_then(|entry| entry.definition.clone())
+        .and_then(|entry| entry.workflow())
         .expect("a runnable template");
     let mut submission = Submission::new(definition, Value::Null);
     submission.params = params;
@@ -252,7 +252,9 @@ async fn snapshot(engine: &Engine, run: &RunId) -> RunSnapshot {
             blocked_on_person: 0,
             session: record.session.clone(),
             parent: None,
-            working_directory: record.working_directory,
+            working_directory: record
+                .working_directory
+                .map(|path| path.to_string_lossy().into_owned()),
             pre_approved_tools: Vec::new(),
         },
         graph: inspection.graph,

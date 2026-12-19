@@ -65,7 +65,7 @@ fn catalog() -> Catalog {
     discover(
         &DiscoveryRequest {
             roots: vec![DiscoveryRoot {
-                path: examples(),
+                path: examples().to_string_lossy().into_owned(),
                 kind: RootKind::Repository,
                 tier: 0,
             }],
@@ -128,11 +128,11 @@ fn every_example_is_ready() {
         assert!(entry.outline.is_some());
     }
     let release = catalog.package("release").expect("release package");
-    assert_eq!(release.lock.members.len(), 3);
+    assert_eq!(release.lock.len(), 3);
     let review = catalog.package("code-review").expect("code-review package");
-    assert_eq!(review.lock.members.len(), 3);
+    assert_eq!(review.lock.len(), 3);
     let sync = catalog.package("git-sync").expect("git-sync package");
-    assert_eq!(sync.lock.members.len(), 2);
+    assert_eq!(sync.lock.len(), 2);
     assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
 }
 
@@ -142,19 +142,13 @@ fn every_example_round_trips_through_every_format() {
     let mut definitions: Vec<_> = catalog
         .entries
         .iter()
-        .filter_map(|entry| {
-            Some((
-                entry.name.clone(),
-                entry.definition.clone()?,
-                entry.hash.clone()?,
-            ))
-        })
+        .filter_map(|entry| Some((entry.name.clone(), entry.workflow()?, entry.hash.clone()?)))
         .collect();
     for package in &catalog.packages {
         for member in &package.members {
             definitions.push((
                 member.path.clone(),
-                member.definition.clone().expect("member parses"),
+                member.workflow().expect("member parses"),
                 member.hash.clone().expect("member hash"),
             ));
         }

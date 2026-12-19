@@ -113,7 +113,7 @@ impl Slot {
     fn fail(&mut self, error: &TriggerError, now: Timestamp, backoff: TriggerBackoff) {
         let healthy = self.emitted.swap(0, Ordering::SeqCst) > 0;
         self.restarts = if healthy { 1 } else { self.restarts + 1 };
-        let retry_at = now.plus_millis(backoff.delay(self.restarts));
+        let retry_at = now.saturating_add(backoff.delay(self.restarts));
         self.retry_at = Some(retry_at);
         self.health = TriggerHealth::Backoff {
             attempt: self.restarts,
@@ -302,7 +302,7 @@ async fn supervise(
         }
     }
     if let Some(lease) = slot.lease.clone()
-        && now.since(slot.renewed_at) >= renew_every
+        && now.saturating_sub(slot.renewed_at) >= renew_every
     {
         match core
             .storage
@@ -334,7 +334,7 @@ async fn supervise(
         {
             report.wake_at(retry_at);
             if slot.lease.is_some() {
-                report.wake_at(slot.renewed_at.plus_millis(renew_every));
+                report.wake_at(slot.renewed_at.saturating_add(renew_every));
             }
             return Ok(());
         }
@@ -344,7 +344,7 @@ async fn supervise(
         start(core, id, bound, kind, slot, now, report).await?;
     }
     if slot.lease.is_some() {
-        report.wake_at(slot.renewed_at.plus_millis(renew_every));
+        report.wake_at(slot.renewed_at.saturating_add(renew_every));
     }
     Ok(())
 }
@@ -383,7 +383,7 @@ async fn acquire(
                 .trigger_lease(id.as_str())
                 .await?
                 .map_or(now, |state| state.expires_at());
-            report.wake_at(expires.max(now.plus_millis(1)));
+            report.wake_at(expires.max(now.saturating_add(1)));
             Ok(false)
         }
     }
@@ -486,7 +486,7 @@ pub async fn status(core: &Core) -> Result<Vec<TriggerStatus>, EngineError> {
             },
         };
         statuses.push(TriggerStatus {
-            binding: id.clone(),
+            binding: id.to_string(),
             kind: bound.trigger.binding.kind.clone(),
             health,
             lease: slot.and_then(|(_, lease, _)| lease.clone()),

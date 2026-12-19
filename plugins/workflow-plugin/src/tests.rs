@@ -472,7 +472,7 @@ impl Fixture {
                 config,
                 storage: HostStorage::Directory(store),
                 registrations: registrations(sessions, disabled),
-                owner: OwnerId::new(owner),
+                owner: OwnerId::from(owner),
                 config_dir: Some(self.config_dir()),
                 state_dir: Some(self.root.join("state")),
                 autostart: Autostart::Always,
@@ -483,7 +483,7 @@ impl Fixture {
 
     fn start(&self, definition: &str) -> StartRunRequest {
         StartRunRequest {
-            workspace: Some(self.workspace.clone()),
+            workspace: Some(self.workspace.to_string_lossy().into_owned()),
             ..StartRunRequest::new(definition, Value::Null)
         }
     }
@@ -630,8 +630,9 @@ async fn agent_turns_act_with_the_selection_the_run_was_started_with() {
     fixture.sessions.finish.store(true, Ordering::SeqCst);
     let host = fixture.host("daemon-a");
     let client = client(&host);
-    let mut with_selection = fixture.start("review");
-    with_selection.execution_recipe = Some(recipe("gpt-6.3-astra"));
+    let with_selection = fixture
+        .start("review")
+        .with_execution_recipe(&recipe("gpt-6.3-astra"));
     let started = client.start(&with_selection).await.expect("start");
     let snapshot = watch_until(&client, &started.run_id, |snapshot| {
         snapshot.summary.status.is_terminal()
@@ -1265,7 +1266,7 @@ async fn the_catalog_and_validation_read_the_workspace() {
     let client = client(&host);
     let catalog = client
         .catalog(&CatalogRequest {
-            workspace: Some(fixture.workspace.clone()),
+            workspace: Some(fixture.workspace.to_string_lossy().into_owned()),
         })
         .await
         .expect("catalog");
@@ -1281,14 +1282,20 @@ async fn the_catalog_and_validation_read_the_workspace() {
     let workflows = fixture.workspace.join(".bcode").join("workflows");
     let valid = client
         .validate(&ValidateRequest {
-            path: workflows.join("review.workflow.toml"),
+            path: workflows
+                .join("review.workflow.toml")
+                .to_string_lossy()
+                .into_owned(),
         })
         .await
         .expect("validate");
     assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
     let invalid = client
         .validate(&ValidateRequest {
-            path: workflows.join("broken.workflow.toml"),
+            path: workflows
+                .join("broken.workflow.toml")
+                .to_string_lossy()
+                .into_owned(),
         })
         .await
         .expect("validate");
@@ -1298,7 +1305,7 @@ async fn the_catalog_and_validation_read_the_workspace() {
     assert!(missing.is_rejection(), "{missing:?}");
     let relative = client
         .catalog(&CatalogRequest {
-            workspace: Some(PathBuf::from("relative")),
+            workspace: Some("relative".to_owned()),
         })
         .await
         .unwrap_err();
@@ -1312,7 +1319,7 @@ async fn plugin_templates_are_cataloged_and_run_with_params() {
     let client = client(&host);
     let catalog = client
         .catalog(&CatalogRequest {
-            workspace: Some(fixture.workspace.clone()),
+            workspace: Some(fixture.workspace.to_string_lossy().into_owned()),
         })
         .await
         .expect("catalog");
@@ -1352,7 +1359,7 @@ async fn plugin_templates_are_cataloged_and_run_with_params() {
 async fn client_of(host: &Arc<WorkflowHost>, fixture: &Fixture) -> Vec<String> {
     client(host)
         .catalog(&CatalogRequest {
-            workspace: Some(fixture.workspace.clone()),
+            workspace: Some(fixture.workspace.to_string_lossy().into_owned()),
         })
         .await
         .expect("catalog")
@@ -1485,7 +1492,7 @@ async fn disabling_a_runtime_plugin_reports_its_scripts_as_runtime_disabled() {
         async move {
             client(&host)
                 .catalog(&CatalogRequest {
-                    workspace: Some(workspace),
+                    workspace: Some(workspace.to_string_lossy().into_owned()),
                 })
                 .await
                 .expect("catalog")
@@ -1848,7 +1855,7 @@ prompt = "Review."
         .preview_approvals(
             &bcode_workflow_plugin_models::approvals::PreviewApprovalsRequest {
                 definition: "pipeline".to_owned(),
-                workspace: Some(fixture.workspace.clone()),
+                workspace: Some(fixture.workspace.to_string_lossy().into_owned()),
             },
         )
         .await

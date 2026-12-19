@@ -96,7 +96,7 @@ async fn a_live_graph_starts_from_the_whole_outline(backend: Backend) {
     );
     let cluster = &parked.clusters[0];
     assert_eq!(cluster.kind, ClusterKind::Map);
-    assert_eq!(cluster.summary[&NodeStatus::Planned], 1);
+    assert_eq!(cluster.summary[NodeStatus::Planned.as_str()], 1);
     live.catch_up().await.expect("catch up");
     assert_eq!(live.graph(), parked);
 
@@ -128,7 +128,7 @@ async fn a_live_graph_starts_from_the_whole_outline(backend: Backend) {
             .iter()
             .all(|edge| edge.from.as_str() != "work/w" && edge.to.as_str() != "work/w")
     );
-    assert_eq!(done.clusters[0].summary[&NodeStatus::Completed], 2);
+    assert_eq!(done.clusters[0].summary[NodeStatus::Completed.as_str()], 2);
     live.catch_up().await.expect("catch up");
     assert_eq!(live.graph(), done);
 }
@@ -233,9 +233,7 @@ async fn plan_edits_reshape_the_outline(backend: Backend) {
                 target: None,
                 ops: vec![
                     PlanOp::RemoveStep { key: "b".into() },
-                    PlanOp::AddStep {
-                        step: Box::new(map("fan", "[1]").with_needs(["a"])),
-                    },
+                    PlanOp::add_step(&map("fan", "[1]").with_needs(["a"])),
                 ],
             },
         )

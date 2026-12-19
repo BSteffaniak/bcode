@@ -221,7 +221,7 @@ impl Tx<'_> {
             effect_open: None,
             retry: spec.retry,
             attempt: 0,
-            output_schema: spec.output_schema,
+            output_schema: spec.output_schema.map(|schema| schema.0),
             timeout_ms: spec.timeout_ms,
             timed_out: false,
             abort_requested: false,

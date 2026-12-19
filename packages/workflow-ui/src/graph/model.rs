@@ -94,7 +94,7 @@ impl GraphModel {
     #[must_use]
     pub fn parent(&self, key: &StepKey) -> Option<StepKey> {
         let (parent, _) = key.as_str().rsplit_once('/')?;
-        let parent = StepKey::new(parent);
+        let parent = StepKey::from(parent);
         self.by_key.contains_key(&parent).then_some(parent)
     }
 

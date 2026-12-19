@@ -236,7 +236,7 @@ async fn subcommand(command: GoalCommand) -> Result<i32, String> {
             let started = workflows
                 .continue_run(
                     templates::GOAL,
-                    &RunId::new(run.clone()),
+                    &RunId::from(run.clone()),
                     max_iterations,
                     &launch,
                 )
@@ -248,7 +248,7 @@ async fn subcommand(command: GoalCommand) -> Result<i32, String> {
         }
         GoalCommand::Answer { run, answer } => {
             workflows
-                .answer(&RunId::new(run.clone()), &answer.join(" "))
+                .answer(&RunId::from(run.clone()), &answer.join(" "))
                 .await?;
             println!("answered goal run {run}; it plans again with your answer");
             Ok(0)

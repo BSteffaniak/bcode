@@ -8,18 +8,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::runs::RunSnapshot;
 use crate::workflow::TaskId;
-
-/// What an agent step's session waits on a person for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PersonWait {
-    /// A tool call waits for a permission decision.
-    Permission,
-    /// The agent asked a question or waits for a form to be filled in.
-    Input,
-}
+use crate::{PersonWait, RunSnapshot};
 
 impl PersonWait {
     /// What the step needs, as status text says it (`needs approval`).

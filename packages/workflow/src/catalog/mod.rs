@@ -116,7 +116,11 @@ pub fn standard_roots(
 ) -> Vec<DiscoveryRoot> {
     let mut roots = Vec::new();
     let mut add = |path: PathBuf, kind: RootKind, tier: u32| {
-        roots.push(DiscoveryRoot { path, kind, tier });
+        roots.push(DiscoveryRoot {
+            path: path.to_string_lossy().into_owned(),
+            kind,
+            tier,
+        });
     };
     if let Some(workspace) = workspace {
         add(
@@ -210,11 +214,10 @@ async fn pin(
 /// The package an entry exports from, if any.
 fn package_of<'a>(catalog: &'a Catalog, entry: &CatalogEntry) -> Option<&'a CatalogPackage> {
     let export = entry.package.as_ref()?;
-    let directory = entry.path.as_deref()?.parent()?;
-    catalog
-        .packages
-        .iter()
-        .find(|package| package.name == export.package && package.path == directory)
+    let directory = std::path::Path::new(entry.path.as_deref()?).parent()?;
+    catalog.packages.iter().find(|package| {
+        package.name == export.package && std::path::Path::new(&package.path) == directory
+    })
 }
 
 /// Pin the runnable entry named `name`, and the valid members of its package, by content
@@ -237,7 +240,7 @@ pub async fn register(
     else {
         return Err(RegisterError::NotFound(name.to_owned()));
     };
-    let (Some(workflow), Readiness::Ready) = (&entry.definition, entry.readiness) else {
+    let (Some(workflow), Readiness::Ready) = (entry.workflow(), entry.readiness) else {
         return Err(RegisterError::NotRunnable {
             name: name.to_owned(),
             readiness: entry.readiness,
@@ -246,14 +249,14 @@ pub async fn register(
     };
     if let Some(package) = package_of(catalog, entry) {
         for member in &package.members {
-            if let Some(definition) = &member.definition
+            if let Some(definition) = member.workflow()
                 && !bcode_workflow_models::has_errors(&member.diagnostics)
             {
-                pin(storage, &member.path, definition, at).await?;
+                pin(storage, &member.path, &definition, at).await?;
             }
         }
     }
-    pin(storage, name, workflow, at).await
+    pin(storage, name, &workflow, at).await
 }
 
 #[cfg(test)]

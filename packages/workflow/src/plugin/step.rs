@@ -188,7 +188,7 @@ impl TaskKind for PluginStepKind {
         let mut request = StepRunRequest {
             kind: self.name.clone(),
             version: runtime.record().version,
-            run_id: runtime.run_id().to_string(),
+            run_id: runtime.run_id().clone(),
             task_id: crate::models::task_label(runtime.task_id()),
             step_key: runtime.record().step_key.as_ref().map(ToString::to_string),
             idempotency_key,
@@ -242,7 +242,7 @@ impl TaskKind for PluginStepKind {
                 handle,
                 poll_after_ms,
             } => {
-                let until = runtime.now().plus_millis(poll_after_ms);
+                let until = runtime.now().saturating_add(poll_after_ms);
                 runtime
                     .sleep(Some(until), Vec::new(), json!({ "handle": handle }))
                     .await
@@ -257,7 +257,7 @@ impl TaskKind for PluginStepKind {
             let request = StepAbortRequest {
                 kind: self.name.clone(),
                 version: record.version,
-                run_id: runtime.run_id().to_string(),
+                run_id: runtime.run_id().clone(),
                 task_id: crate::models::task_label(runtime.task_id()),
                 step_key: record.step_key.as_ref().map(ToString::to_string),
                 idempotency_key: idempotency_key(runtime),
@@ -276,7 +276,7 @@ impl TaskKind for PluginStepKind {
                 Err(PluginCallError::Service { code, .. }) if code == UNSUPPORTED_OPERATION => {}
                 Err(error) => tracing::warn!(
                     kind = self.name,
-                    task = runtime.task_id().0,
+                    task = runtime.task_id(),
                     %error,
                     "workflow: a plugin step's work may outlive its aborted task"
                 ),
