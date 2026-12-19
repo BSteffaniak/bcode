@@ -24616,7 +24616,7 @@ where
 /// Start one push-streamed provider turn (`run_turn`).
 ///
 /// This attaches the model-provider host bridge so a provider that refreshes credentials during
-/// the turn can persist them through `bcode.provider-auth-host`. Dropping or cancelling the
+/// the turn can persist them through `provider-auth/v1`. Dropping or cancelling the
 /// returned invocation cancels the provider's turn.
 async fn invoke_model_provider_run_turn_scoped(
     state: &ServerState,
@@ -31495,9 +31495,9 @@ fn auth_host_service_resolution_with_custody(
     request: bcode_tool::ToolInvocationServiceRequest,
     custody: Option<&dyn bcode_provider_auth::operations::AuthCredentialCustody>,
 ) -> bcode_tool::ToolInvocationServiceResolution {
-    use bcode_provider_auth_models::{AUTH_HOST_INTERFACE_ID, OP_INSPECT_SECURITY};
+    use bcode_provider_auth_models::host_contract;
 
-    if request.interface_id != AUTH_HOST_INTERFACE_ID {
+    if request.interface_id != host_contract::INTERFACE_ID_STR {
         return bcode_tool::ToolInvocationServiceResolution::Unsupported;
     }
     let runtime = if custody.is_some() {
@@ -31521,7 +31521,7 @@ fn auth_host_service_resolution_with_custody(
             }
         })
     };
-    if request.operation != OP_INSPECT_SECURITY {
+    if request.operation != host_contract::OP_INSPECT_SECURITY.as_str() {
         return bcode_provider_auth::operations::resolve_credential_update_service_request_with_custody(
             config,
             &runtime,
@@ -31531,9 +31531,11 @@ fn auth_host_service_resolution_with_custody(
             custody,
         );
     }
-    let Ok(inspection) = serde_json::from_value::<
-        bcode_provider_auth_models::AuthSecurityInspectionRequest,
-    >(request.payload) else {
+    // The invocation bridge carries JSON: the generated request type's.
+    let Ok(host_contract::client::InspectSecurityRequest {
+        request: inspection,
+    }) = serde_json::from_value(request.payload)
+    else {
         return bcode_tool::ToolInvocationServiceResolution::Failed {
             code: "invalid_request".to_owned(),
             message: "invalid provider-auth security inspection request".to_owned(),
@@ -31588,7 +31590,7 @@ fn auth_host_service_resolution_with_custody(
 /// Build the duplex bridge one model-provider turn invocation uses to reach host services.
 ///
 /// Provider plugins call back into the daemon during a turn to persist refreshed credentials
-/// through `bcode.provider-auth-host`. The bridge is bound to the provider's own `turn_id`
+/// through `provider-auth/v1`. The bridge is bound to the provider's own `turn_id`
 /// invocation identity and to the caller plugin so a plugin cannot mutate credentials it does not
 /// own or attribute a request to another turn. Requests outside the provider-auth interface are
 /// unsupported here: exchanges, inputs, and artifacts are tool-invocation capabilities.
@@ -67140,7 +67142,7 @@ library = "libbcode_shell_plugin.dylib"
         pub(super) static AFTER_TURN_ACCEPTANCE: fn();
     }
 
-    /// The provider-turn bridge only serves `bcode.provider-auth-host` requests, and only when the
+    /// The provider-turn bridge only serves `provider-auth/v1` requests, and only when the
     /// request carries the turn's own invocation identity and the caller owns the target provider.
     fn assert_cancelled_provider_bridge(
         bridge: &PluginInvocationBridge,
@@ -67158,16 +67160,17 @@ library = "libbcode_shell_plugin.dylib"
 
     #[test]
     fn model_provider_bridge_fences_invocation_identity_and_provider_ownership() {
+        use bcode_provider_auth_models::host_contract;
         let state = test_server_state_with_fake_provider(SessionManager::default());
         let update_request = |invocation_id: &str, provider_id: &str| {
             ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
                 invocation_id: invocation_id.to_owned(),
                 request_id: format!("{invocation_id}-credential-refresh"),
                 route_id: None,
-                interface_id: bcode_provider_auth_models::AUTH_HOST_INTERFACE_ID.to_owned(),
-                operation: bcode_provider_auth_models::OP_UPDATE_CREDENTIALS.to_owned(),
-                payload: serde_json::to_value(
-                    bcode_provider_auth_models::AuthCredentialUpdateRequest {
+                interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
+                operation: host_contract::OP_UPDATE_CREDENTIALS.as_str().to_owned(),
+                payload: serde_json::to_value(host_contract::client::UpdateCredentialsRequest {
+                    request: bcode_provider_auth_models::AuthCredentialUpdateRequest {
                         schema_version:
                             bcode_provider_auth_models::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
                         provider_id: provider_id.to_owned(),
@@ -67177,7 +67180,7 @@ library = "libbcode_shell_plugin.dylib"
                             Some("rotated".to_owned()),
                         )]),
                     },
-                )
+                })
                 .expect("update payload"),
             })
         };

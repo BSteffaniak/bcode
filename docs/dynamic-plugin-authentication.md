@@ -147,7 +147,7 @@ A plugin whose manifest declares `credential_delivery = "invocation"` (the defau
 the invocation-bound sensitive callback, and only for an invocation the host admitted and attached
 a resolver to. The host refuses that callback to every plugin without the declaration.
 
-Refresh persistence and security inspection use the versioned `bcode.provider-auth/v1` host service. Plugins submit semantic provider/profile IDs and credential replacements; caller ownership, vault location, storage keys, device-seal policy, and mutation are derived and validated by the host. A `None` replacement removes an optional credential atomically with the other updates.
+Refresh persistence and security inspection use the host service `provider-auth/v1`, declared in `packages/provider-auth/models/bpdl/provider-auth.bpdl` and generated into `bcode_provider_auth_models::host_contract` (`update-credentials`, `inspect-security`, `begin-refresh`, `commit-refresh`). A plugin sends the generated request types over its invocation bridge, which carries them as the JSON the JSON bridge reads; credential values are `@secret`, so the generated types never print them. Plugins submit semantic provider/profile IDs and credential replacements; caller ownership, vault location, storage keys, device-seal policy, and mutation are derived and validated by the host. A `None` replacement removes an optional credential atomically with the other updates.
 
 Native plugins are trusted in-process code and are not sandboxed. These contracts prevent accidental custody and cross-plugin access through supported APIs; they do not provide adversarial isolation from arbitrary native code.
 

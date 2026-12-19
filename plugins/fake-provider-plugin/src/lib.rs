@@ -291,7 +291,7 @@ fn register_fake_auth_provider(registrar: &AuthRegistrar) -> Result<(), PluginEr
         })
 }
 
-/// Persist a refreshed credential through the host-owned `bcode.provider-auth-host` bridge.
+/// Persist a refreshed credential through the host-owned `provider-auth/v1` bridge.
 ///
 /// Mirrors what a real provider does after rotating an OAuth token mid-turn: the plugin never
 /// touches the vault; it submits canonical credential IDs and the host binds ownership.
@@ -300,6 +300,7 @@ fn persist_fake_refreshed_token(
     request: &ModelTurnRequest,
     access_token: &str,
 ) -> Result<(), ProviderError> {
+    use bcode_provider_auth_models::host_contract;
     let Some(profile) = request
         .provider_context
         .auth
@@ -310,17 +311,19 @@ fn persist_fake_refreshed_token(
             "refreshed credentials require an owned auth profile",
         ));
     };
-    let payload = serde_json::to_value(bcode_provider_auth_models::AuthCredentialUpdateRequest {
-        schema_version: bcode_provider_auth_models::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-        provider_id: FAKE_AUTH_PROVIDER_ID.to_owned(),
-        profile: profile.to_owned(),
-        credentials: BTreeMap::from([
-            ("access_token".to_owned(), Some(access_token.to_owned())),
-            (
-                "expires_at".to_owned(),
-                Some(u64::MAX.saturating_sub(1).to_string()),
-            ),
-        ]),
+    let payload = serde_json::to_value(host_contract::client::UpdateCredentialsRequest {
+        request: bcode_provider_auth_models::AuthCredentialUpdateRequest {
+            schema_version: bcode_provider_auth_models::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+            provider_id: FAKE_AUTH_PROVIDER_ID.to_owned(),
+            profile: profile.to_owned(),
+            credentials: BTreeMap::from([
+                ("access_token".to_owned(), Some(access_token.to_owned())),
+                (
+                    "expires_at".to_owned(),
+                    Some(u64::MAX.saturating_sub(1).to_string()),
+                ),
+            ]),
+        },
     })
     .map_err(|error| fake_persist_error(format!("encode credential update: {error}")))?;
     let response = context
@@ -330,8 +333,8 @@ fn persist_fake_refreshed_token(
                 invocation_id: request.turn_id.clone(),
                 request_id: format!("{}-credential-refresh", request.turn_id),
                 route_id: None,
-                interface_id: bcode_provider_auth_models::AUTH_HOST_INTERFACE_ID.to_owned(),
-                operation: bcode_provider_auth_models::OP_UPDATE_CREDENTIALS.to_owned(),
+                interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
+                operation: host_contract::OP_UPDATE_CREDENTIALS.as_str().to_owned(),
                 payload,
             },
         ))

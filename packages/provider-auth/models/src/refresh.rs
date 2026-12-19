@@ -1,54 +1,10 @@
 //! Host-coordinated credential refresh contracts. Credential values never appear in Debug.
 
 use crate::{AuthContractError, AuthCredentialUpdateRequest};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
-/// Begin a serialized remote refresh before any external token exchange.
-pub const OP_BEGIN_REFRESH: &str = "begin_refresh";
-/// Durably commit a complete rotation before using or probing the new credentials.
-pub const OP_COMMIT_REFRESH: &str = "commit_refresh";
-
-/// Snapshot the invocation used to decide that refresh is necessary.
-/// All registered credentials must be present; absent optional values are `None`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthRefreshBeginRequest {
-    /// Credential-update compatibility version.
-    pub schema_version: u16,
-    /// Semantic provider identity.
-    pub provider_id: String,
-    /// Host-owned profile selection.
-    pub profile: String,
-    /// Complete pre-exchange snapshot, checked against current custody.
-    pub credentials: BTreeMap<String, Option<String>>,
-}
-
-/// Opaque host-issued identity. It grants no authority outside the bound profile and owner.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthRefreshBeginResponse {
-    /// Credential-update compatibility version.
-    pub schema_version: u16,
-    /// Single-use refresh identity; do not log it.
-    pub attempt: String,
-}
-
-/// Complete replacement of the registered credential record for one admitted attempt.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthRefreshCommitRequest {
-    /// Credential-update compatibility version.
-    pub schema_version: u16,
-    /// Semantic provider identity.
-    pub provider_id: String,
-    /// Host-owned profile selection.
-    pub profile: String,
-    /// Identity returned by begin, never a caller-selected lease or revision.
-    pub attempt: String,
-    /// Every registered credential, including explicit removal of absent optional values.
-    pub credentials: BTreeMap<String, Option<String>>,
-}
+pub use crate::provider_auth_bpdl::provider_auth::{
+    AuthRefreshBeginRequest, AuthRefreshBeginResponse, AuthRefreshCommitRequest,
+};
 
 impl AuthRefreshBeginRequest {
     /// Validate bounded input before host ownership checks.
@@ -83,23 +39,11 @@ impl AuthRefreshCommitRequest {
     }
 }
 
-macro_rules! redacted_debug {
-    ($type:ty, $name:literal) => {
-        impl std::fmt::Debug for $type {
-            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str(concat!($name, " { <redacted> }"))
-            }
-        }
-    };
-}
-redacted_debug!(AuthRefreshBeginRequest, "AuthRefreshBeginRequest");
-redacted_debug!(AuthRefreshBeginResponse, "AuthRefreshBeginResponse");
-redacted_debug!(AuthRefreshCommitRequest, "AuthRefreshCommitRequest");
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION;
+    use std::collections::BTreeMap;
 
     #[test]
     fn refresh_payload_debug_redacts_credentials_and_attempts() {
@@ -122,5 +66,23 @@ mod tests {
         let debug = format!("{commit:?}");
         assert!(!debug.contains("secret-value"));
         assert!(!debug.contains("opaque-attempt"));
+    }
+
+    #[test]
+    fn host_requests_refuse_undeclared_fields_and_redact_credentials() {
+        use crate::host_contract::client::UpdateCredentialsRequest;
+        let update = serde_json::json!({"request": {
+            "schema_version": AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+            "provider_id": "test",
+            "profile": "test",
+            "credentials": {"token": "secret-value", "refresh": null},
+        }});
+        let decoded: UpdateCredentialsRequest = serde_json::from_value(update.clone()).unwrap();
+        assert!(decoded.request.validate().is_ok());
+        assert_eq!(decoded.request.credentials["refresh"], None);
+        assert!(!format!("{:?}", decoded.request).contains("secret-value"));
+        let mut undeclared = update;
+        undeclared["request"]["vault_path"] = serde_json::json!("/elsewhere");
+        assert!(serde_json::from_value::<UpdateCredentialsRequest>(undeclared).is_err());
     }
 }

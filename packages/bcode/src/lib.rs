@@ -5027,8 +5027,11 @@ mod explicit_provider_auth_tests {
                     invocation_id: "turn".to_owned(),
                     request_id: "update".to_owned(),
                     route_id: None,
-                    interface_id: bcode_provider_auth_models::AUTH_HOST_INTERFACE_ID.to_owned(),
-                    operation: bcode_provider_auth_models::OP_UPDATE_CREDENTIALS.to_owned(),
+                    interface_id: bcode_provider_auth_models::host_contract::INTERFACE_ID_STR
+                        .to_owned(),
+                    operation: bcode_provider_auth_models::host_contract::OP_UPDATE_CREDENTIALS
+                        .as_str()
+                        .to_owned(),
                     payload: serde_json::Value::Null,
                 }),
                 bcode_plugin_sdk::ServiceCancellation::default(),

@@ -7,7 +7,7 @@ use bcode_model::{ProviderError, ProviderErrorCategory, ProviderRequestContext};
 use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation};
 use bcode_provider_auth_models::{
     AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, AuthRefreshBeginRequest, AuthRefreshBeginResponse,
-    AuthRefreshCommitRequest, OP_BEGIN_REFRESH, OP_COMMIT_REFRESH,
+    AuthRefreshCommitRequest, host_contract,
 };
 
 use super::{
@@ -34,7 +34,7 @@ fn host_request(
         invocation_id: invocation_id.to_owned(),
         request_id: format!("{invocation_id}-{operation}"),
         route_id: None,
-        interface_id: bcode_provider_auth_models::AUTH_HOST_INTERFACE_ID.to_owned(),
+        interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
         operation: operation.to_owned(),
         payload,
     })
@@ -53,8 +53,11 @@ where
     begin.validate().map_err(|_| reconnect())?;
     let response = match host(host_request(
         invocation_id,
-        OP_BEGIN_REFRESH,
-        serde_json::to_value(&begin).map_err(|_| reconnect())?,
+        host_contract::OP_BEGIN_REFRESH.as_str(),
+        serde_json::to_value(host_contract::client::BeginRefreshRequest {
+            request: begin.clone(),
+        })
+        .map_err(|_| reconnect())?,
     ))? {
         ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Failed {
             code,
@@ -188,8 +191,11 @@ where
     // Do not check cancellation here: a completed rotation must be durably committed first.
     let response = host(host_request(
         invocation_id,
-        OP_COMMIT_REFRESH,
-        serde_json::to_value(&commit).map_err(|_| reconnect())?,
+        host_contract::OP_COMMIT_REFRESH.as_str(),
+        serde_json::to_value(host_contract::client::CommitRefreshRequest {
+            request: commit.clone(),
+        })
+        .map_err(|_| reconnect())?,
     ))?;
     credential_update_result(response, &commit.credentials.keys().cloned().collect())?;
     Ok((settings, Some(commit.credentials)))
@@ -280,8 +286,8 @@ mod tests {
                 move |request| {
                     let ServiceBridgeRequest::InvokeService(request) = request else { panic!("host service") };
                     host_events.lock().expect("events").push(request.operation.clone());
-                    if request.operation == OP_BEGIN_REFRESH {
-                        let begin: AuthRefreshBeginRequest = serde_json::from_value(request.payload).expect("begin");
+                    if request.operation == host_contract::OP_BEGIN_REFRESH.as_str() {
+                        let begin: AuthRefreshBeginRequest = serde_json::from_value::<host_contract::client::BeginRefreshRequest>(request.payload).expect("begin").request;
                         assert_eq!(begin.credentials.len(), 6);
                         assert_eq!(begin.credentials["access_token"].as_deref(), Some("old-access"));
                         assert_eq!(begin.credentials["id_token"], None);
@@ -289,8 +295,8 @@ mod tests {
                         assert_eq!(begin.credentials["auth_mode"].as_deref(), Some("chatgpt"));
                         Ok(responded(serde_json::json!({"schema_version": AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, "attempt": "host-attempt"})))
                     } else {
-                        assert_eq!(request.operation, OP_COMMIT_REFRESH);
-                        let commit: AuthRefreshCommitRequest = serde_json::from_value(request.payload).expect("commit");
+                        assert_eq!(request.operation, host_contract::OP_COMMIT_REFRESH.as_str());
+                        let commit: AuthRefreshCommitRequest = serde_json::from_value::<host_contract::client::CommitRefreshRequest>(request.payload).expect("commit").request;
                         assert_eq!(commit.attempt, "host-attempt");
                         assert_eq!(commit.credentials.len(), 6);
                         assert_eq!(commit.credentials["access_token"].as_deref(), Some("new-access"));
@@ -306,7 +312,11 @@ mod tests {
         }).expect("runtime").expect("committed");
         assert_eq!(
             *events.lock().expect("events"),
-            vec![OP_BEGIN_REFRESH, "exchange", OP_COMMIT_REFRESH]
+            vec![
+                host_contract::OP_BEGIN_REFRESH.as_str(),
+                "exchange",
+                host_contract::OP_COMMIT_REFRESH.as_str()
+            ]
         );
         assert_eq!(
             result.1.expect("record")["id_token"].as_deref(),
@@ -363,7 +373,7 @@ mod tests {
         }).expect("runtime").expect_err("uncertain");
         assert_eq!(
             *calls.lock().expect("events"),
-            vec![OP_BEGIN_REFRESH, "exchange"]
+            vec![host_contract::OP_BEGIN_REFRESH.as_str(), "exchange"]
         );
         assert_eq!(error.code, "token_refresh_requires_reconnect");
         assert!(!error.message.contains("old-refresh"));
@@ -377,7 +387,7 @@ mod tests {
             refresh(settings, &context, "invocation", &ServiceCancellation::default(),
                 |request| {
                     let ServiceBridgeRequest::InvokeService(request) = request else { panic!("host service") };
-                    if request.operation == OP_BEGIN_REFRESH {
+                    if request.operation == host_contract::OP_BEGIN_REFRESH.as_str() {
                         Ok(responded(serde_json::json!({"schema_version": AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, "attempt": "host-attempt"})))
                     } else {
                         Ok(responded(serde_json::json!({"schema_version": AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, "updated_credentials": ["access_token"]})))
@@ -409,7 +419,10 @@ mod tests {
                 }).await
         }).expect("runtime").expect_err("cancelled");
         assert_eq!(error.category, ProviderErrorCategory::Cancelled);
-        assert_eq!(*calls.lock().expect("events"), vec![OP_BEGIN_REFRESH]);
+        assert_eq!(
+            *calls.lock().expect("events"),
+            vec![host_contract::OP_BEGIN_REFRESH.as_str()]
+        );
     }
 
     #[test]
@@ -422,10 +435,10 @@ mod tests {
             refresh(settings, &context, "invocation", &cancellation,
                 |request| {
                     let ServiceBridgeRequest::InvokeService(request) = request else { panic!("host service") };
-                    if request.operation == OP_BEGIN_REFRESH {
+                    if request.operation == host_contract::OP_BEGIN_REFRESH.as_str() {
                         Ok(responded(serde_json::json!({"schema_version": AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, "attempt": "host-attempt"})))
                     } else {
-                        let commit: AuthRefreshCommitRequest = serde_json::from_value(request.payload).expect("commit");
+                        let commit: AuthRefreshCommitRequest = serde_json::from_value::<host_contract::client::CommitRefreshRequest>(request.payload).expect("commit").request;
                         Ok(responded(serde_json::json!({"schema_version": AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
                             "updated_credentials": commit.credentials.keys().collect::<Vec<_>>() })))
                     }

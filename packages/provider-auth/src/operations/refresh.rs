@@ -10,9 +10,8 @@ use crate::{
     lifecycle::AuthVaultLifecycleError,
 };
 use bcode_provider_auth_models::{
-    AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, AUTH_HOST_INTERFACE_ID, AuthCredentialUpdateResponse,
-    AuthRefreshBeginRequest, AuthRefreshBeginResponse, AuthRefreshCommitRequest, OP_BEGIN_REFRESH,
-    OP_COMMIT_REFRESH,
+    AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, AuthCredentialUpdateResponse, AuthRefreshBeginRequest,
+    AuthRefreshBeginResponse, AuthRefreshCommitRequest, host_contract,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize as _;
@@ -275,22 +274,24 @@ pub fn resolve_refresh_service_request_with_custody<'registry>(
     custody: Option<&dyn AuthCredentialCustody>,
 ) -> bcode_tool::ToolInvocationServiceResolution {
     use bcode_tool::ToolInvocationServiceResolution as Resolution;
-    if request.interface_id != AUTH_HOST_INTERFACE_ID
-        || !matches!(
-            request.operation.as_str(),
-            OP_BEGIN_REFRESH | OP_COMMIT_REFRESH
-        )
+    let begin = request.operation == host_contract::OP_BEGIN_REFRESH.as_str();
+    if request.interface_id != host_contract::INTERFACE_ID_STR
+        || !(begin || request.operation == host_contract::OP_COMMIT_REFRESH.as_str())
     {
         return Resolution::Unsupported;
     }
-    let operation = if request.operation == OP_BEGIN_REFRESH {
-        serde_json::from_value::<AuthRefreshBeginRequest>(request.payload)
+    // The invocation bridge carries JSON: the generated request types', as the JSON bridge
+    // reads them.
+    let operation = if begin {
+        serde_json::from_value::<host_contract::client::BeginRefreshRequest>(request.payload)
             .ok()
+            .map(|call| call.request)
             .filter(|value| value.validate().is_ok())
             .map(RefreshOperation::Begin)
     } else {
-        serde_json::from_value::<AuthRefreshCommitRequest>(request.payload)
+        serde_json::from_value::<host_contract::client::CommitRefreshRequest>(request.payload)
             .ok()
+            .map(|call| call.request)
             .filter(|value| value.validate().is_ok())
             .map(RefreshOperation::Commit)
     };

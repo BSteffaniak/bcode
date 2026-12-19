@@ -15,10 +15,7 @@ pub mod external;
 pub mod managed;
 pub mod refresh;
 pub mod startup;
-pub use refresh::{
-    AuthRefreshBeginRequest, AuthRefreshBeginResponse, AuthRefreshCommitRequest, OP_BEGIN_REFRESH,
-    OP_COMMIT_REFRESH,
-};
+pub use refresh::{AuthRefreshBeginRequest, AuthRefreshBeginResponse, AuthRefreshCommitRequest};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -144,6 +141,27 @@ pub struct AuthPoolSummary {
 mod pooling;
 pub use pooling::*;
 
+/// The provider-auth host contract generated from `bpdl/provider-auth.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod provider_auth_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/provider_auth.rs"));
+}
+
+/// Interface identity, operations and endpoints of `provider-auth/v1`, the host's credential
+/// custody service for authentication providers.
+pub use provider_auth_bpdl::provider_auth as host_contract;
+pub use provider_auth_bpdl::provider_auth::{
+    AuthCredentialUpdateRequest, AuthCredentialUpdateResponse, AuthDiagnostic,
+    AuthDiagnosticSeverity, AuthSecurityInspectionRequest, AuthSecurityInspectionResponse,
+};
+
 /// Plugin service interface for normalized interactive authentication flows.
 pub const AUTH_INTERFACE_ID: &str = "bcode.auth/v1";
 /// Operation used to begin, continue, or cancel an interactive authentication flow.
@@ -169,30 +187,6 @@ pub const MAX_AUTH_WAIT_MILLIS: u64 = 5 * 60 * 1_000;
 
 /// Current schema version for host-owned credential update requests.
 pub const AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION: u16 = 1;
-/// Host application-service interface for provider-auth operations.
-pub const AUTH_HOST_INTERFACE_ID: &str = "bcode.provider-auth/v1";
-/// Operation used to persist refreshed credentials for the current owned profile.
-pub const OP_UPDATE_CREDENTIALS: &str = "update_credentials";
-
-/// Provider refresh result submitted to host-owned credential custody.
-///
-/// The caller identity, provider owner, vault path, storage profile, and backend keys are
-/// intentionally absent. The host binds those from the active invocation and selected profile.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthCredentialUpdateRequest {
-    pub schema_version: u16,
-    pub provider_id: String,
-    pub profile: String,
-    /// Credential replacements. `None` removes an optional credential atomically with updates.
-    pub credentials: BTreeMap<String, Option<String>>,
-}
-
-impl std::fmt::Debug for AuthCredentialUpdateRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("AuthCredentialUpdateRequest { <redacted> }")
-    }
-}
-
 impl AuthCredentialUpdateRequest {
     /// Validate portable bounds before host authorization or mutation.
     ///
@@ -228,29 +222,8 @@ impl AuthCredentialUpdateRequest {
     }
 }
 
-/// Secret-free result of one host-owned credential update.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthCredentialUpdateResponse {
-    pub schema_version: u16,
-    pub updated_credentials: Vec<String>,
-}
-
 /// Current schema version for semantic auth-security inspection.
 pub const AUTH_SECURITY_INSPECTION_SCHEMA_VERSION: u16 = 1;
-/// Operation used to inspect security for an authorized auth profile.
-pub const OP_INSPECT_SECURITY: &str = "inspect_security";
-
-/// Semantic request for host-owned auth security inspection.
-///
-/// Vault paths and device-seal implementation settings are intentionally absent and derived by the
-/// host from the authorized profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthSecurityInspectionRequest {
-    pub schema_version: u16,
-    pub provider_id: String,
-    pub profile: String,
-}
-
 impl AuthSecurityInspectionRequest {
     /// Validate portable request bounds.
     ///
@@ -266,22 +239,6 @@ impl AuthSecurityInspectionRequest {
         validate_id("provider_id", &self.provider_id)?;
         validate_id("profile", &self.profile)
     }
-}
-
-/// Secret-free semantic auth-security status.
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthSecurityInspectionResponse {
-    pub schema_version: u16,
-    pub provider_id: String,
-    pub profile: String,
-    pub policy: String,
-    pub vault_exists: bool,
-    pub profile_keys_enabled: bool,
-    pub profile_exists: bool,
-    pub profile_device_sealed: bool,
-    pub policy_satisfied: bool,
-    pub diagnostics: Vec<AuthDiagnostic>,
 }
 
 /// Stable provider registration contributed by one plugin.
@@ -1031,20 +988,6 @@ impl AuthFlowEffect {
     }
 }
 
-/// Structured non-secret authentication diagnostic.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthDiagnostic {
-    /// Stable diagnostic code.
-    pub code: String,
-    /// Diagnostic severity.
-    pub severity: AuthDiagnosticSeverity,
-    /// Non-secret user-facing message.
-    pub message: String,
-    /// Optional non-secret remediation.
-    #[serde(default)]
-    pub remediation: Option<String>,
-}
-
 impl AuthDiagnostic {
     fn validate(&self) -> Result<(), AuthContractError> {
         validate_id("diagnostic.code", &self.code)?;
@@ -1054,18 +997,6 @@ impl AuthDiagnostic {
         }
         Ok(())
     }
-}
-
-/// Authentication diagnostic severity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthDiagnosticSeverity {
-    /// Informational state.
-    Info,
-    /// Degraded but potentially usable state.
-    Warning,
-    /// Operation-blocking state.
-    Error,
 }
 
 /// Validation error for portable authentication contracts.

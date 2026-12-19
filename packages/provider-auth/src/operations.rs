@@ -538,10 +538,10 @@ pub struct RegisteredAuthProviderOwner<'a> {
     pub methods: &'a [AuthMethodContribution],
 }
 
-/// Host-owned resolution for one `bcode.provider-auth-host` bridge request.
+/// Host-owned resolution for one `provider-auth/v1` bridge request.
 ///
 /// Both the daemon and the embedded runtime route plugin-initiated
-/// [`bcode_provider_auth_models::OP_UPDATE_CREDENTIALS`] requests through this function so the
+/// `update-credentials` (and refresh) requests through this function so the
 /// ownership rules stay identical across hosts:
 ///
 /// * The caller plugin must be the plugin that registered the target auth provider.
@@ -582,15 +582,12 @@ pub fn resolve_credential_update_service_request_with_custody<'registry>(
     request: bcode_tool::ToolInvocationServiceRequest,
     custody: Option<&dyn AuthCredentialCustody>,
 ) -> bcode_tool::ToolInvocationServiceResolution {
-    use bcode_provider_auth_models::{AUTH_HOST_INTERFACE_ID, OP_UPDATE_CREDENTIALS};
+    use bcode_provider_auth_models::host_contract;
     use bcode_tool::ToolInvocationServiceResolution as Resolution;
 
-    if request.interface_id == AUTH_HOST_INTERFACE_ID
-        && matches!(
-            request.operation.as_str(),
-            bcode_provider_auth_models::OP_BEGIN_REFRESH
-                | bcode_provider_auth_models::OP_COMMIT_REFRESH
-        )
+    if request.interface_id == host_contract::INTERFACE_ID_STR
+        && (request.operation == host_contract::OP_BEGIN_REFRESH.as_str()
+            || request.operation == host_contract::OP_COMMIT_REFRESH.as_str())
     {
         return resolve_refresh_service_request_with_custody(
             config,
@@ -601,11 +598,16 @@ pub fn resolve_credential_update_service_request_with_custody<'registry>(
             custody,
         );
     }
-    if request.interface_id != AUTH_HOST_INTERFACE_ID || request.operation != OP_UPDATE_CREDENTIALS
+    if request.interface_id != host_contract::INTERFACE_ID_STR
+        || request.operation != host_contract::OP_UPDATE_CREDENTIALS.as_str()
     {
         return Resolution::Unsupported;
     }
-    let Ok(update) = serde_json::from_value::<AuthCredentialUpdateRequest>(request.payload) else {
+    // The invocation bridge carries JSON: the generated request type's, as the JSON bridge
+    // reads it.
+    let Ok(host_contract::client::UpdateCredentialsRequest { request: update }) =
+        serde_json::from_value(request.payload)
+    else {
         return Resolution::Failed {
             code: "invalid_request".to_owned(),
             message: "invalid provider-auth credential update request".to_owned(),
@@ -1159,23 +1161,29 @@ mod tests {
             invocation_id: "turn-1".to_owned(),
             request_id: "turn-1-credential-refresh".to_owned(),
             route_id: None,
-            interface_id: bcode_provider_auth_models::AUTH_HOST_INTERFACE_ID.to_owned(),
-            operation: bcode_provider_auth_models::OP_UPDATE_CREDENTIALS.to_owned(),
-            payload: serde_json::to_value(AuthCredentialUpdateRequest {
-                schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
-                provider_id: provider_id.to_owned(),
-                profile: profile.to_owned(),
-                credentials: BTreeMap::from([
-                    ("access_token".to_owned(), Some(access_token.to_owned())),
-                    (
-                        "refresh_token".to_owned(),
-                        Some("rotated-refresh".to_owned()),
-                    ),
-                    ("expires_at".to_owned(), Some("4102444800".to_owned())),
-                    ("id_token".to_owned(), None),
-                    ("account_id".to_owned(), None),
-                ]),
-            })
+            interface_id: bcode_provider_auth_models::host_contract::INTERFACE_ID_STR.to_owned(),
+            operation: bcode_provider_auth_models::host_contract::OP_UPDATE_CREDENTIALS
+                .as_str()
+                .to_owned(),
+            payload: serde_json::to_value(
+                bcode_provider_auth_models::host_contract::client::UpdateCredentialsRequest {
+                    request: AuthCredentialUpdateRequest {
+                        schema_version: AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION,
+                        provider_id: provider_id.to_owned(),
+                        profile: profile.to_owned(),
+                        credentials: BTreeMap::from([
+                            ("access_token".to_owned(), Some(access_token.to_owned())),
+                            (
+                                "refresh_token".to_owned(),
+                                Some("rotated-refresh".to_owned()),
+                            ),
+                            ("expires_at".to_owned(), Some("4102444800".to_owned())),
+                            ("id_token".to_owned(), None),
+                            ("account_id".to_owned(), None),
+                        ]),
+                    },
+                },
+            )
             .expect("update payload"),
         }
     }

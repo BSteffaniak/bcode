@@ -1,0 +1,145 @@
+/// Host-owned credential custody for authentication providers. A provider
+/// plugin names a semantic provider and profile; the host binds the caller,
+/// derives vault location, storage keys and device-seal policy from the
+/// authorized profile, and performs every mutation itself.
+plugin bcode.provider_auth version 1;
+
+capability PROVIDER_AUTH = bcode.provider_auth.custody;
+
+/// Credential persistence and security inspection for the caller's own
+/// providers. Calls travel over the invocation's service bridge, which binds
+/// the caller. The operations share one interface, so every one is a
+/// `command`.
+@capability(PROVIDER_AUTH)
+@interface-version(1)
+interface provider-auth {
+    /// Authentication diagnostic severity.
+    enum auth-diagnostic-severity {
+        /// Informational state.
+        info,
+        /// Degraded but potentially usable state.
+        warning,
+        /// Operation-blocking state.
+        error,
+    }
+
+    /// Structured non-secret authentication diagnostic.
+    record auth-diagnostic {
+        /// Stable diagnostic code.
+        code: string,
+        /// Diagnostic severity.
+        severity: auth-diagnostic-severity,
+        /// Non-secret user-facing message.
+        message: string,
+        /// Optional non-secret remediation.
+        remediation: string?,
+    }
+
+    /// Provider refresh result submitted to host-owned credential custody. The caller
+    /// identity, provider owner, vault path, storage profile and backend keys are absent:
+    /// the host binds them from the active invocation and the selected profile.
+    @strict
+    record auth-credential-update-request {
+        /// Credential-update compatibility version.
+        schema_version: u16,
+        /// Semantic provider identity.
+        provider_id: string,
+        /// Host-owned profile selection.
+        profile: string,
+        /// Credential replacements. `none` removes an optional credential atomically with
+        /// the updates.
+        @secret credentials: map<string, string?>,
+    }
+
+    /// Secret-free result of one credential update.
+    record auth-credential-update-response {
+        /// Credential-update compatibility version.
+        schema_version: u16,
+        /// Credentials the update wrote or removed.
+        updated_credentials: list<string>,
+    }
+
+    /// Semantic request for security inspection of an authorized profile. Vault paths and
+    /// device-seal settings are absent: the host derives them from the profile.
+    @strict
+    record auth-security-inspection-request {
+        /// Inspection compatibility version.
+        schema_version: u16,
+        /// Semantic provider identity.
+        provider_id: string,
+        /// Host-owned profile selection.
+        profile: string,
+    }
+
+    /// Secret-free semantic security status of one profile.
+    record auth-security-inspection-response {
+        /// Inspection compatibility version.
+        schema_version: u16,
+        provider_id: string,
+        profile: string,
+        /// The profile's effective vault policy.
+        policy: string,
+        vault_exists: bool,
+        profile_keys_enabled: bool,
+        profile_exists: bool,
+        profile_device_sealed: bool,
+        /// Whether the profile satisfies its policy.
+        policy_satisfied: bool,
+        diagnostics: list<auth-diagnostic>,
+    }
+
+    /// Snapshot of the credentials that made a provider decide to refresh, taken before
+    /// any external token exchange. Every registered credential is present; absent
+    /// optional values are `none`.
+    @strict
+    record auth-refresh-begin-request {
+        /// Credential-update compatibility version.
+        schema_version: u16,
+        /// Semantic provider identity.
+        provider_id: string,
+        /// Host-owned profile selection.
+        profile: string,
+        /// Complete pre-exchange snapshot, checked against current custody.
+        @secret credentials: map<string, string?>,
+    }
+
+    /// A host-issued refresh identity. It grants no authority outside the bound profile and
+    /// owner.
+    @strict
+    record auth-refresh-begin-response {
+        /// Credential-update compatibility version.
+        schema_version: u16,
+        /// Single-use refresh identity; never logged.
+        @secret attempt: string,
+    }
+
+    /// Complete replacement of the registered credential record for one admitted attempt.
+    @strict
+    record auth-refresh-commit-request {
+        /// Credential-update compatibility version.
+        schema_version: u16,
+        /// Semantic provider identity.
+        provider_id: string,
+        /// Host-owned profile selection.
+        profile: string,
+        /// Identity `begin-refresh` returned, never a caller-selected lease or revision.
+        @secret attempt: string,
+        /// Every registered credential, including explicit removal of absent optional values.
+        @secret credentials: map<string, string?>,
+    }
+
+    /// Persist refreshed credentials for an owned profile.
+    command update-credentials(request: auth-credential-update-request)
+        -> auth-credential-update-response;
+
+    /// Inspect the security of an owned profile.
+    command inspect-security(request: auth-security-inspection-request)
+        -> auth-security-inspection-response;
+
+    /// Begin a serialized remote refresh before any external token exchange.
+    command begin-refresh(request: auth-refresh-begin-request) -> auth-refresh-begin-response;
+
+    /// Durably commit a complete rotation before the new credentials are used or probed.
+    command commit-refresh(request: auth-refresh-commit-request)
+        -> auth-credential-update-response;
+}
