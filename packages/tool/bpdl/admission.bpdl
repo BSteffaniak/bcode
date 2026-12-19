@@ -6,6 +6,7 @@
 plugin bcode.tool_admission version 1;
 
 capability PROCESS_ADMISSION = bcode.tool_admission.process;
+capability WEB_ADMISSION = bcode.tool_admission.web;
 
 /// Caller-bound per-spawn authorization for normalized literal process facts.
 @capability(PROCESS_ADMISSION)
@@ -32,4 +33,14 @@ interface process-admission {
 
     /// Authorize one fully constructed process before it is spawned.
     command authorize(operation: process-operation) -> unit;
+}
+
+/// Normalized per-request web admission. A host it does not know is refused
+/// before any connection opens.
+@capability(WEB_ADMISSION)
+@interface-version(1)
+interface web-admission {
+    /// Admit one normalized URL before opening a connection to it: `https`, with a
+    /// host and no credentials.
+    command authorize(url: string) -> unit;
 }

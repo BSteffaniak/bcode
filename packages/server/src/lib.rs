@@ -32354,7 +32354,8 @@ async fn resolve_server_plugin_bridge_request(
         ServiceBridgeRequest::InvokeService(request)
             if request.interface_id
                 == bcode_tool::admission::process_admission::INTERFACE_ID_STR
-                || request.interface_id == bcode_tool::WEB_ADMISSION_INTERFACE_ID =>
+                || request.interface_id
+                    == bcode_tool::admission::web_admission::INTERFACE_ID_STR =>
         {
             let resolution =
                 admit_plugin_process(state, session_id, call, plugin_id, request, cancel_state)
@@ -32436,7 +32437,7 @@ fn decode_external_admission(
     request: &ToolInvocationServiceRequest,
 ) -> Result<bcode_agent_profile::ToolPolicyOperation, String> {
     use bcode_agent_profile::ToolPolicyOperation;
-    use bcode_tool::admission::process_admission;
+    use bcode_tool::admission::{process_admission, web_admission};
     if request.interface_id == process_admission::INTERFACE_ID_STR {
         if request.operation != process_admission::OP_AUTHORIZE.as_str() {
             return Err("unsupported external admission".into());
@@ -32453,24 +32454,23 @@ fn decode_external_admission(
             network_urls: operation.network_urls,
         });
     }
-    if request.operation != bcode_tool::OP_AUTHORIZE_WEB {
+    if request.interface_id != web_admission::INTERFACE_ID_STR
+        || request.operation != web_admission::OP_AUTHORIZE.as_str()
+    {
         return Err("unsupported external admission".into());
     }
-    let operation: ToolPolicyOperation = serde_json::from_value(request.payload.clone())
-        .map_err(|_| "invalid operation".to_owned())?;
-    match (&operation, request.interface_id.as_str()) {
-        (ToolPolicyOperation::Web { url: Some(url) }, bcode_tool::WEB_ADMISSION_INTERFACE_ID)
-            if url::Url::parse(url).is_ok_and(|url| {
-                url.scheme() == "https"
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.host_str().is_some()
-            }) =>
-        {
-            Ok(operation)
-        }
-        _ => Err("unsupported external admission".into()),
+    let web_admission::client::AuthorizeRequest { url } =
+        serde_json::from_value(request.payload.clone())
+            .map_err(|_| "invalid operation".to_owned())?;
+    if !url::Url::parse(&url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some()
+    }) {
+        return Err("unsupported external admission".into());
     }
+    Ok(ToolPolicyOperation::Web { url: Some(url) })
 }
 
 async fn admit_plugin_process(
@@ -77436,47 +77436,37 @@ mod external_admission_contract_tests {
 
     #[test]
     fn web_admission_does_not_accept_process_facts_or_unsafe_urls() {
+        use bcode_tool::admission::web_admission;
         let request = |payload| ToolInvocationServiceRequest {
             invocation_id: "caller".into(),
             request_id: "one".into(),
             route_id: None,
-            interface_id: bcode_tool::WEB_ADMISSION_INTERFACE_ID.into(),
-            operation: bcode_tool::OP_AUTHORIZE_WEB.into(),
+            interface_id: web_admission::INTERFACE_ID_STR.into(),
+            operation: web_admission::OP_AUTHORIZE.as_str().into(),
             payload,
         };
-        assert!(
-            decode_external_admission(&request(
-                serde_json::to_value(bcode_agent_profile::ToolPolicyOperation::Web {
-                    url: Some("https://commons.wikimedia.org/w/api.php".into())
-                })
+        let url = |url: &str| {
+            serde_json::to_value(web_admission::client::AuthorizeRequest { url: url.into() })
                 .unwrap()
-            ))
-            .is_ok()
+        };
+        assert_eq!(
+            decode_external_admission(&request(url("https://commons.wikimedia.org/w/api.php")))
+                .unwrap(),
+            bcode_agent_profile::ToolPolicyOperation::Web {
+                url: Some("https://commons.wikimedia.org/w/api.php".into())
+            }
         );
-        for url in [
+        for unsafe_url in [
             "http://example.com",
             "https://secret@example.com",
             "file:///tmp/x",
         ] {
-            assert!(
-                decode_external_admission(&request(
-                    serde_json::to_value(bcode_agent_profile::ToolPolicyOperation::Web {
-                        url: Some(url.into())
-                    })
-                    .unwrap()
-                ))
-                .is_err()
-            );
+            assert!(decode_external_admission(&request(url(unsafe_url))).is_err());
         }
-        assert!(
-            decode_external_admission(&request(
-                serde_json::to_value(bcode_agent_profile::ToolPolicyOperation::Read {
-                    paths: vec!["/tmp/x".into()]
-                })
-                .unwrap()
-            ))
-            .is_err()
-        );
+        let read = bcode_agent_profile::ToolPolicyOperation::Read {
+            paths: vec!["/tmp/x".into()],
+        };
+        assert!(decode_external_admission(&request(serde_json::to_value(read).unwrap())).is_err());
     }
 }
 

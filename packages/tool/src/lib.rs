@@ -19,14 +19,13 @@ pub use bcode_tool_models::{
     ToolPresentationUpdateError, ToolPresentationUpdateScope,
 };
 pub use contracts::{
-    OP_AUTHORIZE_WEB, PreparedToolInvocation, TOOL_ARTIFACT_CONTEXT_SCHEMA,
-    TOOL_ARTIFACT_CONTEXT_SCHEMA_VERSION, TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA,
-    TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA_VERSION, TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA,
-    TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA, TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA_VERSION,
-    TOOL_WORKSPACE_CONTEXT_SCHEMA, TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION, ToolArtifactWriteRequest,
-    ToolArtifactWriteResolution, ToolBcodeRuntimeContext, ToolExecutionOptions,
-    ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolInvocationServiceRoute,
-    ToolSessionRuntimeContext, WEB_ADMISSION_INTERFACE_ID,
+    PreparedToolInvocation, TOOL_ARTIFACT_CONTEXT_SCHEMA, TOOL_ARTIFACT_CONTEXT_SCHEMA_VERSION,
+    TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA, TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA_VERSION,
+    TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA, TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA,
+    TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA_VERSION, TOOL_WORKSPACE_CONTEXT_SCHEMA,
+    TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION, ToolArtifactWriteRequest, ToolArtifactWriteResolution,
+    ToolBcodeRuntimeContext, ToolExecutionOptions, ToolInvocationServiceRequest,
+    ToolInvocationServiceResolution, ToolInvocationServiceRoute, ToolSessionRuntimeContext,
 };
 
 pub use interaction::{

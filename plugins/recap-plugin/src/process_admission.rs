@@ -1,9 +1,7 @@
 //! Per-spawn admission for literal media argv, separate from recap tool permission.
-use bcode_plugin_sdk::{
-    ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse, ToolPolicyOperation,
-};
+use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_recap::process::{ProcessAdmission, ProcessError, ProcessRequest};
-use bcode_tool::admission::process_admission;
+use bcode_tool::admission::{process_admission, web_admission};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use std::{
     path::{Path, PathBuf},
@@ -26,10 +24,10 @@ impl ProcessAdmission for HostProcessAdmission {
                     invocation_id: self.invocation.clone(),
                     request_id: format!("web-{}", self.sequence.fetch_add(1, Ordering::Relaxed)),
                     route_id: None,
-                    interface_id: bcode_tool::WEB_ADMISSION_INTERFACE_ID.into(),
-                    operation: bcode_tool::OP_AUTHORIZE_WEB.into(),
-                    payload: serde_json::to_value(ToolPolicyOperation::Web {
-                        url: Some(url.into()),
+                    interface_id: web_admission::INTERFACE_ID_STR.into(),
+                    operation: web_admission::OP_AUTHORIZE.as_str().into(),
+                    payload: serde_json::to_value(web_admission::client::AuthorizeRequest {
+                        url: url.into(),
                     })
                     .map_err(|_| ProcessError::AdmissionDenied)?,
                 },

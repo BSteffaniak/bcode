@@ -141,11 +141,6 @@ pub struct PreparedToolInvocation {
     pub preparation: ToolPreparationResponse,
 }
 
-/// Normalized per-request web admission; unknown hosts reject without network effects.
-pub const WEB_ADMISSION_INTERFACE_ID: &str = "bcode.web-admission/v1";
-/// Admit one normalized URL before opening a connection.
-pub const OP_AUTHORIZE_WEB: &str = "authorize";
-
 /// Opaque nested service request issued by an active invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolInvocationServiceRequest {
