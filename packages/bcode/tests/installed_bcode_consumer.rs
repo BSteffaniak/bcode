@@ -33,6 +33,28 @@ fn consumer_app_starts_and_connects_to_the_installed_bcode() {
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::copy(env!("CARGO_BIN_EXE_bcode"), bin.join("bcode")).unwrap();
+    // Then prepare its daemon image, as an installer does (`server prepare-image`): the first
+    // executions of the newly installed file and of the image it publishes wait while the
+    // operating system validates each new file (on macOS, tens of seconds for this debug
+    // image on a loaded machine, printing nothing). That is installation work, done untimed
+    // here as there, not the consumer's or the daemon's startup.
+    let prepared = std::process::Command::new(bin.join("bcode"))
+        .args(["server", "prepare-image"])
+        .env_clear()
+        .env("PATH", &bin)
+        .env("HOME", root.path())
+        .env("BCODE_STATE_DIR", root.path().join("state"))
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("XDG_DATA_HOME", root.path().join("data"))
+        .current_dir(root.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        prepared.status.success(),
+        "installer image preparation failed: {}",
+        String::from_utf8_lossy(&prepared.stderr)
+    );
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

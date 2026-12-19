@@ -3381,21 +3381,16 @@ pub async fn prepare_daemon_image(endpoint: &IpcEndpoint) -> Result<(), DaemonSt
     };
     let _retention = DaemonImageUseGuard::acquire(&bcode_config::default_state_dir())?;
     let image = ensure_current_executable_cached()?;
-    let output = tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio::process::Command::new(image)
-            .arg("artifact-id")
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "prepared daemon image probe timed out",
-        )
-    })??;
+    // Unbounded on purpose: this execution exists to absorb the operating system's validation
+    // of the newly published image, which takes as long as it takes (tens of seconds for a
+    // large image on a loaded macOS machine). `artifact-id` itself only prints one line.
+    // Dropping this future kills the probe.
+    let output = tokio::process::Command::new(image)
+        .arg("artifact-id")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await?;
     if !output.status.success()
         || output.stdout != format!("{}\n", bcode_ipc::ArtifactId::current()).as_bytes()
     {

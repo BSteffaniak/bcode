@@ -61,7 +61,10 @@ impl DaemonTarget {
     ///
     /// `artifact-id` is the selected executable's supported identity interface. Neither the
     /// consumer executable nor a guessed digest-to-artifact conversion is used. The trusted
-    /// executable is invoked with no credentials/configuration payload and bounded output/time.
+    /// executable is invoked with no credentials/configuration payload and bounded output.
+    /// Its first execution after an install includes the operating system's validation of
+    /// the new file, which takes as long as it takes; callers bound the whole verification
+    /// by dropping the future, which kills the probe.
     ///
     /// # Errors
     /// Rejects invalid paths/digests, changed executable bytes, unsupported identity output,
@@ -342,17 +345,25 @@ async fn run_artifact_probe(
         .stdout
         .take()
         .ok_or(DaemonTargetError::IdentityUnavailable)?;
+    // No wall-clock bound: `artifact-id` does no work beyond printing one line, so all a
+    // deadline here could measure is the operating system admitting the executable. The
+    // first execution of a newly installed file waits while the system validates it (on
+    // macOS, tens of seconds for a large binary on a loaded machine, printing nothing),
+    // which no fixed bound tells from a hang. The output stays bounded, and the caller bounds
+    // the wait by dropping this future, which kills the probe.
     let mut bytes = Vec::new();
-    let status = tokio::time::timeout(Duration::from_secs(5), async {
-        (&mut stdout).take(257).read_to_end(&mut bytes).await?;
-        if bytes.len() > 256 {
-            return Err(std::io::Error::other("identity output exceeds limit"));
-        }
-        child.wait().await
-    })
-    .await
-    .map_err(|_| DaemonTargetError::IdentityUnavailable)?
-    .map_err(|_| DaemonTargetError::IdentityUnavailable)?;
+    (&mut stdout)
+        .take(257)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| DaemonTargetError::IdentityUnavailable)?;
+    if bytes.len() > 256 {
+        return Err(DaemonTargetError::IdentityUnavailable);
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|_| DaemonTargetError::IdentityUnavailable)?;
     if !status.success() {
         return Err(DaemonTargetError::IdentityUnavailable);
     }
