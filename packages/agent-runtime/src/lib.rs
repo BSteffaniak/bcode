@@ -486,6 +486,25 @@ pub enum AgentRuntimeEvent {
     Cancelled,
 }
 
+impl AgentRuntimeEvent {
+    /// The tool call this event reports the provider finished requesting, whether flat
+    /// ([`Self::ToolCallFinished`]) or positioned ([`Self::Output`]).
+    ///
+    /// Providers position their output on the `run_turn` stream, so a provider's tool calls
+    /// normally arrive positioned; the flat form remains for in-process providers.
+    #[must_use]
+    pub const fn finished_tool_call(&self) -> Option<&ToolCall> {
+        match self {
+            Self::ToolCallFinished(call)
+            | Self::Output {
+                event: bcode_model::ProviderOutputEvent::ToolCallFinished { call },
+                ..
+            } => Some(call),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Debug for AgentRuntimeEvent {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1999,10 +2018,8 @@ impl AgentRuntime {
             let calls = response
                 .events
                 .iter()
-                .filter_map(|event| match event {
-                    AgentRuntimeEvent::ToolCallFinished(call) => Some(call.clone()),
-                    _ => None,
-                })
+                .filter_map(AgentRuntimeEvent::finished_tool_call)
+                .cloned()
                 .collect::<Vec<_>>();
 
             if (!requires_tool_free_finalization || structured_output_finalization)
@@ -2859,7 +2876,8 @@ fn terminal_after_visible_output(
     let visible = events.iter().any(|event| {
         matches!(
             event,
-            AgentRuntimeEvent::TextDelta(_)
+            AgentRuntimeEvent::Output { .. }
+                | AgentRuntimeEvent::TextDelta(_)
                 | AgentRuntimeEvent::ReasoningDelta(_)
                 | AgentRuntimeEvent::ReasoningActivity(_)
                 | AgentRuntimeEvent::ToolCallStarted { .. }
@@ -5928,6 +5946,74 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(result_ids, ["call-1", "call-2"]);
         drop(requests);
+    }
+
+    /// Providers position their output on the `run_turn` stream; a positioned tool call is
+    /// as much a request for the tool as a flat one.
+    #[tokio::test]
+    async fn canonical_loop_runs_positioned_provider_tool_calls() {
+        let call = |id: &str, name: &str| ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: serde_json::Value::Null,
+        };
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let mut provider = MultiRoundProvider::new(
+            [
+                vec![
+                    ProviderTurnEvent::output(
+                        bcode_session_models::TurnOutputPosition::new(0),
+                        bcode_model::ProviderOutputEvent::ToolCallFinished {
+                            call: call("call-1", "first"),
+                        },
+                    ),
+                    ProviderTurnEvent::output(
+                        bcode_session_models::TurnOutputPosition::new(1),
+                        bcode_model::ProviderOutputEvent::ToolCallFinished {
+                            call: call("call-2", "second"),
+                        },
+                    ),
+                    ProviderTurnEvent::TurnFinished {
+                        stop_reason: StopReason::ToolCall,
+                    },
+                ],
+                vec![ProviderTurnEvent::TurnFinished {
+                    stop_reason: StopReason::EndTurn,
+                }],
+            ],
+            Arc::clone(&requests),
+        );
+        let catalog = UnifiedToolCatalog::new()
+            .with_inline_tool(tool_definition("first"))
+            .with_inline_tool(tool_definition("second"));
+        let observer = CountingRoundObserver::default();
+        let response = AgentRuntime::new()
+            .run_provider_tool_loop(
+                &mut provider,
+                AgentTurnRequest::new("model", "run tools"),
+                &catalog,
+                &AllowBatchAuthorization::default(),
+                &ContractTestInvoker::new(2),
+                &RuntimePermissionContext::default(),
+                &[],
+                ToolExecutionOptions::default(),
+                Arc::new(RuntimeStreamEventSink::default()),
+                InvocationCapabilities::default(),
+                &observer,
+                &NoopProviderRoundPlanner,
+            )
+            .await
+            .expect("positioned tool calls run like flat ones");
+
+        assert_eq!(response.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(observer.results.load(Ordering::SeqCst), 2);
+        let finished = response
+            .events
+            .iter()
+            .filter_map(AgentRuntimeEvent::finished_tool_call)
+            .map(|call| call.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(finished, ["call-1", "call-2"]);
     }
 
     #[tokio::test]

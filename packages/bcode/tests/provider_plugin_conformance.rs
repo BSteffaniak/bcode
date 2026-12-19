@@ -304,10 +304,9 @@ async fn static_provider_adapter_conforms_for_multiple_calls_and_sequential_fall
         .runtime
         .events
         .iter()
-        .filter_map(|event| match event {
-            bcode::AgentEvent::ToolCallFinished(call) => Some(call.id.as_str()),
-            _ => None,
-        })
+        // The provider positions its output on the run_turn stream, so its calls arrive as
+        // positioned output.
+        .filter_map(|event| event.finished_tool_call().map(|call| call.id.as_str()))
         .collect::<Vec<_>>();
     assert_eq!(ids, ["fake-call-0", "fake-call-1"]);
     assert!(bcode_fake_provider_plugin::fake_last_parallel_tool_policy());
