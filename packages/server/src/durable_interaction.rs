@@ -13,10 +13,9 @@ use bcode_plugin::interaction_controller::{
 use bcode_plugin::{PluginInvocationScope, PluginRuntimeHost};
 use bcode_plugin_models::interaction_controller::{
     DURABLE_INTERACTION_VERSION, DurableInteractionBinding, DurableInteractionInput,
-    DurableInteractionReceipt, DurableInteractionView, INTERACTION_CONTROLLER_INTERFACE,
-    INTERACTION_CONTROLLER_VERSION, InteractionControllerError, InteractionControllerRequest,
-    InteractionControllerSnapshot, InteractionControllerTransition, InteractionOutput,
-    ProducerInteractionCheckpoint,
+    DurableInteractionReceipt, DurableInteractionView, INTERACTION_CONTROLLER_VERSION,
+    InteractionControllerError, InteractionControllerRequest, InteractionControllerSnapshot,
+    InteractionControllerTransition, InteractionOutput, ProducerInteractionCheckpoint,
 };
 use bcode_plugin_sdk::ServiceCancellation;
 use bcode_session_models::{
@@ -1713,20 +1712,15 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         request: &InteractionControllerRequest,
         binding: &DurableInteractionBinding,
     ) -> Result<InteractionControllerTransition, InteractionControllerError> {
-        validate_controller_size(request)?;
-        let transition: InteractionControllerTransition = self
-            .plugins
-            .invoke_service_json_scoped_cancellable(
-                &binding.capability.route.producer_id,
-                INTERACTION_CONTROLLER_INTERFACE,
-                "transition",
-                request,
-                self.scope.clone(),
-                Duration::from_secs(10),
-                self.cancellation,
-            )
-            .await
-            .map_err(|_| InteractionControllerError::Unavailable)?;
+        let transition = bcode_plugin::interaction_controller::invoke_transition(
+            self.plugins,
+            &binding.capability.route.producer_id,
+            request,
+            self.scope.clone(),
+            Duration::from_secs(10),
+            self.cancellation,
+        )
+        .await?;
         validate_controller_size(&transition)?;
         if transition.version != INTERACTION_CONTROLLER_VERSION
             || transition.interaction_kind != binding.capability.route.interaction_kind

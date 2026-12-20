@@ -43,7 +43,9 @@ impl RustPlugin for QuestionPlugin {
 fn invoke_question_service(context: &NativeServiceContext) -> ServiceResponse {
     match context.request.interface_id.as_str() {
         _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(context),
-        "bcode.interaction-controller/v1" => question_controller::invoke(context),
+        bcode_plugin_models::interaction_controller::controller_contract::INTERFACE_ID_STR => {
+            question_controller::invoke(context)
+        }
         "bcode.interaction-durable/v1" => question_controller::invoke_durable(context),
         _ => ServiceResponse::error(
             "unsupported_interface",
@@ -314,6 +316,11 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         frontend: Some(question_tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
+    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+        bcode_plugin_models::interaction_controller::controller_contract::INTERFACE_ID,
+        bcode_plugin_models::interaction_controller::controller_contract::SERVICE_CONTRACT,
+        bcode_plugin_models::interaction_controller::bpdl::SERVICE_PACKAGES,
+    ))
 }
 
 bcode_plugin_sdk::define_plugin!(

@@ -1,0 +1,96 @@
+/// Dynamic interaction controllers: the producer of a pending exchange owns its
+/// transitions, and the host keeps the opaque controller state only while the
+/// exchange is pending. Inputs and outputs are renderer-neutral semantic values
+/// (`InteractionInput` and `InteractionOutput` JSON), owned and validated by the
+/// tool models.
+plugin bcode.interaction_controller version 1;
+
+capability INTERACTION_CONTROLLER = bcode.interaction.controller;
+
+/// Discover a producer's controller routes, open a controller for a pending
+/// exchange, and apply input to it. Every operation is a command: opening and input
+/// return new opaque state.
+@capability(INTERACTION_CONTROLLER)
+@interface-version(1)
+interface interaction-controller {
+    /// A producer-owned controller route.
+    @strict
+    record controller-route {
+        /// Exact producer owning the pending exchange.
+        producer_id: string,
+        /// Exact opaque exchange request schema.
+        exchange_schema: string,
+        /// First supported request schema version.
+        min_schema_version: u32,
+        /// Last supported request schema version, inclusive.
+        max_schema_version: u32,
+        /// Plugin-owned semantic kind.
+        interaction_kind: string,
+    }
+
+    /// Discovery of a producer's routes at a contract version.
+    @strict
+    record discovery-request {
+        /// Required contract version; future versions fail closed.
+        version: u32,
+    }
+
+    /// The routes one producer offers.
+    @strict
+    record discovery {
+        /// Contract version.
+        version: u32,
+        /// Bounded producer-owned routes.
+        routes: list<controller-route>,
+    }
+
+    /// Initialize a controller from a pending exchange.
+    @strict
+    record open-request {
+        /// Required contract version.
+        version: u32,
+        /// Pinned producer route.
+        route: controller-route,
+        /// Request schema version.
+        schema_version: u32,
+        /// Original exchange payload, never interpreted by the host.
+        payload: json,
+    }
+
+    /// Apply semantic input to the previous ephemeral controller state.
+    @strict
+    record input-request {
+        /// Required contract version.
+        version: u32,
+        /// Pinned producer route.
+        route: controller-route,
+        /// Opaque state from the previous transition.
+        state: json,
+        /// Renderer-neutral semantic input (an `InteractionInput`).
+        input: json,
+    }
+
+    /// A producer-owned transition; returning it commits nothing.
+    @strict
+    record transition {
+        /// Contract version.
+        version: u32,
+        /// Exact semantic kind from the pinned route.
+        interaction_kind: string,
+        /// Opaque ephemeral state; never exposed in public snapshots or persisted.
+        state: json,
+        /// Renderer-neutral presentation snapshot.
+        snapshot: json,
+        /// Semantic effect for the application owner (an `InteractionOutput`).
+        output: json,
+    }
+
+    /// The producer's routes.
+    command discover(request: discovery-request) -> discovery;
+
+    /// Open a controller for a pending exchange.
+    command open(request: open-request) -> transition;
+
+    /// Apply input to an open controller.
+    command input(request: input-request) -> transition;
+}

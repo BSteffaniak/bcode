@@ -2,6 +2,10 @@
 //!
 //! The plugin owns transitions. The host retains opaque state only for the lifetime
 //! of a pending exchange; neither state nor snapshots imply durable resumability.
+//!
+//! The controller service, `interaction-controller/v1` ([`controller_contract`]), is
+//! declared in `bpdl/interaction-controller.bpdl`. The domain types here keep the
+//! validation, and [`wire`] converts them to and from its records.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,8 +50,24 @@ impl InteractionControllerError {
     }
 }
 
-/// Independently versioned plugin service interface.
-pub const INTERACTION_CONTROLLER_INTERFACE: &str = "bcode.interaction-controller/v1";
+/// The interaction contracts generated from `bpdl/interaction-controller.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/interaction_controller.rs"));
+}
+
+/// Interface identity, operations and endpoints of `interaction-controller/v1`:
+/// `discover`, `open` and `input`.
+pub use bpdl::interaction_controller as controller_contract;
+
+pub mod wire;
 /// Current controller contract version.
 pub const INTERACTION_CONTROLLER_VERSION: u32 = 1;
 /// Maximum encoded request, state, snapshot or transition size.

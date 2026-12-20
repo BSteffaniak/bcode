@@ -6,12 +6,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use bcode_plugin_models::interaction_controller::wire::ControllerCall;
 use bcode_plugin_models::interaction_controller::{
-    INTERACTION_CONTROLLER_INTERFACE, INTERACTION_CONTROLLER_VERSION,
-    InteractionControllerDiscovery, InteractionControllerDiscoveryRequest,
-    InteractionControllerInput, InteractionControllerRequest, InteractionControllerRoute,
-    InteractionControllerSnapshot, InteractionControllerTransition, InteractionOutput,
-    MAX_CONTROLLER_BYTES, MAX_CONTROLLER_ROUTES,
+    INTERACTION_CONTROLLER_VERSION, InteractionControllerDiscovery,
+    InteractionControllerDiscoveryRequest, InteractionControllerInput,
+    InteractionControllerRequest, InteractionControllerRoute, InteractionControllerSnapshot,
+    InteractionControllerTransition, InteractionOutput, MAX_CONTROLLER_BYTES,
+    MAX_CONTROLLER_ROUTES, controller_contract,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -77,25 +78,27 @@ pub async fn discover_controller(
     if !plugins
         .registry()
         .service_registry()
-        .providers_for(INTERACTION_CONTROLLER_INTERFACE)
+        .providers_for(controller_contract::INTERFACE_ID_STR)
         .is_some_and(|providers| providers.contains(producer))
     {
         return Err(InteractionControllerError::Unsupported);
     }
     let discovery: InteractionControllerDiscovery = plugins
-        .invoke_service_json_scoped_cancellable(
+        .invoke_endpoint_scoped_cancellable::<controller_contract::client::DiscoverEndpoint>(
             producer,
-            INTERACTION_CONTROLLER_INTERFACE,
-            "discover",
-            &InteractionControllerDiscoveryRequest {
-                version: INTERACTION_CONTROLLER_VERSION,
+            &controller_contract::client::DiscoverRequest {
+                request: InteractionControllerDiscoveryRequest {
+                    version: INTERACTION_CONTROLLER_VERSION,
+                }
+                .into(),
             },
             scope,
             CONTROLLER_TIMEOUT,
             cancellation,
         )
         .await
-        .map_err(|_| InteractionControllerError::Unavailable)?;
+        .map_err(|_| InteractionControllerError::Unavailable)?
+        .into();
     select_controller_route(&discovery, producer, schema, schema_version)
 }
 
@@ -948,6 +951,7 @@ impl ControllerOpenTicket {
                 payload: self.payload.clone(),
             },
             scope,
+            CONTROLLER_TIMEOUT,
             &self.cancellation,
         )
         .await?;
@@ -971,6 +975,7 @@ impl ControllerInputTicket {
             &route.producer_id,
             &self.request,
             PluginInvocationScope::session(&self.session_id).with_client_id(&self.owner),
+            CONTROLLER_TIMEOUT,
             &self.cancellation,
         )
         .await
@@ -1034,26 +1039,48 @@ fn validate_transition(
     Ok(())
 }
 
-async fn invoke_transition(
+/// Send one controller request to its producer as the `open` or `input` operation it is,
+/// within `timeout` and the caller's cancellation.
+///
+/// # Errors
+/// Rejects oversized requests, unavailable or failing producers, and transitions that do
+/// not read back.
+pub async fn invoke_transition(
     plugins: &PluginRuntimeHost,
     producer: &str,
     request: &InteractionControllerRequest,
     scope: PluginInvocationScope,
+    timeout: Duration,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
 ) -> Result<InteractionControllerTransition, InteractionControllerError> {
+    use controller_contract::client::{InputEndpoint, InputRequest, OpenEndpoint, OpenRequest};
     validate_controller_size(request)?;
-    plugins
-        .invoke_service_json_scoped_cancellable(
-            producer,
-            INTERACTION_CONTROLLER_INTERFACE,
-            "transition",
-            request,
-            scope,
-            CONTROLLER_TIMEOUT,
-            cancellation,
-        )
-        .await
-        .map_err(|_| InteractionControllerError::Unavailable)
+    let transition = match ControllerCall::try_from(request.clone())? {
+        ControllerCall::Open(request) => {
+            plugins
+                .invoke_endpoint_scoped_cancellable::<OpenEndpoint>(
+                    producer,
+                    &OpenRequest { request },
+                    scope,
+                    timeout,
+                    cancellation,
+                )
+                .await
+        }
+        ControllerCall::Input(request) => {
+            plugins
+                .invoke_endpoint_scoped_cancellable::<InputEndpoint>(
+                    producer,
+                    &InputRequest { request },
+                    scope,
+                    timeout,
+                    cancellation,
+                )
+                .await
+        }
+    }
+    .map_err(|_| InteractionControllerError::Unavailable)?;
+    transition.try_into()
 }
 
 #[cfg(test)]

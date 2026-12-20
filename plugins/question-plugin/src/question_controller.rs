@@ -8,7 +8,7 @@ use bcode_plugin_models::interaction_controller::{
 };
 #[cfg(feature = "native")]
 use bcode_plugin_models::interaction_controller::{
-    InteractionControllerDiscovery, InteractionControllerDiscoveryRequest,
+    InteractionControllerDiscovery, controller_contract,
 };
 #[cfg(feature = "native")]
 use bcode_plugin_sdk::{NativeServiceContext, ServiceResponse};
@@ -465,45 +465,60 @@ pub fn route() -> InteractionControllerRoute {
 #[must_use]
 #[cfg(feature = "native")]
 pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
+    use bcode_plugin_models::interaction_controller::controller_contract::client::{
+        DiscoverEndpoint, InputEndpoint, OpenEndpoint,
+    };
+    use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
     if context.request.payload.len() > MAX_CONTROLLER_BYTES {
         return ServiceResponse::error(
             "controller_limit_exceeded",
             "question controller request exceeds size limit",
         );
     }
-    match context.request.operation.as_str() {
-        "discover" => {
-            let Ok(request) = context
-                .request
-                .payload_json::<InteractionControllerDiscoveryRequest>()
-            else {
-                return invalid();
-            };
-            if request.version != INTERACTION_CONTROLLER_VERSION {
-                return invalid();
-            }
-            super::question_native::json_response(&InteractionControllerDiscovery {
+    let request = &context.request;
+    let operation = request.operation.as_str();
+    let answer = |transition: Result<InteractionControllerTransition, ()>| {
+        transition
+            .and_then(|transition| transition.try_into().map_err(|_| ()))
+            .map_or_else(
+                |()| invalid(),
+                |transition| endpoint_response::<OpenEndpoint>(&transition),
+            )
+    };
+    if operation == controller_contract::OP_DISCOVER.as_str() {
+        let Ok(call) = decode_endpoint_request::<DiscoverEndpoint>(request) else {
+            return invalid();
+        };
+        if call.request.version != INTERACTION_CONTROLLER_VERSION {
+            return invalid();
+        }
+        return endpoint_response::<DiscoverEndpoint>(
+            &InteractionControllerDiscovery {
                 version: INTERACTION_CONTROLLER_VERSION,
                 routes: vec![route()],
-            })
-        }
-        "transition" => {
-            let Ok(request) = context
-                .request
-                .payload_json::<InteractionControllerRequest>()
-            else {
-                return invalid();
-            };
-            transition(request).map_or_else(
-                |_| invalid(),
-                |response| super::question_native::json_response(&response),
-            )
-        }
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported question controller operation",
-        ),
+            }
+            .into(),
+        );
     }
+    if operation == controller_contract::OP_OPEN.as_str() {
+        let Ok(call) = decode_endpoint_request::<OpenEndpoint>(request) else {
+            return invalid();
+        };
+        return answer(transition(call.request.into()).map_err(|_| ()));
+    }
+    if operation == controller_contract::OP_INPUT.as_str() {
+        let Ok(call) = decode_endpoint_request::<InputEndpoint>(request) else {
+            return invalid();
+        };
+        let Ok(request) = InteractionControllerRequest::try_from(call.request) else {
+            return invalid();
+        };
+        return answer(transition(request).map_err(|_| ()));
+    }
+    ServiceResponse::error(
+        "unsupported_operation",
+        "unsupported question controller operation",
+    )
 }
 
 #[cfg(feature = "native")]

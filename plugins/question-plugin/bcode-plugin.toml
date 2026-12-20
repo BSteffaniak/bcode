@@ -9,7 +9,7 @@ name         = "Question Tool"
 
 [[services]]
 description  = "Renderer-neutral semantic question interaction controller"
-interface_id = "bcode.interaction-controller/v1"
+interface_id = "interaction-controller/v1"
 name         = "Question Interaction Controller"
 
 [[services]]
