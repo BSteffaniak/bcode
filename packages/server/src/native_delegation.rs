@@ -1,7 +1,7 @@
 //! Native Bcode child-session delegation for authenticated tool invocations.
 //!
 //! A plugin tool invoked in a parent session reaches these operations through the host-owned
-//! [`NATIVE_DELEGATION_INTERFACE_ID`] route. Authority is bound to the invocation the host is
+//! `native-delegation/v1` route. Authority is bound to the invocation the host is
 //! executing, never to the payload: the caller is always the invoking session, and a child is
 //! controllable only when its canonical parent is that session and its canonical creation
 //! retains a [`SessionDelegationIntent`].
@@ -27,23 +27,17 @@ use bcode_plugin_sdk::child_outcome::ChildOutcome;
 use bcode_session_models::delegation::{
     MAX_DELEGATION_DETAIL_BYTES, MAX_DELEGATION_FAILURE_BYTES,
     MAX_DELEGATION_INTERACTION_PREVIEW_BYTES, MAX_DELEGATION_INTERACTION_RESOURCES,
-    MAX_DELEGATION_PENDING, MAX_DELEGATION_RESULT_PREVIEW_BYTES,
-    NATIVE_DELEGATION_CONTEXT_OPERATION, NATIVE_DELEGATION_CONTINUE_OPERATION,
-    NATIVE_DELEGATION_DELEGATE_OPERATION, NATIVE_DELEGATION_INTERFACE_ID,
-    NATIVE_DELEGATION_INTERRUPT_OPERATION, NATIVE_DELEGATION_RESULT_OPERATION,
-    NATIVE_DELEGATION_WAIT_OPERATION, NativeAdmissionResponse, NativeChildStatus,
-    NativeChildSummary, NativeContextRequest, NativeContextResponse, NativeContinueRequest,
-    NativeControlResponse, NativeDelegateRequest, NativeDelegationAgent, NativeDelegationLimits,
-    NativeDelegationWorktree, NativeInterruptRequest, NativePendingInteraction, NativePendingKind,
-    NativeResultRequest, NativeSummariesResponse, NativeWaitRequest, NativeWaitUntil,
-    SESSION_DELEGATION_INTENT_VERSION, SessionDelegationIntent, SessionDelegationPermissions,
-    bounded_single_line,
+    MAX_DELEGATION_PENDING, MAX_DELEGATION_RESULT_PREVIEW_BYTES, NativeAdmissionResponse,
+    NativeChildStatus, NativeChildSummary, NativeContextRequest, NativeContextResponse,
+    NativeContinueRequest, NativeControlResponse, NativeDelegateRequest, NativeDelegationAgent,
+    NativeDelegationLimits, NativeDelegationWorktree, NativeInterruptRequest,
+    NativePendingInteraction, NativePendingKind, NativeResultRequest, NativeSummariesResponse,
+    NativeWaitRequest, NativeWaitUntil, SESSION_DELEGATION_INTENT_VERSION, SessionDelegationIntent,
+    SessionDelegationPermissions, bounded_single_line,
 };
-use bcode_session_models::delegation_queue::{
-    DelegationQueueTask, DelegationTaskState, NATIVE_DELEGATION_DEQUEUE_OPERATION,
-    NATIVE_DELEGATION_DISPATCH_OPERATION, NATIVE_DELEGATION_ENQUEUE_OPERATION,
-    NATIVE_DELEGATION_QUEUE_OPERATION,
-};
+use bcode_session_models::delegation_queue::{DelegationQueueTask, DelegationTaskState};
+use bcode_session_models::delegation_wire::Operation;
+use bcode_session_models::native_delegation_bpdl::native_delegation::{self as contract, client};
 use bcode_session_models::{
     ClientId, ExecutionInteractionRoute, ModelTurnOutcome, SessionActivityQuery,
     SessionActivityScope, SessionActivityState, SessionChildCreateRequest, SessionEventKind,
@@ -314,11 +308,11 @@ pub async fn invocation(
     caller: Caller<'_>,
     request: ToolInvocationServiceRequest,
 ) -> ToolInvocationServiceResolution {
-    if request.interface_id != NATIVE_DELEGATION_INTERFACE_ID
+    if request.interface_id != contract::INTERFACE_ID_STR
         || request
             .route_id
             .as_deref()
-            .is_some_and(|route| route != NATIVE_DELEGATION_INTERFACE_ID)
+            .is_some_and(|route| route != contract::INTERFACE_ID_STR)
     {
         return ToolInvocationServiceResolution::Unsupported;
     }
@@ -333,52 +327,65 @@ pub async fn invocation(
             message: failure.message,
         };
     }
-    let outcome = match request.operation.as_str() {
-        NATIVE_DELEGATION_DELEGATE_OPERATION => match decode(request.payload) {
-            Ok(input) => encode(delegate(state, caller, input).await),
-            Err(failure) => Err(failure),
-        },
-        NATIVE_DELEGATION_CONTINUE_OPERATION => match decode(request.payload) {
-            Ok(input) => encode(continue_child(state, caller, input).await),
-            Err(failure) => Err(failure),
-        },
-        NATIVE_DELEGATION_RESULT_OPERATION => match decode(request.payload) {
-            Ok(input) => encode(result(state, caller, input).await),
-            Err(failure) => Err(failure),
-        },
-        NATIVE_DELEGATION_WAIT_OPERATION => match decode(request.payload) {
-            Ok(input) => encode(wait(state, caller, input).await),
-            Err(failure) => Err(failure),
-        },
-        NATIVE_DELEGATION_INTERRUPT_OPERATION => match decode(request.payload) {
-            Ok(input) => encode(interrupt(state, caller, input).await),
-            Err(failure) => Err(failure),
-        },
-        NATIVE_DELEGATION_CONTEXT_OPERATION => match decode(request.payload) {
-            Ok(input) => encode(context(state, caller, input).await),
-            Err(failure) => Err(failure),
-        },
-        NATIVE_DELEGATION_ENQUEUE_OPERATION => match decode(request.payload) {
-            Ok(input) => encode(crate::delegation_queue::enqueue(state, caller, input).await),
-            Err(failure) => Err(failure),
-        },
-        NATIVE_DELEGATION_QUEUE_OPERATION => match decode(request.payload) {
-            Ok(input) => encode(crate::delegation_queue::queue(state, caller, input).await),
-            Err(failure) => Err(failure),
-        },
-        NATIVE_DELEGATION_DEQUEUE_OPERATION => match decode(request.payload) {
-            Ok(input) => encode(crate::delegation_queue::dequeue(state, caller, input).await),
-            Err(failure) => Err(failure),
-        },
-        NATIVE_DELEGATION_DISPATCH_OPERATION => match decode(request.payload) {
-            Ok(input) => encode(crate::delegation_queue::dispatch(state, caller, input).await),
-            Err(failure) => Err(failure),
-        },
-        bcode_session_models::outcome_ledger::NATIVE_DELEGATION_LEDGER_OPERATION => {
-            match decode(request.payload) {
-                Ok(input) => encode(crate::outcome_ledger::ledger(state, caller, input).await),
-                Err(failure) => Err(failure),
-            }
+    let operation = request.operation.as_str();
+    let payload = request.payload;
+    let outcome = match operation {
+        _ if operation == contract::OP_DELEGATE.as_str() => {
+            serve::<client::DelegateEndpoint, _, _>(payload, |input| delegate(state, caller, input))
+                .await
+        }
+        _ if operation == contract::OP_CONTINUE_CHILD.as_str() => {
+            serve::<client::ContinueChildEndpoint, _, _>(payload, |input| {
+                continue_child(state, caller, input)
+            })
+            .await
+        }
+        _ if operation == contract::OP_RESULT.as_str() => {
+            serve::<client::ResultEndpoint, _, _>(payload, |input| result(state, caller, input))
+                .await
+        }
+        _ if operation == contract::OP_WAIT.as_str() => {
+            serve::<client::WaitEndpoint, _, _>(payload, |input| wait(state, caller, input)).await
+        }
+        _ if operation == contract::OP_INTERRUPT.as_str() => {
+            serve::<client::InterruptEndpoint, _, _>(payload, |input| {
+                interrupt(state, caller, input)
+            })
+            .await
+        }
+        _ if operation == contract::OP_CONTEXT.as_str() => {
+            serve::<client::ContextEndpoint, _, _>(payload, |input| context(state, caller, input))
+                .await
+        }
+        _ if operation == contract::OP_ENQUEUE.as_str() => {
+            serve::<client::EnqueueEndpoint, _, _>(payload, |input| {
+                crate::delegation_queue::enqueue(state, caller, input)
+            })
+            .await
+        }
+        _ if operation == contract::OP_QUEUE.as_str() => {
+            serve::<client::QueueEndpoint, _, _>(payload, |input| {
+                crate::delegation_queue::queue(state, caller, input)
+            })
+            .await
+        }
+        _ if operation == contract::OP_DEQUEUE.as_str() => {
+            serve::<client::DequeueEndpoint, _, _>(payload, |input| {
+                crate::delegation_queue::dequeue(state, caller, input)
+            })
+            .await
+        }
+        _ if operation == contract::OP_DISPATCH.as_str() => {
+            serve::<client::DispatchEndpoint, _, _>(payload, |input| {
+                crate::delegation_queue::dispatch(state, caller, input)
+            })
+            .await
+        }
+        _ if operation == contract::OP_LEDGER.as_str() => {
+            serve::<client::LedgerEndpoint, _, _>(payload, |input| {
+                crate::outcome_ledger::ledger(state, caller, input)
+            })
+            .await
         }
         _ => return ToolInvocationServiceResolution::Unsupported,
     };
@@ -388,19 +395,28 @@ pub async fn invocation(
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(payload: serde_json::Value) -> Result<T, Failure> {
-    serde_json::from_value(payload)
-        .map_err(|_| Failure::new("native_delegation_invalid_request", "invalid request"))
-}
-
-fn encode<T: serde::Serialize>(outcome: Result<T, Failure>) -> Result<serde_json::Value, Failure> {
-    outcome.and_then(|value| {
-        serde_json::to_value(value).map_err(|_| {
-            Failure::new(
-                "native_delegation_unavailable",
-                "response could not be encoded",
-            )
-        })
+/// Serve one operation `E`: read the domain request its generated request frame (as JSON)
+/// carries, run `operation`, and answer `E`'s generated response (as JSON).
+async fn serve<E, F, Fut>(
+    payload: serde_json::Value,
+    operation: F,
+) -> Result<serde_json::Value, Failure>
+where
+    E: Operation,
+    E::Request: serde::de::DeserializeOwned,
+    E::Response: serde::Serialize,
+    F: FnOnce(E::Asked) -> Fut,
+    Fut: std::future::Future<Output = Result<E::Answer, Failure>>,
+{
+    let input = serde_json::from_value::<E::Request>(payload)
+        .map(E::asked)
+        .map_err(|_| Failure::new("native_delegation_invalid_request", "invalid request"))?;
+    let answer = operation(input).await?;
+    serde_json::to_value(E::response(answer)).map_err(|_| {
+        Failure::new(
+            "native_delegation_unavailable",
+            "response could not be encoded",
+        )
     })
 }
 

@@ -92,7 +92,7 @@ maximum parallel throughput; integrate each child's branch afterwards (merge or 
 
 ## Authority
 
-Plugins reach the host through the `bcode.native-delegation/v1` interface. The route is offered
+Plugins reach the host through the `native-delegation/v1` interface. The route is offered
 only to tool invocations, and the host binds every request to the invoking session and tool
 call; the payload cannot name a different caller.
 

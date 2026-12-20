@@ -10,11 +10,10 @@ use bcode_session_models::delegation::{
 };
 use bcode_session_models::delegation_queue::{
     DelegationTaskState, MAX_ENQUEUE_BATCH, MAX_QUEUE_DEPENDENCIES, MAX_QUEUE_LEDGER_REFS,
-    MAX_QUEUE_PRIORITY, NATIVE_DELEGATION_DEQUEUE_OPERATION, NATIVE_DELEGATION_DISPATCH_OPERATION,
-    NATIVE_DELEGATION_ENQUEUE_OPERATION, NATIVE_DELEGATION_QUEUE_OPERATION, NativeDequeueAction,
-    NativeDequeueRequest, NativeDispatchRequest, NativeEnqueueRequest, NativeEnqueueTask,
-    NativeQueueRequest, NativeQueueResponse,
+    MAX_QUEUE_PRIORITY, NativeDequeueAction, NativeDequeueRequest, NativeDispatchRequest,
+    NativeEnqueueRequest, NativeEnqueueTask, NativeQueueRequest, NativeQueueResponse,
 };
+use bcode_session_models::native_delegation_bpdl::native_delegation::client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -289,11 +288,7 @@ pub fn enqueue(
         Ok(request) => request,
         Err(message) => return invalid(&message),
     };
-    match crate::native::call::<NativeQueueResponse>(
-        app,
-        NATIVE_DELEGATION_ENQUEUE_OPERATION,
-        &request,
-    ) {
+    match crate::native::call::<client::EnqueueEndpoint>(app, &request) {
         Ok(response) => {
             let mut output = present(&response);
             output["status"] = json!("enqueued");
@@ -313,11 +308,7 @@ pub fn queue(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcome 
     let request = NativeQueueRequest {
         limits: settings.limits,
     };
-    match crate::native::call::<NativeQueueResponse>(
-        app,
-        NATIVE_DELEGATION_QUEUE_OPERATION,
-        &request,
-    ) {
+    match crate::native::call::<client::QueueEndpoint>(app, &request) {
         Ok(response) if response.target_concurrency == 0 => Outcome::ok(json!({
             "tasks": [],
             "note": "This session has no work queue. harness.enqueue creates one.",
@@ -352,11 +343,7 @@ pub fn dequeue(app: &dyn ManagedApplication, input: &DequeueInput) -> Outcome {
         Ok(request) => request,
         Err(message) => return invalid(&message),
     };
-    match crate::native::call::<NativeQueueResponse>(
-        app,
-        NATIVE_DELEGATION_DEQUEUE_OPERATION,
-        &request,
-    ) {
+    match crate::native::call::<client::DequeueEndpoint>(app, &request) {
         Ok(response) => {
             let mut output = present(&response);
             if !response.skipped.is_empty() {
@@ -386,11 +373,7 @@ pub fn dispatch(
             .queue_concurrency
             .min(settings.limits.max_active_children),
     };
-    match crate::native::call::<NativeQueueResponse>(
-        app,
-        NATIVE_DELEGATION_DISPATCH_OPERATION,
-        &request,
-    ) {
+    match crate::native::call::<client::DispatchEndpoint>(app, &request) {
         Ok(response) => Outcome::ok(present(&response)),
         Err(failure) => crate::native::native_failure(None, "dispatch", &failure),
     }
@@ -522,18 +505,21 @@ mod tests {
         assert!(!outcome.is_error, "{}", outcome.output);
         let _ = enqueue(&recorder, &scope, "call-1", &input, settings);
         let calls = recorder.calls.borrow();
-        let tasks = &calls[0].1["tasks"];
-        assert_eq!(calls[0].0, NATIVE_DELEGATION_ENQUEUE_OPERATION);
+        let tasks = &calls[0].1["request"]["tasks"];
+        assert_eq!(
+            calls[0].0,
+            bcode_session_models::native_delegation_bpdl::native_delegation::OP_ENQUEUE.as_str()
+        );
         // Identical prompts in one call still get distinct tasks; a retry derives the same ones.
         assert_ne!(
             tasks[0]["request"]["child_id"],
             tasks[1]["request"]["child_id"]
         );
-        assert_eq!(tasks, &calls[1].1["tasks"]);
+        assert_eq!(tasks, &calls[1].1["request"]["tasks"]);
         assert_eq!(tasks[0]["priority"], 5);
         assert_eq!(tasks[1]["depends_on"][0], "a");
         assert_eq!(tasks[0]["request"]["cancel_with_turn"], false);
-        assert_eq!(calls[0].1["default_concurrency"], 4);
+        assert_eq!(calls[0].1["request"]["default_concurrency"], 4);
     }
 
     #[test]

@@ -12,17 +12,15 @@
 
 use bcode_session_models::SessionId;
 use bcode_session_models::delegation::{
-    MAX_DELEGATION_WAIT_MS, NATIVE_DELEGATION_CONTEXT_OPERATION,
-    NATIVE_DELEGATION_CONTINUE_OPERATION, NATIVE_DELEGATION_DELEGATE_OPERATION,
-    NATIVE_DELEGATION_INTERRUPT_OPERATION, NATIVE_DELEGATION_RESULT_OPERATION,
-    NATIVE_DELEGATION_WAIT_OPERATION, NativeAdmissionResponse, NativeChildStatus,
-    NativeChildSummary, NativeContextRequest, NativeContextResponse, NativeContinueRequest,
-    NativeControlResponse, NativeDelegateRequest, NativeDelegationLimits, NativeInterruptRequest,
+    MAX_DELEGATION_WAIT_MS, NativeChildStatus, NativeChildSummary, NativeContextRequest,
+    NativeContinueRequest, NativeDelegateRequest, NativeDelegationLimits, NativeInterruptRequest,
     NativeLaneFacts, NativePendingInteraction, NativeResultRequest, NativeSummariesResponse,
     NativeWaitRequest, NativeWaitUntil, NativeWorktreeCreation, SessionDelegationPermissions,
     bounded_single_line,
 };
 use bcode_session_models::delegation_queue::DEFAULT_QUEUE_CONCURRENCY;
+use bcode_session_models::delegation_wire::{Operation, bridge_call};
+use bcode_session_models::native_delegation_bpdl::native_delegation::client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -308,15 +306,19 @@ pub fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailu
     Outcome::error(output)
 }
 
-pub fn call<T: serde::de::DeserializeOwned>(
-    app: &dyn ManagedApplication,
-    operation: &str,
-    payload: &impl Serialize,
-) -> Result<T, CallFailure> {
-    let payload = serde_json::to_value(payload).map_err(|_| CallFailure::Invalid)?;
-    let value = app.call(operation, payload)?;
+/// Call native delegation operation `E` with the generated request frame carrying `asked`, and
+/// read its domain answer from the generated response.
+pub fn call<E>(app: &dyn ManagedApplication, asked: &E::Asked) -> Result<E::Answer, CallFailure>
+where
+    E: Operation,
+    E::Asked: Clone,
+{
+    let (operation, payload) = bridge_call::<E>(asked.clone()).map_err(|_| CallFailure::Invalid)?;
+    let value = app.call(&operation, payload)?;
     crate::protocol::bounded_response(&value).map_err(|_| CallFailure::Invalid)?;
-    serde_json::from_value(value).map_err(|_| CallFailure::Invalid)
+    serde_json::from_value::<E::Response>(value)
+        .map(E::answer)
+        .map_err(|_| CallFailure::Invalid)
 }
 
 /// Whether the native delegation host refused because the session is not a native delegated
@@ -368,7 +370,7 @@ pub fn delegate(
         );
     }
     let child = child_id.to_string();
-    match call::<NativeAdmissionResponse>(app, NATIVE_DELEGATION_DELEGATE_OPERATION, &request) {
+    match call::<client::DelegateEndpoint>(app, &request) {
         Ok(response) => {
             let mut output = json!({
                 "session_id": child,
@@ -424,7 +426,7 @@ pub fn continue_child(
             ],
         ),
     };
-    match call::<NativeAdmissionResponse>(app, NATIVE_DELEGATION_CONTINUE_OPERATION, &request) {
+    match call::<client::ContinueChildEndpoint>(app, &request) {
         Ok(response) => Some(Outcome::ok(json!({
             "session_id": session_id,
             "status": if response.reused { "already_submitted" } else { "submitted" },
@@ -446,7 +448,7 @@ pub fn result(app: &dyn ManagedApplication, session_id: &str) -> Option<Outcome>
     let request = NativeResultRequest {
         session_ids: vec![child],
     };
-    match call::<NativeSummariesResponse>(app, NATIVE_DELEGATION_RESULT_OPERATION, &request) {
+    match call::<client::ResultEndpoint>(app, &request) {
         Ok(mut response) => response.children.pop().map(|summary| {
             let note = if summary.status == NativeChildStatus::FailedTransient {
                 TRANSIENT_HINT
@@ -478,7 +480,7 @@ pub fn interrupt(app: &dyn ManagedApplication, session_id: &str) -> Option<Outco
         Err(outcome) => return Some(outcome),
     };
     let request = NativeInterruptRequest { session_id: child };
-    match call::<NativeControlResponse>(app, NATIVE_DELEGATION_INTERRUPT_OPERATION, &request) {
+    match call::<client::InterruptEndpoint>(app, &request) {
         Ok(response) => Some(Outcome::ok(json!({
             "session_id": session_id,
             "status": "interrupt_requested",
@@ -516,7 +518,7 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
             );
         }
     };
-    match call::<NativeSummariesResponse>(app, NATIVE_DELEGATION_WAIT_OPERATION, &request) {
+    match call::<client::WaitEndpoint>(app, &request) {
         Ok(response) => {
             let transient = response
                 .children
@@ -758,7 +760,7 @@ pub fn context(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcom
         limits: settings.limits,
         delegate_tool: Some(crate::delegation::DELEGATE_TOOL.to_owned()),
     };
-    match call::<NativeContextResponse>(app, NATIVE_DELEGATION_CONTEXT_OPERATION, &request) {
+    match call::<client::ContextEndpoint>(app, &request) {
         Ok(response) => {
             let disk_note = response.disk.as_ref().map(disk_note);
             let mut output =
@@ -935,7 +937,7 @@ mod tests {
         assert!(note.contains("refused below 4.0 GiB"), "{note}");
         assert!(note.contains("6.0 GiB of headroom"), "{note}");
         assert_eq!(
-            recorder.calls.borrow()[0].1["limits"]["min_free_disk_bytes"],
+            recorder.calls.borrow()[0].1["request"]["limits"]["min_free_disk_bytes"],
             4 * gib
         );
 
@@ -973,15 +975,21 @@ mod tests {
         assert!(first.is_error && second.is_error);
         assert_eq!(first.output["reason"], "outcome_unknown");
         let calls = recorder.calls.borrow();
-        assert_eq!(calls[0].1["child_id"], calls[1].1["child_id"]);
-        assert_eq!(calls[0].1["permissions"], "always_ask");
-        assert_eq!(calls[0].1["cancel_with_turn"], true);
-        assert_eq!(calls[0].1["notify_parent"], false);
-        assert_eq!(calls[0].1["limits"]["max_active_children"], 32);
+        assert_eq!(
+            calls[0].1["request"]["child_id"],
+            calls[1].1["request"]["child_id"]
+        );
+        assert_eq!(calls[0].1["request"]["permissions"], "always_ask");
+        assert_eq!(calls[0].1["request"]["cancel_with_turn"], true);
+        assert_eq!(calls[0].1["request"]["notify_parent"], false);
+        assert_eq!(calls[0].1["request"]["limits"]["max_active_children"], 32);
         drop(calls);
         let _ = delegate(&recorder, &scope, "call-2", "task", &options, settings);
         let calls = recorder.calls.borrow();
-        assert_ne!(calls[0].1["child_id"], calls[2].1["child_id"]);
+        assert_ne!(
+            calls[0].1["request"]["child_id"],
+            calls[2].1["request"]["child_id"]
+        );
     }
 
     #[test]
@@ -1349,8 +1357,8 @@ mod tests {
                 .contains("worktree.remove")
         );
         let calls = recorder.calls.borrow();
-        assert_eq!(calls[0].1["create_worktree"]["name"], "lane-a");
-        assert_eq!(calls[0].1["worktree"], false);
+        assert_eq!(calls[0].1["request"]["create_worktree"]["name"], "lane-a");
+        assert_eq!(calls[0].1["request"]["worktree"], false);
         drop(calls);
         let invalid = NativeDelegateOptions {
             worktree_name: Some("lane-a".into()),
@@ -1376,7 +1384,7 @@ mod tests {
         };
         let _ = context(&recorder, NativeSettings::default());
         assert_eq!(
-            recorder.calls.borrow()[0].1["delegate_tool"],
+            recorder.calls.borrow()[0].1["request"]["delegate_tool"],
             crate::delegation::DELEGATE_TOOL
         );
     }

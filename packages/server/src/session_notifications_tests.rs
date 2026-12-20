@@ -6,10 +6,10 @@ use bcode_plugin_sdk::child_outcome::{
     ChildOutcome, ComposeRequest, ComposeResponse, Notification,
 };
 use bcode_session_models::delegation::{
-    NATIVE_DELEGATION_DELEGATE_OPERATION, NATIVE_DELEGATION_INTERFACE_ID,
-    NATIVE_DELEGATION_WAIT_OPERATION, NativeAdmissionResponse, NativeDelegateRequest,
-    NativeDelegationLimits, NativeSummariesResponse, NativeWaitUntil, SessionDelegationPermissions,
+    NativeAdmissionResponse, NativeDelegateRequest, NativeDelegationLimits,
+    NativeSummariesResponse, NativeWaitUntil, SessionDelegationPermissions,
 };
+use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
 use bcode_session_models::{
     SessionChildCreateRequest, SubmissionRecord, SubmissionStatus, SubmissionTarget,
 };
@@ -119,10 +119,10 @@ impl Fixture {
             bcode_tool::ToolInvocationServiceRequest {
                 request_id: invocation_id.into(),
                 invocation_id: invocation_id.into(),
-                route_id: Some(NATIVE_DELEGATION_INTERFACE_ID.into()),
-                interface_id: NATIVE_DELEGATION_INTERFACE_ID.into(),
+                route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
+                interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
                 operation: operation.into(),
-                payload,
+                payload: serde_json::json!({ "request": payload }),
             },
         )
         .await;
@@ -150,7 +150,7 @@ impl Fixture {
             .call(
                 parent,
                 invocation_id,
-                NATIVE_DELEGATION_WAIT_OPERATION,
+                native_delegation_contract::OP_WAIT.as_str(),
                 serde_json::json!({
                     "session_ids": [child_id],
                     "until": NativeWaitUntil::All,
@@ -219,7 +219,7 @@ impl Fixture {
             .call(
                 parent,
                 invocation_id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(request).unwrap(),
             )
             .await;
@@ -759,7 +759,7 @@ async fn child_outcomes_returned_by_a_wait_are_not_notified_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_child_outcome_notifications_are_withdrawn_by_a_result_and_stay_withdrawn() {
-    let (root, parent, key) = withdraw_a_pending_notification_by_a_result().await;
+    let (root, parent, key) = Box::pin(withdraw_a_pending_notification_by_a_result()).await;
     // The withdrawal is durable: after a restart the notification counts as delivered.
     let restarted = Fixture::at(root).await;
     assert!(
@@ -831,7 +831,7 @@ async fn withdraw_a_pending_notification_by_a_result() -> (tempfile::TempDir, Se
         .call(
             parent,
             "result",
-            bcode_session_models::delegation::NATIVE_DELEGATION_RESULT_OPERATION,
+            native_delegation_contract::OP_RESULT.as_str(),
             serde_json::json!({"session_ids": [child]}),
         )
         .await;

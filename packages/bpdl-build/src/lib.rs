@@ -32,6 +32,11 @@ pub const IMPORTABLE: &[(&str, &str, &str)] = &[
         "::bcode_model::bpdl",
     ),
     (
+        "bcode.native_delegation",
+        "packages/session/models/bpdl/native-delegation.bpdl",
+        "::bcode_session_models::native_delegation_bpdl",
+    ),
+    (
         "bcode.provider_auth",
         "packages/provider-auth/models/bpdl/provider-auth.bpdl",
         "::bcode_provider_auth_models::provider_auth_bpdl",

@@ -6,11 +6,12 @@
 //! ledger means for continuing a turn.
 
 use bcode_session_models::delegation::MAX_DELEGATION_ID_BYTES;
+use bcode_session_models::native_delegation_bpdl::native_delegation::client;
 use bcode_session_models::outcome_ledger::{
     MAX_LEDGER_CHANGES, MAX_LEDGER_CHILDREN, MAX_LEDGER_EVIDENCE, MAX_LEDGER_EVIDENCE_BYTES,
     MAX_LEDGER_ITEM_TEXT_BYTES, MAX_LEDGER_ITEMS, MAX_LEDGER_REASON_BYTES, MAX_SUMMARY_ITEMS,
-    MAX_SUMMARY_TEXT_BYTES, NATIVE_DELEGATION_LEDGER_OPERATION, NativeLedgerChange,
-    NativeLedgerItemView, NativeLedgerRequest, NativeLedgerResponse,
+    MAX_SUMMARY_TEXT_BYTES, NativeLedgerChange, NativeLedgerItemView, NativeLedgerRequest,
+    NativeLedgerResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,12 +90,7 @@ impl LedgerInput {
 }
 
 fn read(app: &dyn ManagedApplication) -> Option<NativeLedgerResponse> {
-    crate::native::call::<NativeLedgerResponse>(
-        app,
-        NATIVE_DELEGATION_LEDGER_OPERATION,
-        &NativeLedgerRequest::default(),
-    )
-    .ok()
+    crate::native::call::<client::LedgerEndpoint>(app, &NativeLedgerRequest::default()).ok()
 }
 
 fn present(response: &NativeLedgerResponse) -> Value {
@@ -119,11 +115,7 @@ pub fn ledger(app: &dyn ManagedApplication, input: &LedgerInput) -> Outcome {
             );
         }
     };
-    match crate::native::call::<NativeLedgerResponse>(
-        app,
-        NATIVE_DELEGATION_LEDGER_OPERATION,
-        &request,
-    ) {
+    match crate::native::call::<client::LedgerEndpoint>(app, &request) {
         Ok(response) => {
             let mut output = if response.items.is_empty() {
                 json!({
@@ -395,8 +387,11 @@ mod tests {
         assert_eq!(outcome.output["counts"]["blocked"], 1);
         assert_eq!(outcome.output["items"][0]["tasks"][0]["key"], "lane-a");
         let calls = recorder.calls.borrow();
-        assert_eq!(calls[0].0, NATIVE_DELEGATION_LEDGER_OPERATION);
-        assert_eq!(calls[0].1, json!({}));
+        assert_eq!(
+            calls[0].0,
+            bcode_session_models::native_delegation_bpdl::native_delegation::OP_LEDGER.as_str()
+        );
+        assert_eq!(calls[0].1, json!({"request": {"changes": []}}));
     }
 
     #[test]

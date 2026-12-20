@@ -7,7 +7,7 @@
 //! how the child's turns are authorized, where its interactions are surfaced and whether
 //! interrupting the delegating turn interrupts the child.
 //!
-//! The host interface [`NATIVE_DELEGATION_INTERFACE_ID`] carries typed requests from an
+//! The host interface `native-delegation/v1` ([`crate::native_delegation_bpdl`]) carries typed requests from an
 //! authenticated tool invocation of the parent. Delegation grants control only to active tool
 //! invocations of the child's canonical parent; it never grants decision authority over the
 //! child's permission requests or questions. Those are surfaced in the parent session's view
@@ -18,35 +18,6 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{SessionActivityState, SessionId};
-
-/// Host interface for native child-session delegation.
-pub const NATIVE_DELEGATION_INTERFACE_ID: &str = "bcode.native-delegation/v1";
-/// Create a delegated child and admit its first turn.
-pub const NATIVE_DELEGATION_DELEGATE_OPERATION: &str = "delegate";
-/// Admit the next turn of a delegated child.
-pub const NATIVE_DELEGATION_CONTINUE_OPERATION: &str = "continue";
-/// Summarize delegated children.
-pub const NATIVE_DELEGATION_RESULT_OPERATION: &str = "result";
-/// Wait until delegated children settle, need attention or a deadline passes.
-pub const NATIVE_DELEGATION_WAIT_OPERATION: &str = "wait";
-/// Interrupt a delegated child's active turn.
-pub const NATIVE_DELEGATION_INTERRUPT_OPERATION: &str = "interrupt";
-/// Describe the calling session's delegation context.
-pub const NATIVE_DELEGATION_CONTEXT_OPERATION: &str = "context";
-/// Every operation offered on [`NATIVE_DELEGATION_INTERFACE_ID`].
-pub const NATIVE_DELEGATION_OPERATIONS: [&str; 11] = [
-    NATIVE_DELEGATION_DELEGATE_OPERATION,
-    NATIVE_DELEGATION_CONTINUE_OPERATION,
-    NATIVE_DELEGATION_RESULT_OPERATION,
-    NATIVE_DELEGATION_WAIT_OPERATION,
-    NATIVE_DELEGATION_INTERRUPT_OPERATION,
-    NATIVE_DELEGATION_CONTEXT_OPERATION,
-    crate::delegation_queue::NATIVE_DELEGATION_ENQUEUE_OPERATION,
-    crate::delegation_queue::NATIVE_DELEGATION_QUEUE_OPERATION,
-    crate::delegation_queue::NATIVE_DELEGATION_DEQUEUE_OPERATION,
-    crate::delegation_queue::NATIVE_DELEGATION_DISPATCH_OPERATION,
-    crate::outcome_ledger::NATIVE_DELEGATION_LEDGER_OPERATION,
-];
 
 /// Current [`SessionDelegationIntent`] version.
 pub const SESSION_DELEGATION_INTENT_VERSION: u32 = 1;

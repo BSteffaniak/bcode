@@ -18,8 +18,6 @@ use crate::delegation::identity;
 
 /// Current [`OutcomeLedger`] version.
 pub const OUTCOME_LEDGER_VERSION: u32 = 1;
-/// Read or change the calling session's outcome ledger.
-pub const NATIVE_DELEGATION_LEDGER_OPERATION: &str = "ledger";
 /// Most items a ledger holds.
 pub const MAX_LEDGER_ITEMS: usize = 64;
 /// Largest item text, in bytes.

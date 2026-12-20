@@ -2,12 +2,10 @@
 
 use super::*;
 use bcode_session_models::delegation::{
-    NATIVE_DELEGATION_CONTEXT_OPERATION, NATIVE_DELEGATION_DELEGATE_OPERATION,
-    NATIVE_DELEGATION_INTERFACE_ID, NATIVE_DELEGATION_RESULT_OPERATION,
-    NATIVE_DELEGATION_WAIT_OPERATION, NativeAdmissionResponse, NativeChildStatus,
-    NativeContextResponse, NativeDelegateRequest, NativeDelegationLimits, NativeSummariesResponse,
-    NativeWaitUntil, SessionDelegationPermissions,
+    NativeAdmissionResponse, NativeChildStatus, NativeContextResponse, NativeDelegateRequest,
+    NativeDelegationLimits, NativeSummariesResponse, NativeWaitUntil, SessionDelegationPermissions,
 };
+use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
 
 use bcode_session_models::{SessionChildCreateRequest, SessionSpawnRequest, TurnPermissionMode};
 
@@ -57,10 +55,10 @@ impl Fixture {
             bcode_tool::ToolInvocationServiceRequest {
                 request_id: "call-1".into(),
                 invocation_id: "call-1".into(),
-                route_id: Some(NATIVE_DELEGATION_INTERFACE_ID.into()),
-                interface_id: NATIVE_DELEGATION_INTERFACE_ID.into(),
+                route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
+                interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
                 operation: operation.into(),
-                payload,
+                payload: serde_json::json!({ "request": payload }),
             },
         )
         .await
@@ -118,7 +116,7 @@ async fn delegated_children_run_in_this_daemon_and_report_typed_results() {
     let admitted: NativeAdmissionResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             request.clone(),
         )
         .await;
@@ -146,7 +144,7 @@ async fn delegated_children_run_in_this_daemon_and_report_typed_results() {
     let waited: NativeSummariesResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_WAIT_OPERATION,
+            native_delegation_contract::OP_WAIT.as_str(),
             serde_json::json!({
                 "session_ids": [child_id],
                 "until": NativeWaitUntil::All,
@@ -169,7 +167,7 @@ async fn delegated_children_run_in_this_daemon_and_report_typed_results() {
     let retried: NativeAdmissionResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             request,
         )
         .await;
@@ -183,7 +181,7 @@ async fn delegated_children_run_in_this_daemon_and_report_typed_results() {
         fixture
             .failure_code(
                 fixture.parent.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(conflicting).unwrap(),
             )
             .await,
@@ -193,7 +191,7 @@ async fn delegated_children_run_in_this_daemon_and_report_typed_results() {
     let context: NativeContextResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_CONTEXT_OPERATION,
+            native_delegation_contract::OP_CONTEXT.as_str(),
             serde_json::json!({}),
         )
         .await;
@@ -227,7 +225,7 @@ async fn only_the_delegating_parent_controls_delegated_children() {
         fixture
             .failure_code(
                 fixture.parent.id,
-                NATIVE_DELEGATION_RESULT_OPERATION,
+                native_delegation_contract::OP_RESULT.as_str(),
                 serde_json::json!({"session_ids": [plain.id]}),
             )
             .await,
@@ -238,7 +236,7 @@ async fn only_the_delegating_parent_controls_delegated_children() {
     let _: NativeAdmissionResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(delegate_request(child_id)).unwrap(),
         )
         .await;
@@ -253,7 +251,7 @@ async fn only_the_delegating_parent_controls_delegated_children() {
         fixture
             .failure_code(
                 stranger.id,
-                NATIVE_DELEGATION_RESULT_OPERATION,
+                native_delegation_contract::OP_RESULT.as_str(),
                 serde_json::json!({"session_ids": [child_id]}),
             )
             .await,
@@ -295,10 +293,10 @@ async fn invocations_are_bound_to_the_executing_tool_call() {
         bcode_tool::ToolInvocationServiceRequest {
             request_id: "other".into(),
             invocation_id: "other-call".into(),
-            route_id: Some(NATIVE_DELEGATION_INTERFACE_ID.into()),
-            interface_id: NATIVE_DELEGATION_INTERFACE_ID.into(),
-            operation: NATIVE_DELEGATION_CONTEXT_OPERATION.into(),
-            payload: serde_json::json!({}),
+            route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
+            interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
+            operation: native_delegation_contract::OP_CONTEXT.as_str().into(),
+            payload: serde_json::json!({ "request": {} }),
         },
     )
     .await;
@@ -379,7 +377,7 @@ async fn configured_depth_limits_nested_delegation() {
         fixture
             .failure_code(
                 nested.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(&request).unwrap(),
             )
             .await,
@@ -390,7 +388,7 @@ async fn configured_depth_limits_nested_delegation() {
     let _: NativeAdmissionResponse = fixture
         .ok(
             nested.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(&request).unwrap(),
         )
         .await;
@@ -518,7 +516,7 @@ async fn detached_parents_delegate_with_their_own_model_and_auth_profile() {
         let _: NativeAdmissionResponse = fixture
             .ok(
                 fixture.parent.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(request).unwrap(),
             )
             .await;
@@ -526,7 +524,7 @@ async fn detached_parents_delegate_with_their_own_model_and_auth_profile() {
     let waited: NativeSummariesResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_WAIT_OPERATION,
+            native_delegation_contract::OP_WAIT.as_str(),
             serde_json::json!({
                 "session_ids": [inherited, explicit_id],
                 "until": NativeWaitUntil::All,
@@ -561,7 +559,7 @@ async fn detached_account_does_not_delegate_using_daemon_credentials() {
         fixture
             .failure_code(
                 fixture.parent.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(delegate_request(child)).unwrap()
             )
             .await,
@@ -607,7 +605,7 @@ async fn detached_account_does_not_delegate_using_daemon_credentials() {
         fixture
             .failure_code(
                 fixture.parent.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(delegate_request(SessionId::new())).unwrap()
             )
             .await,
@@ -620,7 +618,7 @@ async fn detached_account_does_not_delegate_using_daemon_credentials() {
         fixture
             .failure_code(
                 fixture.parent.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(delegate_request(SessionId::new())).unwrap()
             )
             .await,
@@ -633,7 +631,7 @@ async fn detached_account_does_not_delegate_using_daemon_credentials() {
         fixture
             .failure_code(
                 fixture.parent.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(delegate_request(SessionId::new())).unwrap()
             )
             .await,
@@ -663,10 +661,10 @@ async fn many_parallel_delegations_all_spawn_their_children() {
                 bcode_tool::ToolInvocationServiceRequest {
                     request_id: invocation_id.clone(),
                     invocation_id: invocation_id.clone(),
-                    route_id: Some(NATIVE_DELEGATION_INTERFACE_ID.into()),
-                    interface_id: NATIVE_DELEGATION_INTERFACE_ID.into(),
-                    operation: NATIVE_DELEGATION_DELEGATE_OPERATION.into(),
-                    payload: serde_json::to_value(request).unwrap(),
+                    route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
+                    interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
+                    operation: native_delegation_contract::OP_DELEGATE.as_str().into(),
+                    payload: serde_json::json!({ "request": request }),
                 },
             )
             .await;
@@ -706,10 +704,10 @@ async fn delegate_with_invocation_id(
         bcode_tool::ToolInvocationServiceRequest {
             request_id: invocation_id.to_owned(),
             invocation_id: invocation_id.to_owned(),
-            route_id: Some(NATIVE_DELEGATION_INTERFACE_ID.into()),
-            interface_id: NATIVE_DELEGATION_INTERFACE_ID.into(),
-            operation: NATIVE_DELEGATION_DELEGATE_OPERATION.into(),
-            payload: serde_json::to_value(request).unwrap(),
+            route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
+            interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
+            operation: native_delegation_contract::OP_DELEGATE.as_str().into(),
+            payload: serde_json::json!({ "request": request }),
         },
     )
     .await
@@ -791,7 +789,7 @@ async fn parallel_delegations_respect_max_active_children() {
     let settled: NativeSummariesResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_WAIT_OPERATION,
+            native_delegation_contract::OP_WAIT.as_str(),
             serde_json::json!({
                 "session_ids": admitted.iter().copied().collect::<Vec<_>>(),
                 "until": NativeWaitUntil::All,
@@ -807,7 +805,7 @@ async fn parallel_delegations_respect_max_active_children() {
     let next: NativeAdmissionResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(next_request).unwrap(),
         )
         .await;
@@ -828,7 +826,7 @@ async fn failed_and_cancelled_delegations_release_reserved_slots() {
         fixture
             .failure_code(
                 fixture.parent.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(bad_dir_request).unwrap(),
             )
             .await,
@@ -844,7 +842,7 @@ async fn failed_and_cancelled_delegations_release_reserved_slots() {
         fixture
             .failure_code(
                 fixture.parent.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(unknown_agent).unwrap(),
             )
             .await,
@@ -864,7 +862,7 @@ async fn failed_and_cancelled_delegations_release_reserved_slots() {
         fixture
             .failure_code(
                 fixture.parent.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(&blocked).unwrap(),
             )
             .await,
@@ -886,7 +884,7 @@ async fn failed_and_cancelled_delegations_release_reserved_slots() {
         fixture_for_abort
             .call(
                 fixture_for_abort.parent.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(req).unwrap(),
             )
             .await
@@ -908,7 +906,7 @@ async fn failed_and_cancelled_delegations_release_reserved_slots() {
     let admitted: NativeAdmissionResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(blocked).unwrap(),
         )
         .await;
@@ -932,7 +930,7 @@ async fn retrying_existing_child_reconciles_without_double_counting() {
     let admitted: NativeAdmissionResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             first_payload.clone(),
         )
         .await;
@@ -945,7 +943,7 @@ async fn retrying_existing_child_reconciles_without_double_counting() {
         fixture
             .failure_code(
                 fixture.parent.id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(&other).unwrap(),
             )
             .await,
@@ -955,7 +953,7 @@ async fn retrying_existing_child_reconciles_without_double_counting() {
     let retried: NativeAdmissionResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             first_payload,
         )
         .await;
@@ -974,7 +972,7 @@ async fn retrying_existing_child_reconciles_without_double_counting() {
     let second_admitted: NativeAdmissionResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(second).unwrap(),
         )
         .await;
@@ -1007,7 +1005,7 @@ async fn retrying_existing_child_reconciles_without_double_counting() {
             fixture
                 .call(
                     fresh_parent.id,
-                    NATIVE_DELEGATION_DELEGATE_OPERATION,
+                    native_delegation_contract::OP_DELEGATE.as_str(),
                     serde_json::to_value(request).unwrap(),
                 )
                 .await
@@ -1089,7 +1087,7 @@ async fn delegations_can_run_children_in_a_new_worktree() {
     let admitted: NativeAdmissionResponse = fixture
         .ok(
             parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             payload.clone(),
         )
         .await;
@@ -1108,7 +1106,11 @@ async fn delegations_can_run_children_in_a_new_worktree() {
 
     // An identical retry reuses the child and its worktree instead of creating another.
     let retried: NativeAdmissionResponse = fixture
-        .ok(parent.id, NATIVE_DELEGATION_DELEGATE_OPERATION, payload)
+        .ok(
+            parent.id,
+            native_delegation_contract::OP_DELEGATE.as_str(),
+            payload,
+        )
         .await;
     assert!(retried.reused);
     let reused = retried.worktree.expect("reported worktree");
@@ -1121,7 +1123,7 @@ async fn delegations_can_run_children_in_a_new_worktree() {
     let admitted: NativeAdmissionResponse = fixture
         .ok(
             parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(second).unwrap(),
         )
         .await;
@@ -1162,7 +1164,7 @@ async fn new_worktrees_are_refused_below_the_free_space_floor() {
     let (code, message) = fixture
         .failure(
             parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(&refused).unwrap(),
         )
         .await;
@@ -1186,7 +1188,7 @@ async fn new_worktrees_are_refused_below_the_free_space_floor() {
     let admitted: NativeAdmissionResponse = fixture
         .ok(
             parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(&lowered).unwrap(),
         )
         .await;
@@ -1196,7 +1198,7 @@ async fn new_worktrees_are_refused_below_the_free_space_floor() {
     let _: NativeAdmissionResponse = fixture
         .ok(
             parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(&disabled).unwrap(),
         )
         .await;
@@ -1206,7 +1208,7 @@ async fn new_worktrees_are_refused_below_the_free_space_floor() {
     let admitted: NativeAdmissionResponse = fixture
         .ok(
             parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(&refused).unwrap(),
         )
         .await;
@@ -1216,7 +1218,7 @@ async fn new_worktrees_are_refused_below_the_free_space_floor() {
     let _: NativeAdmissionResponse = fixture
         .ok(
             parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(delegate_request(SessionId::new())).unwrap(),
         )
         .await;
@@ -1236,11 +1238,12 @@ async fn context_reports_free_disk_space_against_the_worktree_floor() {
         )
         .await
         .unwrap();
+    let context_operation = native_delegation_contract::OP_CONTEXT;
     let context_with = |free: u64| {
         fixture.state.disk_space.set_fixed(Some(free));
         fixture.ok::<NativeContextResponse>(
             parent.id,
-            NATIVE_DELEGATION_CONTEXT_OPERATION,
+            context_operation.as_str(),
             serde_json::json!({"limits": {"max_active_children": 4}}),
         )
     };
@@ -1274,7 +1277,7 @@ async fn refused_delegations_explain_why() {
     let (code, message) = fixture
         .failure(
             parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(&request).unwrap(),
         )
         .await;
@@ -1304,7 +1307,7 @@ async fn refused_delegations_explain_why() {
     let (code, message) = fixture
         .failure(
             fixture.parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(delegate_request(SessionId::new())).unwrap(),
         )
         .await;
@@ -1320,7 +1323,7 @@ async fn context_reports_whether_and_how_much_this_session_can_delegate() {
     let context: NativeContextResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_CONTEXT_OPERATION,
+            native_delegation_contract::OP_CONTEXT.as_str(),
             serde_json::json!({
                 "limits": {"max_depth": 2, "max_active_children": 4},
                 "delegate_tool": "harness.delegate",
@@ -1357,7 +1360,7 @@ async fn context_reports_whether_and_how_much_this_session_can_delegate() {
     let context: NativeContextResponse = fixture
         .ok(
             deepest.id,
-            NATIVE_DELEGATION_CONTEXT_OPERATION,
+            native_delegation_contract::OP_CONTEXT.as_str(),
             serde_json::json!({
                 "limits": {"max_depth": 2, "max_active_children": 4},
                 "delegate_tool": "harness.delegate",
@@ -1372,7 +1375,7 @@ async fn context_reports_whether_and_how_much_this_session_can_delegate() {
     let context: NativeContextResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_CONTEXT_OPERATION,
+            native_delegation_contract::OP_CONTEXT.as_str(),
             serde_json::json!({}),
         )
         .await;
@@ -1389,7 +1392,7 @@ async fn only_delegated_children_answer_their_parent_agent() {
     let _: NativeAdmissionResponse = fixture
         .ok(
             fixture.parent.id,
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(delegate_request(delegated)).unwrap(),
         )
         .await;

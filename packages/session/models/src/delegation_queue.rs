@@ -20,14 +20,6 @@ use crate::delegation::{
 
 /// Current [`DelegationQueue`] version.
 pub const DELEGATION_QUEUE_VERSION: u32 = 1;
-/// Enqueue tasks.
-pub const NATIVE_DELEGATION_ENQUEUE_OPERATION: &str = "enqueue";
-/// Read the queue.
-pub const NATIVE_DELEGATION_QUEUE_OPERATION: &str = "queue";
-/// Cancel or reprioritize queued tasks.
-pub const NATIVE_DELEGATION_DEQUEUE_OPERATION: &str = "dequeue";
-/// Set the target concurrency or pause and resume dispatch.
-pub const NATIVE_DELEGATION_DISPATCH_OPERATION: &str = "dispatch";
 /// Most tasks one enqueue request may add.
 pub const MAX_ENQUEUE_BATCH: usize = 32;
 /// Most queued or blocked tasks a queue holds.

@@ -3,9 +3,9 @@
 use super::*;
 use crate::delegation_queue_tests::{Fixture, limits, task};
 use bcode_plugin_sdk::settled_turn::HostRequest;
+use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
 use bcode_session_models::outcome_ledger::{
-    MAX_LEDGER_EVIDENCE, MAX_LEDGER_ITEMS, NATIVE_DELEGATION_LEDGER_OPERATION,
-    NativeLedgerResponse, OutcomeState,
+    MAX_LEDGER_EVIDENCE, MAX_LEDGER_ITEMS, NativeLedgerResponse, OutcomeState,
 };
 
 async fn ledger(
@@ -16,7 +16,7 @@ async fn ledger(
     fixture
         .call(
             session,
-            NATIVE_DELEGATION_LEDGER_OPERATION,
+            native_delegation_contract::OP_LEDGER.as_str(),
             serde_json::json!({ "changes": changes }),
         )
         .await
@@ -26,7 +26,7 @@ async fn refused(fixture: &Fixture, session: SessionId, changes: serde_json::Val
     fixture
         .failure(
             session,
-            NATIVE_DELEGATION_LEDGER_OPERATION,
+            native_delegation_contract::OP_LEDGER.as_str(),
             serde_json::json!({ "changes": changes }),
         )
         .await
@@ -354,10 +354,7 @@ async fn delegated_workers_are_told_the_ledger_belongs_to_their_coordinator() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lane_facts_name_actionable_items_no_lane_or_queued_task_covers() {
-    use bcode_session_models::delegation::{
-        NATIVE_DELEGATION_WAIT_OPERATION, NativeSummariesResponse,
-    };
-    use bcode_session_models::delegation_queue::NATIVE_DELEGATION_DEQUEUE_OPERATION;
+    use bcode_session_models::delegation::NativeSummariesResponse;
     let fixture = Fixture::new().await;
     let coordinator = fixture.coordinator().await;
     // A session with neither a queue nor a ledger has no lane facts.
@@ -407,7 +404,7 @@ async fn lane_facts_name_actionable_items_no_lane_or_queued_task_covers() {
     let _: serde_json::Value = fixture
         .call(
             coordinator,
-            NATIVE_DELEGATION_DEQUEUE_OPERATION,
+            native_delegation_contract::OP_DEQUEUE.as_str(),
             serde_json::json!({"tasks": ["a"], "action": "cancel"}),
         )
         .await;
@@ -415,7 +412,7 @@ async fn lane_facts_name_actionable_items_no_lane_or_queued_task_covers() {
     let waited: NativeSummariesResponse = fixture
         .call(
             coordinator,
-            NATIVE_DELEGATION_WAIT_OPERATION,
+            native_delegation_contract::OP_WAIT.as_str(),
             serde_json::json!({"session_ids": [child], "until": "all", "timeout_ms": 60_000}),
         )
         .await;

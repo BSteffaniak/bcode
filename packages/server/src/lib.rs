@@ -224,6 +224,7 @@ use bcode_session::{
     AppendToolCallRequestedInput, CatalogLoadStatus, SessionError, SessionManager,
     lease::SessionLeaseOwnerContext,
 };
+use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
 use bcode_session_models::{
     CURRENT_SESSION_EVENT_SCHEMA_VERSION, ClientId, ModelTurnOutcome, ProviderStreamEvent,
     ProviderToolCallProgress, RuntimeWorkKind, RuntimeWorkStatus, SessionEventKind, SessionId,
@@ -28553,13 +28554,24 @@ fn invocation_service_routes_for(
     // Host-owned native delegation: authority is bound to the invocation, never the payload.
     routes.push(ServerInvocationServiceRoute {
         advertised: bcode_tool::ToolInvocationServiceRoute {
-            route_id: bcode_session_models::delegation::NATIVE_DELEGATION_INTERFACE_ID.to_owned(),
-            interface_id: bcode_session_models::delegation::NATIVE_DELEGATION_INTERFACE_ID
-                .to_owned(),
-            operations: bcode_session_models::delegation::NATIVE_DELEGATION_OPERATIONS
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            route_id: native_delegation_contract::INTERFACE_ID_STR.to_owned(),
+            interface_id: native_delegation_contract::INTERFACE_ID_STR.to_owned(),
+            operations: [
+                native_delegation_contract::OP_DELEGATE,
+                native_delegation_contract::OP_CONTINUE_CHILD,
+                native_delegation_contract::OP_RESULT,
+                native_delegation_contract::OP_WAIT,
+                native_delegation_contract::OP_INTERRUPT,
+                native_delegation_contract::OP_CONTEXT,
+                native_delegation_contract::OP_ENQUEUE,
+                native_delegation_contract::OP_QUEUE,
+                native_delegation_contract::OP_DEQUEUE,
+                native_delegation_contract::OP_DISPATCH,
+                native_delegation_contract::OP_LEDGER,
+            ]
+            .into_iter()
+            .map(|operation| operation.as_str().to_owned())
+            .collect(),
         },
         target_plugin_id: None,
         payload_overlay: serde_json::Value::Null,
@@ -32348,8 +32360,7 @@ async fn resolve_server_plugin_bridge_request(
             ServiceBridgeResponse::Service(resolution)
         }
         ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id
-                == bcode_session_models::delegation::NATIVE_DELEGATION_INTERFACE_ID =>
+            if request.interface_id == native_delegation_contract::INTERFACE_ID_STR =>
         {
             let caller =
                 native_delegation::Caller::new(session_id, plugin_id, &call.id, cancel_state);

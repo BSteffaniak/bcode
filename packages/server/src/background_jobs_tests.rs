@@ -6,10 +6,9 @@ use crate::tests::{load_test_plugins, shared_test_plugin, test_server_state};
 use crate::{SessionManager, TurnCancelState, native_delegation};
 use bcode_plugin_sdk::background_job::{Notification, TerminateResponse};
 use bcode_session_models::delegation::{
-    NATIVE_DELEGATION_DELEGATE_OPERATION, NATIVE_DELEGATION_INTERFACE_ID,
-    NATIVE_DELEGATION_WAIT_OPERATION, NativeDelegateRequest, NativeDelegationLimits,
-    NativeWaitUntil, SessionDelegationPermissions,
+    NativeDelegateRequest, NativeDelegationLimits, NativeWaitUntil, SessionDelegationPermissions,
 };
+use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
 use bcode_session_models::{SessionEventKind, SubmissionRecord};
 use std::collections::BTreeSet;
 
@@ -132,10 +131,10 @@ impl Fixture {
                 ToolInvocationServiceRequest {
                     request_id: "setup".into(),
                     invocation_id: "setup".into(),
-                    route_id: Some(NATIVE_DELEGATION_INTERFACE_ID.into()),
-                    interface_id: NATIVE_DELEGATION_INTERFACE_ID.into(),
+                    route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
+                    interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
                     operation: operation.into(),
-                    payload,
+                    payload: serde_json::json!({ "request": payload }),
                 },
             )
         };
@@ -154,7 +153,7 @@ impl Fixture {
             limits: NativeDelegationLimits::default(),
         };
         let delegated = call(
-            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            native_delegation_contract::OP_DELEGATE.as_str(),
             serde_json::to_value(request).unwrap(),
         )
         .await;
@@ -163,7 +162,7 @@ impl Fixture {
             "{delegated:?}"
         );
         let waited = call(
-            NATIVE_DELEGATION_WAIT_OPERATION,
+            native_delegation_contract::OP_WAIT.as_str(),
             serde_json::json!({
                 "session_ids": [session],
                 "until": NativeWaitUntil::All,

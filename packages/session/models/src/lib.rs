@@ -209,7 +209,23 @@ pub use spawning::*;
 
 pub mod delegation;
 pub mod delegation_queue;
+pub mod delegation_wire;
 pub mod outcome_ledger;
+
+/// The native delegation contract generated from `bpdl/native-delegation.bpdl`; the domain
+/// types it carries live in [`delegation`], [`delegation_queue`] and [`outcome_ledger`], and
+/// [`delegation_wire`] converts.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod native_delegation_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/native_delegation.rs"));
+}
 
 pub mod observation;
 

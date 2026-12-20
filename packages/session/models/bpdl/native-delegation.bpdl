@@ -1,0 +1,435 @@
+/// The host's native delegation: Bcode child sessions a session's tools start,
+/// continue, read, wait on and interrupt, the work queue that starts them as
+/// lanes free up, and the coordinating session's outcome ledger. The host
+/// serves it to the harness plugin over the tool-invocation bridge (on the
+/// route of the same name), where it crosses as JSON. Authority is bound to the
+/// calling invocation, never to anything a request names.
+plugin bcode.native_delegation version 1;
+
+capability NATIVE_DELEGATION = bcode.native_delegation;
+
+/// Delegated children, the delegation queue and the outcome ledger of the
+/// calling session.
+@capability(NATIVE_DELEGATION)
+@interface-version(1)
+interface native-delegation {
+    /// How a delegated child's turns are authorized.
+    enum session-delegation-permissions {
+        /// Follow the child's agent policy, bypassing it only while the parent's own
+        /// delegating turn and session are in bypass.
+        @default inherit,
+        /// Follow the child's agent policy; never inherit the parent's bypass.
+        agent-profile,
+        /// Ask the user before every action that requires permission.
+        always-ask,
+    }
+
+    /// Parent-configured limits enforced when delegating.
+    @strict
+    record native-delegation-limits {
+        /// Greatest nesting depth of a delegated child below its root session; unlimited
+        /// when absent.
+        @default max_depth: u32?,
+        /// Most simultaneously active children of one parent.
+        @default(32) max_active_children: u32,
+        /// Free bytes the worktree's filesystem must keep for a new child worktree; zero
+        /// disables the check.
+        @default(4294967296) min_free_disk_bytes: u64,
+    }
+
+    /// A named worktree the host creates for the child.
+    @strict
+    record native-worktree-creation {
+        /// Worktree name.
+        name: string,
+    }
+
+    /// Start one delegated child.
+    @strict
+    record native-delegate-request {
+        /// The child session to create (the caller's idempotency key).
+        child_id: uuid,
+        @default title: string?,
+        /// Complete standalone prompt.
+        prompt: string,
+        @default agent: string?,
+        @default model: string?,
+        /// Absolute working directory.
+        @default working_directory: string?,
+        /// Run in a worktree of `working_directory`.
+        @default worktree: bool,
+        /// Create a named worktree instead.
+        @default create_worktree: native-worktree-creation?,
+        @default permissions: session-delegation-permissions,
+        /// Interrupting the delegating turn interrupts the child.
+        @default cancel_with_turn: bool,
+        /// The parent receives session notifications of the child's outcomes.
+        @default(true) notify_parent: bool,
+        @default limits: native-delegation-limits,
+    }
+
+    /// Send a follow-up prompt to a child.
+    @strict
+    record native-continue-request {
+        session_id: uuid,
+        prompt: string,
+        idempotency_key: string,
+    }
+
+    /// Read children's latest results.
+    @strict
+    record native-result-request {
+        session_ids: list<uuid>,
+    }
+
+    /// When a wait returns.
+    enum native-wait-until {
+        /// When any named child reaches a terminal or attention state.
+        @default any,
+        /// When every named child does.
+        all,
+    }
+
+    /// Block until children settle or the timeout passes.
+    @strict
+    record native-wait-request {
+        session_ids: list<uuid>,
+        @default until: native-wait-until,
+        timeout_ms: u64,
+    }
+
+    /// Interrupt a child.
+    @strict
+    record native-interrupt-request {
+        session_id: uuid,
+    }
+
+    /// Read the calling session's delegation context.
+    @strict
+    record native-context-request {
+        @default limits: native-delegation-limits,
+        /// The delegation tool name, for wording.
+        @default delegate_tool: string?,
+    }
+
+    /// A child's status.
+    enum native-child-status {
+        running,
+        needs-attention,
+        settled,
+        failed,
+        failed-transient,
+        interrupted,
+        unknown,
+        queued,
+        blocked,
+        cancelled,
+    }
+
+    /// What a pending interaction asks.
+    enum native-pending-kind {
+        permission,
+        question,
+    }
+
+    /// A child's pending permission request or question.
+    record native-pending-interaction {
+        request_id: string,
+        kind: native-pending-kind,
+        tool_name: string?,
+        prompt: string?,
+        arguments_preview: string?,
+        policy_reason: string?,
+        @default resources: list<string>,
+    }
+
+    /// One child as tools present it.
+    record native-child-summary {
+        session_id: uuid,
+        title: string?,
+        status: native-child-status,
+        latest_result: string?,
+        @default latest_result_truncated: bool,
+        failure: string?,
+        @default pending: list<native-pending-interaction>,
+        issue: string?,
+    }
+
+    /// The worktree a delegation used.
+    record native-delegation-worktree {
+        path: string,
+        branch: string?,
+        base_commit: string?,
+        created: bool,
+    }
+
+    /// A started (or reused) child.
+    record native-admission-response {
+        child: native-child-summary,
+        reused: bool,
+        worktree: native-delegation-worktree?,
+    }
+
+    /// Where a requested outcome is.
+    enum outcome-state {
+        @default not-started,
+        in-progress,
+        delivered,
+        blocked,
+    }
+
+    /// A bounded ledger item as summaries present it.
+    @strict
+    record ledger-summary-item {
+        id: string,
+        text: string,
+        state: outcome-state,
+        @default reason: string?,
+    }
+
+    /// Lane facts for the coordinator.
+    @strict
+    record native-lane-facts {
+        running_children: u32,
+        queued_tasks: u32,
+        @default queue_paused: bool,
+        @default target_concurrency: u32?,
+        actionable: u32,
+        uncovered: u32,
+        @default uncovered_items: list<ledger-summary-item>,
+    }
+
+    /// Children's summaries.
+    record native-summaries-response {
+        children: list<native-child-summary>,
+        @default timed_out: bool,
+        lanes: native-lane-facts?,
+    }
+
+    /// One child after a control operation.
+    record native-control-response {
+        child: native-child-summary,
+    }
+
+    /// An agent children may run as.
+    record native-delegation-agent {
+        id: string,
+        @default default: bool,
+    }
+
+    /// Free disk space reported with a delegation context; observations, not reservations.
+    record native-disk-space {
+        workspace_available_bytes: u64?,
+        worktree_root: string?,
+        worktree_available_bytes: u64?,
+        min_free_bytes: u64,
+        @default worktree_creation_refused: bool,
+    }
+
+    /// The calling session's delegation context.
+    record native-context-response {
+        session_id: uuid,
+        parent_id: uuid?,
+        depth: u32,
+        working_directory: string,
+        model: string?,
+        agents: list<native-delegation-agent>,
+        children: list<native-child-summary>,
+        @default children_truncated: bool,
+        limits: native-delegation-limits,
+        can_delegate: bool?,
+        remaining_depth: u32?,
+        @default active_children: u32,
+        @default active_children_headroom: u32,
+        disk: native-disk-space?,
+    }
+
+    /// One task to enqueue.
+    @strict
+    record native-enqueue-task {
+        request: native-delegate-request,
+        @default key: string?,
+        @default priority: i32,
+        @default depends_on: list<string>,
+        @default ledger_refs: list<string>,
+    }
+
+    /// Enqueue delegation tasks.
+    @strict
+    record native-enqueue-request {
+        tasks: list<native-enqueue-task>,
+        @default(4) default_concurrency: u32,
+    }
+
+    /// Read the queue.
+    @strict
+    record native-queue-request {
+        @default limits: native-delegation-limits,
+    }
+
+    /// What a dequeue request does.
+    enum native-dequeue-action {
+        cancel,
+        reprioritize,
+    }
+
+    /// Cancel or reprioritize queued tasks.
+    @strict
+    record native-dequeue-request {
+        tasks: list<string>,
+        action: native-dequeue-action,
+        @default priority: i32?,
+    }
+
+    /// Set the target concurrency or pause and resume dispatch.
+    @strict
+    record native-dispatch-request {
+        @default target_concurrency: u32?,
+        @default paused: bool?,
+        @default limits: native-delegation-limits,
+        @default(4) default_concurrency: u32,
+    }
+
+    /// Where a queued task is.
+    enum delegation-task-state {
+        queued,
+        blocked,
+        started,
+        cancelled,
+    }
+
+    /// One queue task as tools present it.
+    record native-queue-task-view {
+        task_id: uuid,
+        key: string?,
+        title: string?,
+        priority: i32,
+        state: delegation-task-state,
+        child_session_id: uuid?,
+        @default depends_on: list<string>,
+        @default ledger_refs: list<string>,
+        reason: string?,
+    }
+
+    /// A task a dequeue request left unchanged, with why.
+    record native-dequeue-skipped {
+        task: string,
+        reason: string,
+    }
+
+    /// The calling session's queue.
+    record native-queue-response {
+        target_concurrency: u32,
+        paused: bool,
+        active_children: u32,
+        tasks: list<native-queue-task-view>,
+        @default enqueued: list<uuid>,
+        @default skipped: list<native-dequeue-skipped>,
+    }
+
+    /// One change to the outcome ledger.
+    @strict
+    @tag("action")
+    variant native-ledger-change {
+        add {
+            id: string,
+            text: string,
+            @default state: outcome-state?,
+            @default reason: string?,
+        },
+        update {
+            id: string,
+            @default state: outcome-state?,
+            @default reason: string?,
+            @default evidence: list<string>,
+            @default text: string?,
+        },
+        link {
+            id: string,
+            @default tasks: list<string>,
+            @default children: list<uuid>,
+        },
+        remove { id: string },
+    }
+
+    /// Change and read the outcome ledger.
+    @strict
+    record native-ledger-request {
+        @default changes: list<native-ledger-change>,
+    }
+
+    /// Items per state.
+    @strict
+    record ledger-counts {
+        not_started: u32,
+        in_progress: u32,
+        delivered: u32,
+        blocked: u32,
+    }
+
+    /// A queue task linked to a ledger item.
+    record native-ledger-task-link {
+        task_id: uuid,
+        key: string?,
+        state: delegation-task-state,
+    }
+
+    /// One ledger item as the ledger tool presents it.
+    record native-ledger-item-view {
+        id: string,
+        text: string,
+        state: outcome-state,
+        reason: string?,
+        @default evidence: list<string>,
+        @default children: list<uuid>,
+        @default tasks: list<native-ledger-task-link>,
+    }
+
+    /// An item a link request could not link, with why.
+    record native-ledger-skipped {
+        id: string,
+        task: string,
+        reason: string,
+    }
+
+    /// The calling session's ledger.
+    record native-ledger-response {
+        items: list<native-ledger-item-view>,
+        counts: ledger-counts,
+        @default skipped: list<native-ledger-skipped>,
+        @default delegated_worker: bool,
+    }
+
+    /// Start a delegated child.
+    command delegate(request: native-delegate-request) -> native-admission-response;
+
+    /// Send a child a follow-up prompt.
+    command continue-child(request: native-continue-request) -> native-admission-response;
+
+    /// Read children's latest results.
+    command result(request: native-result-request) -> native-summaries-response;
+
+    /// Block until children settle or the timeout passes.
+    command wait(request: native-wait-request) -> native-summaries-response;
+
+    /// Interrupt a child.
+    command interrupt(request: native-interrupt-request) -> native-control-response;
+
+    /// Read the calling session's delegation context.
+    command context(request: native-context-request) -> native-context-response;
+
+    /// Enqueue delegation tasks.
+    command enqueue(request: native-enqueue-request) -> native-queue-response;
+
+    /// Read the queue.
+    command queue(request: native-queue-request) -> native-queue-response;
+
+    /// Cancel or reprioritize queued tasks.
+    command dequeue(request: native-dequeue-request) -> native-queue-response;
+
+    /// Set the target concurrency or pause and resume dispatch.
+    command dispatch(request: native-dispatch-request) -> native-queue-response;
+
+    /// Change and read the outcome ledger.
+    command ledger(request: native-ledger-request) -> native-ledger-response;
+}

@@ -3,6 +3,7 @@ use crate::protocol::bounded_response;
 use crate::{MANAGED_SESSION_INTERFACE_ID, MAX_REQUEST_BYTES, OPERATIONS, validated_payload};
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyOperation, ToolPolicyPreparation};
+use bcode_session_models::native_delegation_bpdl::native_delegation;
 use bcode_tool::{
     ToolDefinition, ToolInvocationRequest, ToolInvocationResponse, ToolInvocationServiceRequest,
     ToolInvocationServiceResolution, ToolList,
@@ -221,32 +222,28 @@ fn route_for(
 
 /// The native delegation route offering `operation`, when the host advertises it.
 fn native_route(request: &bcode_tool::ToolPreparationRequest, operation: &str) -> Option<String> {
-    interface_route(
-        request,
-        bcode_session_models::delegation::NATIVE_DELEGATION_INTERFACE_ID,
-        operation,
-    )
-    .ok()
+    interface_route(request, native_delegation::INTERFACE_ID_STR, operation).ok()
 }
 
 /// Native operation used first by `invocation`, if it has a native form.
-const fn native_operation(invocation: &crate::delegation::SimpleInvocation) -> &'static str {
+fn native_operation(invocation: &crate::delegation::SimpleInvocation) -> String {
     use crate::delegation::SimpleInvocation as S;
-    use bcode_session_models::delegation as d;
-    use bcode_session_models::delegation_queue as q;
+    use native_delegation as c;
     match invocation {
-        S::Delegate(_) => d::NATIVE_DELEGATION_DELEGATE_OPERATION,
-        S::Continue(_) => d::NATIVE_DELEGATION_CONTINUE_OPERATION,
-        S::Result(_) | S::Respond(_) => d::NATIVE_DELEGATION_RESULT_OPERATION,
-        S::Interrupt(_) => d::NATIVE_DELEGATION_INTERRUPT_OPERATION,
-        S::Wait(_) => d::NATIVE_DELEGATION_WAIT_OPERATION,
-        S::Context(_) => d::NATIVE_DELEGATION_CONTEXT_OPERATION,
-        S::Enqueue(_) => q::NATIVE_DELEGATION_ENQUEUE_OPERATION,
-        S::Queue(_) => q::NATIVE_DELEGATION_QUEUE_OPERATION,
-        S::Dequeue(_) => q::NATIVE_DELEGATION_DEQUEUE_OPERATION,
-        S::Dispatch(_) => q::NATIVE_DELEGATION_DISPATCH_OPERATION,
-        S::Ledger(_) => bcode_session_models::outcome_ledger::NATIVE_DELEGATION_LEDGER_OPERATION,
+        S::Delegate(_) => c::OP_DELEGATE,
+        S::Continue(_) => c::OP_CONTINUE_CHILD,
+        S::Result(_) | S::Respond(_) => c::OP_RESULT,
+        S::Interrupt(_) => c::OP_INTERRUPT,
+        S::Wait(_) => c::OP_WAIT,
+        S::Context(_) => c::OP_CONTEXT,
+        S::Enqueue(_) => c::OP_ENQUEUE,
+        S::Queue(_) => c::OP_QUEUE,
+        S::Dequeue(_) => c::OP_DEQUEUE,
+        S::Dispatch(_) => c::OP_DISPATCH,
+        S::Ledger(_) => c::OP_LEDGER,
     }
+    .as_str()
+    .to_owned()
 }
 
 /// Whether a delegate input selects a native Bcode child.
@@ -318,7 +315,7 @@ fn prepare_simple(
         _ => false,
     };
     let native_route_id = if native.enabled {
-        native_route(request, native_operation(invocation))
+        native_route(request, &native_operation(invocation))
     } else {
         None
     };
@@ -454,11 +451,9 @@ impl crate::delegation::ManagedApplication for HostApplication<'_> {
 
 /// A host refusal; the bounded detail is kept only for the native delegation interface.
 fn host_failure(interface_id: &str, code: String, message: &str) -> crate::delegation::CallFailure {
-    use bcode_session_models::delegation::{
-        MAX_DELEGATION_DETAIL_BYTES, NATIVE_DELEGATION_INTERFACE_ID, bounded_single_line,
-    };
+    use bcode_session_models::delegation::{MAX_DELEGATION_DETAIL_BYTES, bounded_single_line};
     let detail = bounded_single_line(message, MAX_DELEGATION_DETAIL_BYTES);
-    if interface_id == NATIVE_DELEGATION_INTERFACE_ID && !detail.is_empty() {
+    if interface_id == native_delegation::INTERFACE_ID_STR && !detail.is_empty() {
         crate::delegation::CallFailure::HostDetail { code, detail }
     } else {
         crate::delegation::CallFailure::Host(code)
@@ -502,7 +497,7 @@ fn invoke_simple(
             context,
             invocation_id: &request.tool_call_id,
             route_id: native_route_id,
-            interface_id: bcode_session_models::delegation::NATIVE_DELEGATION_INTERFACE_ID,
+            interface_id: native_delegation::INTERFACE_ID_STR,
         };
         let settings = crate::native::NativeSettings {
             enabled: true,

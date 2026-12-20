@@ -14,7 +14,7 @@ No auth secrets or native login inputs are accepted by these model-facing operat
 
 `harness.delegate` with `instance_id: "bcode"` (or without `instance_id` when no default external
 instance is configured) creates a native Bcode child of the calling session through the host's
-`bcode.native-delegation/v1` interface instead of an external agent. `harness.wait` and
+`native-delegation/v1` interface instead of an external agent. `harness.wait` and
 `harness.context` are offered with it; `harness.continue`, `harness.result` and
 `harness.interrupt` try the native interface first and fall back to the managed-session path for
 external children. Native delegation is enabled by default and configured under

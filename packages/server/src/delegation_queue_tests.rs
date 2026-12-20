@@ -5,17 +5,14 @@ use super::*;
 use bcode_plugin_sdk::dispatch_notification::DispatchEvent;
 use bcode_session_models::TurnOrigin;
 use bcode_session_models::delegation::{
-    NATIVE_DELEGATION_DELEGATE_OPERATION, NATIVE_DELEGATION_INTERFACE_ID,
-    NATIVE_DELEGATION_INTERRUPT_OPERATION, NATIVE_DELEGATION_WAIT_OPERATION,
     NativeAdmissionResponse, NativeDelegateRequest, NativeDelegationLimits,
     NativeSummariesResponse, NativeWaitUntil, SessionDelegationPermissions,
 };
 use bcode_session_models::delegation_queue::{
     DelegationQueue, DelegationQueueTask, DelegationQueuedRequest, DelegationTaskState,
-    NATIVE_DELEGATION_DEQUEUE_OPERATION, NATIVE_DELEGATION_DISPATCH_OPERATION,
-    NATIVE_DELEGATION_ENQUEUE_OPERATION, NATIVE_DELEGATION_QUEUE_OPERATION, NativeEnqueueTask,
-    NativeQueueResponse,
+    NativeEnqueueTask, NativeQueueResponse,
 };
+use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
 
 const PLUGIN: &str = "bcode.harness";
 const NOTIFIER_MANIFEST: &str = "id='bcode.harness'\nname='Notifier'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.child-outcome-notifier/v1'\nname='Children'\n[[services]]\ninterface_id='bcode.dispatch-notifier/v1'\nname='Queue'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
@@ -131,10 +128,10 @@ impl Fixture {
             bcode_tool::ToolInvocationServiceRequest {
                 request_id: invocation_id.into(),
                 invocation_id: invocation_id.into(),
-                route_id: Some(NATIVE_DELEGATION_INTERFACE_ID.into()),
-                interface_id: NATIVE_DELEGATION_INTERFACE_ID.into(),
+                route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
+                interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
                 operation: operation.into(),
-                payload,
+                payload: serde_json::json!({ "request": payload }),
             },
         )
         .await
@@ -179,7 +176,7 @@ impl Fixture {
             .resolve(
                 parent,
                 invocation_id,
-                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                native_delegation_contract::OP_DELEGATE.as_str(),
                 serde_json::to_value(request).unwrap(),
             )
             .await
@@ -196,7 +193,7 @@ impl Fixture {
         let waited: NativeSummariesResponse = self
             .call(
                 parent,
-                NATIVE_DELEGATION_WAIT_OPERATION,
+                native_delegation_contract::OP_WAIT.as_str(),
                 serde_json::json!({
                     "session_ids": children,
                     "until": NativeWaitUntil::All,
@@ -224,7 +221,7 @@ impl Fixture {
     ) -> NativeQueueResponse {
         self.call(
             parent,
-            NATIVE_DELEGATION_ENQUEUE_OPERATION,
+            native_delegation_contract::OP_ENQUEUE.as_str(),
             serde_json::json!({"tasks": tasks, "default_concurrency": 4}),
         )
         .await
@@ -235,14 +232,18 @@ impl Fixture {
         parent: SessionId,
         payload: serde_json::Value,
     ) -> NativeQueueResponse {
-        self.call(parent, NATIVE_DELEGATION_DISPATCH_OPERATION, payload)
-            .await
+        self.call(
+            parent,
+            native_delegation_contract::OP_DISPATCH.as_str(),
+            payload,
+        )
+        .await
     }
 
     pub async fn queue(&self, parent: SessionId) -> NativeQueueResponse {
         self.call(
             parent,
-            NATIVE_DELEGATION_QUEUE_OPERATION,
+            native_delegation_contract::OP_QUEUE.as_str(),
             serde_json::json!({}),
         )
         .await
@@ -533,7 +534,7 @@ async fn dependencies_wait_for_settlement_and_block_when_they_fail_or_are_cancel
     let cancelled: NativeQueueResponse = fixture
         .call(
             parent,
-            NATIVE_DELEGATION_DEQUEUE_OPERATION,
+            native_delegation_contract::OP_DEQUEUE.as_str(),
             serde_json::json!({"tasks": ["dropped"], "action": "cancel"}),
         )
         .await;
@@ -575,7 +576,7 @@ async fn dependencies_wait_for_settlement_and_block_when_they_fail_or_are_cancel
     let _: serde_json::Value = fixture
         .call(
             parent,
-            NATIVE_DELEGATION_INTERRUPT_OPERATION,
+            native_delegation_contract::OP_INTERRUPT.as_str(),
             serde_json::json!({"session_id": first}),
         )
         .await;
@@ -600,7 +601,7 @@ async fn dependencies_wait_for_settlement_and_block_when_they_fail_or_are_cancel
     let requeued: NativeQueueResponse = fixture
         .call(
             parent,
-            NATIVE_DELEGATION_DEQUEUE_OPERATION,
+            native_delegation_contract::OP_DEQUEUE.as_str(),
             serde_json::json!({"tasks": ["after"], "action": "reprioritize", "priority": 9}),
         )
         .await;
@@ -616,7 +617,7 @@ async fn dependencies_wait_for_settlement_and_block_when_they_fail_or_are_cancel
     let skipped: NativeQueueResponse = fixture
         .call(
             parent,
-            NATIVE_DELEGATION_DEQUEUE_OPERATION,
+            native_delegation_contract::OP_DEQUEUE.as_str(),
             serde_json::json!({"tasks": ["first", "missing"], "action": "cancel"}),
         )
         .await;
@@ -823,7 +824,7 @@ async fn queue_requests_are_validated_and_identical_retries_reuse_tasks() {
         fixture
             .failure(
                 parent,
-                NATIVE_DELEGATION_ENQUEUE_OPERATION,
+                native_delegation_contract::OP_ENQUEUE.as_str(),
                 payload(vec![task("echo-all b", "b", 0, &["unknown"])]),
             )
             .await,
@@ -833,7 +834,7 @@ async fn queue_requests_are_validated_and_identical_retries_reuse_tasks() {
         fixture
             .failure(
                 parent,
-                NATIVE_DELEGATION_ENQUEUE_OPERATION,
+                native_delegation_contract::OP_ENQUEUE.as_str(),
                 payload(vec![task("echo-all c", "a", 0, &[])]),
             )
             .await,
@@ -845,7 +846,7 @@ async fn queue_requests_are_validated_and_identical_retries_reuse_tasks() {
         fixture
             .failure(
                 parent,
-                NATIVE_DELEGATION_ENQUEUE_OPERATION,
+                native_delegation_contract::OP_ENQUEUE.as_str(),
                 payload(vec![cancelling]),
             )
             .await,
@@ -859,7 +860,7 @@ async fn queue_requests_are_validated_and_identical_retries_reuse_tasks() {
         fixture
             .failure(
                 parent,
-                NATIVE_DELEGATION_DISPATCH_OPERATION,
+                native_delegation_contract::OP_DISPATCH.as_str(),
                 serde_json::json!({"target_concurrency": 3, "limits": narrow}),
             )
             .await,
@@ -1017,7 +1018,7 @@ async fn queue_and_release_cleanly() -> (tempfile::TempDir, SessionId, SessionId
 /// dispatched by the next daemon's startup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn startup_dispatches_queues_of_sessions_released_cleanly() {
-    let (root, parent, task_id) = queue_and_release_cleanly().await;
+    let (root, parent, task_id) = Box::pin(queue_and_release_cleanly()).await;
     let second = Fixture::at(root).await;
     assert_eq!(delegation_queue::marked(&second.state), vec![parent]);
     delegation_queue::recover(&second.state).await;
@@ -1098,7 +1099,7 @@ async fn queues_survive_reopening_the_session_store() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)] // One scenario: a task followed from queued to each end state.
 async fn waits_and_results_follow_queued_tasks_until_they_settle_block_or_are_cancelled() {
-    use bcode_session_models::delegation::{NATIVE_DELEGATION_RESULT_OPERATION, NativeChildStatus};
+    use bcode_session_models::delegation::NativeChildStatus;
     let fixture = Fixture::new().await;
     let parent = fixture.coordinator().await;
     fixture
@@ -1125,7 +1126,7 @@ async fn waits_and_results_follow_queued_tasks_until_they_settle_block_or_are_ca
     let result: NativeSummariesResponse = fixture
         .call(
             parent,
-            NATIVE_DELEGATION_RESULT_OPERATION,
+            native_delegation_contract::OP_RESULT.as_str(),
             serde_json::json!({"session_ids": [lane, dropped]}),
         )
         .await;
@@ -1142,7 +1143,7 @@ async fn waits_and_results_follow_queued_tasks_until_they_settle_block_or_are_ca
     let waited: NativeSummariesResponse = fixture
         .call(
             parent,
-            NATIVE_DELEGATION_WAIT_OPERATION,
+            native_delegation_contract::OP_WAIT.as_str(),
             serde_json::json!({"session_ids": [lane], "timeout_ms": 300}),
         )
         .await;
@@ -1150,10 +1151,11 @@ async fn waits_and_results_follow_queued_tasks_until_they_settle_block_or_are_ca
     assert_eq!(waited.children[0].status, NativeChildStatus::Queued);
 
     // A task cancelled while a wait follows it returns as cancelled.
+    let wait_operation = native_delegation_contract::OP_WAIT;
     let (waited, ()) = tokio::join!(
         fixture.call::<NativeSummariesResponse>(
             parent,
-            NATIVE_DELEGATION_WAIT_OPERATION,
+            wait_operation.as_str(),
             serde_json::json!({"session_ids": [dropped], "timeout_ms": 30_000}),
         ),
         async {
@@ -1161,7 +1163,7 @@ async fn waits_and_results_follow_queued_tasks_until_they_settle_block_or_are_ca
             let _: NativeQueueResponse = fixture
                 .call(
                     parent,
-                    NATIVE_DELEGATION_DEQUEUE_OPERATION,
+                    native_delegation_contract::OP_DEQUEUE.as_str(),
                     serde_json::json!({"tasks": ["dropped"], "action": "cancel"}),
                 )
                 .await;
@@ -1172,10 +1174,11 @@ async fn waits_and_results_follow_queued_tasks_until_they_settle_block_or_are_ca
 
     // Resuming dispatch: the queued task starts and its child settles, while the dependent of
     // the cancelled task becomes blocked and returns with the reason.
+    let wait_operation = native_delegation_contract::OP_WAIT;
     let (waited, ()) = tokio::join!(
         fixture.call::<NativeSummariesResponse>(
             parent,
-            NATIVE_DELEGATION_WAIT_OPERATION,
+            wait_operation.as_str(),
             serde_json::json!({
                 "session_ids": [lane, orphan],
                 "until": NativeWaitUntil::All,
@@ -1209,7 +1212,7 @@ async fn waits_and_results_follow_queued_tasks_until_they_settle_block_or_are_ca
         fixture
             .failure(
                 fixture.root_session,
-                NATIVE_DELEGATION_WAIT_OPERATION,
+                native_delegation_contract::OP_WAIT.as_str(),
                 serde_json::json!({"session_ids": [orphan], "timeout_ms": 100}),
             )
             .await,
@@ -1219,7 +1222,7 @@ async fn waits_and_results_follow_queued_tasks_until_they_settle_block_or_are_ca
         fixture
             .failure(
                 fixture.root_session,
-                NATIVE_DELEGATION_RESULT_OPERATION,
+                native_delegation_contract::OP_RESULT.as_str(),
                 serde_json::json!({"session_ids": [orphan]}),
             )
             .await,
@@ -1230,7 +1233,7 @@ async fn waits_and_results_follow_queued_tasks_until_they_settle_block_or_are_ca
         fixture
             .failure(
                 parent,
-                NATIVE_DELEGATION_RESULT_OPERATION,
+                native_delegation_contract::OP_RESULT.as_str(),
                 serde_json::json!({"session_ids": [SessionId::new()]}),
             )
             .await,
