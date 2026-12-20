@@ -208,10 +208,17 @@ merely supplying an empty adapter is not rich frontend support.
 `with_frontend(factory)` automatically installs exactly one B3 portable adapter
 per selected frontend instance using that same factory and `PluginCreateContext`.
 Both serial and concurrent definitions take this path; backend components do not
-install or advertise it. The current contract is **`bcode.tui.frontend/v5`, version
-5**. Frontend-v1's flattened response discriminator collided with event outcomes;
-there is no fallback/reinterpretation as an earlier version. Registration and both shared
-invocation paths use B3's `TUI_FRONTEND_CONTRACT` / `TUI_FRONTEND_VERSION` constants.
+install or advertise it. The current contract is **`tui-frontend/v5`, version 5**,
+declared in `bpdl/tui-frontend.bpdl` and generated into `tui::portable::contract`. A
+component extension call carries the generated client's invocation of one operation
+(`Request::call`); the answer is that operation's response frame (`Response::frame`).
+BMUX terminal input, the resolved `Bindings` (BMUX key strokes and text edit commands) and
+each projected `EmbeddedSurface` cross as their JSON. There is no fallback or
+reinterpretation as an earlier version. Registration and both shared invocation paths use
+B3's `TUI_FRONTEND_CONTRACT` / `TUI_FRONTEND_VERSION` constants. The optional correlated
+settlement contract, `tui-frontend-settlement/v1` (`bpdl/tui-frontend-settlement.bpdl`),
+carries the unchanged frontend call it executes and the frontend response frame it
+retains as base64.
 
 Plain input carries the revision the host displayed. Version 3 answers input that
 names a superseded revision with `Response::Stale { revision }` (nothing applied)

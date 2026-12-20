@@ -3361,11 +3361,12 @@ library = "libcomposer_fixture.dylib"
         let invoke = |request: Request| {
             let owner = owner.clone();
             async move {
+                let operation = request.operation();
                 let bytes = owner
-                    .invoke(TUI_FRONTEND_CONTRACT, serde_json::to_vec(&request).unwrap())
+                    .invoke(TUI_FRONTEND_CONTRACT, request.call().unwrap())
                     .await
                     .unwrap();
-                serde_json::from_slice::<Response>(&bytes).unwrap()
+                Response::decode(operation.as_str(), &bytes).unwrap()
             }
         };
         let Response::Descriptor(descriptor) = invoke(Request::Describe).await else {
@@ -3390,10 +3391,7 @@ library = "libcomposer_fixture.dylib"
             .unwrap();
         assert!(
             owner
-                .invoke(
-                    TUI_FRONTEND_CONTRACT,
-                    serde_json::to_vec(&Request::Describe).unwrap()
-                )
+                .invoke(TUI_FRONTEND_CONTRACT, Request::Describe.call().unwrap())
                 .await
                 .is_err()
         );
@@ -4272,11 +4270,12 @@ library = "libcomposer_fixture.dylib"
         let invoke = |request: Request| {
             let owner = owner.clone();
             async move {
+                let operation = request.operation();
                 let bytes = owner
-                    .invoke(TUI_FRONTEND_CONTRACT, serde_json::to_vec(&request).unwrap())
+                    .invoke(TUI_FRONTEND_CONTRACT, request.call().unwrap())
                     .await
                     .unwrap();
-                serde_json::from_slice::<Response>(&bytes).unwrap()
+                Response::decode(operation.as_str(), &bytes).unwrap()
             }
         };
         let Response::Descriptor(declaration) = invoke(Request::Describe).await else {
@@ -4334,10 +4333,7 @@ library = "libcomposer_fixture.dylib"
             .unwrap();
         assert!(
             owner
-                .invoke(
-                    TUI_FRONTEND_CONTRACT,
-                    serde_json::to_vec(&Request::Describe).unwrap()
-                )
+                .invoke(TUI_FRONTEND_CONTRACT, Request::Describe.call().unwrap())
                 .await
                 .is_err()
         );

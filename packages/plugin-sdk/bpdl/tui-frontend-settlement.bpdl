@@ -1,0 +1,130 @@
+/// Optional correlated response settlement of one selected frontend instance,
+/// independently advertised beside `tui-frontend/v5`. A correlated execution reserves its
+/// identity and capacity before running one unchanged frontend call; its result is retained
+/// until the consumer commits it and bounded settlement retires it. Delivery is never
+/// commitment, and a retired identity never authorizes repeating its mutation.
+///
+/// It is a component extension: a call carries the generated client's invocation of one
+/// operation. The frontend call an execution carries, and the frontend response frame a
+/// result carries, cross as base64 strings of their exact bytes.
+plugin bcode.tui_frontend_settlement version 1;
+
+capability TUI_FRONTEND_SETTLEMENT = bcode.tui.frontend-settlement;
+
+/// Correlated settlement operations. Every operation is a command.
+@capability(TUI_FRONTEND_SETTLEMENT)
+@interface-version(1)
+interface tui-frontend-settlement {
+    /// Response identity scoped to one selected activation session.
+    @strict
+    record response-id {
+        /// Host-bound negotiated session, never a resource credential.
+        session_id: uuid,
+        /// Strictly increasing, nonzero sequence allocated before dispatch.
+        sequence: u64,
+    }
+
+    /// Fail-closed correlation failures; none authorize fallback execution.
+    enum ledger-error {
+        /// Wrong session, nil identity, zero, out-of-order or exhausted sequence.
+        invalid_identity,
+        /// Existing identity supplied with a different request or response.
+        conflicting_duplicate,
+        /// Slot or byte reservation unavailable before producer dispatch.
+        capacity,
+        /// Admission is closed; recovery operations remain available.
+        admission_closed,
+        /// Identity has not been admitted. Absence is not release evidence.
+        unknown_response,
+        /// No verified result or consumer commitment permits the transition.
+        unsettled,
+        /// Encoding failed before admission.
+        invalid_request,
+    }
+
+    /// Settlement progress for one session.
+    enum settlement-state {
+        /// More bounded observation or consumer commitment is required.
+        pending,
+        /// Every admitted record has verified settlement and contiguous retirement.
+        settled,
+        /// Authority or outcome is uncertain; retain the selected owner.
+        recovery_required,
+    }
+
+    /// A normalized terminal frontend result.
+    variant frontend-result {
+        /// The frontend operation's response frame, base64.
+        completed(string),
+        /// A normalized failure, retained just like a successful response.
+        failed(ledger-error),
+    }
+
+    /// A settlement answer. Delivery never implies commitment.
+    variant response {
+        /// Original work is unresolved; observe it, never redispatch it.
+        pending(response-id),
+        /// The exact retained result with its original identity.
+        result {
+            /// The original identity.
+            id: response-id,
+            /// The retained result.
+            result: frontend-result,
+            /// Whether the consumer committed it.
+            committed: bool,
+        },
+        /// Contiguous tombstone; never permission to repeat the original operation.
+        retired(response-id),
+        /// Consumer commitment recorded; author jobs may still be unsettled.
+        committed {
+            /// The committed identity.
+            id: response-id,
+            /// Whether it was already committed.
+            already_committed: bool,
+        },
+        /// Bounded settlement progress for a session.
+        settlement {
+            /// The session.
+            session_id: uuid,
+            /// Its progress.
+            state: settlement-state,
+        },
+        /// Only new admission is closed; observation and recovery remain valid.
+        admission_closed(uuid),
+        /// Fail-closed rejection.
+        rejected(ledger-error),
+    }
+
+    /// Reserve correlation and capacity, then execute one unchanged frontend call.
+    @strict
+    record execute-request {
+        /// The identity to reserve.
+        id: response-id,
+        /// The `tui-frontend/v5` call, base64.
+        request: string,
+    }
+
+    /// Perform bounded settlement work.
+    @strict
+    record settle-request {
+        /// The session.
+        session_id: uuid,
+        /// Records to examine, 1 to 32.
+        limit: u32,
+    }
+
+    /// Execute a frontend call under a reserved identity.
+    command execute(request: execute-request) -> response;
+
+    /// Observe only; never redispatch an uncertain mutation.
+    command observe-response(id: response-id) -> response;
+
+    /// The consumer has committed state and retained responsibility for every effect.
+    command commit-response(id: response-id) -> response;
+
+    /// Perform bounded recovery and settlement, including after admission closes.
+    command settle(request: settle-request) -> response;
+
+    /// Stop new execution, not observation or recovery.
+    command close-admission(session_id: uuid) -> response;
+}

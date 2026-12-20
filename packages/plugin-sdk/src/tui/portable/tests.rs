@@ -11,41 +11,81 @@ use bmux_tui::{
 };
 
 #[test]
-fn response_envelope_roundtrips_nested_outcomes_and_sequence_payloads() {
+fn response_frames_roundtrip_nested_outcomes_and_sequence_payloads() {
     let event = PluginTuiEventResult::consumed();
     let edit = PluginTuiFocusedTextFieldEditResult::rejected(
         bcode_plugin_models::composer::ComposerValidationError::Stale,
     );
     let responses = [
-        Response::Event(event.clone()),
-        Response::Edit(edit),
-        Response::EditStatus(None),
-        Response::EditStatus(Some(PluginTuiFocusedTextFieldEditResult {
-            event: PluginTuiEventResult::consumed(),
-            edit_result: FocusedTextFieldEditResult::Unknown,
-        })),
-        Response::Action(PluginTuiAction::None),
-        Response::Text(vec!["界".to_owned()]),
-        Response::Applied,
-        Response::Stale { revision: 7 },
+        (contract::OP_INPUT, Response::Event(event)),
+        (contract::OP_EDIT, Response::Edit(edit)),
+        (contract::OP_EDIT_STATUS, Response::EditStatus(None)),
+        (
+            contract::OP_EDIT_STATUS,
+            Response::EditStatus(Some(PluginTuiFocusedTextFieldEditResult {
+                event: PluginTuiEventResult::consumed(),
+                edit_result: FocusedTextFieldEditResult::Unknown,
+            })),
+        ),
+        (
+            contract::OP_EFFECTS,
+            Response::Action(PluginTuiAction::None),
+        ),
+        (
+            contract::OP_DRAIN_TEXT,
+            Response::Text(vec!["界".to_owned()]),
+        ),
+        (contract::OP_CLOSE, Response::Applied),
+        (contract::OP_PREPARE, Response::Applied),
+        (contract::OP_INPUT, Response::Stale { revision: 7 }),
     ];
-    for response in responses {
-        let bytes = serde_json::to_vec(&response).unwrap();
-        let decoded: Response = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            serde_json::to_value(&decoded).unwrap(),
-            serde_json::to_value(&response).unwrap()
-        );
+    for (operation, response) in responses {
+        let frame = response.frame(operation.as_str()).unwrap();
+        let decoded = Response::decode(operation.as_str(), &frame).unwrap();
+        assert_eq!(format!("{decoded:?}"), format!("{response:?}"));
     }
-    let encoded = serde_json::to_value(Response::Event(event.clone())).unwrap();
-    assert_eq!(encoded["response"], "event");
-    assert_eq!(encoded["payload"], serde_json::to_value(event).unwrap());
-    assert_eq!(
-        serde_json::to_value(Response::Stale { revision: 7 }).unwrap(),
-        serde_json::json!({"response":"stale","payload":{"revision":7}})
+    // A response answers only its own operation; plain input never reads as applied.
+    assert!(
+        Response::Applied
+            .frame(contract::OP_INPUT.as_str())
+            .is_err()
     );
-    assert!(serde_json::from_str::<Response>(r#"{"outcome":"applied"}"#).is_err());
-    assert!(serde_json::from_str::<Response>(r#"{"response":"future"}"#).is_err());
+    assert!(
+        Response::Stale { revision: 7 }
+            .frame(contract::OP_EDIT.as_str())
+            .is_err()
+    );
+}
+
+#[test]
+fn requests_roundtrip_as_their_operation_calls() {
+    let resource = uuid::Uuid::new_v4();
+    let requests = [
+        Request::Describe,
+        Request::Input {
+            resource,
+            expected_revision: 4,
+            event: bmux_tui::event::Event::Paste("界e\u{301}".to_owned()),
+            bindings: Bindings {
+                edit: Some(bmux_text_edit::TextEditCommand::Clear),
+                submits: true,
+                ..Bindings::default()
+            },
+            focused: true,
+        },
+        Request::NavigationFinished {
+            resource,
+            session_id: bcode_session_models::SessionId::new(),
+            result: Err("denied".to_owned()),
+        },
+        Request::Command { id: "run".into() },
+        Request::DrainText,
+    ];
+    for request in requests {
+        let decoded = Request::decode_call(&request.call().unwrap()).unwrap();
+        assert_eq!(format!("{decoded:?}"), format!("{request:?}"));
+    }
+    assert!(Request::decode_call(br#"{"operation":"describe"}"#).is_none());
 }
 
 #[test]
@@ -92,7 +132,7 @@ fn author_codec_opens_async_factory_without_caller_tokio_runtime() {
             options: serde_json::Value::Null,
         },
     };
-    let mut future = std::pin::pin!(adapter.invoke(call(), serde_json::to_vec(&request).unwrap()));
+    let mut future = std::pin::pin!(adapter.invoke(call(), request.call().unwrap()));
     let waker = std::task::Waker::from(Arc::new(WakeThread(std::thread::current())));
     let mut cx = std::task::Context::from_waker(&waker);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -108,7 +148,7 @@ fn author_codec_opens_async_factory_without_caller_tokio_runtime() {
         std::thread::park_timeout(std::time::Duration::from_millis(10));
     };
     assert!(matches!(
-        serde_json::from_slice::<Response>(&bytes).unwrap(),
+        Response::decode(contract::OP_OPEN.as_str(), &bytes).unwrap(),
         Response::Opened { .. }
     ));
     adapter.close().unwrap();
@@ -434,8 +474,13 @@ async fn superseded_input_reports_stale_while_fenced_edits_still_reject() {
 }
 
 async fn invoke(adapter: &Arc<dyn ProductComponentExtension>, request: Request) -> Response {
-    let payload = serde_json::to_vec(&request).unwrap();
-    serde_json::from_slice(&adapter.invoke(call(), payload).await.unwrap()).unwrap()
+    let operation = request.operation();
+    let payload = request.call().unwrap();
+    Response::decode(
+        operation.as_str(),
+        &adapter.invoke(call(), payload).await.unwrap(),
+    )
+    .unwrap()
 }
 #[tokio::test]
 async fn lazy_descendant_must_be_joined_before_response_publication_seals() {
@@ -584,12 +629,13 @@ async fn author_updates_use_attached_bounded_stream_without_replaying_overflow()
         adapter
             .invoke(
                 call(),
-                serde_json::to_vec(&Request::Update {
+                (Request::Update {
                     resource,
                     update: PluginTuiSurfaceUpdate::Disconnected {
                         message: "overflow-must-not-replace-first".to_owned()
                     },
                 })
+                .call()
                 .unwrap()
             )
             .await
@@ -783,17 +829,14 @@ async fn author_wire_factory_preserves_rich_scene_and_revision_fences() {
     );
     assert!(
         other
-            .invoke(
-                call(),
-                serde_json::to_vec(&Request::Close { resource }).unwrap()
-            )
+            .invoke(call(), (Request::Close { resource }).call().unwrap())
             .await
             .is_err()
     );
     adapter.close().unwrap();
     assert!(
         adapter
-            .invoke(call(), serde_json::to_vec(&Request::Describe).unwrap())
+            .invoke(call(), (Request::Describe).call().unwrap())
             .await
             .is_err()
     );

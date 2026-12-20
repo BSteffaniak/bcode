@@ -235,7 +235,7 @@ HTML in markdown through `bmux_html` when a page policy allows it.
   Once focused, keys go to the document and `esc` returns. `o` opens it in the browser, `p` in a
   panel.
 * **Plugin UI components.** Plugins mount a page into any plugin surface region through a new
-  surface kind in the frontend contract (`bcode.tui.frontend` v5: `PageSurface { page_id, policy }`),
+  surface kind in the frontend contract (`tui-frontend/v5`: `PageSurface { page_id, policy }`),
   rendered by the host with `bmux_html_view`. Plugins can then build panels, docks and overlays in
   HTML without writing native TUI code.
 
@@ -419,7 +419,7 @@ pixels); focused pages (inline blocks and the panel) receive pointer input, keys
 paste; visible scripted pages tick from their `next_wake`; changed documents are laid out again
 and their canvas islands rasterized; the `bcode` bridge, form submissions, script navigation,
 console and `localStorage` are wired; the browser view gets the same `window.bcode.send`; plugin
-surfaces mount pages (`bcode.tui.frontend` v5); serialized visual adapters embed pages (visual
+surfaces mount pages (`tui-frontend/v5`); serialized visual adapters embed pages (visual
 adapter contract version 6). Deviations from the plan above:
 
 * **One live job at a time.** Input and ticks for terminal pages run as one bounded job outside

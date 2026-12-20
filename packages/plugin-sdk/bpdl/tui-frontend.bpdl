@@ -1,0 +1,219 @@
+/// Terminal surface operations of one selected frontend instance: describe its registry,
+/// open surfaces, prepare their BMUX embedded plugin surface projections, deliver input,
+/// updates, focused text field edits and page messages, drain effects and close them.
+/// Resource handles are activation-local, never credentials. It is a component extension:
+/// a call carries the generated client's invocation of one operation.
+///
+/// Payloads other models own cross as their JSON: BMUX terminal input (an `Event`), the
+/// resolved host bindings (`Bindings`, which carry BMUX key strokes and text edit commands),
+/// surface open requests, updates, edits and their results, actions, themes,
+/// configuration, page surfaces and messages, keymap actions, and each projected scene (a
+/// BMUX `EmbeddedSurface`, `bmux.surface.embedded.v1`, validated against its own limits).
+///
+/// Version 5 projections may carry the page their surface mounts; the projected scene stays
+/// its renderer-neutral fallback.
+plugin bcode.tui_frontend version 1;
+
+capability TUI_FRONTEND = bcode.tui.frontend;
+
+/// Terminal surface operations. Every operation is a command.
+@capability(TUI_FRONTEND)
+@interface-version(5)
+interface tui-frontend {
+    /// The author registry's declaration. No executable pointers or native layout cross.
+    record descriptor {
+        /// Surface kinds the registry opens.
+        surfaces: list<string>,
+        /// Frontend command ids.
+        commands: list<string>,
+        /// Keymap actions (a list of `KeymapAction`).
+        actions: json,
+    }
+
+    /// Open a surface of a registered kind.
+    @strict
+    record open-request {
+        /// Registered surface kind.
+        kind: string,
+        /// The factory's request (a `PluginTuiSurfaceOpenRequest`).
+        request: json,
+    }
+
+    /// An opened surface.
+    record opened {
+        /// Activation-local resource handle.
+        resource: uuid,
+        /// The surface's id.
+        id: string,
+        /// The surface's title.
+        title: string,
+    }
+
+    /// One renderer-owned viewport. Geometry stays terminal-local.
+    @strict
+    record viewport {
+        /// Columns.
+        width: u16,
+        /// Rows.
+        height: u16,
+        /// First logical row shown.
+        logical_row_offset: u16,
+        /// The renderer's theme (a `PluginTuiTheme`), when it sets one.
+        theme: json?,
+    }
+
+    /// Prepare a surface's projection for a viewport.
+    @strict
+    record prepare-request {
+        /// The surface.
+        resource: uuid,
+        /// The viewport to prepare.
+        viewport: viewport,
+        /// Host intent resolved before delivery (a `Bindings`).
+        bindings: json,
+    }
+
+    /// Rows of the focused region.
+    record row-range {
+        /// First row.
+        start: u16,
+        /// Row after the last.
+        end: u16,
+    }
+
+    /// A full scene and controller observations, prepared off the receiving frame loop.
+    record projection {
+        /// The surface's action (a `PluginTuiAction`).
+        action: json,
+        /// The surface.
+        resource: uuid,
+        /// The projection's revision.
+        revision: u64,
+        /// The projected scene (a BMUX `EmbeddedSurface`).
+        scene: json,
+        /// Logical height of the full content.
+        logical_height: u16,
+        /// Rows of the focused region, when one is focused.
+        focused_rows: row-range?,
+        /// The focused text field (a `FocusedTextFieldSnapshot`), when one is focused.
+        field: json?,
+        /// The page the surface mounts (a `PluginTuiPageSurface`); `scene` stays its
+        /// renderer-neutral fallback.
+        page: json?,
+    }
+
+    /// What preparing produced.
+    variant prepared {
+        /// A new projection.
+        projection(projection),
+        /// Nothing changed since the displayed projection.
+        unchanged,
+    }
+
+    /// Plain input against a displayed revision.
+    @strict
+    record input-request {
+        /// The surface.
+        resource: uuid,
+        /// The revision the input was decided against.
+        expected_revision: u64,
+        /// BMUX terminal input (an `Event`).
+        event: json,
+        /// Host intent resolved before delivery (a `Bindings`).
+        bindings: json,
+        /// Whether the surface's focused text field receives the input first.
+        focused: bool,
+    }
+
+    /// What plain input did.
+    variant input-outcome {
+        /// The input was delivered (a `PluginTuiEventResult`).
+        event(json),
+        /// The input named a superseded revision and was not applied; the surface's
+        /// current revision, which the host may name when re-delivering it.
+        stale(u64),
+    }
+
+    /// Deliver a surface update.
+    @strict
+    record update-request {
+        /// The surface.
+        resource: uuid,
+        /// The update (a `PluginTuiSurfaceUpdate`).
+        update: json,
+    }
+
+    /// Apply one focused text field edit against the displayed revision.
+    @strict
+    record edit-request {
+        /// The surface.
+        resource: uuid,
+        /// The displayed revision.
+        expected_revision: u64,
+        /// The edit (a `FocusedTextFieldEdit`).
+        edit: json,
+    }
+
+    /// Report a finished session navigation.
+    @strict
+    record navigation-finished-request {
+        /// The surface.
+        resource: uuid,
+        /// The session navigated to.
+        session_id: uuid,
+        /// The navigation's outcome.
+        result: result<unit, string>,
+    }
+
+    /// Deliver what a surface's mounted page sent.
+    @strict
+    record page-message-request {
+        /// The surface.
+        resource: uuid,
+        /// The message (a `PluginTuiPageMessage`).
+        message: json,
+    }
+
+    /// Declare the registry.
+    command describe() -> descriptor;
+
+    /// Open a surface.
+    command open(request: open-request) -> opened;
+
+    /// Prepare a surface's projection.
+    command prepare(request: prepare-request) -> prepared;
+
+    /// Deliver plain input.
+    command input(request: input-request) -> input-outcome;
+
+    /// Deliver a surface update.
+    command update(request: update-request) -> unit;
+
+    /// Apply a focused text field edit (answers a `PluginTuiFocusedTextFieldEditResult`).
+    command edit(request: edit-request) -> json;
+
+    /// Poll the single admitted edit without replaying it (answers an optional
+    /// `PluginTuiFocusedTextFieldEditResult`).
+    command edit-status(resource: uuid) -> json;
+
+    /// Report a finished session navigation.
+    command navigation-finished(request: navigation-finished-request) -> unit;
+
+    /// Drain a surface's effects (answers a `PluginTuiAction`).
+    command effects(resource: uuid) -> json;
+
+    /// Deliver a page message (answers a `PluginTuiAction`).
+    command page-message(request: page-message-request) -> json;
+
+    /// Close a surface.
+    command close(resource: uuid) -> unit;
+
+    /// Apply presentation configuration (a `PluginTuiPresentationConfiguration`).
+    command configure(configuration: json) -> unit;
+
+    /// Run a frontend command.
+    command run-command(id: string) -> unit;
+
+    /// Drain frontend text.
+    command drain-text() -> list<string>;
+}

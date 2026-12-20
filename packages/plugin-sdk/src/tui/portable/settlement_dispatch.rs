@@ -44,26 +44,22 @@ impl AuthorFrontend {
         payload: Vec<u8>,
     ) -> PluginFuture<'_, PluginResult<Vec<u8>>> {
         Box::pin(async move {
-            let envelope = settlement::RequestEnvelope::decode(&payload)
-                .map_err(|_| failure("invalid optional frontend settlement envelope"))?;
+            let request = settlement::Request::decode_call(&payload)
+                .map_err(|_| failure("invalid optional frontend settlement call"))?;
             let retained = self.capture_settlement_session(&call)?;
             let executor = self
                 .executor
                 .get_or_init(AuthorExecutor::new)
                 .as_ref()
                 .map_err(|message| failure(message))?;
-            let execution = self.dispatch_settlement(envelope.request, retained);
+            let execution = self.dispatch_settlement(request, retained);
             tokio::pin!(execution);
             let response = std::future::poll_fn(|cx| {
                 let _entered = executor.handle.enter();
                 std::future::Future::poll(execution.as_mut(), cx)
             })
             .await?;
-            let bytes = serde_json::to_vec(&settlement::ResponseEnvelope {
-                schema: settlement::VERSION,
-                response,
-            })
-            .map_err(|_| failure("frontend settlement encoding failed"))?;
+            let bytes = response.frame()?;
             if bytes.len() > MAX_BYTES {
                 return Err(failure("frontend settlement response exceeds budget"));
             }
@@ -195,6 +191,7 @@ impl AuthorFrontend {
             | Request::Effects { resource } => Some(*resource),
             _ => None,
         };
+        let operation = request.operation();
         let drains_effects = matches!(&request, Request::Effects { .. } | Request::DrainText);
         let effects_required = matches!(
             &request,
@@ -245,11 +242,11 @@ impl AuthorFrontend {
         }
         // Returning the initial response does not seal lazy descendant publication.
         // Settlement seals only after the response-local task owner joins every handle.
-        let result = result.map_or(FrontendResult::Failed(LedgerError::Unsettled), |response| {
-            FrontendResult::Completed(Box::new(response))
-        });
-        let bytes = serde_json::to_vec(&result)
-            .map_err(|_| failure("frontend correlated result encoding failed"))?;
+        let result = match result {
+            Ok(response) => FrontendResult::Completed(response.frame(operation.as_str())?),
+            Err(_) => FrontendResult::Failed(LedgerError::Unsettled),
+        };
+        let bytes = result.retained()?;
         state
             .ledger
             .complete(id, bytes)
@@ -261,16 +258,17 @@ fn observed(ledger: &settlement::ResponseLedger, id: settlement::ResponseId) -> 
     match ledger.observe(id) {
         Ok(Observation::Pending) => R::Pending { id },
         Ok(Observation::Retired) => R::Retired { id },
-        Ok(Observation::Response { bytes, committed }) => serde_json::from_slice(&bytes).map_or(
-            R::Rejected {
-                error: LedgerError::Unsettled,
-            },
-            |result| R::Result {
-                id,
-                result,
-                committed,
-            },
-        ),
+        Ok(Observation::Response { bytes, committed }) => FrontendResult::from_retained(&bytes)
+            .map_or(
+                R::Rejected {
+                    error: LedgerError::Unsettled,
+                },
+                |result| R::Result {
+                    id,
+                    result,
+                    committed,
+                },
+            ),
         Err(error) => R::Rejected { error },
     }
 }

@@ -27,6 +27,8 @@ use tokio::sync::mpsc;
 
 pub(crate) mod wire;
 
+mod codec;
+
 /// Optional correlated response settlement; does not alter frontend-v2 encoding.
 pub mod settlement;
 mod settlement_dispatch;
@@ -34,11 +36,29 @@ mod settlement_dispatch;
 #[cfg(test)]
 mod tests;
 
-/// Independently negotiated terminal surface operation contract.
+/// The terminal surface operation contract generated from `bpdl/tui-frontend.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/tui_frontend.rs"));
+}
+
+/// Interface identity, operations and endpoints of `tui-frontend/v5`.
+pub use bpdl::tui_frontend as contract;
+
+/// Independently negotiated terminal surface operation contract, `tui-frontend/v5`
+/// ([`contract`]).
 ///
-/// Responses use an adjacent `response` discriminator and `payload` content.
-/// Version 1's flattened `outcome` discriminator collided with event outcomes and
-/// is not accepted. Producer and consumer share this codec.
+/// A component extension call carries the generated client's invocation of one operation
+/// ([`Request::call`]); its answer is that operation's response frame ([`Response::frame`]).
+/// [`Request`] and [`Response`] are the routing types on each side. Producer and consumer
+/// share this codec.
 /// Deferred edits use one in-flight edit per resource and `EditStatus` polling;
 /// peers lacking that operation reject it rather than replaying an admitted edit.
 /// Unknown edit outcomes remain explicitly unsettled and never authorize fallback.
@@ -57,8 +77,8 @@ mod tests;
 /// sends. Every version 4 operation keeps its meaning; a projection without a page is a
 /// version 4 projection. Producers and consumers share this codec, so version 4 peers are
 /// not accepted (the contract identity names the version).
-pub const TUI_FRONTEND_CONTRACT: &str = "bcode.tui.frontend/v5";
-/// Negotiated schema version for terminal surface operations.
+pub const TUI_FRONTEND_CONTRACT: &str = contract::INTERFACE_ID_STR;
+/// Registered version of the terminal surface operation contract.
 pub const TUI_FRONTEND_VERSION: u32 = 5;
 /// Owner named by the plugin surfaces a frontend projects. Hosts scope every
 /// identity to the activation they trust, never to this producer-supplied name.
@@ -116,7 +136,7 @@ impl PluginTuiTextInputResolver for Bindings {
 }
 
 /// Author registry declaration. No executable pointers or native layout cross the wire.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Descriptor {
     pub surfaces: Vec<String>,
     pub commands: Vec<String>,
@@ -124,7 +144,7 @@ pub struct Descriptor {
 }
 
 /// One renderer-owned viewport request. Source and destination geometry stay terminal-local.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Viewport {
     pub width: u16,
     pub height: u16,
@@ -132,9 +152,9 @@ pub struct Viewport {
     pub theme: Option<PluginTuiTheme>,
 }
 
-/// Exact surface operations. Resource handles are activation-local, never credentials.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+/// Exact surface operations, each sent as its `tui-frontend/v5` operation. Resource handles
+/// are activation-local, never credentials.
+#[derive(Debug, Clone)]
 pub enum Request {
     Describe,
     Open {
@@ -144,15 +164,13 @@ pub enum Request {
     Prepare {
         resource: uuid::Uuid,
         /// Boxed because the optional theme makes the viewport far larger than every
-        /// other request; serde serializes `Box<T>` transparently, so the wire shape
-        /// is unchanged.
+        /// other request.
         viewport: Box<Viewport>,
         bindings: Bindings,
     },
     Input {
         resource: uuid::Uuid,
         expected_revision: u64,
-        #[serde(with = "wire::input")]
         event: Event,
         bindings: Bindings,
         focused: bool,
@@ -164,7 +182,7 @@ pub enum Request {
     Edit {
         resource: uuid::Uuid,
         expected_revision: u64,
-        /// Boxed for the same size reason as `Prepare::viewport`; wire shape unchanged.
+        /// Boxed for the same size reason as `Prepare::viewport`.
         edit: Box<FocusedTextFieldEdit>,
     },
     /// Poll the single admitted edit for this resource without replaying it.
@@ -197,7 +215,7 @@ pub enum Request {
 }
 
 /// Full scene and controller observations produced outside the receiving frame loop.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Projection {
     pub action: PluginTuiAction,
     pub resource: uuid::Uuid,
@@ -207,12 +225,12 @@ pub struct Projection {
     pub focused_rows: Option<std::ops::Range<u16>>,
     pub field: Option<FocusedTextFieldSnapshot>,
     /// The page the surface mounts (version 5); `scene` stays its renderer-neutral fallback.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<super::PluginTuiPageSurface>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "response", content = "payload", rename_all = "snake_case")]
+/// A surface operation's answer; [`Response::frame`] sends it as its operation's response.
+/// `Applied` answers `prepare` when nothing changed, and every operation answering `unit`.
+#[derive(Debug, Clone)]
 pub enum Response {
     Descriptor(Descriptor),
     Opened {
@@ -1157,8 +1175,9 @@ impl ProductComponentExtension for AuthorFrontend {
             if self.tasks.failed.load(Ordering::Acquire) {
                 return Err(failure("frontend task admission failed; close activation"));
             }
-            let request: Request = serde_json::from_slice(&payload)
-                .map_err(|_| failure("invalid frontend operation"))?;
+            let request = Request::decode_call(&payload)
+                .ok_or_else(|| failure("invalid frontend operation"))?;
+            let operation = request.operation();
             let executor = self
                 .executor
                 .get_or_init(AuthorExecutor::new)
@@ -1178,8 +1197,7 @@ impl ProductComponentExtension for AuthorFrontend {
                 std::future::Future::poll(execution.as_mut(), cx)
             })
             .await?;
-            let bytes = serde_json::to_vec(&response)
-                .map_err(|_| failure("frontend response encoding failed"))?;
+            let bytes = response.frame(operation.as_str())?;
             if bytes.len() > MAX_BYTES {
                 return Err(failure(
                     "frontend response exceeds budget; do not replay mutation",

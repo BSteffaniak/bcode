@@ -1,0 +1,477 @@
+//! Crossing [`Request`] and [`Response`] as `tui-frontend/v5` operations.
+//!
+//! A request is sent as the generated client's invocation of the operation it is (an
+//! extension call); its answer is that operation's response frame. Payloads other models
+//! own cross as their JSON: BMUX terminal input through the [`super::wire`] adapters, and
+//! the resolved [`Bindings`] through their own serde form.
+
+use super::contract::{self, client};
+use super::{Bindings, Descriptor, Projection, Request, Response, Viewport};
+use crate::definition::PluginResult;
+use crate::definition::extensions::{endpoint_extension_call, endpoint_extension_response};
+use bmux_plugin_sdk::PluginCommandError;
+use bmux_plugin_sdk::TypedServiceEndpoint;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+fn invalid() -> PluginCommandError {
+    PluginCommandError::invalid_arguments("invalid frontend operation")
+}
+
+fn json<T: Serialize>(value: &T) -> PluginResult<serde_json::Value> {
+    serde_json::to_value(value).map_err(|_| invalid())
+}
+
+fn value<T: DeserializeOwned>(value: serde_json::Value) -> Option<T> {
+    serde_json::from_value(value).ok()
+}
+
+/// BMUX terminal input as its JSON.
+#[derive(Serialize, Deserialize)]
+struct Input(#[serde(with = "super::wire::input")] bmux_tui::event::Event);
+
+fn decoded<E: TypedServiceEndpoint>(payload: &[u8]) -> Option<E::Request>
+where
+    E::Request: DeserializeOwned,
+{
+    crate::decode_endpoint_request_payload::<E>(payload).ok()
+}
+
+fn read<T: DeserializeOwned>(json: serde_json::Value) -> PluginResult<T> {
+    value(json).ok_or_else(|| PluginCommandError::failed("invalid selected frontend response"))
+}
+
+fn answer<E: TypedServiceEndpoint>(payload: &[u8]) -> PluginResult<E::Response> {
+    crate::decode_endpoint_response_payload::<E>(payload)
+        .map_err(|_| PluginCommandError::failed("invalid selected frontend response"))
+}
+
+fn viewport(viewport: &Viewport) -> PluginResult<contract::Viewport> {
+    Ok(contract::Viewport {
+        width: viewport.width,
+        height: viewport.height,
+        logical_row_offset: viewport.logical_row_offset,
+        theme: viewport.theme.as_ref().map(json).transpose()?,
+    })
+}
+
+fn from_viewport(viewport: contract::Viewport) -> Option<Viewport> {
+    Some(Viewport {
+        width: viewport.width,
+        height: viewport.height,
+        logical_row_offset: viewport.logical_row_offset,
+        theme: match viewport.theme {
+            Some(theme) => Some(value(theme)?),
+            None => None,
+        },
+    })
+}
+
+impl Request {
+    /// The `tui-frontend/v5` operation this request is sent as.
+    #[must_use]
+    pub const fn operation(&self) -> bmux_plugin_sdk::OperationId {
+        match self {
+            Self::Describe => contract::OP_DESCRIBE,
+            Self::Open { .. } => contract::OP_OPEN,
+            Self::Prepare { .. } => contract::OP_PREPARE,
+            Self::Input { .. } => contract::OP_INPUT,
+            Self::Update { .. } => contract::OP_UPDATE,
+            Self::Edit { .. } => contract::OP_EDIT,
+            Self::EditStatus { .. } => contract::OP_EDIT_STATUS,
+            Self::NavigationFinished { .. } => contract::OP_NAVIGATION_FINISHED,
+            Self::Effects { .. } => contract::OP_EFFECTS,
+            Self::PageMessage { .. } => contract::OP_PAGE_MESSAGE,
+            Self::Close { .. } => contract::OP_CLOSE,
+            Self::Configure { .. } => contract::OP_CONFIGURE,
+            Self::Command { .. } => contract::OP_RUN_COMMAND,
+            Self::DrainText => contract::OP_DRAIN_TEXT,
+        }
+    }
+
+    /// This request's extension call: the generated client's invocation of the
+    /// operation it is.
+    ///
+    /// # Errors
+    /// Returns an error when the request cannot be encoded.
+    // One arm per contract operation: the table reads better whole than split.
+    #[allow(clippy::too_many_lines)]
+    pub fn call(&self) -> PluginResult<Vec<u8>> {
+        match self {
+            Self::Describe => endpoint_extension_call::<client::DescribeEndpoint>(&()),
+            Self::Open { kind, request } => {
+                endpoint_extension_call::<client::OpenEndpoint>(&client::OpenRequest {
+                    request: contract::OpenRequest {
+                        kind: kind.clone(),
+                        request: json(request)?,
+                    },
+                })
+            }
+            Self::Prepare {
+                resource,
+                viewport: view,
+                bindings,
+            } => endpoint_extension_call::<client::PrepareEndpoint>(&client::PrepareRequest {
+                request: contract::PrepareRequest {
+                    resource: (*resource).into(),
+                    viewport: viewport(view)?,
+                    bindings: json(bindings)?,
+                },
+            }),
+            Self::Input {
+                resource,
+                expected_revision,
+                event,
+                bindings,
+                focused,
+            } => endpoint_extension_call::<client::InputEndpoint>(&client::InputRequest {
+                request: contract::InputRequest {
+                    resource: (*resource).into(),
+                    expected_revision: *expected_revision,
+                    event: json(&Input(event.clone()))?,
+                    bindings: json(bindings)?,
+                    focused: *focused,
+                },
+            }),
+            Self::Update { resource, update } => {
+                endpoint_extension_call::<client::UpdateEndpoint>(&client::UpdateRequest {
+                    request: contract::UpdateRequest {
+                        resource: (*resource).into(),
+                        update: json(update)?,
+                    },
+                })
+            }
+            Self::Edit {
+                resource,
+                expected_revision,
+                edit,
+            } => endpoint_extension_call::<client::EditEndpoint>(&client::EditRequest {
+                request: contract::EditRequest {
+                    resource: (*resource).into(),
+                    expected_revision: *expected_revision,
+                    edit: json(edit)?,
+                },
+            }),
+            Self::EditStatus { resource } => {
+                endpoint_extension_call::<client::EditStatusEndpoint>(&client::EditStatusRequest {
+                    resource: (*resource).into(),
+                })
+            }
+            Self::NavigationFinished {
+                resource,
+                session_id,
+                result,
+            } => endpoint_extension_call::<client::NavigationFinishedEndpoint>(
+                &client::NavigationFinishedRequest {
+                    request: contract::NavigationFinishedRequest {
+                        resource: (*resource).into(),
+                        session_id: (*session_id).into(),
+                        result: result.clone(),
+                    },
+                },
+            ),
+            Self::Effects { resource } => {
+                endpoint_extension_call::<client::EffectsEndpoint>(&client::EffectsRequest {
+                    resource: (*resource).into(),
+                })
+            }
+            Self::PageMessage { resource, message } => endpoint_extension_call::<
+                client::PageMessageEndpoint,
+            >(&client::PageMessageRequest {
+                request: contract::PageMessageRequest {
+                    resource: (*resource).into(),
+                    message: json(message)?,
+                },
+            }),
+            Self::Close { resource } => {
+                endpoint_extension_call::<client::CloseEndpoint>(&client::CloseRequest {
+                    resource: (*resource).into(),
+                })
+            }
+            Self::Configure { configuration } => {
+                endpoint_extension_call::<client::ConfigureEndpoint>(&client::ConfigureRequest {
+                    configuration: json(configuration)?,
+                })
+            }
+            Self::Command { id } => {
+                endpoint_extension_call::<client::RunCommandEndpoint>(&client::RunCommandRequest {
+                    id: id.clone(),
+                })
+            }
+            Self::DrainText => endpoint_extension_call::<client::DrainTextEndpoint>(&()),
+        }
+    }
+
+    /// Read an extension call of this contract; `None` when `payload` is not one or does
+    /// not carry a well-formed request.
+    #[must_use]
+    pub fn decode_call(payload: &[u8]) -> Option<Self> {
+        let invocation = crate::definition::extensions::decode_extension_call(payload)
+            .filter(|invocation| invocation.interface_id == contract::INTERFACE_ID_STR)?;
+        Self::decode(&invocation.operation, &invocation.payload)
+    }
+
+    /// Read a call of `operation` carrying its request `frame`; `None` when either is not
+    /// the contract's.
+    #[must_use]
+    pub fn decode(operation: &str, frame: &[u8]) -> Option<Self> {
+        let is = |endpoint: bmux_plugin_sdk::OperationId| operation == endpoint.as_str();
+        if is(contract::OP_DESCRIBE) {
+            decoded::<client::DescribeEndpoint>(frame).map(|()| Self::Describe)
+        } else if is(contract::OP_OPEN) {
+            let call = decoded::<client::OpenEndpoint>(frame)?.request;
+            Some(Self::Open {
+                kind: call.kind,
+                request: value(call.request)?,
+            })
+        } else if is(contract::OP_PREPARE) {
+            let call = decoded::<client::PrepareEndpoint>(frame)?.request;
+            Some(Self::Prepare {
+                resource: call.resource.into_inner(),
+                viewport: Box::new(from_viewport(call.viewport)?),
+                bindings: value::<Bindings>(call.bindings)?,
+            })
+        } else if is(contract::OP_INPUT) {
+            let call = decoded::<client::InputEndpoint>(frame)?.request;
+            Some(Self::Input {
+                resource: call.resource.into_inner(),
+                expected_revision: call.expected_revision,
+                event: value::<Input>(call.event)?.0,
+                bindings: value(call.bindings)?,
+                focused: call.focused,
+            })
+        } else if is(contract::OP_UPDATE) {
+            let call = decoded::<client::UpdateEndpoint>(frame)?.request;
+            Some(Self::Update {
+                resource: call.resource.into_inner(),
+                update: value(call.update)?,
+            })
+        } else if is(contract::OP_EDIT) {
+            let call = decoded::<client::EditEndpoint>(frame)?.request;
+            Some(Self::Edit {
+                resource: call.resource.into_inner(),
+                expected_revision: call.expected_revision,
+                edit: Box::new(value(call.edit)?),
+            })
+        } else if is(contract::OP_EDIT_STATUS) {
+            let call = decoded::<client::EditStatusEndpoint>(frame)?;
+            Some(Self::EditStatus {
+                resource: call.resource.into_inner(),
+            })
+        } else if is(contract::OP_NAVIGATION_FINISHED) {
+            let call = decoded::<client::NavigationFinishedEndpoint>(frame)?.request;
+            Some(Self::NavigationFinished {
+                resource: call.resource.into_inner(),
+                session_id: call.session_id.into(),
+                result: call.result,
+            })
+        } else if is(contract::OP_EFFECTS) {
+            let call = decoded::<client::EffectsEndpoint>(frame)?;
+            Some(Self::Effects {
+                resource: call.resource.into_inner(),
+            })
+        } else if is(contract::OP_PAGE_MESSAGE) {
+            let call = decoded::<client::PageMessageEndpoint>(frame)?.request;
+            Some(Self::PageMessage {
+                resource: call.resource.into_inner(),
+                message: value(call.message)?,
+            })
+        } else if is(contract::OP_CLOSE) {
+            let call = decoded::<client::CloseEndpoint>(frame)?;
+            Some(Self::Close {
+                resource: call.resource.into_inner(),
+            })
+        } else if is(contract::OP_CONFIGURE) {
+            let call = decoded::<client::ConfigureEndpoint>(frame)?;
+            Some(Self::Configure {
+                configuration: value(call.configuration)?,
+            })
+        } else if is(contract::OP_RUN_COMMAND) {
+            let call = decoded::<client::RunCommandEndpoint>(frame)?;
+            Some(Self::Command { id: call.id })
+        } else if is(contract::OP_DRAIN_TEXT) {
+            decoded::<client::DrainTextEndpoint>(frame).map(|()| Self::DrainText)
+        } else {
+            None
+        }
+    }
+}
+
+fn projection(projection: &Projection) -> PluginResult<contract::Projection> {
+    Ok(contract::Projection {
+        action: json(&projection.action)?,
+        resource: projection.resource.into(),
+        revision: projection.revision,
+        scene: json(&projection.scene)?,
+        logical_height: projection.logical_height,
+        focused_rows: projection
+            .focused_rows
+            .as_ref()
+            .map(|rows| contract::RowRange {
+                start: rows.start,
+                end: rows.end,
+            }),
+        field: projection.field.as_ref().map(json).transpose()?,
+        page: projection.page.as_ref().map(json).transpose()?,
+    })
+}
+
+fn from_projection(projection: contract::Projection) -> Option<Projection> {
+    Some(Projection {
+        action: value(projection.action)?,
+        resource: projection.resource.into_inner(),
+        revision: projection.revision,
+        scene: value(projection.scene)?,
+        logical_height: projection.logical_height,
+        focused_rows: projection.focused_rows.map(|rows| rows.start..rows.end),
+        field: match projection.field {
+            Some(field) => Some(value(field)?),
+            None => None,
+        },
+        page: match projection.page {
+            Some(page) => Some(value(page)?),
+            None => None,
+        },
+    })
+}
+
+impl Response {
+    /// The response frame answering `operation` with this response.
+    ///
+    /// # Errors
+    /// Returns an error when this response does not answer `operation` or cannot be
+    /// encoded.
+    pub fn frame(&self, operation: &str) -> PluginResult<Vec<u8>> {
+        let is = |endpoint: bmux_plugin_sdk::OperationId| operation == endpoint.as_str();
+        let mismatch =
+            || PluginCommandError::failed("frontend response does not answer its operation");
+        match self {
+            Self::Descriptor(descriptor) if is(contract::OP_DESCRIBE) => {
+                endpoint_extension_response::<client::DescribeEndpoint>(&contract::Descriptor {
+                    surfaces: descriptor.surfaces.clone(),
+                    commands: descriptor.commands.clone(),
+                    actions: json(&descriptor.actions)?,
+                })
+            }
+            Self::Opened {
+                resource,
+                id,
+                title,
+            } if is(contract::OP_OPEN) => {
+                endpoint_extension_response::<client::OpenEndpoint>(&contract::Opened {
+                    resource: (*resource).into(),
+                    id: id.clone(),
+                    title: title.clone(),
+                })
+            }
+            Self::Projection(value) if is(contract::OP_PREPARE) => {
+                endpoint_extension_response::<client::PrepareEndpoint>(
+                    &contract::Prepared::Projection(projection(value)?),
+                )
+            }
+            Self::Applied if is(contract::OP_PREPARE) => {
+                endpoint_extension_response::<client::PrepareEndpoint>(
+                    &contract::Prepared::Unchanged,
+                )
+            }
+            Self::Event(result) if is(contract::OP_INPUT) => {
+                endpoint_extension_response::<client::InputEndpoint>(
+                    &contract::InputOutcome::Event(json(result)?),
+                )
+            }
+            Self::Stale { revision } if is(contract::OP_INPUT) => {
+                endpoint_extension_response::<client::InputEndpoint>(
+                    &contract::InputOutcome::Stale(*revision),
+                )
+            }
+            Self::Edit(result) if is(contract::OP_EDIT) => {
+                endpoint_extension_response::<client::EditEndpoint>(&json(result)?)
+            }
+            Self::EditStatus(result) if is(contract::OP_EDIT_STATUS) => {
+                endpoint_extension_response::<client::EditStatusEndpoint>(&json(result)?)
+            }
+            Self::Action(action) if is(contract::OP_EFFECTS) => {
+                endpoint_extension_response::<client::EffectsEndpoint>(&json(action)?)
+            }
+            Self::Action(action) if is(contract::OP_PAGE_MESSAGE) => {
+                endpoint_extension_response::<client::PageMessageEndpoint>(&json(action)?)
+            }
+            Self::Text(text) if is(contract::OP_DRAIN_TEXT) => {
+                endpoint_extension_response::<client::DrainTextEndpoint>(text)
+            }
+            Self::Applied
+                if is(contract::OP_UPDATE)
+                    || is(contract::OP_NAVIGATION_FINISHED)
+                    || is(contract::OP_CLOSE)
+                    || is(contract::OP_CONFIGURE)
+                    || is(contract::OP_RUN_COMMAND) =>
+            {
+                // Each of these operations answers `unit`; its frame is the same.
+                endpoint_extension_response::<client::UpdateEndpoint>(&())
+            }
+            _ => Err(mismatch()),
+        }
+    }
+
+    /// Read the response frame answering `operation`.
+    ///
+    /// # Errors
+    /// Returns an error when `frame` is not `operation`'s response frame or a payload does
+    /// not read back.
+    pub fn decode(operation: &str, frame: &[u8]) -> PluginResult<Self> {
+        let is = |endpoint: bmux_plugin_sdk::OperationId| operation == endpoint.as_str();
+        let invalid = || PluginCommandError::failed("invalid selected frontend response");
+        if is(contract::OP_DESCRIBE) {
+            let descriptor = answer::<client::DescribeEndpoint>(frame)?;
+            Ok(Self::Descriptor(Descriptor {
+                surfaces: descriptor.surfaces,
+                commands: descriptor.commands,
+                actions: value(descriptor.actions).ok_or_else(invalid)?,
+            }))
+        } else if is(contract::OP_OPEN) {
+            let opened = answer::<client::OpenEndpoint>(frame)?;
+            Ok(Self::Opened {
+                resource: opened.resource.into_inner(),
+                id: opened.id,
+                title: opened.title,
+            })
+        } else if is(contract::OP_PREPARE) {
+            Ok(match answer::<client::PrepareEndpoint>(frame)? {
+                contract::Prepared::Projection(projection) => {
+                    Self::Projection(Box::new(from_projection(projection).ok_or_else(invalid)?))
+                }
+                contract::Prepared::Unchanged => Self::Applied,
+            })
+        } else if is(contract::OP_INPUT) {
+            Ok(match answer::<client::InputEndpoint>(frame)? {
+                contract::InputOutcome::Event(result) => Self::Event(read(result)?),
+                contract::InputOutcome::Stale(revision) => Self::Stale { revision },
+            })
+        } else if is(contract::OP_EDIT) {
+            Ok(Self::Edit(read(answer::<client::EditEndpoint>(frame)?)?))
+        } else if is(contract::OP_EDIT_STATUS) {
+            Ok(Self::EditStatus(read(
+                answer::<client::EditStatusEndpoint>(frame)?,
+            )?))
+        } else if is(contract::OP_EFFECTS) {
+            Ok(Self::Action(read(answer::<client::EffectsEndpoint>(
+                frame,
+            )?)?))
+        } else if is(contract::OP_PAGE_MESSAGE) {
+            Ok(Self::Action(read(answer::<client::PageMessageEndpoint>(
+                frame,
+            )?)?))
+        } else if is(contract::OP_DRAIN_TEXT) {
+            Ok(Self::Text(answer::<client::DrainTextEndpoint>(frame)?))
+        } else if is(contract::OP_UPDATE)
+            || is(contract::OP_NAVIGATION_FINISHED)
+            || is(contract::OP_CLOSE)
+            || is(contract::OP_CONFIGURE)
+            || is(contract::OP_RUN_COMMAND)
+        {
+            answer::<client::UpdateEndpoint>(frame).map(|()| Self::Applied)
+        } else {
+            Err(invalid())
+        }
+    }
+}

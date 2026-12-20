@@ -165,6 +165,7 @@ impl CorrelatedFrontend {
         drop(sequence);
         // Keep the exact original record pinned through the invocation and response handoff.
         let retained_record = Arc::clone(&record);
+        let operation = request.operation();
         let reply = record
             .settlement_request(wire::settlement::Request::Execute {
                 id,
@@ -175,9 +176,13 @@ impl CorrelatedFrontend {
         let result = match reply {
             Ok(wire::settlement::Response::Result {
                 id: original,
-                result: wire::settlement::FrontendResult::Completed(response),
+                result: wire::settlement::FrontendResult::Completed(frame),
                 committed: false,
-            }) if original == id => Ok(*response),
+            }) if original == id => {
+                wire::Response::decode(operation.as_str(), &frame).map_err(|_| {
+                    "frontend original response requires recovery; do not replay".to_owned()
+                })
+            }
             _ => Err("frontend original response requires recovery; do not replay".to_owned()),
         };
         if result.is_ok() {
@@ -191,13 +196,16 @@ async fn invoke(
     owner: &ProductExtensions,
     request: wire::Request,
 ) -> Result<wire::Response, String> {
-    let bytes =
-        serde_json::to_vec(&request).map_err(|_| "frontend request encoding failed".to_owned())?;
+    let operation = request.operation();
+    let bytes = request
+        .call()
+        .map_err(|_| "frontend request encoding failed".to_owned())?;
     let response = owner
         .invoke(wire::TUI_FRONTEND_CONTRACT, bytes)
         .await
         .map_err(|_| "selected frontend operation failed; do not replay".to_owned())?;
-    serde_json::from_slice(&response).map_err(|_| "invalid selected frontend response".to_owned())
+    wire::Response::decode(operation.as_str(), &response)
+        .map_err(|_| "invalid selected frontend response".to_owned())
 }
 fn blocking_invoke(
     runtime: &tokio::runtime::Handle,
@@ -770,11 +778,9 @@ impl CompletionEffectRecord {
         &self,
         request: wire::settlement::Request,
     ) -> Result<wire::settlement::Response, &'static str> {
-        let payload = serde_json::to_vec(&wire::settlement::RequestEnvelope {
-            schema: wire::settlement::VERSION,
-            request,
-        })
-        .map_err(|_| "frontend settlement encoding failed")?;
+        let payload = request
+            .call()
+            .map_err(|_| "frontend settlement encoding failed")?;
         let bytes = self
             .owner
             .invoke(wire::settlement::CONTRACT, payload)
@@ -783,12 +789,8 @@ impl CompletionEffectRecord {
         if bytes.len() > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
             return Err("frontend settlement response exceeds budget");
         }
-        let response: wire::settlement::ResponseEnvelope = serde_json::from_slice(&bytes)
-            .map_err(|_| "frontend settlement response requires recovery")?;
-        if response.schema != wire::settlement::VERSION {
-            return Err("unsupported frontend settlement schema");
-        }
-        Ok(response.response)
+        wire::settlement::Response::decode(&bytes)
+            .map_err(|_| "frontend settlement response requires recovery")
     }
 
     /// Only the bound consumer may call after every effect has transferred to an existing
@@ -3122,13 +3124,14 @@ mod input_replay_tests {
                 }
                 assert_eq!(contract, wire::TUI_FRONTEND_CONTRACT);
                 if self.always_stale.load(Ordering::Acquire)
-                    && let wire::Request::Input {
+                    && let Some(wire::Request::Input {
                         expected_revision, ..
-                    } = serde_json::from_slice(&payload).unwrap()
+                    }) = wire::Request::decode_call(&payload)
                 {
-                    return Ok(serde_json::to_vec(&wire::Response::Stale {
+                    return Ok(wire::Response::Stale {
                         revision: expected_revision + 1,
-                    })
+                    }
+                    .frame(wire::contract::OP_INPUT.as_str())
                     .unwrap());
                 }
                 self.author

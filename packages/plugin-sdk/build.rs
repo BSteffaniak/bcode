@@ -12,6 +12,11 @@ fn main() {
     bcode_bpdl_build::generate("bpdl/prompt-contribution.bpdl", "prompt_contribution.rs");
     bcode_bpdl_build::generate("bpdl/session-status.bpdl", "session_status.rs");
     bcode_bpdl_build::generate("bpdl/tui-host.bpdl", "tui_host.rs");
+    bcode_bpdl_build::generate("bpdl/tui-frontend.bpdl", "tui_frontend.rs");
+    bcode_bpdl_build::generate(
+        "bpdl/tui-frontend-settlement.bpdl",
+        "tui_frontend_settlement.rs",
+    );
     bcode_bpdl_build::generate(
         "bpdl/session-milestones-host.bpdl",
         "session_milestones_host.rs",

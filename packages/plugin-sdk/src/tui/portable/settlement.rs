@@ -2,14 +2,22 @@
 //!
 //! This codec does not grant callback or recovery authority. Admission additionally requires
 //! an actual negotiated generic lookup-V2 port. Delivery is never consumer commitment.
+//!
+//! The contract, `tui-frontend-settlement/v1` ([`contract`]), is declared in
+//! `bpdl/tui-frontend-settlement.bpdl`. A call carries the generated client's invocation of
+//! one operation ([`Request::call`]); its answer is that operation's response frame
+//! ([`Response::frame`]). [`Request`] and [`Response`] are the routing types on each side.
 use super::Request as FrontendRequest;
-use serde::{Deserialize, Serialize};
+use crate::definition::PluginResult;
+use bmux_plugin_sdk::PluginCommandError;
 use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use uuid::Uuid;
+
+mod codec;
 
 /// Local failure at the opaque responsibility boundary. No variant grants execution authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,16 +194,31 @@ impl Drop for ResponseTask {
     }
 }
 
-/// Independently advertised optional frontend settlement capability and interface.
-pub const CONTRACT: &str = "bcode.tui.frontend-settlement/v1";
-/// Schema of the optional settlement envelope; frontend payloads remain schema 2.
+/// The settlement contract generated from `bpdl/tui-frontend-settlement.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/tui_frontend_settlement.rs"));
+}
+
+/// Interface identity, operations and endpoints of `tui-frontend-settlement/v1`.
+pub use bpdl::tui_frontend_settlement as contract;
+
+/// Independently advertised optional frontend settlement interface.
+pub const CONTRACT: &str = contract::INTERFACE_ID_STR;
+/// Registered version of the optional settlement interface.
 pub const VERSION: u32 = 1;
 /// Maximum number of responses not yet contiguously retired.
 pub const MAX_IN_FLIGHT: usize = 32;
 
 /// Stable response identity scoped to one actual selected activation session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ResponseId {
     /// Host-bound negotiated session, never a resource credential.
     pub session_id: Uuid,
@@ -203,14 +226,13 @@ pub struct ResponseId {
     pub sequence: u64,
 }
 
-/// Optional operations. These must not be decoded as ordinary frontend-v2 requests.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+/// Optional operations, each sent as its settlement operation. They are never decoded as
+/// ordinary frontend requests.
+#[derive(Debug, Clone)]
 pub enum Request {
     /// Reserve correlation and capacity before executing the unchanged frontend request.
     Execute {
         id: ResponseId,
-        // Heap indirection changes only the Rust representation; Serde remains transparent.
         request: Box<FrontendRequest>,
     },
     /// Observe only; never redispatch an uncertain mutation.
@@ -223,80 +245,18 @@ pub enum Request {
     CloseAdmission { session_id: Uuid },
 }
 
-/// Versioned envelope for the optional interface only.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RequestEnvelope {
-    /// Must equal `VERSION`; unknown versions never reach dispatch.
-    pub schema: u32,
-    /// Correlated operation, not an ordinary frontend-v2 payload.
-    pub request: Request,
-}
-impl RequestEnvelope {
-    /// Decode within the existing request byte budget, before any admission or side effect.
-    ///
-    /// # Errors
-    /// Rejects oversize, malformed, unknown-version and invalid bounded-control requests.
-    pub fn decode(bytes: &[u8]) -> Result<Self, LedgerError> {
-        if bytes.len() > crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES {
-            return Err(LedgerError::Capacity);
-        }
-        let envelope: Self =
-            serde_json::from_slice(bytes).map_err(|_| LedgerError::InvalidRequest)?;
-        if envelope.schema != VERSION {
-            return Err(LedgerError::UnsupportedVersion);
-        }
-        match &envelope.request {
-            Request::Execute { id, .. }
-            | Request::ObserveResponse { id }
-            | Request::CommitResponse { id } => {
-                if id.session_id.is_nil() || id.sequence == 0 {
-                    return Err(LedgerError::InvalidIdentity);
-                }
-            }
-            Request::Settle { session_id, limit } => {
-                if session_id.is_nil() || *limit == 0 || *limit > 32 {
-                    return Err(LedgerError::InvalidRequest);
-                }
-            }
-            Request::CloseAdmission { session_id } => {
-                if session_id.is_nil() {
-                    return Err(LedgerError::InvalidIdentity);
-                }
-            }
-        }
-        Ok(envelope)
-    }
-}
-
 /// A normalized terminal frontend result; callback/provider-private errors never enter this wire.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(
-    tag = "status",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrontendResult {
-    /// The existing schema-2 response, without reinterpretation.
-    Completed(Box<super::Response>),
+    /// The frontend operation's exact response frame, without reinterpretation; read it with
+    /// [`super::Response::decode`] and the operation that was executed.
+    Completed(Vec<u8>),
     /// A normalized failure, retained just like successful responses.
     Failed(LedgerError),
 }
 
-/// Versioned response to an optional settlement operation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResponseEnvelope {
-    /// Always `VERSION`; independent of the nested frontend response schema.
-    pub schema: u32,
-    /// Exact identity or session of the requested operation.
-    pub response: Response,
-}
-
 /// Responses never imply commitment merely because the bytes were delivered.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Response {
     /// Original work is still unresolved. The consumer may observe, never redispatch it.
     Pending { id: ResponseId },
@@ -325,8 +285,7 @@ pub enum Response {
 }
 
 /// Settlement remains pending until actual task joining and confirmed job release.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettlementState {
     /// More bounded observation or consumer commitment is required.
     Pending,
@@ -348,11 +307,8 @@ pub enum Observation {
 }
 
 /// Fail-closed correlation failures; none authorize fallback execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerError {
-    /// Optional schema version is unsupported; never reinterpret as frontend-v2.
-    UnsupportedVersion,
     /// Wrong session, nil identity, zero, out-of-order, or exhausted sequence.
     InvalidIdentity,
     /// Existing identity supplied with a different normalized request or response.
@@ -434,9 +390,9 @@ impl ResponseLedger {
         if id.sequence <= self.retired {
             return Ok(false);
         }
-        // Normalize through the typed request; object field ordering is not identity.
-        let value = serde_json::to_value(request).map_err(|_| LedgerError::InvalidRequest)?;
-        let bytes = serde_json::to_vec(&value).map_err(|_| LedgerError::InvalidRequest)?;
+        // Normalize through the typed request: its re-encoded call, not the received bytes,
+        // is the identity, so JSON object field ordering is not identity.
+        let bytes = request.call().map_err(|_| LedgerError::InvalidRequest)?;
         if let Some(record) = self.records.get(&id.sequence) {
             return if record.request == bytes {
                 Ok(false)
@@ -642,48 +598,100 @@ mod tests {
     }
 
     #[test]
-    fn boxed_execute_request_preserves_optional_wire_representation() {
+    fn execute_call_carries_the_unchanged_frontend_call() {
         let session = Uuid::new_v4();
         let request = Request::Execute {
             id: id(session, 1),
-            request: Box::new(FrontendRequest::Describe),
+            request: Box::new(FrontendRequest::Command { id: "run".into() }),
         };
-        let expected = serde_json::json!({
-            "operation": "execute",
-            "id": { "session_id": session, "sequence": 1 },
-            "request": { "operation": "describe" },
-        });
-        assert_eq!(serde_json::to_value(&request).unwrap(), expected);
-        let decoded: Request = serde_json::from_value(expected).unwrap();
+        let decoded = Request::decode_call(&request.call().unwrap()).unwrap();
         assert!(matches!(decoded, Request::Execute { id: key, request }
-            if key == id(session, 1) && matches!(*request, FrontendRequest::Describe)));
+            if key == id(session, 1)
+                && matches!(&*request, FrontendRequest::Command { id } if id == "run")));
     }
 
     #[test]
-    fn optional_codec_rejects_future_schema_without_changing_frontend_v2() {
-        let ordinary = FrontendRequest::Describe;
+    fn settlement_and_frontend_calls_never_decode_as_each_other() {
+        let ordinary = FrontendRequest::Describe.call().unwrap();
         assert_eq!(
-            serde_json::to_vec(&ordinary).unwrap(),
-            br#"{"operation":"describe"}"#
+            Request::decode_call(&ordinary).unwrap_err(),
+            LedgerError::InvalidRequest
         );
-        assert!(serde_json::from_slice::<FrontendRequest>(
-            br#"{"schema":1,"request":{"operation":"close_admission","session_id":"00000000-0000-0000-0000-000000000001"}}"#
-        ).is_err());
-        let envelope = RequestEnvelope {
-            schema: 2,
-            request: Request::CloseAdmission {
-                session_id: Uuid::new_v4(),
+        let settlement = Request::CloseAdmission {
+            session_id: Uuid::new_v4(),
+        }
+        .call()
+        .unwrap();
+        assert!(FrontendRequest::decode_call(&settlement).is_none());
+        // Identity and bounded-control checks run before any admission.
+        for invalid in [
+            Request::CloseAdmission {
+                session_id: Uuid::nil(),
             },
+            Request::ObserveResponse {
+                id: id(Uuid::new_v4(), 0),
+            },
+        ] {
+            assert_eq!(
+                Request::decode_call(&invalid.call().unwrap()).unwrap_err(),
+                LedgerError::InvalidIdentity
+            );
+        }
+        let unbounded = Request::Settle {
+            session_id: Uuid::new_v4(),
+            limit: 33,
         };
         assert_eq!(
-            RequestEnvelope::decode(&serde_json::to_vec(&envelope).unwrap()).unwrap_err(),
-            LedgerError::UnsupportedVersion
+            Request::decode_call(&unbounded.call().unwrap()).unwrap_err(),
+            LedgerError::InvalidRequest
         );
-        let result = super::super::Response::Applied;
-        assert_eq!(
-            serde_json::to_vec(&result).unwrap(),
-            br#"{"response":"applied"}"#
-        );
+    }
+
+    #[test]
+    fn retained_results_and_responses_round_trip_exactly() {
+        let session = Uuid::new_v4();
+        let frame = super::super::Response::Applied
+            .frame(super::super::contract::OP_CLOSE.as_str())
+            .unwrap();
+        for result in [
+            FrontendResult::Completed(frame.clone()),
+            FrontendResult::Failed(LedgerError::Unsettled),
+        ] {
+            assert_eq!(
+                FrontendResult::from_retained(&result.retained().unwrap()),
+                Some(result.clone())
+            );
+            let response = Response::Result {
+                id: id(session, 3),
+                result,
+                committed: true,
+            };
+            assert_eq!(
+                Response::decode(&response.frame().unwrap()).unwrap(),
+                response
+            );
+        }
+        assert!(matches!(
+            super::super::Response::decode(super::super::contract::OP_CLOSE.as_str(), &frame),
+            Ok(super::super::Response::Applied)
+        ));
+        for response in [
+            Response::Settlement {
+                session_id: session,
+                state: SettlementState::RecoveryRequired,
+            },
+            Response::Rejected {
+                error: LedgerError::ConflictingDuplicate,
+            },
+            Response::AdmissionClosed {
+                session_id: session,
+            },
+        ] {
+            assert_eq!(
+                Response::decode(&response.frame().unwrap()).unwrap(),
+                response
+            );
+        }
     }
 
     #[test]
