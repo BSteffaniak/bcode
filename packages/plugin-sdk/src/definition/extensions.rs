@@ -14,6 +14,47 @@ mod tests;
 /// Read the actual selected component's versioned extension registrations.
 pub const PRODUCT_EXTENSIONS_CONTRACT: &str = "bcode.component-extensions/v1";
 
+/// The extension call of one operation of a BPDL-generated contract served as a
+/// multi-operation component extension.
+///
+/// A component extension call names only its contract, so the payload is the generated
+/// client's invocation (interface, operation and checked request frame), encoded as one
+/// service message. The answer is the operation's response frame
+/// ([`endpoint_extension_response`]).
+///
+/// # Errors
+/// Returns an error when the request cannot be encoded.
+pub fn endpoint_extension_call<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    request: &E::Request,
+) -> PluginResult<Vec<u8>> {
+    crate::endpoint_request::<E>(request)
+        .and_then(|invocation| bmux_plugin_sdk::encode_service_message(&invocation))
+        .map_err(|_| PluginCommandError::invalid_arguments("extension request encoding failed"))
+}
+
+/// Read an extension call made by [`endpoint_extension_call`]; `None` when `payload` is
+/// not one. The caller checks the interface and decodes the operation's frame.
+#[must_use]
+pub fn decode_extension_call(payload: &[u8]) -> Option<crate::ServiceRequest> {
+    bmux_plugin_sdk::decode_service_message(payload).ok()
+}
+
+/// The response frame answering one operation of a BPDL-generated contract served as a
+/// component extension.
+///
+/// # Errors
+/// Returns an error when the response cannot be encoded.
+pub fn endpoint_extension_response<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    response: &E::Response,
+) -> PluginResult<Vec<u8>>
+where
+    E::Response: Serialize,
+{
+    bmux_plugin_sdk::encode_service_message(response)
+        .map(|payload| bmux_plugin_sdk::service_contract::encode_response(&payload))
+        .map_err(|_| PluginCommandError::failed("component response encoding failed"))
+}
+
 /// Component-owned contract observations, not authority or executable code.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,0 +1,71 @@
+/// Portable interaction resources of one selected frontend instance: open a
+/// registered renderer-neutral controller, read its state, apply input at an observed
+/// revision and destroy it. Resource ids never confer host authority; shared runtime
+/// admission owns execution and teardown. It is a component extension: a call carries
+/// the generated client's invocation of one operation. Semantic inputs, outputs and
+/// snapshots cross as their JSON.
+plugin bcode.interaction_resources version 1;
+
+capability INTERACTION_RESOURCES = bcode.interaction.resources;
+
+/// Interaction resource operations. Every operation is a command.
+@capability(INTERACTION_RESOURCES)
+@interface-version(1)
+interface interaction-resources {
+    /// Open a controller from a registered factory.
+    @strict
+    record open-request {
+        /// Registered interaction kind.
+        kind: string,
+        /// The factory's request.
+        request: json,
+    }
+
+    /// Apply input once against the observed revision.
+    @strict
+    record input-request {
+        /// The resource.
+        resource: uuid,
+        /// The revision the input was decided against.
+        expected_revision: u64,
+        /// Renderer-neutral semantic input (an `InteractionInput`).
+        input: json,
+    }
+
+    /// Relinquish a resource at its observed revision.
+    @strict
+    record destroy-request {
+        /// The resource.
+        resource: uuid,
+        /// The revision last observed.
+        expected_revision: u64,
+    }
+
+    /// A controller's state at one revision; submitted output is a proposal, never a
+    /// commit.
+    @strict
+    record resource-state {
+        /// The resource.
+        resource: uuid,
+        /// Its revision.
+        revision: u64,
+        /// Renderer-neutral snapshot.
+        snapshot: json,
+        /// Semantic effect of the last input (an `InteractionOutput`).
+        output: json,
+        /// Whether the controller reached a terminal output.
+        terminal: bool,
+    }
+
+    /// Open a controller.
+    command open(request: open-request) -> resource-state;
+
+    /// Read the current state without mutation.
+    command snapshot(resource: uuid) -> resource-state;
+
+    /// Apply input once.
+    command input(request: input-request) -> resource-state;
+
+    /// Destroy a resource; answers the destroyed resource.
+    command destroy(request: destroy-request) -> uuid;
+}

@@ -2,15 +2,34 @@
 //!
 //! Resources belong to one selected frontend instance; IDs never confer host
 //! authority. Shared runtime admission/activation owns execution and teardown.
+//!
+//! The component extension contract, `interaction-resources/v1` ([`contract`]), is
+//! declared in `bpdl/interaction-resources.bpdl`. An extension call carries the generated
+//! client's invocation of one operation ([`resource_call`]); the answer is that operation's
+//! response frame. [`InteractionResourceRequest`] and [`InteractionResourceResponse`] stay
+//! the routing types the native path shares.
 
-use super::{
-    Deserialize, Mutex, PluginCallContext, PluginCommandError, PluginResult, Serialize,
-    encode_extension,
-};
+use super::{Mutex, PluginCallContext, PluginCommandError, PluginResult};
 use std::collections::BTreeMap;
 
-/// Exact portable interaction resource contract.
-pub const INTERACTION_RESOURCE_CONTRACT: &str = "bcode.interaction-resources/v1";
+/// The interaction resource contract generated from `bpdl/interaction-resources.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/interaction_resources.rs"));
+}
+
+/// Interface identity, operations and endpoints of `interaction-resources/v1`.
+pub use bpdl::interaction_resources as contract;
+
+/// Extension contract id of the interaction resources.
+pub const INTERACTION_RESOURCE_CONTRACT: &str = contract::INTERFACE_ID_STR;
 
 /// Per-instance resource policy, not a global controller count or lifetime limit.
 #[derive(Debug, Clone, Copy)]
@@ -25,8 +44,7 @@ impl Default for InteractionResourcePolicy {
 }
 
 /// Frontend resource operations. Host admission, not these IDs, authenticates callers.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug)]
 pub enum InteractionResourceRequest {
     /// Open an existing registered controller factory.
     Open {
@@ -49,8 +67,7 @@ pub enum InteractionResourceRequest {
 }
 
 /// Resource state; submitted output is a proposal, never an authoritative commit.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum InteractionResourceResponse {
     /// Current controller snapshot at one revision.
     State {
@@ -96,12 +113,13 @@ impl InteractionResources {
         if call.cancellation.is_cancelled() {
             return Err(unavailable());
         }
-        let request: InteractionResourceRequest =
-            serde_json::from_slice(payload).map_err(|_| {
-                PluginCommandError::invalid_arguments("invalid interaction resource operation")
-            })?;
+        let invocation = super::extensions::decode_extension_call(payload)
+            .filter(|invocation| invocation.interface_id == contract::INTERFACE_ID_STR)
+            .ok_or_else(invalid_operation)?;
+        let request = decode_request(&invocation.operation, &invocation.payload)
+            .ok_or_else(invalid_operation)?;
         let response = self.execute(call, request)?;
-        encode_extension(&response)
+        encode_response(&invocation.operation, response)
     }
     pub(super) fn execute(
         &self,
@@ -128,7 +146,8 @@ impl InteractionResources {
                     output: crate::interaction::InteractionOutput::None,
                     terminal: false,
                 };
-                encode_extension(&response)?;
+                // The answer must fit its bound before the resource exists.
+                encode_response(contract::OP_OPEN.as_str(), response.clone())?;
                 resources.insert(
                     resource,
                     ControllerResource {
@@ -201,6 +220,151 @@ impl InteractionResources {
         }
     }
 }
+fn invalid_operation() -> PluginCommandError {
+    PluginCommandError::invalid_arguments("invalid interaction resource operation")
+}
+
+/// The extension call of `request`: the generated client's invocation of the operation it is.
+///
+/// # Errors
+/// Returns an error when the request cannot be encoded.
+pub fn resource_call(request: &InteractionResourceRequest) -> PluginResult<Vec<u8>> {
+    use super::extensions::endpoint_extension_call as call;
+    use contract::client::{
+        DestroyEndpoint, DestroyRequest, InputEndpoint, InputRequest, OpenEndpoint, OpenRequest,
+        SnapshotEndpoint, SnapshotRequest,
+    };
+    match request {
+        InteractionResourceRequest::Open { kind, request } => call::<OpenEndpoint>(&OpenRequest {
+            request: contract::OpenRequest {
+                kind: kind.clone(),
+                request: request.clone(),
+            },
+        }),
+        InteractionResourceRequest::Snapshot { resource } => {
+            call::<SnapshotEndpoint>(&SnapshotRequest {
+                resource: (*resource).into(),
+            })
+        }
+        InteractionResourceRequest::Input {
+            resource,
+            expected_revision,
+            input,
+        } => call::<InputEndpoint>(&InputRequest {
+            request: contract::InputRequest {
+                resource: (*resource).into(),
+                expected_revision: *expected_revision,
+                input: serde_json::to_value(input).map_err(|_| invalid_operation())?,
+            },
+        }),
+        InteractionResourceRequest::Destroy {
+            resource,
+            expected_revision,
+        } => call::<DestroyEndpoint>(&DestroyRequest {
+            request: contract::DestroyRequest {
+                resource: (*resource).into(),
+                expected_revision: *expected_revision,
+            },
+        }),
+    }
+}
+
+fn decode_request(operation: &str, payload: &[u8]) -> Option<InteractionResourceRequest> {
+    use crate::decode_endpoint_request_payload as decode;
+    use contract::client::{DestroyEndpoint, InputEndpoint, OpenEndpoint, SnapshotEndpoint};
+    if operation == contract::OP_OPEN.as_str() {
+        let call = decode::<OpenEndpoint>(payload).ok()?;
+        Some(InteractionResourceRequest::Open {
+            kind: call.request.kind,
+            request: call.request.request,
+        })
+    } else if operation == contract::OP_SNAPSHOT.as_str() {
+        let call = decode::<SnapshotEndpoint>(payload).ok()?;
+        Some(InteractionResourceRequest::Snapshot {
+            resource: call.resource.into_inner(),
+        })
+    } else if operation == contract::OP_INPUT.as_str() {
+        let call = decode::<InputEndpoint>(payload).ok()?;
+        Some(InteractionResourceRequest::Input {
+            resource: call.request.resource.into_inner(),
+            expected_revision: call.request.expected_revision,
+            input: serde_json::from_value(call.request.input).ok()?,
+        })
+    } else if operation == contract::OP_DESTROY.as_str() {
+        let call = decode::<DestroyEndpoint>(payload).ok()?;
+        Some(InteractionResourceRequest::Destroy {
+            resource: call.request.resource.into_inner(),
+            expected_revision: call.request.expected_revision,
+        })
+    } else {
+        None
+    }
+}
+
+/// The response frame answering `operation` with `response`.
+fn encode_response(
+    operation: &str,
+    response: InteractionResourceResponse,
+) -> PluginResult<Vec<u8>> {
+    use contract::client::DestroyEndpoint;
+    let frame = match response {
+        InteractionResourceResponse::State {
+            resource,
+            revision,
+            snapshot,
+            output,
+            terminal,
+        } if operation != contract::OP_DESTROY.as_str() => {
+            super::extensions::endpoint_extension_response::<contract::client::OpenEndpoint>(
+                &contract::ResourceState {
+                    resource: resource.into(),
+                    revision,
+                    snapshot,
+                    output: serde_json::to_value(output).map_err(|_| unavailable())?,
+                    terminal,
+                },
+            )
+        }
+        InteractionResourceResponse::Destroyed { resource }
+            if operation == contract::OP_DESTROY.as_str() =>
+        {
+            super::extensions::endpoint_extension_response::<DestroyEndpoint>(&resource.into())
+        }
+        _ => return Err(unavailable()),
+    }?;
+    if frame.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+        return Err(unavailable());
+    }
+    Ok(frame)
+}
+
+/// Read the response frame of `operation`.
+///
+/// # Errors
+/// Returns an error when `payload` is not the frame or its output does not read back.
+pub fn decode_resource_response(
+    operation: &str,
+    payload: &[u8],
+) -> PluginResult<InteractionResourceResponse> {
+    use contract::client::{DestroyEndpoint, OpenEndpoint};
+    if operation == contract::OP_DESTROY.as_str() {
+        let resource = crate::decode_endpoint_response_payload::<DestroyEndpoint>(payload)
+            .map_err(|_| invalid_operation())?;
+        return Ok(InteractionResourceResponse::Destroyed {
+            resource: resource.into_inner(),
+        });
+    }
+    let state = crate::decode_endpoint_response_payload::<OpenEndpoint>(payload)
+        .map_err(|_| invalid_operation())?;
+    Ok(InteractionResourceResponse::State {
+        resource: state.resource.into_inner(),
+        revision: state.revision,
+        snapshot: state.snapshot,
+        output: serde_json::from_value(state.output).map_err(|_| invalid_operation())?,
+        terminal: state.terminal,
+    })
+}
+
 fn unavailable() -> PluginCommandError {
     PluginCommandError::unavailable("interaction resource unavailable")
 }
@@ -300,14 +464,17 @@ mod tests {
                 )
                 .is_err()
         );
-        let payload = serde_json::to_vec(&InteractionResourceRequest::Input {
+        let payload = super::resource_call(&InteractionResourceRequest::Input {
             resource,
             expected_revision: 0,
             input: crate::interaction::InteractionInput::Submit,
         })
         .unwrap();
-        let reply: InteractionResourceResponse =
-            serde_json::from_slice(&resources.invoke(&call, &payload).unwrap()).unwrap();
+        let reply = super::decode_resource_response(
+            super::contract::OP_INPUT.as_str(),
+            &resources.invoke(&call, &payload).unwrap(),
+        )
+        .unwrap();
         assert!(matches!(
             reply,
             InteractionResourceResponse::State {
