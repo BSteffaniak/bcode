@@ -6,10 +6,13 @@ use super::{
 };
 use bcode_plugin::{PluginInvocationScope, StreamingServiceInvocationEvent};
 use bcode_plugin_sdk::settled_turn::{
-    FollowUp, HOST_INTERFACE_ID, HostRequest, INTERFACE_ID, MAX_REVIEW_FINAL_RESPONSE_BYTES,
-    MAX_REVIEW_INPUT_BYTES, MAX_REVIEW_INPUTS, MAX_REVIEW_NAMES, OP_OBSERVE, OP_REVIEW,
-    ObserverResponse, ReviewInput, ReviewRequest, ReviewResponse, SettledTurn, TurnReviewContext,
+    FollowUp, HostRequest, MAX_REVIEW_FINAL_RESPONSE_BYTES, MAX_REVIEW_INPUT_BYTES,
+    MAX_REVIEW_INPUTS, MAX_REVIEW_NAMES, ObserverResponse, ReviewInput, ReviewRequest,
+    ReviewResponse, SettledTurn, TurnReviewContext, contract,
 };
+
+/// The observer interface, `settled-turn-observer/v1`.
+const INTERFACE_ID: &str = contract::INTERFACE_ID_STR;
 use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation};
 use bcode_session_models::{ClientId, ModelTurnOutcome, SessionEvent, SessionEventKind, SessionId};
 use bcode_tool::ToolInvocationServiceResolution;
@@ -163,7 +166,7 @@ async fn dispatch_one(
                 tool_call_id: None,
                 plugin_id: Some(provider.to_owned()),
                 service_interface: Some(INTERFACE_ID.into()),
-                operation: Some(OP_OBSERVE.into()),
+                operation: Some(contract::OP_OBSERVE.as_str().into()),
                 parent_work_id: Some(parent.clone()),
                 started_at_ms: Some(super::current_unix_millis()),
                 cancellable: true,
@@ -269,11 +272,11 @@ async fn observe_with_preemption(
 ) -> Result<Option<String>, String> {
     let response: ObserverResponse = state
         .plugins
-        .invoke_service_json_scoped_cancellable(
+        .invoke_endpoint_scoped_cancellable::<contract::client::ObserveEndpoint>(
             provider,
-            INTERFACE_ID,
-            OP_OBSERVE,
-            facts,
+            &contract::client::ObserveRequest {
+                facts: facts.clone().into(),
+            },
             PluginInvocationScope::session(facts.session_id.to_string()),
             Duration::from_secs(5),
             cancellation,
@@ -283,17 +286,18 @@ async fn observe_with_preemption(
             bcode_model_provider_runtime::sanitize_provider_diagnostic(&format!(
                 "settled observer unavailable: {error}"
             ))
-        })?;
+        })?
+        .into();
     if let ObserverResponse::Application { request } = response {
         if cancellation.is_cancelled() {
             return Err("settled observer cancelled".into());
         }
-        if request.interface_id == HOST_INTERFACE_ID {
+        if let Some(asked) = bcode_plugin_sdk::settled_turn::read_host_review_request(&request) {
             return Box::pin(review(
                 state,
                 provider,
                 facts,
-                request.payload,
+                asked?,
                 cancellation,
                 preempt,
             ))
@@ -327,7 +331,7 @@ async fn review(
     state: &ServerState,
     provider: &str,
     facts: &SettledTurn,
-    payload: serde_json::Value,
+    asked: HostRequest,
     cancellation: &ServiceCancellation,
     preempt: &ServiceCancellation,
 ) -> Result<Option<String>, String> {
@@ -335,7 +339,7 @@ async fn review(
         session_id,
         turn_id,
         orchestration,
-    } = serde_json::from_value(payload).map_err(|_| "invalid settled review request")?;
+    } = asked;
     // Session authority comes from this host-created dispatch, never from the response.
     if session_id != facts.session_id || turn_id != facts.turn_id {
         return Err("settled review must target the dispatched turn".into());
@@ -569,15 +573,15 @@ async fn invoke_review(
 ) -> Result<Option<ReviewResponse>, String> {
     let session_id = request.facts.session_id;
     let config = state.session_config(session_id).await;
-    let payload =
-        serde_json::to_vec(request).map_err(|_| "settled review request encoding failed")?;
+    let payload = bcode_plugin_sdk::settled_turn::review_payload(request)
+        .map_err(|_| "settled review request encoding failed")?;
     let (bridge, mut calls) = super::server_plugin_bridge();
     let mut invocation = state
         .plugins
         .invoke_service_with_events_and_bridge_scoped(
             provider,
             INTERFACE_ID,
-            OP_REVIEW,
+            contract::OP_REVIEW.as_str(),
             payload,
             PluginInvocationScope::session(session_id.to_string()),
             Some(bridge),
@@ -622,9 +626,11 @@ async fn invoke_review(
                         {
                             return Err("settled review failed".into());
                         }
-                        return serde_json::from_slice(&response.payload)
-                            .map(Some)
-                            .map_err(|_| "invalid settled review response".into());
+                        return bcode_plugin_sdk::settled_turn::decode_review_response(
+                            &response.payload,
+                        )
+                        .map(Some)
+                        .map_err(|_| "invalid settled review response".into());
                     }
                 }
             }
@@ -1027,8 +1033,8 @@ mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         time::Duration,
     };
-    const MANIFEST: &str = "id='test.observer'\nname='Observer'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.settled-turn-observer/v1'\nname='Observer'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
-    const FAIL_MANIFEST: &str = "id='test.a-failing'\nname='Failing observer'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.settled-turn-observer/v1'\nname='Observer'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+    const MANIFEST: &str = "id='test.observer'\nname='Observer'\nversion='0.0.1'\n[[services]]\ninterface_id='settled-turn-observer/v1'\nname='Observer'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+    const FAIL_MANIFEST: &str = "id='test.a-failing'\nname='Failing observer'\nversion='0.0.1'\n[[services]]\ninterface_id='settled-turn-observer/v1'\nname='Observer'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
     static OBSERVER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static FAILURES: AtomicUsize = AtomicUsize::new(0);
     #[derive(Default)]
@@ -1053,7 +1059,11 @@ mod tests {
             context: bcode_plugin_sdk::NativeServiceContext,
         ) -> bcode_plugin_sdk::ServiceResponse {
             CALLS.fetch_add(1, Ordering::SeqCst);
-            let facts: SettledTurn = context.request.payload_json().unwrap();
+            let Ok(bcode_plugin_sdk::settled_turn::ObserverCall::Observe(facts)) =
+                bcode_plugin_sdk::settled_turn::ObserverCall::decode(&context.request)
+            else {
+                panic!("an observe call");
+            };
             assert_eq!(context.request.interface_id, INTERFACE_ID);
             if facts.turn_id == "wait" {
                 STARTED.store(true, Ordering::SeqCst);
@@ -1063,10 +1073,9 @@ mod tests {
                 }
                 CANCELLED.store(context.cancellation.is_cancelled(), Ordering::SeqCst);
             }
-            bcode_plugin_sdk::ServiceResponse::json(
-                &bcode_plugin_sdk::settled_turn::ObserverResponse::NoAction,
+            bcode_plugin_sdk::settled_turn::observe_response(
+                bcode_plugin_sdk::settled_turn::ObserverResponse::NoAction,
             )
-            .unwrap()
         }
     }
     fn trigger() -> SessionEvent {
@@ -1093,9 +1102,11 @@ mod tests {
             bcode_plugin_sdk::settled_turn::ExecutionContinuity::Recovery
         );
         assert!(
-            !serde_json::to_string(&user)
-                .unwrap()
-                .contains("private prompt")
+            !serde_json::to_string(
+                &bcode_plugin_sdk::settled_turn::contract::SettledTurn::from(user)
+            )
+            .unwrap()
+            .contains("private prompt")
         );
         let turn_id = bcode_session_models::TurnId("activated".into());
         trigger.kind = SessionEventKind::SubmissionActivated {
@@ -1337,7 +1348,7 @@ mod tests {
         drop(state);
         drop(guard);
     }
-    const REVIEW_MANIFEST: &str = "id='test.reviewer'\nname='Reviewer'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.settled-turn-observer/v1'\nname='Reviewer'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+    const REVIEW_MANIFEST: &str = "id='test.reviewer'\nname='Reviewer'\nversion='0.0.1'\n[[services]]\ninterface_id='settled-turn-observer/v1'\nname='Reviewer'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
     static REVIEWS: AtomicUsize = AtomicUsize::new(0);
     /// Asks for review of every turn and follows up with a summary of the context it was given.
     #[derive(Default)]
@@ -1348,11 +1359,11 @@ mod tests {
             context: bcode_plugin_sdk::NativeServiceContext,
         ) -> bcode_plugin_sdk::ServiceResponse {
             use bcode_plugin_sdk::settled_turn::{
-                FollowUp, HostRequest, ObserverResponse, ReviewNote, ReviewRequest, ReviewResponse,
+                FollowUp, HostRequest, ObserverCall, ObserverResponse, ReviewNote, ReviewResponse,
             };
-            if context.request.operation == bcode_plugin_sdk::settled_turn::OP_REVIEW {
+            let call = ObserverCall::decode(&context.request).unwrap();
+            if let ObserverCall::Review(review) = call {
                 REVIEWS.fetch_add(1, Ordering::SeqCst);
-                let review: ReviewRequest = context.request.payload_json().unwrap();
                 let trigger = review.context.inputs.last().unwrap();
                 let text = format!(
                     "inputs={} tools={} names={:?} final={}",
@@ -1361,7 +1372,7 @@ mod tests {
                     trigger.tool_names,
                     review.context.final_response.unwrap_or_default()
                 );
-                return bcode_plugin_sdk::ServiceResponse::json(&ReviewResponse {
+                return bcode_plugin_sdk::settled_turn::review_response(ReviewResponse {
                     summary: Some("reviewed".into()),
                     note: Some(ReviewNote {
                         note_id: "review-note".into(),
@@ -1372,31 +1383,27 @@ mod tests {
                         correlation_id: "review:1".into(),
                         display_label: "Reviewer".into(),
                     }),
-                })
-                .unwrap();
+                });
             }
-            let facts: SettledTurn = context.request.payload_json().unwrap();
+            let ObserverCall::Observe(facts) = call else {
+                unreachable!("review returned above");
+            };
             let target = if facts.turn_id == "foreign" {
                 "another-turn".to_owned()
             } else {
                 facts.turn_id.clone()
             };
-            bcode_plugin_sdk::ServiceResponse::json(&ObserverResponse::Application {
-                request: bcode_tool::ToolInvocationServiceRequest {
-                    invocation_id: "review".into(),
-                    request_id: "review".into(),
-                    route_id: None,
-                    interface_id: bcode_plugin_sdk::settled_turn::HOST_INTERFACE_ID.into(),
-                    operation: bcode_plugin_sdk::settled_turn::HOST_OP_REQUEST.into(),
-                    payload: serde_json::to_value(HostRequest::Review {
+            bcode_plugin_sdk::settled_turn::observe_response(ObserverResponse::Application {
+                request: bcode_plugin_sdk::settled_turn::host_review_request(
+                    "review".into(),
+                    "review".into(),
+                    HostRequest::Review {
                         session_id: facts.session_id,
                         turn_id: target,
                         orchestration: false,
-                    })
-                    .unwrap(),
-                },
+                    },
+                ),
             })
-            .unwrap()
         }
     }
 

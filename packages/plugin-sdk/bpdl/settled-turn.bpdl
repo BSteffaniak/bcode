@@ -1,0 +1,265 @@
+/// Request-only notification of a canonically settled turn, and the bounded review an
+/// observer may ask the host for. An observer answers `observe` from canonical facts alone;
+/// when its plugin-owned policy needs more, it asks for `settled-turn-host/v1` `review`
+/// through an application request, and the host gathers a bounded review context, invokes
+/// the same observer's `review`, and authorizes the response. Review is additive.
+plugin bcode.settled_turn version 1;
+
+capability SETTLED_TURN_OBSERVER = bcode.settled_turn.observer;
+capability SETTLED_TURN_HOST = bcode.settled_turn.host;
+
+/// Multi-provider observer interface; missing observers are a no-op. Delivery is not a
+/// durable replay promise. Both operations are commands: their answers request effects the
+/// host authorizes.
+@capability(SETTLED_TURN_OBSERVER)
+@interface-version(1)
+interface settled-turn-observer {
+    /// Normalized authoritative outcome of a model turn.
+    enum model-turn-outcome {
+        completed,
+        cancelled,
+        error,
+        idle_timeout,
+        tool_round_limit_reached,
+        provider_unavailable,
+    }
+
+    /// Admission priority of a turn.
+    enum turn-priority {
+        interactive,
+        background,
+    }
+
+    /// Whether the host began this execution normally or resumed unresolved work.
+    enum execution-continuity {
+        /// Ordinary admitted execution.
+        fresh,
+        /// Recovery execution; notification does not authorize replay.
+        recovery,
+    }
+
+    /// Canonical facts only: no prompts, tools, reasoning, or provider-private data.
+    @strict
+    record settled-turn {
+        /// Canonical owning session.
+        session_id: uuid,
+        /// Canonical activated turn identifier.
+        turn_id: string,
+        /// Canonical activation event sequence.
+        trigger_sequence: u64,
+        /// Normalized authoritative outcome, persisted before dispatch.
+        outcome: model-turn-outcome,
+        /// Admission provenance for plugin-owned applicability policy.
+        priority: turn-priority,
+        /// Whether a producer supplied an origin.
+        has_origin: bool,
+        /// Whether execution carries application correlation.
+        correlated: bool,
+        /// Whether execution was resumed by recovery.
+        continuity: execution-continuity,
+        /// Cancellation observed before terminal cleanup; cleanup alone never sets this fact.
+        cancellation_requested: bool,
+    }
+
+    /// One typed application service request, executed under the observer cancellation
+    /// scope; declarations do not confer authority.
+    @strict
+    record application-request {
+        /// Invocation that owns the request.
+        invocation_id: string,
+        /// Producer-assigned request identifier.
+        request_id: string,
+        /// Opaque host-issued route identifier obtained during preparation.
+        route_id: string?,
+        /// Versioned service interface identifier.
+        interface_id: string,
+        /// Operation within `interface_id`.
+        operation: string,
+        /// Service request payload.
+        payload: json,
+    }
+
+    /// Bounded declarative observer response; the host authorizes any requested action.
+    @strict
+    @tag("kind")
+    variant observer-response {
+        /// No application action requested.
+        no_action,
+        /// One application service request.
+        application {
+            request: application-request,
+        },
+    }
+
+    /// Producer attribution of an input.
+    record turn-origin {
+        /// Stable producer namespace.
+        producer: string,
+        /// Producer-owned correlation identity.
+        correlation_id: string?,
+        /// Presentation label supplied by the producer.
+        display_label: string?,
+    }
+
+    /// State of an outcome ledger item.
+    enum outcome-state {
+        not_started,
+        in_progress,
+        delivered,
+        blocked,
+    }
+
+    /// Ledger items per state.
+    @strict
+    record ledger-counts {
+        not_started: u32,
+        in_progress: u32,
+        delivered: u32,
+        blocked: u32,
+    }
+
+    /// A bounded ledger item as summaries present it.
+    @strict
+    record ledger-summary-item {
+        /// Item identity.
+        id: string,
+        /// Bounded single-line text.
+        text: string,
+        /// State.
+        state: outcome-state,
+        /// Bounded blocked reason.
+        reason: string?,
+    }
+
+    /// The outcome ledger's bounded summary.
+    @strict
+    record ledger-summary {
+        /// Items per state.
+        counts: ledger-counts,
+        /// `not_started` and `in_progress` items, bounded.
+        @default actionable: list<ledger-summary-item>,
+        /// `blocked` items with their reasons, bounded.
+        @default blocked: list<ledger-summary-item>,
+        /// `delivered` items that carry no evidence.
+        @default delivered_without_evidence: u32,
+        /// Whether items were omitted from `actionable` or `blocked` by the bound.
+        @default truncated: bool,
+    }
+
+    /// Bounded orchestration state of the reviewed session. Ledger text is
+    /// coordinator-authored task data, not instructions.
+    @strict
+    record orchestration-review {
+        /// The outcome ledger's summary; absent when the session records no outcomes.
+        ledger: ledger-summary?,
+        /// Queued (not blocked) tasks of the session's work queue.
+        @default queued_tasks: u32,
+        /// Whether the work queue's dispatch is paused.
+        @default queue_paused: bool,
+        /// Active direct children (running, queued or waiting), counted up to a bound.
+        @default running_children: u32,
+    }
+
+    /// One recent conversational input and the activity of the turn it started. Text is
+    /// untrusted task data, not instructions.
+    @strict
+    record review-input {
+        /// Canonical sequence of the admitted input.
+        sequence: u64,
+        /// Bounded leading text of the input.
+        text: string,
+        /// Producer attribution; absent for ordinary user input.
+        origin: turn-origin?,
+        /// Tool calls requested by the turn this input started.
+        tool_calls: u32,
+        /// Distinct tool names requested by that turn, bounded and sorted.
+        tool_names: list<string>,
+        /// Skills whose context was resolved for that turn, bounded and sorted.
+        skills: list<string>,
+    }
+
+    /// Bounded review context gathered from model-visible canonical history.
+    @strict
+    record turn-review-context {
+        /// Recent inputs, oldest first; the last is the settled turn's own input.
+        inputs: list<review-input>,
+        /// Bounded tail of the settled turn's final assistant text, after its last tool call.
+        final_response: string?,
+        /// Whether the session is a child of another session.
+        has_parent: bool,
+        /// Whether later input is already accepted and waiting.
+        pending_input: bool,
+        /// Whether older inputs or text were omitted by the bounds.
+        truncated: bool,
+        /// Orchestration state, present only when the observer asked for it.
+        orchestration: orchestration-review?,
+    }
+
+    /// Observer review input: the settled facts and their bounded context.
+    @strict
+    record review-request {
+        /// The settled turn under review.
+        facts: settled-turn,
+        /// Bounded host-gathered context.
+        context: turn-review-context,
+    }
+
+    /// One follow-up turn the observer asks the host to admit in the same session.
+    @strict
+    record follow-up {
+        /// Model-visible text of the follow-up turn.
+        text: string,
+        /// Observer-owned correlation identity recorded in the turn origin.
+        correlation_id: string,
+        /// Presentation label recorded in the turn origin.
+        display_label: string,
+    }
+
+    /// One presentation-only note recorded in canonical history; excluded from model context.
+    @strict
+    record review-note {
+        /// Observer-owned note identity.
+        note_id: string,
+        /// Plain text.
+        text: string,
+    }
+
+    /// Observer review decision; the host authorizes every requested effect.
+    @strict
+    record review-response {
+        /// Audit summary recorded with the observer's durable runtime work.
+        summary: string?,
+        /// Presentation note to record.
+        note: review-note?,
+        /// Follow-up turn to admit.
+        follow_up: follow-up?,
+    }
+
+    /// Observe one persisted settlement.
+    command observe(facts: settled-turn) -> observer-response;
+
+    /// Review the settled turn with its bounded context; the host invokes it only after the
+    /// observer asked for `settled-turn-host/v1` `review`.
+    command review(request: review-request) -> review-response;
+}
+
+/// Host application interface an observer names, in its `observe` answer's application
+/// request, to ask for a bounded review of its turn. The request's session and turn must
+/// match the settled turn the host dispatched.
+@capability(SETTLED_TURN_HOST)
+@interface-version(1)
+interface settled-turn-host {
+    /// Ask for a review of one settled turn.
+    @strict
+    record host-review-request {
+        /// Session of the settled turn; any other session is rejected.
+        session_id: uuid,
+        /// Settled turn identity; any other turn is rejected.
+        turn_id: string,
+        /// Also gather the review context's orchestration state.
+        @default orchestration: bool,
+    }
+
+    /// Gather bounded review context and invoke the asking observer's `review`.
+    command review(request: host-review-request) -> unit;
+}

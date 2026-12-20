@@ -289,20 +289,34 @@ async fn review_summaries_omit_an_empty_ledger() {
 }
 
 #[test]
-fn review_requests_that_do_not_ask_for_orchestration_are_unchanged() {
-    let request = HostRequest::Review {
-        session_id: SessionId::new(),
-        turn_id: "turn".into(),
-        orchestration: false,
+fn review_requests_ask_for_orchestration_only_explicitly() {
+    let session_id = SessionId::new();
+    let request = |payload: serde_json::Value| bcode_tool::ToolInvocationServiceRequest {
+        invocation_id: "gate".into(),
+        request_id: "r".into(),
+        route_id: None,
+        interface_id: bcode_plugin_sdk::settled_turn::host_contract::INTERFACE_ID_STR.into(),
+        operation: "review".into(),
+        payload,
     };
-    let value = serde_json::to_value(&request).unwrap();
-    assert!(value.get("orchestration").is_none());
-    let asked: HostRequest = serde_json::from_value(serde_json::json!({
-        "operation": "review", "session_id": SessionId::new(), "turn_id": "turn", "orchestration": true,
-    }))
-    .unwrap();
+    let read = |payload| {
+        bcode_plugin_sdk::settled_turn::read_host_review_request(&request(payload))
+            .unwrap()
+            .unwrap()
+    };
+    // A request that does not ask reads as not asking.
+    assert_eq!(
+        read(serde_json::json!({"request": {"session_id": session_id, "turn_id": "turn"}})),
+        HostRequest::Review {
+            session_id,
+            turn_id: "turn".into(),
+            orchestration: false,
+        }
+    );
     assert!(matches!(
-        asked,
+        read(serde_json::json!({"request": {
+            "session_id": session_id, "turn_id": "turn", "orchestration": true,
+        }})),
         HostRequest::Review {
             orchestration: true,
             ..

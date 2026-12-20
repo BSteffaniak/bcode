@@ -6,8 +6,8 @@ use bcode_model::judgement::{
     OptionalResponse, OptionalRoute, Response,
 };
 use bcode_plugin_sdk::settled_turn::{
-    ExecutionContinuity, HOST_INTERFACE_ID, HostRequest, ObserverResponse, OrchestrationReview,
-    ReviewInput, ReviewRequest, ReviewResponse, SettledTurn, TurnReviewContext,
+    ExecutionContinuity, HostRequest, ObserverResponse, OrchestrationReview, ReviewInput,
+    ReviewRequest, ReviewResponse, SettledTurn, TurnReviewContext,
 };
 use bcode_session_models::outcome_ledger::{LedgerItem, OutcomeLedger, OutcomeState};
 use bcode_session_models::{ModelTurnOutcome, SessionId, TurnOrigin, TurnPriority};
@@ -408,8 +408,9 @@ fn cancelled_failed_recovered_and_background_turns_request_no_review() {
     let ObserverResponse::Application { request } = observe(&config, &facts()) else {
         panic!("a completed interactive turn is reviewed");
     };
-    assert_eq!(request.interface_id, HOST_INTERFACE_ID);
-    let host: HostRequest = serde_json::from_value(request.payload).unwrap();
+    let host: HostRequest = bcode_plugin_sdk::settled_turn::read_host_review_request(&request)
+        .expect("a settled-turn host request")
+        .unwrap();
     assert!(matches!(
         host,
         HostRequest::Review { turn_id, orchestration: true, .. } if turn_id == "turn"
@@ -995,12 +996,17 @@ fn ledger_continuations_respect_the_chain_limits() {
 #[test]
 fn review_contexts_without_orchestration_still_decode() {
     // A host that does not gather orchestration context omits the field.
-    let mut value = serde_json::to_value(coordinator_turn()).unwrap();
-    assert!(value["context"].get("orchestration").is_none());
+    let mut value = serde_json::to_value(
+        bcode_plugin_sdk::settled_turn::contract::ReviewRequest::from(coordinator_turn()),
+    )
+    .unwrap();
     value["context"]
         .as_object_mut()
         .unwrap()
         .remove("orchestration");
-    let decoded: ReviewRequest = serde_json::from_value(value).unwrap();
+    let decoded = ReviewRequest::from(
+        serde_json::from_value::<bcode_plugin_sdk::settled_turn::contract::ReviewRequest>(value)
+            .unwrap(),
+    );
     assert!(decoded.context.orchestration.is_none());
 }

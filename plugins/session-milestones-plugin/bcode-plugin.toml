@@ -18,7 +18,7 @@ name                  = "Session Milestones Commands"
 
 [[services]]
 class        = "control"
-interface_id = "bcode.settled-turn-observer/v1"
+interface_id = "settled-turn-observer/v1"
 name         = "Settled conversation milestone policy"
 
 [runtime]

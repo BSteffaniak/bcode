@@ -33,7 +33,9 @@ impl RustPlugin for SessionMilestonesPlugin {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == bcode_plugin_sdk::settled_turn::INTERFACE_ID {
+        if context.request.interface_id
+            == bcode_plugin_sdk::settled_turn::contract::INTERFACE_ID_STR
+        {
             return invoke_observer(&context);
         }
         if context.request.interface_id == policy::INTERFACE_ID {
@@ -110,18 +112,20 @@ fn observer_response(
 }
 
 fn invoke_observer(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.operation != bcode_plugin_sdk::settled_turn::OP_OBSERVE
+    if context.request.operation != bcode_plugin_sdk::settled_turn::contract::OP_OBSERVE.as_str()
         || context.cancellation.is_cancelled()
     {
         return ServiceResponse::error("observer_unavailable", "settled observer unavailable");
     }
-    let Ok(facts) = context
-        .request
-        .payload_json::<bcode_plugin_sdk::settled_turn::SettledTurn>()
-    else {
-        return ServiceResponse::error("invalid_request", "invalid settled facts");
-    };
-    json_response(&observer_response(&facts))
+    match bcode_plugin_sdk::settled_turn::ObserverCall::decode(&context.request) {
+        Ok(bcode_plugin_sdk::settled_turn::ObserverCall::Observe(facts)) => {
+            bcode_plugin_sdk::settled_turn::observe_response(observer_response(&facts))
+        }
+        Ok(bcode_plugin_sdk::settled_turn::ObserverCall::Review(_)) => {
+            ServiceResponse::error("unsupported_operation", "unsupported observer operation")
+        }
+        Err(response) => response,
+    }
 }
 
 fn invoke_policy(context: &NativeServiceContext) -> ServiceResponse {
@@ -244,7 +248,8 @@ bcode_plugin_sdk::define_plugin!(
         }],
         manifest_toml: Some(include_str!("../bcode-plugin.toml").into()),
     },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default(),
+    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::settled_turn::service_contract()),
 );
 
 #[cfg(test)]

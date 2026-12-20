@@ -8,7 +8,7 @@ default for coordinator sessions, and fully disableable.
 
 ## What it does
 
-After every settled turn the host notifies `bcode.settled-turn-observer/v1` observers. The gate:
+After every settled turn the host notifies `settled-turn-observer/v1` observers. The gate:
 
 1. **Filters on canonical facts.** Only a completed turn is considered. Cancelled or
    interrupted turns, failed turns, recovery executions, background turns and turns that carry
@@ -187,14 +187,15 @@ progress monitoring off when that transfer is not appropriate.
 
 ## Host contract
 
-The review mechanism is generic: `bcode.settled-turn-observer/v1` observers may name the host
-interface `bcode.settled-turn-host/v1` with `HostRequest::Review` in their
-`ObserverResponse::Application`. The host then invokes the observer's `review` operation with a
+The review mechanism is generic: `settled-turn-observer/v1` observers may ask the host interface
+`settled-turn-host/v1` `review` (`HostRequest::Review`, built with
+`settled_turn::host_review_request`) in their `ObserverResponse::Application`. Both contracts are
+declared in `packages/plugin-sdk/bpdl/settled-turn.bpdl`. The host then invokes the observer's `review` operation with a
 `ReviewRequest` (facts plus `TurnReviewContext`) and a bridge that offers only optional
 judgement, and authorizes the bounded `ReviewResponse`: an audit `summary`, a presentation `note`
 and a `follow_up` turn. A review request with `orchestration: true` also receives
-`TurnReviewContext::orchestration` (`OrchestrationReview`); requests that omit it are unchanged,
-so observers that do not ask never see the field. Types and bounds live in
+`TurnReviewContext::orchestration` (`OrchestrationReview`); observers that do not ask never see
+the field. Types and bounds live in
 `bcode_plugin_sdk::settled_turn` and `bcode_session_models::outcome_ledger`.
 
 ## Limits

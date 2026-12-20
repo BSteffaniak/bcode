@@ -11,7 +11,7 @@ name         = "Session Progress Monitoring"
 [[services]]
 class        = "control"
 description  = "Continuation gate: keeps coordinator sessions working while requested work remains"
-interface_id = "bcode.settled-turn-observer/v1"
+interface_id = "settled-turn-observer/v1"
 name         = "Continuation Gate"
 
 [[services]]

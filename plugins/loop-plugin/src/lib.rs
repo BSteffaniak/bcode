@@ -74,7 +74,9 @@ impl ConcurrentRustPlugin for LoopPlugin {
             {
                 tool_result_triage::invoke(&context)
             }
-            bcode_plugin_sdk::settled_turn::INTERFACE_ID => continuation_gate::invoke(&context),
+            bcode_plugin_sdk::settled_turn::contract::INTERFACE_ID_STR => {
+                continuation_gate::invoke(&context)
+            }
             step::INTERFACE_ID_STR => judge::invoke(&context),
             template::INTERFACE_ID_STR => templates::invoke(&context),
             _ if command_service::is_command_request(request) => {
@@ -103,6 +105,7 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         cli: Some(cli_registration()),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
+    .with_service_contract(bcode_plugin_sdk::settled_turn::service_contract())
     .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
         step::INTERFACE_ID,
         step::SERVICE_CONTRACT,

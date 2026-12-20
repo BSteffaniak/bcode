@@ -1,7 +1,7 @@
 //! The continuation gate: keeps a coordinator from ending its turn while requested work remains
 //! actionable.
 //!
-//! The gate observes settled turns through `bcode.settled-turn-observer/v1`. For a completed,
+//! The gate observes settled turns through `settled-turn-observer/v1`. For a completed,
 //! uncancelled turn it asks the host for a bounded review; the host supplies recent inputs, the
 //! turn's tool activity and the tail of its final response, and this module decides:
 //!
@@ -57,9 +57,8 @@ use bcode_model::judgement::{
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::settled_turn::{
-    ExecutionContinuity, FollowUp, HOST_INTERFACE_ID, HOST_OP_REQUEST, HostRequest,
-    ObserverResponse, OrchestrationReview, ReviewInput, ReviewNote, ReviewRequest, ReviewResponse,
-    SettledTurn,
+    ExecutionContinuity, FollowUp, HostRequest, ObserverCall, ObserverResponse,
+    OrchestrationReview, ReviewInput, ReviewNote, ReviewRequest, ReviewResponse, SettledTurn,
 };
 use bcode_session_models::outcome_ledger::{LedgerSummary, LedgerSummaryItem};
 use bcode_session_models::{ModelTurnOutcome, TurnPriority};
@@ -298,25 +297,19 @@ pub fn observe(config: &GateConfig, facts: &SettledTurn) -> ObserverResponse {
     {
         return ObserverResponse::NoAction;
     }
-    let Ok(payload) = serde_json::to_value(HostRequest::Review {
-        session_id: facts.session_id,
-        turn_id: facts.turn_id.clone(),
-        orchestration: true,
-    }) else {
-        return ObserverResponse::NoAction;
-    };
     ObserverResponse::Application {
-        request: bcode_tool::ToolInvocationServiceRequest {
-            invocation_id: "continuation-gate".into(),
-            request_id: format!(
+        request: bcode_plugin_sdk::settled_turn::host_review_request(
+            "continuation-gate".into(),
+            format!(
                 "continuation-gate-{}-{}",
                 facts.session_id, facts.trigger_sequence
             ),
-            route_id: None,
-            interface_id: HOST_INTERFACE_ID.into(),
-            operation: HOST_OP_REQUEST.into(),
-            payload,
-        },
+            HostRequest::Review {
+                session_id: facts.session_id,
+                turn_id: facts.turn_id.clone(),
+                orchestration: true,
+            },
+        ),
     }
 }
 
@@ -1189,7 +1182,7 @@ fn self_audit_text(
     bounded(&text, bcode_plugin_sdk::settled_turn::MAX_FOLLOW_UP_BYTES)
 }
 
-/// Serve `bcode.settled-turn-observer/v1`.
+/// Serve `settled-turn-observer/v1`.
 #[must_use]
 pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
     if context.cancellation.is_cancelled() {
@@ -1199,26 +1192,23 @@ pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
         Ok(config) => config,
         Err(error) => return ServiceResponse::error("invalid_config", error),
     };
-    match context.request.operation.as_str() {
-        bcode_plugin_sdk::settled_turn::OP_OBSERVE => {
-            context.request.payload_json::<SettledTurn>().map_or_else(
-                |_| ServiceResponse::error("invalid_request", "invalid settled facts"),
-                |facts| super::json_response(&observe(&config, &facts)),
-            )
+    match ObserverCall::decode(&context.request) {
+        Ok(ObserverCall::Observe(facts)) => {
+            bcode_plugin_sdk::settled_turn::observe_response(observe(&config, &facts))
         }
-        bcode_plugin_sdk::settled_turn::OP_REVIEW => {
-            match context.request.payload_json::<ReviewRequest>() {
-                Ok(request) => {
-                    let judge = HostJudge::new(
-                        &context.bridge,
-                        format!("continuation-gate-{}", request.facts.session_id),
-                    );
-                    super::json_response(&review(&config, &context.plugin_id, &request, &judge))
-                }
-                Err(_) => ServiceResponse::error("invalid_request", "invalid review request"),
-            }
+        Ok(ObserverCall::Review(request)) => {
+            let judge = HostJudge::new(
+                &context.bridge,
+                format!("continuation-gate-{}", request.facts.session_id),
+            );
+            bcode_plugin_sdk::settled_turn::review_response(review(
+                &config,
+                &context.plugin_id,
+                &request,
+                &judge,
+            ))
         }
-        _ => ServiceResponse::error("unsupported_operation", "unsupported observer operation"),
+        Err(response) => response,
     }
 }
 

@@ -20,6 +20,7 @@ fn main() {
     );
     bcode_bpdl_build::generate("bpdl/workspace-access.bpdl", "workspace_access.rs");
     bcode_bpdl_build::generate("bpdl/delegation-notifiers.bpdl", "delegation_notifiers.rs");
+    bcode_bpdl_build::generate("bpdl/settled-turn.bpdl", "settled_turn.rs");
     bcode_bpdl_build::generate(
         "bpdl/session-milestones-host.bpdl",
         "session_milestones_host.rs",

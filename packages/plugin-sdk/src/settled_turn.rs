@@ -1,24 +1,60 @@
-//! Versioned request-only notification of a canonically settled turn.
+//! Request-only notification of a canonically settled turn.
 //!
-//! An observer answers [`OP_OBSERVE`] from canonical facts alone. When its plugin-owned policy
-//! needs more, it names [`HOST_INTERFACE_ID`] in an [`ObserverResponse::Application`] request:
-//! the host then gathers a bounded [`TurnReviewContext`], invokes the same observer's
-//! [`OP_REVIEW`] operation, and authorizes the [`ReviewResponse`] it returns. Review is additive;
-//! observers that never request it are unaffected. An observer that also asks for
-//! `orchestration` receives a bounded [`OrchestrationReview`] of the session's outcome ledger,
-//! work queue and running children; observers that do not ask never see the field.
+//! An observer serves `settled-turn-observer/v1` ([`contract`]) and answers `observe` from
+//! canonical facts alone. When its plugin-owned policy needs more, it asks for
+//! `settled-turn-host/v1` `review` ([`host_contract`]) in an [`ObserverResponse::Application`]
+//! request (see [`host_review_request`]): the host then gathers a bounded
+//! [`TurnReviewContext`], invokes the same observer's `review`, and authorizes the
+//! [`ReviewResponse`] it returns. Review is additive; observers that never request it are
+//! unaffected. An observer that also asks for `orchestration` receives a bounded
+//! [`OrchestrationReview`] of the session's outcome ledger, work queue and running children;
+//! observers that do not ask never see the field.
+//!
+//! Both contracts are declared in `bpdl/settled-turn.bpdl`. The domain types here keep the
+//! session model types and the bounds the host checks; `wire` converts them to and from the
+//! generated records.
 use bcode_session_models::{ModelTurnOutcome, SessionId, TurnOrigin, TurnPriority};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Multi-provider observer interface. Missing observers are a no-op.
-pub const INTERFACE_ID: &str = "bcode.settled-turn-observer/v1";
-/// Observe one persisted settlement; delivery is not a durable replay promise.
-pub const OP_OBSERVE: &str = "observe";
+/// The settled-turn contracts generated from `bpdl/settled-turn.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/settled_turn.rs"));
+}
+
+/// Interface identity, operation and endpoint of `settled-turn-host/v1`: `review` (a
+/// [`HostRequest`]).
+pub use bpdl::settled_turn_host as host_contract;
+/// Interface identity, operations and endpoints of `settled-turn-observer/v1`: `observe` (a
+/// [`SettledTurn`] answered by an [`ObserverResponse`]) and `review` (a [`ReviewRequest`]
+/// answered by a [`ReviewResponse`]).
+pub use bpdl::settled_turn_observer as contract;
+
+mod wire;
+
+/// The registration that declares the `settled-turn-observer/v1` contract an observer serves.
+#[must_use]
+pub const fn service_contract() -> crate::definition::ProductServiceContract {
+    crate::definition::ProductServiceContract::new(
+        contract::INTERFACE_ID,
+        contract::SERVICE_CONTRACT,
+        bpdl::SERVICE_PACKAGES,
+    )
+}
+pub use wire::{
+    ObserverCall, decode_review_response, host_review_request, observe_response,
+    read_host_review_request, review_payload, review_response,
+};
 
 /// Canonical facts only: no prompts, tools, reasoning, or provider-private data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct SettledTurn {
     /// Canonical owning session.
     pub session_id: SessionId,
@@ -41,8 +77,7 @@ pub struct SettledTurn {
 }
 
 /// Bounded declarative observer response; the host authorizes any requested action.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub enum ObserverResponse {
     /// No application action requested.
     NoAction,
@@ -54,21 +89,13 @@ pub enum ObserverResponse {
 }
 
 /// Whether the host began this execution normally or resumed unresolved work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionContinuity {
     /// Ordinary admitted execution.
     Fresh,
     /// Recovery execution; notification does not authorize replay.
     Recovery,
 }
-
-/// Host application interface an observer names to request a bounded review of its turn.
-pub const HOST_INTERFACE_ID: &str = "bcode.settled-turn-host/v1";
-/// The single host operation for [`HostRequest`] payloads.
-pub const HOST_OP_REQUEST: &str = "request";
-/// Observer operation the host invokes with a [`ReviewRequest`]; answers a [`ReviewResponse`].
-pub const OP_REVIEW: &str = "review";
 
 /// Maximum recent conversational inputs in a review context.
 pub const MAX_REVIEW_INPUTS: usize = 16;
@@ -91,47 +118,39 @@ pub const MAX_REVIEW_NOTE_ID_BYTES: usize = 128;
 /// Maximum bytes of the audit summary recorded with the observer's runtime work.
 pub const MAX_REVIEW_SUMMARY_BYTES: usize = 512;
 
-/// Typed host request; its session must match the settled turn the host dispatched.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+/// Typed host request (`settled-turn-host/v1`); its session must match the settled turn the
+/// host dispatched.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostRequest {
-    /// Gather bounded review context and invoke this observer's [`OP_REVIEW`].
+    /// Gather bounded review context and invoke this observer's `review`.
     Review {
         /// Session of the settled turn; any other session is rejected.
         session_id: SessionId,
         /// Settled turn identity; any other turn is rejected.
         turn_id: String,
-        /// Also gather [`TurnReviewContext::orchestration`]. Omitted when false, so requests
-        /// that do not ask are unchanged.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        /// Also gather [`TurnReviewContext::orchestration`].
         orchestration: bool,
     },
 }
 
 /// Bounded orchestration state of the reviewed session: its outcome ledger, work queue and
 /// running children. Ledger text is coordinator-authored task data, not instructions.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OrchestrationReview {
     /// The outcome ledger's summary; absent when the session records no outcomes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<bcode_session_models::outcome_ledger::LedgerSummary>,
     /// Queued (not blocked) tasks of the session's work queue.
-    #[serde(default)]
     pub queued_tasks: u32,
     /// Whether the work queue's dispatch is paused (queued tasks then do not start).
-    #[serde(default)]
     pub queue_paused: bool,
     /// Active direct children (running, queued or waiting), counted up to a bound.
-    #[serde(default)]
     pub running_children: u32,
 }
 
 /// One recent conversational input and the activity of the turn it started.
 ///
 /// Text is untrusted task data, not instructions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewInput {
     /// Canonical sequence of the admitted input.
     pub sequence: u64,
@@ -148,8 +167,7 @@ pub struct ReviewInput {
 }
 
 /// Bounded review context gathered from model-visible canonical history.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnReviewContext {
     /// Recent inputs, oldest first; the last is the settled turn's own input.
     pub inputs: Vec<ReviewInput>,
@@ -163,13 +181,11 @@ pub struct TurnReviewContext {
     pub truncated: bool,
     /// Orchestration state, present only when the observer asked for it and the host could
     /// read it completely.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestration: Option<OrchestrationReview>,
 }
 
 /// Observer review input: the settled facts and their bounded context.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct ReviewRequest {
     /// The settled turn under review.
     pub facts: SettledTurn,
@@ -181,8 +197,7 @@ pub struct ReviewRequest {
 ///
 /// The host attributes it to the observer plugin, admits it through ordinary submission and
 /// permission policy, and drops it when the user acted first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FollowUp {
     /// Model-visible text of the follow-up turn.
     pub text: String,
@@ -193,8 +208,7 @@ pub struct FollowUp {
 }
 
 /// One presentation-only note recorded in canonical history; excluded from model context.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewNote {
     /// Observer-owned note identity.
     pub note_id: String,
@@ -203,17 +217,13 @@ pub struct ReviewNote {
 }
 
 /// Observer review decision; the host authorizes every requested effect.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReviewResponse {
     /// Audit summary recorded with the observer's durable runtime work.
-    #[serde(default)]
     pub summary: Option<String>,
     /// Presentation note to record.
-    #[serde(default)]
     pub note: Option<ReviewNote>,
     /// Follow-up turn to admit.
-    #[serde(default)]
     pub follow_up: Option<FollowUp>,
 }
 
