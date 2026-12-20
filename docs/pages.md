@@ -50,7 +50,7 @@ A fenced block whose info string starts with `page` renders as a page:
   * Fence pages get resources exactly as `page_create` pages do: fetched scripts and
     stylesheets are libraries stored once by digest and shared with every other page of the
     session (a later fence or page using the same URL renders without fetching or asking),
-    bounded by `[page.limits] library_mb`, and large ones such as Mermaid render inline.
+    bounded by `[page.limits] library_mb`, and large ones such as Chart.js render inline.
   * A request a newer one replaces (the card asked again) reads `superseded`, and one whose
     resources were decided another way reads `no longer needed`, in every frontend and after
     reopening. Fence requests are worded for the page (`This page wants to load 1 external
@@ -180,23 +180,10 @@ after approval.
   (images, media) inlined: pages larger than that show their fallback text in the transcript
   and render in the browser view and exports. A library over `[page.limits] library_mb` is
   not fetched. The terminal runs classic scripts, not `type=module` scripts; use UMD builds.
-* **Mermaid.** Bcode ships Mermaid 10.9.1: a `<pre class="mermaid">` block (or a
-  `<bc-diagram type="mermaid">`) is drawn as SVG before the page loads, offline, with no fetch,
-  approval or page script, in the terminal theme's colors (see [Styles and
-  components](#styles-and-components)). To drive Mermaid from a page's own script instead, use
-  the UMD build `https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js` (about 3.3 MB)
-  and render explicitly; node labels (HTML in `<foreignObject>`) are drawn as SVG text in the
-  terminal:
-
-  ```html
-  <div id="diagram"></div>
-  <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
-  <script>
-    mermaid.initialize({ startOnLoad: false });
-    mermaid.render('flow', 'graph TD; A[Start]-->B{Decide}; B-->C[Done];')
-      .then(({ svg }) => { document.getElementById('diagram').innerHTML = svg; });
-  </script>
-  ```
+* **Mermaid.** A `<pre class="mermaid">` block (or a `<bc-diagram type="mermaid">`) is drawn
+  natively by `bmux_mermaid` before the page loads, offline, with no fetch, approval, page
+  script or JS engine, in the terminal theme's colors (see [Styles and
+  components](#styles-and-components)). Pages need no Mermaid library of their own.
 * **Testing.** Debug builds also admit plain `http` to loopback hosts when
   `BCODE_PAGE_LOOPBACK_HTTP=1`, so end-to-end tests can serve resources locally. Release
   builds ignore it.
@@ -214,10 +201,11 @@ after approval.
   `<bc-timeline>`, `<bc-stack-map>`, `<bc-callout>`, `<bc-impact>` and `<bc-diagram>`
   (`bcode_page::components`; see [Guided Review](code-review-guide.md#html-sections) for their
   markup).
-* **Diagrams.** With graphics, `<pre class="mermaid">` and `<div class="mermaid">` blocks are
-  drawn by the built-in Mermaid on the layout worker, cached by source and theme; without
-  graphics they show their source. A diagram Mermaid cannot draw keeps its source, captioned
-  with the reason.
+* **Diagrams.** `<pre class="mermaid">` and `<div class="mermaid">` blocks are drawn natively
+  (`bmux_mermaid`) on the layout worker, cached by source, theme and form: with graphics as
+  SVG, without as box-drawing text colored per diagram role. The page's palette is the
+  diagram theme; a diagram's own front matter or `%%{init}%%` directive overrides it. A
+  diagram that cannot be drawn keeps its source, captioned with the reason.
 
 ## Scripts and the `bcode` bridge
 
@@ -321,7 +309,8 @@ here. The entries are covered by behaviour tests in `bmux_html` (`tests/blitz_la
 * Images (PNG, JPEG, GIF first frame, SVG), inline `<svg>` and `<canvas>` (Canvas 2D) as
   terminal images; without graphics, alt text, the caption or a labelled box.
 * Scripts: DOM changes, event handlers and listeners, timers, `requestAnimationFrame`,
-  `localStorage`, Chart.js and D3; Mermaid diagrams (`<pre class="mermaid">`).
+  `localStorage`, Chart.js and D3. Mermaid diagrams (`<pre class="mermaid">`) are drawn
+  natively, without scripts.
 * `overflow: hidden`, `auto` and `scroll` clip a box's content, its own text included.
 * `hidden`, `display: none` (form controls included) and `visibility: hidden`.
 

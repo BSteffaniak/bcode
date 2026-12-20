@@ -330,4 +330,4 @@ The first verified connection hashes the retained bootstrap executable unless th
 
 ## Packaged helpers
 
-Mermaid rendering uses BMUX's embedded WASM renderer. Portable guest WASM and destination AOT artifacts are bundled at compile time; bootstrap does not discover or snapshot an external renderer executable. Renderer initialization failures disable Mermaid rendering only.
+Mermaid rendering is pure Rust (`bmux_mermaid`), linked into the binary; there is no renderer executable, guest module or JavaScript bundle to discover, snapshot or initialize.

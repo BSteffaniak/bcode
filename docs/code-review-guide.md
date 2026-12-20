@@ -111,13 +111,13 @@ no CSS or script and look the same in the panel, the browser view and exports
 | `<bc-impact>` with `<bc-area path="src/a.rs" change="modified" weight="high">note</bc-area>` | A grid of the files or areas a change touches. |
 | `<bc-diagram type="mermaid" caption="...">source</bc-diagram>` | A Mermaid diagram (below). |
 
-**Diagrams.** Bcode ships Mermaid 10.9.1 (MIT, `packages/page/libraries`) and draws ```` ```mermaid
-```` fences of markdown bodies, `<pre class="mermaid">` blocks and `<bc-diagram>` itself: offline,
-with no fetch or approval. The page engine keeps one document with the bundle loaded per worker,
-draws each source to SVG in the theme's palette off the draw path and caches drawings by the
-digest of their source and theme (`bcode_page_engine::diagrams`). In the panel a diagram shows as
-an image where the terminal shows images and as its source text otherwise; a diagram Mermaid
-cannot draw keeps its source with the reason. The browser view draws every diagram in both
+**Diagrams.** Bcode draws ```` ```mermaid ```` fences of markdown bodies, `<pre class="mermaid">`
+blocks and `<bc-diagram>` natively with `bmux_mermaid` (pure Rust): offline, with no fetch,
+approval, script or JS engine. The page engine draws each source in the theme's palette off the
+draw path and caches drawings by the digest of their source, theme and form
+(`bcode_page_engine::diagrams`). In the panel a diagram shows as an image where the terminal shows
+images and as colored box-drawing text otherwise; a diagram that cannot be drawn keeps its source
+with the reason. The browser view draws every diagram in both
 palettes before it opens and shows the reader's.
 
 A stack guide's Layers section shows its layer guides as a stack map, each layer named by its

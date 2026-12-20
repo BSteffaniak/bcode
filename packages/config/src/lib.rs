@@ -3951,7 +3951,7 @@ pub struct TuiMarkdownConfig {
     /// Permit fetching classified HTTP(S) image sources for visible resident transcript items.
     #[serde(default)]
     pub network_images: bool,
-    /// Permit process-isolated Mermaid rendering for visible resident transcript items.
+    /// Draw Mermaid diagrams (natively, as terminal images) for visible resident transcript items.
     #[serde(default = "default_tui_markdown_mermaid")]
     pub mermaid: bool,
     /// How raw HTML embedded in Markdown is shown on every Bcode Markdown surface (chat

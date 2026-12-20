@@ -1,18 +1,11 @@
-//! Libraries load once by digest, are capped and verified, and real libraries run from them.
+//! Libraries load once by digest, are capped and verified, and pages run them.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use bcode_page_models::{AssetDigest, AssetRef, PageId, PageLibrary, PagePolicy};
 
 use super::*;
 use crate::{PageCancellation, PageEngineConfig, PageLayoutWorker};
-
-const MERMAID: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../libraries/mermaid-10.9.1.min.js"
-);
-const MERMAID_PATH: &str = "ext/5d2c0a9e7f11-mermaid.min.js";
 
 /// Serves artifact references from memory and counts reads.
 #[derive(Default)]
@@ -73,26 +66,17 @@ fn worker(reader: Arc<MapReader>, config: PageEngineConfig) -> PageLayoutWorker 
     worker
 }
 
-fn diagram(label: &str) -> String {
-    format!(
-        r#"<!doctype html><html><body><div id="out"></div>
-<script src="{MERMAID_PATH}"></script>
-<script>
-  mermaid.initialize({{ startOnLoad: false }});
-  mermaid.render('flow', 'graph TD; A[{label}]-->B{{Decide}}; B-->C[Done];')
-    .then((r) => {{ document.getElementById('out').innerHTML = r.svg; window.rendered = true; }})
-    .catch((e) => {{ window.failure = String(e); }});
-</script></body></html>"#
-    )
-}
-
-/// Two pages load Mermaid from one verified, shared copy and draw a flowchart; with
-/// `labels`, the rasterized diagram must show its node labels (HTML in `<foreignObject>`,
-/// drawn as SVG text).
-fn mermaid_scenario(engine: bmux_html::HtmlEngine, labels: bool) {
-    let bytes = std::fs::read(MERMAID).expect("vendored Mermaid");
-    let mermaid = library(MERMAID_PATH, &bytes);
-    let key = bcode_page_models::library_reference_key(&mermaid.asset.digest);
+/// Two pages in different artifacts load one library from one verified, shared copy, read
+/// once in bounded ranges, and each runs it.
+#[test]
+fn pages_share_one_verified_copy_of_a_library() {
+    let mut bytes = b"window.shared = (window.shared || 0) + 1;\n".to_vec();
+    while bytes.len() <= LIBRARY_READ_CHUNK as usize * 2 {
+        bytes.extend_from_slice(b"// padding to span several bounded reads\n");
+    }
+    let path = "ext/5d2c0a9e7f11-shared.js";
+    let shared = library(path, &bytes);
+    let key = bcode_page_models::library_reference_key(&shared.asset.digest);
     let reader = Arc::new(MapReader {
         references: BTreeMap::from([
             (("first-artifact".to_owned(), key.clone()), bytes.clone()),
@@ -100,96 +84,27 @@ fn mermaid_scenario(engine: bmux_html::HtmlEngine, labels: bool) {
         ]),
         ..MapReader::default()
     });
-    let mut config = PageEngineConfig::default();
-    // Unoptimized test builds evaluate the bundle much slower than release builds.
-    config.limits.script_turn_ms = 300_000;
-    let worker = PageLayoutWorker::with_engine_config(engine, config);
-    worker.set_session(Some(SessionId::new()));
-    worker.set_library_reader(Some(Arc::clone(&reader) as Arc<dyn LibraryReader>));
-    let first = page(
-        "first",
-        &diagram("Start"),
-        vec![mermaid.clone()],
-        "first-artifact",
-    );
-    let second = page(
-        "second",
-        &diagram("Again"),
-        vec![mermaid],
-        "second-artifact",
-    );
+    let worker = worker(Arc::clone(&reader), PageEngineConfig::default());
+    let html = format!("<script src=\"{path}\"></script><p>x</p>");
+    let first = page("first", &html, vec![shared.clone()], "first-artifact");
+    let second = page("second", &html, vec![shared], "second-artifact");
     assert!(
         first.html.as_deref().unwrap().len() < 4096,
-        "the page carries a reference, not the 3 MB library"
+        "the page carries a reference, not the library"
     );
     let cancellation = PageCancellation::default();
-    let reads_before = reader.reads.load(Ordering::SeqCst);
     for page in [&first, &second] {
         worker
             .layout(page, 80, false, false, &cancellation)
             .expect("layout");
         let document = worker.document(page).expect("document");
-        for frame in 1..=10 {
-            document.tick(Duration::from_millis(frame * 16)).unwrap();
-        }
-        assert_eq!(
-            document
-                .evaluate("String(window.rendered || window.failure)")
-                .unwrap(),
-            "true",
-            "{:?}",
-            document.take_console()
-        );
-        assert!(
-            document
-                .evaluate(
-                    "String(Array.from(document.querySelectorAll('#out *')).filter((e) => \
-                     e.tagName.toLowerCase() === 'foreignobject').length)",
-                )
-                .unwrap()
-                .parse::<u32>()
-                .unwrap()
-                >= 3,
-            "node labels are HTML in foreignObject"
-        );
-        let rendering = worker
-            .layout(page, 80, false, true, &cancellation)
-            .expect("layout with graphics");
-        let island = rendering
-            .snapshot
-            .islands
-            .iter()
-            .find(|island| island.kind == bmux_html::models::IslandKind::Svg)
-            .expect("the diagram is an SVG island");
-        if labels {
-            let raster = rendering.rasters.get(&island.id).expect("rasterized");
-            let dark = raster
-                .rgba
-                .chunks(4)
-                .filter(|pixel| pixel[3] > 200 && pixel[0] < 90 && pixel[1] < 90 && pixel[2] < 90)
-                .count();
-            assert!(
-                dark > 50,
-                "labels are drawn as SVG text: {dark} dark pixels"
-            );
-        }
+        assert_eq!(document.evaluate("String(window.shared)").unwrap(), "1");
     }
-    let reads = reader.reads.load(Ordering::SeqCst) - reads_before;
+    let reads = reader.reads.load(Ordering::SeqCst);
     assert!(
         reads <= bytes.len().div_ceil(LIBRARY_READ_CHUNK as usize),
         "the library is read at most once for both pages, in bounded ranges: {reads} reads"
     );
-}
-
-#[test]
-fn pages_share_one_verified_copy_of_mermaid() {
-    mermaid_scenario(bmux_html::HtmlEngine::simulator(), false);
-}
-
-#[cfg(feature = "html-pages")]
-#[test]
-fn mermaid_draws_its_labels_in_the_builtin_engine() {
-    mermaid_scenario(bmux_html::HtmlEngine::blitz(), true);
 }
 
 #[test]

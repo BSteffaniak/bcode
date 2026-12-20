@@ -45,9 +45,9 @@ pushed yet). `cargo update` may also re-resolve unrelated lock entries; review t
 The override is in the tracked manifest rather than in an untracked Cargo config file on purpose.
 A config `[patch]` does take precedence over manifest patches, but Cargo discovers configuration
 from the working directory of every invocation, including nested builds below `target/`.
-`bmux_mermaid_render`'s build script runs a `--locked` guest workspace build from its `OUT_DIR`;
-it would inherit the config patches as unused patches, require a lockfile update, and fail.
-Manifest patches apply only to the Bcode workspace.
+A dependency whose build script runs a nested `--locked` Cargo build from its `OUT_DIR` (as the
+removed `bmux_mermaid_render` did) would inherit the config patches as unused patches, require a
+lockfile update, and fail. Manifest patches apply only to the Bcode workspace.
 
 `scripts/test-bmux-dev.sh` exercises the script in scratch repositories with a stub `cargo`. Run it
 after changing `bmux-dev.sh`.

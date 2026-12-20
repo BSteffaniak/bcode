@@ -8,7 +8,6 @@
 //! This crate is renderer-neutral. Terminal rendering lives at the TUI boundary
 //! (`bmux_html_view`), browser serving in the page plugin.
 
-pub mod builtin;
 pub mod components;
 pub mod diagrams;
 pub mod fence;

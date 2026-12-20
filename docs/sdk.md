@@ -347,7 +347,7 @@ The default feature set is deliberately empty.
 | `evaluation` | Provider-independent result scoring |
 | `openai-compatible-provider` | Typed OpenAI-compatible request extensions |
 | `app` | The Bcode CLI/TUI binary path |
-| `distribution` | Full product packaging: app, bundled plugins/OCR, Mermaid, config, and web renderer |
+| `distribution` | Full product packaging: app, bundled plugins/OCR, HTML pages, config, and web renderer |
 
 Individual `static-bundled-*-plugin` features support custom embedded or product distributions without requiring the complete `distribution` composition.
 

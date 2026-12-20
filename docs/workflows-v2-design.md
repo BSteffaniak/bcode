@@ -273,8 +273,8 @@ Missing for bcode (new, additive BMUX work):
 5. **Small lifts from bdagster** (~200 lines): a selection lineage helper and anchor/restore across
    relayout. These would let bdagster drop its own copies.
 
-`bmux_mermaid_render` is a sandboxed SVG renderer, not a second layout engine, so nothing needs to be
-consolidated.
+`bmux_mermaid` has its own layered (Sugiyama) layout for Mermaid diagrams; its README tracks
+unifying it with `bmux_arrange`, which is BMUX's concern rather than Bcode's.
 
 ### 1.10 Hosting pattern: what to copy
 

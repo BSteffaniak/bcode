@@ -405,7 +405,7 @@ resident window drop theirs, so neither streaming revision count nor resize hist
 state.
 
 Images and Mermaid diagrams reserve fixed placeholder rows (L8). Host-side workers (the bounded
-image loader and the WASM-isolated Mermaid renderer) render the slots of visible units, then up to
+image loader and native `bmux_mermaid` drawing) render the slots of visible units, then up to
 two resident units on each side, outside drawing, with one active and one replaceable pending
 request per kind. A result is installed only when its unit is still resident at the same layout
 revision and the slot has the same contribution id and source key; installation is a revision of

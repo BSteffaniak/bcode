@@ -133,7 +133,7 @@ Math rendering is deterministic and bounded. It does not execute TeX, shell comm
 
 ## Mermaid policy
 
-Mermaid uses Bcode-owned request/result/error types and a private pure-Rust backend. Source, output, dimensions, directives, timeout, and cancellation are validated. Directives are rejected. Backend failures become visible typed diagnostics, and source remains available as the fallback. Successful terminal-image presentation must pass through BMUX image contributions.
+Mermaid is drawn by the pure-Rust `bmux_mermaid` (through `bcode_page_engine::diagrams`). Source size, element count, output dimensions and cancellation are bounded. Configuration directives only affect theme and layout; script- or CSS-injecting options are ignored and nothing executes. Backend failures become visible typed diagnostics, and source remains available as the fallback. Successful terminal-image presentation must pass through BMUX image contributions.
 
 ## Cache and resource policy
 

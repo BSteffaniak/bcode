@@ -26,7 +26,7 @@
         };
         # One toolchain supplies rustc, cargo, rustfmt, and clippy so the native
         # formatter crates and development tools stay compatible. The wasm32
-        # standard library is required by BMUX's embedded Mermaid guest build.
+        # standard library builds the browser-local TUI (`bcode_tui_web`).
         rustToolchain =
           let
             toolchain = pkgs.rust-bin.stable.latest.default.override {

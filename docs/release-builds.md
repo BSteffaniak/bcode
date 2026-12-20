@@ -125,8 +125,8 @@ cargo xtask verify-release --target x86_64-pc-windows-msvc --version v0.1.0
 Extract the ZIP as a directory and preserve its relative layout: `bcode.exe`
 remains at the root, and dynamic OCR builds keep their versioned DLLs and language data
 under `bcode-runtimes\\tesseract`. Run `bcode.exe --version` from the extracted directory as a basic
-installation check. Mermaid WASM and AOT artifacts are embedded at compile time;
-no external renderer worker is shipped. Release verification additionally exercises bundled OCR,
+installation check. Mermaid is drawn by pure-Rust code linked into the binary
+(`bmux_mermaid`); no renderer worker or bundle is shipped. Release verification additionally exercises bundled OCR,
 and named-pipe daemon lifecycle. Verification is successful only when those extracted-product checks
 pass on a native Windows host; creating a ZIP from another host is not evidence that the Windows
 distribution is supported.
