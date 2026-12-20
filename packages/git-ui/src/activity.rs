@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bcode_git::models::{HeadState, Progress};
 use bmux_tui::prelude::Span;
@@ -100,13 +100,15 @@ pub enum Mark<'a> {
     Done(&'a str, bool),
 }
 
-/// Time as activity sees it: when work started, how long it ran, when result marks expire.
+/// Time as activity sees it: when work started, how long it ran, when result marks expire,
+/// and when automatic fetches fall due.
 ///
 /// The system clock by default. A manual clock stands still until advanced, so a caller that
 /// runs work synchronously (tests, headless automation) decides how long that work took,
-/// instead of the machine's load deciding whether a spinner or a result mark shows.
+/// instead of the machine's load deciding whether a spinner or a result mark shows, or
+/// whether an automatic fetch is due yet.
 #[derive(Debug, Clone, Default)]
-pub struct ActivityClock(Option<Arc<Mutex<Instant>>>);
+pub struct ActivityClock(Option<Arc<Mutex<(Instant, SystemTime)>>>);
 
 impl ActivityClock {
     /// The system's monotonic clock.
@@ -118,7 +120,10 @@ impl ActivityClock {
     /// A clock standing at the current instant until [`Self::advance`] moves it.
     #[must_use]
     pub fn manual() -> Self {
-        Self(Some(Arc::new(Mutex::new(Instant::now()))))
+        Self(Some(Arc::new(Mutex::new((
+            Instant::now(),
+            SystemTime::now(),
+        )))))
     }
 
     /// Move a manual clock forward by `by`; the system clock moves by itself.
@@ -127,7 +132,8 @@ impl ActivityClock {
             let mut now = now
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *now += by;
+            now.0 += by;
+            now.1 += by;
         }
     }
 
@@ -135,8 +141,20 @@ impl ActivityClock {
     #[must_use]
     pub fn now(&self) -> Instant {
         self.0.as_ref().map_or_else(Instant::now, |now| {
-            *now.lock()
+            now.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0
+        })
+    }
+
+    /// The current wall-clock time, for comparing with file modification times. A manual
+    /// clock's moves with its instant.
+    #[must_use]
+    pub fn system_now(&self) -> SystemTime {
+        self.0.as_ref().map_or_else(SystemTime::now, |now| {
+            now.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .1
         })
     }
 }

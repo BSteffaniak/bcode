@@ -2781,6 +2781,24 @@ fn quick_local_work_never_flashes_a_spinner() {
     harness.drain();
 }
 
+/// A manual clock scheduling `harness`'s automatic fetches: only the test moves it, so how
+/// long git takes on a loaded machine never makes a fetch due early or late.
+fn fetch_clock(harness: &mut Harness) -> bcode_git_ui::ActivityClock {
+    let clock = bcode_git_ui::ActivityClock::manual();
+    harness.app.set_fetch_clock(clock.clone());
+    clock
+}
+
+/// Date the repository's last fetch (`FETCH_HEAD`) at `clock`'s present.
+fn just_fetched(harness: &Harness, clock: &bcode_git_ui::ActivityClock) {
+    std::fs::File::options()
+        .write(true)
+        .open(harness.path().join(".git/FETCH_HEAD"))
+        .unwrap()
+        .set_modified(clock.system_now())
+        .unwrap();
+}
+
 #[test]
 fn automatic_fetches_show_only_in_the_status_bar() {
     let remote = tempfile::tempdir().unwrap();
@@ -2791,8 +2809,9 @@ fn automatic_fetches_show_only_in_the_status_bar() {
              [plugins.config.\"bcode.git\".ui.activity]\nanimate = false\n",
         ),
     );
+    let clock = fetch_clock(&mut harness);
     harness.keys(&["3"]);
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    clock.advance(std::time::Duration::from_millis(1100));
     harness
         .app
         .update(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick))
@@ -2816,6 +2835,7 @@ fn automatic_fetches_count_fetches_made_elsewhere() {
              [plugins.config.\"bcode.git\".ui.activity]\nanimate = false\n",
         ),
     );
+    let clock = fetch_clock(&mut harness);
     let tick = |harness: &mut Harness| {
         harness
             .app
@@ -2824,12 +2844,13 @@ fn automatic_fetches_count_fetches_made_elsewhere() {
         status_bar(&harness.screen(160, 40)).contains("… Fetching")
     };
     // Another client (or a terminal) fetched just now: this one's fetch waits its turn.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    clock.advance(std::time::Duration::from_millis(1100));
     git(harness.path(), &["fetch", "--quiet"]);
+    just_fetched(&harness, &clock);
     assert!(!tick(&mut harness));
     harness.drain();
     // A full interval after that fetch, this client fetches.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    clock.advance(std::time::Duration::from_millis(1100));
     assert!(tick(&mut harness));
     harness.drain();
 }
@@ -2852,11 +2873,12 @@ fn failing_automatic_fetches_stay_passive_back_off_and_open_command_log_on_click
              [plugins.config.\"bcode.git\".ui.layout.command_log]\nshow = false\n",
         ),
     );
+    let clock = fetch_clock(&mut harness);
     // Focus Status overview so we can observe the passive overview line too.
     harness.keys(&["1"]);
 
     // First failing automatic fetch: completely passive (no modal popup, no error toast).
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    clock.advance(std::time::Duration::from_millis(1100));
     harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
     let screen = harness.screen(160, 40);
     assert!(
@@ -2869,7 +2891,7 @@ fn failing_automatic_fetches_stay_passive_back_off_and_open_command_log_on_click
     assert!(screen.contains("failed:"), "{screen}");
 
     // Backoff: after one base interval (1s), it waits for the doubled interval (2s).
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    clock.advance(std::time::Duration::from_millis(1100));
     harness
         .app
         .update(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick))
@@ -2879,7 +2901,7 @@ fn failing_automatic_fetches_stay_passive_back_off_and_open_command_log_on_click
     harness.drain();
 
     // After the doubled interval elapses, a second failure updates the count — still no popup.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    clock.advance(std::time::Duration::from_millis(1100));
     harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
     let screen = harness.screen(160, 40);
     assert!(
@@ -2936,7 +2958,8 @@ fn external_fetch_clears_automatic_fetch_failure() {
              [plugins.config.\"bcode.git\".ui.activity]\nanimate = false\n",
         ),
     );
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let clock = fetch_clock(&mut harness);
+    clock.advance(std::time::Duration::from_millis(1100));
     harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
     let screen = harness.screen(160, 40);
     assert!(
@@ -2986,9 +3009,10 @@ fn failing_automatic_fetch_preserves_user_queued_operations() {
              [plugins.config.\"bcode.git\".ui.activity]\nanimate = false\n",
         ),
     );
+    let clock = fetch_clock(&mut harness);
     harness.keys(&["2"]);
     // Start an automatic fetch (held before finishing), then queue a user stage behind it.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    clock.advance(std::time::Duration::from_millis(1100));
     harness
         .app
         .update(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick))

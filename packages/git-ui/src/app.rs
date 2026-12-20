@@ -447,6 +447,8 @@ pub struct App {
     pub(crate) diff_base: Option<String>,
     pub(crate) last_poll: Instant,
     pub(crate) last_fetch: Instant,
+    /// Clock automatic fetches are scheduled by (see [`Self::set_fetch_clock`]).
+    fetch_clock: crate::ActivityClock,
     /// Latest automatic-fetch failure, shown passively in the status bar and overview.
     pub(crate) auto_fetch_failure: Option<AutoFetchFailure>,
     pub(crate) watching: bool,
@@ -593,6 +595,7 @@ impl App {
             diff_base: None,
             last_poll: Instant::now(),
             last_fetch: Instant::now(),
+            fetch_clock: crate::ActivityClock::system(),
             auto_fetch_failure: None,
             watching: false,
             watch_health: bcode_git_live::source::WatchHealth::Native,
@@ -954,6 +957,13 @@ impl App {
     /// With a manual clock, work run inline takes no time until the caller advances it.
     pub fn set_activity_clock(&mut self, clock: crate::ActivityClock) {
         self.activity.set_clock(clock);
+    }
+
+    /// Schedule automatic fetches by `clock`, counting the interval from its current time.
+    /// With a manual clock, no fetch falls due until the caller advances it.
+    pub fn set_fetch_clock(&mut self, clock: crate::ActivityClock) {
+        self.last_fetch = clock.now();
+        self.fetch_clock = clock;
     }
 
     /// Apply queued inline results until none remain.
@@ -2559,8 +2569,8 @@ impl App {
             let current = self.fetch_head_modified();
             if current.is_some() && current != failure.fetch_head_modified {
                 self.clear_auto_fetch_failure();
-                if let Some(ago) = current.and_then(|modified| modified.elapsed().ok()) {
-                    self.last_fetch = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+                if let Some(ago) = self.fetched_ago() {
+                    self.last_fetch = self.fetched_at(ago);
                 }
                 let refresh_status = (self.main_requested == Some(MainRequest::Status))
                     .then(|| self.sync_main(true))
@@ -2575,16 +2585,14 @@ impl App {
             && !self.snapshot.remotes.is_empty()
         {
             let base = Duration::from_secs(fetch);
-            if self.last_fetch.elapsed() >= self.auto_fetch_interval(base) {
+            let now = self.fetch_clock.now();
+            if now.saturating_duration_since(self.last_fetch) >= self.auto_fetch_interval(base) {
                 // Any fetch of the repository counts (another client's, a terminal's), so its
                 // clients together fetch once per interval.
                 match self.fetched_ago() {
-                    Some(ago) if ago < base => {
-                        self.last_fetch =
-                            Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
-                    }
+                    Some(ago) if ago < base => self.last_fetch = self.fetched_at(ago),
                     _ => {
-                        self.last_fetch = Instant::now();
+                        self.last_fetch = now;
                         update = update.merge(self.queue_ops(
                             vec![Op::Fetch(None)],
                             false,
@@ -2653,7 +2661,16 @@ impl App {
 
     /// How long ago the repository was last fetched (by anything), from `FETCH_HEAD`.
     fn fetched_ago(&self) -> Option<Duration> {
-        self.fetch_head_modified()?.elapsed().ok()
+        self.fetch_clock
+            .system_now()
+            .duration_since(self.fetch_head_modified()?)
+            .ok()
+    }
+
+    /// The instant on the fetch clock `ago` before now.
+    fn fetched_at(&self, ago: Duration) -> Instant {
+        let now = self.fetch_clock.now();
+        now.checked_sub(ago).unwrap_or(now)
     }
 
     /// Whether line counts are needed beyond showing them on files.
@@ -2928,7 +2945,7 @@ impl App {
         self.activity.finish(result.result.is_ok());
         let automatic = result.origin == OpOrigin::Automatic;
         if result.fetch {
-            self.last_fetch = Instant::now();
+            self.last_fetch = self.fetch_clock.now();
         }
         // Fetches, pulls and pushes may have changed pull requests.
         let pulls = (result.network && result.result.is_ok())
