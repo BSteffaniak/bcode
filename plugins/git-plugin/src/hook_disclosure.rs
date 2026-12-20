@@ -45,6 +45,7 @@ pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
                     directory,
                     &BTreeMap::new(),
                     std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                    Some(PROBE_BUDGET),
                 )
             })
             .into_iter()
@@ -54,13 +55,15 @@ pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
 
 /// The hook disclosure for the repository containing `working_directory`, or `None` when it is
 /// not in a repository or no hook is active. `git_env` is added to every Git probe's
-/// environment; `home` shortens displayed paths beneath it to `~`.
+/// environment; `home` shortens displayed paths beneath it to `~`. All probes together may
+/// take `budget` (without limit when `None`); a probe still running then counts as failed.
 pub fn hook_section(
     working_directory: &Path,
     git_env: &BTreeMap<String, String>,
     home: Option<&Path>,
+    budget: Option<Duration>,
 ) -> Option<PromptSection> {
-    let deadline = Instant::now() + PROBE_BUDGET;
+    let deadline = budget.map(|budget| Instant::now() + budget);
     let probe = |args: &[&str]| run_git(working_directory, args, git_env, deadline);
     let hooks_dir = probe(&["rev-parse", "--path-format=absolute", "--git-path", "hooks"])
         .or_else(|| probe(&["rev-parse", "--git-path", "hooks"]))?;
@@ -171,12 +174,13 @@ fn bounded(text: &str) -> String {
     format!("{}…", &clean[..end])
 }
 
-/// Run one read-only Git probe, returning trimmed stdout on success before `deadline`.
+/// Run one read-only Git probe, returning trimmed stdout on success before `deadline` (if
+/// any).
 fn run_git(
     working_directory: &Path,
     args: &[&str],
     git_env: &BTreeMap<String, String>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Option<String> {
     let mut child = Command::new("git")
         .arg("-C")
@@ -206,7 +210,9 @@ fn run_git(
                 let text = text.trim();
                 return (!text.is_empty()).then(|| text.to_owned());
             }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) if deadline.is_none_or(|deadline| Instant::now() < deadline) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -275,8 +281,10 @@ mod tests {
             assert!(status.success(), "git {args:?}");
         }
 
+        /// The section, without the probe budget: how long git takes on a loaded machine
+        /// must not decide what a test sees.
         fn section(&self) -> Option<PromptSection> {
-            hook_section(&self.repo, &self.env(), Some(&self.home))
+            hook_section(&self.repo, &self.env(), Some(&self.home), None)
         }
     }
 
@@ -383,7 +391,7 @@ mod tests {
             "GIT_CEILING_DIRECTORIES".to_owned(),
             outside.path().parent().unwrap().display().to_string(),
         );
-        assert_eq!(hook_section(outside.path(), &env, None), None);
+        assert_eq!(hook_section(outside.path(), &env, None, None), None);
     }
 
     #[test]
