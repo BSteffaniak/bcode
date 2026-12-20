@@ -33,16 +33,19 @@ impl bmux_plugin_sdk::HostServiceDispatch for Dispatch {
 fn invocation_settings(
     request: &bmux_plugin_sdk::HostServiceRequest<'_>,
 ) -> bmux_plugin_sdk::Result<Vec<u8>> {
-    if request.capability == "bcode.product"
-        && request.kind == bmux_plugin_sdk::ServiceKind::Query
-        && request.interface == bcode_plugin_sdk::definition::PRODUCT_HOST_INTERFACE
-        && request.operation == "invocation_context"
-        && request.payload.is_empty()
+    use bcode_plugin_sdk::definition::invocation_host;
+    if request.capability == invocation_host::CAPABILITY
+        && request.kind == bmux_plugin_sdk::ServiceKind::Command
+        && request.interface == invocation_host::contract::INTERFACE_ID_STR
+        && request.operation == invocation_host::contract::OP_INVOCATION_CONTEXT.as_str()
+        && invocation_host::is_context_request(request.payload)
     {
-        return serde_json::to_vec(&bcode_plugin_sdk::definition::ProductInvocationSettings {
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        })
+        return invocation_host::settings_response(
+            &bcode_plugin_sdk::definition::ProductInvocationSettings {
+                config: bcode_plugin_sdk::PluginConfigContext::default(),
+                transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+            },
+        )
         .map_err(|error| bmux_plugin_sdk::PluginError::ServiceProtocol {
             details: error.to_string(),
         });

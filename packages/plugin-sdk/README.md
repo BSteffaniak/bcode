@@ -62,7 +62,8 @@ is live and belongs to this instance, then return `ProductInvocationContext` wit
 host-resolved config, progress limits and a retained product `ServiceBridge`.
 `SharedInvocationHost` is the default resolver: it requires the explicit live
 `PluginCallContext.host_services` supplied by shared runtime wiring. It queries
-`bcode.invocation-host/v1` operation `invocation_context` (Query, empty payload) for
+`invocation-host/v1` (`definition::invocation_host`, declared in
+`bpdl/invocation-host.bpdl`) operation `invocation-context` for
 `ProductInvocationSettings { config, transient_progress_limits }`. Missing ports
 fail closed. Custom `_with_host` resolvers remain available for product hosts.
 Native typed calls already carry host-bound `NativeServiceContext`.
@@ -77,11 +78,11 @@ operation authorization and end-to-end cancellation of in-progress work.
 
 `SharedProductHostBridge(PluginHostServices)` concretely routes these operations
 through M6's shared host invocation port using capability `bcode.product`, interface
-`bcode.invocation-host/v1`, kind `Command`, and operation `exchange`, `receive_input`,
-`invoke_service`, or `write_artifact`. The payload/response are the existing
-`ServiceBridgeRequest`/`ServiceBridgeResponse`. Host wiring must supply this dispatch
-contract and bind it to the actual invocation; no new broad transport schema is
-introduced. Runtime admission is enforced by the retained shared port.
+`invocation-host/v1`, kind `Command`, and operation `exchange`, `receive-input`,
+`invoke-service`, or `write-artifact`. Each call carries the operation's checked request
+frame and is answered with its response frame; the existing
+`ServiceBridgeRequest`/`ServiceBridgeResponse` values cross inside them as JSON. Host
+wiring must supply this dispatch contract and bind it to the actual invocation. Runtime admission is enforced by the retained shared port.
 
 `ServiceCancellation::from_shared` retains live cancellation. Blocking compatibility
 waiters poll shared cancellation at bounded intervals because the shared SDK's

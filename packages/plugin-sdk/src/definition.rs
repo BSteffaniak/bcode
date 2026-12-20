@@ -9,6 +9,7 @@ pub mod composer;
 pub mod extensions;
 pub mod host_session;
 pub mod host_session_models;
+pub mod invocation_host;
 mod manifest;
 pub mod resources;
 pub use activation_resources::{ActivationResource, ActivationResources};
@@ -118,9 +119,6 @@ pub trait ProductInvocationHost: Send + Sync {
     fn resolve(&self, call: &PluginCallContext) -> Result<ProductInvocationContext, PluginError>;
 }
 
-/// Product host operation contract transported over BMUX's invocation-bound port.
-pub const PRODUCT_HOST_INTERFACE: &str = "bcode.invocation-host/v1";
-
 /// Outcome of one dispatched product host bridge operation.
 ///
 /// A bridge that fails after dispatch reports a product result, carried in the
@@ -212,13 +210,15 @@ impl ProductInvocationHost for SharedInvocationHost {
             .host_services
             .clone()
             .ok_or_else(|| PluginError::failed("Bcode invocation host is not bound"))?;
+        let request = invocation_host::context_request()
+            .map_err(|_| PluginError::failed("Bcode invocation context unavailable"))?;
         let bytes = services
             .invoke(bmux_plugin_sdk::HostServiceRequest::new(
-                "bcode.product",
-                bmux_plugin_sdk::ServiceKind::Query,
-                PRODUCT_HOST_INTERFACE,
-                "invocation_context",
-                &[],
+                invocation_host::CAPABILITY,
+                bmux_plugin_sdk::ServiceKind::Command,
+                invocation_host::contract::INTERFACE_ID_STR,
+                invocation_host::contract::OP_INVOCATION_CONTEXT.as_str(),
+                &request,
             ))
             .map_err(|_| PluginError::failed("Bcode invocation context unavailable"))?;
         if bytes.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
@@ -226,7 +226,7 @@ impl ProductInvocationHost for SharedInvocationHost {
                 "Bcode invocation context exceeds bound",
             ));
         }
-        let settings: ProductInvocationSettings = serde_json::from_slice(&bytes)
+        let settings = invocation_host::decode_settings(&bytes)
             .map_err(|_| PluginError::failed("invalid Bcode invocation context"))?;
         Ok(ProductInvocationContext {
             config: settings.config,
@@ -244,21 +244,14 @@ impl crate::ProductHostBridge for SharedProductHostBridge {
         &self,
         request: &crate::ServiceBridgeRequest,
     ) -> Result<crate::ServiceBridgeResponse, crate::ServiceBridgeError> {
-        let payload = serde_json::to_vec(request)
-            .map_err(|error| crate::ServiceBridgeError::Encode(error.to_string()))?;
-        let operation = match request {
-            crate::ServiceBridgeRequest::Exchange(_) => "exchange",
-            crate::ServiceBridgeRequest::ReceiveInput { .. } => "receive_input",
-            crate::ServiceBridgeRequest::InvokeService(_) => "invoke_service",
-            crate::ServiceBridgeRequest::WriteArtifact(_) => "write_artifact",
-        };
+        let (operation, payload) = invocation_host::bridge_call(request)?;
         let response = self
             .0
             .invoke(bmux_plugin_sdk::HostServiceRequest::new(
-                "bcode.product",
+                invocation_host::CAPABILITY,
                 bmux_plugin_sdk::ServiceKind::Command,
-                PRODUCT_HOST_INTERFACE,
-                operation,
+                invocation_host::contract::INTERFACE_ID_STR,
+                &operation,
                 &payload,
             ))
             .map_err(|error| match error {
@@ -268,7 +261,7 @@ impl crate::ProductHostBridge for SharedProductHostBridge {
                 }
                 _ => crate::ServiceBridgeError::Unavailable,
             })?;
-        serde_json::from_slice::<ProductHostOutcome>(&response)
+        invocation_host::decode_outcome(&response)
             .map_err(|_| {
                 crate::ServiceBridgeError::Decode("invalid product host response".to_owned())
             })?

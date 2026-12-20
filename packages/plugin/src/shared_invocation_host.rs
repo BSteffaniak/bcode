@@ -1,5 +1,5 @@
 //! Retained exact-invocation product authority; no ambient or polling-thread binding.
-use bcode_plugin_sdk::definition::ProductInvocationSettings;
+use bcode_plugin_sdk::definition::{ProductInvocationSettings, invocation_host};
 /// Exact selected owner identity; IDs validate binding, never confer authority.
 #[derive(Clone)]
 pub struct Binding {
@@ -42,9 +42,9 @@ fn dispatch_bound(
             .activation_id()
             .map_err(|_| protocol("invocation activation unavailable"))?
             != binding.activation
-        || request.capability != "bcode.product"
+        || request.capability != invocation_host::CAPABILITY
         || request.payload.len() > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_REQUEST_BYTES
-        || request.interface != bcode_plugin_sdk::definition::PRODUCT_HOST_INTERFACE
+        || request.interface != invocation_host::contract::INTERFACE_ID_STR
     {
         return Err(protocol("invocation host authority mismatch"));
     }
@@ -54,34 +54,21 @@ fn dispatch_bound(
     if binding.context.cancellation.is_cancelled() {
         return Err(bmux_plugin_sdk::PluginError::InvocationCancelled);
     }
-    if request.operation == "invocation_context" {
-        if request.kind != bmux_plugin_sdk::ServiceKind::Query {
-            return Err(protocol("invocation context requires query semantics"));
-        }
-        if !request.payload.is_empty() {
+    if request.kind != bmux_plugin_sdk::ServiceKind::Command {
+        return Err(protocol("invocation host requires command semantics"));
+    }
+    if request.operation == invocation_host::contract::OP_INVOCATION_CONTEXT.as_str() {
+        if !invocation_host::is_context_request(request.payload) {
             return Err(protocol("unexpected invocation context payload"));
         }
-        return serde_json::to_vec(&ProductInvocationSettings {
+        return invocation_host::settings_response(&ProductInvocationSettings {
             config: binding.context.config.clone(),
             transient_progress_limits: binding.context.transient_progress_limits,
         })
         .map_err(|_| protocol("invocation context encoding failed"));
     }
-    if request.kind != bmux_plugin_sdk::ServiceKind::Command {
-        return Err(protocol("product bridge requires command semantics"));
-    }
-    let product_request: bcode_plugin_sdk::ServiceBridgeRequest =
-        serde_json::from_slice(request.payload)
-            .map_err(|_| protocol("invalid invocation host operation"))?;
-    let expected = match &product_request {
-        bcode_plugin_sdk::ServiceBridgeRequest::Exchange(_) => "exchange",
-        bcode_plugin_sdk::ServiceBridgeRequest::ReceiveInput { .. } => "receive_input",
-        bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(_) => "invoke_service",
-        bcode_plugin_sdk::ServiceBridgeRequest::WriteArtifact(_) => "write_artifact",
-    };
-    if request.operation != expected {
-        return Err(protocol("host operation family mismatch"));
-    }
+    let product_request = invocation_host::decode_bridge_call(request.operation, request.payload)
+        .ok_or_else(|| protocol("invalid invocation host operation"))?;
     let outcome = match binding.context.bridge.request(&product_request) {
         // Proven rejection before dispatch stays a typed port rejection, so the
         // author sees cancellation without the host call poisoning its port.
@@ -94,7 +81,8 @@ fn dispatch_bound(
         // author must observe; the port transport itself succeeded.
         result => bcode_plugin_sdk::definition::ProductHostOutcome::from_result(result),
     };
-    serde_json::to_vec(&outcome).map_err(|_| protocol("product host response encoding failed"))
+    invocation_host::outcome_response(&outcome)
+        .map_err(|_| protocol("product host response encoding failed"))
 }
 /// Explicit extension-call services bound to one real invocation scope.
 pub struct ExtensionDispatch {
@@ -193,13 +181,19 @@ mod tests {
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         }
     }
+    static CONTEXT_OPERATION: bmux_plugin_sdk::OperationId =
+        invocation_host::contract::OP_INVOCATION_CONTEXT;
+    static EXCHANGE_OPERATION: bmux_plugin_sdk::OperationId =
+        invocation_host::contract::OP_EXCHANGE;
+    static CONTEXT_REQUEST: std::sync::LazyLock<Vec<u8>> =
+        std::sync::LazyLock::new(|| invocation_host::context_request().expect("context frame"));
     fn request() -> bmux_plugin_sdk::HostServiceRequest<'static> {
         bmux_plugin_sdk::HostServiceRequest::new(
-            "bcode.product",
-            bmux_plugin_sdk::ServiceKind::Query,
-            bcode_plugin_sdk::definition::PRODUCT_HOST_INTERFACE,
-            "invocation_context",
-            &[],
+            invocation_host::CAPABILITY,
+            bmux_plugin_sdk::ServiceKind::Command,
+            invocation_host::contract::INTERFACE_ID_STR,
+            CONTEXT_OPERATION.as_str(),
+            &CONTEXT_REQUEST,
         )
     }
     fn dispatch(
@@ -468,16 +462,16 @@ mod tests {
         let first_dispatch = dispatch(&first, first_context);
         let second_dispatch = dispatch(&second, context("second"));
         let mut wrong_kind = request();
-        wrong_kind.kind = bmux_plugin_sdk::ServiceKind::Command;
+        wrong_kind.kind = bmux_plugin_sdk::ServiceKind::Query;
         assert!(
             first_dispatch.invoke(&first, wrong_kind).is_err(),
-            "configuration query cannot masquerade as a command"
+            "the invocation host takes command semantics only"
         );
         let mut bridge_query = request();
-        bridge_query.operation = "exchange";
+        bridge_query.operation = EXCHANGE_OPERATION.as_str();
         assert!(
             first_dispatch.invoke(&first, bridge_query).is_err(),
-            "bridge effects cannot masquerade as a query"
+            "a settings request cannot masquerade as a bridge effect"
         );
         std::thread::scope(|threads| {
             let response = threads
@@ -485,8 +479,7 @@ mod tests {
                 .join()
                 .expect("cross-thread callback")
                 .expect("authority");
-            let settings: ProductInvocationSettings =
-                serde_json::from_slice(&response).expect("settings");
+            let settings = invocation_host::decode_settings(&response).expect("settings");
             assert_eq!(settings.config.secrets["private"], "first");
             assert!(
                 first_dispatch.invoke(&second, request()).is_err(),
@@ -495,8 +488,7 @@ mod tests {
             let response = second_dispatch
                 .invoke(&second, request())
                 .expect("independent sibling");
-            let settings: ProductInvocationSettings =
-                serde_json::from_slice(&response).expect("settings");
+            let settings = invocation_host::decode_settings(&response).expect("settings");
             assert_eq!(settings.config.secrets["private"], "second");
         });
         cancellation.cancel();

@@ -7,6 +7,7 @@ fn main() {
         "interaction_resources.rs",
     );
     bcode_bpdl_build::generate("bpdl/cli-extension.bpdl", "cli_extension.rs");
+    bcode_bpdl_build::generate("bpdl/invocation-host.bpdl", "invocation_host.rs");
     bcode_bpdl_build::generate("bpdl/background-job.bpdl", "background_job.rs");
     bcode_bpdl_build::generate("bpdl/prompt-contribution.bpdl", "prompt_contribution.rs");
     bcode_bpdl_build::generate("bpdl/session-status.bpdl", "session_status.rs");

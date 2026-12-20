@@ -280,22 +280,32 @@ fn oversized_owned_response_does_not_reexecute_effects() {
 #[allow(clippy::result_large_err)] // Shared SDK host callback fixes its external error type.
 fn injected_shared_host_resolves_context_and_preserves_live_ports() {
     let services = bmux_plugin_sdk::definition::PluginHostServices::new(|request| {
-        assert_eq!(request.interface, PRODUCT_HOST_INTERFACE);
-        if request.operation == "invocation_context" {
-            assert_eq!(request.payload, &[] as &[u8]);
-            return Ok(serde_json::to_vec(&ProductInvocationSettings {
-                config: PluginConfigContext::default(),
-                transient_progress_limits: TransientProgressLimits::default(),
-            })
-            .unwrap());
+        assert_eq!(
+            request.interface,
+            invocation_host::contract::INTERFACE_ID_STR
+        );
+        if request.operation == invocation_host::contract::OP_INVOCATION_CONTEXT.as_str() {
+            assert!(invocation_host::is_context_request(request.payload));
+            return Ok(
+                invocation_host::settings_response(&ProductInvocationSettings {
+                    config: PluginConfigContext::default(),
+                    transient_progress_limits: TransientProgressLimits::default(),
+                })
+                .unwrap(),
+            );
         }
-        assert_eq!(request.operation, "receive_input");
-        Ok(serde_json::to_vec(&ProductHostOutcome::Responded {
-            response: crate::ServiceBridgeResponse::Input(
-                bcode_tool::ToolInvocationInputResolution::Closed,
-            ),
-        })
-        .unwrap())
+        assert_eq!(
+            request.operation,
+            invocation_host::contract::OP_RECEIVE_INPUT.as_str()
+        );
+        Ok(
+            invocation_host::outcome_response(&ProductHostOutcome::Responded {
+                response: crate::ServiceBridgeResponse::Input(
+                    bcode_tool::ToolInvocationInputResolution::Closed,
+                ),
+            })
+            .unwrap(),
+        )
     });
     let call = PluginCallContext {
         invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
@@ -611,23 +621,26 @@ fn contribution_collectors_accept_empty_snapshot() {
 #[allow(clippy::result_large_err)] // Shared SDK host callback fixes its external error type.
 fn dispatched_bridge_failure_reaches_the_author_as_a_bridge_error() {
     let services = bmux_plugin_sdk::definition::PluginHostServices::new(|request| {
-        if request.operation == "invocation_context" {
-            return Ok(serde_json::to_vec(&ProductInvocationSettings {
-                config: PluginConfigContext::default(),
-                transient_progress_limits: TransientProgressLimits::default(),
-            })
-            .unwrap());
+        let operation = request.operation;
+        if operation == invocation_host::contract::OP_INVOCATION_CONTEXT.as_str() {
+            return Ok(
+                invocation_host::settings_response(&ProductInvocationSettings {
+                    config: PluginConfigContext::default(),
+                    transient_progress_limits: TransientProgressLimits::default(),
+                })
+                .unwrap(),
+            );
         }
-        let outcome = match request.operation {
-            "exchange" => ProductHostOutcome::from_result(Err(crate::ServiceBridgeError::Host {
+        let outcome = if operation == invocation_host::contract::OP_EXCHANGE.as_str() {
+            ProductHostOutcome::from_result(Err(crate::ServiceBridgeError::Host {
                 status: crate::SERVICE_BRIDGE_STATUS_FAILED,
-            })),
-            "invoke_service" => {
-                ProductHostOutcome::from_result(Err(crate::ServiceBridgeError::Cancelled))
-            }
-            _ => return Err(bmux_plugin_sdk::PluginError::InvocationCancelled),
+            }))
+        } else if operation == invocation_host::contract::OP_INVOKE_SERVICE.as_str() {
+            ProductHostOutcome::from_result(Err(crate::ServiceBridgeError::Cancelled))
+        } else {
+            return Err(bmux_plugin_sdk::PluginError::InvocationCancelled);
         };
-        Ok(serde_json::to_vec(&outcome).unwrap())
+        Ok(invocation_host::outcome_response(&outcome).unwrap())
     });
     let bridge = SharedProductHostBridge(services);
     let exchange = crate::ServiceBridgeRequest::Exchange(bcode_tool::ToolExchangeRequest {

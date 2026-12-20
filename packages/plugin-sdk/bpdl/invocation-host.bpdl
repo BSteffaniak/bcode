@@ -1,0 +1,64 @@
+/// The product host operations an admitted plugin invocation reaches through BMUX's
+/// invocation-bound host port: its resolved settings, and the bridge's exchange, input,
+/// nested service and artifact operations. The host verifies the live invocation for
+/// every call; payloads never select their own authority. The bridge requests and
+/// resolutions are the tool models' JSON.
+plugin bcode.invocation_host version 1;
+
+capability PRODUCT = bcode.product;
+
+/// Invocation settings and bridge operations. Every operation is a command.
+@capability(PRODUCT)
+@interface-version(1)
+interface invocation-host {
+    /// Host-resolved settings of the admitted invocation; secret-bearing, never
+    /// discovery or diagnostics.
+    record invocation-settings {
+        /// Configuration and credentials for the plugin (a `PluginConfigContext`).
+        config: json,
+        /// Host-enforced progress limits (a `TransientProgressLimits`).
+        transient_progress_limits: json,
+    }
+
+    /// The outcome of one dispatched bridge operation. A bridge that fails after
+    /// dispatch is a product outcome the author observes, not a port failure.
+    @tag("outcome")
+    variant host-outcome {
+        /// The bridge resolved the request (a `ServiceBridgeResponse`).
+        responded {
+            /// The resolution.
+            response: json,
+        },
+        /// The bridge observed cancellation of the invocation.
+        cancelled,
+        /// The bridge failed with a status after dispatch.
+        failed {
+            /// Bridge status reported by the host.
+            status: i32,
+        },
+    }
+
+    /// Wait for the next unsolicited invocation input.
+    @strict
+    record receive-input-request {
+        /// The invocation.
+        invocation_id: string,
+        /// Longest wait, in milliseconds.
+        timeout_ms: u64?,
+    }
+
+    /// The admitted invocation's settings.
+    command invocation-context() -> invocation-settings;
+
+    /// Request a correlated external exchange (a `ToolExchangeRequest`).
+    command exchange(request: json) -> host-outcome;
+
+    /// Wait for the next unsolicited invocation input.
+    command receive-input(request: receive-input-request) -> host-outcome;
+
+    /// Invoke a nested host service (a `ToolInvocationServiceRequest`).
+    command invoke-service(request: json) -> host-outcome;
+
+    /// Write one bounded host artifact (a `ToolArtifactWriteRequest`).
+    command write-artifact(request: json) -> host-outcome;
+}
