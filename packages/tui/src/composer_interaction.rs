@@ -605,9 +605,7 @@ impl ComposerInteraction {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use bcode_plugin_sdk::composer::{
-        COMPOSER_INTERFACE_ID, ComposerCandidate, ComposerContribution,
-    };
+    use bcode_plugin_sdk::composer::{ComposerCandidate, ComposerContribution, contract};
 
     // Transaction fixture for legacy contributor-state tests; production acceptance
     // routes through the owner adapter and its explicit edit result.
@@ -699,7 +697,7 @@ pub mod tests {
                     contribution: ComposerContribution {
                         id: "topics".into(),
                         activation_kind: "example.topic".into(),
-                        service_interface_id: COMPOSER_INTERFACE_ID.into(),
+                        service_interface_id: contract::INTERFACE_ID_STR.into(),
                         priority: 0,
                     },
                 },
@@ -1123,7 +1121,7 @@ pub mod tests {
                         contribution: ComposerContribution {
                             id: "x".into(),
                             activation_kind: "x".into(),
-                            service_interface_id: COMPOSER_INTERFACE_ID.into(),
+                            service_interface_id: contract::INTERFACE_ID_STR.into(),
                             priority: 0
                         }
                     },

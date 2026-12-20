@@ -12721,7 +12721,7 @@ library = "libexample_plugin.dylib"
 
     #[test]
     fn composer_discovery_is_compatible_and_fails_closed() {
-        use bcode_plugin_models::composer::{COMPOSER_INTERFACE_ID, ComposerContribution};
+        use bcode_plugin_models::composer::{ComposerContribution, contract};
         let mut manifest = test_manifest("example.topics");
         let legacy_json = serde_json::to_value(&manifest).unwrap();
         let mut legacy_json = legacy_json;
@@ -12734,11 +12734,11 @@ library = "libexample_plugin.dylib"
             legacy.composer_contributions,
             [] as [bcode_plugin_sdk::composer::ComposerContribution; 0]
         );
-        manifest.services[0].interface_id = COMPOSER_INTERFACE_ID.into();
+        manifest.services[0].interface_id = contract::INTERFACE_ID_STR.into();
         manifest.composer_contributions.push(ComposerContribution {
             id: "topics".into(),
             activation_kind: "example.topic".into(),
-            service_interface_id: COMPOSER_INTERFACE_ID.into(),
+            service_interface_id: contract::INTERFACE_ID_STR.into(),
             priority: 3,
         });
         let owned = owned_composer_contributions(&manifest);
@@ -12763,7 +12763,7 @@ library = "libexample_plugin.dylib"
             owned_composer_contributions(&manifest),
             [] as [bcode_plugin_sdk::composer::PluginOwnedComposerContribution; 0]
         );
-        manifest.composer_contributions[0].service_interface_id = COMPOSER_INTERFACE_ID.into();
+        manifest.composer_contributions[0].service_interface_id = contract::INTERFACE_ID_STR.into();
         manifest.services.clear();
         assert_eq!(
             owned_composer_contributions(&manifest),

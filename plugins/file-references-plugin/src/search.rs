@@ -490,9 +490,11 @@ mod tests {
         let context = NativeServiceContext {
             plugin_id: "bcode.file-references".into(),
             request: ServiceRequest {
-                interface_id: "bcode.composer/v1".into(),
-                operation: "search".into(),
-                payload: serde_json::to_vec(&request).unwrap(),
+                interface_id: bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
+                operation: bcode_plugin_sdk::composer::contract::OP_SEARCH
+                    .as_str()
+                    .into(),
+                payload: bcode_plugin_sdk::composer::composer_search_payload(&request).unwrap(),
             },
             config: PluginConfigContext::default(),
             events: ServiceEventEmitter::default(),

@@ -558,11 +558,11 @@ fn admitted_command(
         }
         Ok(Some(command))
     } else {
-        if operation != bcode_plugin_sdk::composer::OP_COMPOSER_SEARCH {
+        if operation != bcode_plugin_sdk::composer::contract::OP_SEARCH.as_str() {
             return Err(rejected());
         }
-        let request: bcode_plugin_sdk::composer::ComposerSearchRequest =
-            serde_json::from_slice(payload).map_err(|_| rejected())?;
+        let request =
+            bcode_plugin_sdk::composer::decode_composer_search(payload).ok_or_else(rejected)?;
         let contributions: Vec<_> = registry
             .composer_contributions()
             .into_iter()
@@ -1359,14 +1359,37 @@ mod tests {
     }
 
     fn wait_search_payload() -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({
-            "contribution_id": "wait",
-            "request_id": "wait-search",
-            "document": { "document_id": "wait-input", "revision": 1, "text": "x", "cursor": 1 },
-            "activation": { "range": { "start": 0, "end": 1 }, "query": "x" },
-            "max_results": 1
-        }))
+        use bcode_plugin_sdk::composer::{
+            ComposerActivation, ComposerDocument, ComposerSearchRequest, ComposerTextRange,
+        };
+        bcode_plugin_sdk::composer::composer_search_payload(&ComposerSearchRequest {
+            contribution_id: "wait".into(),
+            request_id: "wait-search".into(),
+            document: ComposerDocument {
+                document_id: "wait-input".into(),
+                revision: 1,
+                text: "x".into(),
+                cursor: 1,
+                selection: None,
+            },
+            activation: ComposerActivation {
+                range: ComposerTextRange { start: 0, end: 1 },
+                query: "x".into(),
+            },
+            max_results: 1,
+            interaction_state: std::collections::BTreeMap::new(),
+            action_id: None,
+        })
         .unwrap()
+    }
+
+    /// The composer snapshot a search answered with.
+    fn composer_snapshot(payload: &[u8]) -> bcode_plugin_sdk::composer::ComposerSnapshot {
+        bcode_plugin_sdk::decode_endpoint_response_payload::<
+            bcode_plugin_sdk::composer::contract::client::SearchEndpoint,
+        >(payload)
+        .unwrap()
+        .into()
     }
 
     const WAIT_MANIFEST: &str = r#"
@@ -1374,11 +1397,11 @@ id = "test.composer-wait"
 name = "Cancellation fixture"
 version = "0.0.1"
 [[services]]
-interface_id = "bcode.composer/v1"
+interface_id = "composer/v1"
 [[composer_contributions]]
 id = "wait"
 activation_kind = "wait"
-service_interface_id = "bcode.composer/v1"
+service_interface_id = "composer/v1"
 [runtime]
 type = "native"
 abi_version = 5
@@ -2230,15 +2253,15 @@ id = "test.composer-dispatch"
 name = "Generic composer dispatch fixture"
 version = "0.0.1"
 [[services]]
-interface_id = "bcode.composer/v1"
+interface_id = "composer/v1"
 [[composer_contributions]]
 id = "first"
 activation_kind = "fixture"
-service_interface_id = "bcode.composer/v1"
+service_interface_id = "composer/v1"
 [[composer_contributions]]
 id = "second"
 activation_kind = "fixture"
-service_interface_id = "bcode.composer/v1"
+service_interface_id = "composer/v1"
 [runtime]
 type = "native"
 abi_version = 5
@@ -2303,9 +2326,9 @@ library = "libtest_composer_dispatch.dylib"
             .iter()
             .enumerate()
         {
-            let mut request: serde_json::Value =
-                serde_json::from_slice(&wait_search_payload()).unwrap();
-            request["contribution_id"] = serde_json::json!(selected);
+            let mut request =
+                bcode_plugin_sdk::composer::decode_composer_search(&wait_search_payload()).unwrap();
+            (*selected).clone_into(&mut request.contribution_id);
             let result = invoke(
                 &state,
                 client,
@@ -2319,16 +2342,18 @@ library = "libtest_composer_dispatch.dylib"
                     deadline_ms: 1000,
                 },
                 "test.composer-dispatch".into(),
-                "bcode.composer/v1".into(),
+                bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
                 "search".into(),
-                serde_json::to_vec(&request).unwrap(),
+                bcode_plugin_sdk::composer::composer_search_payload(&request).unwrap(),
             )
             .await;
             if ["first", "second"].contains(selected) {
                 let response = result.unwrap();
                 assert_eq!(
-                    serde_json::from_slice::<serde_json::Value>(&response.payload).unwrap()["contribution_id"],
-                    serde_json::json!(selected)
+                    bcode_plugin_sdk::composer::decode_composer_search(&response.payload)
+                        .unwrap()
+                        .contribution_id,
+                    *selected
                 );
             } else {
                 assert!(matches!(
@@ -2376,7 +2401,9 @@ library = "libtest_wait_second.dylib"
             &mut self,
             context: bcode_plugin_sdk::NativeServiceContext,
         ) -> bcode_plugin_sdk::ServiceResponse {
-            if context.request.interface_id == "bcode.composer/v1" {
+            if context.request.interface_id
+                == bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR
+            {
                 let request = bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(
                     bcode_tool::ToolInvocationServiceRequest {
                         invocation_id: String::new(),
@@ -2417,7 +2444,7 @@ library = "libtest_wait_second.dylib"
             events: bcode_plugin_sdk::ServiceEventEmitter::default(),
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
             request: bcode_plugin_sdk::ServiceRequest {
-                interface_id: "bcode.composer/v1".into(),
+                interface_id: bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
                 operation: "search".into(),
                 payload: Vec::new(),
             },
@@ -2538,7 +2565,7 @@ library = "libtest_wait_second.dylib"
                         deadline_ms: 5000,
                     },
                     "test.composer-wait".into(),
-                    "bcode.composer/v1".into(),
+                    bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
                     "search".into(),
                     wait_search_payload(),
                 )
@@ -2615,7 +2642,7 @@ library = "libtest_wait_second.dylib"
                         deadline_ms: 5000,
                     },
                     "test.composer-wait".into(),
-                    "bcode.composer/v1".into(),
+                    bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
                     "search".into(),
                     wait_search_payload(),
                 )
@@ -2673,7 +2700,7 @@ library = "libtest_wait_second.dylib"
                     deadline_ms: 200,
                 },
                 "test.composer-wait".into(),
-                "bcode.composer/v1".into(),
+                bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
                 "search".into(),
                 wait_search_payload(),
             )
@@ -2945,9 +2972,9 @@ library = "libtest_wait_second.dylib"
                 deadline_ms: 5000,
             },
             "bcode.file-references".into(),
-            "bcode.composer/v1".into(),
+            bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
             "search".into(),
-            serde_json::to_vec(&request).unwrap(),
+            bcode_plugin_sdk::composer::composer_search_payload(&request).unwrap(),
         )
         .await
     }
@@ -3040,9 +3067,9 @@ library = "libtest_wait_second.dylib"
                     deadline_ms: 5000,
                 },
                 "bcode.file-references".into(),
-                "bcode.composer/v1".into(),
+                bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
                 "search".into(),
-                serde_json::to_vec(&request).unwrap(),
+                bcode_plugin_sdk::composer::composer_search_payload(&request).unwrap(),
             )
             .await
             .unwrap();
@@ -3050,7 +3077,7 @@ library = "libtest_wait_second.dylib"
         server.await.unwrap();
         drop(state);
         assert!(response.error.is_none());
-        let snapshot: ComposerSnapshot = serde_json::from_slice(&response.payload).unwrap();
+        let snapshot: ComposerSnapshot = composer_snapshot(&response.payload);
         snapshot.validate_for(&request).unwrap();
         let candidate = snapshot
             .candidates
@@ -3062,9 +3089,10 @@ library = "libtest_wait_second.dylib"
             "@visible.rs"
         );
         assert!(
-            !String::from_utf8(response.payload)
-                .unwrap()
-                .contains("NO_CONTENT_IN_RESPONSE")
+            !response
+                .payload
+                .windows(b"NO_CONTENT_IN_RESPONSE".len())
+                .any(|window| window == b"NO_CONTENT_IN_RESPONSE")
         );
     }
 
@@ -3119,7 +3147,7 @@ library = "libtest_wait_second.dylib"
         let state = Arc::new(real_composer_state(&temp.path().join("sessions"), true));
         for _ in 0..2 {
             let response = Box::pin(search_real_composer(&state, &root)).await.unwrap();
-            let snapshot: ComposerSnapshot = serde_json::from_slice(&response.payload).unwrap();
+            let snapshot: ComposerSnapshot = composer_snapshot(&response.payload);
             assert_eq!(snapshot.state, ComposerSnapshotState::Truncated);
             assert!(
                 snapshot
@@ -3178,7 +3206,7 @@ library = "libtest_wait_second.dylib"
         let state = Arc::new(real_composer_state(&temp.path().join("sessions"), true));
         let response = Box::pin(search_real_composer(&state, &root)).await.unwrap();
         assert!(response.error.is_none(), "{:?}", response.error);
-        let snapshot: ComposerSnapshot = serde_json::from_slice(&response.payload).unwrap();
+        let snapshot: ComposerSnapshot = composer_snapshot(&response.payload);
         if snapshot.state != ComposerSnapshotState::Ready {
             let diagnostics = real_search_diagnostics(&state, &root).await;
             panic!(

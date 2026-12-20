@@ -1,7 +1,9 @@
 //! Lightweight local composer activation adapters.
 //!
 //! Activation must be bounded and perform no filesystem/network IO. Search runs
-//! through `bcode.composer/v1` off the input/render thread. Each enabled plugin
+//! through `composer/v1` ([`contract`]) off the input/render thread, as the generated
+//! `search` frames ([`composer_search_payload`], [`decode_composer_search`],
+//! [`composer_search_response`] and [`decode_composer_snapshot`]). Each enabled plugin
 //! supplies its own registry through its existing native UI factory. Registry
 //! replacement drops local adapters; callers cancel searches and discard snapshots.
 
@@ -9,14 +11,46 @@ pub use bcode_plugin_models::composer::*;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use contract::client::{SearchEndpoint, SearchRequest};
+
+/// The checked request frame of `composer/v1`'s `search` carrying `request`.
+///
+/// # Errors
+///
+/// Returns an error when the request cannot be encoded.
+pub fn composer_search_payload(
+    request: &ComposerSearchRequest,
+) -> bmux_plugin_sdk::Result<Vec<u8>> {
+    crate::endpoint_request_payload::<SearchEndpoint>(&SearchRequest {
+        request: request.clone().into(),
+    })
+}
+
+/// Read a `search` request frame, for a host admitting it or a provider answering it.
+///
+/// Returns `None` when `payload` is not the frame; the request is not validated.
+#[must_use]
+pub fn decode_composer_search(payload: &[u8]) -> Option<ComposerSearchRequest> {
+    crate::decode_endpoint_request_payload::<SearchEndpoint>(payload)
+        .ok()
+        .map(|call| call.request.into())
+}
+
+/// Answer a `search` with its checked response frame carrying `snapshot`.
+#[must_use]
+pub fn composer_search_response(snapshot: ComposerSnapshot) -> crate::ServiceResponse {
+    crate::endpoint_response::<SearchEndpoint>(&snapshot.into())
+}
+
 /// Decode and validate a bounded service reply before exposing its candidates.
 ///
 /// Hosts must also check that the originating document is still current and the
 /// owning plugin/registry has not been disabled or replaced.
 ///
 /// # Errors
-/// Returns `InvalidPayload` for oversized or malformed JSON and contract-invalid
-/// candidates, or `Stale` for request/document mismatch. Payloads are not logged.
+/// Returns `InvalidPayload` for an oversized payload, one that is not the `search`
+/// response frame, and contract-invalid candidates, or `Stale` for request/document
+/// mismatch. Payloads are not logged.
 pub fn decode_composer_snapshot(
     payload: &[u8],
     request: &ComposerSearchRequest,
@@ -25,7 +59,9 @@ pub fn decode_composer_snapshot(
         return Err(ComposerValidationError::InvalidPayload);
     }
     let snapshot: ComposerSnapshot =
-        serde_json::from_slice(payload).map_err(|_| ComposerValidationError::InvalidPayload)?;
+        crate::decode_endpoint_response_payload::<SearchEndpoint>(payload)
+            .map_err(|_| ComposerValidationError::InvalidPayload)?
+            .into();
     snapshot.validate_for(request)?;
     Ok(snapshot)
 }
@@ -93,7 +129,7 @@ impl PluginComposerRegistry {
         let declaration = ComposerContribution {
             id: kind.to_owned(),
             activation_kind: kind.to_owned(),
-            service_interface_id: COMPOSER_INTERFACE_ID.to_owned(),
+            service_interface_id: contract::INTERFACE_ID_STR.to_owned(),
             priority: 0,
         };
         if !declaration.is_supported() {
@@ -297,26 +333,22 @@ mod tests {
     }
 
     #[test]
-    fn request_serde_and_contribution_dispatch_preserve_legacy_uniqueness() {
+    fn request_frames_and_contribution_dispatch_preserve_legacy_uniqueness() {
         let request = search_request();
-        let json = serde_json::to_vec(&request).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<ComposerSearchRequest>(&json).unwrap(),
-            request
-        );
+        let frame = composer_search_payload(&request).unwrap();
+        assert_eq!(decode_composer_search(&frame).unwrap(), request);
+        assert_eq!(decode_composer_search(b"{}"), None);
         let mut second_request = request.clone();
         second_request.contribution_id = "example.symbol".into();
-        let second_json = serde_json::to_vec(&second_request).unwrap();
-        assert_ne!(json, second_json);
+        let second_frame = composer_search_payload(&second_request).unwrap();
+        assert_ne!(frame, second_frame);
         assert_eq!(
-            serde_json::from_slice::<ComposerSearchRequest>(&second_json).unwrap(),
+            decode_composer_search(&second_frame).unwrap(),
             second_request
         );
-        let mut legacy = serde_json::to_value(&request).unwrap();
-        legacy.as_object_mut().unwrap().remove("contribution_id");
-        legacy.as_object_mut().unwrap().remove("interaction_state");
-        legacy.as_object_mut().unwrap().remove("action_id");
-        let legacy: ComposerSearchRequest = serde_json::from_value(legacy).unwrap();
+        let mut legacy = request;
+        legacy.contribution_id.clear();
+        let legacy = decode_composer_search(&composer_search_payload(&legacy).unwrap()).unwrap();
         assert_eq!(legacy.contribution_id, "");
         legacy.validate().unwrap();
         let declarations: Vec<_> = ["example.topic", "example.symbol"]
@@ -324,7 +356,7 @@ mod tests {
             .map(|id| ComposerContribution {
                 id: id.into(),
                 activation_kind: id.into(),
-                service_interface_id: COMPOSER_INTERFACE_ID.into(),
+                service_interface_id: contract::INTERFACE_ID_STR.into(),
                 priority: 0,
             })
             .collect();
@@ -352,13 +384,13 @@ mod tests {
     fn snapshot_decode_is_bounded_and_revision_fenced() {
         let request = search_request();
         let snapshot = ready_snapshot(&request);
-        let reply = serde_json::to_vec(&snapshot).unwrap();
+        let reply = composer_search_response(snapshot.clone()).payload;
         assert_eq!(
             decode_composer_snapshot(&reply, &request).unwrap(),
             snapshot
         );
         assert_eq!(
-            decode_composer_snapshot(b"not json", &request),
+            decode_composer_snapshot(b"not a frame", &request),
             Err(ComposerValidationError::InvalidPayload)
         );
         assert_eq!(

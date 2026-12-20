@@ -604,14 +604,19 @@ impl ProductRegistrations {
         self.interactions = Some(factory);
         self
     }
-    /// Attach composer contributors to this selected local frontend.
+    /// Attach composer contributors to this selected local frontend, and declare the
+    /// `composer/v1` search contract their plugin serves.
     #[must_use]
     pub fn with_composer(
         mut self,
         factory: fn() -> crate::composer::PluginComposerRegistry,
     ) -> Self {
         self.composer = Some(factory);
-        self
+        self.with_service_contract(ProductServiceContract::new(
+            crate::composer::contract::INTERFACE_ID,
+            crate::composer::contract::SERVICE_CONTRACT,
+            crate::composer::bpdl::SERVICE_PACKAGES,
+        ))
     }
     /// Attach native CLI grammar/classification and local execution.
     #[must_use]

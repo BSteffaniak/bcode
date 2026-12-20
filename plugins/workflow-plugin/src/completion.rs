@@ -2,7 +2,7 @@
 //!
 //! [`TargetContributor`] is the local grammar: it activates while the cursor is in the one
 //! argument of `/workflows`, without IO. The search runs in the daemon through
-//! `bcode.composer/v1` ([`search`]) and offers what the argument can name: catalog entries,
+//! `composer/v1` ([`search`]) and offers what the argument can name: catalog entries,
 //! the workflows of recent runs, and recent run ids.
 //!
 //! The catalog is the one seen from the composer's workspace. A search request names no

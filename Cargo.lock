@@ -3389,11 +3389,15 @@ dependencies = [
 name = "bcode_plugin_models"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_bpdl_build",
  "bcode_harness_models",
  "bcode_keymap_models",
  "bcode_page_models",
  "bcode_presentation_policy_models",
  "bcode_tool_models",
+ "bmux_ipc",
+ "bmux_plugin_ident",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
 ]

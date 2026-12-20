@@ -1132,21 +1132,31 @@ impl BcodeRuntimeModel {
             deadline_ms: 2_000,
         };
         let task = tokio::spawn(async move {
-            let snapshot = match serde_json::to_vec(&request) {
+            let snapshot = match bcode_plugin_sdk::composer::composer_search_payload(&request) {
                 Ok(payload) => task_client
                     .invoke_plugin_service_contextual(
                         context,
                         route.plugin_id,
                         route.contribution.service_interface_id,
-                        bcode_plugin_sdk::composer::OP_COMPOSER_SEARCH.to_owned(),
+                        bcode_plugin_sdk::composer::contract::OP_SEARCH
+                            .as_str()
+                            .to_owned(),
                         payload,
                     )
                     .await
                     .ok()
                     .filter(|response| {
-                        response.error.is_none() && response.payload.len() <= 2 * 1024 * 1024
+                        response.error.is_none()
+                            && response.payload.len()
+                                <= bcode_plugin_sdk::composer::MAX_COMPOSER_RESPONSE_BYTES
                     })
-                    .and_then(|response| serde_json::from_slice(&response.payload).ok()),
+                    .and_then(|response| {
+                        bcode_plugin_sdk::decode_endpoint_response_payload::<
+                            bcode_plugin_sdk::composer::contract::client::SearchEndpoint,
+                        >(&response.payload)
+                        .ok()
+                    })
+                    .map(Into::into),
                 Err(_) => None,
             };
             let _ = handle

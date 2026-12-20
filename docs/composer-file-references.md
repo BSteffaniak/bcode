@@ -171,7 +171,7 @@ The workspace root is never configurable through this plugin. Attached-session d
 ## Extension boundaries
 
 * `bcode_plugin_models::composer` defines renderer-neutral documents, activation ranges, bounded search snapshots, explicit completion continuation, and revision-bound edits. Offsets are UTF-8 bytes, not terminal cells.
-* `bcode_plugin_sdk::composer` registers lightweight local activation adapters. Enabled manifest `composer_contributions` connect those adapters to the versioned `bcode.composer/v1` search service. Unsupported/missing local adapters leave ordinary composition available.
+* `bcode_plugin_sdk::composer` registers lightweight local activation adapters. Enabled manifest `composer_contributions` connect those adapters to the versioned `composer/v1` search service. Unsupported/missing local adapters leave ordinary composition available.
 * The TUI observes document, selection, session, selected agent, workspace and plugin-runtime identity; mounts a generic BMUX picker; applies validated text edits; and cancels superseded work. It does not recognize `@`, traverse directories, rank paths, or infer directory navigation from labels.
 * The file-reference plugin owns trigger grammar, quoting, ranking, bounded configuration and candidate continuation. Its search service calls the filesystem plugin through an invocation-bound nested service bridge.
 * The filesystem plugin owns descriptor-confined path discovery and ignore policy. Directory discovery and policy-file reads require independent host authorization. Policy-file contents are not returned or attached. Unsupported ignore syntax, denied access and budget boundaries remain explicitly incomplete rather than silently bypassed.

@@ -1,6 +1,22 @@
 use super::*;
-use bcode_plugin_sdk::composer::{ComposerDocument, PluginComposerContributor};
+use bcode_plugin_sdk::composer::{
+    ComposerDocument, ComposerSearchRequest, PluginComposerContributor, composer_search_payload,
+};
 use bcode_plugin_sdk::{PluginConfigContext, ServiceCancellation};
+
+/// The snapshot a successful search answered with.
+fn snapshot_of(response: &ServiceResponse) -> ComposerSnapshot {
+    bcode_plugin_sdk::decode_endpoint_response_payload::<contract::client::SearchEndpoint>(
+        &response.payload,
+    )
+    .unwrap()
+    .into()
+}
+
+/// The search request a context carries.
+fn request_of(context: &NativeServiceContext) -> ComposerSearchRequest {
+    decode_composer_search(&context.request.payload).unwrap()
+}
 
 fn context() -> NativeServiceContext {
     let document = ComposerDocument {
@@ -22,9 +38,9 @@ fn context() -> NativeServiceContext {
     NativeServiceContext {
         plugin_id: "bcode.file-references".into(),
         request: ServiceRequest {
-            interface_id: COMPOSER_INTERFACE_ID.into(),
-            operation: OP_COMPOSER_SEARCH.into(),
-            payload: serde_json::to_vec(&request).unwrap(),
+            interface_id: contract::INTERFACE_ID_STR.into(),
+            operation: contract::OP_SEARCH.as_str().into(),
+            payload: composer_search_payload(&request).unwrap(),
         },
         config: PluginConfigContext::default(),
         events: ServiceEventEmitter::default(),
@@ -61,14 +77,11 @@ fn unavailable_and_bad_config_return_valid_error_snapshots() {
         (serde_json::json!({"max_results":"bad"}), "invalid_config"),
     ] {
         let mut context = context();
-        let request = context
-            .request
-            .payload_json::<ComposerSearchRequest>()
-            .unwrap();
+        let request = request_of(&context);
         context.config.config = config;
         let response = invoke(context);
         assert!(response.error.is_none());
-        let snapshot = response.payload_json::<ComposerSnapshot>().unwrap();
+        let snapshot = snapshot_of(&response);
         assert_eq!(
             snapshot.state,
             ComposerSnapshotState::Error {
@@ -109,28 +122,18 @@ extern "C" fn cancelled_reply(
 
 #[test]
 fn contribution_dispatch_accepts_own_and_legacy_only() {
-    for selector in [
-        None,
-        Some(""),
-        Some(crate::CONTRIBUTION_ID),
-        Some("another"),
-    ] {
+    for selector in ["", crate::CONTRIBUTION_ID, "another"] {
         let mut context = context();
-        let mut payload: serde_json::Value =
-            serde_json::from_slice(&context.request.payload).unwrap();
-        if let Some(selector) = selector {
-            payload["contribution_id"] = selector.into();
-        } else {
-            payload.as_object_mut().unwrap().remove("contribution_id");
-        }
-        context.request.payload = serde_json::to_vec(&payload).unwrap();
+        let mut request = request_of(&context);
+        selector.clone_into(&mut request.contribution_id);
+        context.request.payload = composer_search_payload(&request).unwrap();
         let response = invoke(context);
-        if selector == Some("another") {
+        if selector == "another" {
             assert_eq!(response.error.unwrap().code, "unsupported_contribution");
         } else {
             assert!(response.error.is_none());
             assert_eq!(
-                response.payload_json::<ComposerSnapshot>().unwrap().state,
+                snapshot_of(&response).state,
                 ComposerSnapshotState::Error {
                     code: "search_unavailable".into()
                 }
@@ -163,7 +166,7 @@ fn cancellation_after_nested_dispatch_does_not_claim_no_effects() {
         }),
         context.cancellation.clone(),
     );
-    let snapshot = invoke(context).payload_json::<ComposerSnapshot>().unwrap();
+    let snapshot = snapshot_of(&invoke(context));
     assert_eq!(
         snapshot.state,
         ComposerSnapshotState::Error {
@@ -178,10 +181,7 @@ fn cancellation_after_nested_dispatch_does_not_claim_no_effects() {
 
 #[test]
 fn typed_path_cancellation_is_preserved_without_reason_inference() {
-    let request = context()
-        .request
-        .payload_json::<ComposerSearchRequest>()
-        .unwrap();
+    let request = request_of(&context());
     let paths = bcode_filesystem_models::SearchPathsOutput::terminal(
         bcode_filesystem_models::SearchPathsState::Cancelled,
         "not_used_to_classify_cancellation",
@@ -194,10 +194,7 @@ fn typed_path_cancellation_is_preserved_without_reason_inference() {
 
 #[test]
 fn unavailable_path_reason_does_not_masquerade_as_typed_cancellation() {
-    let request = context()
-        .request
-        .payload_json::<ComposerSearchRequest>()
-        .unwrap();
+    let request = request_of(&context());
     let paths = bcode_filesystem_models::SearchPathsOutput::terminal(
         bcode_filesystem_models::SearchPathsState::Unavailable,
         "cancelled",
@@ -221,7 +218,7 @@ fn cancellation_before_search_and_in_nested_reply_are_truthful() {
         } else {
             context.cancellation.cancel();
         }
-        let snapshot = invoke(context).payload_json::<ComposerSnapshot>().unwrap();
+        let snapshot = snapshot_of(&invoke(context));
         assert_eq!(
             snapshot.state,
             ComposerSnapshotState::Error {

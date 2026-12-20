@@ -1,0 +1,163 @@
+/// Composer candidate search: a plugin's bounded search for the token a composer
+/// contribution activated, run off the input and render threads. Grammar, ranking
+/// and search belong to the contributor; clients display labels and apply
+/// validated text edits only. All offsets are UTF-8 byte offsets.
+plugin bcode.composer version 1;
+
+capability COMPOSER = bcode.composer.search;
+
+/// Bounded candidate search. Clients validate a snapshot against its request
+/// before exposing any candidate.
+@capability(COMPOSER)
+@interface-version(1)
+interface composer {
+    /// Half-open UTF-8 byte range into a specific document.
+    record text-range {
+        /// Inclusive start.
+        start: u64,
+        /// Exclusive end.
+        end: u64,
+    }
+
+    /// One immutable document revision.
+    record composer-document {
+        /// Frontend-owned stable document identity.
+        document_id: string,
+        /// Monotonic revision, advanced on every text, cursor or selection change.
+        revision: u64,
+        /// Plain composer text.
+        text: string,
+        /// Insertion position in UTF-8 bytes.
+        cursor: u64,
+        /// Normalized selection; a noncollapsed selection excludes activation.
+        selection: text-range?,
+    }
+
+    /// Plugin-local grammar result.
+    record composer-activation {
+        /// Complete token range replaced on acceptance.
+        range: text-range,
+        /// Plugin-owned search query.
+        query: string,
+    }
+
+    /// One search for an activated token.
+    record composer-search-request {
+        /// Selected manifest contribution; empty only when the plugin has exactly one.
+        @default contribution_id: string,
+        /// Unique in-flight request identity.
+        request_id: string,
+        /// Exact document revision that initiated this request.
+        document: composer-document,
+        /// Validated local activation.
+        activation: composer-activation,
+        /// Requested upper bound on candidates.
+        max_results: u64,
+        /// Opaque contributor-owned interaction state, replayed on later searches.
+        @default interaction_state: map<string, string>,
+        /// Contributor action invoked for this search only.
+        action_id: string?,
+    }
+
+    /// Snapshot lifecycle; error codes never include paths or OS diagnostics.
+    variant snapshot-state {
+        /// No reply yet; no candidates may be accepted.
+        loading,
+        /// Completed search, possibly empty.
+        @default ready,
+        /// Partial results because a bounded search budget was reached.
+        truncated,
+        /// Unavailable search, with a bounded stable reason code.
+        error {
+            /// Reason code such as `unavailable` or `denied`.
+            code: string,
+        },
+    }
+
+    /// Post-acceptance behavior chosen by the contributor.
+    enum continuation {
+        /// Close candidate UI after applying the text edit.
+        @default finish,
+        /// Re-run the same contributor's local activation on the resulting document.
+        reactivate,
+    }
+
+    /// A stateless contributor action.
+    record composer-action {
+        /// Plugin-owned action identity sent to search.
+        id: string,
+        /// Plain display label.
+        label: string,
+        /// Configurable keymap action identity, never raw key syntax.
+        binding: string?,
+    }
+
+    /// Versioned picker chrome.
+    record composer-presentation {
+        /// Presentation schema version; only 1 is supported.
+        version: u32,
+        /// Plain bounded title.
+        title: string,
+        /// Plain bounded hint.
+        hint: string?,
+        /// At most eight contributor-owned actions.
+        @default actions: list<composer-action>,
+    }
+
+    /// Single atomic replacement bound to the exact originating document revision.
+    record composer-edit {
+        /// Target document identity.
+        document_id: string,
+        /// Target revision.
+        revision: u64,
+        /// UTF-8 byte range to replace.
+        range: text-range,
+        /// Exact original text at `range`.
+        expected_text: string,
+        /// Literal replacement text.
+        replacement: string,
+        /// Absolute UTF-8 byte cursor in the resulting document.
+        cursor: u64,
+    }
+
+    /// Plain text candidate with an atomic edit.
+    record composer-candidate {
+        /// Stable candidate identity within this response.
+        id: string,
+        /// Plain display label.
+        label: string,
+        /// Ordered nonoverlapping matched UTF-8 byte ranges into `label`.
+        @default matched_ranges: list<text-range>,
+        /// Replacement interaction state applied on `reactivate` acceptance.
+        next_interaction_state: map<string, string>?,
+        /// Bounded plain display detail.
+        detail: string?,
+        /// Text-only edit to accept this candidate.
+        edit: composer-edit,
+        /// Next step after acceptance.
+        @default continuation: continuation,
+    }
+
+    /// Contributor-ranked candidates for one request.
+    record composer-snapshot {
+        /// Echoed request identity.
+        request_id: string,
+        /// Echoed document identity.
+        document_id: string,
+        /// Echoed document revision.
+        revision: u64,
+        /// Lifecycle and presentation state.
+        @default state: snapshot-state,
+        /// Contributor-ranked candidates, bounded by the request.
+        @default candidates: list<composer-candidate>,
+        /// Resolved contributor state to replay.
+        @default interaction_state: map<string, string>,
+        /// Versioned chrome and contributor-owned actions.
+        presentation: composer-presentation?,
+        /// Search omitted additional results.
+        @default incomplete: bool,
+    }
+
+    /// Search the contributor's candidates for an activated token.
+    query search(request: composer-search-request) -> composer-snapshot;
+}

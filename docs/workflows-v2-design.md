@@ -659,7 +659,7 @@ CLI tree that is owned by the plugin.
   (slash `workflows`, palette "Workflows: Open"). An argument names a catalog entry, whose
   launch form opens, or a run (`WorkflowUi::open_target`); a run id opens at once, and any
   other name is resolved against the catalog and then the run list once they load. The
-  argument completes in bcode's composer through the plugin's `bcode.composer/v1`
+  argument completes in bcode's composer through the plugin's `composer/v1`
   contribution: the catalog seen from the invocation's canonical workspace (resolved by the
   host through `bcode.workspace-access/v1`), the workflows of recent runs and recent run ids. It is a root surface, so it takes
   the whole chat screen. Its host reaches the service through the

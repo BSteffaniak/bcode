@@ -1,8 +1,8 @@
 //! Composer service routing; errors remain path-free and ordinary input survives.
 
 use bcode_plugin_sdk::composer::{
-    COMPOSER_INTERFACE_ID, ComposerSearchRequest, ComposerSnapshot, ComposerSnapshotState,
-    OP_COMPOSER_SEARCH,
+    ComposerSnapshot, ComposerSnapshotState, composer_search_response, contract,
+    decode_composer_search,
 };
 use bcode_plugin_sdk::prelude::*;
 
@@ -20,15 +20,15 @@ impl RustPlugin for FileReferencesPlugin {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != COMPOSER_INTERFACE_ID
-            || context.request.operation != OP_COMPOSER_SEARCH
+        if context.request.interface_id != contract::INTERFACE_ID_STR
+            || context.request.operation != contract::OP_SEARCH.as_str()
         {
             return ServiceResponse::error(
                 "unsupported_service",
                 "unsupported file-reference service",
             );
         }
-        let Ok(request) = context.request.payload_json::<ComposerSearchRequest>() else {
+        let Some(request) = decode_composer_search(&context.request.payload) else {
             return ServiceResponse::error("invalid_request", "invalid composer request");
         };
         if !request.contribution_id.is_empty() && request.contribution_id != crate::CONTRIBUTION_ID
@@ -52,8 +52,6 @@ impl RustPlugin for FileReferencesPlugin {
                 presentation: None,
                 incomplete: false,
             });
-        ServiceResponse::json(&snapshot).unwrap_or_else(|_| {
-            ServiceResponse::error("encode_failed", "could not encode composer snapshot")
-        })
+        composer_search_response(snapshot)
     }
 }

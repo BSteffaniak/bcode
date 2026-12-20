@@ -2836,11 +2836,11 @@ version = "0.0.1"
 [[services]]
 class = "service"
 name = "Suggestions"
-interface_id = "bcode.composer/v1"
+interface_id = "composer/v1"
 [[composer_contributions]]
 id = "generic"
 activation_kind = "test.generic"
-service_interface_id = "bcode.composer/v1"
+service_interface_id = "composer/v1"
 priority = 1
 [runtime]
 type = "native"

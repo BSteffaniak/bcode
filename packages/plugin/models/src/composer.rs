@@ -1,4 +1,9 @@
-//! Renderer-neutral composer contributions, versioned by `bcode.composer/v1`.
+//! Renderer-neutral composer contributions and their search contract, `composer/v1`.
+//!
+//! The contract ([`contract`]) is declared in `bpdl/composer.bpdl`. Its records cross
+//! offsets as `u64`; the domain types here keep `usize` offsets and the validation, and
+//! [`From`] conversions cross between them (an offset beyond `usize` saturates and then
+//! fails validation).
 //!
 //! Missing manifest collections mean no contributions. Unknown interface IDs are
 //! unsupported, never interpreted as v1. Grammar, ranking and search belong to
@@ -9,10 +14,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-/// Service interface for bounded candidate search.
-pub const COMPOSER_INTERFACE_ID: &str = "bcode.composer/v1";
-/// Operation accepting `ComposerSearchRequest` and returning `ComposerSnapshot`.
-pub const OP_COMPOSER_SEARCH: &str = "search";
+/// The composer search contract generated from `bpdl/composer.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/composer.rs"));
+}
+
+/// Interface identity, operation and endpoint of `composer/v1`, bounded candidate search
+/// (`search`: a [`ComposerSearchRequest`] answered by a [`ComposerSnapshot`]).
+pub use bpdl::composer as contract;
+
+mod wire;
+
 /// Maximum UTF-8 document size accepted by v1.
 pub const MAX_COMPOSER_DOCUMENT_BYTES: usize = 262_144;
 /// Maximum candidates accepted in one response.
@@ -33,7 +53,7 @@ pub struct ComposerContribution {
     pub id: String,
     /// Kind registered by the plugin's local activation adapter.
     pub activation_kind: String,
-    /// Exact supported service interface; v1 requires `COMPOSER_INTERFACE_ID`.
+    /// Exact supported service interface; v1 requires `contract::INTERFACE_ID_STR`.
     pub service_interface_id: String,
     /// Lower values precede higher values; ties use plugin and contribution IDs.
     #[serde(default)]
@@ -46,7 +66,7 @@ impl ComposerContribution {
     pub fn is_supported(&self) -> bool {
         valid_id(&self.id)
             && valid_id(&self.activation_kind)
-            && self.service_interface_id == COMPOSER_INTERFACE_ID
+            && self.service_interface_id == contract::INTERFACE_ID_STR
     }
 }
 
@@ -774,7 +794,7 @@ mod tests {
             .map(|id| ComposerContribution {
                 id: id.into(),
                 activation_kind: id.into(),
-                service_interface_id: COMPOSER_INTERFACE_ID.into(),
+                service_interface_id: contract::INTERFACE_ID_STR.into(),
                 priority: 0,
             })
             .collect();

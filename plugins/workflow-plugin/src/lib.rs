@@ -244,7 +244,7 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
         if command_service::is_command_request(&context.request) {
             return invoke_command(&context.request);
         }
-        if context.request.interface_id == bcode_plugin_sdk::composer::COMPOSER_INTERFACE_ID {
+        if context.request.interface_id == bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR {
             return complete(self.host().as_deref(), &context);
         }
         if context.request.interface_id != contract::INTERFACE_ID.as_str() {
@@ -379,12 +379,12 @@ fn session_glance(host: &WorkflowHost, request: &ServiceRequest) -> ServiceRespo
 
 /// Answer a composer search for `/workflows <target>`.
 fn complete(host: Option<&WorkflowHost>, context: &NativeServiceContext) -> ServiceResponse {
-    use bcode_plugin_sdk::composer::{ComposerSearchRequest, OP_COMPOSER_SEARCH};
+    use bcode_plugin_sdk::composer::{composer_search_response, contract, decode_composer_search};
     let request = &context.request;
-    if request.operation != OP_COMPOSER_SEARCH {
+    if request.operation != contract::OP_SEARCH.as_str() {
         return ServiceResponse::error("unsupported_operation", "unsupported composer operation");
     }
-    let Ok(request) = request.payload_json::<ComposerSearchRequest>() else {
+    let Some(request) = decode_composer_search(&request.payload) else {
         return ServiceResponse::error("invalid_request", "invalid composer request");
     };
     if (!request.contribution_id.is_empty()
@@ -394,9 +394,7 @@ fn complete(host: Option<&WorkflowHost>, context: &NativeServiceContext) -> Serv
         return ServiceResponse::error("invalid_request", "invalid composer request");
     }
     let workspace = completion::workspace(context);
-    ServiceResponse::json(&completion::search(host, workspace, &request)).unwrap_or_else(|_| {
-        ServiceResponse::error("encode_failed", "could not encode composer snapshot")
-    })
+    composer_search_response(completion::search(host, workspace, &request))
 }
 
 /// The plugin-owned `bcode workflows` command.

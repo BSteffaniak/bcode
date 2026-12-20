@@ -1,5 +1,5 @@
 //! Bounded local composer activation operation; search remains the existing
-//! `bcode.composer/v1` service and never runs in this activation adapter.
+//! `composer/v1` service and never runs in this activation adapter.
 use serde::{Deserialize, Serialize};
 
 /// Exact portable composer activation contract.

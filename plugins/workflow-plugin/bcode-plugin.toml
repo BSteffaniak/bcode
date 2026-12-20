@@ -25,14 +25,14 @@ name                  = "Workflow Commands"
 [[services]]
 class        = "service"
 description  = "Completion of the /workflows argument: workflow names and run ids"
-interface_id = "bcode.composer/v1"
+interface_id = "composer/v1"
 name         = "Workflow Targets"
 
 [[composer_contributions]]
 activation_kind      = "bcode.workflow.target"
 id                   = "targets"
 priority             = 100
-service_interface_id = "bcode.composer/v1"
+service_interface_id = "composer/v1"
 
 [[tui_surfaces]]
 description = "Discover, start, watch and edit workflows"
