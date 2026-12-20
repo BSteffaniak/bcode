@@ -1351,12 +1351,15 @@ mod retained_lookup_tests {
             binding: Arc::clone(&binding),
             recovery: Arc::clone(&recovery),
         };
+        let frame = bcode_plugin_sdk::definition::host_session::wire::negotiation_call()
+            .unwrap()
+            .1;
         let request = bmux_plugin_sdk::HostServiceRequest::new(
-            "bcode.product-host-session/v1",
-            bmux_plugin_sdk::ServiceKind::Query,
-            "bcode.product-host-session/v1",
+            bcode_plugin_sdk::definition::host_session::CAPABILITY,
+            bmux_plugin_sdk::ServiceKind::Command,
+            bcode_plugin_sdk::definition::host_session_models::PRODUCT_HOST_SESSION_CONTRACT,
             "negotiate",
-            &[],
+            &frame,
         );
         let reservation = NativeRetainedReservationV1 {
             size: u32::try_from(std::mem::size_of::<NativeRetainedReservationV1>()).unwrap(),

@@ -182,13 +182,16 @@ async fn started_operation_reaches_host_services_with_the_callers_timeout() {
             payload: vec![7],
             timeout: forwarded,
         };
-        // The wire form carries the deadline and omits an absent one.
-        let wire = serde_json::to_value(&start).unwrap();
+        // The wire form carries the deadline, and no deadline when there is none.
+        let (operation, frame) =
+            bcode_plugin_sdk::definition::host_session::wire::request_call(&start).unwrap();
         assert_eq!(
-            wire["payload"].get("timeout").is_some(),
-            forwarded.is_some()
+            bcode_plugin_sdk::definition::host_session::wire::decode_request(
+                operation.as_str(),
+                &frame
+            ),
+            Some(start.clone())
         );
-        assert_eq!(serde_json::from_value::<Q>(wire).unwrap(), start);
         let R::Started { operation } = client.request(start).await.unwrap() else {
             panic!("operation")
         };

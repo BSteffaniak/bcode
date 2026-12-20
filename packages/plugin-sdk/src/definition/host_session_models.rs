@@ -2,15 +2,18 @@
 //!
 //! IDs address records only through the owning retained port. They are not grants,
 //! process handles, credentials, pointers or a way to reopen an invocation port.
+//!
+//! These are the routing types static and native ports share. Over the retained transport
+//! they cross as `product-host-session/v1` operations ([`super::host_session::wire`]).
 
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Exact negotiated product contract. Unsupported versions never fall back.
-pub const PRODUCT_HOST_SESSION_CONTRACT: &str = "bcode.product-host-session/v1";
+pub const PRODUCT_HOST_SESSION_CONTRACT: &str = super::host_session::contract::INTERFACE_ID_STR;
 /// Independent product schema version.
 pub const PRODUCT_HOST_SESSION_VERSION: u32 = 1;
-/// Maximum encoded request/result envelope accepted by this product client.
+/// Maximum encoded request or response frame accepted by this product client: the exact
+/// bytes the retained transport carries.
 pub const MAX_SESSION_ENVELOPE_BYTES: usize = 1024 * 1024;
 /// Maximum identifier size in UTF-8 bytes, not terminal columns.
 pub const MAX_SESSION_IDENTIFIER_BYTES: usize = 256;
@@ -18,8 +21,7 @@ pub const MAX_SESSION_IDENTIFIER_BYTES: usize = 256;
 pub const MAX_SESSION_PAGE_SIZE: u32 = 256;
 
 /// Session-wide policy imposed by the actual selected owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionBudget {
     /// Simultaneously retained job identities, including tombstones.
     pub max_jobs: u32,
@@ -59,8 +61,7 @@ impl SessionBudget {
 }
 
 /// Job-wide reservation, consumed before producer dispatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobReservation {
     /// Maximum operations admitted within the job.
     pub operations: u32,
@@ -99,8 +100,7 @@ pub use bmux_plugin_sdk::ServiceKind as SessionServiceKind;
 
 /// Secret-safe closed diagnostics. Effects are classified by the enclosing
 /// terminal variant, never inferred from this code or an error message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionCode {
     /// Missing or unsupported independently negotiated contract.
     UnsupportedContract,
@@ -142,13 +142,7 @@ pub enum SessionCode {
 
 /// Exact session-local product operation. Start request IDs are idempotency
 /// identities, not caller credentials. No session reference selects another port.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "operation",
-    content = "payload",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostSessionRequest {
     /// Reserve slots/bytes and record request identity before admitting a job.
     BeginJob {
@@ -172,9 +166,7 @@ pub enum HostSessionRequest {
         /// Existing owning product operation bytes; no new broad payload schema.
         payload: Vec<u8>,
         /// The caller's own per-call deadline, carried so the host holds the
-        /// forwarded call to it. `None` sets no deadline of its own and is
-        /// omitted from the wire.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// forwarded call to it. `None` sets no deadline of its own.
         timeout: Option<std::time::Duration>,
     },
     /// Non-consuming observation, valid after admission closure.
@@ -296,13 +288,7 @@ fn validate_page(after: Option<Uuid>, limit: u32) -> Result<(), SessionCode> {
 }
 
 /// Author-visible terminal classification; uncertainty never implies rollback.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "outcome",
-    content = "payload",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionOutcome {
     /// Existing product response bytes, bounded by the prior reservation.
     Completed { payload: Vec<u8> },
@@ -317,8 +303,7 @@ pub enum SessionOutcome {
 
 /// Retained operation recovery record. Acknowledged records preserve identity
 /// tombstones until session release, even after outcome bytes are reclaimed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOperationRecord {
     /// Owning job within this port.
     pub job: Uuid,
@@ -331,8 +316,7 @@ pub struct SessionOperationRecord {
 }
 
 /// Bounded recovery job identity; release retains its request tombstone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionJobRecord {
     /// Actual job identity.
     pub job: Uuid,
@@ -349,13 +333,7 @@ pub struct SessionJobRecord {
 }
 
 /// Same typed response for static author dispatch and native retained-port codec.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "result",
-    content = "payload",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostSessionResponse {
     /// Existing or newly reserved job; no duplicate execution.
     JobBegun { job: Uuid },
@@ -395,38 +373,6 @@ pub enum HostSessionResponse {
 mod tests {
     use super::*;
     #[test]
-    fn future_variants_and_authority_fields_fail_closed() {
-        assert!(serde_json::from_str::<HostSessionRequest>(r#"{"operation":"future"}"#).is_err());
-        assert!(
-            serde_json::from_str::<HostSessionRequest>(
-                r#"{"operation":"close_session","owner":"forged"}"#
-            )
-            .is_err()
-        );
-        assert!(serde_json::from_str::<SessionCode>("\"private unbounded diagnostic\"").is_err());
-    }
-    #[test]
-    fn outcome_roundtrip_preserves_effect_uncertainty() {
-        let reply = HostSessionResponse::Terminal {
-            receipt: Uuid::from_u128(1),
-            outcome: SessionOutcome::EffectsUnresolved {
-                code: SessionCode::ResponseLimitExceeded,
-                observed_bytes: Some(u64::MAX),
-            },
-        };
-        let encoded = serde_json::to_vec(&reply).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<HostSessionResponse>(&encoded).unwrap(),
-            reply
-        );
-        assert_ne!(
-            reply,
-            HostSessionResponse::Rejected {
-                code: SessionCode::ResponseLimitExceeded
-            }
-        );
-    }
-    #[test]
     fn budgets_and_pages_validate_without_admitting_effects() {
         let budget = SessionBudget {
             max_jobs: 1,
@@ -460,22 +406,6 @@ mod tests {
             }
             .validate(),
             Err(SessionCode::InvalidRequest)
-        );
-    }
-    #[test]
-    fn close_and_join_are_distinct_wire_operations() {
-        let close = serde_json::to_value(HostSessionRequest::CloseSession).unwrap();
-        let join = serde_json::to_value(HostSessionRequest::JoinSession).unwrap();
-        assert_ne!(close, join);
-        let request = HostSessionRequest::Acknowledge {
-            job: Uuid::from_u128(1),
-            operation: Uuid::from_u128(2),
-            receipt: Uuid::from_u128(3),
-        };
-        assert_eq!(
-            serde_json::from_value::<HostSessionRequest>(serde_json::to_value(&request).unwrap())
-                .unwrap(),
-            request
         );
     }
 }

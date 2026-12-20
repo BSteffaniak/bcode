@@ -3,11 +3,35 @@
 //! This is not an executor, recovery ledger or native ABI. A trusted host binds
 //! a separate retained port; invocation-local host services cannot implement it.
 //! Transport failures never prove that an admitted operation had no effects.
+//!
+//! The contract, `product-host-session/v1` ([`contract`]), is declared in
+//! `bpdl/product-host-session.bpdl`. Over the retained transport a request crosses as its
+//! operation with that operation's checked request frame ([`wire`]); the routing types in
+//! `host_session_models` are what static and native ports share.
 
 pub mod retained;
-pub use retained::{
-    ProductAuthorContext, RetainedProductHostSession, RetainedSessionWait, SessionNegotiation,
-};
+pub mod wire;
+pub use retained::{ProductAuthorContext, RetainedProductHostSession, RetainedSessionWait};
+
+/// The retained product host session contract generated from
+/// `bpdl/product-host-session.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/product_host_session.rs"));
+}
+
+/// Interface identity, operations and endpoints of `product-host-session/v1`.
+pub use bpdl::product_host_session as contract;
+
+/// Capability a retained transport call of this contract names.
+pub const CAPABILITY: &str = "bcode.product.host-session";
 
 /// Bound a real independent retained capability while `call` is valid.
 ///
@@ -146,14 +170,14 @@ impl ProductHostSessionClient {
                 SessionCode::RequestLimitExceeded,
             ));
         }
-        bounded_encoded_size(&request, SessionCode::RequestLimitExceeded)
+        // Bound the exact frame the request crosses as, not an estimate.
+        wire::bounded_request(&request, MAX_SESSION_ENVELOPE_BYTES)
             .map_err(HostSessionClientError::Invalid)?;
         // Keep the original request for exact response-family/identity validation.
         // The bounded copy is not retained by a second executor or ledger.
         let response = self.port.request(request.clone()).await?;
-        bounded_encoded_size(&response, SessionCode::ResponseLimitExceeded)
-            .map_err(HostSessionClientError::Uncertain)?;
         validate_response(&request, &response).map_err(HostSessionClientError::Uncertain)?;
+        wire::bounded_response(&request, &response).map_err(HostSessionClientError::Uncertain)?;
         Ok(response)
     }
     /// Begin or recover the exact job for this caller's idempotency identity.
@@ -186,30 +210,6 @@ impl ProductHostSessionClient {
     }
 }
 
-// Count the exact encoded envelope without allocating a second unbounded byte
-// buffer. Native adapters must enforce the same bound before decode/allocation.
-fn bounded_encoded_size(
-    value: &impl serde::Serialize,
-    failure: SessionCode,
-) -> Result<(), SessionCode> {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .ok_or_else(|| std::io::Error::other("limit"))?;
-            if self.0 > MAX_SESSION_ENVELOPE_BYTES {
-                return Err(std::io::Error::other("limit"));
-            }
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    serde_json::to_writer(Counter(0), value).map_err(|_| failure)
-}
 fn validate_response(
     request: &HostSessionRequest,
     response: &HostSessionResponse,

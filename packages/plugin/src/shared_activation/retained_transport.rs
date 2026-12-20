@@ -2,13 +2,10 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Arc, ProductHostSession, SessionBudget, host_session_error};
+use super::{Arc, ProductHostSession, host_session_error};
 use bcode_plugin_sdk::definition::{
-    host_session::{HostSessionClientError, ProductHostSessionPort},
-    host_session_models::{
-        HostSessionRequest, MAX_SESSION_ENVELOPE_BYTES, PRODUCT_HOST_SESSION_CONTRACT,
-        PRODUCT_HOST_SESSION_VERSION,
-    },
+    host_session::{self, HostSessionClientError, ProductHostSessionPort, wire},
+    host_session_models::{MAX_SESSION_ENVELOPE_BYTES, PRODUCT_HOST_SESSION_CONTRACT},
 };
 use bmux_plugin_sdk::abi::retained::{
     NativeRetainedReservationV1, RETAINED_HOST_CONTROL_CLOSE, RETAINED_HOST_CONTROL_JOIN,
@@ -50,40 +47,21 @@ impl Drop for Completion {
     }
 }
 
-/// Count before allocating; the limit includes the generic 16-byte record header.
-pub(super) fn validate_encoding(
-    value: &impl serde::Serialize,
-    limit: u64,
-) -> bmux_plugin_sdk::Result<usize> {
-    struct Counter {
-        bytes: u64,
-        limit: u64,
+/// Bound an outcome frame by `limit`, which includes the generic 16-byte record header.
+///
+/// The frame is exactly the bytes the retained transport returns. Its fields are bounded
+/// before it is encoded (page sizes, identifiers and the producer's own reservation), so it
+/// is measured after encoding rather than estimated.
+pub(super) fn bounded_outcome(frame: Vec<u8>, limit: u64) -> bmux_plugin_sdk::Result<Vec<u8>> {
+    let size = (frame.len() as u64)
+        .checked_add(u64::from(
+            bmux_plugin_sdk::abi::retained::RETAINED_HOST_RECORD_HEADER_BYTES,
+        ))
+        .ok_or_else(|| host_session_error("response size overflow"))?;
+    if size > limit {
+        return Err(host_session_error("retained response bound"));
     }
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self
-                .bytes
-                .checked_add(bytes.len() as u64)
-                .filter(|bytes| *bytes <= self.limit)
-                .ok_or_else(|| std::io::Error::other("response bound"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter { bytes: 16, limit };
-    serde_json::to_writer(&mut counter, value)
-        .map_err(|_| host_session_error("retained response bound"))?;
-    usize::try_from(counter.bytes.saturating_sub(16))
-        .map_err(|_| host_session_error("response size overflow"))
-}
-fn encode(value: &impl serde::Serialize, limit: u64) -> bmux_plugin_sdk::Result<Vec<u8>> {
-    let size = validate_encoding(value, limit)?;
-    let mut bytes = Vec::with_capacity(size);
-    serde_json::to_writer(&mut bytes, value)
-        .map_err(|_| host_session_error("retained response encoding"))?;
-    Ok(bytes)
+    Ok(frame)
 }
 impl ProductHostSession {
     /// Expose the same selected session ledger through the neutral retained table.
@@ -97,27 +75,21 @@ impl ProductHostSession {
         payload: &[u8],
         limit: u64,
     ) -> RetainedHostOutcome {
-        let response = if operation == "negotiate" {
-            #[derive(serde::Serialize)]
-            struct Negotiation<'a> {
-                contract: &'a str,
-                version: u32,
-                budget: SessionBudget,
+        let response = if operation == host_session::contract::OP_NEGOTIATE.as_str() {
+            if wire::decode_negotiation_call(payload).is_none() {
+                return RetainedHostOutcome::RejectedBeforeEffects;
             }
-            encode(
-                &Negotiation {
-                    contract: PRODUCT_HOST_SESSION_CONTRACT,
-                    version: PRODUCT_HOST_SESSION_VERSION,
-                    budget: self.budget(),
-                },
-                limit,
-            )
+            wire::negotiation_frame(self.budget())
+                .map_err(|_| host_session_error("retained response encoding"))
+                .and_then(|frame| bounded_outcome(frame, limit))
         } else {
-            let Ok(request) = serde_json::from_slice::<HostSessionRequest>(payload) else {
+            let Some(request) = wire::decode_request(operation, payload) else {
                 return RetainedHostOutcome::RejectedBeforeEffects;
             };
-            match self.request(request).await {
-                Ok(response) => encode(&response, limit),
+            match self.request(request.clone()).await {
+                Ok(response) => wire::response_frame(&request, &response)
+                    .map_err(|_| host_session_error("retained response encoding"))
+                    .and_then(|frame| bounded_outcome(frame, limit)),
                 Err(HostSessionClientError::Invalid(_) | HostSessionClientError::Unsupported) => {
                     return RetainedHostOutcome::RejectedBeforeEffects;
                 }
@@ -143,11 +115,10 @@ impl RetainedHostDispatch for ProductHostSession {
             .validate()
             .map_err(|_| host_session_error("invalid transport reservation"))?;
         if request_id == 0
-            || request.kind != bmux_plugin_sdk::ServiceKind::Query
-            || request.capability != PRODUCT_HOST_SESSION_CONTRACT
+            || request.kind != bmux_plugin_sdk::ServiceKind::Command
+            || request.capability != host_session::CAPABILITY
             || request.interface != PRODUCT_HOST_SESSION_CONTRACT
-            || !matches!(request.operation, "negotiate" | "request")
-            || (request.operation == "negotiate" && !request.payload.is_empty())
+            || !wire::is_operation(request.operation)
             || request.payload.len() > MAX_SESSION_ENVELOPE_BYTES
         {
             return Err(host_session_error("invalid retained product route"));

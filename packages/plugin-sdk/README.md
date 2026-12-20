@@ -246,7 +246,7 @@ sends (`PluginTuiSurface::page_message`). Every version 4 operation keeps its me
 
 ## Retained product host sessions (source-stage contract)
 
-`definition::host_session_models` owns `bcode.product-host-session/v1` models and
+`definition::host_session_models` owns the `product-host-session/v1` routing models and
 closed diagnostic codes. `definition::host_session` owns the same typed author
 client for static/native use. This is not another executor/ledger or ABI:
 `ProductHostSessionPort` must be bound by B4 to the actual retained session owner;
@@ -283,9 +283,14 @@ reservation/execution/cleanup behavior of that missing integration.
 port. `ProductAuthorContext::capture(scope, &call)` opens while the invocation is
 live, retaining only the independent port and exact scope. Its cached
 `retained_session(wait)` creates one transport namespace shared by context clones.
-`negotiate()` routes Query capability/interface `bcode.product-host-session/v1`,
-operation `negotiate`, empty bytes; the bounded reply is `SessionNegotiation`.
-Operation `request` carries unchanged product JSON requests/replies. Product UUIDs
+Every call is a Command on capability `bcode.product.host-session` and interface
+`product-host-session/v1` (declared in `bpdl/product-host-session.bpdl`), whose operation
+is the request's own (`negotiate`, `begin-job`, `start`, `observe`, ..., `list-operations`)
+carrying that operation's checked request frame; the outcome is the operation's response
+frame (`host_session::wire`). `negotiate()` answers the host's `SessionBudget`. Product
+payloads cross as base64. Request and outcome budgets bound these exact frames, plus the
+16-byte record header for outcomes: a frame is encoded (its fields are already bounded by
+validation or the producer's reservation) and measured before admission. Product UUIDs
 are never truncated/hashed into transport IDs. Monotonic transport IDs and original
 operation objects remain recorded through uncertain begin/read results.
 
@@ -294,7 +299,7 @@ async delays, not a blocking poll or busyloop. `recover(id)` never begins work;
 `transport_ids`/`transport_request` expose bounded local recovery evidence.
 `acknowledge_transport(id)` accepts only its retained transport receipt and never
 sends product Acknowledge implicitly. Verified negotiation is the sole automatic
-transport ack: after storing the exact contract/version/budget, receipt 1 is
+transport ack: after storing the verified budget, receipt 1 is
 acknowledged; failed ack is retained for exact retry. Its outcome reservation is
 reclaimed but a 512-byte metadata tombstone and one slot remain until owner release.
 Budgets with fewer than two slots fail closed rather than pretending to support

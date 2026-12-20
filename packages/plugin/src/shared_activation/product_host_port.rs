@@ -50,12 +50,11 @@ impl ProductHostSession {
         request
             .validate()
             .map_err(HostSessionClientError::Invalid)?;
-        super::retained_transport::validate_encoding(
+        bcode_plugin_sdk::definition::host_session::wire::bounded_request(
             &request,
-            bcode_plugin_sdk::definition::host_session_models::MAX_SESSION_ENVELOPE_BYTES as u64
-                + 16,
+            bcode_plugin_sdk::definition::host_session_models::MAX_SESSION_ENVELOPE_BYTES,
         )
-        .map_err(|_| HostSessionClientError::Invalid(SessionCode::RequestLimitExceeded))?;
+        .map_err(HostSessionClientError::Invalid)?;
         match request {
             Q::BeginJob {
                 request_id,
@@ -269,14 +268,9 @@ impl ProductHostSessionPort for ProductHostSession {
     }
     fn request(&self, request: Q) -> HostSessionFuture<'_> {
         Box::pin(async move {
-            let response = self.typed_request(request).await?;
-            super::retained_transport::validate_encoding(
-                &response,
-                bcode_plugin_sdk::definition::host_session_models::MAX_SESSION_ENVELOPE_BYTES
-                    as u64
-                    + 16,
-            )
-            .map_err(|_| HostSessionClientError::Uncertain(SessionCode::ResponseLimitExceeded))?;
+            let response = self.typed_request(request.clone()).await?;
+            bcode_plugin_sdk::definition::host_session::wire::bounded_response(&request, &response)
+                .map_err(HostSessionClientError::Uncertain)?;
             Ok(response)
         })
     }

@@ -1,0 +1,276 @@
+/// The retained product host session: the one session-local ledger through which a
+/// selected component keeps host work alive past the invocation that started it. Jobs
+/// reserve slots and bytes before admission; operations are recoverable by their
+/// idempotency identities; outcomes stay retained until explicitly acknowledged; release
+/// requires joined producers and acknowledged outcomes. Identifiers address records only
+/// through the owning retained port; they are not grants, handles or credentials.
+///
+/// It crosses the generic retained host transport: a call is one operation with its checked
+/// request frame, and its outcome is the operation's response frame. Product payloads cross
+/// as base64 strings of their exact bytes.
+plugin bcode.product_host_session version 1;
+
+capability PRODUCT_HOST_SESSION = bcode.product.host-session;
+
+/// Retained product host session operations. Every operation is a command.
+@capability(PRODUCT_HOST_SESSION)
+@interface-version(1)
+interface product-host-session {
+    /// Session-wide policy imposed by the selected owner.
+    record session-budget {
+        /// Simultaneously retained job identities, including tombstones.
+        max_jobs: u32,
+        /// Simultaneously retained operation identities, including tombstones.
+        max_operations: u32,
+        /// Maximum retained request bytes reserved by a job.
+        max_request_bytes: u32,
+        /// Maximum retained outcome bytes reserved by a job.
+        max_response_bytes: u32,
+        /// Total retention, including identity metadata and tombstones.
+        retained_bytes: u64,
+    }
+
+    /// Job-wide reservation, consumed before producer dispatch.
+    record job-reservation {
+        /// Maximum operations admitted within the job.
+        operations: u32,
+        /// Retained request capacity.
+        request_bytes: u32,
+        /// Entire worst-case outcome capacity, including bounded failure metadata.
+        response_bytes: u32,
+    }
+
+    /// Closed, secret-safe diagnostics. Effects are classified by the enclosing outcome,
+    /// never inferred from a code.
+    enum session-code {
+        /// Missing or unsupported contract.
+        unsupported_contract,
+        /// Invalid identity or operation fields.
+        invalid_request,
+        /// Zero, inconsistent or overflowing reservation policy.
+        invalid_budget,
+        /// Admission exhausted before dispatch.
+        capacity_exceeded,
+        /// The same request identity with different operation facts.
+        conflicting_request,
+        /// The owning port is unavailable; this does not prove no effects occurred.
+        unavailable,
+        /// Owner policy denied the operation.
+        permission_denied,
+        /// Admission is closed; observation and cleanup can remain available.
+        admissions_closed,
+        /// The job is not owned by this session.
+        unknown_job,
+        /// The operation is not owned by the job.
+        unknown_operation,
+        /// The receipt does not match the retained terminal result.
+        stale_receipt,
+        /// Producers or callbacks have not settled.
+        not_joined,
+        /// Outcomes remain unacknowledged.
+        unacknowledged_outcomes,
+        /// The encoded request exceeded its reservation.
+        request_limit_exceeded,
+        /// The producer response exceeded its retention bound; do not replay.
+        response_limit_exceeded,
+        /// The producer rejected cancellation before effects.
+        cancelled_before_effects,
+        /// The producer failed; this alone says nothing about effects.
+        producer_failed,
+        /// The outcome cannot be verified; retain explicit uncertainty.
+        invalid_response,
+    }
+
+    /// Generic operation classification.
+    enum service-kind {
+        /// A read-only query.
+        query,
+        /// A command.
+        command,
+        /// An event.
+        event,
+    }
+
+    /// A deadline.
+    record duration {
+        /// Whole seconds.
+        secs: u64,
+        /// Additional nanoseconds, below one second.
+        nanos: u32,
+    }
+
+    /// Reserve a job for a caller idempotency identity.
+    record begin-job-request {
+        /// The caller's idempotency identity.
+        request_id: uuid,
+        /// The job's reservation.
+        reservation: job-reservation,
+    }
+
+    /// Start one operation in a job. Identical retries resolve the existing operation.
+    record start-request {
+        /// Host-minted job identity.
+        job: uuid,
+        /// Caller idempotency identity, retained through session release.
+        request_id: uuid,
+        /// The negotiated capability.
+        capability: string,
+        /// Its classification.
+        kind: service-kind,
+        /// The negotiated interface.
+        interface: string,
+        /// The operation name.
+        operation: string,
+        /// The owning product operation's request bytes, base64.
+        payload: string,
+        /// The caller's own per-call deadline, when it sets one.
+        timeout: duration?,
+    }
+
+    /// One operation of a job.
+    record operation-ref {
+        /// The job.
+        job: uuid,
+        /// The operation.
+        operation: uuid,
+    }
+
+    /// Accept one exact retained outcome.
+    record acknowledge-request {
+        /// The job.
+        job: uuid,
+        /// The operation.
+        operation: uuid,
+        /// The terminal receipt observed.
+        receipt: uuid,
+    }
+
+    /// A page of jobs.
+    record list-jobs-request {
+        /// Continue after this job.
+        after: uuid?,
+        /// At most this many records, 1 to 256.
+        limit: u32,
+    }
+
+    /// A page of one job's operations.
+    record list-operations-request {
+        /// The job.
+        job: uuid,
+        /// Continue after this operation.
+        after: uuid?,
+        /// At most this many records, 1 to 256.
+        limit: u32,
+    }
+
+    /// A terminal classification; uncertainty never implies rollback.
+    variant session-outcome {
+        /// The product response bytes, base64, bounded by the prior reservation.
+        completed(string),
+        /// Verified rejection before effects.
+        rejected_before_effects(session-code),
+        /// A failed, oversized or unverifiable producer result; effects may have committed.
+        effects_unresolved {
+            /// Why.
+            code: session-code,
+            /// The bytes observed, when known.
+            observed_bytes: u64?,
+        },
+    }
+
+    /// A non-consuming observation of one operation.
+    variant observation {
+        /// Work exists but has not reached an authoritative terminal state.
+        pending,
+        /// The exact retained outcome.
+        terminal {
+            /// The receipt that acknowledges it.
+            receipt: uuid,
+            /// The outcome.
+            outcome: session-outcome,
+        },
+    }
+
+    /// A retained operation recovery record.
+    record operation-record {
+        /// Owning job.
+        job: uuid,
+        /// The operation.
+        operation: uuid,
+        /// The caller's original request identity.
+        request_id: uuid,
+        /// Whether its exact terminal receipt was accepted.
+        acknowledged: bool,
+    }
+
+    /// A retained job recovery record.
+    record job-record {
+        /// The job.
+        job: uuid,
+        /// Its begin request identity.
+        request_id: uuid,
+        /// Its retained reservation.
+        reservation: job-reservation,
+        /// New admissions are forbidden.
+        admissions_closed: bool,
+        /// All producers and callbacks settled.
+        joined: bool,
+        /// Release acknowledged; the tombstone remains until session release.
+        released: bool,
+    }
+
+    /// One bounded page of jobs.
+    record job-page {
+        /// The jobs, ordered by identity.
+        jobs: list<job-record>,
+        /// The cursor of the next page.
+        next: uuid?,
+    }
+
+    /// One bounded page of operations, including acknowledged identities.
+    record operation-page {
+        /// The operations, ordered by identity.
+        operations: list<operation-record>,
+        /// The cursor of the next page.
+        next: uuid?,
+    }
+
+    /// The session's policy; the first operation of every retained session.
+    command negotiate() -> session-budget;
+
+    /// Reserve or recover the job of a caller identity.
+    command begin-job(request: begin-job-request) -> result<uuid, session-code>;
+
+    /// Start or recover an operation; answers its identity, published before dispatch.
+    command start(request: start-request) -> result<uuid, session-code>;
+
+    /// Observe an operation without consuming its outcome, even after closure.
+    command observe(request: operation-ref) -> result<observation, session-code>;
+
+    /// Close a job's admissions; not cancellation, settlement or release.
+    command close-job(job: uuid) -> result<unit, session-code>;
+
+    /// Observe a job's settlement; answers whether its producers and callbacks settled.
+    command join-job(job: uuid) -> result<bool, session-code>;
+
+    /// Accept one exact retained outcome.
+    command acknowledge(request: acknowledge-request) -> result<unit, session-code>;
+
+    /// Release a joined job with acknowledged outcomes.
+    command release-job(job: uuid) -> result<unit, session-code>;
+
+    /// Reject new effects, keeping observation, join, acknowledgement and recovery.
+    command close-session() -> result<unit, session-code>;
+
+    /// Observe the settlement of every owned producer and callback.
+    command join-session() -> result<bool, session-code>;
+
+    /// Release after joined jobs and acknowledgements; tombstones clear last.
+    command release-session() -> result<unit, session-code>;
+
+    /// One bounded page of jobs.
+    command list-jobs(request: list-jobs-request) -> result<job-page, session-code>;
+
+    /// One bounded page of a job's operations.
+    command list-operations(request: list-operations-request) -> result<operation-page, session-code>;
+}

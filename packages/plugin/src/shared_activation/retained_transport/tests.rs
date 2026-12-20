@@ -1,9 +1,20 @@
 use super::{
-    Arc, HostSessionRequest, NativeRetainedReservationV1, PRODUCT_HOST_SESSION_CONTRACT,
-    PRODUCT_HOST_SESSION_VERSION, ProductHostSession, RETAINED_HOST_CONTROL_JOIN,
-    RetainedHostDispatch, RetainedHostObservation, RetainedHostOutcome, encode,
+    Arc, NativeRetainedReservationV1, PRODUCT_HOST_SESSION_CONTRACT, ProductHostSession,
+    RETAINED_HOST_CONTROL_JOIN, RetainedHostDispatch, RetainedHostObservation, RetainedHostOutcome,
+    bounded_outcome, host_session, wire,
 };
+use bcode_plugin_sdk::definition::host_session_models::HostSessionRequest;
 use bmux_plugin_sdk::abi::retained::RETAINED_HOST_VERSION;
+
+fn negotiation() -> bmux_plugin_sdk::HostServiceOwnedRequest {
+    bmux_plugin_sdk::HostServiceOwnedRequest::new(
+        host_session::CAPABILITY,
+        bmux_plugin_sdk::ServiceKind::Command,
+        PRODUCT_HOST_SESSION_CONTRACT,
+        "negotiate",
+        wire::negotiation_call().unwrap().1,
+    )
+}
 
 fn reservation() -> NativeRetainedReservationV1 {
     NativeRetainedReservationV1 {
@@ -23,13 +34,7 @@ async fn negotiation_retry_ack_is_transport_only_and_postclose_query_survives() 
         Arc::new(()),
     )
     .unwrap();
-    let request = bmux_plugin_sdk::HostServiceOwnedRequest::new(
-        PRODUCT_HOST_SESSION_CONTRACT,
-        bmux_plugin_sdk::ServiceKind::Query,
-        PRODUCT_HOST_SESSION_CONTRACT,
-        "negotiate",
-        Vec::new(),
-    );
+    let request = negotiation();
     let operation =
         RetainedHostDispatch::begin(&session, 1, &request.as_request(), reservation()).unwrap();
     assert_eq!(
@@ -47,23 +52,25 @@ async fn negotiation_retry_ack_is_transport_only_and_postclose_query_survives() 
             other @ RetainedHostObservation::Terminal { .. } => panic!("unexpected {other:?}"),
         }
     };
-    let negotiation: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(negotiation["contract"], PRODUCT_HOST_SESSION_CONTRACT);
-    assert_eq!(negotiation["version"], PRODUCT_HOST_SESSION_VERSION);
+    assert_eq!(
+        wire::decode_negotiation(&bytes).unwrap(),
+        bcode_plugin_sdk::definition::host_session::ProductHostSessionPort::budget(&session)
+    );
     assert!(RetainedHostDispatch::acknowledge(&session, operation, receipt + 1).is_err());
     RetainedHostDispatch::acknowledge(&session, operation, receipt).unwrap();
     RetainedHostDispatch::acknowledge(&session, operation, receipt).unwrap();
     assert!(!RetainedHostDispatch::release(&session).unwrap());
+    let (operation_name, frame) = wire::request_call(&HostSessionRequest::ListJobs {
+        after: None,
+        limit: 1,
+    })
+    .unwrap();
     let request2 = bmux_plugin_sdk::HostServiceOwnedRequest::new(
         request.capability.clone(),
         request.kind,
         request.interface.clone(),
-        "request",
-        serde_json::to_vec(&HostSessionRequest::ListJobs {
-            after: None,
-            limit: 1,
-        })
-        .unwrap(),
+        operation_name.as_str(),
+        frame,
     );
     assert!(
         RetainedHostDispatch::begin(&session, 1, &request2.as_request(), reservation()).is_err()
@@ -86,9 +93,53 @@ async fn negotiation_retry_ack_is_transport_only_and_postclose_query_survives() 
     super::super::product_host_tests::finish(&instance, &activation).await;
 }
 #[test]
-fn encoding_counts_before_allocation_including_header() {
-    assert!(encode(&"abc", 20).is_err());
-    assert_eq!(encode(&"abc", 21).unwrap(), b"\"abc\"");
+fn outcome_bound_counts_the_frame_and_its_header() {
+    assert!(bounded_outcome(vec![0; 4], 19).is_err());
+    assert_eq!(bounded_outcome(vec![0; 4], 20).unwrap().len(), 4);
+}
+
+/// The outcome budget bounds the exact response frame plus the record header: a reservation
+/// exactly that large completes, one byte smaller is a response limit, never a truncation.
+#[tokio::test]
+async fn outcome_budget_admits_the_exact_frame_and_rejects_one_byte_less() {
+    let (instance, activation) = super::super::product_host_tests::active();
+    let session = ProductHostSession::new(
+        &activation,
+        bmux_plugin_sdk::definition::PluginHostServices::new(|_| panic!("no fallback")),
+        Arc::new(()),
+    )
+    .unwrap();
+    let budget =
+        bcode_plugin_sdk::definition::host_session::ProductHostSessionPort::budget(&session);
+    let exact = wire::negotiation_frame(budget).unwrap().len() as u64
+        + u64::from(bmux_plugin_sdk::abi::retained::RETAINED_HOST_RECORD_HEADER_BYTES);
+    let request = negotiation();
+    for (id, limit, fits) in [(1, exact, true), (2, exact - 1, false)] {
+        let reservation = NativeRetainedReservationV1 {
+            max_outcome_bytes: limit,
+            ..reservation()
+        };
+        let operation =
+            RetainedHostDispatch::begin(&session, id, &request.as_request(), reservation).unwrap();
+        let (receipt, outcome) = loop {
+            match RetainedHostDispatch::observe(&session, operation, 4096).unwrap() {
+                RetainedHostObservation::Pending => tokio::task::yield_now().await,
+                RetainedHostObservation::Terminal { receipt, outcome } => break (receipt, outcome),
+            }
+        };
+        match outcome {
+            RetainedHostOutcome::Completed(bytes) if fits => {
+                assert_eq!(wire::decode_negotiation(&bytes).unwrap(), budget);
+            }
+            RetainedHostOutcome::ResponseLimitExceeded { .. } if !fits => {}
+            other => panic!("limit {limit}: unexpected {other:?}"),
+        }
+        RetainedHostDispatch::acknowledge(&session, operation, receipt).unwrap();
+    }
+    assert!(RetainedHostDispatch::control(&session, 0, RETAINED_HOST_CONTROL_JOIN).unwrap());
+    session.join().await.unwrap();
+    session.release().unwrap();
+    super::super::product_host_tests::finish(&instance, &activation).await;
 }
 
 #[tokio::test]
@@ -102,13 +153,7 @@ async fn lookup_after_close_preserves_mapping_budget_and_ack_tombstone() {
         Arc::new(()),
     )
     .unwrap();
-    let request = bmux_plugin_sdk::HostServiceOwnedRequest::new(
-        PRODUCT_HOST_SESSION_CONTRACT,
-        bmux_plugin_sdk::ServiceKind::Query,
-        PRODUCT_HOST_SESSION_CONTRACT,
-        "negotiate",
-        vec![],
-    );
+    let request = negotiation();
     let operation =
         RetainedHostDispatch::begin(&session, 9, &request.as_request(), reservation()).unwrap();
     session.close().unwrap();
@@ -127,7 +172,7 @@ async fn lookup_after_close_preserves_mapping_budget_and_ack_tombstone() {
         None
     );
     let mut wrong = request.clone();
-    wrong.kind = bmux_plugin_sdk::ServiceKind::Command;
+    wrong.kind = bmux_plugin_sdk::ServiceKind::Query;
     assert!(RetainedHostDispatch::lookup(&session, 9, &wrong.as_request(), reservation()).is_err());
     let mut wrong = reservation();
     wrong.max_outcome_bytes += 1;

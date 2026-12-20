@@ -6,6 +6,7 @@ use super::{
 };
 #[cfg(test)]
 mod tests;
+use super::wire;
 use crate::definition::host_session_models::{
     HostSessionRequest, HostSessionResponse, MAX_SESSION_ENVELOPE_BYTES,
     PRODUCT_HOST_SESSION_CONTRACT, PRODUCT_HOST_SESSION_VERSION, SessionBudget, SessionCode,
@@ -15,7 +16,6 @@ use bmux_plugin_sdk::abi::retained::{
     NativeRetainedReservationV1, RETAINED_HOST_RECORD_HEADER_BYTES, RETAINED_HOST_VERSION,
     RetainedHostObservation, RetainedHostOperation, RetainedHostOutcome, RetainedHostPort,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -40,18 +40,6 @@ impl RetainedSessionWait for TokioRetainedSessionWait {
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(tokio::time::sleep(duration))
     }
-}
-
-/// Exact, bounded negotiation reply returned by the host through the retained port.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionNegotiation {
-    /// Must equal the requested product contract, not an alias/fallback.
-    pub contract: String,
-    /// Exact independently negotiated schema version.
-    pub version: u32,
-    /// Host-selected policy, never reconstructed from caller authority claims.
-    pub budget: SessionBudget,
 }
 
 /// Author-local capability captured while the invoking host port is still live.
@@ -172,7 +160,8 @@ struct Record {
 struct State {
     next_id: u64,
     records: BTreeMap<u64, Record>,
-    negotiation: Option<SessionNegotiation>,
+    // The negotiated host policy, verified once.
+    negotiation: Option<SessionBudget>,
     reserved: u64,
     released: bool,
     admissions_closed: bool,
@@ -230,22 +219,17 @@ impl RetainedProductHostSession {
                     SessionCode::AdmissionsClosed,
                 ));
             }
-            let negotiation = state.negotiation.clone();
+            let negotiation = state.negotiation;
             drop(state);
             negotiation
         };
         if existing.is_none() {
             let id = self.begin(None)?;
             let bytes = self.read(id).await?;
-            let negotiation: SessionNegotiation =
-                serde_json::from_slice(&bytes).map_err(|_| uncertain())?;
-            if negotiation.contract != PRODUCT_HOST_SESSION_CONTRACT
-                || negotiation.version != PRODUCT_HOST_SESSION_VERSION
-            {
-                return Err(HostSessionClientError::Unsupported);
-            }
+            // The negotiation call's checked frame names this exact contract; a host
+            // serving another rejects it, so the answer is this contract's budget.
+            let negotiation = wire::decode_negotiation(&bytes).map_err(|_| uncertain())?;
             negotiation
-                .budget
                 .validate()
                 .map_err(HostSessionClientError::Invalid)?;
             let mut state = self.state.lock().map_err(|_| uncertain())?;
@@ -262,7 +246,7 @@ impl RetainedProductHostSession {
         // ack leaves the same operation+receipt for retry; no product ack is sent.
         self.acknowledge_transport(1)?;
         let state = self.state.lock().map_err(|_| uncertain())?;
-        let budget = state.negotiation.as_ref().ok_or_else(uncertain)?.budget;
+        let budget = state.negotiation.ok_or_else(uncertain)?;
         // Negotiation keeps one 512-byte identity tombstone and one slot. A
         // session unable to accommodate it plus a request fails closed.
         if state.reserved > budget.retained_bytes || budget.max_operations < 2 {
@@ -320,28 +304,9 @@ impl RetainedProductHostSession {
                 SessionCode::AdmissionsClosed,
             ));
         }
-        // Retain this guard through reservation and serialization: duplicate
-        // admission and aggregate accounting remain one atomic transition.
-        let ReservedRequest { id, request_len } = reserve_request(&mut state, request)?;
-        // All byte/slot capacity is charged now. Serializing into exactly counted
-        // capacity cannot introduce an unreserved request buffer.
-        let mut payload = Vec::with_capacity(request_len);
-        if let Some(request) = state
-            .records
-            .get(&id)
-            .and_then(|record| record.request.as_ref())
-            && (serde_json::to_writer(&mut payload, request).is_err()
-                || payload.len() != request_len)
-        {
-            state.records.get_mut(&id).ok_or_else(uncertain)?.publishing = false;
-            return Err(uncertain());
-        }
-        state
-            .records
-            .get_mut(&id)
-            .ok_or_else(uncertain)?
-            .facts
-            .payload = payload;
+        // Retain this guard through reservation: duplicate admission and aggregate
+        // accounting remain one atomic transition, charged by the exact frame.
+        let id = reserve_request(&mut state, request)?;
         drop(state);
         // Retain the published request identity even if begin's response is lost.
         // Never retry begin after an ambiguous result or under a different ID.
@@ -470,10 +435,10 @@ impl RetainedProductHostSession {
     fn cached_bytes(&self, id: u64) -> Result<Option<Vec<u8>>, HostSessionClientError> {
         let state = self.state.lock().map_err(|_| uncertain())?;
         if id == 1
-            && let Some(negotiation) = state.negotiation.clone()
+            && let Some(negotiation) = state.negotiation
         {
             drop(state);
-            return serde_json::to_vec(&negotiation)
+            return wire::negotiation_frame(negotiation)
                 .map(Some)
                 .map_err(|_| uncertain());
         }
@@ -502,16 +467,11 @@ impl RetainedProductHostSession {
         transport_id: u64,
     ) -> Result<HostSessionResponse, HostSessionClientError> {
         let bytes = self.read(transport_id).await?;
-        let response: HostSessionResponse =
-            serde_json::from_slice(&bytes).map_err(|_| uncertain())?;
-        let state = self.state.lock().map_err(|_| uncertain())?;
-        let request = state
-            .records
-            .get(&transport_id)
-            .and_then(|record| record.request.as_ref())
+        let request = self
+            .transport_request(transport_id)?
             .ok_or_else(uncertain)?;
-        super::validate_response(request, &response).map_err(HostSessionClientError::Uncertain)?;
-        drop(state);
+        let response = wire::decode_response(&request, &bytes).map_err(|_| uncertain())?;
+        super::validate_response(&request, &response).map_err(HostSessionClientError::Uncertain)?;
         if matches!(response, HostSessionResponse::AdmissionsClosed)
             && matches!(
                 self.transport_request(transport_id)?,
@@ -628,7 +588,7 @@ impl ProductHostSessionPort for RetainedProductHostSession {
         self.state
             .lock()
             .ok()
-            .and_then(|state| state.negotiation.as_ref().map(|reply| reply.budget))
+            .and_then(|state| state.negotiation)
             .unwrap_or(SessionBudget {
                 max_jobs: 0,
                 max_operations: 0,
@@ -644,35 +604,39 @@ impl ProductHostSessionPort for RetainedProductHostSession {
         })
     }
 }
-struct ReservedRequest {
-    id: u64,
-    request_len: usize,
-}
-
-// Caller holds the same admission mutex before and after this helper. Count and
-// reserve all bytes/slots, then publish the recoverable identity before allocation.
+// Caller holds the same admission mutex before and after this helper. Charge all
+// bytes/slots by the exact request frame, then publish the recoverable identity.
+//
+// The frame is encoded before admission: every field it carries is already bounded by
+// request validation (identifiers, page sizes and the payload cap), so the transient
+// encoding is bounded, and a frame over its budget is dropped without being admitted.
 fn reserve_request(
     state: &mut State,
     request: Option<HostSessionRequest>,
-) -> Result<ReservedRequest, HostSessionClientError> {
+) -> Result<u64, HostSessionClientError> {
     let (max_request, max_response, slots, byte_limit) = match &state.negotiation {
-        Some(reply) => (
-            reply.budget.max_request_bytes as usize,
-            (reply.budget.max_response_bytes as usize).min(
+        Some(budget) => (
+            budget.max_request_bytes as usize,
+            (budget.max_response_bytes as usize).min(
                 MAX_SESSION_ENVELOPE_BYTES
                     .saturating_sub(RETAINED_HOST_RECORD_HEADER_BYTES as usize),
             ),
-            u64::from(reply.budget.max_operations),
-            reply.budget.retained_bytes,
+            u64::from(budget.max_operations),
+            budget.retained_bytes,
         ),
         None if request.is_none() => (0, 4096, 1, 8192),
         None => return Err(HostSessionClientError::Unsupported),
     };
-    // Count escaped identifiers, envelope tags and byte-array encoding, not
-    // just original payload bytes, before allocation or budget admission.
-    let request_len = request
-        .as_ref()
-        .map_or(Ok(0), |request| encoded_size(request, max_request))?;
+    let (operation, frame) = match &request {
+        Some(request) => (
+            wire::request_call(request)
+                .map_err(HostSessionClientError::Invalid)?
+                .0,
+            wire::bounded_request(request, max_request).map_err(HostSessionClientError::Invalid)?,
+        ),
+        None => wire::negotiation_call().map_err(|_| uncertain())?,
+    };
+    let request_len = frame.len();
     let capacity = (max_response as u64)
         .checked_add(u64::from(RETAINED_HOST_RECORD_HEADER_BYTES))
         .ok_or_else(uncertain)?;
@@ -704,11 +668,11 @@ fn reserve_request(
             reserved,
             outcome_capacity: capacity,
             facts: bmux_plugin_sdk::HostServiceOwnedRequest::new(
+                super::CAPABILITY,
+                bmux_plugin_sdk::ServiceKind::Command,
                 PRODUCT_HOST_SESSION_CONTRACT,
-                bmux_plugin_sdk::ServiceKind::Query,
-                PRODUCT_HOST_SESSION_CONTRACT,
-                if id == 1 { "negotiate" } else { "request" },
-                Vec::new(),
+                operation.as_str(),
+                frame,
             ),
             reservation: NativeRetainedReservationV1 {
                 size: u32::try_from(std::mem::size_of::<NativeRetainedReservationV1>())
@@ -720,7 +684,7 @@ fn reserve_request(
             },
         },
     );
-    Ok(ReservedRequest { id, request_len })
+    Ok(id)
 }
 
 const fn uncertain() -> HostSessionClientError {
@@ -738,36 +702,6 @@ fn classify_open_error(error: &bmux_plugin_sdk::PluginError) -> HostSessionClien
         _ => HostSessionClientError::Uncertain(SessionCode::Unavailable),
     }
 }
-fn encoded_size(
-    value: &impl serde::Serialize,
-    limit: usize,
-) -> Result<usize, HostSessionClientError> {
-    struct Counter {
-        bytes: usize,
-        limit: usize,
-    }
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self
-                .bytes
-                .checked_add(bytes.len())
-                .filter(|total| *total <= self.limit)
-                .ok_or_else(|| std::io::Error::other("request bound"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter {
-        bytes: 0,
-        limit: limit.min(MAX_SESSION_ENVELOPE_BYTES),
-    };
-    serde_json::to_writer(&mut counter, value)
-        .map_err(|_| HostSessionClientError::Invalid(SessionCode::RequestLimitExceeded))?;
-    Ok(counter.bytes)
-}
-
 fn conflicts(left: &HostSessionRequest, right: &HostSessionRequest) -> bool {
     match (left, right) {
         (

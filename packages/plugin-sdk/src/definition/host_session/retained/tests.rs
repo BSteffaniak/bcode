@@ -49,9 +49,9 @@ impl RetainedHostDispatch for Dispatch {
         request: &bmux_plugin_sdk::HostServiceRequest<'_>,
         reservation: NativeRetainedReservationV1,
     ) -> bmux_plugin_sdk::Result<u64> {
-        assert_eq!(request.capability, PRODUCT_HOST_SESSION_CONTRACT);
+        assert_eq!(request.capability, super::super::CAPABILITY);
         assert_eq!(request.interface, PRODUCT_HOST_SESSION_CONTRACT);
-        assert_eq!(request.kind, bmux_plugin_sdk::ServiceKind::Query);
+        assert_eq!(request.kind, bmux_plugin_sdk::ServiceKind::Command);
         assert_eq!(reservation.operation_slots, 1);
         assert_eq!(reservation.reserved, 0);
         let mut requests = self.requests.lock().unwrap();
@@ -114,24 +114,20 @@ impl RetainedHostDispatch for Dispatch {
         let requests = self.requests.lock().unwrap();
         let (operation, payload, reserved) = requests.get(&id).unwrap();
         let bytes = if operation == "negotiate" {
-            assert_eq!(payload.as_slice(), &[] as &[u8]);
-            serde_json::to_vec(&SessionNegotiation {
-                contract: PRODUCT_HOST_SESSION_CONTRACT.into(),
-                version: PRODUCT_HOST_SESSION_VERSION,
-                budget: SessionBudget {
-                    max_jobs: 2,
-                    max_operations: 8,
-                    max_request_bytes: 4096,
-                    max_response_bytes: 4096,
-                    retained_bytes: 65_536,
-                },
+            assert!(wire::decode_negotiation_call(payload).is_some());
+            wire::negotiation_frame(SessionBudget {
+                max_jobs: 2,
+                max_operations: 8,
+                max_request_bytes: 4096,
+                max_response_bytes: 4096,
+                retained_bytes: 65_536,
             })
             .unwrap()
         } else {
-            let request: HostSessionRequest = serde_json::from_slice(payload).unwrap();
-            let reply = match request {
+            let request = wire::decode_request(operation, payload).unwrap();
+            let reply = match &request {
                 HostSessionRequest::BeginJob { request_id, .. } => {
-                    HostSessionResponse::JobBegun { job: request_id }
+                    HostSessionResponse::JobBegun { job: *request_id }
                 }
                 HostSessionRequest::Observe { .. } | HostSessionRequest::JoinJob { .. } => {
                     HostSessionResponse::Pending
@@ -141,7 +137,7 @@ impl RetainedHostDispatch for Dispatch {
                     code: SessionCode::InvalidRequest,
                 },
             };
-            serde_json::to_vec(&reply).unwrap()
+            wire::response_frame(&request, &reply).unwrap()
         };
         assert!(bytes.len() as u64 + u64::from(RETAINED_HOST_RECORD_HEADER_BYTES) <= *reserved);
         drop(requests);
@@ -185,14 +181,17 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
     }
 }
 #[test]
-fn hostile_session_negotiation_fields_are_not_authority() {
-    let value = serde_json::json!({
-        "contract": PRODUCT_HOST_SESSION_CONTRACT, "version": 1,
-        "budget": { "max_jobs": 1, "max_operations": 2, "max_request_bytes": 64,
-            "max_response_bytes": 64, "retained_bytes": 1024 },
-        "activation": "fabricated",
-    });
-    assert!(serde_json::from_value::<SessionNegotiation>(value).is_err());
+fn only_a_negotiation_answer_frame_negotiates() {
+    let (_, call) = wire::negotiation_call().unwrap();
+    // A request frame, a foreign answer and stray bytes are not a budget.
+    assert!(wire::decode_negotiation(&call).is_err());
+    assert!(wire::decode_negotiation(b"{\"max_jobs\":1}").is_err());
+    let answer = wire::response_frame(
+        &HostSessionRequest::JoinSession,
+        &HostSessionResponse::Joined,
+    )
+    .unwrap();
+    assert!(wire::decode_negotiation(&answer).is_err());
 }
 
 #[test]
@@ -391,17 +390,19 @@ fn exact_escaped_envelope_and_exhausted_budget_reject_before_transport_begin() {
         payload: vec![255; 128],
         timeout: None,
     };
-    let size = serde_json::to_vec(&request).unwrap().len();
-    assert_eq!(encoded_size(&request, size).unwrap(), size);
-    adapter
-        .state
-        .lock()
-        .unwrap()
-        .negotiation
-        .as_mut()
-        .unwrap()
-        .budget
-        .max_request_bytes = u32::try_from(size - 1).unwrap();
+    // The budget bounds the exact frame the request crosses as.
+    let size = wire::request_call(&request).unwrap().1.len();
+    let set_max_request = |bytes: usize| {
+        adapter
+            .state
+            .lock()
+            .unwrap()
+            .negotiation
+            .as_mut()
+            .unwrap()
+            .max_request_bytes = u32::try_from(bytes).unwrap();
+    };
+    set_max_request(size - 1);
     assert!(matches!(
         adapter.begin_transport_request(request.clone()),
         Err(HostSessionClientError::Invalid(
@@ -409,18 +410,39 @@ fn exact_escaped_envelope_and_exhausted_budget_reject_before_transport_begin() {
         ))
     ));
     assert_eq!(adapter.transport_ids().unwrap(), vec![1]);
+    set_max_request(size);
+    let admitted = adapter.begin_transport_request(request.clone()).unwrap();
+    assert_eq!(adapter.transport_ids().unwrap(), vec![1, admitted]);
+    assert_eq!(
+        dispatch.requests.lock().unwrap()[&admitted].1.len(),
+        size,
+        "the transport carries exactly the frame the budget admitted"
+    );
+    let HostSessionRequest::Start { request_id, .. } = &request else {
+        unreachable!()
+    };
+    let another = HostSessionRequest::Start {
+        job: uuid::Uuid::from_u128(1),
+        request_id: uuid::Uuid::from_u128(request_id.as_u128() + 1),
+        capability: "bcode.product".into(),
+        kind: bmux_plugin_sdk::ServiceKind::Query,
+        interface: "example/v1".into(),
+        operation: "read".into(),
+        payload: vec![255; 128],
+        timeout: None,
+    };
     let mut state = adapter.state.lock().unwrap();
-    let budget = &mut state.negotiation.as_mut().unwrap().budget;
+    let budget = state.negotiation.as_mut().unwrap();
     budget.max_request_bytes = 4096;
     budget.retained_bytes = 512;
     drop(state);
     assert!(matches!(
-        adapter.begin_transport_request(request),
+        adapter.begin_transport_request(another),
         Err(HostSessionClientError::Invalid(
             SessionCode::CapacityExceeded
         ))
     ));
-    assert_eq!(dispatch.requests.lock().unwrap().len(), 1);
+    assert_eq!(dispatch.requests.lock().unwrap().len(), 2);
 }
 #[test]
 fn conflicting_request_identity_rejects_and_closed_session_keeps_join_observable() {
@@ -574,7 +596,6 @@ fn one_slot_negotiated_budget_does_not_pretend_to_admit_product_requests() {
         .negotiation
         .as_mut()
         .unwrap()
-        .budget
         .max_operations = 1;
     assert!(matches!(
         ready(adapter.negotiate()),
@@ -617,11 +638,11 @@ impl RetainedHostDispatch for Legacy {
 #[test]
 fn lookup_v1_unsupported_and_cross_owner_absence_do_not_replay() {
     let facts = bmux_plugin_sdk::HostServiceOwnedRequest::new(
-        PRODUCT_HOST_SESSION_CONTRACT,
-        bmux_plugin_sdk::ServiceKind::Query,
+        super::super::CAPABILITY,
+        bmux_plugin_sdk::ServiceKind::Command,
         PRODUCT_HOST_SESSION_CONTRACT,
         "negotiate",
-        vec![],
+        wire::negotiation_call().unwrap().1,
     );
     let reservation = NativeRetainedReservationV1 {
         size: u32::try_from(std::mem::size_of::<NativeRetainedReservationV1>()).unwrap(),
