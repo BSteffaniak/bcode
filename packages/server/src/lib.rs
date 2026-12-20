@@ -61523,6 +61523,10 @@ library = "libbcode_shell_plugin.dylib"
         if initial.outcome.is_some() {
             return (initial, false);
         }
+        // Keep the migration in its backup copy until every "while migrating" assertion has
+        // run: how fast the copy finishes must not decide whether it is still active.
+        let copy_hold =
+            session_migration_execution::backup_copy_hold::BackupCopyHold::install(session_id);
         let mut observer = client
             .connect("legacy-migration-observer-test")
             .await
@@ -61547,26 +61551,27 @@ library = "libbcode_shell_plugin.dylib"
             joined.progress.stage >= bcode_session_models::SessionMigrationStage::CopyingBackup,
             "responsiveness probe must run after backup copy begins"
         );
-        let unrelated_started = std::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(1), client.ping())
+        // The copy cannot finish until released below, so an answered ping shows unrelated
+        // requests are served while a migration is active, not queued behind it.
+        client
+            .ping()
             .await
-            .expect("active migration starved unrelated ping")
             .expect("unrelated ping during migration");
-        assert!(
-            unrelated_started.elapsed() < Duration::from_secs(1),
-            "unrelated ping exceeded migration responsiveness threshold"
-        );
         for stop in [
             client.server_stop_if_idle().await,
             client.server_stop().await,
         ] {
-            assert!(matches!(
-                stop,
-                Err(bcode_client::ClientError::Server { code, message })
-                    if code == server_operations::StopBlocked::code()
-                        && message == server_operations::StopBlocked::message()
-            ));
+            assert!(
+                matches!(
+                    &stop,
+                    Err(bcode_client::ClientError::Server { code, message })
+                        if code == server_operations::StopBlocked::code()
+                            && message == server_operations::StopBlocked::message()
+                ),
+                "stop during an active migration must be refused: {stop:?}"
+            );
         }
+        copy_hold.release();
         drop(initiator);
 
         let mut snapshot = joined;

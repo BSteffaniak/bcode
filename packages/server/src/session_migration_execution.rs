@@ -287,6 +287,82 @@ fn check_maintenance_cancelled(control: &MaintenanceMigrationControl) -> Result<
 
 use bcode_session_migration::SessionMigrationProgressReporter as MigrationExecutionProgress;
 
+/// Test-only holds that keep one session's migration inside its backup copy.
+///
+/// A test asserting what the daemon does *while* a migration runs (refusing to stop, staying
+/// responsive) must know the migration is still running when it asserts. Without a hold that
+/// depends on how fast the copy finishes relative to the test's own requests. A hold is keyed
+/// by session, so concurrent tests' migrations never wait on it.
+#[cfg(test)]
+pub mod backup_copy_hold {
+    use bcode_session_models::SessionId;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+    #[derive(Default)]
+    struct Hold {
+        released: Mutex<bool>,
+        changed: Condvar,
+    }
+
+    static HOLDS: Mutex<BTreeMap<SessionId, Arc<Hold>>> = Mutex::new(BTreeMap::new());
+
+    /// Keeps `session_id`'s migration in its backup copy until released or dropped.
+    pub struct BackupCopyHold {
+        session_id: SessionId,
+        hold: Arc<Hold>,
+    }
+
+    impl BackupCopyHold {
+        /// Hold the next backup copy of `session_id` once it reports that copying began.
+        pub fn install(session_id: SessionId) -> Self {
+            let hold = Arc::new(Hold::default());
+            HOLDS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(session_id, Arc::clone(&hold));
+            Self { session_id, hold }
+        }
+
+        /// Let the held copy continue.
+        pub fn release(&self) {
+            *self
+                .hold
+                .released
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = true;
+            self.hold.changed.notify_all();
+        }
+    }
+
+    impl Drop for BackupCopyHold {
+        fn drop(&mut self) {
+            HOLDS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.session_id);
+            self.release();
+        }
+    }
+
+    /// Block the (blocking-pool) backup copy of `session_id` while a hold is installed.
+    pub(super) fn wait(session_id: SessionId) {
+        let hold = HOLDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&session_id)
+            .cloned();
+        if let Some(hold) = hold {
+            let released = hold.released.lock().unwrap_or_else(PoisonError::into_inner);
+            drop(
+                hold.changed
+                    .wait_while(released, |released| !*released)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+    }
+}
+
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
 
@@ -430,7 +506,15 @@ async fn create_verified_migration_backup(
     let backup_progress = progress.cloned().map(|progress| {
         Arc::new(
             move |update: bcode_session_models::SessionMigrationProgress| {
+                #[cfg(test)]
+                let copying = update.stage == SessionMigrationStage::CopyingBackup;
                 progress.publish(update);
+                // The callback runs on the backup's blocking thread, after the stage is
+                // observable, so a test can wait for it and then hold the copy there.
+                #[cfg(test)]
+                if copying {
+                    backup_copy_hold::wait(session_id);
+                }
             },
         ) as bcode_session_migration::BackupProgressCallback
     });
