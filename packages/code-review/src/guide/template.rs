@@ -55,7 +55,7 @@ changes</bc-area></bc-impact>.\n\
 * Diagram: <bc-diagram type=\"mermaid\" caption=\"Request path\">sequenceDiagram\n\
 A->>B: request</bc-diagram> for graphs a flow cannot hold (sequences, states, branching). \
 Bcode draws Mermaid itself, offline: as an image in the panel where the terminal shows images \
-(its source text otherwise) and as SVG in the browser view and exports. A ```mermaid fence in \
+(as box-drawing text otherwise) and as SVG in the browser view and exports. A ```mermaid fence in \
 a markdown body is drawn the same way.\n\
 Use <table> (a header row, one row per item) for comparisons with several columns and \
 <dl><dt>Term</dt><dd>meaning</dd></dl> for glossaries. Markdown (the default body_format) suits \

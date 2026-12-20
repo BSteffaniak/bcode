@@ -313,7 +313,7 @@ fn components_lay_out_side_by_side_when_wide_and_stacked_when_narrow() {
 
 #[cfg(feature = "html-pages")]
 #[test]
-fn a_mermaid_block_is_drawn_as_an_image_from_the_bundled_library() {
+fn a_mermaid_block_is_drawn_natively_as_an_image() {
     set_graphics(true);
     let palette = bcode_page::style::PagePalette::dark();
     let rendering = styled(

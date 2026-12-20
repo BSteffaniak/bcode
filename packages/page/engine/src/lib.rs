@@ -11,8 +11,9 @@
 //!   rasterizes its image islands when the terminal shows images. Hosts call it off the draw
 //!   path. Engine panics are caught by the engine and reported as error snapshots; the worker
 //!   keeps their messages out of the terminal.
-//! * **Diagrams.** With graphics, a page's Mermaid blocks are drawn to SVG by the built-in
-//!   Mermaid before it loads ([`diagrams`]), cached by content.
+//! * **Diagrams.** A page's Mermaid blocks are drawn natively by `bmux_mermaid` before it
+//!   loads ([`diagrams`]): as SVG with graphics, as a box-drawing text grid without, cached by
+//!   content. No script or JS engine is involved.
 //! * **Libraries.** Fetched scripts and stylesheets a page references by digest load through
 //!   [`libraries::PageLibraries`] (the host's [`libraries::LibraryReader`], verified, cached
 //!   for the process within a memory budget) before the page loads, off the draw path.
@@ -167,11 +168,7 @@ impl PageLayoutWorker {
             ))
             .with_console(Arc::new(live::LogConsole))
             .with_storage(Arc::clone(&storage) as Arc<dyn bmux_html::StorageHook>);
-        let diagrams = Arc::new(diagrams::DiagramRenderer::new(
-            engine.clone(),
-            Arc::clone(&libraries),
-            config.limits,
-        ));
+        let diagrams = Arc::new(diagrams::DiagramRenderer::new());
         Self {
             inner: Arc::new(WorkerInner {
                 engine,
@@ -373,8 +370,8 @@ impl PageLayoutWorker {
     }
 
     /// `page` as it is laid out: without styles of its own, with the base stylesheet in the
-    /// host's palette ([`Self::set_palette`]); with graphics, its diagram blocks drawn by the
-    /// built-in Mermaid ([`diagrams`]); without, its diagram sources show as text.
+    /// host's palette ([`Self::set_palette`]); its diagram blocks drawn natively
+    /// ([`diagrams`]): as SVG with graphics, as box-drawing text without.
     #[must_use]
     pub fn prepared(&self, page: &PageRef, dark: bool, graphics: bool) -> Arc<PageRef> {
         let palette = self
@@ -393,10 +390,7 @@ impl PageLayoutWorker {
             }
             _ => Arc::new(page.clone()),
         };
-        if !graphics {
-            return page;
-        }
-        self.inner.diagrams.expand(&page, dark)
+        self.inner.diagrams.expand(&page, dark, graphics)
     }
 
     /// The renderer of diagram blocks, shared with this worker.

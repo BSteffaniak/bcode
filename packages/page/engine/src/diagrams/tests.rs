@@ -1,7 +1,13 @@
-//! The built-in Mermaid draws diagram blocks from the binary, offline, cached by content.
+//! Diagram blocks are drawn natively by `bmux_mermaid`, offline, with no script or JS
+//! engine, and cached by content.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use bcode_page_models::{PageId, PagePolicy};
 
 use super::*;
-use crate::{PageCancellation, PageLayoutWorker};
+use crate::{PageCancellation, PageEngineConfig, PageLayoutWorker};
 
 fn page(id: &str, html: &str) -> PageRef {
     bcode_page::page_ref(
@@ -14,9 +20,9 @@ fn page(id: &str, html: &str) -> PageRef {
     )
 }
 
-/// A page with a flowchart and a broken diagram is laid out: the flowchart becomes an SVG
-/// figure drawn from the built-in bundle (there is no library reader, session or network),
-/// the broken one keeps its source with the reason, and both are reused from the cache.
+/// A page with a flowchart and a broken diagram is laid out: with graphics the flowchart
+/// becomes an SVG figure, without it a box-drawing text grid; the broken one keeps its source
+/// with the reason, and both are reused from the cache.
 fn scenario(engine: bmux_html::HtmlEngine, raster: bool) {
     let worker = PageLayoutWorker::with_engine(engine);
     assert!(!worker.has_library_reader(), "nothing is fetched or read");
@@ -40,7 +46,7 @@ fn scenario(engine: bmux_html::HtmlEngine, raster: bool) {
     assert!(
         expanded_html.contains("bc-diagram-failed")
             && expanded_html.contains("this is not a diagram"),
-        "a diagram Mermaid cannot draw keeps its source"
+        "a diagram that cannot be drawn keeps its source"
     );
     assert!(
         expanded_html.contains(&bcode_page::style::hex(palette.accent)),
@@ -50,11 +56,16 @@ fn scenario(engine: bmux_html::HtmlEngine, raster: bool) {
     let again = Instant::now();
     let cached = worker.prepared(&page, true, true);
     assert!(Arc::ptr_eq(&cached, &expanded) || cached.html == expanded.html);
-    assert!(again.elapsed() < first, "the second expansion is cached");
-    let unexpanded = worker.prepared(&page, true, false);
-    assert_eq!(
-        unexpanded.html, page.html,
-        "without graphics the source shows as text"
+    assert!(again.elapsed() <= first, "the second expansion is cached");
+    let text = worker.prepared(&page, true, false);
+    let text_html = text.html.as_deref().unwrap();
+    assert!(
+        text_html.contains("bc-diagram-cells")
+            && text_html.contains('┌')
+            && text_html.contains("Filing")
+            && !text_html.contains("<svg"),
+        "without graphics the diagram is drawn as text: {}",
+        bcode_page::bounded(text_html, 4000)
     );
     if raster {
         let rendering = worker
@@ -90,7 +101,7 @@ fn scenario(engine: bmux_html::HtmlEngine, raster: bool) {
 }
 
 #[test]
-fn the_built_in_mermaid_draws_diagram_blocks_offline() {
+fn diagram_blocks_are_drawn_natively_offline() {
     scenario(bmux_html::HtmlEngine::simulator(), false);
 }
 
@@ -98,6 +109,110 @@ fn the_built_in_mermaid_draws_diagram_blocks_offline() {
 #[test]
 fn diagrams_rasterize_in_the_builtin_engine() {
     scenario(bmux_html::HtmlEngine::blitz(), true);
+}
+
+/// A ```` ```mermaid ```` fence of a markdown page is drawn by the renderer alone: there is
+/// no engine, document or script behind it.
+#[test]
+fn a_mermaid_fence_renders_with_no_js_engine() {
+    use bcode_page::diagrams::{MarkdownRun, block_html, markdown_fences};
+    let html: String =
+        markdown_fences("Intro\n\n```mermaid\nsequenceDiagram\n  Alice->>Bob: hi\n```\n")
+            .into_iter()
+            .map(|run| match run {
+                MarkdownRun::Markdown(text) => format!("<p>{text}</p>"),
+                MarkdownRun::Mermaid(source) => block_html(&source),
+            })
+            .collect();
+    let renderer = DiagramRenderer::new();
+    let page = Arc::new(page("fence", &html));
+    let svg = renderer.expand(&page, false, true);
+    let svg = svg.html.as_deref().unwrap();
+    assert!(
+        svg.contains("<svg") && svg.contains("Alice") && svg.contains("Bob"),
+        "{svg}"
+    );
+    assert!(!svg.contains("<script"), "the drawing needs no script");
+    let cells = renderer.expand(&page, false, false);
+    let cells = cells.html.as_deref().unwrap();
+    assert!(
+        cells.contains("bc-diagram-grid") && cells.contains("Alice"),
+        "{cells}"
+    );
+}
+
+/// With scripts turned off (`[page] js = "off"`) a page's diagram still lays out.
+#[test]
+fn diagrams_lay_out_with_scripts_off() {
+    let worker = PageLayoutWorker::with_engine_config(
+        bmux_html::HtmlEngine::simulator(),
+        PageEngineConfig {
+            scripts: false,
+            ..PageEngineConfig::default()
+        },
+    );
+    let page = page(
+        "noscript",
+        "<pre class=\"mermaid\">flowchart TD\n  Start --&gt; Stop</pre>",
+    );
+    let rendering = worker
+        .layout(&page, 60, false, false, &PageCancellation::default())
+        .expect("layout");
+    let text: String = rendering
+        .snapshot
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    assert!(
+        text.contains("Start") && text.contains("Stop") && text.contains('─'),
+        "the diagram is drawn as text: {text}"
+    );
+}
+
+#[test]
+fn the_host_theme_colors_the_drawing_and_the_diagram_config_overrides_it() {
+    let palette = bcode_page::style::PagePalette::dark();
+    let config = palette.mermaid_config();
+    let accent = bcode_page::style::hex(palette.accent);
+    let Drawn::Svg(themed) = draw("flowchart LR\n  A --> B", &config, DiagramForm::Svg) else {
+        panic!("drawn");
+    };
+    assert!(themed.contains(&accent), "{themed}");
+    let own = "%%{init: {\"themeVariables\": {\"primaryBorderColor\": \"#ff0000\"}}}%%\nflowchart LR\n  A --> B";
+    let Drawn::Svg(overridden) = draw(own, &config, DiagramForm::Svg) else {
+        panic!("drawn");
+    };
+    assert!(overridden.contains("#ff0000"), "{overridden}");
+    let Drawn::Cells(cells) = draw("flowchart LR\n  A --> B", &config, DiagramForm::Cells) else {
+        panic!("drawn");
+    };
+    assert!(
+        cells.contains(&accent),
+        "box drawing takes the stroke color: {cells}"
+    );
+}
+
+#[test]
+fn oversized_or_hostile_sources_are_refused_or_escaped() {
+    let long = format!(
+        "flowchart TD\n{}",
+        "A --> B\n".repeat(MAX_SOURCE_BYTES / 8 + 1)
+    );
+    assert!(matches!(
+        draw(&long, "{}", DiagramForm::Svg),
+        Drawn::Failed(reason) if reason.contains("longer than")
+    ));
+    let hostile = "flowchart LR\n  A[\"<script>x</script> \u{1b}[31m\"] --> B";
+    for form in [DiagramForm::Svg, DiagramForm::Cells] {
+        match draw(hostile, "{}", form) {
+            Drawn::Svg(out) | Drawn::Cells(out) => {
+                assert!(!out.contains("<script"), "{out}");
+                assert!(!out.contains('\u{1b}'), "{out}");
+            }
+            Drawn::Failed(reason) => panic!("{reason}"),
+        }
+    }
 }
 
 #[test]

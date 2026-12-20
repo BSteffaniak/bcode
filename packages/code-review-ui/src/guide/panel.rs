@@ -1772,7 +1772,7 @@ fn html_body(
 
 /// A markdown section body as the panel shows it: its markdown with citation badges, and each
 /// ```` ```mermaid ```` fence as a diagram laid out like an HTML body (drawn as an image where
-/// the terminal shows images, its source otherwise).
+/// the terminal shows images, as box-drawing text otherwise).
 fn markdown_lines(
     active: &super::state::ActiveGuide,
     section: &bcode_code_review_models::Section,

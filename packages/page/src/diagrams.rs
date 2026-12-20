@@ -1,10 +1,10 @@
 //! Diagram blocks of a document: Mermaid sources in `<pre class="mermaid">` (or `<div
 //! class="mermaid">`, Mermaid's own convention), found and replaced with what a renderer drew.
 //!
-//! Renderers draw the sources off the draw path (the page engine's built-in Mermaid) and
-//! [`replace`] swaps each block for a `<figure class="bc-diagram">` holding the SVG, or keeps
-//! the source with a caption saying why it could not be drawn. Markdown fences are turned
-//! into blocks first ([`markdown_fences`]).
+//! Renderers draw the sources off the draw path (the page engine draws them natively with
+//! `bmux_mermaid`) and [`replace`] swaps each block for a `<figure class="bc-diagram">` holding
+//! the SVG or the box-drawing text grid, or keeps the source with a caption saying why it
+//! could not be drawn. Markdown fences are turned into blocks first ([`markdown_fences`]).
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -129,6 +129,9 @@ pub fn theme(html: &str) -> Option<String> {
 pub enum Drawn {
     /// Drawn: the SVG markup.
     Svg(String),
+    /// Drawn as a terminal cell grid: the content of a `<pre>` (escaped text in styled
+    /// `<span>`s, one line per row).
+    Cells(String),
     /// Not drawn, and why.
     Failed(String),
 }
@@ -162,6 +165,10 @@ impl Visitor for Replacer<'_> {
             Drawn::Svg(svg) => {
                 format!("<figure class=\"bc-diagram\" role=\"img\">{svg}{caption}</figure>")
             }
+            Drawn::Cells(cells) => format!(
+                "<figure class=\"bc-diagram bc-diagram-cells\" role=\"img\">\
+                 <pre class=\"bc-diagram-grid\">{cells}</pre>{caption}</figure>"
+            ),
             Drawn::Failed(reason) => {
                 let mut out = format!(
                     "<figure class=\"bc-diagram bc-diagram-failed\"><pre class=\"bc-diagram-source\">{}</pre>",
@@ -369,6 +376,21 @@ mod tests {
         assert!(out.contains("A-&gt;&gt;B: hi"));
         assert!(out.contains("could not be drawn: Parse error"));
         assert!(out.contains("<pre>plain</pre>"));
+    }
+
+    #[test]
+    fn cell_drawings_replace_blocks_with_a_preformatted_grid() {
+        let out = replace(
+            "<pre class=\"mermaid\" data-caption=\"Flow\">graph TD; A--&gt;B</pre>",
+            &[Drawn::Cells(
+                "<span style=\"color:#fff\">┌─┐</span>".to_owned(),
+            )],
+        );
+        assert_eq!(
+            out,
+            "<figure class=\"bc-diagram bc-diagram-cells\" role=\"img\"><pre class=\"bc-diagram-grid\">\
+             <span style=\"color:#fff\">┌─┐</span></pre><figcaption>Flow</figcaption></figure>"
+        );
     }
 
     #[test]

@@ -13,10 +13,10 @@
 //!   replaceable pending request. A newer candidate replaces the pending one; the pending
 //!   request starts when the active one completes. An active request whose unit leaves the
 //!   resident window, or whose slot no longer exists, is cancelled.
-//! * Workers are the host's: Mermaid draws through the page engine's diagram renderer in the
-//!   theme's palette when the build has the engine
-//!   ([`crate::markdown_mermaid::render_mermaid_with_engine`]), else with
-//!   [`render_mermaid_image`] (`bmux_mermaid` SVG plus bounded rasterization), on a blocking
+//! * Workers are the host's: Mermaid draws natively (`bmux_mermaid`, through the page
+//!   engine's diagram renderer) in the theme's palette, rasterized by the page engine when the
+//!   build has it ([`crate::markdown_mermaid::render_mermaid_with_engine`]), else by
+//!   [`render_mermaid_image`] (bounded rasterization of the SVG), on a blocking
 //!   task, and [`MarkdownImageLoader::load_cancellable`] (bounded,
 //!   redirect-validating, decode-limited). The host only shares their handles.
 //! * A completion is installed only on an exact match ([`TranscriptV2Host::complete_markdown_visual`]):
@@ -175,11 +175,12 @@ pub struct VisualWork {
 }
 
 enum Job {
-    /// A Mermaid diagram drawn with `bmux_mermaid` and rasterized here.
+    /// A Mermaid diagram drawn natively and rasterized here.
     Mermaid {
         cancellation: super::pages::PageCancellation,
+        palette: bcode_page::style::PagePalette,
     },
-    /// A Mermaid diagram drawn by the page engine's built-in Mermaid.
+    /// A Mermaid diagram drawn natively and rasterized by the page engine.
     EngineMermaid {
         worker: super::pages::PageLayoutWorker,
         cancellation: super::pages::PageCancellation,
@@ -226,10 +227,16 @@ impl VisualWork {
     pub async fn run(self) -> VisualCompletion {
         let lane = self.lane();
         let result = match (self.job, &self.request.request) {
-            (Job::Mermaid { cancellation }, VisualSlotRequest::Mermaid { source, .. }) => {
+            (
+                Job::Mermaid {
+                    cancellation,
+                    palette,
+                },
+                VisualSlotRequest::Mermaid { source, .. },
+            ) => {
                 let source = source.clone();
                 tokio::task::spawn_blocking(move || {
-                    render_mermaid_image(&source, &cancellation)
+                    render_mermaid_image(&source, &palette, &cancellation)
                         .map(DecodedMermaidImage::into_payload)
                 })
                 .await
@@ -1022,6 +1029,7 @@ impl TranscriptV2Host {
                     (
                         Job::Mermaid {
                             cancellation: token.clone(),
+                            palette: palette.clone(),
                         },
                         Cancellation::Page(token),
                     )

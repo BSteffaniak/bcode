@@ -120,9 +120,9 @@ impl PagePalette {
         out
     }
 
-    /// The Mermaid configuration (`mermaid.initialize`) that draws diagrams in this palette:
-    /// the `base` theme with its variables, SVG text labels (no HTML in `foreignObject`) and
-    /// strict security.
+    /// The Mermaid configuration that draws diagrams in this palette: the `base` theme with
+    /// its `themeVariables`, as JSON (the page engine's native renderer reads it, and a
+    /// diagram's own configuration overrides it).
     #[must_use]
     pub fn mermaid_config(&self) -> String {
         let background = self.background.unwrap_or(if self.dark {
@@ -173,12 +173,7 @@ impl PagePalette {
             "sequenceNumberColor": hex(background),
         });
         serde_json::json!({
-            "startOnLoad": false,
-            "securityLevel": "strict",
             "theme": "base",
-            "htmlLabels": false,
-            "flowchart": {"htmlLabels": false, "useMaxWidth": true},
-            "sequence": {"useMaxWidth": true},
             "themeVariables": variables,
         })
         .to_string()
@@ -288,6 +283,10 @@ const RULES: &[(&str, &str)] = &[
     ("figure", "margin-left: 0; margin-right: 0"),
     ("figure.bc-diagram svg, svg, img", "max-width: 100%"),
     ("figure.bc-diagram", "text-align: center"),
+    (
+        ".bc-diagram-grid",
+        "display: inline-block; text-align: left; margin: 0; background: transparent",
+    ),
     (".bc-diagram-failed figcaption", "color: var(--bc-warning)"),
     // Callouts.
     (
@@ -572,7 +571,6 @@ mod tests {
         let config: serde_json::Value =
             serde_json::from_str(&PagePalette::dark().mermaid_config()).unwrap();
         assert_eq!(config["theme"], "base");
-        assert_eq!(config["securityLevel"], "strict");
         assert_eq!(config["themeVariables"]["primaryBorderColor"], "#7ab7ff");
         assert_eq!(config["themeVariables"]["darkMode"], true);
     }
