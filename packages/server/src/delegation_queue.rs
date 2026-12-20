@@ -41,7 +41,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bcode_plugin::PluginInvocationScope;
 use bcode_plugin_sdk::ServiceCancellation;
@@ -68,9 +68,7 @@ use crate::{ServerState, TurnCancelState};
 const QUEUE_EVENT: &str = "delegation_queue_changed";
 /// Deadline for the enqueuing plugin to word a notification.
 const COMPOSE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a settled child's dispatch trigger waits for the child's runtime to go idle.
-const SETTLE_IDLE_WAIT: Duration = Duration::from_secs(10);
-/// Poll interval while waiting for a settled child's runtime to go idle.
+/// Recheck interval while waiting for a settled child's runtime to go idle.
 const SETTLE_IDLE_POLL: Duration = Duration::from_millis(100);
 /// Sessions remembered as having no queue, at most.
 const MAX_REMEMBERED_WITHOUT_QUEUE: usize = 4096;
@@ -1093,6 +1091,11 @@ async fn notify(
 
 /// After a delegated child's turn settled: once the child's runtime is idle, run a pass for its
 /// parent, whose lane it freed and whose dependents may now start.
+///
+/// The settled turn still counts as running until its runtime finishes, and a pass that runs
+/// before then finds no free lane and starts nothing. Nothing else would run the parent's pass
+/// again, so the wait for the runtime has no deadline: it ends only when the child's runtime is
+/// idle or gone, or the daemon stops.
 pub fn after_child_settlement(state: &ServerState, child: SessionId) {
     let Some(shared) = state.shared() else {
         return;
@@ -1105,11 +1108,22 @@ pub fn after_child_settlement(state: &ServerState, child: SessionId) {
         if guard(&shared.delegation_queues.without_queue).contains(&parent) {
             return;
         }
-        // The settled turn still counts as running until its runtime finishes; wait so the
-        // pass sees the freed lane.
-        let deadline = Instant::now() + SETTLE_IDLE_WAIT;
-        while Instant::now() < deadline && child_active(&shared, child).await {
-            tokio::time::sleep(SETTLE_IDLE_POLL).await;
+        // Subscribe before the first check, so a change between the check and the wait wakes it.
+        let mut changes = shared.activity_changes.subscribe();
+        let mut shutdown = shared.subscribe_shutdown();
+        while child_active(&shared, child).await {
+            if shared
+                .shutdown_requested
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            tokio::select! {
+                _ = shutdown.recv() => return,
+                // Runtime phase changes notify; the poll covers a change that does not.
+                _ = changes.recv() => {}
+                () = tokio::time::sleep(SETTLE_IDLE_POLL) => {}
+            }
         }
         trigger(&shared, parent);
     });
