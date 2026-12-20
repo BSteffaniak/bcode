@@ -1,5 +1,6 @@
 //! Model execution through the admitted, caller-bound public host service only.
 use base64::Engine as _;
+use bcode_model::host_operation::contract::client;
 use bcode_model::{
     ContentBlock, MessageRole, ModelMessage, ProviderTurnEvent, host_operation as wire,
 };
@@ -25,14 +26,16 @@ pub struct HostExecutor {
 }
 impl HostExecutor {
     pub fn check_admission(&self) -> Result<(), ModelError> {
-        self.call::<bcode_model::AckResponse>(wire::OP_ADMISSION, serde_json::json!({}))?;
+        self.call::<client::AdmissionEndpoint>(&())?;
         Ok(())
     }
-    fn call<T: serde::de::DeserializeOwned>(
+    /// Call `E` over the bridge with its generated request frame.
+    fn call<E: wire::TypedServiceEndpoint>(
         &self,
-        operation: &str,
-        payload: impl serde::Serialize,
-    ) -> Result<T, ModelError> {
+        request: &E::Request,
+    ) -> Result<E::Response, ModelError> {
+        let (operation, payload) =
+            wire::bridge_call::<E>(request).map_err(|_| ModelError::ExecutionFailed)?;
         let response = self
             .bridge
             .request(&ServiceBridgeRequest::InvokeService(
@@ -40,10 +43,9 @@ impl HostExecutor {
                     invocation_id: self.invocation_id.clone(),
                     request_id: format!("{}-{operation}", self.invocation_id),
                     route_id: None,
-                    interface_id: wire::INTERFACE_ID.into(),
-                    operation: operation.into(),
-                    payload: serde_json::to_value(payload)
-                        .map_err(|_| ModelError::ExecutionFailed)?,
+                    interface_id: wire::contract::INTERFACE_ID_STR.into(),
+                    operation,
+                    payload,
                 },
             ))
             .map_err(|_| ModelError::ExecutionFailed)?;
@@ -79,9 +81,7 @@ impl HostExecutor {
 }
 impl ModelExecutor for HostExecutor {
     fn recovery_identity(&self) -> Option<String> {
-        let identity: wire::RecoveryIdentity = self
-            .call(wire::OP_RECOVERY_IDENTITY, serde_json::json!({}))
-            .ok()?;
+        let identity = self.call::<client::RecoveryIdentityEndpoint>(&()).ok()?;
         (identity.version == 1 && !identity.identity.is_empty()).then_some(identity.identity)
     }
 
@@ -136,7 +136,9 @@ impl HostExecutor {
             eprintln!("recap_model_request_rejected: {reason}");
             ModelError::ExecutionFailed
         })?;
-        let started: wire::StartResponse = self.call(wire::OP_START_STRUCTURED, &input)?;
+        let started = self.call::<client::StartStructuredTurnEndpoint>(
+            &client::StartStructuredTurnRequest { request: input },
+        )?;
         let turn = wire::TurnRequest {
             scope_id: scope_id.clone(),
             turn_id: started.turn_id.clone(),
@@ -154,20 +156,22 @@ impl HostExecutor {
                 || self.cancellation.is_cancelled()
                 || tokio::time::Instant::now() >= deadline
             {
-                let _: Result<bcode_model::AckResponse, _> = self.call(wire::OP_CANCEL, &turn);
+                let _ = self.call::<client::CancelTurnEndpoint>(&client::CancelTurnRequest {
+                    request: turn.clone(),
+                });
                 break Err(ModelError::Cancelled);
             }
-            let page: wire::PollResponse = match self.call(
-                wire::OP_POLL,
-                wire::PollRequest {
-                    scope_id: scope_id.clone(),
-                    turn_id: started.turn_id.clone(),
-                    after_sequence: cursor,
-                },
-            ) {
-                Ok(page) => page,
-                Err(error) => break Err(error),
-            };
+            let page =
+                match self.call::<client::PollTurnEventsEndpoint>(&client::PollTurnEventsRequest {
+                    request: wire::PollRequest {
+                        scope_id: scope_id.clone(),
+                        turn_id: started.turn_id.clone(),
+                        after_sequence: cursor,
+                    },
+                }) {
+                    Ok(page) => page,
+                    Err(error) => break Err(error),
+                };
             let mut failed = false;
             for event in page.events {
                 match event.event {
@@ -198,8 +202,11 @@ impl HostExecutor {
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         // Finish is explicit and never triggers retry of an uncertain model operation.
-        let _: Result<bcode_model::AckResponse, _> = self.call(wire::OP_CANCEL, &turn);
-        let _: Result<bcode_model::AckResponse, _> = self.call(wire::OP_FINISH, &turn);
+        let _ = self.call::<client::CancelTurnEndpoint>(&client::CancelTurnRequest {
+            request: turn.clone(),
+        });
+        let _ =
+            self.call::<client::FinishTurnEndpoint>(&client::FinishTurnRequest { request: turn });
         cancel.activity(bcode_recap::activity::Activity::Finished {
             id: call_id,
             succeeded: result.is_ok(),

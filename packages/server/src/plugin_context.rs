@@ -780,7 +780,7 @@ fn route<'a>(
                     let result = match call.request {
                         ServiceBridgeRequest::InvokeService(mut request)
                             if depth == 0 && command_id.is_some()
-                                && request.interface_id == bcode_model::host_operation::INTERFACE_ID
+                                && request.interface_id == bcode_model::host_operation::contract::INTERFACE_ID_STR
                                 && request.route_id.is_none()
                                 && (request.invocation_id == bound.id || command_id.as_deref() == Some(request.invocation_id.as_str())) => {
                             // Command clients retain their semantic correlation ID; execution,

@@ -2,93 +2,128 @@
 //!
 //! These requests never select credentials, provider settings, model profiles, or URLs.
 //! The host binds those from admission configuration and binds caller identity from its bridge.
-use serde::{Deserialize, Serialize};
+//!
+//! The contract (`model-host/v1`, [`contract`]) is declared in `bpdl/model-host.bpdl`. The host
+//! serves it over the tool-invocation bridge, so a call carries the JSON of the generated
+//! request frame ([`bridge_call`]) and the host reads it back with the public-content checks
+//! the generated types cannot express ([`decode_start_turn`], [`decode_start_structured_turn`]).
+use serde::Deserialize;
 
-/// Supported model-host interface.
-pub const INTERFACE_ID: &str = "bcode.model-host/v1";
-/// Check fixed-profile admission without reserving work or invoking a provider.
-pub const OP_ADMISSION: &str = "admission";
-/// Read the admitted replay namespace without starting inference. Unsupported old hosts reject it.
-pub const OP_RECOVERY_IDENTITY: &str = "recovery_identity.v1";
-/// Normalized model/config identity for durable integration checkpoints; never credentials.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryIdentity {
-    /// Compatibility boundary.
-    pub version: u32,
-    /// Opaque host-owned identity. A changed value invalidates replay.
-    pub identity: String,
-}
-/// Start operation.
-pub const OP_START: &str = "start_turn";
-/// Poll operation.
-pub const OP_POLL: &str = "poll_turn_events";
-/// Cancel operation.
-pub const OP_CANCEL: &str = "cancel_turn";
-/// Cleanup operation.
-pub const OP_FINISH: &str = "finish_turn";
-
-/// Explicit tool-free multimodal structured generation operation. Legacy `start_turn`
-/// retains its text-only validation and compatibility behavior.
-pub const OP_START_STRUCTURED: &str = "start_structured_turn";
-
-/// Bounded normalized visual inference under the same fixed host admission as text turns.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StructuredStartRequest {
-    pub scope_id: String,
-    pub expires_at: u64,
-    pub request_id: String,
-    /// Only system/user/assistant text and user raster images are admitted.
-    #[serde(deserialize_with = "deserialize_structured_messages")]
-    pub messages: Vec<crate::ModelMessage>,
-    pub output: crate::StructuredOutputRequest,
-    pub max_output_tokens: Option<u32>,
+/// The model-host contract generated from `bpdl/model-host.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/model_host.rs"));
 }
 
-fn deserialize_structured_messages<'de, D>(
-    deserializer: D,
-) -> Result<Vec<crate::ModelMessage>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error as _;
-    let value = serde_json::Value::deserialize(deserializer)?;
-    let messages = value
-        .as_array()
-        .ok_or_else(|| D::Error::custom("invalid_messages"))?;
+/// The endpoint trait the generated client's endpoints implement.
+#[cfg(not(target_arch = "wasm32"))]
+pub use bmux_plugin_sdk::TypedServiceEndpoint;
+/// Interface identity, operations and endpoints of `model-host/v1`.
+pub use bpdl::model_host as contract;
+pub use bpdl::model_host::{
+    ModelHostAck, PollRequest, PollResponse, RecoveryIdentity, SequencedEvent, StartRequest,
+    StartResponse, StructuredStartRequest, TurnRequest,
+};
+
+/// The bridge operation and payload of a call to `E`: its operation name and the JSON of its
+/// generated request frame.
+///
+/// # Errors
+///
+/// Returns an error when the request cannot be encoded as JSON.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn bridge_call<E: TypedServiceEndpoint>(
+    request: &E::Request,
+) -> Result<(String, serde_json::Value), serde_json::Error> {
+    Ok((
+        E::OPERATION.as_str().to_owned(),
+        serde_json::to_value(request)?,
+    ))
+}
+
+/// The request a generated frame (`{"request": ...}`) carries, refusing anything else in it.
+fn frame_request(payload: serde_json::Value) -> Result<serde_json::Value, &'static str> {
+    let serde_json::Value::Object(mut frame) = payload else {
+        return Err("invalid_request");
+    };
+    let request = frame.remove("request").ok_or("invalid_request")?;
+    if !frame.is_empty() {
+        return Err("invalid_request");
+    }
+    Ok(request)
+}
+
+/// Read a `start-turn` call's payload (its generated request frame), refusing unknown fields
+/// nested in messages, tools and the tool policy, and unbounded lists, before decoding.
+///
+/// # Errors
+///
+/// Returns the refusal's stable code: `invalid_request` for a frame or request the contract
+/// does not describe, or the public-content check that failed.
+pub fn decode_start_turn(payload: serde_json::Value) -> Result<StartRequest, &'static str> {
+    let request = frame_request(payload)?;
+    check_message_wire(request.get("messages").ok_or("invalid_messages")?)?;
+    if let Some(tools) = request.get("tools") {
+        check_tools_wire(tools)?;
+    }
+    if let Some(policy) = request.get("tool_call_policy") {
+        check_tool_policy_wire(policy)?;
+    }
+    serde_json::from_value(request).map_err(|_| "invalid_request")
+}
+
+/// Read a `start-structured-turn` call's payload (its generated request frame), admitting only
+/// system/user/assistant text and user images without provider extensions or image paths.
+///
+/// # Errors
+///
+/// Returns the refusal's stable code: the public-content check that failed, or
+/// `unsupported_wire_shape` for a frame or request the contract does not describe.
+pub fn decode_start_structured_turn(
+    payload: serde_json::Value,
+) -> Result<StructuredStartRequest, &'static str> {
+    let request = frame_request(payload).map_err(|_| "unsupported_wire_shape")?;
+    check_structured_messages(request.get("messages").ok_or("invalid_messages")?)?;
+    serde_json::from_value(request).map_err(|_| "unsupported_wire_shape")
+}
+
+fn check_structured_messages(value: &serde_json::Value) -> Result<(), &'static str> {
+    let messages = value.as_array().ok_or("invalid_messages")?;
     for message in messages {
-        fields(message, &["role", "content"]).map_err(D::Error::custom)?;
+        fields(message, &["role", "content"])?;
         let blocks = message
             .get("content")
             .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| D::Error::custom("invalid_content"))?;
+            .ok_or("invalid_content")?;
         for block in blocks {
             match block.get("type").and_then(serde_json::Value::as_str) {
-                Some("text") => fields(block, &["type", "text"]).map_err(D::Error::custom)?,
+                Some("text") => fields(block, &["type", "text"])?,
                 Some("image") => {
-                    fields(block, &["type", "image"]).map_err(D::Error::custom)?;
-                    let image = block
-                        .get("image")
-                        .ok_or_else(|| D::Error::custom("invalid_image"))?;
-                    fields(image, &["mime_type", "data_base64", "metadata"])
-                        .map_err(D::Error::custom)?;
+                    fields(block, &["type", "image"])?;
+                    let image = block.get("image").ok_or("invalid_image")?;
+                    fields(image, &["mime_type", "data_base64", "metadata"])?;
                     if let Some(metadata) = image.get("metadata") {
-                        fields(metadata, &["width", "height", "byte_len", "source_path"])
-                            .map_err(D::Error::custom)?;
+                        fields(metadata, &["width", "height", "byte_len", "source_path"])?;
                         if metadata
                             .get("source_path")
                             .is_some_and(|value| !value.is_null())
                         {
-                            return Err(D::Error::custom("image_path_not_admitted"));
+                            return Err("image_path_not_admitted");
                         }
                     }
                 }
-                _ => return Err(D::Error::custom("unsupported_public_content")),
+                _ => return Err("unsupported_public_content"),
             }
         }
     }
-    serde_json::from_value(value).map_err(D::Error::custom)
+    Ok(())
 }
 
 impl StructuredStartRequest {
@@ -166,18 +201,25 @@ mod structured_tests {
         let input = request();
         assert!(input.validate_public().is_ok());
         let encoded = serde_json::to_value(&input).unwrap();
+        let frame = |request: &serde_json::Value| serde_json::json!({ "request": request });
         assert_eq!(
-            serde_json::from_value::<StructuredStartRequest>(encoded.clone()).unwrap(),
+            decode_start_structured_turn(frame(&encoded)).unwrap(),
             input
         );
         let mut private = encoded.clone();
         private["messages"][0]["content"][0]["image"]["provider_token"] = "secret".into();
-        assert!(serde_json::from_value::<StructuredStartRequest>(private).is_err());
+        assert!(decode_start_structured_turn(frame(&private)).is_err());
+        let mut path = encoded.clone();
+        path["messages"][0]["content"][0]["image"]["metadata"]["source_path"] = "/etc/x".into();
+        assert_eq!(
+            decode_start_structured_turn(frame(&path)),
+            Err("image_path_not_admitted")
+        );
         let mut legacy = encoded;
         let object = legacy.as_object_mut().unwrap();
         object.remove("output");
         object.insert("tools".into(), serde_json::json!([]));
-        assert!(serde_json::from_value::<StartRequest>(legacy).is_err());
+        assert!(decode_start_turn(frame(&legacy)).is_err());
     }
     #[test]
     fn structured_requests_reject_external_schema_svg_and_oversized_images() {
@@ -195,55 +237,6 @@ mod structured_tests {
         }
         assert!(input.validate_public().is_err());
     }
-}
-
-/// Public text-only message role.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TextRole {
-    /// System instructions.
-    System,
-    /// User input.
-    User,
-    /// Previous assistant output.
-    Assistant,
-}
-
-/// A text-only message, with no provider escape hatch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TextMessage {
-    /// Normalized role.
-    pub role: TextRole,
-    /// UTF-8 message text.
-    pub text: String,
-}
-
-/// Start one turn under a plugin-validated scope. Identical request IDs are idempotent
-/// within the scope until its bounded retention expires; changed payloads conflict.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StartRequest {
-    /// Internal lease identity, never the bearer token.
-    pub scope_id: String,
-    /// Absolute UNIX-seconds expiry; cannot exceed host admission limits.
-    pub expires_at: u64,
-    /// Caller-selected idempotency key.
-    pub request_id: String,
-    /// Normalized conversation. Validation admits text, tool calls, and text tool results only.
-    #[serde(deserialize_with = "deserialize_public_messages")]
-    pub messages: Vec<crate::ModelMessage>,
-    /// Tool schemas supplied by the caller; no host tool execution is implied.
-    #[serde(default, deserialize_with = "deserialize_public_tools")]
-    pub tools: Vec<crate::ToolDefinition>,
-    /// Normalized model tool-selection policy.
-    #[serde(default, deserialize_with = "deserialize_public_tool_policy")]
-    pub tool_call_policy: crate::ToolCallRequestPolicy,
-    /// Optional normalized schema enforcement, negotiated against the fixed model.
-    #[serde(default)]
-    pub tool_schema_mode: Option<crate::ToolSchemaMode>,
-    /// Optional output bound, capped by host policy.
-    pub max_output_tokens: Option<u32>,
 }
 
 /// Decode normalized messages without silently ignoring continuation/private fields.
@@ -274,16 +267,19 @@ where
 {
     use serde::de::Error as _;
     let value = serde_json::Value::deserialize(deserializer)?;
-    let tools = value
-        .as_array()
-        .ok_or_else(|| D::Error::custom("invalid_tools"))?;
+    check_tools_wire(&value).map_err(D::Error::custom)?;
+    serde_json::from_value(value).map_err(D::Error::custom)
+}
+
+fn check_tools_wire(value: &serde_json::Value) -> Result<(), &'static str> {
+    let tools = value.as_array().ok_or("invalid_tools")?;
     if tools.len() > 128 {
-        return Err(D::Error::custom("tool_bounds_exceeded"));
+        return Err("tool_bounds_exceeded");
     }
     for tool in tools {
-        fields(tool, &["name", "description", "input_schema"]).map_err(D::Error::custom)?;
+        fields(tool, &["name", "description", "input_schema"])?;
     }
-    serde_json::from_value(value).map_err(D::Error::custom)
+    Ok(())
 }
 
 /// Decode normalized tool policy without ignoring provider-private fields.
@@ -298,16 +294,21 @@ where
 {
     use serde::de::Error as _;
     let value = serde_json::Value::deserialize(deserializer)?;
-    fields(&value, &["parallel", "choice"]).map_err(D::Error::custom)?;
+    check_tool_policy_wire(&value).map_err(D::Error::custom)?;
+    serde_json::from_value(value).map_err(D::Error::custom)
+}
+
+fn check_tool_policy_wire(value: &serde_json::Value) -> Result<(), &'static str> {
+    fields(value, &["parallel", "choice"])?;
     if let Some(choice) = value.get("choice") {
         let allowed = if choice.get("mode").and_then(serde_json::Value::as_str) == Some("tool") {
             &["mode", "name"][..]
         } else {
             &["mode"][..]
         };
-        fields(choice, allowed).map_err(D::Error::custom)?;
+        fields(choice, allowed)?;
     }
-    serde_json::from_value(value).map_err(D::Error::custom)
+    Ok(())
 }
 
 fn fields(value: &serde_json::Value, allowed: &[&str]) -> Result<(), &'static str> {
@@ -520,58 +521,6 @@ fn validate_schema_tree(schema: &serde_json::Value) -> Result<(), &'static str> 
     Ok(())
 }
 
-/// Reserved opaque host turn identity. Reservation does not prove provider start succeeded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StartResponse {
-    /// Host identity, never a provider turn ID.
-    pub turn_id: String,
-}
-
-/// Scope-bound lifecycle request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TurnRequest {
-    /// Internal lease identity.
-    pub scope_id: String,
-    /// Reserved host identity.
-    pub turn_id: String,
-}
-
-/// Read retained events strictly after the supplied sequence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PollRequest {
-    /// Internal lease identity.
-    pub scope_id: String,
-    /// Reserved host identity.
-    pub turn_id: String,
-    /// Last consumed sequence; zero begins the stream. An evicted cursor fails explicitly.
-    pub after_sequence: u64,
-}
-
-/// Retained public event. Hosts exclude provider-private extensions and reasoning state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SequencedEvent {
-    /// Monotonically increasing sequence, starting at one.
-    pub sequence: u64,
-    /// Safe normalized event selected by the host.
-    pub event: crate::ProviderTurnEvent,
-}
-
-/// A bounded event page. Retention is process-local, not durable resume.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PollResponse {
-    /// Events in increasing sequence order.
-    pub events: Vec<SequencedEvent>,
-    /// Last sequence included, or the supplied cursor when the page is empty.
-    pub next_sequence: u64,
-    /// Whether the provider reached a terminal state (possibly with more retained pages).
-    pub terminal: bool,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,15 +537,21 @@ mod tests {
             "tools":[{"name":"read_file","description":"Read a file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],
             "tool_call_policy":{"choice":{"mode":"auto"},"parallel":false}
         });
-        let request: StartRequest = serde_json::from_value(base.clone()).unwrap();
+        let frame = |request: &serde_json::Value| serde_json::json!({ "request": request });
+        let request = decode_start_turn(frame(&base)).unwrap();
         assert!(request.validate_public().is_ok());
         let mut private = base.clone();
         private["messages"][1]["content"][0]["call"]["provider_private_data"] =
             serde_json::json!({"opaque":"secret"});
-        assert!(serde_json::from_value::<StartRequest>(private).is_err());
-        let mut image = base;
+        assert!(decode_start_turn(frame(&private)).is_err());
+        let mut image = base.clone();
         image["messages"][0]["content"][0] = serde_json::json!({"type":"image","image":{}});
-        assert!(serde_json::from_value::<StartRequest>(image).is_err());
+        assert!(decode_start_turn(frame(&image)).is_err());
+        // The frame carries the request alone.
+        let mut extra = frame(&base);
+        extra["other"] = serde_json::json!(1);
+        assert!(decode_start_turn(extra).is_err());
+        assert!(decode_start_turn(base).is_err());
         let mut remote = request.clone();
         remote.tools[0].input_schema =
             serde_json::json!({"type":"object","$ref":"https://untrusted/schema"});
@@ -607,9 +562,22 @@ mod tests {
     }
 
     #[test]
+    fn recovery_identity_keeps_its_form() {
+        // Integrations keep `identity` in their journals and compare it on replay.
+        let stored = serde_json::json!({"version": 1, "identity": "ab12"});
+        let identity: RecoveryIdentity = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!((identity.version, identity.identity.as_str()), (1, "ab12"));
+        assert_eq!(serde_json::to_value(&identity).unwrap(), stored);
+        let mut extended = stored;
+        extended["credential"] = "secret".into();
+        assert!(serde_json::from_value::<RecoveryIdentity>(extended).is_err());
+    }
+
+    #[test]
     fn rejects_provider_context_and_unknown_roles() {
         let input = r#"{"scope_id":"s","expires_at":1,"request_id":"r","messages":[],"max_output_tokens":null,"provider_context":{"auth":{}}}"#;
         assert!(serde_json::from_str::<StartRequest>(input).is_err());
-        assert!(serde_json::from_str::<TextMessage>(r#"{"role":"tool","text":"x"}"#).is_err());
+        let frame = serde_json::json!({ "request": serde_json::from_str::<serde_json::Value>(input).unwrap() });
+        assert!(decode_start_turn(frame).is_err());
     }
 }

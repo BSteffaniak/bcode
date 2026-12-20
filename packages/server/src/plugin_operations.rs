@@ -555,7 +555,7 @@ async fn drive_service_bridge_owned<T>(
                     return result;
                 };
                 let response = if let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) = &bridge_call.request
-                    && request.interface_id == bcode_model::host_operation::INTERFACE_ID
+                    && request.interface_id == bcode_model::host_operation::contract::INTERFACE_ID_STR
                 {
                     let result = match &model_owner {
                         Some((caller, id)) if request.invocation_id == *id && !bridge_call.cancellation.is_cancelled() => {

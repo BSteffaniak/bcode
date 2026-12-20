@@ -1,0 +1,139 @@
+/// The host's normalized model operations for admitted integration plugins
+/// (the recap and auth-broker plugins). Requests never select credentials,
+/// provider settings, model profiles or URLs: the host binds those from
+/// admission configuration and binds the caller from its bridge. It is served
+/// over the tool-invocation bridge, where it crosses as JSON.
+plugin bcode.model_host version 1;
+
+import provider = bcode.model_provider;
+
+capability MODEL_HOST = bcode.model_host;
+
+/// Turns on the host's fixed, admitted model profile.
+@capability(MODEL_HOST)
+@interface-version(1)
+interface model-host {
+    /// Empty acknowledgement.
+    @strict
+    record model-host-ack {}
+
+    /// Normalized model/config identity for durable integration checkpoints; never
+    /// credentials. Integrations store `identity` to tell whether a replay is still valid.
+    @strict
+    record recovery-identity {
+        /// Compatibility boundary.
+        version: u32,
+        /// Opaque host-owned identity. A changed value invalidates replay.
+        identity: string,
+    }
+
+    /// Start one turn under a plugin-validated scope. Identical request ids are idempotent
+    /// within the scope until its bounded retention expires; changed payloads conflict. The
+    /// host also refuses unknown fields nested in messages, tools and the tool policy, and
+    /// validates bounds, before reserving work.
+    @strict
+    record start-request {
+        /// Internal lease identity, never the bearer token.
+        scope_id: string,
+        /// Absolute UNIX-seconds expiry; cannot exceed host admission limits.
+        expires_at: u64,
+        /// Caller-selected idempotency key.
+        request_id: string,
+        /// Normalized conversation: text, tool calls and text tool results only.
+        messages: list<provider.model-message>,
+        /// Tool schemas supplied by the caller; no host tool execution is implied.
+        @default tools: list<provider.tool-definition>,
+        /// Normalized model tool-selection policy.
+        @default tool_call_policy: provider.tool-call-request-policy,
+        /// Optional normalized schema enforcement, negotiated against the fixed model.
+        tool_schema_mode: provider.tool-schema-mode?,
+        /// Optional output bound, capped by host policy.
+        max_output_tokens: u32?,
+    }
+
+    /// Bounded, tool-free structured generation: system/user/assistant text and user raster
+    /// images only, under the same fixed host admission as text turns.
+    @strict
+    record structured-start-request {
+        /// Internal lease identity.
+        scope_id: string,
+        /// Absolute UNIX-seconds expiry.
+        expires_at: u64,
+        /// Caller-selected idempotency key.
+        request_id: string,
+        /// Normalized conversation.
+        messages: list<provider.model-message>,
+        /// The structured output the turn must produce.
+        output: provider.structured-output-request,
+        /// Optional output bound, capped by host policy.
+        max_output_tokens: u32?,
+    }
+
+    /// Reserved opaque host turn identity. Reservation does not prove the provider started.
+    @strict
+    record start-response {
+        /// Host identity, never a provider turn id.
+        turn_id: string,
+    }
+
+    /// Scope-bound lifecycle request.
+    @strict
+    record turn-request {
+        /// Internal lease identity.
+        scope_id: string,
+        /// Reserved host identity.
+        turn_id: string,
+    }
+
+    /// Read retained events strictly after a sequence.
+    @strict
+    record poll-request {
+        /// Internal lease identity.
+        scope_id: string,
+        /// Reserved host identity.
+        turn_id: string,
+        /// Last consumed sequence; zero begins the stream. An evicted cursor fails explicitly.
+        after_sequence: u64,
+    }
+
+    /// Retained public event. The host excludes provider-private extensions and reasoning
+    /// state.
+    @strict
+    record sequenced-event {
+        /// Monotonically increasing sequence, starting at one.
+        sequence: u64,
+        /// Safe normalized event selected by the host.
+        event: provider.provider-turn-event,
+    }
+
+    /// One page of retained events.
+    @strict
+    record poll-response {
+        events: list<sequenced-event>,
+        /// The cursor to poll after next.
+        next_sequence: u64,
+        /// Whether the turn has finished and no further events follow.
+        terminal: bool,
+    }
+
+    /// Check fixed-profile admission without reserving work or invoking a provider.
+    command admission() -> model-host-ack;
+
+    /// Read the admitted replay namespace without starting inference.
+    command recovery-identity() -> recovery-identity;
+
+    /// Start a text turn.
+    command start-turn(request: start-request) -> start-response;
+
+    /// Start a tool-free multimodal structured turn.
+    command start-structured-turn(request: structured-start-request) -> start-response;
+
+    /// Read the turn's events after a cursor.
+    command poll-turn-events(request: poll-request) -> poll-response;
+
+    /// Cancel a turn.
+    command cancel-turn(request: turn-request) -> model-host-ack;
+
+    /// Release a finished turn; refused while its cleanup is still pending.
+    command finish-turn(request: turn-request) -> model-host-ack;
+}

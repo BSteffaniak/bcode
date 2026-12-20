@@ -32385,7 +32385,7 @@ async fn resolve_server_plugin_bridge_request(
             ServiceBridgeResponse::Service(resolution)
         }
         ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id == bcode_model::host_operation::INTERFACE_ID =>
+            if request.interface_id == bcode_model::host_operation::contract::INTERFACE_ID_STR =>
         {
             let result = if request.invocation_id == call.id && !cancel_state.is_cancelled() {
                 state.model_host.clone().dispatch(plugin_id, request).await

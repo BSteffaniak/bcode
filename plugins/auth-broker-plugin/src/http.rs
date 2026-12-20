@@ -10,11 +10,12 @@ use axum::{
     routing::post,
 };
 use bcode_model::host_operation as wire;
+use bcode_model::host_operation::contract::client;
 use bcode_plugin_sdk::{
     ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation,
 };
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -75,23 +76,25 @@ impl AppState {
         lease.ok_or_else(|| error(StatusCode::UNAUTHORIZED, "lease_unavailable"))
     }
 
-    async fn host<Q: Serialize + Sync, R: DeserializeOwned + Send + 'static>(
-        &self,
-        operation: &'static str,
-        input: &Q,
-    ) -> Result<R, HttpError> {
+    /// Call `E` over the bridge with its generated request frame.
+    async fn host<E>(&self, input: &E::Request) -> Result<E::Response, HttpError>
+    where
+        E: wire::TypedServiceEndpoint,
+        E::Response: Send + 'static,
+    {
+        let (operation, payload) = wire::bridge_call::<E>(input)
+            .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_request"))?;
         let permit = Arc::clone(&self.calls)
             .try_acquire_owned()
             .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "gateway_busy"))?;
         let bridge = self.bridge.clone();
         let request = ToolInvocationServiceRequest {
             invocation_id: self.invocation_id.clone(),
-            request_id: operation.to_owned(),
+            request_id: operation.clone(),
             route_id: None,
-            interface_id: wire::INTERFACE_ID.to_owned(),
-            operation: operation.to_owned(),
-            payload: serde_json::to_value(input)
-                .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_request"))?,
+            interface_id: wire::contract::INTERFACE_ID_STR.to_owned(),
+            operation,
+            payload,
         };
         let response = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -184,9 +187,8 @@ async fn start(
 ) -> Result<Json<wire::StartResponse>, HttpError> {
     let lease = state.lease(&headers).await?;
     state
-        .host(
-            wire::OP_START,
-            &wire::StartRequest {
+        .host::<client::StartTurnEndpoint>(&client::StartTurnRequest {
+            request: wire::StartRequest {
                 scope_id: lease.scope,
                 expires_at: lease.expires_at,
                 request_id: body.request_id,
@@ -196,7 +198,7 @@ async fn start(
                 tool_schema_mode: body.tool_schema_mode,
                 max_output_tokens: body.max_output_tokens,
             },
-        )
+        })
         .await
         .map(Json)
 }
@@ -215,14 +217,13 @@ async fn poll(
 ) -> Result<Json<wire::PollResponse>, HttpError> {
     let lease = state.lease(&headers).await?;
     state
-        .host(
-            wire::OP_POLL,
-            &wire::PollRequest {
+        .host::<client::PollTurnEventsEndpoint>(&client::PollTurnEventsRequest {
+            request: wire::PollRequest {
                 scope_id: lease.scope,
                 turn_id: id,
                 after_sequence: body.after_sequence,
             },
-        )
+        })
         .await
         .map(Json)
 }
@@ -231,16 +232,15 @@ async fn cancel(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<bcode_model::AckResponse>, HttpError> {
+) -> Result<Json<wire::ModelHostAck>, HttpError> {
     let lease = state.lease(&headers).await?;
     state
-        .host(
-            wire::OP_CANCEL,
-            &wire::TurnRequest {
+        .host::<client::CancelTurnEndpoint>(&client::CancelTurnRequest {
+            request: wire::TurnRequest {
                 scope_id: lease.scope,
                 turn_id: id,
             },
-        )
+        })
         .await
         .map(Json)
 }
@@ -249,16 +249,15 @@ async fn finish(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<bcode_model::AckResponse>, HttpError> {
+) -> Result<Json<wire::ModelHostAck>, HttpError> {
     let lease = state.lease(&headers).await?;
     state
-        .host(
-            wire::OP_FINISH,
-            &wire::TurnRequest {
+        .host::<client::FinishTurnEndpoint>(&client::FinishTurnRequest {
+            request: wire::TurnRequest {
                 scope_id: lease.scope,
                 turn_id: id,
             },
-        )
+        })
         .await
         .map(Json)
 }
@@ -337,7 +336,9 @@ mod tests {
             turn_id: "turn".into(),
         };
         require_send(state.lease(&headers));
-        require_send(state.host::<_, bcode_model::AckResponse>(wire::OP_CANCEL, &request));
+        require_send(
+            state.host::<client::CancelTurnEndpoint>(&client::CancelTurnRequest { request }),
+        );
         require_send(state.verifier.verify("invalid", 100));
     }
 

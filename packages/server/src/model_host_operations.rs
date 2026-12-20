@@ -117,6 +117,35 @@ fn now() -> u64 {
         .map_or(0, |time| time.as_secs())
 }
 
+/// The contract operation a bridge call names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Admission,
+    RecoveryIdentity,
+    Start,
+    StartStructured,
+    Poll,
+    Cancel,
+    Finish,
+}
+
+impl Operation {
+    fn named(operation: &str) -> Option<Self> {
+        use wire::contract as c;
+        [
+            (c::OP_ADMISSION, Self::Admission),
+            (c::OP_RECOVERY_IDENTITY, Self::RecoveryIdentity),
+            (c::OP_START_TURN, Self::Start),
+            (c::OP_START_STRUCTURED_TURN, Self::StartStructured),
+            (c::OP_POLL_TURN_EVENTS, Self::Poll),
+            (c::OP_CANCEL_TURN, Self::Cancel),
+            (c::OP_FINISH_TURN, Self::Finish),
+        ]
+        .into_iter()
+        .find_map(|(name, value)| (name.as_str() == operation).then_some(value))
+    }
+}
+
 fn failed(code: &str) -> ToolInvocationServiceResolution {
     ToolInvocationServiceResolution::Failed {
         code: code.to_owned(),
@@ -202,7 +231,7 @@ impl ModelHostOperations {
         caller: &str,
         request: bcode_tool::ToolInvocationServiceRequest,
     ) -> ToolInvocationServiceResolution {
-        if request.interface_id != wire::INTERFACE_ID {
+        if request.interface_id != wire::contract::INTERFACE_ID_STR {
             return ToolInvocationServiceResolution::Unsupported;
         }
         if request.route_id.is_some() {
@@ -217,22 +246,24 @@ impl ModelHostOperations {
         {
             return failed("model_host_not_admitted");
         }
+        let Some(operation) = Operation::named(&request.operation) else {
+            return ToolInvocationServiceResolution::Unsupported;
+        };
         if matches!(
-            request.operation.as_str(),
-            wire::OP_ADMISSION
-                | wire::OP_RECOVERY_IDENTITY
-                | wire::OP_START
-                | wire::OP_START_STRUCTURED
+            operation,
+            Operation::Admission
+                | Operation::RecoveryIdentity
+                | Operation::Start
+                | Operation::StartStructured
         ) && !self.admits(caller)
         {
             return failed("model_host_not_admitted");
         }
-        match request.operation.as_str() {
-            wire::OP_ADMISSION => responded(&bcode_model::AckResponse::default()),
-            wire::OP_RECOVERY_IDENTITY => self.recovery_identity(),
-            wire::OP_START => {
-                let Ok(input) = serde_json::from_value::<wire::StartRequest>(request.payload)
-                else {
+        match operation {
+            Operation::Admission => responded(&wire::ModelHostAck {}),
+            Operation::RecoveryIdentity => self.recovery_identity(),
+            Operation::Start => {
+                let Ok(input) = wire::decode_start_turn(request.payload) else {
                     return failed("invalid_request");
                 };
                 let Some(state) = self.server.get().and_then(Weak::upgrade) else {
@@ -241,7 +272,7 @@ impl ModelHostOperations {
                 self.start(state, caller, &request.invocation_id, input, None)
                     .await
             }
-            wire::OP_START_STRUCTURED => {
+            Operation::StartStructured => {
                 let input = match decode_structured_start(request.payload) {
                     Ok(input) => input,
                     Err(code) => return failed(code),
@@ -263,14 +294,19 @@ impl ModelHostOperations {
                 self.start(state, caller, &request.invocation_id, text, Some(output))
                     .await
             }
-            wire::OP_POLL => {
-                let Ok(input) = serde_json::from_value::<wire::PollRequest>(request.payload) else {
+            Operation::Poll => {
+                let Ok(wire::contract::client::PollTurnEventsRequest { request: input }) =
+                    serde_json::from_value(request.payload)
+                else {
                     return failed("invalid_request");
                 };
                 self.poll(caller, &request.invocation_id, input).await
             }
-            wire::OP_CANCEL | wire::OP_FINISH => {
-                let Ok(input) = serde_json::from_value::<wire::TurnRequest>(request.payload) else {
+            Operation::Cancel | Operation::Finish => {
+                // Both operations take the same request frame.
+                let Ok(wire::contract::client::CancelTurnRequest { request: input }) =
+                    serde_json::from_value(request.payload)
+                else {
                     return failed("invalid_request");
                 };
                 let Some(turn) = self
@@ -285,12 +321,11 @@ impl ModelHostOperations {
                     return failed("turn_unavailable");
                 };
                 turn.cancel.store(true, Ordering::Release);
-                if request.operation == wire::OP_FINISH && !turn.inner.lock().await.cleaned {
+                if operation == Operation::Finish && !turn.inner.lock().await.cleaned {
                     return failed("cleanup_pending");
                 }
-                responded(&bcode_model::AckResponse::default())
+                responded(&wire::ModelHostAck {})
             }
-            _ => ToolInvocationServiceResolution::Unsupported,
         }
     }
 
@@ -1048,34 +1083,14 @@ fn valid_start(input: &wire::StartRequest, admission: &Admission, time: u64) -> 
 fn decode_structured_start(
     payload: serde_json::Value,
 ) -> Result<wire::StructuredStartRequest, &'static str> {
-    let input =
-        serde_json::from_value::<wire::StructuredStartRequest>(payload).map_err(|error| {
-            let category = match error.classify() {
-                serde_json::error::Category::Io => "io",
-                serde_json::error::Category::Syntax => "syntax",
-                serde_json::error::Category::Data => "data_contract",
-                serde_json::error::Category::Eof => "eof",
-            };
-            let detail = error.to_string();
-            let reason = [
-                "unknown_public_content_field",
-                "image_path_not_admitted",
-                "unsupported_public_content",
-                "invalid_messages",
-                "invalid_content",
-                "invalid_image",
-            ]
-            .into_iter()
-            .find(|reason| detail.contains(reason))
-            .unwrap_or("unsupported_wire_shape");
-            tracing::warn!(
-                stage = "structured_deserialize",
-                category,
-                reason,
-                "model host request rejected"
-            );
-            "structured_decode_rejected"
-        })?;
+    let input = wire::decode_start_structured_turn(payload).map_err(|reason| {
+        tracing::warn!(
+            stage = "structured_deserialize",
+            reason,
+            "model host request rejected"
+        );
+        "structured_decode_rejected"
+    })?;
     input.validate_public().map_err(|reason| {
         tracing::warn!(
             stage = "structured_validate",
@@ -1295,17 +1310,24 @@ mod tests {
                     invocation_id: invocation.into(),
                     request_id: uuid::Uuid::new_v4().to_string(),
                     route_id: None,
-                    interface_id: wire::INTERFACE_ID.into(),
+                    interface_id: wire::contract::INTERFACE_ID_STR.into(),
                     operation: operation.into(),
-                    payload: serde_json::to_value(payload).unwrap(),
+                    // Every operation these tests call takes one request record.
+                    payload: serde_json::json!({ "request": payload }),
                 },
             )
             .await
     }
 
     async fn start_host(host: &Arc<ModelHostOperations>, request: &wire::StartRequest) -> String {
-        let ToolInvocationServiceResolution::Responded { payload } =
-            call_host(host, "plugin", "serve", wire::OP_START, request).await
+        let ToolInvocationServiceResolution::Responded { payload } = call_host(
+            host,
+            "plugin",
+            "serve",
+            wire::contract::OP_START_TURN.as_str(),
+            request,
+        )
+        .await
         else {
             panic!("start reservation must succeed");
         };
@@ -1338,7 +1360,7 @@ mod tests {
             host,
             "plugin",
             "serve",
-            wire::OP_POLL,
+            wire::contract::OP_POLL_TURN_EVENTS.as_str(),
             wire::PollRequest {
                 scope_id: scope.into(),
                 turn_id: id.into(),
@@ -1398,10 +1420,17 @@ mod tests {
         }];
         assert!(input.validate_public().is_ok());
         assert!(
-            matches!(call_host(&host, "foreign", "serve", wire::OP_START_STRUCTURED, &input).await,
+            matches!(call_host(&host, "foreign", "serve", wire::contract::OP_START_STRUCTURED_TURN.as_str(), &input).await,
             ToolInvocationServiceResolution::Failed { code, .. } if code == "model_host_not_admitted")
         );
-        let first = call_host(&host, "plugin", "serve", wire::OP_START_STRUCTURED, &input).await;
+        let first = call_host(
+            &host,
+            "plugin",
+            "serve",
+            wire::contract::OP_START_STRUCTURED_TURN.as_str(),
+            &input,
+        )
+        .await;
         assert!(matches!(
             first,
             ToolInvocationServiceResolution::Responded { .. }
@@ -1409,7 +1438,7 @@ mod tests {
         let mut changed = input;
         changed.output.schema = serde_json::json!({"type":"array"});
         assert!(
-            matches!(call_host(&host, "plugin", "serve", wire::OP_START_STRUCTURED, changed).await,
+            matches!(call_host(&host, "plugin", "serve", wire::contract::OP_START_STRUCTURED_TURN.as_str(), changed).await,
             ToolInvocationServiceResolution::Failed { code, .. } if code == "request_conflict")
         );
         host.shutdown().await;
@@ -1422,7 +1451,7 @@ mod tests {
         let mut injected = serde_json::to_value(&request).unwrap();
         injected["provider_context"] = serde_json::json!({"auth":{"token":"secret"},"settings":{}});
         assert!(
-            matches!(call_host(&host, "plugin", "serve", wire::OP_START, injected).await,
+            matches!(call_host(&host, "plugin", "serve", wire::contract::OP_START_TURN.as_str(), injected).await,
             ToolInvocationServiceResolution::Failed { code, .. } if code == "invalid_request")
         );
         let id = start_host(&host, &request).await;
@@ -1430,7 +1459,7 @@ mod tests {
         let mut conflict = request.clone();
         conflict.max_output_tokens = Some(42);
         assert!(
-            matches!(call_host(&host, "plugin", "serve", wire::OP_START, &conflict).await,
+            matches!(call_host(&host, "plugin", "serve", wire::contract::OP_START_TURN.as_str(), &conflict).await,
             ToolInvocationServiceResolution::Failed { code, .. } if code == "request_conflict")
         );
         for (caller, invocation, scope) in [
@@ -1438,7 +1467,10 @@ mod tests {
             ("plugin", "other", "scope"),
             ("plugin", "serve", "other-lease"),
         ] {
-            for operation in [wire::OP_CANCEL, wire::OP_FINISH] {
+            for operation in [
+                wire::contract::OP_CANCEL_TURN.as_str(),
+                wire::contract::OP_FINISH_TURN.as_str(),
+            ] {
                 let forbidden = wire::TurnRequest {
                     scope_id: scope.into(),
                     turn_id: id.clone(),
@@ -1453,7 +1485,7 @@ mod tests {
                     &host,
                     caller,
                     invocation,
-                    wire::OP_POLL,
+                    wire::contract::OP_POLL_TURN_EVENTS.as_str(),
                     wire::PollRequest {
                         scope_id: scope.into(),
                         turn_id: id.clone(),
@@ -1506,7 +1538,14 @@ mod tests {
             .expect("actual fake provider must emit a normalized tool call");
         assert_eq!(call.name, "read_file");
         assert!(matches!(
-            call_host(&host, "plugin", "serve", wire::OP_FINISH, turn_request).await,
+            call_host(
+                &host,
+                "plugin",
+                "serve",
+                wire::contract::OP_FINISH_TURN.as_str(),
+                turn_request
+            )
+            .await,
             ToolInvocationServiceResolution::Responded { .. }
         ));
         request.request_id = "continuation".into();
@@ -1585,11 +1624,18 @@ mod tests {
                         turn_id: id.clone(),
                     };
                     assert!(
-                        matches!(call_host(&host, "plugin", "serve", wire::OP_FINISH, &input).await,
+                        matches!(call_host(&host, "plugin", "serve", wire::contract::OP_FINISH_TURN.as_str(), &input).await,
                         ToolInvocationServiceResolution::Failed { code, .. } if code == "cleanup_pending")
                     );
                     assert!(matches!(
-                        call_host(&host, "plugin", "serve", wire::OP_CANCEL, &input).await,
+                        call_host(
+                            &host,
+                            "plugin",
+                            "serve",
+                            wire::contract::OP_CANCEL_TURN.as_str(),
+                            &input
+                        )
+                        .await,
                         ToolInvocationServiceResolution::Responded { .. }
                     ));
                 }
@@ -1618,7 +1664,7 @@ mod tests {
                         &host,
                         "plugin",
                         "serve",
-                        wire::OP_FINISH,
+                        wire::contract::OP_FINISH_TURN.as_str(),
                         wire::TurnRequest {
                             scope_id: request.scope_id.clone(),
                             turn_id: id.clone()
@@ -1630,7 +1676,14 @@ mod tests {
             }
             host.shutdown().await;
             assert!(matches!(
-                call_host(&host, "plugin", "serve", wire::OP_START, request).await,
+                call_host(
+                    &host,
+                    "plugin",
+                    "serve",
+                    wire::contract::OP_START_TURN.as_str(),
+                    request
+                )
+                .await,
                 ToolInvocationServiceResolution::Failed { .. }
             ));
         }
@@ -1652,7 +1705,7 @@ mod tests {
         assert_eq!(start_host(&host, &request).await, id);
         assert_eq!(host.turns.lock().await.len(), 1);
         assert!(
-            matches!(call_host(&host, "plugin", "serve", wire::OP_FINISH,
+            matches!(call_host(&host, "plugin", "serve", wire::contract::OP_FINISH_TURN.as_str(),
             wire::TurnRequest { scope_id: request.scope_id, turn_id: id }).await,
             ToolInvocationServiceResolution::Failed { code, .. } if code == "cleanup_pending")
         );
