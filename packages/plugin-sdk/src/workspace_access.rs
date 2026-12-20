@@ -10,22 +10,34 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Component, PathBuf};
 
-/// Invocation-bound host capability interface; unknown versions are unsupported.
-pub const WORKSPACE_ACCESS_INTERFACE_ID: &str = "bcode.workspace-access/v1";
-/// Operation accepting `WorkspaceAccessRequest` and returning `WorkspaceAccessGrant`.
-pub const OP_WORKSPACE_ACCESS_AUTHORIZE: &str = "authorize";
-/// Operation accepting `WorkspaceResourceRequest` and returning `WorkspaceResourceGrant`.
-pub const OP_WORKSPACE_RESOURCE_AUTHORIZE: &str = "authorize_resource";
-/// Authorize one absolute resource outside the workspace without changing workspace authority.
-pub const OP_EXTERNAL_RESOURCE_AUTHORIZE: &str = "authorize_external_resource";
+/// The workspace-access contract generated from `bpdl/workspace-access.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/workspace_access.rs"));
+}
+
+/// Interface identity, operations and endpoints of `workspace-access/v1`.
+pub use bpdl::workspace_access as contract;
+/// Request discovery of one workspace directory; see [`WorkspaceAccessRequest::is_normalized`].
+pub use bpdl::workspace_access::WorkspaceAccessRequest;
+/// Request a bounded read of one workspace-relative resource. The host resolves canonical
+/// confinement and evaluates `filesystem.read` read policy plus active skill restrictions under
+/// the bound invocation; the request supplies no root, invocation identity or decision.
+pub use bpdl::workspace_access::WorkspaceResourceRequest;
 
 /// Request a bounded exact-resource read under the bound invocation's read policy.
 ///
 /// This grants no discovery, workspace selection, write, attachment or execution authority.
 /// Absolute paths must be normalized and canonical without symlink aliases; the host
 /// returns the authorized parent root and basename only after evaluating read policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalResourceRequest {
     /// Exact absolute resource path; traversal and ambiguous components are rejected.
     pub path: PathBuf,
@@ -46,18 +58,6 @@ impl ExternalResourceRequest {
     }
 }
 
-/// Request permission for a bounded read of one workspace-relative resource.
-///
-/// The host resolves canonical confinement and evaluates `filesystem.read` Read
-/// policy plus active skill restrictions under the existing bound invocation.
-/// This request supplies no root, invocation identity or authorization decision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceResourceRequest {
-    /// Normalized, nonempty workspace-relative path of the requested resource.
-    pub path: String,
-}
-
 /// Host-produced permission to read exactly one requested resource.
 ///
 /// Consumers match the returned path to the request and enforce descriptor-based
@@ -66,8 +66,7 @@ pub struct WorkspaceResourceRequest {
 /// contents before receiving the grant. The grant inherits invocation cancellation and
 /// deadline; it cannot authorize any other resource, attachment, write or execution.
 /// Unsupported operations and malformed/mismatched grants fail closed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceResourceGrant {
     /// Absolute canonical workspace root resolved and authorized by the host.
     pub workspace_root: PathBuf,
@@ -100,19 +99,6 @@ pub struct WorkspaceContext {
     pub launch_root: Option<PathBuf>,
 }
 
-/// Canonical discovery facts requested from an invocation-bound host capability.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceAccessRequest {
-    /// Normalized workspace-relative directory; empty means workspace root.
-    /// Absolute paths, parent/current components and empty interior components are invalid.
-    pub directory: String,
-    /// Whether discovery extends recursively beneath the requested directory.
-    pub recursive: bool,
-    /// Whether hidden entries are requested; policy must authorize this choice.
-    pub include_hidden: bool,
-}
-
 /// Host-produced discovery grant, never decoded from caller-controlled search JSON.
 ///
 /// Host authorization evaluates canonical list/discovery policy facts. Denied
@@ -120,8 +106,7 @@ pub struct WorkspaceAccessRequest {
 /// represented this way, the host must deny rather than broaden confinement.
 /// Consumers must independently enforce canonical confinement during traversal,
 /// including symlink handling. Grant possession does not authorize reading contents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceAccessGrant {
     /// Absolute canonical workspace directory resolved and authorized by the host.
     pub workspace_root: PathBuf,
@@ -137,6 +122,166 @@ impl WorkspaceAccessRequest {
     pub fn is_normalized(&self) -> bool {
         normalized_relative(&self.directory)
     }
+}
+
+fn path_text(path: &std::path::Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+impl From<ExternalResourceRequest> for contract::ExternalResourceRequest {
+    fn from(value: ExternalResourceRequest) -> Self {
+        Self {
+            path: path_text(&value.path),
+        }
+    }
+}
+
+impl From<contract::ExternalResourceRequest> for ExternalResourceRequest {
+    fn from(value: contract::ExternalResourceRequest) -> Self {
+        Self {
+            path: PathBuf::from(value.path),
+        }
+    }
+}
+
+impl From<WorkspaceResourceGrant> for contract::WorkspaceResourceGrant {
+    fn from(value: WorkspaceResourceGrant) -> Self {
+        Self {
+            workspace_root: path_text(&value.workspace_root),
+            path: value.path,
+        }
+    }
+}
+
+impl From<contract::WorkspaceResourceGrant> for WorkspaceResourceGrant {
+    fn from(value: contract::WorkspaceResourceGrant) -> Self {
+        Self {
+            workspace_root: PathBuf::from(value.workspace_root),
+            path: value.path,
+        }
+    }
+}
+
+impl From<WorkspaceAccessGrant> for contract::WorkspaceAccessGrant {
+    fn from(value: WorkspaceAccessGrant) -> Self {
+        Self {
+            workspace_root: path_text(&value.workspace_root),
+            excluded_prefixes: value
+                .excluded_prefixes
+                .iter()
+                .map(|prefix| path_text(prefix))
+                .collect(),
+        }
+    }
+}
+
+impl From<contract::WorkspaceAccessGrant> for WorkspaceAccessGrant {
+    fn from(value: contract::WorkspaceAccessGrant) -> Self {
+        Self {
+            workspace_root: PathBuf::from(value.workspace_root),
+            excluded_prefixes: value
+                .excluded_prefixes
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+        }
+    }
+}
+
+/// One operation of `workspace-access/v1`, tying its generated endpoint to the domain request it
+/// asks and the domain grant it answers. Paths cross as their text.
+pub trait Operation: bmux_plugin_sdk::TypedServiceEndpoint {
+    /// The domain request.
+    type Asked;
+    /// The domain grant.
+    type Answer;
+
+    /// The generated request frame carrying `asked`.
+    fn request(asked: Self::Asked) -> Self::Request;
+
+    /// The domain request a generated request frame carries.
+    fn asked(request: Self::Request) -> Self::Asked;
+
+    /// The generated response carrying `answer`.
+    fn response(answer: Self::Answer) -> Self::Response;
+
+    /// The domain grant a generated response carries.
+    fn answer(response: Self::Response) -> Self::Answer;
+}
+
+macro_rules! operations {
+    ($($endpoint:ident($request:ident: $asked:ty) -> $answer:ty;)+) => {
+        $(
+            impl Operation for contract::client::$endpoint {
+                type Asked = $asked;
+                type Answer = $answer;
+
+                fn request(asked: $asked) -> contract::client::$request {
+                    contract::client::$request {
+                        request: asked.into(),
+                    }
+                }
+
+                fn asked(request: contract::client::$request) -> $asked {
+                    request.request.into()
+                }
+
+                fn response(answer: $answer) -> Self::Response {
+                    answer.into()
+                }
+
+                fn answer(response: Self::Response) -> $answer {
+                    response.into()
+                }
+            }
+        )+
+    };
+}
+
+operations! {
+    AuthorizeEndpoint(AuthorizeRequest: WorkspaceAccessRequest) -> WorkspaceAccessGrant;
+    AuthorizeResourceEndpoint(AuthorizeResourceRequest: WorkspaceResourceRequest)
+        -> WorkspaceResourceGrant;
+    AuthorizeExternalResourceEndpoint(
+        AuthorizeExternalResourceRequest: ExternalResourceRequest
+    ) -> WorkspaceResourceGrant;
+}
+
+/// The bridge operation and payload of a call to `E` asking `asked`: its operation name and the
+/// JSON of its generated request frame.
+#[must_use]
+pub fn bridge_call<E: Operation>(asked: E::Asked) -> (String, serde_json::Value) {
+    // A request frame of strings and booleans always encodes.
+    let payload = serde_json::to_value(E::request(asked)).unwrap_or(serde_json::Value::Null);
+    (E::OPERATION.as_str().to_owned(), payload)
+}
+
+/// The domain request a bridge call to `E` carries; `None` for anything else.
+#[must_use]
+pub fn read_call<E: Operation>(payload: serde_json::Value) -> Option<E::Asked>
+where
+    E::Request: serde::de::DeserializeOwned,
+{
+    serde_json::from_value::<E::Request>(payload)
+        .ok()
+        .map(E::asked)
+}
+
+/// The JSON of `E`'s generated response granting `answer`.
+#[must_use]
+pub fn grant_payload<E: Operation>(answer: E::Answer) -> Option<serde_json::Value>
+where
+    E::Response: Serialize,
+{
+    serde_json::to_value(E::response(answer)).ok()
+}
+
+/// The domain grant `E`'s generated response (as JSON) carries; `None` for anything else.
+#[must_use]
+pub fn read_grant<E: Operation>(payload: serde_json::Value) -> Option<E::Answer> {
+    serde_json::from_value::<E::Response>(payload)
+        .ok()
+        .map(E::answer)
 }
 
 fn normalized_relative(directory: &str) -> bool {
@@ -227,14 +372,53 @@ mod tests {
             workspace_root: PathBuf::from("/workspace"),
             path: "config.txt".into(),
         };
+        let payload =
+            grant_payload::<contract::client::AuthorizeResourceEndpoint>(grant.clone()).unwrap();
         assert_eq!(
-            serde_json::from_slice::<WorkspaceResourceGrant>(&serde_json::to_vec(&grant).unwrap())
-                .unwrap(),
-            grant
+            payload,
+            serde_json::json!({"workspace_root": "/workspace", "path": "config.txt"})
         );
-        assert!(
-            serde_json::from_str::<WorkspaceResourceGrant>(r#"{"workspace_root":"/workspace"}"#)
-                .is_err()
+        assert_eq!(
+            read_grant::<contract::client::AuthorizeResourceEndpoint>(payload),
+            Some(grant)
+        );
+        assert_eq!(
+            read_grant::<contract::client::AuthorizeResourceEndpoint>(
+                serde_json::json!({"workspace_root": "/workspace"})
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn calls_cross_the_bridge_as_their_request_frames() {
+        use contract::client::{AuthorizeEndpoint, AuthorizeExternalResourceEndpoint};
+        let request = WorkspaceAccessRequest {
+            directory: "src".into(),
+            recursive: true,
+            include_hidden: false,
+        };
+        let (operation, payload) = bridge_call::<AuthorizeEndpoint>(request.clone());
+        assert_eq!(operation, contract::OP_AUTHORIZE.as_str());
+        assert_eq!(
+            read_call::<AuthorizeEndpoint>(payload.clone()),
+            Some(request)
+        );
+        assert_eq!(
+            read_call::<AuthorizeExternalResourceEndpoint>(payload),
+            None
+        );
+        let external = ExternalResourceRequest {
+            path: PathBuf::from("/repo/.git/config"),
+        };
+        let (_, payload) = bridge_call::<AuthorizeExternalResourceEndpoint>(external.clone());
+        assert_eq!(
+            payload,
+            serde_json::json!({"request": {"path": "/repo/.git/config"}})
+        );
+        assert_eq!(
+            read_call::<AuthorizeExternalResourceEndpoint>(payload),
+            Some(external)
         );
     }
 

@@ -7,7 +7,7 @@
 //!
 //! The catalog is the one seen from the composer's workspace. A search request names no
 //! workspace; the host resolves the invocation's canonical workspace when asked through
-//! `bcode.workspace-access/v1` ([`workspace`]). When it cannot, only the catalog every
+//! `workspace-access/v1` ([`workspace`]). When it cannot, only the catalog every
 //! workspace shares (configured, user and plugin sources) is offered.
 
 use bcode_plugin_sdk::composer::{
@@ -17,10 +17,7 @@ use bcode_plugin_sdk::composer::{
 };
 use std::path::PathBuf;
 
-use bcode_plugin_sdk::workspace_access::{
-    OP_WORKSPACE_ACCESS_AUTHORIZE, WORKSPACE_ACCESS_INTERFACE_ID, WorkspaceAccessGrant,
-    WorkspaceAccessRequest,
-};
+use bcode_plugin_sdk::workspace_access::WorkspaceAccessRequest;
 use bcode_plugin_sdk::{NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use bcode_workflow_plugin_models::contract::client as endpoint;
@@ -88,23 +85,25 @@ struct Offer {
 /// authorizes it; `None` when the host does not say.
 #[must_use]
 pub fn workspace(context: &NativeServiceContext) -> Option<PathBuf> {
+    use bcode_plugin_sdk::workspace_access::{self, contract::client::AuthorizeEndpoint};
+    let (operation, payload) =
+        workspace_access::bridge_call::<AuthorizeEndpoint>(WorkspaceAccessRequest {
+            directory: String::new(),
+            recursive: false,
+            include_hidden: false,
+        });
     let request = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
         invocation_id: String::new(),
         request_id: "workflow-targets-workspace".into(),
         route_id: None,
-        interface_id: WORKSPACE_ACCESS_INTERFACE_ID.into(),
-        operation: OP_WORKSPACE_ACCESS_AUTHORIZE.into(),
-        payload: serde_json::json!(WorkspaceAccessRequest {
-            directory: String::new(),
-            recursive: false,
-            include_hidden: false,
-        }),
+        interface_id: workspace_access::contract::INTERFACE_ID_STR.into(),
+        operation,
+        payload,
     });
     match context.bridge.request(&request) {
         Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
             payload,
-        })) => serde_json::from_value::<WorkspaceAccessGrant>(payload)
-            .ok()
+        })) => workspace_access::read_grant::<AuthorizeEndpoint>(payload)
             .map(|grant| grant.workspace_root)
             .filter(|root| root.is_absolute()),
         _ => None,

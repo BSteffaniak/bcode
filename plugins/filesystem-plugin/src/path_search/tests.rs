@@ -689,6 +689,8 @@ extern "C" fn grant_bridge(
     output_len: *mut usize,
     user_data: *mut std::ffi::c_void,
 ) -> i32 {
+    use bcode_plugin_sdk::workspace_access::contract::{self, client};
+    use bcode_plugin_sdk::workspace_access::{grant_payload, read_call};
     use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
     // SAFETY: synchronous test bridge receives live request bytes and grant context.
     let request = unsafe { std::slice::from_raw_parts(request, request_len) };
@@ -700,17 +702,17 @@ extern "C" fn grant_bridge(
     };
     assert_eq!(request.interface_id, PATH_SEARCH_AUTHORIZATION_INTERFACE);
     assert_eq!(request.invocation_id, "");
-    let payload = if request.operation == OP_WORKSPACE_ACCESS_AUTHORIZE {
+    let payload = if request.operation == contract::OP_AUTHORIZE.as_str() {
         assert_eq!(
             request.payload,
-            serde_json::json!({"directory":"", "recursive":true, "include_hidden":false})
+            serde_json::json!({"request": {"directory":"", "recursive":true, "include_hidden":false}})
         );
-        serde_json::to_value(grant).unwrap()
+        grant_payload::<client::AuthorizeEndpoint>(grant.clone()).unwrap()
     } else {
-        assert_eq!(request.operation, OP_WORKSPACE_RESOURCE_AUTHORIZE);
-        let resource: WorkspaceResourceRequest = serde_json::from_value(request.payload).unwrap();
+        assert_eq!(request.operation, contract::OP_AUTHORIZE_RESOURCE.as_str());
+        let resource = read_call::<client::AuthorizeResourceEndpoint>(request.payload).unwrap();
         assert_eq!(resource.path, ".gitignore");
-        serde_json::to_value(WorkspaceResourceGrant {
+        grant_payload::<client::AuthorizeResourceEndpoint>(WorkspaceResourceGrant {
             workspace_root: grant.workspace_root.clone(),
             path: resource.path,
         })

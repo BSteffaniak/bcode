@@ -661,7 +661,7 @@ CLI tree that is owned by the plugin.
   other name is resolved against the catalog and then the run list once they load. The
   argument completes in bcode's composer through the plugin's `composer/v1`
   contribution: the catalog seen from the invocation's canonical workspace (resolved by the
-  host through `bcode.workspace-access/v1`), the workflows of recent runs and recent run ids. It is a root surface, so it takes
+  host through `workspace-access/v1`), the workflows of recent runs and recent run ids. It is a root surface, so it takes
   the whole chat screen. Its host reaches the service through the
   same `ServiceHost` as the command line, and takes the theme, clipboard and redraws from
   `PluginTuiHost`. Opening an agent step's session is bcode's own session navigation

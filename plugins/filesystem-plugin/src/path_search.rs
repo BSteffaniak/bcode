@@ -2,7 +2,7 @@
 //!
 //! Serves `filesystem-paths/v1` (`bcode_filesystem_models::contract`), declared in BPDL.
 //! Authorization is NOT part of the caller's payload: the invocation-bound host
-//! bridge must implement `bcode.workspace-access/v1/authorize`.
+//! bridge must implement `workspace-access/v1` `authorize`.
 //! It must verify the invocation identity, derive canonical workspace context,
 //! evaluate canonical enumeration/read policy facts, and return `SearchPathsGrant`
 //! only after authorization. Unsupported/denied/missing bridges fail closed.
@@ -22,16 +22,18 @@ use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::workspace_access::contract::client::{
+    AuthorizeEndpoint, AuthorizeExternalResourceEndpoint, AuthorizeResourceEndpoint,
+};
 use bcode_plugin_sdk::workspace_access::{
-    ExternalResourceRequest, OP_EXTERNAL_RESOURCE_AUTHORIZE, OP_WORKSPACE_ACCESS_AUTHORIZE,
-    OP_WORKSPACE_RESOURCE_AUTHORIZE, WORKSPACE_ACCESS_INTERFACE_ID,
-    WorkspaceAccessGrant as SearchPathsGrant, WorkspaceAccessRequest, WorkspaceResourceGrant,
-    WorkspaceResourceRequest,
+    ExternalResourceRequest, WorkspaceAccessGrant as SearchPathsGrant, WorkspaceAccessRequest,
+    WorkspaceResourceGrant, WorkspaceResourceRequest, bridge_call, read_grant,
 };
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 
 /// Invocation-bound host authorization interface, version 1.
-pub const PATH_SEARCH_AUTHORIZATION_INTERFACE: &str = WORKSPACE_ACCESS_INTERFACE_ID;
+pub const PATH_SEARCH_AUTHORIZATION_INTERFACE: &str =
+    bcode_plugin_sdk::workspace_access::contract::INTERFACE_ID_STR;
 
 pub use bcode_filesystem_models::{
     SearchPathEntry, SearchPathKind, SearchPathMatchRange, SearchPathsInput as SearchPathsRequest,
@@ -116,20 +118,21 @@ fn authorized_search(
         recursive: request.recursive,
         include_hidden: request.include_hidden,
     };
+    let (operation, payload) = bridge_call::<AuthorizeEndpoint>(authorization);
     let bridge_request = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
         invocation_id: String::new(),
         request_id: "filesystem-search-paths-authorization".into(),
         route_id: None,
         interface_id: PATH_SEARCH_AUTHORIZATION_INTERFACE.into(),
-        operation: OP_WORKSPACE_ACCESS_AUTHORIZE.into(),
-        payload: serde_json::json!(authorization),
+        operation,
+        payload,
     });
     let grant = match context.bridge.request(&bridge_request) {
         Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
             payload,
-        })) => match serde_json::from_value::<SearchPathsGrant>(payload) {
-            Ok(grant) => grant,
-            Err(_) => {
+        })) => match read_grant::<AuthorizeEndpoint>(payload) {
+            Some(grant) => grant,
+            None => {
                 return SearchPathsResponse::terminal(
                     SearchPathsState::Unavailable,
                     "invalid_grant",
@@ -160,36 +163,39 @@ fn authorized_search(
             if !request.is_normalized() {
                 return None;
             }
+            let (operation, payload) = bridge_call::<AuthorizeResourceEndpoint>(request);
             let nested = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
                 invocation_id: String::new(),
                 request_id: format!("filesystem-ignore:{path}"),
                 route_id: None,
-                interface_id: WORKSPACE_ACCESS_INTERFACE_ID.into(),
-                operation: OP_WORKSPACE_RESOURCE_AUTHORIZE.into(),
-                payload: serde_json::json!(request),
+                interface_id: PATH_SEARCH_AUTHORIZATION_INTERFACE.into(),
+                operation,
+                payload,
             });
             match context.bridge.request(&nested) {
                 Ok(ServiceBridgeResponse::Service(
                     ToolInvocationServiceResolution::Responded { payload },
-                )) => serde_json::from_value::<WorkspaceResourceGrant>(payload).ok(),
+                )) => read_grant::<AuthorizeResourceEndpoint>(payload),
                 _ => None,
             }
         },
         &|path| {
+            let (operation, payload) =
+                bridge_call::<AuthorizeExternalResourceEndpoint>(ExternalResourceRequest {
+                    path: path.to_owned(),
+                });
             let nested = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
                 invocation_id: String::new(),
                 request_id: "filesystem-git-metadata-authorization".into(),
                 route_id: None,
-                interface_id: WORKSPACE_ACCESS_INTERFACE_ID.into(),
-                operation: OP_EXTERNAL_RESOURCE_AUTHORIZE.into(),
-                payload: serde_json::json!(ExternalResourceRequest {
-                    path: path.to_owned()
-                }),
+                interface_id: PATH_SEARCH_AUTHORIZATION_INTERFACE.into(),
+                operation,
+                payload,
             });
             match context.bridge.request(&nested) {
                 Ok(ServiceBridgeResponse::Service(
                     ToolInvocationServiceResolution::Responded { payload },
-                )) => serde_json::from_value::<WorkspaceResourceGrant>(payload).ok(),
+                )) => read_grant::<AuthorizeExternalResourceEndpoint>(payload),
                 _ => None,
             }
         },

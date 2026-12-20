@@ -4,9 +4,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use bcode_plugin_sdk::workspace_access::contract::client::{
+    AuthorizeEndpoint, AuthorizeExternalResourceEndpoint, AuthorizeResourceEndpoint,
+};
 use bcode_plugin_sdk::workspace_access::{
-    OP_WORKSPACE_ACCESS_AUTHORIZE, OP_WORKSPACE_RESOURCE_AUTHORIZE, WORKSPACE_ACCESS_INTERFACE_ID,
-    WorkspaceAccessGrant, WorkspaceAccessRequest, WorkspaceResourceGrant, WorkspaceResourceRequest,
+    WorkspaceAccessGrant, WorkspaceResourceGrant, contract as workspace_access, grant_payload,
+    read_call,
 };
 use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation};
 use bcode_session_models::{ClientId, SessionId};
@@ -808,12 +811,12 @@ fn route<'a>(
                         }
                         ServiceBridgeRequest::InvokeService(request)
                             if bound_identity(&request.invocation_id, &bound.id) && request.route_id.is_none() => {
-                            if request.interface_id == WORKSPACE_ACCESS_INTERFACE_ID {
-                                if request.operation == OP_WORKSPACE_ACCESS_AUTHORIZE {
+                            if request.interface_id == workspace_access::INTERFACE_ID_STR {
+                                if request.operation == workspace_access::OP_AUTHORIZE.as_str() {
                                     authorize_workspace(state, bound, request.payload).await
-                                } else if request.operation == OP_WORKSPACE_RESOURCE_AUTHORIZE {
+                                } else if request.operation == workspace_access::OP_AUTHORIZE_RESOURCE.as_str() {
                                     authorize_resource(state, bound, request.payload).await
-                                } else if request.operation == bcode_plugin_sdk::workspace_access::OP_EXTERNAL_RESOURCE_AUTHORIZE {
+                                } else if request.operation == workspace_access::OP_AUTHORIZE_EXTERNAL_RESOURCE.as_str() {
                                     authorize_external_resource(state, bound, request.payload).await
                                 } else { ToolInvocationServiceResolution::Unsupported }
                             } else {
@@ -948,7 +951,7 @@ async fn authorize_resource(
     bound: &BoundContext,
     payload: serde_json::Value,
 ) -> ToolInvocationServiceResolution {
-    let Ok(request) = serde_json::from_value::<WorkspaceResourceRequest>(payload) else {
+    let Some(request) = read_call::<AuthorizeResourceEndpoint>(payload) else {
         return denied();
     };
     if !request.is_normalized() {
@@ -963,9 +966,7 @@ async fn authorize_external_resource(
     bound: &BoundContext,
     payload: serde_json::Value,
 ) -> ToolInvocationServiceResolution {
-    let Ok(request) = serde_json::from_value::<
-        bcode_plugin_sdk::workspace_access::ExternalResourceRequest,
-    >(payload) else {
+    let Some(request) = read_call::<AuthorizeExternalResourceEndpoint>(payload) else {
         return denied();
     };
     if !request.is_normalized() {
@@ -1057,10 +1058,10 @@ async fn authorize_resource_path(
         workspace_root: authorized_root,
         path: relative_path,
     };
-    serde_json::to_value(grant).map_or_else(
-        |_| denied(),
-        |payload| ToolInvocationServiceResolution::Responded { payload },
-    )
+    // Both resource operations answer the same generated grant.
+    grant_payload::<AuthorizeResourceEndpoint>(grant).map_or_else(denied, |payload| {
+        ToolInvocationServiceResolution::Responded { payload }
+    })
 }
 
 async fn recursive_skills_unrestricted(state: &ServerState, session: SessionId) -> bool {
@@ -1100,7 +1101,7 @@ async fn authorize_workspace(
     if !bound.workspace {
         return denied();
     }
-    let Ok(request) = serde_json::from_value::<WorkspaceAccessRequest>(payload) else {
+    let Some(request) = read_call::<AuthorizeEndpoint>(payload) else {
         return denied();
     };
     if !request.is_normalized() {
@@ -1184,14 +1185,22 @@ async fn authorize_workspace(
         workspace_root: bound.root.clone(),
         excluded_prefixes: Vec::new(),
     };
-    serde_json::to_value(grant).map_or_else(
-        |_| denied(),
-        |payload| ToolInvocationServiceResolution::Responded { payload },
-    )
+    grant_payload::<AuthorizeEndpoint>(grant).map_or_else(denied, |payload| {
+        ToolInvocationServiceResolution::Responded { payload }
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use bcode_plugin_sdk::workspace_access::read_grant;
+
+    /// A workspace-access request frame carrying `request`.
+    fn frame(request: serde_json::Value) -> serde_json::Value {
+        serde_json::Value::Object(serde_json::Map::from_iter([(
+            "request".to_owned(),
+            request,
+        )]))
+    }
     use std::sync::Arc;
 
     use super::*;
@@ -3299,7 +3308,9 @@ library = "libtest_wait_second.dylib"
             authorize_workspace(
                 &state,
                 &bound,
-                serde_json::json!({"directory":"../", "recursive":true, "include_hidden":false})
+                frame(
+                    serde_json::json!({"directory":"../", "recursive":true, "include_hidden":false})
+                )
             )
             .await,
             ToolInvocationServiceResolution::Failed { .. }
@@ -3316,16 +3327,16 @@ library = "libtest_wait_second.dylib"
         let state = bridge_state(&temp.path().join("sessions"));
         let mut bound = bound_fixture(root.canonicalize().unwrap());
         let payload = serde_json::json!({"path":"resource.txt"});
-        let result = authorize_resource(&state, &bound, payload.clone()).await;
+        let result = authorize_resource(&state, &bound, frame(payload.clone())).await;
         let ToolInvocationServiceResolution::Responded { payload: grant } = result else {
             panic!("resource authorization failed: {result:?}");
         };
-        let grant: WorkspaceResourceGrant = serde_json::from_value(grant).unwrap();
+        let grant = read_grant::<AuthorizeResourceEndpoint>(grant).unwrap();
         assert_eq!(grant.workspace_root, bound.root);
         assert_eq!(grant.path, "resource.txt");
         for path in ["", "../resource.txt", "/resource.txt", "missing", "."] {
             assert!(matches!(
-                authorize_resource(&state, &bound, serde_json::json!({"path":path})).await,
+                authorize_resource(&state, &bound, frame(serde_json::json!({"path":path}))).await,
                 ToolInvocationServiceResolution::Failed { .. }
             ));
         }
@@ -3342,7 +3353,7 @@ library = "libtest_wait_second.dylib"
                 serde_json::from_value(serde_json::json!("deny")).unwrap(),
             );
         assert!(matches!(
-            authorize_resource(&state, &bound, payload).await,
+            authorize_resource(&state, &bound, frame(payload)).await,
             ToolInvocationServiceResolution::Failed { .. }
         ));
         drop(state);
@@ -3359,7 +3370,7 @@ library = "libtest_wait_second.dylib"
         let state = bridge_state(&temp.path().join("sessions"));
         let bound = bound_fixture(root.canonicalize().unwrap());
         assert!(matches!(
-            authorize_resource(&state, &bound, serde_json::json!({"path":"alias"})).await,
+            authorize_resource(&state, &bound, frame(serde_json::json!({"path":"alias"}))).await,
             ToolInvocationServiceResolution::Failed { .. }
         ));
     }
@@ -3379,7 +3390,7 @@ library = "libtest_wait_second.dylib"
             authorize_workspace(
                 &state,
                 &bound,
-                serde_json::json!({"directory":"escape", "recursive":true, "include_hidden":false})
+                frame(serde_json::json!({"directory":"escape", "recursive":true, "include_hidden":false}))
             )
             .await,
             ToolInvocationServiceResolution::Failed { .. }
@@ -3388,7 +3399,6 @@ library = "libtest_wait_second.dylib"
 
     #[tokio::test]
     async fn substitute_directories_grant_no_workspace_access() {
-        use bcode_plugin_sdk::workspace_access::ExternalResourceRequest;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
         std::fs::create_dir(&root).unwrap();
@@ -3399,31 +3409,27 @@ library = "libtest_wait_second.dylib"
         let listing =
             serde_json::json!({"directory":"", "recursive":false, "include_hidden":false});
         assert!(matches!(
-            authorize_workspace(&state, &bound, listing.clone()).await,
+            authorize_workspace(&state, &bound, frame(listing.clone())).await,
             ToolInvocationServiceResolution::Responded { .. }
         ));
         bound.workspace = false;
         assert!(matches!(
-            authorize_workspace(&state, &bound, listing).await,
+            authorize_workspace(&state, &bound, frame(listing)).await,
             ToolInvocationServiceResolution::Failed { .. }
         ));
         assert!(matches!(
-            authorize_resource(&state, &bound, serde_json::json!({"path":"file"})).await,
+            authorize_resource(&state, &bound, frame(serde_json::json!({"path":"file"}))).await,
             ToolInvocationServiceResolution::Failed { .. }
         ));
-        let external = serde_json::to_value(ExternalResourceRequest {
-            path: root.join("file"),
-        })
-        .unwrap();
+        let external = serde_json::json!({"path": root.join("file")});
         assert!(matches!(
-            authorize_external_resource(&state, &bound, external).await,
+            authorize_external_resource(&state, &bound, frame(external)).await,
             ToolInvocationServiceResolution::Failed { .. }
         ));
     }
 
     #[tokio::test]
     async fn external_resource_grants_are_exact_and_do_not_change_workspace_authority() {
-        use bcode_plugin_sdk::workspace_access::ExternalResourceRequest;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
         std::fs::create_dir(&root).unwrap();
@@ -3435,25 +3441,32 @@ library = "libtest_wait_second.dylib"
         let result = authorize_external_resource(
             &state,
             &bound,
-            serde_json::to_value(ExternalResourceRequest {
-                path: external.clone(),
-            })
-            .unwrap(),
+            frame(serde_json::json!({"path": external.clone()})),
         )
         .await;
         let ToolInvocationServiceResolution::Responded { payload } = result else {
             panic!("authorized exact read")
         };
-        let grant: WorkspaceResourceGrant = serde_json::from_value(payload).unwrap();
+        let grant = read_grant::<AuthorizeResourceEndpoint>(payload).unwrap();
         assert_eq!(grant.workspace_root.join(&grant.path), external);
         assert_eq!(bound.root, root.canonicalize().unwrap());
         assert!(matches!(
-            authorize_resource(&state, &bound, serde_json::json!({"path":"../index"})).await,
+            authorize_resource(
+                &state,
+                &bound,
+                frame(serde_json::json!({"path":"../index"}))
+            )
+            .await,
             ToolInvocationServiceResolution::Failed { .. }
         ));
         for path in ["relative/index", "/tmp/../index"] {
             assert!(matches!(
-                authorize_external_resource(&state, &bound, serde_json::json!({"path":path})).await,
+                authorize_external_resource(
+                    &state,
+                    &bound,
+                    frame(serde_json::json!({"path":path}))
+                )
+                .await,
                 ToolInvocationServiceResolution::Failed { .. }
             ));
         }
@@ -3462,8 +3475,12 @@ library = "libtest_wait_second.dylib"
             let alias = temp.path().join("alias");
             std::os::unix::fs::symlink(&external, &alias).unwrap();
             assert!(matches!(
-                authorize_external_resource(&state, &bound, serde_json::json!({"path":alias}))
-                    .await,
+                authorize_external_resource(
+                    &state,
+                    &bound,
+                    frame(serde_json::json!({"path":alias}))
+                )
+                .await,
                 ToolInvocationServiceResolution::Failed { .. }
             ));
         }

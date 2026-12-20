@@ -2879,9 +2879,8 @@ pub mod prelude {
         TokioPluginTuiHost,
     };
     pub use crate::workspace_access::{
-        OP_WORKSPACE_ACCESS_AUTHORIZE, OP_WORKSPACE_RESOURCE_AUTHORIZE,
-        WORKSPACE_ACCESS_INTERFACE_ID, WorkspaceAccessGrant, WorkspaceAccessRequest,
-        WorkspaceContext, WorkspaceResourceGrant, WorkspaceResourceRequest,
+        WorkspaceAccessGrant, WorkspaceAccessRequest, WorkspaceContext, WorkspaceResourceGrant,
+        WorkspaceResourceRequest,
     };
     pub use crate::{
         AuthRegistrar, CURRENT_PLUGIN_ABI_VERSION, CommandRegistrar, ConcurrentRustPlugin,

@@ -1,0 +1,68 @@
+/// Invocation-bound workspace discovery and resource authorization. The host
+/// bridge is bound to the active outer invocation: nested calls inherit its
+/// identity, cancellation, deadline and workspace, and payloads cannot name
+/// invocations or grants. Unsupported or denied authorization fails closed. A
+/// discovery grant never authorizes contents; a resource grant authorizes
+/// bounded reads of one requested resource only; neither authorizes execution,
+/// writes or model attachments. It is served over the tool-invocation bridge,
+/// where it crosses as JSON.
+plugin bcode.workspace_access version 1;
+
+capability WORKSPACE_ACCESS = bcode.workspace_access;
+
+/// Authorize workspace discovery and bounded resource reads.
+@capability(WORKSPACE_ACCESS)
+@interface-version(1)
+interface workspace-access {
+    /// Discover a directory of the bound workspace.
+    @strict
+    record workspace-access-request {
+        /// Workspace-relative directory (`/`-separated, no `.`, `..` or empty parts); empty
+        /// for the workspace root.
+        directory: string,
+        recursive: bool,
+        include_hidden: bool,
+    }
+
+    /// What discovery may enumerate: the workspace root, minus excluded prefixes.
+    @strict
+    record workspace-access-grant {
+        /// Absolute workspace root.
+        workspace_root: string,
+        /// Absolute prefixes discovery must not enter.
+        excluded_prefixes: list<string>,
+    }
+
+    /// Read one resource of the bound workspace.
+    @strict
+    record workspace-resource-request {
+        /// Exact, normalized, workspace-relative path.
+        path: string,
+    }
+
+    /// One readable resource: its root and its path below it.
+    @strict
+    record workspace-resource-grant {
+        /// Absolute root the resource is read under.
+        workspace_root: string,
+        /// Relative path of the resource below the root.
+        path: string,
+    }
+
+    /// Read one resource outside the workspace.
+    @strict
+    record external-resource-request {
+        /// Absolute, normalized path naming a file.
+        path: string,
+    }
+
+    /// Authorize discovery of a workspace directory.
+    command authorize(request: workspace-access-request) -> workspace-access-grant;
+
+    /// Authorize reading one workspace resource.
+    command authorize-resource(request: workspace-resource-request) -> workspace-resource-grant;
+
+    /// Authorize reading one resource outside the workspace.
+    command authorize-external-resource(request: external-resource-request)
+        -> workspace-resource-grant;
+}

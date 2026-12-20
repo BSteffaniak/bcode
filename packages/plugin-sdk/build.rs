@@ -18,6 +18,7 @@ fn main() {
         "bpdl/tui-frontend-settlement.bpdl",
         "tui_frontend_settlement.rs",
     );
+    bcode_bpdl_build::generate("bpdl/workspace-access.bpdl", "workspace_access.rs");
     bcode_bpdl_build::generate("bpdl/delegation-notifiers.bpdl", "delegation_notifiers.rs");
     bcode_bpdl_build::generate(
         "bpdl/session-milestones-host.bpdl",
