@@ -1,6 +1,7 @@
 //! System-prompt guidance on when to show answers as pages.
 //!
-//! The plugin provides [`bcode_plugin_sdk::prompt_contribution::INTERFACE_ID`]: each model
+//! The plugin provides `prompt-contribution/v1`
+//! ([`bcode_plugin_sdk::prompt_contribution::contract`]): each model
 //! turn it adds one section telling the model how to write inline `page` fences and when a page
 //! explains better than Markdown. The section follows the plugin's `guidance` setting
 //! (`[plugins.config."bcode.page"] guidance`):
@@ -16,8 +17,7 @@
 
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::prompt_contribution::{
-    OP_CONTRIBUTE, PromptAudience, PromptContributionRequest, PromptContributionResponse,
-    PromptSection,
+    PromptAudience, PromptContributionRequest, PromptSection,
 };
 
 use crate::{PAGE_CREATE, PluginPageConfig};
@@ -102,22 +102,13 @@ pub fn prompt_sections(
 
 /// Answers a prompt-contribution request from the plugin configuration.
 pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    let sections = match (
-        context.request.operation.as_str(),
-        context.request.payload_json::<PromptContributionRequest>(),
-    ) {
-        (OP_CONTRIBUTE, Ok(request)) => {
-            let config = PluginPageConfig::of(context);
-            prompt_sections(
-                &request,
-                GuidanceMode::parse(config.guidance.as_deref()),
-                config.inline.unwrap_or(true),
-            )
-        }
-        _ => Vec::new(),
-    };
-    ServiceResponse::json(&PromptContributionResponse { sections }).unwrap_or_else(|_| {
-        ServiceResponse::error("encode_failed", "page response encoding failed")
+    bcode_plugin_sdk::prompt_contribution::respond(&context.request, |request| {
+        let config = PluginPageConfig::of(context);
+        prompt_sections(
+            request,
+            GuidanceMode::parse(config.guidance.as_deref()),
+            config.inline.unwrap_or(true),
+        )
     })
 }
 
@@ -170,20 +161,18 @@ mod tests {
 
     #[test]
     fn delegated_children_get_no_page_guidance() {
-        for audience in [PromptAudience::ParentAgent, PromptAudience::Unrecognized] {
-            let request = PromptContributionRequest {
-                audience,
-                ..request(&[PAGE_CREATE])
-            };
-            assert_eq!(
-                prompt_sections(&request, GuidanceMode::Proactive, true),
-                NONE
-            );
-            assert_eq!(
-                prompt_sections(&request, GuidanceMode::OnRequest, true),
-                NONE
-            );
-        }
+        let request = PromptContributionRequest {
+            audience: PromptAudience::ParentAgent,
+            ..request(&[PAGE_CREATE])
+        };
+        assert_eq!(
+            prompt_sections(&request, GuidanceMode::Proactive, true),
+            NONE
+        );
+        assert_eq!(
+            prompt_sections(&request, GuidanceMode::OnRequest, true),
+            NONE
+        );
     }
 
     #[test]
@@ -215,16 +204,18 @@ mod tests {
     #[test]
     fn the_plugin_service_follows_its_configuration() {
         use bcode_plugin_sdk::RustPlugin as _;
-        use bcode_plugin_sdk::prompt_contribution::INTERFACE_ID;
+        use bcode_plugin_sdk::prompt_contribution::contract::client::{
+            ContributeEndpoint, ContributeRequest,
+        };
         let mut plugin = crate::PagePlugin::default();
-        let mut ask = |config: serde_json::Value| -> PromptContributionResponse {
+        let frame = bcode_plugin_sdk::endpoint_request::<ContributeEndpoint>(&ContributeRequest {
+            request: request(&[PAGE_CREATE]),
+        })
+        .unwrap();
+        let mut ask = |config: serde_json::Value| {
             let response = plugin.invoke_service(NativeServiceContext {
                 plugin_id: bcode_page_models::PAGE_PLUGIN_ID.into(),
-                request: ServiceRequest {
-                    interface_id: INTERFACE_ID.into(),
-                    operation: OP_CONTRIBUTE.into(),
-                    payload: serde_json::to_vec(&request(&[PAGE_CREATE])).unwrap(),
-                },
+                request: frame.clone(),
                 config: bcode_plugin_sdk::PluginConfigContext {
                     config,
                     ..Default::default()
@@ -234,7 +225,7 @@ mod tests {
                 bridge: bcode_plugin_sdk::ServiceBridge::default(),
                 transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
             });
-            serde_json::from_slice(&response.payload).unwrap()
+            bcode_plugin_sdk::decode_endpoint_response::<ContributeEndpoint>(&response).unwrap()
         };
         assert_eq!(ask(serde_json::Value::Null).sections.len(), 1);
         assert_eq!(ask(serde_json::json!({"inline": true})).sections.len(), 1);

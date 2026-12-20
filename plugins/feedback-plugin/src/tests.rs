@@ -777,8 +777,9 @@ fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
 
 #[test]
 fn guidance_follows_the_offered_tools_and_the_agent_reports_switch() {
-    use bcode_plugin_sdk::prompt_contribution::{
-        INTERFACE_ID, OP_CONTRIBUTE, PromptContributionRequest, PromptContributionResponse,
+    use bcode_plugin_sdk::prompt_contribution::PromptContributionRequest;
+    use bcode_plugin_sdk::prompt_contribution::contract::client::{
+        ContributeEndpoint, ContributeRequest,
     };
     let (_dir, mut plugin) = plugin();
     let request = PromptContributionRequest {
@@ -788,14 +789,14 @@ fn guidance_follows_the_offered_tools_and_the_agent_reports_switch() {
         working_directory: None,
         ..Default::default()
     };
-    let mut ask = |config: Value| -> PromptContributionResponse {
-        let response = plugin.invoke_service(context_with_config(
-            INTERFACE_ID,
-            OP_CONTRIBUTE,
-            &request,
-            config,
-        ));
-        serde_json::from_slice(&response.payload).unwrap()
+    let frame =
+        bcode_plugin_sdk::endpoint_request::<ContributeEndpoint>(&ContributeRequest { request })
+            .unwrap();
+    let mut ask = |config: Value| {
+        let mut context = context_with_config("", "", &(), config);
+        context.request = frame.clone();
+        let response = plugin.invoke_service(context);
+        bcode_plugin_sdk::decode_endpoint_response::<ContributeEndpoint>(&response).unwrap()
     };
     assert_eq!(ask(Value::Null).sections.len(), 1);
     assert_eq!(ask(json!({"agent_reports": "off"})).sections, Vec::new());

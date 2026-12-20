@@ -1,0 +1,65 @@
+/// Optional system-prompt sections contributed by plugins. When a model turn's
+/// system prompt is built, the host asks every plugin that serves
+/// `prompt-contribution` for sections to add, in plugin-id order. A
+/// contributor may decline with no sections. The host drops a section outside
+/// its bounds rather than truncating it, and drops a contributor's whole answer
+/// when it fails, times out or returns too many sections; a turn never fails
+/// because of a contributor. Bounds are the hand-written constants in
+/// `bcode_plugin_sdk::prompt_contribution`.
+plugin bcode.prompt_contribution version 1;
+
+capability PROMPT_CONTRIBUTION = bcode.prompt_contribution.contributor;
+
+/// Contribute system-prompt sections. Missing contributors are a no-op.
+@capability(PROMPT_CONTRIBUTION)
+@interface-version(1)
+interface prompt-contribution {
+    /// Who reads the model's replies.
+    enum prompt-audience {
+        /// A person reads the replies in a Bcode frontend.
+        @default user,
+        /// The session is a delegated child: its replies return to the parent agent's
+        /// model, so presentation meant for people (rich formatting, pages) is wasted.
+        parent-agent,
+    }
+
+    /// What the host tells a contributor about the turn.
+    record prompt-contribution-request {
+        /// Session the turn belongs to.
+        @default session_id: string,
+        /// Agent profile of the turn, such as `build` or `plan`.
+        @default agent_id: string?,
+        /// Exact names of the tools offered to the model this turn, sorted.
+        @default offered_tools: list<string>,
+        /// Absolute working directory of the session, when the host knows it. A
+        /// contributor that describes the workspace reads it from here and declines when
+        /// it is absent.
+        @default working_directory: string?,
+        /// Who reads the model's replies in this session. Fixed for a session's lifetime,
+        /// so a contributor that depends on it stays cache-stable.
+        @default audience: prompt-audience,
+        /// The managed harness instance running the session (for example
+        /// `claude-code`), or absent for Bcode's own model loop. Harness sessions receive
+        /// contributed sections as supplementary instructions next to the harness's own
+        /// system prompt, and the offered tools are then the Bcode tools bridged into the
+        /// harness.
+        @default harness_instance: string?,
+    }
+
+    /// One titled block of system-prompt text.
+    record prompt-section {
+        /// Short single-line heading, at most 80 bytes.
+        heading: string,
+        /// The instructions, at most 2 KiB.
+        text: string,
+    }
+
+    /// A contributor's sections, in the order they should appear.
+    record prompt-contribution-response {
+        /// Sections to add; empty to contribute nothing. At most four.
+        @default sections: list<prompt-section>,
+    }
+
+    /// Ask for sections for one turn.
+    command contribute(request: prompt-contribution-request) -> prompt-contribution-response;
+}

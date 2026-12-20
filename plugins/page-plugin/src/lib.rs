@@ -200,7 +200,9 @@ impl RustPlugin for PagePlugin {
                 self.invoke_tool_service(&context)
             }
             contract::INTERFACE_ID_STR => self.invoke_page_service(&context),
-            bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => guidance::invoke(&context),
+            bcode_plugin_sdk::prompt_contribution::contract::INTERFACE_ID_STR => {
+                guidance::invoke(&context)
+            }
             _ => ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported page plugin service interface",

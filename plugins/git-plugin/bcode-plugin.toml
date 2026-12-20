@@ -11,7 +11,7 @@ name         = "Git Tools"
 [[services]]
 class        = "control"
 description  = "Discloses the user's configured Git hooks so agents treat hook-driven rewrites as intended"
-interface_id = "bcode.prompt-contribution/v1"
+interface_id = "prompt-contribution/v1"
 name         = "Git Hook Disclosure"
 
 # Workflow trigger kinds: git.ref, git.commit and fs.change. Polls wait on live change

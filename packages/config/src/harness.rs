@@ -148,7 +148,7 @@ pub enum HarnessContextMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HarnessContextSections {
-    /// Sections enabled plugins contribute (`bcode.prompt-contribution/v1`), such as page or
+    /// Sections enabled plugins contribute (`prompt-contribution/v1`), such as page or
     /// feedback guidance.
     pub plugin_contributions: bool,
     /// Bcode's guidance on the user's authority over contextual workflow guidance.

@@ -3,7 +3,7 @@
 //! Harnesses bring their own base prompt, environment and repository facts and tool rules, so
 //! the host does not send its native system prompt. It composes a short supplement from the
 //! Bcode-specific sections `[harness.context]` enables: plugin contributions
-//! (`bcode.prompt-contribution/v1`, asked with the harness instance and the bridged tools), the
+//! (`prompt-contribution/v1`, asked with the harness instance and the bridged tools), the
 //! user-authority guidance, and the configured extra text.
 //!
 //! The context is request-only: it is composed for each delivered Open (new or resumed

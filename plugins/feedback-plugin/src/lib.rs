@@ -453,7 +453,9 @@ impl RustPlugin for FeedbackPlugin {
             {
                 self.observe_failure(&context)
             }
-            bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => prompt_contribution(&context),
+            bcode_plugin_sdk::prompt_contribution::contract::INTERFACE_ID_STR => {
+                prompt_contribution(&context)
+            }
             _ => ServiceResponse::error("unsupported_interface", "unsupported feedback interface"),
         }
     }
@@ -462,21 +464,11 @@ impl RustPlugin for FeedbackPlugin {
 /// Guidance for `feedback.report` in the system prompt of turns that offer it, unless
 /// configuration turns agent reports off.
 fn prompt_contribution(context: &NativeServiceContext) -> ServiceResponse {
-    use bcode_plugin_sdk::prompt_contribution::{
-        OP_CONTRIBUTE, PromptContributionRequest, PromptContributionResponse,
-    };
-    let sections = match (
-        context.request.operation.as_str(),
-        context.request.payload_json::<PromptContributionRequest>(),
-    ) {
-        (OP_CONTRIBUTE, Ok(request)) => reporting::prompt_sections(
-            &request,
+    bcode_plugin_sdk::prompt_contribution::respond(&context.request, |request| {
+        reporting::prompt_sections(
+            request,
             !policy::switched_off(context, bcode_feedback_models::AGENT_REPORTS_CONFIG_KEY),
-        ),
-        _ => Vec::new(),
-    };
-    ServiceResponse::json(&PromptContributionResponse { sections }).unwrap_or_else(|_| {
-        ServiceResponse::error("encode_failed", "feedback response encoding failed")
+        )
     })
 }
 

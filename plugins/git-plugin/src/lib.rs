@@ -38,7 +38,9 @@ impl GitPlugin {
         match context.request.interface_id.as_str() {
             _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(context),
             trigger::INTERFACE_ID_STR => triggers::invoke(&self.watchers, context),
-            bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => hook_disclosure::invoke(context),
+            bcode_plugin_sdk::prompt_contribution::contract::INTERFACE_ID_STR => {
+                hook_disclosure::invoke(context)
+            }
             _ => ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported Git plugin service interface",

@@ -14,10 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bcode_plugin_sdk::prelude::{NativeServiceContext, ServiceResponse};
-use bcode_plugin_sdk::prompt_contribution::{
-    MAX_SECTION_BYTES, OP_CONTRIBUTE, PromptContributionRequest, PromptContributionResponse,
-    PromptSection,
-};
+use bcode_plugin_sdk::prompt_contribution::{MAX_SECTION_BYTES, PromptSection};
 
 /// Section heading.
 pub const HEADING: &str = "Configured Git hooks";
@@ -35,13 +32,10 @@ const MAX_DISPLAY_BYTES: usize = 400;
 /// Most directory entries examined for hooks.
 const MAX_SCANNED_ENTRIES: usize = 512;
 
-/// Answer a `bcode.prompt-contribution/v1` request with the hook disclosure, if any.
+/// Answer a `prompt-contribution/v1` request with the hook disclosure, if any.
 pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    let sections = match (
-        context.request.operation.as_str(),
-        context.request.payload_json::<PromptContributionRequest>(),
-    ) {
-        (OP_CONTRIBUTE, Ok(request)) => request
+    bcode_plugin_sdk::prompt_contribution::respond(&context.request, |request| {
+        request
             .working_directory
             .as_deref()
             .map(Path::new)
@@ -54,11 +48,7 @@ pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
                 )
             })
             .into_iter()
-            .collect(),
-        _ => Vec::new(),
-    };
-    ServiceResponse::json(&PromptContributionResponse { sections }).unwrap_or_else(|_| {
-        ServiceResponse::error("encode_failed", "Git prompt contribution encoding failed")
+            .collect()
     })
 }
 

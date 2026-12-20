@@ -183,7 +183,7 @@ prompt: the harness already brings its base instructions, environment and git fa
 rules and repository instruction files (`AGENTS.md`, `CLAUDE.md`), so those are not repeated.
 
 * **Contents.** A one-paragraph preamble, then the sections `[harness.context]` enables:
-  plugin contributions (`bcode.prompt-contribution/v1`, such as page or feedback guidance),
+  plugin contributions (`prompt-contribution/v1`, such as page or feedback guidance),
   asked with the harness instance and the bridged tools as the offered tools, and the
   user-authority guidance. Configured `text` comes last. Sections that would pass
   `max_chars` are left out whole.

@@ -1,7 +1,8 @@
 //! Optional system-prompt sections contributed by plugins.
 //!
 //! When a model turn's system prompt is built, the host asks every plugin that provides
-//! [`INTERFACE_ID`] for sections to add. Only loaded, enabled plugins provide services, so a
+//! `prompt-contribution/v1` ([`contract`], declared in `bpdl/prompt-contribution.bpdl`) for
+//! sections to add. Only loaded, enabled plugins provide services, so a
 //! disabled plugin contributes nothing. A plugin may also decline by returning no sections, for
 //! example when its configuration turns the behavior off or the tool its guidance names is not
 //! among [`PromptContributionRequest::offered_tools`].
@@ -19,19 +20,34 @@
 //! # Compatibility
 //!
 //! * The interface identifier carries the contract version. Additive changes keep it.
-//! * Contributors must tolerate unrecognized request fields; the host ignores unrecognized
-//!   response fields.
+//! * Contributors tolerate unrecognized request fields and the host ignores unrecognized
+//!   response fields (the generated records are lenient). A request a contributor cannot read
+//!   (an audience it does not know, say) contributes nothing ([`respond`]).
 //! * The host drops a section that exceeds a bound rather than truncating it, and drops a
 //!   contributor's whole response when it fails, times out, or returns more than
 //!   [`MAX_SECTIONS`] sections. A turn never fails because of a contributor.
 
-use serde::{Deserialize, Serialize};
+/// The prompt-contribution contract generated from `bpdl/prompt-contribution.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/prompt_contribution.rs"));
+}
 
-/// Multi-provider contribution interface. Missing contributors are a no-op.
-pub const INTERFACE_ID: &str = "bcode.prompt-contribution/v1";
-/// Ask for sections; the request payload is a [`PromptContributionRequest`] and the response
-/// a [`PromptContributionResponse`].
-pub const OP_CONTRIBUTE: &str = "contribute";
+/// Interface identity, operation and endpoint of `prompt-contribution/v1`.
+pub use bpdl::prompt_contribution as contract;
+pub use bpdl::prompt_contribution::{
+    PromptAudience, PromptContributionRequest, PromptContributionResponse, PromptSection,
+};
+
+use crate::{ServiceRequest, ServiceResponse};
+
 /// Most sections one contributor may return.
 pub const MAX_SECTIONS: usize = 4;
 /// Maximum byte length of a section heading.
@@ -40,50 +56,6 @@ pub const MAX_HEADING_BYTES: usize = 80;
 pub const MAX_SECTION_BYTES: usize = 2 * 1024;
 /// Maximum byte length of all contributed sections together.
 pub const MAX_TOTAL_BYTES: usize = 8 * 1024;
-
-/// What the host tells a contributor about the turn.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptContributionRequest {
-    /// Session the turn belongs to.
-    pub session_id: String,
-    /// Agent profile of the turn, such as `build` or `plan`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-    /// Exact names of the tools offered to the model this turn, sorted.
-    #[serde(default)]
-    pub offered_tools: Vec<String>,
-    /// Absolute working directory of the session, when the host knows it. A contributor that
-    /// describes the workspace, such as its repository's configuration, reads it from here and
-    /// declines when it is absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub working_directory: Option<String>,
-    /// Who reads the model's replies in this session. Fixed for a session's lifetime, so a
-    /// contributor that depends on it stays cache-stable.
-    #[serde(default, skip_serializing_if = "PromptAudience::is_user")]
-    pub audience: PromptAudience,
-    /// The managed harness instance running the session (for example `claude-code`), or
-    /// `None` for Bcode's own model loop. Harness sessions receive contributed sections as
-    /// supplementary instructions next to the harness's own system prompt, and
-    /// [`Self::offered_tools`] are then the Bcode tools bridged into the harness.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness_instance: Option<String>,
-}
-
-/// Who reads the model's replies.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PromptAudience {
-    /// A person reads the replies in a Bcode frontend.
-    #[default]
-    User,
-    /// The session is a delegated child: its replies return to the parent agent's model, so
-    /// presentation meant for people (rich formatting, pages) is wasted.
-    ParentAgent,
-    /// An audience this contributor's SDK version does not know. Contributors should treat
-    /// it conservatively, like [`Self::ParentAgent`] for presentation guidance.
-    #[serde(other)]
-    Unrecognized,
-}
 
 impl PromptAudience {
     /// Whether replies are read by a person.
@@ -99,23 +71,6 @@ impl PromptContributionRequest {
     pub fn offers(&self, tool: &str) -> bool {
         self.offered_tools.iter().any(|offered| offered == tool)
     }
-}
-
-/// A contributor's sections, in the order they should appear.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptContributionResponse {
-    /// Sections to add; empty to contribute nothing.
-    #[serde(default)]
-    pub sections: Vec<PromptSection>,
-}
-
-/// One titled block of system-prompt text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptSection {
-    /// Short single-line heading, at most [`MAX_HEADING_BYTES`].
-    pub heading: String,
-    /// The instructions, at most [`MAX_SECTION_BYTES`].
-    pub text: String,
 }
 
 impl PromptSection {
@@ -142,11 +97,31 @@ impl PromptSection {
     }
 }
 
+/// Answer one `prompt-contribution/v1` call with the sections `sections` composes.
+///
+/// The answer is the generated client's checked frame. A request this SDK cannot read, or
+/// another operation, contributes nothing.
+#[must_use]
+pub fn respond(
+    request: &ServiceRequest,
+    sections: impl FnOnce(&PromptContributionRequest) -> Vec<PromptSection>,
+) -> ServiceResponse {
+    use contract::client::ContributeEndpoint;
+    let sections = if request.operation == contract::OP_CONTRIBUTE.as_str() {
+        crate::decode_endpoint_request::<ContributeEndpoint>(request)
+            .map(|call| sections(&call.request))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    crate::endpoint_response::<ContributeEndpoint>(&PromptContributionResponse { sections })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         MAX_HEADING_BYTES, MAX_SECTION_BYTES, PromptAudience, PromptContributionRequest,
-        PromptContributionResponse, PromptSection,
+        PromptContributionResponse, PromptSection, ServiceRequest, contract, respond,
     };
 
     #[test]
@@ -173,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn audience_and_harness_default_and_unknown_audiences_are_recognized() {
+    fn audience_and_harness_default() {
         let old: PromptContributionRequest =
             serde_json::from_value(serde_json::json!({"session_id": "s"})).unwrap();
         assert_eq!(old.audience, PromptAudience::User);
@@ -184,17 +159,34 @@ mod tests {
         .unwrap();
         assert_eq!(child.audience, PromptAudience::ParentAgent);
         assert_eq!(child.harness_instance.as_deref(), Some("claude-code"));
-        let future: PromptContributionRequest = serde_json::from_value(serde_json::json!({
-            "session_id": "s", "audience": "something_new"
-        }))
+    }
+
+    #[test]
+    fn unreadable_requests_contribute_nothing() {
+        use contract::client::{ContributeEndpoint, ContributeRequest};
+        let section = || vec![PromptSection::new("Heading", "Text.")];
+        let mut request = crate::endpoint_request::<ContributeEndpoint>(&ContributeRequest {
+            request: PromptContributionRequest {
+                session_id: "s".into(),
+                ..Default::default()
+            },
+        })
         .unwrap();
-        assert_eq!(future.audience, PromptAudience::Unrecognized);
-        // The default audience is left out on the wire, so older hosts' payloads are unchanged.
-        assert!(
-            serde_json::to_value(&old)
+        let answer = |request: &ServiceRequest| {
+            crate::decode_endpoint_response::<ContributeEndpoint>(&respond(request, |_| section()))
                 .unwrap()
-                .get("audience")
-                .is_none()
+                .sections
+        };
+        assert_eq!(answer(&request), section());
+        // A request this SDK cannot read contributes nothing.
+        request.payload = b"not a request frame".to_vec();
+        assert_eq!(answer(&request), Vec::new());
+        // Nor does an audience it does not know.
+        assert!(
+            serde_json::from_value::<PromptContributionRequest>(serde_json::json!({
+                "session_id": "s", "audience": "something_new"
+            }))
+            .is_err()
         );
     }
 }

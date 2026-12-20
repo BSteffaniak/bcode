@@ -21,7 +21,7 @@ name         = "Page Browser View"
 [[services]]
 class        = "control"
 description  = "Tells agents how to write inline page fences and when a page explains better than Markdown"
-interface_id = "bcode.prompt-contribution/v1"
+interface_id = "prompt-contribution/v1"
 name         = "Page Presentation Guidance"
 
 [[tool_presentations]]

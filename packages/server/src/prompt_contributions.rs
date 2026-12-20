@@ -1,6 +1,6 @@
 //! System-prompt sections contributed by enabled plugins.
 //!
-//! The host asks every provider of `bcode.prompt-contribution/v1` for sections, in plugin-id
+//! The host asks every provider of `prompt-contribution/v1` for sections, in plugin-id
 //! order, telling it the session, agent profile, offered tools, working directory, who reads the
 //! replies and which managed harness (if any) runs the session. The audience comes only from the
 //! session's canonical creation: a child the host created through delegation answers its parent
@@ -15,8 +15,8 @@ use std::time::Duration;
 use bcode_plugin::PluginInvocationScope;
 use bcode_plugin_sdk::ServiceCancellation;
 use bcode_plugin_sdk::prompt_contribution::{
-    INTERFACE_ID, MAX_SECTIONS, MAX_TOTAL_BYTES, OP_CONTRIBUTE, PromptAudience,
-    PromptContributionRequest, PromptContributionResponse, PromptSection,
+    MAX_SECTIONS, MAX_TOTAL_BYTES, PromptAudience, PromptContributionRequest, PromptSection,
+    contract,
 };
 use bcode_session_models::SessionId;
 
@@ -51,7 +51,7 @@ pub async fn collect(
         .plugins
         .registry()
         .service_registry()
-        .providers_for(INTERFACE_ID)
+        .providers_for(contract::INTERFACE_ID_STR)
         .cloned()
         .unwrap_or_default();
     if providers.is_empty() {
@@ -82,11 +82,11 @@ pub async fn collect(
         let cancellation = ServiceCancellation::default();
         let response = state
             .plugins
-            .invoke_service_json_scoped_cancellable::<_, PromptContributionResponse>(
+            .invoke_endpoint_scoped_cancellable::<contract::client::ContributeEndpoint>(
                 &provider,
-                INTERFACE_ID,
-                OP_CONTRIBUTE,
-                &request,
+                &contract::client::ContributeRequest {
+                    request: request.clone(),
+                },
                 PluginInvocationScope::session(session_id.to_string()),
                 CONTRIBUTOR_TIMEOUT,
                 &cancellation,
@@ -144,9 +144,9 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Mutex;
 
-    const GUIDE_MANIFEST: &str = "id='test.guide'\nname='Guide'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.prompt-contribution/v1'\nname='Guide'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
-    const ALPHA_MANIFEST: &str = "id='test.alpha'\nname='Alpha'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.prompt-contribution/v1'\nname='Alpha'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
-    const BROKEN_MANIFEST: &str = "id='test.broken-guide'\nname='Broken'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.prompt-contribution/v1'\nname='Broken'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+    const GUIDE_MANIFEST: &str = "id='test.guide'\nname='Guide'\nversion='0.0.1'\n[[services]]\ninterface_id='prompt-contribution/v1'\nname='Guide'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+    const ALPHA_MANIFEST: &str = "id='test.alpha'\nname='Alpha'\nversion='0.0.1'\n[[services]]\ninterface_id='prompt-contribution/v1'\nname='Alpha'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+    const BROKEN_MANIFEST: &str = "id='test.broken-guide'\nname='Broken'\nversion='0.0.1'\n[[services]]\ninterface_id='prompt-contribution/v1'\nname='Broken'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
     static SEEN: Mutex<Vec<PromptContributionRequest>> = Mutex::new(Vec::new());
 
@@ -155,25 +155,24 @@ mod tests {
     struct Guide;
     impl RustPlugin for Guide {
         fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-            let request: PromptContributionRequest = context.request.payload_json().unwrap();
-            SEEN.lock().unwrap().push(request.clone());
-            let sections = if request.offers("guide.tool") {
-                vec![PromptSection::new("Guide", "Use guide.tool.")]
-            } else {
-                Vec::new()
-            };
-            ServiceResponse::json(&PromptContributionResponse { sections }).unwrap()
+            bcode_plugin_sdk::prompt_contribution::respond(&context.request, |request| {
+                SEEN.lock().unwrap().push(request.clone());
+                if request.offers("guide.tool") {
+                    vec![PromptSection::new("Guide", "Use guide.tool.")]
+                } else {
+                    Vec::new()
+                }
+            })
         }
     }
 
     #[derive(Default)]
     struct Alpha;
     impl RustPlugin for Alpha {
-        fn invoke_service(&mut self, _: NativeServiceContext) -> ServiceResponse {
-            ServiceResponse::json(&PromptContributionResponse {
-                sections: vec![PromptSection::new("Alpha", "First by plugin id.")],
+        fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
+            bcode_plugin_sdk::prompt_contribution::respond(&context.request, |_| {
+                vec![PromptSection::new("Alpha", "First by plugin id.")]
             })
-            .unwrap()
         }
     }
 

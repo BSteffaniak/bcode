@@ -24,7 +24,7 @@ name         = "Feedback Detectors"
 [[services]]
 class        = "control"
 description  = "Tells agents when to report problems with bcode, while feedback.report is offered"
-interface_id = "bcode.prompt-contribution/v1"
+interface_id = "prompt-contribution/v1"
 name         = "Feedback Reporting Guidance"
 
 [concurrency]
