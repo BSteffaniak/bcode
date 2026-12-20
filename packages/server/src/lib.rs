@@ -32848,14 +32848,10 @@ async fn invoke_plugin_tool_transport(
                                         .await;
                                     }
                                 } else {
-                                    publish_plugin_tool_presentation_update(
-                                        state,
-                                        session_id,
-                                        &call.id,
-                                        plugin_id,
-                                        update,
+                                    publish_unscoped_plugin_presentation_update(
+                                        state, session_id, &call.id, plugin_id, update,
                                     )
-                                    .await?;
+                                    .await;
                                 }
                             } else if let Ok(envelope) = serde_json::from_slice::<
                                 bcode_session_models::ToolContributionEnvelope,
@@ -32924,10 +32920,10 @@ async fn invoke_plugin_tool_transport(
                     .await;
                 }
             } else {
-                publish_plugin_tool_presentation_update(
+                publish_unscoped_plugin_presentation_update(
                     state, session_id, &call.id, plugin_id, update,
                 )
-                .await?;
+                .await;
             }
         } else if let Ok(envelope) =
             serde_json::from_slice::<bcode_session_models::ToolContributionEnvelope>(&payload)
@@ -33451,6 +33447,40 @@ async fn route_scoped_plugin_presentation_update(
         }
     } else {
         let _accepted = scope.emit_presentation_update(update);
+    }
+}
+
+/// Publish a transient presentation for an invocation whose events are not routed
+/// through its turn scope.
+///
+/// A presentation that cannot be admitted is discarded, as the scoped route does: a
+/// transient visual must never turn a physically settled tool outcome into a failure.
+/// Producers emit asynchronously, so a live artifact revision can legitimately be stale
+/// by the time it is admitted. A shell recording's partial file, for one, is renamed to
+/// its final path when the command finishes, before the host has processed the last
+/// partial revision.
+async fn publish_unscoped_plugin_presentation_update(
+    state: &ServerState,
+    session_id: SessionId,
+    invocation_id: &str,
+    producer_id: &str,
+    update: bcode_tool::ToolPresentationUpdate,
+) {
+    if let Err(error) = publish_plugin_tool_presentation_update(
+        state,
+        session_id,
+        invocation_id,
+        producer_id,
+        update,
+    )
+    .await
+    {
+        tracing::warn!(
+            session_id = %session_id,
+            invocation_id,
+            %error,
+            "discarding unavailable transient tool presentation"
+        );
     }
 }
 
