@@ -162,10 +162,18 @@ impl InteractiveSurfaceQueue {
         self.pending.front().filter(|request| request.ready(now))
     }
 
-    /// Return the next deferred open retry time.
+    /// Return when a deferred front request becomes ready, while that is still ahead.
+    ///
+    /// The deadline only wakes the loop for a deferred request. Once it has elapsed the
+    /// request is ready, and opening it waits on other events (an open surface closing, an
+    /// in-flight open completing); reporting the elapsed deadline would re-fire its timer
+    /// with nothing to do until then.
     #[must_use]
-    pub fn next_retry_at(&self) -> Option<Instant> {
-        self.pending.front().and_then(|request| request.retry_at)
+    pub fn next_retry_at(&self, now: Instant) -> Option<Instant> {
+        self.pending
+            .front()
+            .and_then(|request| request.retry_at)
+            .filter(|retry_at| *retry_at > now)
     }
 
     /// Remove and return the next request.
@@ -1843,8 +1851,13 @@ mod tests {
         assert!(queue.front_ready(now).is_some());
         queue.defer_front(now);
         assert!(queue.front_ready(now).is_none());
-        assert_eq!(queue.next_retry_at(), Some(now + SURFACE_OPEN_RETRY_DELAY));
+        assert_eq!(
+            queue.next_retry_at(now),
+            Some(now + SURFACE_OPEN_RETRY_DELAY)
+        );
         assert!(queue.front_ready(now + SURFACE_OPEN_RETRY_DELAY).is_some());
+        // An elapsed retry is no longer a deadline: the ready request waits on events.
+        assert_eq!(queue.next_retry_at(now + SURFACE_OPEN_RETRY_DELAY), None);
     }
 
     #[tokio::test]

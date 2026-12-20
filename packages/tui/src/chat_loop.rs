@@ -2371,8 +2371,8 @@ impl ChatLoopState {
         }
     }
 
-    pub fn next_interactive_surface_retry_at(&self) -> Option<Instant> {
-        self.interactive_surface_queue.next_retry_at()
+    pub fn next_interactive_surface_retry_at(&self, now: Instant) -> Option<Instant> {
+        self.interactive_surface_queue.next_retry_at(now)
     }
 
     pub fn next_surface_open_request(
@@ -9564,7 +9564,11 @@ mod scheduler_tests {
             InteractiveSurfaceOpenCompletion::Failed
         );
         assert!(state.next_surface_open_request().is_none());
-        assert!(state.next_interactive_surface_retry_at().is_some());
+        assert!(
+            state
+                .next_interactive_surface_retry_at(Instant::now())
+                .is_some()
+        );
         assert_eq!(state.interactive_surface_queue.interaction_ids(), ["first"]);
     }
 

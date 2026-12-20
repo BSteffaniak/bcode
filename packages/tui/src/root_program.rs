@@ -332,6 +332,8 @@ pub struct BcodeRuntimeModel {
     child_watch_generation: u64,
     child_watch_picker_generation: Option<u64>,
     scheduled_deadlines: BTreeMap<bmux_tui_runtime::TimerId, Instant>,
+    /// Per root timer, the deadline it last fired at and when, until its source moves past it.
+    fired_deadlines: BTreeMap<bmux_tui_runtime::TimerId, FiredDeadline>,
     temporal_registry: TemporalRegistry,
     selection_clear_at: Option<Instant>,
     selection_clear_generation: u64,
@@ -359,6 +361,41 @@ enum PageBridgePoll {
 
 /// How often messages pages send from the browser view are collected.
 const PAGE_BRIDGE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How soon a root timer whose source did not move its deadline after firing may fire again.
+const STALLED_DEADLINE_BACKOFF: Duration = Duration::from_millis(100);
+
+/// The deadline a root timer fired at, and when it was handled.
+#[derive(Debug, Clone, Copy)]
+struct FiredDeadline {
+    deadline: Instant,
+    fired_at: Instant,
+}
+
+/// The instant to arm a root timer at for its source's `deadline`.
+///
+/// A source that reports the deadline its timer already fired at could not act on it and is
+/// waiting on something else. Re-arming that elapsed instant would fire the timer again at
+/// once, forever, at full CPU; it retries after a short backoff instead.
+fn pace_deadline(
+    fired_deadlines: &mut BTreeMap<bmux_tui_runtime::TimerId, FiredDeadline>,
+    id: &bmux_tui_runtime::TimerId,
+    deadline: Instant,
+) -> Instant {
+    match fired_deadlines.get(id) {
+        Some(fired) if deadline <= fired.deadline => {
+            tracing::debug!(
+                timer = id.as_str(),
+                "deadline source did not advance after its timer fired; backing off"
+            );
+            fired.fired_at + STALLED_DEADLINE_BACKOFF
+        }
+        Some(_) => {
+            fired_deadlines.remove(id);
+            deadline
+        }
+        None => deadline,
+    }
+}
 
 enum RootTimer {
     Invalidations,
@@ -1308,6 +1345,7 @@ impl BcodeRuntimeModel {
             child_watch_generation: 0,
             child_watch_picker_generation: None,
             scheduled_deadlines: BTreeMap::new(),
+            fired_deadlines: BTreeMap::new(),
             temporal_registry: TemporalRegistry::default(),
         }
     }
@@ -3835,6 +3873,10 @@ impl BcodeRuntimeModel {
             let _cancelled = handle.cancel_timer(&id);
             self.scheduled_deadlines.remove(&id);
         }
+        // Selection timers are per generation; a fired record of an older one is never re-armed.
+        self.fired_deadlines.retain(|id, _| {
+            !id.as_str().starts_with("bcode.selection_clear.") || *id == selection_id
+        });
         let now = Instant::now();
         let deadlines = [
             (RootTimer::Invalidations, invalidation_at),
@@ -3857,7 +3899,7 @@ impl BcodeRuntimeModel {
             (RootTimer::DraftSave, self.draft_autosave.next_save_at()),
             (
                 RootTimer::InteractiveSurfaceRetry,
-                self.loop_state.next_interactive_surface_retry_at(),
+                self.loop_state.next_interactive_surface_retry_at(now),
             ),
             (
                 RootTimer::TelemetryFlush,
@@ -3881,7 +3923,7 @@ impl BcodeRuntimeModel {
         ];
         for (timer, deadline) in deadlines {
             let id = timer.id();
-            match deadline {
+            match deadline.map(|deadline| pace_deadline(&mut self.fired_deadlines, &id, deadline)) {
                 Some(deadline) if self.scheduled_deadlines.get(&id) != Some(&deadline) => {
                     handle.schedule_timer(id.clone(), deadline);
                     self.scheduled_deadlines.insert(id, deadline);
@@ -3890,6 +3932,7 @@ impl BcodeRuntimeModel {
                 None => {
                     let _cancelled = handle.cancel_timer(&id);
                     self.scheduled_deadlines.remove(&id);
+                    self.fired_deadlines.remove(&id);
                 }
             }
         }
@@ -4018,8 +4061,18 @@ impl BcodeRuntimeModel {
         super::invalidation::UiInvalidation,
         Vec<super::app::TemporalDamage>,
     ) {
-        self.scheduled_deadlines.remove(timer);
         let now = Instant::now();
+        if let Some(deadline) = self.scheduled_deadlines.remove(timer) {
+            // While backing off, keep the source's stalled deadline rather than the backoff
+            // instant, so the source's next real deadline is honored as soon as it moves.
+            self.fired_deadlines
+                .entry(timer.clone())
+                .and_modify(|fired| fired.fired_at = now)
+                .or_insert(FiredDeadline {
+                    deadline,
+                    fired_at: now,
+                });
+        }
         if timer.as_str().starts_with("bcode.selection_clear.") {
             let damage =
                 if *timer == RootTimer::SelectionClear(self.selection_clear_generation).id() {
@@ -12527,6 +12580,35 @@ X"
                 .is_none()
         );
         drop(model);
+    }
+
+    #[test]
+    fn a_deadline_that_did_not_advance_after_firing_backs_off() {
+        use std::time::{Duration, Instant};
+
+        let id = bmux_tui_runtime::TimerId::new("bcode.artifact_retry");
+        let mut fired = std::collections::BTreeMap::new();
+        let stalled = Instant::now();
+        assert_eq!(super::pace_deadline(&mut fired, &id, stalled), stalled);
+
+        let fired_at = stalled + Duration::from_millis(5);
+        fired.insert(
+            id.clone(),
+            super::FiredDeadline {
+                deadline: stalled,
+                fired_at,
+            },
+        );
+        // The source still reports the elapsed deadline its timer fired at: no immediate
+        // re-fire, and the backoff stays put however often deadlines are rescheduled.
+        let backoff = fired_at + super::STALLED_DEADLINE_BACKOFF;
+        assert_eq!(super::pace_deadline(&mut fired, &id, stalled), backoff);
+        assert_eq!(super::pace_deadline(&mut fired, &id, stalled), backoff);
+
+        // A source that moved on is armed at its own deadline, and the record is dropped.
+        let next = stalled + Duration::from_millis(1);
+        assert_eq!(super::pace_deadline(&mut fired, &id, next), next);
+        assert!(fired.is_empty());
     }
 
     #[tokio::test]

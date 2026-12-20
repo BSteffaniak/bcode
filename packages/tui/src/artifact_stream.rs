@@ -56,6 +56,26 @@ struct ActiveArtifactFetchState {
     delivered_successfully: bool,
 }
 
+impl ActiveArtifactFetchState {
+    /// The next range to request and the revision it is requested at, if bytes remain.
+    fn next_request(&self) -> Option<(u32, u64, ArtifactRevision)> {
+        let target = self.target.as_ref()?;
+        let (length, requested_end) =
+            active_artifact_request_range(self.next_offset, target.committed_bytes)?;
+        Some((length, requested_end, target.revision))
+    }
+
+    /// The retry deadline the coordinator acts on. The retry timer, the due scan and the
+    /// scheduler share this one view: a deadline counted here that the scheduler then
+    /// declined would re-arm an already elapsed timer forever.
+    const fn pending_retry_at(&self) -> Option<Instant> {
+        if self.fetching || self.terminal_error.is_some() {
+            return None;
+        }
+        self.retry_at
+    }
+}
+
 #[derive(Debug)]
 pub struct ActiveArtifactFetchCompletion {
     session_id: SessionId,
@@ -219,7 +239,8 @@ impl ArtifactStreamCoordinator {
             if key.0 == session_id {
                 state.terminal_error = None;
                 state.consecutive_failures = 0;
-                state.retry_at = Some(Instant::now());
+                // Only a range still to fetch needs a retry; a complete artifact has none.
+                state.retry_at = state.next_request().map(|_| Instant::now());
             }
         }
     }
@@ -478,11 +499,7 @@ impl ArtifactStreamCoordinator {
         let Some(state) = self.artifact_fetches.get_mut(key) else {
             return;
         };
-        let Some(target) = state.target.as_ref() else {
-            return;
-        };
         if state.fetching
-            || state.next_offset >= target.committed_bytes
             || state.terminal_error.is_some()
             || state
                 .retry_at
@@ -490,13 +507,13 @@ impl ArtifactStreamCoordinator {
         {
             return;
         }
-        let requested_offset = state.next_offset;
-        let Some((length, requested_end)) =
-            active_artifact_request_range(requested_offset, target.committed_bytes)
-        else {
+        let Some((length, requested_end, target_revision)) = state.next_request() else {
+            // Nothing is left to fetch, so no retry is owed. Leaving an elapsed deadline
+            // here would keep the retry timer firing with nothing to start.
+            state.retry_at = None;
             return;
         };
-        let target_revision = target.revision;
+        let requested_offset = state.next_offset;
         state.fetching = true;
         self.stats.fetches_started = self.stats.fetches_started.saturating_add(1);
         state.retry_at = None;
@@ -676,9 +693,9 @@ impl ArtifactStreamCoordinator {
             .artifact_fetches
             .iter()
             .filter(|(_, state)| {
-                !state.fetching
-                    && state.terminal_error.is_none()
-                    && state.retry_at.is_some_and(|retry_at| retry_at <= now)
+                state
+                    .pending_retry_at()
+                    .is_some_and(|retry_at| retry_at <= now)
             })
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
@@ -690,7 +707,7 @@ impl ArtifactStreamCoordinator {
     pub(crate) fn next_retry_at(&self) -> Option<Instant> {
         self.artifact_fetches
             .values()
-            .filter_map(|state| state.retry_at)
+            .filter_map(ActiveArtifactFetchState::pending_retry_at)
             .min()
     }
 
@@ -1124,18 +1141,84 @@ mod tests {
                     "artifact".to_owned(),
                     "reference".to_owned(),
                 ),
-                ActiveArtifactFetchState::default(),
+                ActiveArtifactFetchState {
+                    next_offset: 4,
+                    target: Some(target(8, 1, false)),
+                    ..ActiveArtifactFetchState::default()
+                },
             );
         }
 
         coordinator.reset_session(session_id);
         assert_eq!(coordinator.artifact_fetches.len(), 2);
-        assert!(
-            coordinator
-                .artifact_fetches
-                .iter()
-                .any(|(key, state)| key.0 == session_id && state.retry_at.is_some())
+        for (key, state) in &coordinator.artifact_fetches {
+            assert_eq!(state.next_offset, 4);
+            assert_eq!(state.retry_at.is_some(), key.0 == session_id);
+        }
+    }
+
+    #[test]
+    fn complete_artifacts_owe_no_retry_after_a_session_reset() {
+        let session_id = SessionId::new();
+        let mut coordinator = ArtifactStreamCoordinator::new(BcodeClient::default_endpoint());
+        let key = (
+            session_id,
+            "tool".to_owned(),
+            "artifact".to_owned(),
+            "reference".to_owned(),
         );
+        coordinator.artifact_fetches.insert(
+            key.clone(),
+            ActiveArtifactFetchState {
+                next_offset: 8,
+                target: Some(target(8, 1, true)),
+                delivered_successfully: true,
+                ..ActiveArtifactFetchState::default()
+            },
+        );
+
+        coordinator.reset_session(session_id);
+        assert!(coordinator.next_retry_at().is_none());
+        assert_eq!(coordinator.recovered_invocations(), vec!["tool"]);
+
+        // An elapsed retry on a complete artifact is consumed, not left to re-fire.
+        coordinator
+            .artifact_fetches
+            .get_mut(&key)
+            .expect("state")
+            .retry_at = Some(Instant::now());
+        coordinator.start_due_fetches(Instant::now() + Duration::from_secs(1));
+        assert!(!coordinator.artifact_fetches[&key].fetching);
+        assert!(coordinator.next_retry_at().is_none());
+    }
+
+    #[test]
+    fn in_flight_and_failed_fetches_hold_no_retry_deadline() {
+        let session_id = SessionId::new();
+        let mut coordinator = ArtifactStreamCoordinator::new(BcodeClient::default_endpoint());
+        let elapsed = Instant::now();
+        for (name, fetching, terminal_error) in [
+            ("fetching", true, None),
+            ("failed", false, Some("failed".to_owned())),
+        ] {
+            coordinator.artifact_fetches.insert(
+                (
+                    session_id,
+                    name.to_owned(),
+                    "artifact".to_owned(),
+                    "reference".to_owned(),
+                ),
+                ActiveArtifactFetchState {
+                    next_offset: 0,
+                    target: Some(target(8, 1, false)),
+                    fetching,
+                    retry_at: Some(elapsed),
+                    terminal_error,
+                    ..ActiveArtifactFetchState::default()
+                },
+            );
+        }
+        assert!(coordinator.next_retry_at().is_none());
     }
 
     #[test]
