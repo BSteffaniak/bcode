@@ -67,20 +67,13 @@ pub(super) fn load(
     policy: [u8; 32],
     tracked: Option<&Arc<BTreeSet<String>>>,
     grant: &SearchPathsGrant,
-    cancelled: &dyn Fn() -> bool,
+    tick: &dyn Fn() -> Result<(), &'static str>,
     authorize: &dyn Fn(&str) -> Option<WorkspaceResourceGrant>,
     build: &mut dyn FnMut(&mut Progress) -> Result<(), String>,
 ) -> Result<LoadedInventory, String> {
+    // Snapshot freshness stays on the system clock its stamps are taken from; `tick`
+    // carries the request's cancellation and time budget.
     let started = Instant::now();
-    let tick = || {
-        if cancelled() {
-            Err("cancelled")
-        } else if started.elapsed() >= Duration::from_millis(request.timeout_ms.clamp(1, 1000)) {
-            Err("time_limit")
-        } else {
-            Ok(())
-        }
-    };
     tick()?;
     let root = super::super::confined::open_directory(&grant.workspace_root)
         .map_err(|_| "root_unavailable")?;
@@ -120,9 +113,9 @@ pub(super) fn load(
         }
     }
     let (paths, resources, incomplete) =
-        resume_capture(request, tracked, &key, grant, authorize, build, &tick)?;
+        resume_capture(request, tracked, &key, grant, authorize, build, tick)?;
     tick()?;
-    let stamps = publication_stamps(resources, grant, authorize, &tick)?;
+    let stamps = publication_stamps(resources, grant, authorize, tick)?;
     let paths = Arc::new(paths);
     *cache = Some(Snapshot {
         key,

@@ -49,8 +49,11 @@ fn search_call(request: SearchPathsRequest) -> ServiceRequest {
     .unwrap()
 }
 fn searched(context: &NativeServiceContext) -> SearchPathsResponse {
-    bcode_plugin_sdk::decode_endpoint_response::<SearchPathsEndpoint>(&super::invoke(context))
-        .unwrap()
+    bcode_plugin_sdk::decode_endpoint_response::<SearchPathsEndpoint>(&super::invoke(
+        context,
+        &SystemClock,
+    ))
+    .unwrap()
 }
 fn search(
     request: &SearchPathsRequest,
@@ -312,6 +315,7 @@ fn workspace_inventory_preserves_non_utf8_incompleteness_and_valid_peers() {
         let response = super::search_with_metadata(
             &request,
             &grant,
+            &SystemClock,
             &|| false,
             &|path| {
                 Some(WorkspaceResourceGrant {
@@ -755,6 +759,38 @@ fn authorized_service_invocation_returns_only_paths() {
     );
 }
 
+/// A clock that moves only when advanced.
+struct ManualClock(std::sync::Mutex<Instant>);
+impl ManualClock {
+    fn new() -> Self {
+        Self(std::sync::Mutex::new(Instant::now()))
+    }
+    fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+impl SearchClock for ManualClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+}
+fn clocked_search(
+    request: &SearchPathsRequest,
+    grant: &SearchPathsGrant,
+    clock: &dyn SearchClock,
+    cancelled: &dyn Fn() -> bool,
+) -> SearchPathsResponse {
+    walk::search_with_metadata(
+        request,
+        grant,
+        clock,
+        cancelled,
+        &|_| None,
+        &|_| None,
+        false,
+    )
+}
+
 #[test]
 fn cooperative_deadline_is_observed_before_more_enumeration() {
     let root = Fixture::new();
@@ -763,12 +799,32 @@ fn cooperative_deadline_is_observed_before_more_enumeration() {
         timeout_ms: 1,
         ..request()
     };
-    let response = search(&query, &root.grant(), &|| {
-        std::thread::sleep(Duration::from_millis(2));
+    let clock = ManualClock::new();
+    let response = clocked_search(&query, &root.grant(), &clock, &|| {
+        clock.advance(Duration::from_millis(1));
         false
     });
     assert_eq!(response.reason.as_deref(), Some("time_limit"));
     assert_eq!(response.visited_entries, 0);
+}
+
+#[test]
+fn time_budget_counts_only_the_search_clock() {
+    let root = Fixture::new();
+    root.file("candidate");
+    let query = SearchPathsRequest {
+        timeout_ms: 1,
+        ..request()
+    };
+    // Wall-clock stalls between checkpoints (a loaded scheduler, slow host round trips)
+    // do not spend a budget measured on a clock that has not moved.
+    let clock = ManualClock::new();
+    let response = clocked_search(&query, &root.grant(), &clock, &|| {
+        std::thread::sleep(Duration::from_millis(2));
+        false
+    });
+    assert_eq!(response.state, SearchPathsState::Complete, "{response:?}");
+    assert_eq!(paths(&response), ["candidate"]);
 }
 #[test]
 fn missing_bridge_and_caller_supplied_root_fail_closed() {

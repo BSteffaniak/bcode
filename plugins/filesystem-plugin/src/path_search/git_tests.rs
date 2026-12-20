@@ -240,25 +240,51 @@ fn linked_worktree_index_changes_and_fresh_external_grants() {
             path: path.file_name().unwrap().to_str().unwrap().into(),
         })
     };
-    let run =
-        || super::search_with_metadata(&tracked_request(), &grant, &|| false, &resource, &external);
+    let run = || {
+        super::search_with_metadata(
+            &tracked_request(),
+            &grant,
+            &SystemClock,
+            &|| false,
+            &resource,
+            &external,
+        )
+    };
     assert!(paths(&run()).contains(&"base"));
     worktree.file("addition");
     git(&worktree, &["add", "addition"]);
     assert!(paths(&run()).contains(&"addition"));
-    let denied =
-        super::search_with_metadata(&tracked_request(), &grant, &|| false, &resource, &|_| None);
+    let denied = super::search_with_metadata(
+        &tracked_request(),
+        &grant,
+        &SystemClock,
+        &|| false,
+        &resource,
+        &|_| None,
+    );
     assert_eq!(denied.reason.as_deref(), Some("git_index_denied"));
-    let wrong =
-        super::search_with_metadata(&tracked_request(), &grant, &|| false, &resource, &|_| {
+    let wrong = super::search_with_metadata(
+        &tracked_request(),
+        &grant,
+        &SystemClock,
+        &|| false,
+        &resource,
+        &|_| {
             Some(WorkspaceResourceGrant {
                 workspace_root: repository.0.clone(),
                 path: "base".into(),
             })
-        });
+        },
+    );
     assert_eq!(wrong.reason.as_deref(), Some("git_index_denied"));
-    let cancelled =
-        super::search_with_metadata(&tracked_request(), &grant, &|| true, &resource, &external);
+    let cancelled = super::search_with_metadata(
+        &tracked_request(),
+        &grant,
+        &SystemClock,
+        &|| true,
+        &resource,
+        &external,
+    );
     assert_eq!(cancelled.state, SearchPathsState::Cancelled);
 }
 
@@ -345,11 +371,25 @@ fn nested_workspace_tracks_only_its_repo_relative_subtree_with_fresh_grants() {
             path: path.file_name().unwrap().to_str().unwrap().into(),
         })
     };
-    let run =
-        || super::search_with_metadata(&tracked_request(), &grant, &|| false, &|_| None, &external);
+    let run = || {
+        super::search_with_metadata(
+            &tracked_request(),
+            &grant,
+            &SystemClock,
+            &|| false,
+            &|_| None,
+            &external,
+        )
+    };
     assert_eq!(paths(&run()), ["src", "src/tracked"]);
-    let denied =
-        super::search_with_metadata(&tracked_request(), &grant, &|| false, &|_| None, &|_| None);
+    let denied = super::search_with_metadata(
+        &tracked_request(),
+        &grant,
+        &SystemClock,
+        &|| false,
+        &|_| None,
+        &|_| None,
+    );
     assert_eq!(denied.reason.as_deref(), Some("git_index_denied"));
     assert_eq!(
         denied.entries,

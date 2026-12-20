@@ -40,16 +40,60 @@ pub use bcode_filesystem_models::{
 
 type SearchPathsEndpoint = bcode_filesystem_models::contract::client::SearchPathsEndpoint;
 
+/// Source of the instants a search's `timeout_ms` budget is measured on.
+///
+/// The budget is user-facing: a search that runs out of it answers `time_limit` and the
+/// next request resumes from retained progress. Host authorization round trips count
+/// against it, so on a loaded machine the wall clock alone decides whether a small
+/// search completes. A caller that wants results rather than latency (a test) supplies
+/// a clock that only moves when it says so.
+pub trait SearchClock: Send + Sync {
+    /// The current instant.
+    fn now(&self) -> Instant;
+}
+
+/// The operating system's monotonic clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl SearchClock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// One search's `timeout_ms` budget, started on its clock.
+#[derive(Clone, Copy)]
+struct Deadline<'a> {
+    clock: &'a dyn SearchClock,
+    started: Instant,
+    limit: Duration,
+}
+
+impl<'a> Deadline<'a> {
+    fn start(clock: &'a dyn SearchClock, timeout_ms: u64) -> Self {
+        Self {
+            clock,
+            started: clock.now(),
+            limit: Duration::from_millis(timeout_ms.clamp(1, 1000)),
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.clock.now().saturating_duration_since(self.started) >= self.limit
+    }
+}
+
 /// Answer one `search-paths` call. Every failure is a terminal search state, never a
 /// service error.
-pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
+pub(crate) fn invoke(context: &NativeServiceContext, clock: &dyn SearchClock) -> ServiceResponse {
     let response = if context.request.payload.len() > 16_384 {
         SearchPathsResponse::terminal(SearchPathsState::Unavailable, "request_too_large")
     } else {
         bcode_plugin_sdk::decode_endpoint_request::<SearchPathsEndpoint>(&context.request)
             .map_or_else(
                 |_| SearchPathsResponse::terminal(SearchPathsState::Unavailable, "invalid_request"),
-                |call| authorized_search(context, &call.request),
+                |call| authorized_search(context, &call.request, clock),
             )
     };
     bcode_plugin_sdk::endpoint_response::<SearchPathsEndpoint>(&response)
@@ -58,6 +102,7 @@ pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
 fn authorized_search(
     context: &NativeServiceContext,
     request: &SearchPathsRequest,
+    clock: &dyn SearchClock,
 ) -> SearchPathsResponse {
     use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
     if context.cancellation.is_cancelled() {
@@ -108,6 +153,7 @@ fn authorized_search(
     search_with_metadata(
         request,
         &grant,
+        clock,
         &|| context.cancellation.is_cancelled(),
         &|path| {
             let request = WorkspaceResourceRequest { path: path.into() };
@@ -215,6 +261,7 @@ fn excluded(path: &Path, grant: &SearchPathsGrant, hidden: bool) -> bool {
 fn search_with_metadata(
     request: &SearchPathsRequest,
     grant: &SearchPathsGrant,
+    clock: &dyn SearchClock,
     cancelled: &dyn Fn() -> bool,
     authorize_resource: &dyn Fn(&str) -> Option<WorkspaceResourceGrant>,
     authorize_external: &dyn Fn(&Path) -> Option<WorkspaceResourceGrant>,
@@ -222,6 +269,7 @@ fn search_with_metadata(
     walk::search_with_metadata(
         request,
         grant,
+        clock,
         cancelled,
         authorize_resource,
         authorize_external,
@@ -233,7 +281,7 @@ fn search_with_metadata(
 /// without following links, and bindings are revalidated by identity.
 mod walk {
     use super::{
-        Component, Duration, Instant, Path, PathBuf, SearchPathEntry, SearchPathKind,
+        Component, Deadline, Path, PathBuf, SearchClock, SearchPathEntry, SearchPathKind,
         SearchPathsGrant, SearchPathsRequest, SearchPathsResponse, SearchPathsState,
         WorkspaceResourceGrant, child, excluded, git_policy, ignore_policy, inventory, matcher,
         prepared, request_bound, under, valid_relative, valid_request, workspace_inventory,
@@ -308,7 +356,7 @@ mod walk {
         request: &'a SearchPathsRequest,
         cancelled: &'a dyn Fn() -> bool,
         authorize_resource: &'a dyn Fn(&str) -> Option<WorkspaceResourceGrant>,
-        started: Instant,
+        deadline: Deadline<'a>,
         bytes: usize,
         root_identity: Option<FileIdentity>,
         bindings: Vec<(PathBuf, FileIdentity)>,
@@ -321,6 +369,7 @@ mod walk {
     impl<'a> Budget<'a> {
         fn new(
             request: &'a SearchPathsRequest,
+            clock: &'a dyn SearchClock,
             cancelled: &'a dyn Fn() -> bool,
             authorize_resource: &'a dyn Fn(&str) -> Option<WorkspaceResourceGrant>,
         ) -> Self {
@@ -328,7 +377,7 @@ mod walk {
                 request,
                 cancelled,
                 authorize_resource,
-                started: Instant::now(),
+                deadline: Deadline::start(clock, request.timeout_ms),
                 bytes: 256,
                 root_identity: None,
                 bindings: Vec::new(),
@@ -413,12 +462,23 @@ mod walk {
             build_request.max_entries = 250_000;
             build_request.recursive = false;
             build_request.timeout_ms = self.request.timeout_ms;
+            // Inventory acquisition gets a fresh budget of its own from this point.
+            let deadline = Deadline::start(self.deadline.clock, self.request.timeout_ms);
+            let cancelled = self.cancelled;
             let inventory = workspace_inventory::load(
                 self.request,
                 policy.fingerprint,
                 self.tracked_paths.as_ref(),
                 grant,
-                self.cancelled,
+                &|| {
+                    if cancelled() {
+                        Err("cancelled")
+                    } else if deadline.expired() {
+                        Err("time_limit")
+                    } else {
+                        Ok(())
+                    }
+                },
                 self.authorize_resource,
                 &mut |progress| self.resume_workspace(progress, &build_request, grant, rules),
             );
@@ -462,8 +522,13 @@ mod walk {
                 ))
                 .map_err(|_| "directory_changed")?;
                 let before = workspace_inventory::directory_identity(&directory)?;
-                let mut build = Budget::new(request, self.cancelled, self.authorize_resource);
-                build.started = self.started;
+                let mut build = Budget::new(
+                    request,
+                    self.deadline.clock,
+                    self.cancelled,
+                    self.authorize_resource,
+                );
+                build.deadline = self.deadline;
                 build.root_identity = self.root_identity;
                 build.tracked_paths.clone_from(&self.tracked_paths);
                 build.capture = Some(std::collections::BTreeSet::new());
@@ -543,9 +608,7 @@ mod walk {
                 self.response.reason = Some("cancelled".into());
                 return true;
             }
-            if self.started.elapsed()
-                >= Duration::from_millis(self.request.timeout_ms.clamp(1, 1000))
-            {
+            if self.deadline.expired() {
                 self.mark("time_limit");
                 return true;
             }
@@ -1094,12 +1157,13 @@ mod walk {
     pub(super) fn search_with_metadata(
         request: &SearchPathsRequest,
         grant: &SearchPathsGrant,
+        clock: &dyn SearchClock,
         cancelled: &dyn Fn() -> bool,
         authorize_resource: &dyn Fn(&str) -> Option<WorkspaceResourceGrant>,
         authorize_external: &dyn Fn(&Path) -> Option<WorkspaceResourceGrant>,
         use_inventory: bool,
     ) -> SearchPathsResponse {
-        let mut budget = Budget::new(request, cancelled, authorize_resource);
+        let mut budget = Budget::new(request, clock, cancelled, authorize_resource);
         if budget.stop() {
             return budget.response;
         }
@@ -1202,6 +1266,7 @@ fn search(
     walk::search_with_metadata(
         request,
         grant,
+        &SystemClock,
         cancelled,
         authorize_resource,
         &|_| None,
@@ -1216,5 +1281,12 @@ fn inventory_search(
     cancelled: &dyn Fn() -> bool,
     authorize_resource: &dyn Fn(&str) -> Option<WorkspaceResourceGrant>,
 ) -> SearchPathsResponse {
-    search_with_metadata(request, grant, cancelled, authorize_resource, &|_| None)
+    search_with_metadata(
+        request,
+        grant,
+        &SystemClock,
+        cancelled,
+        authorize_resource,
+        &|_| None,
+    )
 }

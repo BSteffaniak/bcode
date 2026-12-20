@@ -41,16 +41,39 @@ impl RustPlugin for FilesystemPlugin {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        match context.request.interface_id.as_str() {
-            interface if interface == bcode_filesystem_models::contract::INTERFACE_ID_STR => {
-                path_search::invoke(&context)
-            }
-            _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(&context),
-            _ => ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported filesystem plugin service interface",
-            ),
+        invoke_filesystem_service(&context, &path_search::SystemClock)
+    }
+}
+
+/// The filesystem plugin with composer path search budgets measured on `C`.
+#[derive(Default)]
+struct FilesystemPluginWithSearchClock<C>(C);
+
+impl<C: path_search::SearchClock + Default + 'static> RustPlugin
+    for FilesystemPluginWithSearchClock<C>
+{
+    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+        crate::product_registrations()
+    }
+
+    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
+        invoke_filesystem_service(&context, &self.0)
+    }
+}
+
+fn invoke_filesystem_service(
+    context: &NativeServiceContext,
+    search_clock: &dyn path_search::SearchClock,
+) -> ServiceResponse {
+    match context.request.interface_id.as_str() {
+        interface if interface == bcode_filesystem_models::contract::INTERFACE_ID_STR => {
+            path_search::invoke(context, search_clock)
         }
+        _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(context),
+        _ => ServiceResponse::error(
+            "unsupported_interface",
+            "unsupported filesystem plugin service interface",
+        ),
     }
 }
 
@@ -2871,6 +2894,16 @@ pub fn plugin_definition_with_host(
     bcode_plugin_sdk::definition::rust_plugin_definition_with_host::<FilesystemPlugin>(
         plugin_definition().metadata,
         host,
+    )
+}
+
+/// This plugin with its composer path search's `timeout_ms` budget measured on `C`
+/// instead of the system clock, for hosts and tests that decide when time passes.
+#[must_use]
+pub fn plugin_definition_with_search_clock<C: path_search::SearchClock + Default + 'static>()
+-> bcode_plugin_sdk::definition::PluginDefinition {
+    bcode_plugin_sdk::definition::rust_plugin_definition::<FilesystemPluginWithSearchClock<C>>(
+        plugin_definition().metadata,
     )
 }
 
