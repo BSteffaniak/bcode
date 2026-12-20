@@ -13,10 +13,10 @@
 //!   replaceable pending request. A newer candidate replaces the pending one; the pending
 //!   request starts when the active one completes. An active request whose unit leaves the
 //!   resident window, or whose slot no longer exists, is cancelled.
-//! * Workers are the host's: Mermaid draws with the page engine's built-in Mermaid in the
+//! * Workers are the host's: Mermaid draws through the page engine's diagram renderer in the
 //!   theme's palette when the build has the engine
 //!   ([`crate::markdown_mermaid::render_mermaid_with_engine`]), else with
-//!   [`render_mermaid_image`] (WASM-isolated render plus bounded rasterization), on a blocking
+//!   [`render_mermaid_image`] (`bmux_mermaid` SVG plus bounded rasterization), on a blocking
 //!   task, and [`MarkdownImageLoader::load_cancellable`] (bounded,
 //!   redirect-validating, decode-limited). The host only shares their handles.
 //! * A completion is installed only on an exact match ([`TranscriptV2Host::complete_markdown_visual`]):
@@ -46,7 +46,6 @@ use bcode_tui_transcript::layout::producers::markdown::{
 };
 use bcode_tui_transcript::layout::producers::page::PageRendering;
 use bcode_tui_transcript::units::UnitKey;
-use bmux_mermaid_render::{MermaidCancellationToken, WasmMermaidRenderer};
 use bmux_tui::image::ImagePayload;
 
 use super::TranscriptV2Host;
@@ -70,8 +69,6 @@ pub const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
 pub struct VisualWorkers {
     /// Bounded Markdown image loader, when it could be constructed.
     pub images: Option<MarkdownImageLoader>,
-    /// Embedded Mermaid renderer, when it could be initialized.
-    pub mermaid: Option<WasmMermaidRenderer>,
     /// HTML page layout worker, when page rendering is built in.
     pub pages: Option<super::pages::PageLayoutWorker>,
 }
@@ -80,7 +77,6 @@ impl std::fmt::Debug for VisualWorkers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VisualWorkers")
             .field("images", &self.images.is_some())
-            .field("mermaid", &self.mermaid.is_some())
             .field("pages", &self.pages.is_some())
             .finish()
     }
@@ -159,7 +155,6 @@ impl VisualRequest {
 
 #[derive(Debug, Clone)]
 enum Cancellation {
-    Mermaid(MermaidCancellationToken),
     Image(MarkdownImageCancellationToken),
     Page(super::pages::PageCancellation),
 }
@@ -167,7 +162,6 @@ enum Cancellation {
 impl Cancellation {
     fn cancel(&self) {
         match self {
-            Self::Mermaid(token) => token.cancel(),
             Self::Image(token) => token.cancel(),
             Self::Page(token) => token.cancel(),
         }
@@ -181,9 +175,9 @@ pub struct VisualWork {
 }
 
 enum Job {
+    /// A Mermaid diagram drawn with `bmux_mermaid` and rasterized here.
     Mermaid {
-        renderer: WasmMermaidRenderer,
-        cancellation: MermaidCancellationToken,
+        cancellation: super::pages::PageCancellation,
     },
     /// A Mermaid diagram drawn by the page engine's built-in Mermaid.
     EngineMermaid {
@@ -232,16 +226,10 @@ impl VisualWork {
     pub async fn run(self) -> VisualCompletion {
         let lane = self.lane();
         let result = match (self.job, &self.request.request) {
-            (
-                Job::Mermaid {
-                    renderer,
-                    cancellation,
-                },
-                VisualSlotRequest::Mermaid { source, cache_key },
-            ) => {
-                let (source, cache_key) = (source.clone(), cache_key.clone());
+            (Job::Mermaid { cancellation }, VisualSlotRequest::Mermaid { source, .. }) => {
+                let source = source.clone();
                 tokio::task::spawn_blocking(move || {
-                    render_mermaid_image(&renderer, source, &cache_key, &cancellation)
+                    render_mermaid_image(&source, &cancellation)
                         .map(DecodedMermaidImage::into_payload)
                 })
                 .await
@@ -641,7 +629,7 @@ fn plan(policy: VisualPolicy, workers: &VisualWorkers, request: &VisualSlotReque
             }
         }
         VisualSlotRequest::Mermaid { .. } => {
-            if policy.terminal_images && (workers.mermaid.is_some() || workers.pages.is_some()) {
+            if policy.terminal_images {
                 Plan::Request
             } else {
                 Plan::Skip
@@ -1029,20 +1017,13 @@ impl TranscriptV2Host {
                         Cancellation::Page(token),
                     )
                 }
-                (
-                    VisualLane::Mermaid,
-                    VisualWorkers {
-                        mermaid: Some(renderer),
-                        ..
-                    },
-                ) => {
-                    let token = MermaidCancellationToken::default();
+                (VisualLane::Mermaid, _) => {
+                    let token = super::pages::PageCancellation::default();
                     (
                         Job::Mermaid {
-                            renderer: renderer.clone(),
                             cancellation: token.clone(),
                         },
-                        Cancellation::Mermaid(token),
+                        Cancellation::Page(token),
                     )
                 }
                 (

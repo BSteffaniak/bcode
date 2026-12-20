@@ -77,7 +77,6 @@ fn attached(texts: &[&str], at: Instant) -> TranscriptV2Host {
     assert!(host.apply_effect_result(result, at));
     host.set_visual_workers(|| VisualWorkers {
         images: Some(MarkdownImageLoader::new().expect("loader")),
-        mermaid: None,
         pages: None,
     });
     host

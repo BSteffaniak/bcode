@@ -64,7 +64,7 @@ bmux_html = { workspace = true }
 bmux_html_view = { workspace = true }
 bmux_image = { workspace = true, features = ["iterm2", "kitty", "sixel"] }
 bmux_keyboard = { workspace = true }
-bmux_mermaid_render = { workspace = true }
+bmux_mermaid = { workspace = true, features = ["svg"] }
 # The terminal frontend hosts BMUX component viewports and surfaces.
 bmux_plugin = { workspace = true, features = ["tui"] }
 bmux_plugin_runtime = { workspace = true }

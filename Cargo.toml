@@ -447,7 +447,7 @@ bmux_image = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_ipc = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_keyboard = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_markdown = { default-features = false, version = "0.0.1-alpha.5" }
-bmux_mermaid_render = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_mermaid = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_plugin = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_plugin_ident = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_plugin_runtime = { default-features = false, version = "0.0.1-alpha.5" }
@@ -760,7 +760,7 @@ bmux_image                         = { git = "https://github.com/BSteffaniak/bmu
 bmux_ipc                           = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_keyboard                      = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_markdown                      = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
-bmux_mermaid_render                = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
+bmux_mermaid                       = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_perf_telemetry                = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_plugin                        = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_plugin_ident                  = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }

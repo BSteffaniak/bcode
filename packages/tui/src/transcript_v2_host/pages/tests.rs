@@ -72,7 +72,6 @@ fn attached_session(message: &str, at: Instant) -> (TranscriptV2Host, SessionId)
     host.enable_pages_for_test(at);
     host.set_visual_workers(|| VisualWorkers {
         images: None,
-        mermaid: None,
         pages: crate::transcript_v2_host::pages::builtin_worker(),
     });
     (host, session)

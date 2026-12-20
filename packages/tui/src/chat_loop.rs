@@ -468,7 +468,6 @@ pub struct ChatLoopState {
     pub(super) interactive_surface_queue: InteractiveSurfaceQueue,
     artifact_stream: Option<ArtifactStreamCoordinator>,
     markdown_image_loader: Option<super::markdown_image::MarkdownImageLoader>,
-    mermaid_renderer: Option<bmux_mermaid_render::WasmMermaidRenderer>,
     markdown_image_compositor: bmux_image::tui::TuiImageCompositor,
     markdown_image_capabilities: bmux_image::HostImageCapabilities,
     markdown_image_config: bmux_image::ImageConfig,
@@ -575,7 +574,6 @@ impl ChatLoopState {
             interactive_surface_queue: InteractiveSurfaceQueue::default(),
             artifact_stream: passive_client.cloned().map(ArtifactStreamCoordinator::new),
             markdown_image_loader: super::markdown_image::MarkdownImageLoader::new().ok(),
-            mermaid_renderer: bmux_mermaid_render::WasmMermaidRenderer::new().ok(),
             markdown_image_compositor: bmux_image::tui::TuiImageCompositor::new(),
             markdown_image_capabilities: bmux_image::host_caps::detect_from_env(),
             markdown_image_config: bmux_image::ImageConfig::default(),
@@ -3181,14 +3179,13 @@ impl ChatLoopState {
         self.markdown_image_capabilities.any_supported()
     }
 
-    /// Handles to the host-side Markdown image loader and Mermaid renderer, shared with the V2
+    /// Handles to the host-side Markdown image loader and page worker, shared with the V2
     /// transcript's visual workers (both are cheap reference-counted handles; transcript
     /// presentation state is not shared).
     #[must_use]
     pub fn markdown_visual_workers(&self) -> super::transcript_v2_host::visuals::VisualWorkers {
         super::transcript_v2_host::visuals::VisualWorkers {
             images: self.markdown_image_loader.clone(),
-            mermaid: self.mermaid_renderer.clone(),
             pages: super::transcript_v2_host::pages::builtin_worker(),
         }
     }

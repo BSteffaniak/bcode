@@ -1,11 +1,13 @@
 //! Mermaid diagram rendering to bounded pixels for the transcript's Markdown visuals.
 //!
-//! Builds with the page engine draw diagrams with its built-in Mermaid
-//! ([`render_mermaid_with_engine`]), in the theme's palette; others use the WASM-isolated
-//! renderer ([`render_mermaid_image`]).
+//! Builds with the page engine draw diagrams through its diagram renderer
+//! ([`render_mermaid_with_engine`]), in the theme's palette; others draw them with
+//! `bmux_mermaid` and rasterize the SVG here ([`render_mermaid_image`]).
 
-use bmux_mermaid_render::{MermaidCancellationToken, MermaidRenderedOutput};
 use bmux_tui::image::{ImagePayload, ImagePixelFormat};
+
+/// Largest SVG drawn for a diagram, in pixels; larger diagrams are scaled down to fit.
+const MERMAID_PIXELS: (f64, f64) = (1600.0, 1200.0);
 
 /// Rasterized Mermaid image suitable for BMUX protocol-neutral transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,35 +35,30 @@ impl DecodedMermaidImage {
 
 /// Render one Mermaid diagram to bounded RGBA pixels on the calling thread.
 ///
-/// One WASM-isolated render at a fixed 1600×1200 request size, then
-/// [`rasterize_mermaid_svg`]. Callers run it on a blocking task outside the frame renderer;
-/// `cache_key` must be the request's cache key (the contribution's `cache_key`), so a result
-/// is never installed for another source.
+/// `bmux_mermaid` draws the source as SVG scaled down to at most 1600×1200 pixels, then
+/// [`rasterize_mermaid_svg`]. Callers run it on a blocking task outside the frame renderer.
 ///
 /// # Errors
 ///
 /// Returns a readable diagnostic when:
 ///
-/// * `cache_key` does not match the source and size,
-/// * the renderer fails, times out, exhausts its budget or is cancelled through
-///   `cancellation`,
+/// * the request was cancelled through `cancellation`,
+/// * the source is not a diagram `bmux_mermaid` can draw (the parse error),
 /// * the SVG cannot be rasterized within the fixed dimension and pixel limits.
 pub fn render_mermaid_image(
-    renderer: &bmux_mermaid_render::WasmMermaidRenderer,
-    source: String,
-    cache_key: &str,
-    cancellation: &MermaidCancellationToken,
+    source: &str,
+    cancellation: &bcode_page_engine::PageCancellation,
 ) -> Result<DecodedMermaidImage, String> {
-    let request = bmux_mermaid_render::MermaidRenderRequest::svg(source, 1600, 1200);
-    if request.cache_key() != cache_key {
-        return Err("scheduled Mermaid cache key does not match its source".to_owned());
+    let options = bmux_mermaid::SvgOptions {
+        max_width: Some(MERMAID_PIXELS.0),
+        max_height: Some(MERMAID_PIXELS.1),
+        ..bmux_mermaid::SvgOptions::default()
+    };
+    let svg = bmux_mermaid::render_svg(source, &options).map_err(|error| error.to_string())?;
+    if cancellation.is_cancelled() {
+        return Err("cancelled".to_owned());
     }
-    let output = renderer
-        .render(&request, cancellation)
-        .map_err(|error| error.to_string())?
-        .output;
-    let MermaidRenderedOutput::Svg(svg) = output;
-    rasterize_mermaid_svg(&svg).map_err(|error| error.to_string())
+    rasterize_mermaid_svg(svg.as_bytes()).map_err(|error| error.to_string())
 }
 
 /// Cells across the page a diagram is laid out in: wide enough that a diagram keeps its own
@@ -192,19 +189,35 @@ impl MarkdownMermaidPresentationState {
 
 #[cfg(test)]
 mod tests {
-    use bmux_mermaid_render::{MermaidRenderRequest, MermaidRenderedOutput};
+    use super::*;
 
     #[test]
-    fn embedded_renderer_produces_svg_for_tui_rasterization() {
-        let request = MermaidRenderRequest::svg("flowchart LR\nA --> B", 800, 600);
-        let rendered = bmux_mermaid_render::render_mermaid(
-            &request,
-            &bmux_mermaid_render::MermaidCancellationToken::default(),
+    fn diagrams_rasterize_to_bounded_pixels() {
+        let image = render_mermaid_image(
+            "flowchart LR\nA[Start] --> B[Done]",
+            &bcode_page_engine::PageCancellation::default(),
         )
-        .expect("embedded WASM render");
-        let MermaidRenderedOutput::Svg(bytes) = rendered.output;
-        let svg = std::str::from_utf8(&bytes).expect("UTF-8 SVG");
-        assert!(svg.contains("<svg"));
-        assert!(svg.contains("</svg>"));
+        .expect("a flowchart rasterizes");
+        assert!(image.width > 0 && image.height > 0);
+        assert_eq!(
+            image.rgba.len(),
+            image.width as usize * image.height as usize * 4
+        );
+        assert!(
+            image.rgba.chunks(4).any(|pixel| pixel[3] > 0),
+            "the diagram has visible pixels"
+        );
+    }
+
+    #[test]
+    fn invalid_or_cancelled_diagrams_report_why() {
+        let cancellation = bcode_page_engine::PageCancellation::default();
+        let error = render_mermaid_image("not a diagram ((", &cancellation).unwrap_err();
+        assert!(!error.is_empty());
+        cancellation.cancel();
+        assert_eq!(
+            render_mermaid_image("flowchart LR\nA --> B", &cancellation).unwrap_err(),
+            "cancelled"
+        );
     }
 }
