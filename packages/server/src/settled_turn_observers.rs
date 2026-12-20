@@ -652,11 +652,11 @@ pub async fn answer_judgement_call(
     let ServiceBridgeRequest::InvokeService(request) = request else {
         return Some(Err("review capability is unavailable".into()));
     };
-    let judgement = bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID;
-    if request.interface_id != judgement
-        || request.route_id.as_deref() != Some(judgement)
-        || request.operation != bcode_model::judgement::OP_OPTIONAL_JUDGE
-    {
+    if !bcode_model::judgement::is_optional_judge(
+        request.route_id.as_deref(),
+        &request.interface_id,
+        &request.operation,
+    ) {
         return Some(Err("review capability is unavailable".into()));
     }
     if cancellation.is_cancelled() {
@@ -664,9 +664,7 @@ pub async fn answer_judgement_call(
             ToolInvocationServiceResolution::Cancelled,
         )));
     }
-    let Ok(input) =
-        serde_json::from_value::<bcode_model::judgement::OptionalRequest>(request.payload)
-    else {
+    let Ok(input) = bcode_model::judgement::read_optional_judge_payload(request.payload) else {
         return Some(Ok(ServiceBridgeResponse::Service(
             ToolInvocationServiceResolution::Unsupported,
         )));
@@ -695,7 +693,7 @@ pub async fn answer_judgement_call(
             () = &mut *deadline => break None,
             result = &mut judged => {
                 return Some(Ok(ServiceBridgeResponse::Service(
-                    serde_json::to_value(result)
+                    bcode_model::judgement::optional_response_payload(result)
                         .map_or(ToolInvocationServiceResolution::Unsupported, |payload| {
                             ToolInvocationServiceResolution::Responded { payload }
                         }),

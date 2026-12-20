@@ -39,11 +39,16 @@ quota/rate limits, model unavailability, and temporary failure must remain disti
 
 ## Application access and optional consumers
 
-The host application interface is `bcode.judgement-application/v1`, not a provider interface:
+The host application interface is `judgement-application/v1` (in the same BPDL file,
+`bcode_model::judgement::application_contract`), not a provider interface. The host serves it
+over the tool-invocation bridge, on the route of the same name, where it crosses as JSON:
 
-* `optional_judge` accepts `OptionalRequest { feature, selection, request }`, where `selection`
-  is an optional exact `SetupSelection`. It returns `OptionalResponse { response }`; `None`
-  means retain ordinary caller behavior, never a negative answer or completion verdict.
+* `optional-judge` accepts `OptionalRequest { feature, selection, route, request }`, where
+  `selection` is an optional exact `SetupSelection`. It returns
+  `OptionalResponse { response, observation }`; a missing response means retain ordinary caller
+  behavior, never a negative answer or completion verdict. Callers and the host keep the domain
+  types and convert through `bcode_model::judgement::wire` (`optional_judge_payload`,
+  `read_optional_response_payload` and their counterparts).
 
 `Feature` has six independently gated variants: `ToolResultTriage`, `ContextReranking`,
 `ProgressMonitoring`, `Recommendations`, `SessionCategorization`, `EvalCategorization`.

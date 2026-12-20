@@ -360,10 +360,12 @@ pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
                         "categorize-{}-{}",
                         request.session_id, request.source_sequence
                     ),
-                    route_id: Some(judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.to_owned()),
-                    interface_id: judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.to_owned(),
-                    operation: judgement::OP_OPTIONAL_JUDGE.to_owned(),
-                    payload: serde_json::to_value(optional).ok()?,
+                    route_id: Some(judgement::application_contract::INTERFACE_ID_STR.to_owned()),
+                    interface_id: judgement::application_contract::INTERFACE_ID_STR.to_owned(),
+                    operation: judgement::application_contract::OP_OPTIONAL_JUDGE
+                        .as_str()
+                        .to_owned(),
+                    payload: judgement::optional_judge_payload(optional).ok()?,
                 },
             ))
             .ok()?;
@@ -375,7 +377,7 @@ pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
         Some(apply_optional(
             &request,
             &query,
-            serde_json::from_value(payload).ok()?,
+            judgement::read_optional_response_payload(payload).ok()?,
         ))
     })();
     serde_json::to_value(result.unwrap_or_default()).map_or_else(
@@ -623,8 +625,11 @@ mod tests {
             else {
                 panic!("expected optional application invocation");
             };
-            assert_eq!(invocation.operation, judgement::OP_OPTIONAL_JUDGE);
-            let optional: OptionalRequest = serde_json::from_value(invocation.payload).unwrap();
+            assert_eq!(
+                invocation.operation,
+                judgement::application_contract::OP_OPTIONAL_JUDGE.as_str()
+            );
+            let optional = judgement::read_optional_judge_payload(invocation.payload).unwrap();
             assert_eq!(optional.feature, Feature::SessionCategorization);
             assert_eq!(
                 optional.request.state,

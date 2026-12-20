@@ -29925,19 +29925,17 @@ async fn invoke_optional_feature_service(
                 };
                 let response = match call.request {
                     ServiceBridgeRequest::InvokeService(request)
-                        if request.interface_id == bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
-                            && request.route_id.as_deref() == Some(bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID)
-                            && request.operation == "optional_judge" => {
+                        if bcode_model::judgement::is_optional_judge(request.route_id.as_deref(), &request.interface_id, &request.operation) => {
                         let resolution = if call.cancellation.is_cancelled() {
                             ToolInvocationServiceResolution::Cancelled
-                        } else if let Ok(input) = serde_json::from_value::<bcode_model::judgement::OptionalRequest>(request.payload) {
+                        } else if let Ok(input) = bcode_model::judgement::read_optional_judge_payload(request.payload) {
                             let result = tokio::select! {
                                 biased;
                                 () = cancel_state.cancelled() => { invocation.cancel.cancel(); return None; }
                                 () = &mut deadline => { invocation.cancel.cancel(); return None; }
                                 result = plugin_operations::judge_correlated_optional(state, config, input, observation) => result,
                             };
-                            serde_json::to_value(result).map_or(ToolInvocationServiceResolution::Unsupported, |payload| ToolInvocationServiceResolution::Responded { payload })
+                            bcode_model::judgement::optional_response_payload(result).map_or(ToolInvocationServiceResolution::Unsupported, |payload| ToolInvocationServiceResolution::Responded { payload })
                         } else { ToolInvocationServiceResolution::Unsupported };
                         Ok(ServiceBridgeResponse::Service(resolution))
                     }
@@ -31666,8 +31664,7 @@ async fn optional_judgement_payload_resolution(
     cancellation: &TurnCancelState,
     scope: Option<&PluginInvocationScope>,
 ) -> ToolInvocationServiceResolution {
-    let Ok(input) = serde_json::from_value::<bcode_model::judgement::OptionalRequest>(payload)
-    else {
+    let Ok(input) = bcode_model::judgement::read_optional_judge_payload(payload) else {
         return ToolInvocationServiceResolution::Failed {
             code: "invalid_request".into(),
             message: "invalid optional judgement request".into(),
@@ -31689,7 +31686,7 @@ async fn optional_judgement_payload_resolution(
             None,
         );
     }
-    serde_json::to_value(response).map_or_else(
+    bcode_model::judgement::optional_response_payload(response).map_or_else(
         |_| ToolInvocationServiceResolution::Failed {
             code: "invalid_result".into(),
             message: "optional judgement result cannot be encoded".into(),
@@ -32000,11 +31997,11 @@ impl InvocationServiceRouter for ServerServiceRouter<'_> {
             if let Some(refusal) = managed_callback_route_refusal(route_id) {
                 return refusal;
             }
-            if route_id == bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
-                && request.interface_id
-                    == bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
-                && request.operation == "optional_judge"
-            {
+            if bcode_model::judgement::is_optional_judge(
+                Some(route_id),
+                &request.interface_id,
+                &request.operation,
+            ) {
                 let authenticated_scope = self
                     .cancel_state
                     .judgement_observation

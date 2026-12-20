@@ -191,14 +191,16 @@ fn request(route: OptionalRoute, feature: Feature) -> OptionalRequest {
 
 /// Send one optional-judge call through the settled-turn review bridge.
 async fn review_bridge_judge(fixture: &Fixture, input: &OptionalRequest) -> OptionalResponse {
-    let judgement = bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID;
+    let judgement = bcode_model::judgement::application_contract::INTERFACE_ID_STR;
     let call = ServiceBridgeRequest::InvokeService(ToolInvocationServiceRequest {
         invocation_id: "review".into(),
         request_id: "judge-1".into(),
         route_id: Some(judgement.into()),
         interface_id: judgement.into(),
-        operation: bcode_model::judgement::OP_OPTIONAL_JUDGE.into(),
-        payload: serde_json::to_value(input).unwrap(),
+        operation: bcode_model::judgement::application_contract::OP_OPTIONAL_JUDGE
+            .as_str()
+            .into(),
+        payload: bcode_model::judgement::optional_judge_payload(input.clone()).unwrap(),
     });
     let config = fixture.state.session_config(fixture.session_id).await;
     let deadline = tokio::time::sleep(Duration::from_secs(60));
@@ -225,7 +227,7 @@ async fn review_bridge_judge(fixture: &Fixture, input: &OptionalRequest) -> Opti
     else {
         panic!("judgement call did not respond: {resolution:?}");
     };
-    serde_json::from_value(payload).unwrap()
+    bcode_model::judgement::read_optional_response_payload(payload).unwrap()
 }
 
 async fn assert_no_conversational_history(fixture: &Fixture) {

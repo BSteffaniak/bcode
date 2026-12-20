@@ -11,6 +11,7 @@ plugin bcode.judgement version 1;
 import model = bcode.model_provider;
 
 capability JUDGEMENT_PROVIDER = bcode.judgement.provider;
+capability JUDGEMENT_APPLICATION = bcode.judgement.application;
 
 /// Judgement providers serve this interface: model discovery and evaluation.
 /// The operations share one interface, so each is a `command`.
@@ -215,4 +216,179 @@ interface judgement-verification {
 
     /// Verify credentials and readiness without evaluating application state.
     command verify(request: verification-request) -> verification-result;
+}
+
+/// The host's application service for bounded, non-conversational judgement
+/// from authorized plugins: advisory and failure-optional. The host serves it
+/// over the tool-invocation bridge (route and interface both
+/// `judgement-application/v1`), where it crosses as JSON; it is not a provider
+/// interface and is never routed to providers directly.
+@capability(JUDGEMENT_APPLICATION)
+@interface-version(1)
+interface judgement-application {
+    /// Enhancement whose opt-out applies before any discovery or provider call.
+    enum feature {
+        /// Classify a tool result before optional downstream processing.
+        tool-result-triage,
+        /// Rank already retrieved context.
+        context-reranking,
+        /// Advisory progress assessment, never execution authority.
+        progress-monitoring,
+        /// Recommend skills or tools, never authorize them.
+        recommendations,
+        /// Categorize bounded session metadata.
+        session-categorization,
+        /// Categorize bounded evaluation evidence.
+        eval-categorization,
+    }
+
+    /// One application-checked selection for a non-conversational evaluator.
+    record setup-selection {
+        /// Enabled provider plugin route.
+        provider_plugin_id: string,
+        /// Advertised model ID; callers should prefer concrete versions for stable
+        /// calibration.
+        model_id: string,
+        /// Named owned account, or empty for explicitly selected daemon environment auth.
+        auth_profile: string,
+    }
+
+    /// Which model answers an optional request.
+    enum optional-route {
+        /// A dedicated `judgement-model-provider/v1` provider, selected centrally.
+        @default judgement,
+        /// The calling session's own conversational model, asked for strict structured
+        /// output. Only session-bound host routes (such as settled-turn reviews) serve it.
+        session-model,
+    }
+
+    /// Caller-owned trigger and questions. The application owns optional routing policy.
+    record optional-request {
+        /// Feature opt-out to consult before provider work.
+        feature: feature,
+        /// Exact selection, when explicitly pinned; never silently switch accounts.
+        @default selection: setup-selection?,
+        /// Which model answers. Defaults to a dedicated judgement provider.
+        @default route: optional-route,
+        /// Bounded state and typed questions. Auto replaces the model ID centrally.
+        request: judgement-model-provider.request,
+    }
+
+    /// Normalized outcome of an optional operation, without provider errors or request
+    /// content.
+    enum optional-operation-outcome {
+        /// Configuration disabled the operation before any provider work.
+        disabled,
+        /// Another operation held the shared permit.
+        busy,
+        /// Failure backoff prevented provider work.
+        backoff,
+        /// No unambiguous usable selection or capability was available.
+        unavailable,
+        /// Verification failed or did not establish readiness.
+        verification-failed,
+        /// Inference or answer validation failed.
+        inference-failed,
+        /// The total optional operation deadline elapsed.
+        timed-out,
+        /// A validated advisory answer set was returned.
+        advice,
+    }
+
+    /// Prepared question shape, without instructions, rubric descriptions or option IDs.
+    record decision-question {
+        /// Request-local ordinal in sorted question-map order.
+        ordinal: u64,
+        /// Portable semantic kind.
+        kind: judgement-model-provider.question-kind,
+        /// Choice option or score rubric count; zero for yes/no.
+        alternatives: u64,
+    }
+
+    /// Numeric validated answer evidence using request-local ordinals only.
+    record decision-answer {
+        /// Request-local question ordinal.
+        question: u64,
+        /// Portable answer kind.
+        kind: judgement-model-provider.question-kind,
+        /// Score or yes/no probability; absent for choice.
+        value: f64?,
+        /// Choice ordinal in sorted option-map order; absent for other kinds.
+        selected_option: u64?,
+        /// Complete reported distribution, absent if unavailable or exceeding the bound.
+        probabilities: list<f64>?,
+        /// Explicit number of reported probabilities omitted by the projection bound.
+        omitted_probabilities: u64,
+        /// Reported confidence, not calibrated task-success probability.
+        confidence: f64?,
+    }
+
+    /// Content-free prepared request and validated answer facts. No caller-controlled
+    /// strings. Its version and bounds are checked where it is read.
+    record decision-projection {
+        /// Projection version; unknown versions are refused.
+        schema_version: u32,
+        /// Total prepared question count before projection truncation.
+        question_count: u64,
+        /// Sorted request-map order; IDs, instructions and state are never retained.
+        questions: list<decision-question>,
+        /// Number of question shapes omitted by the projection bound.
+        omitted_questions: u64,
+        /// Validated answer projections; absent means no validated response, not empty
+        /// advice.
+        answers: list<decision-answer>?,
+        /// Answers omitted by the projection bound; absent before a validated response.
+        omitted_answers: u64?,
+        /// Unknown to the central service: evidence omitted by the producer.
+        producer_omitted_evidence: u64?,
+        /// Unknown to the central service: downstream producer application truth.
+        applied: bool?,
+    }
+
+    /// Bounded, secret-free facts about one optional operation. Invocation counts
+    /// measure application and service entries attempted, not HTTP attempts or retries.
+    record optional-operation-observation {
+        /// Normalized terminal result of this operation.
+        outcome: optional-operation-outcome,
+        /// Attempted application discovery operations.
+        discovery_invocations: u64,
+        /// Attempted provider model-listing service invocations, including discovery.
+        model_listing_invocations: u64,
+        /// Attempted provider verification service invocations.
+        verification_invocations: u64,
+        /// Attempted provider inference service invocations.
+        inference_invocations: u64,
+        /// Total elapsed monotonic time in milliseconds, including unsuccessful work.
+        elapsed_ms: u64,
+        /// A verification result (positive or negative) came from the verification cache.
+        verification_cache_hit: bool,
+        /// Exact selected provider plugin ID, never an auth account or profile.
+        effective_provider: string?,
+        /// Exact selected model ID.
+        effective_model: string?,
+        /// Provider-reported usage from successful validated inference only.
+        inference_usage: judgement-model-provider.usage?,
+        /// Unknown: the verification contract does not report token usage.
+        verification_usage: judgement-model-provider.usage?,
+        /// Unknown: the verification contract does not report billing.
+        verification_cost_usd: f64?,
+        /// Unknown: application invocation counts do not expose transport attempts.
+        transport_attempts: u64?,
+        /// Content-free central request and answer projection.
+        @default decision: decision-projection?,
+        /// Secret-safe, bounded explanation of why no advice was produced.
+        @default failure: string?,
+    }
+
+    /// Advisory result; absence always means retain ordinary caller behavior.
+    record optional-response {
+        /// Validated answer set, or unavailable, disabled or failed.
+        response: judgement-model-provider.response?,
+        /// Operation facts.
+        @default observation: optional-operation-observation?,
+    }
+
+    /// Judge optionally: answer from the configured (or pinned) evaluator, or report why
+    /// no advice is available.
+    command optional-judge(request: optional-request) -> optional-response;
 }

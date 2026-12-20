@@ -21,8 +21,16 @@ pub use crate::judgement_bpdl::judgement_verification::{
     VerificationResult,
 };
 
-/// Application operation for advisory, failure-optional judgement.
-pub const OP_OPTIONAL_JUDGE: &str = "optional_judge";
+/// The host's application contract, `judgement-application/v1`: advisory, failure-optional
+/// judgement for authorized plugins, served over the tool-invocation bridge. The domain types
+/// below convert to and from its generated types at the boundary ([`wire`]).
+pub use crate::judgement_bpdl::judgement_application as application_contract;
+
+pub mod wire;
+pub use wire::{
+    is_optional_judge, optional_judge_payload, optional_response_payload,
+    read_optional_judge_payload, read_optional_response_payload,
+};
 
 /// Enhancement whose opt-out applies before any discovery or provider call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -772,10 +780,6 @@ impl Default for OptionalOperationObservation {
         }
     }
 }
-
-/// Host application service for bounded, non-conversational judgement from authorized plugins.
-/// This is not a provider plugin interface and must not be routed to providers directly.
-pub const JUDGEMENT_APPLICATION_INTERFACE_ID: &str = "bcode.judgement-application/v1";
 
 /// One application-checked selection for a non-conversational evaluator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

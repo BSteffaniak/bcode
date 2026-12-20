@@ -471,16 +471,18 @@ impl Judgement for HostJudgement<'_> {
         if judgement::validate_request(&request.request).is_err() {
             return ModelJudgement::Unavailable;
         }
-        let Ok(payload) = serde_json::to_value(&request) else {
+        let Ok(payload) = judgement::optional_judge_payload(request) else {
             return ModelJudgement::Unavailable;
         };
         let resolution = self.bridge.request(&ServiceBridgeRequest::InvokeService(
             bcode_tool::ToolInvocationServiceRequest {
                 invocation_id: self.invocation_id.clone(),
                 request_id: "loop-judge".into(),
-                route_id: Some(judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into()),
-                interface_id: judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into(),
-                operation: judgement::OP_OPTIONAL_JUDGE.into(),
+                route_id: Some(judgement::application_contract::INTERFACE_ID_STR.into()),
+                interface_id: judgement::application_contract::INTERFACE_ID_STR.into(),
+                operation: judgement::application_contract::OP_OPTIONAL_JUDGE
+                    .as_str()
+                    .into(),
                 payload,
             },
         ));

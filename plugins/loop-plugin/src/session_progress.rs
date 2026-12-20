@@ -266,7 +266,7 @@ fn query(
     input: &ProgressRequest,
     request: &OptionalRequest,
 ) -> Option<ProgressResponse> {
-    let payload = serde_json::to_value(request).ok()?;
+    let payload = judgement::optional_judge_payload(request.clone()).ok()?;
     let ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Responded {
         payload,
     }) = bridge
@@ -274,9 +274,11 @@ fn query(
             bcode_tool::ToolInvocationServiceRequest {
                 invocation_id: identity.into(),
                 request_id: "session-progress".into(),
-                route_id: Some(judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into()),
-                interface_id: judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into(),
-                operation: judgement::OP_OPTIONAL_JUDGE.into(),
+                route_id: Some(judgement::application_contract::INTERFACE_ID_STR.into()),
+                interface_id: judgement::application_contract::INTERFACE_ID_STR.into(),
+                operation: judgement::application_contract::OP_OPTIONAL_JUDGE
+                    .as_str()
+                    .into(),
                 payload,
             },
         ))
@@ -284,7 +286,7 @@ fn query(
     else {
         return None;
     };
-    let response = serde_json::from_value::<OptionalResponse>(payload).ok()?;
+    let response = judgement::read_optional_response_payload(payload).ok()?;
     Some(apply_optional(input, response))
 }
 
@@ -676,10 +678,13 @@ mod tests {
         };
         assert_eq!(
             request.interface_id,
-            judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
+            judgement::application_contract::INTERFACE_ID_STR
         );
-        assert_eq!(request.operation, judgement::OP_OPTIONAL_JUDGE);
-        let optional: OptionalRequest = serde_json::from_value(request.payload).unwrap();
+        assert_eq!(
+            request.operation,
+            judgement::application_contract::OP_OPTIONAL_JUDGE.as_str()
+        );
+        let optional = judgement::read_optional_judge_payload(request.payload).unwrap();
         assert_eq!(optional.feature, Feature::ProgressMonitoring);
         assert!(optional.selection.is_none());
         let mode = unsafe { *user_data.cast::<u8>() };
@@ -698,7 +703,7 @@ mod tests {
         };
         let response = ServiceBridgeResponse::Service(
             bcode_tool::ToolInvocationServiceResolution::Responded {
-                payload: serde_json::to_value(optional).unwrap(),
+                payload: judgement::optional_response_payload(optional).unwrap(),
             },
         );
         let encoded = serde_json::to_vec(&response).unwrap();

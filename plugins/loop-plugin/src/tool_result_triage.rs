@@ -331,15 +331,17 @@ fn query(
     input: &TriageRequest,
     request: &OptionalRequest,
 ) -> Option<TriageResponse> {
-    let payload = serde_json::to_value(request).ok()?;
+    let payload = judgement::optional_judge_payload(request.clone()).ok()?;
     let resolution = bridge
         .request(&ServiceBridgeRequest::InvokeService(
             bcode_tool::ToolInvocationServiceRequest {
                 invocation_id: input.invocation_id.clone(),
                 request_id: "tool-result-triage".into(),
-                route_id: Some(judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into()),
-                interface_id: judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into(),
-                operation: judgement::OP_OPTIONAL_JUDGE.into(),
+                route_id: Some(judgement::application_contract::INTERFACE_ID_STR.into()),
+                interface_id: judgement::application_contract::INTERFACE_ID_STR.into(),
+                operation: judgement::application_contract::OP_OPTIONAL_JUDGE
+                    .as_str()
+                    .into(),
                 payload,
             },
         ))
@@ -350,7 +352,7 @@ fn query(
     else {
         return None;
     };
-    let response = serde_json::from_value::<OptionalResponse>(payload).ok()?;
+    let response = judgement::read_optional_response_payload(payload).ok()?;
     Some(apply_optional(request, response))
 }
 
@@ -426,10 +428,13 @@ mod tests {
         };
         assert_eq!(
             request.interface_id,
-            judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
+            judgement::application_contract::INTERFACE_ID_STR
         );
-        assert_eq!(request.operation, judgement::OP_OPTIONAL_JUDGE);
-        let optional: OptionalRequest = serde_json::from_value(request.payload).unwrap();
+        assert_eq!(
+            request.operation,
+            judgement::application_contract::OP_OPTIONAL_JUDGE.as_str()
+        );
+        let optional = judgement::read_optional_judge_payload(request.payload).unwrap();
         assert_eq!(optional.feature, Feature::ToolResultTriage);
         assert!(optional.selection.is_none());
         assert_eq!(

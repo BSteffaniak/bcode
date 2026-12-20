@@ -260,7 +260,7 @@ impl<'a> HostJudge<'a> {
 
 impl GateJudge for HostJudge<'_> {
     fn judge(&self, request: &OptionalRequest) -> Option<OptionalResponse> {
-        let payload = serde_json::to_value(request).ok()?;
+        let payload = judgement::optional_judge_payload(request.clone()).ok()?;
         let ServiceBridgeResponse::Service(
             bcode_tool::ToolInvocationServiceResolution::Responded { payload },
         ) = self
@@ -269,9 +269,11 @@ impl GateJudge for HostJudge<'_> {
                 bcode_tool::ToolInvocationServiceRequest {
                     invocation_id: self.invocation_id.clone(),
                     request_id: "continuation-gate".into(),
-                    route_id: Some(judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into()),
-                    interface_id: judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into(),
-                    operation: judgement::OP_OPTIONAL_JUDGE.into(),
+                    route_id: Some(judgement::application_contract::INTERFACE_ID_STR.into()),
+                    interface_id: judgement::application_contract::INTERFACE_ID_STR.into(),
+                    operation: judgement::application_contract::OP_OPTIONAL_JUDGE
+                        .as_str()
+                        .into(),
                     payload,
                 },
             ))
@@ -279,7 +281,7 @@ impl GateJudge for HostJudge<'_> {
         else {
             return None;
         };
-        serde_json::from_value(payload).ok()
+        judgement::read_optional_response_payload(payload).ok()
     }
 }
 

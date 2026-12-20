@@ -622,11 +622,11 @@ async fn drive_service_bridge_owned<T>(
                     Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(result))
                 } else if let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) =
                     &bridge_call.request
-                    && request.route_id.as_deref()
-                        == Some(bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID)
-                    && request.interface_id
-                        == bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
-                    && request.operation == bcode_model::judgement::OP_OPTIONAL_JUDGE
+                    && bcode_model::judgement::is_optional_judge(
+                        request.route_id.as_deref(),
+                        &request.interface_id,
+                        &request.operation,
+                    )
                 {
                     let cancel = super::TurnCancelState::default();
                     let result = tokio::select! {
@@ -944,8 +944,14 @@ mod tests {
         let mut state = crate::tests::test_server_state(bcode_session::SessionManager::default());
         state.startup_config.judgement.mode = bcode_config::judgement::JudgementMode::Off;
         for (operation, cancelled) in [
-            (judgement::OP_OPTIONAL_JUDGE, false),
-            (judgement::OP_OPTIONAL_JUDGE, true),
+            (
+                judgement::application_contract::OP_OPTIONAL_JUDGE.as_str(),
+                false,
+            ),
+            (
+                judgement::application_contract::OP_OPTIONAL_JUDGE.as_str(),
+                true,
+            ),
             ("judge", false),
         ] {
             let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
@@ -959,12 +965,12 @@ mod tests {
                     bcode_tool::ToolInvocationServiceRequest {
                         invocation_id: "optional-test".into(),
                         request_id: "optional-test-request".into(),
-                        route_id: Some(judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into()),
-                        interface_id: judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into(),
+                        route_id: Some(judgement::application_contract::INTERFACE_ID_STR.into()),
+                        interface_id: judgement::application_contract::INTERFACE_ID_STR.into(),
                         operation: operation.into(),
-                        payload: serde_json::json!({"feature":"recommendations",
+                        payload: serde_json::json!({"request": {"feature":"recommendations",
                             "request":{"model_id":"jev-1.13.0","state":{"kind":"text","value":"bounded"},
-                                "questions":{"q":{"kind":"yes_no","instructions":"Relevant?"}}}}),
+                                "questions":{"q":{"kind":"yes_no","instructions":"Relevant?"}}}}}),
                     }),
                 cancellation,
                 response,
@@ -997,8 +1003,7 @@ mod tests {
                 else {
                     panic!("optional response expected");
                 };
-                let response: judgement::OptionalResponse =
-                    serde_json::from_value(payload).unwrap();
+                let response = judgement::read_optional_response_payload(payload).unwrap();
                 let observation = response.observation.unwrap();
                 assert_eq!(
                     observation.outcome,
