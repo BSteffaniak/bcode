@@ -72,6 +72,13 @@ impl Presence {
             return;
         }
         let mut appeared = endpoint.and_then(|path| EndpointWatch::new(path.to_path_buf()));
+        // A daemon that bound its endpoint before the watch started sends no notification, so an
+        // endpoint already present is probed once now, as if it had just appeared. (A stale
+        // socket fails the probe; its replacement still notifies.)
+        if endpoint.is_some_and(|path| std::fs::symlink_metadata(path).is_ok()) && probe().await {
+            self.connected();
+            return;
+        }
         loop {
             tokio::select! {
                 changed = updates.changed() => {
@@ -198,6 +205,31 @@ mod tests {
         assert_eq!(presence.current(), DaemonPresence::Live);
     }
 
+    /// A daemon that bound its endpoint before the wait started watching it produced its only
+    /// notification too early: the wait probes the endpoint it finds instead of waiting for
+    /// another notification that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_bound_before_the_watch_started_wakes_a_dormant_wait() {
+        use std::future::Future as _;
+        let directory = tempfile::tempdir().expect("dir");
+        let endpoint = directory.path().join("daemon.sock");
+        let _daemon = std::os::unix::net::UnixListener::bind(&endpoint).expect("daemon");
+        let presence = Presence::default();
+        presence.stopped(DaemonShutdownReason::Idle);
+        let probed = endpoint.clone();
+        let mut waiting = std::pin::pin!(presence.live(Some(&endpoint), move || {
+            let probed = probed.clone();
+            async move { std::os::unix::net::UnixStream::connect(&probed).is_ok() }
+        }));
+        // Polled once: no notification is needed, so nothing is waited for.
+        let woken = waiting
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(woken.is_ready(), "the bound daemon wakes the wait at once");
+        assert_eq!(presence.current(), DaemonPresence::Live);
+    }
+
     /// A replacement daemon removes its predecessor's stale socket and binds a new one at the
     /// same path; file-system notifications may report that without any creation event.
     #[cfg(unix)]
@@ -212,7 +244,16 @@ mod tests {
         let waiting = {
             let presence = presence.clone();
             let endpoint = endpoint.clone();
-            tokio::spawn(async move { presence.live(Some(&endpoint), || async { true }).await })
+            // As the client's probe does, only a daemon that accepts a connection answers.
+            tokio::spawn(async move {
+                let probed = endpoint.clone();
+                presence
+                    .live(Some(&endpoint), move || {
+                        let probed = probed.clone();
+                        async move { std::os::unix::net::UnixStream::connect(&probed).is_ok() }
+                    })
+                    .await;
+            })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!waiting.is_finished());
