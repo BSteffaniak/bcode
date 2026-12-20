@@ -438,7 +438,7 @@ native dynamic library is not hot-swapping: restart Bcode to load a new library 
 reload behavior transfers current semantic state; it does not claim durable adapter replay or
 resume semantics.
 
-Dynamic adapters implement `bcode.tui-visual-adapter/v1` using the portable models in
+Dynamic adapters implement `tui-visual-adapter/v1` using the portable models in
 `bcode_plugin_sdk::tui_visual`. Requests and responses are serialized; no `bmux_tui` value or Rust
 trait object crosses the plugin ABI. Rendering executes outside frame drawing with a bounded queue,
 2 s cancellation-propagating deadline, bounded response rows/spans/text, and a 512-entry cache

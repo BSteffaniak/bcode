@@ -24,9 +24,8 @@ use bcode_atlas_models::plugin::{
 };
 use bcode_atlas_models::{GroupingStrategy, ViewSettings};
 use bcode_plugin_models::tui_visual::{
-    OP_RENDER_TUI_VISUAL, RenderTuiVisualRequest, RenderTuiVisualResponse, SerializedTuiRow,
-    SerializedTuiSpan, SerializedTuiStyleRole, SerializedTuiToolPresentation,
-    TUI_VISUAL_ADAPTER_CONTRACT_VERSION, TUI_VISUAL_ADAPTER_INTERFACE_ID,
+    RenderTuiVisualResponse, SerializedTuiRow, SerializedTuiSpan, SerializedTuiStyleRole,
+    SerializedTuiToolPresentation, TUI_VISUAL_ADAPTER_CONTRACT_VERSION, contract as visual,
 };
 use bcode_plugin_sdk::notifications::OP_WATCH_NOTIFICATIONS;
 use bcode_plugin_sdk::prelude::*;
@@ -84,22 +83,16 @@ pub fn invoke_atlas_service(watch: &AtlasWatch, context: &NativeServiceContext) 
 }
 
 /// Whether `request` targets the plugin's serialized visual adapter
-/// (`bcode.tui-visual-adapter/v1`), which renders worktree node cards for Atlas.
+/// (`tui-visual-adapter/v1`), which renders worktree node cards for Atlas.
 pub fn is_visual_request(request: &ServiceRequest) -> bool {
-    request.interface_id == TUI_VISUAL_ADAPTER_INTERFACE_ID
+    request.interface_id == visual::INTERFACE_ID_STR
 }
 
-/// Render one worktree node card (`render` of `bcode.tui-visual-adapter/v1`).
+/// Render one worktree node card (`render` of `tui-visual-adapter/v1`).
 pub fn invoke_visual_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != OP_RENDER_TUI_VISUAL {
-        return ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported worktree visual operation",
-        );
-    }
-    let render = match request.payload_json::<RenderTuiVisualRequest>() {
+    let render = match bcode_plugin_sdk::tui_visual::decode_render(request) {
         Ok(render) => render,
-        Err(error) => return invalid(&error),
+        Err(response) => return response,
     };
     if render.adapter_id != WORKTREE_NODE_ADAPTER
         || render.schema != WORKTREE_NODE_SCHEMA
@@ -115,9 +108,7 @@ pub fn invoke_visual_service(request: &ServiceRequest) -> ServiceResponse {
         rows: node_card(&render.payload),
         anchors: Vec::new(),
     };
-    ServiceResponse::json(&response).unwrap_or_else(|_| {
-        ServiceResponse::error("encode_failed", "worktree visual response failed to encode")
-    })
+    bcode_plugin_sdk::tui_visual::render_response(response)
 }
 
 fn span(text: impl Into<String>, role: SerializedTuiStyleRole) -> SerializedTuiSpan {
@@ -501,7 +492,7 @@ mod tests {
     }
 
     fn render(payload: serde_json::Value, adapter: &str) -> ServiceResponse {
-        let request = RenderTuiVisualRequest {
+        let request = bcode_plugin_models::tui_visual::RenderTuiVisualRequest {
             version: TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
             adapter_id: adapter.to_owned(),
             invocation_id: "atlas".to_owned(),
@@ -515,11 +506,7 @@ mod tests {
             }))
             .unwrap(),
         };
-        invoke_visual_service(&ServiceRequest {
-            interface_id: TUI_VISUAL_ADAPTER_INTERFACE_ID.to_owned(),
-            operation: OP_RENDER_TUI_VISUAL.to_owned(),
-            payload: serde_json::to_vec(&request).unwrap(),
-        })
+        invoke_visual_service(&bcode_plugin_sdk::tui_visual::render_request(&request).unwrap())
     }
 
     #[test]
@@ -532,8 +519,9 @@ mod tests {
                 .unwrap();
             let response = render(node.visual.clone().unwrap(), WORKTREE_NODE_ADAPTER);
             assert!(response.error.is_none(), "{:?}", response.error);
-            let decoded: RenderTuiVisualResponse =
-                serde_json::from_slice(&response.payload).unwrap();
+            let decoded = bcode_plugin_sdk::tui_visual::decode_render_response(&response.payload)
+                .unwrap()
+                .response;
             decoded.validate().unwrap();
             card_text(&decoded.rows)
         };

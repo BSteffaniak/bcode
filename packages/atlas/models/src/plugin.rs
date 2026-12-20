@@ -33,7 +33,7 @@
 //! theme. [`NodePresentation::at_band`] selects what each [`DetailBand`] shows, so every
 //! frontend draws plugin nodes the same way without plugin-specific code. A node kind may
 //! additionally name a serialized visual adapter (the existing
-//! `bcode.tui-visual-adapter/v1` contract) for a richer renderer-specific body; the generic
+//! `tui-visual-adapter/v1` contract) for a richer renderer-specific body; the generic
 //! presentation always remains the fallback.
 //!
 //! # Compatibility
@@ -294,7 +294,7 @@ pub struct NodeKindDeclaration {
 /// A serialized visual adapter that renders a node kind's [`PluginNode::visual`] payload.
 ///
 /// The adapter is an ordinary `[[visual_adapters]]` manifest entry of the same plugin for
-/// `schema` at `schema_version`, invoked through `bcode.tui-visual-adapter/v1`. Renderers
+/// `schema` at `schema_version`, invoked through `tui-visual-adapter/v1`. Renderers
 /// without it, or whose call fails, draw the generic [`NodePresentation`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeVisualDeclaration {
@@ -303,7 +303,7 @@ pub struct NodeVisualDeclaration {
     /// Schema version of node payloads.
     pub schema_version: u32,
     /// ID of the plugin's own `[[visual_adapters]]` entry that renders the payload. Renderers
-    /// invoke the producing plugin's `bcode.tui-visual-adapter/v1` service with it; without
+    /// invoke the producing plugin's `tui-visual-adapter/v1` service with it; without
     /// one they draw the generic presentation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,

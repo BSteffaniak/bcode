@@ -223,14 +223,15 @@ impl DynamicVisualCoordinator {
                     let completion = match job {
                         DynamicVisualJob::Render(job) => {
                             let result = invoke_dynamic_visual_service::<
-                                _,
-                                bcode_plugin_sdk::tui_visual::RenderTuiVisualPresentedResponse,
+                                bcode_plugin_sdk::tui_visual::contract::client::RenderEndpoint,
                             >(
                                 &backend,
                                 &job.key.plugin_id,
-                                bcode_plugin_sdk::tui_visual::OP_RENDER_TUI_VISUAL,
-                                &job.request,
+                                &bcode_plugin_sdk::tui_visual::contract::client::RenderRequest {
+                                    request: job.request.into(),
+                                },
                             )
+                            .and_then(bcode_plugin_sdk::tui_visual::RenderTuiVisualPresentedResponse::try_from)
                             .and_then(|mut response| {
                                 response.normalize_and_validate()?;
                                 Ok(response)
@@ -247,13 +248,16 @@ impl DynamicVisualCoordinator {
                             invocation_id,
                             request,
                         } => {
-                            let result = invoke_dynamic_visual_service::<_, serde_json::Value>(
+                            let result = invoke_dynamic_visual_service::<
+                                bcode_plugin_sdk::tui_visual::contract::client::ArtifactChunkEndpoint,
+                            >(
                                 &backend,
                                 &plugin_id,
-                                bcode_plugin_sdk::tui_visual::OP_DELIVER_TUI_VISUAL_ARTIFACT,
-                                &request,
+                                &bcode_plugin_sdk::tui_visual::contract::client::ArtifactChunkRequest {
+                                    request: request.into(),
+                                },
                             )
-                            .map(|_| {
+                            .map(|()| {
                                 bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
                                     version:
                                         bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
@@ -367,24 +371,17 @@ impl DynamicVisualCoordinator {
     }
 }
 
-fn invoke_dynamic_visual_service<Q, R>(
+fn invoke_dynamic_visual_service<E>(
     backend: &PresentationPluginBackend,
     plugin_id: &str,
-    operation: &str,
-    request: &Q,
-) -> Result<R, String>
+    request: &E::Request,
+) -> Result<E::Response, String>
 where
-    Q: serde::Serialize + Sync,
-    R: serde::de::DeserializeOwned,
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
 {
     match backend {
         PresentationPluginBackend::Synchronous(host) => host
-            .invoke_service_json(
-                plugin_id,
-                bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_INTERFACE_ID,
-                operation,
-                request,
-            )
+            .invoke_endpoint::<E>(plugin_id, request)
             .map_err(|error| error.to_string()),
         PresentationPluginBackend::Runtime(runtime) => {
             let runtime_handle = tokio::runtime::Builder::new_current_thread()
@@ -392,10 +389,8 @@ where
                 .build()
                 .map_err(|error| error.to_string())?;
             runtime_handle
-                .block_on(runtime.invoke_service_json_scoped_with_timeout(
+                .block_on(runtime.invoke_endpoint_scoped_with_timeout::<E>(
                     plugin_id,
-                    bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_INTERFACE_ID,
-                    operation,
                     request,
                     bcode_plugin::PluginInvocationScope::Global,
                     DYNAMIC_VISUAL_SERVICE_TIMEOUT,
@@ -1628,7 +1623,7 @@ impl PluginTuiPresentation {
                     registry.supports_visual_adapter(&route.adapter_id, &route.schema)
                 }) || self.backend.has_service(
                     &route.plugin_id,
-                    bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_INTERFACE_ID,
+                    bcode_plugin_sdk::tui_visual::contract::INTERFACE_ID_STR,
                 )
             })
             .collect()
@@ -1771,7 +1766,7 @@ impl PluginTuiPresentation {
             }
             if !self.backend.has_service(
                 &route.plugin_id,
-                bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_INTERFACE_ID,
+                bcode_plugin_sdk::tui_visual::contract::INTERFACE_ID_STR,
             ) {
                 continue;
             }
@@ -1892,7 +1887,7 @@ impl PluginTuiPresentation {
             )
         }) || self.backend.has_service(
             &route.plugin_id,
-            bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_INTERFACE_ID,
+            bcode_plugin_sdk::tui_visual::contract::INTERFACE_ID_STR,
         )
     }
 
@@ -2536,7 +2531,7 @@ name = "Dynamic Visual Test Plugin"
 version = "0.0.1"
 
 [[services]]
-interface_id = "bcode.tui-visual-adapter/v1"
+interface_id = "tui-visual-adapter/v1"
 name = "Dynamic TUI Visual Adapter"
 class = "service"
 
@@ -2545,7 +2540,7 @@ id = "success"
 schema = "bcode.shell.run"
 min_schema_version = 1
 max_schema_version = 1
-service_interface_id = "bcode.tui-visual-adapter/v1"
+service_interface_id = "tui-visual-adapter/v1"
 surfaces = ["tui"]
 priority = 100
 producer_default = false
@@ -2556,7 +2551,7 @@ id = "malformed"
 schema = "bcode.shell.run"
 min_schema_version = 1
 max_schema_version = 1
-service_interface_id = "bcode.tui-visual-adapter/v1"
+service_interface_id = "tui-visual-adapter/v1"
 surfaces = ["tui"]
 priority = 99
 producer_default = false
@@ -2567,7 +2562,7 @@ id = "failure"
 schema = "bcode.shell.run"
 min_schema_version = 1
 max_schema_version = 1
-service_interface_id = "bcode.tui-visual-adapter/v1"
+service_interface_id = "tui-visual-adapter/v1"
 surfaces = ["tui"]
 priority = 98
 producer_default = false
@@ -2578,7 +2573,7 @@ id = "timeout"
 schema = "bcode.shell.run"
 min_schema_version = 1
 max_schema_version = 1
-service_interface_id = "bcode.tui-visual-adapter/v1"
+service_interface_id = "tui-visual-adapter/v1"
 surfaces = ["tui"]
 priority = 97
 producer_default = false
@@ -2589,7 +2584,7 @@ id = "presented"
 schema = "test.presented"
 min_schema_version = 1
 max_schema_version = 1
-service_interface_id = "bcode.tui-visual-adapter/v1"
+service_interface_id = "tui-visual-adapter/v1"
 surfaces = ["tui"]
 priority = 96
 producer_default = false
@@ -2600,7 +2595,7 @@ id = "legacy-presented"
 schema = "test.legacy-presented"
 min_schema_version = 1
 max_schema_version = 1
-service_interface_id = "bcode.tui-visual-adapter/v1"
+service_interface_id = "tui-visual-adapter/v1"
 surfaces = ["tui"]
 priority = 95
 producer_default = false
@@ -2638,12 +2633,11 @@ library = "libdynamic_visual_test.dylib"
             &self,
             context: bcode_plugin_sdk::NativeServiceContext,
         ) -> bcode_plugin_sdk::ServiceResponse {
-            match context.request.operation.as_str() {
-                bcode_plugin_sdk::tui_visual::OP_RENDER_TUI_VISUAL => {
-                    let Ok(request) = context
-                        .request
-                        .payload_json::<bcode_plugin_sdk::tui_visual::RenderTuiVisualRequest>(
-                    ) else {
+            let operation = context.request.operation.as_str();
+            if operation == bcode_plugin_sdk::tui_visual::contract::OP_RENDER.as_str() {
+                {
+                    let Ok(request) = bcode_plugin_sdk::tui_visual::decode_render(&context.request)
+                    else {
                         return bcode_plugin_sdk::ServiceResponse::error(
                             "invalid_request",
                             "render request did not decode",
@@ -2654,8 +2648,8 @@ library = "libdynamic_visual_test.dylib"
                             "test_failure",
                             "dynamic adapter failed",
                         ),
-                        "malformed" => bcode_plugin_sdk::ServiceResponse::json(
-                            &bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
+                        "malformed" => bcode_plugin_sdk::tui_visual::render_response(
+                            bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
                                 version: 999,
                                 anchors: Vec::new(),
                                 render_mode: "transcript_block".to_owned(),
@@ -2663,8 +2657,7 @@ library = "libdynamic_visual_test.dylib"
                                 timeout_ms: None,
                                 rows: Vec::new(),
                             },
-                        )
-                        .expect("encode malformed response"),
+                        ),
                         "presented" | "legacy-presented" => presented_test_response(&request),
                         "timeout" => {
                             while !context.cancellation.is_cancelled() {
@@ -2683,8 +2676,8 @@ library = "libdynamic_visual_test.dylib"
                                 .get(&request.invocation_id)
                                 .copied()
                                 .unwrap_or_default();
-                            bcode_plugin_sdk::ServiceResponse::json(
-                                &bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
+                            bcode_plugin_sdk::tui_visual::render_response(
+                                bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
                                     version:
                                         bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
                                     render_mode: "transcript_block".to_owned(),
@@ -2709,7 +2702,6 @@ library = "libdynamic_visual_test.dylib"
                                     }],
                                 },
                             )
-                            .expect("encode dynamic response")
                         }
                         _ => bcode_plugin_sdk::ServiceResponse::error(
                             "unknown_adapter",
@@ -2717,24 +2709,24 @@ library = "libdynamic_visual_test.dylib"
                         ),
                     }
                 }
-                bcode_plugin_sdk::tui_visual::OP_DELIVER_TUI_VISUAL_ARTIFACT => {
-                    let Ok(request) = context
-                        .request
-                        .payload_json::<bcode_plugin_sdk::tui_visual::SerializedTuiArtifactChunkRequest>(
-                    ) else {
-                        return bcode_plugin_sdk::ServiceResponse::error(
-                            "invalid_request",
-                            "artifact request did not decode",
-                        );
-                    };
-                    self.record_artifact(request.chunk.tool_call_id);
-                    bcode_plugin_sdk::ServiceResponse::json(&serde_json::json!({"accepted": true}))
-                        .expect("encode artifact response")
-                }
-                _ => bcode_plugin_sdk::ServiceResponse::error(
+            } else if operation
+                == bcode_plugin_sdk::tui_visual::contract::OP_ARTIFACT_CHUNK.as_str()
+            {
+                let Ok(request) =
+                    bcode_plugin_sdk::tui_visual::decode_artifact_chunk(&context.request)
+                else {
+                    return bcode_plugin_sdk::ServiceResponse::error(
+                        "invalid_request",
+                        "artifact request did not decode",
+                    );
+                };
+                self.record_artifact(request.chunk.tool_call_id);
+                bcode_plugin_sdk::tui_visual::artifact_chunk_accepted()
+            } else {
+                bcode_plugin_sdk::ServiceResponse::error(
                     "unsupported_operation",
                     "unsupported dynamic visual operation",
-                ),
+                )
             }
         }
     }
@@ -2759,8 +2751,8 @@ library = "libdynamic_visual_test.dylib"
                 )
             },
         );
-        bcode_plugin_sdk::ServiceResponse::json(
-            &bcode_plugin_sdk::tui_visual::RenderTuiVisualPresentedResponse {
+        bcode_plugin_sdk::tui_visual::render_response(
+            bcode_plugin_sdk::tui_visual::RenderTuiVisualPresentedResponse {
                 page: None,
                 response: bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
                     version: if request.adapter_id == "presented" {
@@ -2792,7 +2784,6 @@ library = "libdynamic_visual_test.dylib"
                 },
             },
         )
-        .expect("encode presented response")
     }
 
     fn dynamic_visual_test_plugin() -> StaticBundledPlugin {
@@ -2800,7 +2791,8 @@ library = "libdynamic_visual_test.dylib"
     }
 
     fn dynamic_visual_test_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
-        let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
+        let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+            .with_service_contract(bcode_plugin_sdk::tui_visual::service_contract());
         let metadata = bcode_plugin_sdk::definition::metadata_from_manifest(
             DYNAMIC_TEST_MANIFEST,
             &registrations,

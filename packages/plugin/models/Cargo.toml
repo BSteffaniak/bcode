@@ -11,6 +11,7 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
+base64                           = { workspace = true }
 bcode_harness_models             = { workspace = true }
 bcode_keymap_models              = { workspace = true }
 bcode_page_models                = { workspace = true }

@@ -3389,6 +3389,7 @@ dependencies = [
 name = "bcode_plugin_models"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "base64 0.22.1",
  "bcode_bpdl_build",
  "bcode_harness_models",
  "bcode_keymap_models",

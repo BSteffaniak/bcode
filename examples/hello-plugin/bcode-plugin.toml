@@ -14,7 +14,7 @@ name         = "Hello Echo"
 
 [[services]]
 description  = "Serialized visual adapter used by dynamic extension tests"
-interface_id = "bcode.tui-visual-adapter/v1"
+interface_id = "tui-visual-adapter/v1"
 name         = "Hello TUI Visual Adapter"
 
 [[visual_adapters]]
@@ -25,7 +25,7 @@ min_schema_version   = 1
 priority             = 1000
 producer_default     = false
 render_mode          = "transcript_block"
-service_interface_id = "bcode.tui-visual-adapter/v1"
+service_interface_id = "tui-visual-adapter/v1"
 surfaces             = ["tui"]
 
 [[visual_adapters]]
@@ -36,7 +36,7 @@ min_schema_version   = 1
 priority             = 1000
 producer_default     = false
 render_mode          = "transcript_block"
-service_interface_id = "bcode.tui-visual-adapter/v1"
+service_interface_id = "tui-visual-adapter/v1"
 surfaces             = ["tui"]
 
 [[event_subscriptions]]

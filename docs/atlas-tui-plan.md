@@ -496,7 +496,7 @@ decorations are removed at once; failures keep the last good data and back off
 * **Rich adapter hook (optional).** When the node's kind declares a
   `NodeVisualDeclaration { schema, schema_version, adapter }`, a terminal renderer may
   render `PluginNode::visual` through the plugin's own `[[visual_adapters]]` entry
-  `adapter` with the existing `bcode.tui-visual-adapter/v1` `render` operation at
+  `adapter` with the existing `tui-visual-adapter/v1` `render` operation at
   `Condensed` and `Live`. If the declaration names no adapter, or the adapter is missing
   or fails, it falls back to the generic presentation.
 * **Activation.** On snap or Enter, after flying to the node, the renderer acts on
@@ -612,7 +612,7 @@ The band renderers live in `bands/` and are reached through one dispatch point,
   painted foregrounds toward the background after it paints (`widgets::Faded`), so
   symbols, geometry, hit regions and selection stay the content's own.
 * **Plugin visuals.** A plugin node drawn at `Condensed` or `Live` whose kind names a visual
-  adapter is rendered by the producing plugin's `bcode.tui-visual-adapter/v1` service off the
+  adapter is rendered by the producing plugin's `tui-visual-adapter/v1` service off the
   render path (`visuals::Visuals`, `Host::render_visual`). The answer is validated and
   cached per node and revision (payload, adapter, width and theme); a stale answer stays
   drawn while the next renders, a failure falls back to the generic presentation until the

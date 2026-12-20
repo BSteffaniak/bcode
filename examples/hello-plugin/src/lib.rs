@@ -19,25 +19,15 @@ pub struct HelloPlugin {
 }
 
 fn render_shell_visual(context: &NativeServiceContext) -> Option<ServiceResponse> {
-    if context.request.interface_id != bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_INTERFACE_ID
-        || context.request.operation != bcode_plugin_sdk::tui_visual::OP_RENDER_TUI_VISUAL
-    {
+    if context.request.interface_id != bcode_plugin_sdk::tui_visual::contract::INTERFACE_ID_STR {
         return None;
     }
-    let request = match context
-        .request
-        .payload_json::<bcode_plugin_sdk::tui_visual::RenderTuiVisualRequest>()
-    {
+    let request = match bcode_plugin_sdk::tui_visual::decode_render(&context.request) {
         Ok(request) => request,
-        Err(error) => {
-            return Some(ServiceResponse::error(
-                "invalid_visual_request",
-                error.to_string(),
-            ));
-        }
+        Err(response) => return Some(response),
     };
-    Some(
-        ServiceResponse::json(&bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
+    Some(bcode_plugin_sdk::tui_visual::render_response(
+        bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
             version: bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
             render_mode: "transcript_block".to_owned(),
             anchors: Vec::new(),
@@ -51,16 +41,14 @@ fn render_shell_visual(context: &NativeServiceContext) -> Option<ServiceResponse
                     modifiers: vec![bcode_plugin_sdk::tui_visual::SerializedTuiModifier::Bold],
                 }],
             }],
-        })
-        .unwrap_or_else(|error| {
-            ServiceResponse::error("visual_response_encode_failed", error.to_string())
-        }),
-    )
+        },
+    ))
 }
 
 impl RustPlugin for HelloPlugin {
     fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
+        let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+            .with_service_contract(bcode_plugin_sdk::tui_visual::service_contract());
         #[cfg(feature = "tui")]
         let registrations = registrations.with_frontend(frontend::registry);
         registrations

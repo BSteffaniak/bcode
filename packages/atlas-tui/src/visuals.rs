@@ -1,4 +1,4 @@
-//! Rich visuals of plugin nodes: `bcode.tui-visual-adapter/v1` renders, requested off the
+//! Rich visuals of plugin nodes: `tui-visual-adapter/v1` renders, requested off the
 //! render path and cached per node and revision.
 //!
 //! A node kind that declares a visual adapter ([`NodeVisualDeclaration::adapter`]) is rendered
@@ -13,8 +13,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use bcode_atlas_models::PluginNodeKey;
 use bcode_atlas_models::plugin::{NodeVisualDeclaration, PluginNode};
 use bcode_plugin_models::tui_visual::{
-    MAX_SERIALIZED_TUI_VISUAL_ROWS, RenderTuiVisualRequest, RenderTuiVisualResponse,
-    SerializedTuiRow,
+    MAX_SERIALIZED_TUI_VISUAL_ROWS, RenderTuiVisualRequest, SerializedTuiRow,
 };
 
 use crate::bands::{AdapterVisual, PluginData};
@@ -189,8 +188,7 @@ impl Visuals {
 /// Returns an error when the answer does not decode, fails the contract's validation, or
 /// exceeds the row bound.
 pub fn decode(payload: &[u8]) -> Result<Vec<SerializedTuiRow>, String> {
-    let response: RenderTuiVisualResponse =
-        serde_json::from_slice(payload).map_err(|error| error.to_string())?;
+    let response = bcode_plugin_sdk::tui_visual::decode_render_response(payload)?.response;
     response.validate()?;
     if response.rows.len() > MAX_SERIALIZED_TUI_VISUAL_ROWS {
         return Err("too many visual rows".to_owned());

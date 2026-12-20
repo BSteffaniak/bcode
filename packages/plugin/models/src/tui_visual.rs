@@ -1,7 +1,9 @@
 //! Portable serialized contracts for dynamic TUI visual adapters.
 //!
 //! These models cross the native plugin service ABI and therefore must not depend on terminal
-//! renderer implementation types.
+//! renderer implementation types. The service contract, `tui-visual-adapter/v1`
+//! ([`contract`]), is declared in `bpdl/tui-visual-adapter.bpdl`; the domain types here keep
+//! the validation and versioned semantics and convert to and from its records.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -13,12 +15,25 @@ pub use bcode_presentation_policy_models::{
 use bcode_presentation_policy_models::{MAX_PATCH_ENTRIES, ResolvedPresentation};
 use serde::{Deserialize, Serialize};
 
-/// Versioned service interface for serialized TUI visual extensions.
-pub const TUI_VISUAL_ADAPTER_INTERFACE_ID: &str = "bcode.tui-visual-adapter/v1";
-/// Render one bounded visual through a serialized TUI extension.
-pub const OP_RENDER_TUI_VISUAL: &str = "render";
-/// Deliver one bounded artifact chunk through a serialized TUI extension.
-pub const OP_DELIVER_TUI_VISUAL_ARTIFACT: &str = "artifact_chunk";
+/// The visual adapter contract generated from `bpdl/tui-visual-adapter.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/tui_visual_adapter.rs"));
+}
+
+/// Interface identity, operations and endpoints of `tui-visual-adapter/v1`: `render` (a
+/// [`RenderTuiVisualRequest`] answered by a [`RenderTuiVisualPresentedResponse`]) and
+/// `artifact-chunk` (a [`SerializedTuiArtifactChunkRequest`]).
+pub use bpdl::tui_visual_adapter as contract;
+
+mod wire;
 /// Earliest serialized TUI visual extension contract version accepted by this SDK.
 pub const MIN_TUI_VISUAL_ADAPTER_CONTRACT_VERSION: u32 = 1;
 /// Current serialized TUI visual extension contract version.

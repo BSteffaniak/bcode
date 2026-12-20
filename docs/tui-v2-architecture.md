@@ -135,7 +135,7 @@ in phase 7; the table is kept as the rationale for the rules. Rule identifiers r
 | Host wiring | `bcode_tui` module `transcript_v2_host` | Host owns I/O (client calls for pages), effects and startup. |
 | Transcript scenario suite | `bcode_tui` `cfg(test)` module `transcript_scenarios` (definitions, runner, the host driver `v2` and the headless driver `v2_headless`). Status manifest: [`tui-v2-scenarios.md`](tui-v2-scenarios.md). | Host-owned scenarios (composer typing, clipboard, configuration reload) need the host. |
 | Browser host | `bcode_tui_web` (`transcript`, `history`, `visuals`, `image`, `feed`, `surface`, `wasm`), feed routes in `bcode_hyperchad::browser_api` (`history_page`, `live`) | The browser embeds the engine like the native host and owns its I/O (section 3.7). The wire types are transport only; the payloads are the engine's canonical inputs, so no `_models` crate is involved. |
-| Plugin visual contract | `bcode_tui_components` feature `plugin-visual`, module `plugin_visual` (`canonical` adapter input, `output` rows/images/actions, `action` intents, `portable` static adapter registry) | One BMUX-boundary contract shared by the native and browser hosts and by statically linked producer adapters, independent of the transcript engine. It carries BMUX types, so it is not the `bcode.tui-visual-adapter` ABI (E2) and never reaches portable model contracts. |
+| Plugin visual contract | `bcode_tui_components` feature `plugin-visual`, module `plugin_visual` (`canonical` adapter input, `output` rows/images/actions, `action` intents, `portable` static adapter registry) | One BMUX-boundary contract shared by the native and browser hosts and by statically linked producer adapters, independent of the transcript engine. It carries BMUX types, so it is not the `tui-visual-adapter/v1` ABI (E2) and never reaches portable model contracts. |
 | BMUX patch and Cargo.lock guard | `xtask/src/bmux_lock.rs`, run by `cargo xtask bmux-lock-check` and first by `cargo run -p xtask -- architecture` | Existing repository validation home. |
 
 No `_models` crate is created for V2: no other package needs V2 types without the
@@ -883,7 +883,7 @@ check), **M** manual. Every ID must be checked before phase 7.
 | ID | Criterion | Verify |
 |---|---|---|
 | E1 | Adapter resolution order: user preferred, manifest priority, producer default, deterministic id; disabled removed; failure advances; canonical fallback last. | U |
-| E2 | `bcode.tui-visual-adapter` ABI carries no BMUX types; TUI keeps layout/chrome/viewport/hits/paint. The statically linked `plugin_visual` contract is a BMUX-boundary API, not that ABI. Plugin visual action hits name only adapter, accepted revision and adapter-local id; the host resolves them at the accepted revision and rejects stale ones. | G, U |
+| E2 | `tui-visual-adapter/v1` ABI carries no BMUX types; TUI keeps layout/chrome/viewport/hits/paint. The statically linked `plugin_visual` contract is a BMUX-boundary API, not that ABI. Plugin visual action hits name only adapter, accepted revision and adapter-local id; the host resolves them at the accepted revision and rejects stale ones. | G, U |
 | E3 | Content keys namespaced per producer, cannot authorize (actions resolve only through E2 hits); v3 keys, v4 source ranges, older fall back to item level. | U |
 | E4 | One primary identity per invocation; updates replace; completion absorbing; retention policies. | U |
 | E5 | Unknown schemas get compact bounded fallbacks, never raw JSON. | U |

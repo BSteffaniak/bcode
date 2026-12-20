@@ -1,0 +1,221 @@
+/// Serialized TUI visual adapters: a plugin's daemon service renders one bounded
+/// visual of a schema-versioned payload for a terminal renderer, and receives the
+/// artifact chunks its visuals show. The contract carries renderer-neutral rows and
+/// presentation; the host owns terminal layout.
+plugin bcode.tui_visual_adapter version 1;
+
+capability TUI_VISUAL_ADAPTER = bcode.tui.visual-adapter;
+
+/// Render visuals and deliver artifact chunks to one exact manifest adapter. Every
+/// operation is a command, since `artifact-chunk` changes what later renders show.
+@capability(TUI_VISUAL_ADAPTER)
+@interface-version(1)
+interface tui-visual-adapter {
+    /// Stable terminal color token.
+    enum color {
+        @default reset,
+        black,
+        red,
+        green,
+        yellow,
+        blue,
+        magenta,
+        cyan,
+        gray,
+        dark_gray,
+        light_red,
+        light_green,
+        light_yellow,
+        light_blue,
+        light_magenta,
+        light_cyan,
+        white,
+    }
+
+    /// Stable text modifier token.
+    enum modifier {
+        bold,
+        dim,
+        italic,
+        underlined,
+    }
+
+    /// Renderer-neutral semantic style role.
+    enum style-role {
+        text,
+        muted,
+        accent,
+        info,
+        success,
+        warning,
+        error,
+        diff_added,
+        diff_removed,
+        diff_hunk,
+    }
+
+    /// One bounded styled text span.
+    record span {
+        /// The text.
+        text: string,
+        /// Semantic role; when present, renderer-owned role presentation takes precedence
+        /// over the compatibility foreground color.
+        role: style-role?,
+        /// Compatibility foreground color.
+        @default foreground: color,
+        /// Text modifiers.
+        @default modifiers: list<modifier>,
+    }
+
+    /// One bounded terminal row.
+    record row {
+        /// The row's spans.
+        @default spans: list<span>,
+    }
+
+    /// What a tool's request-draft visual shows while its arguments stream.
+    enum streaming-live {
+        /// The adapter's live draft visual.
+        render,
+        /// The raw partial arguments, bounded.
+        source,
+        /// A one-line summary only.
+        hidden,
+    }
+
+    /// Renderer-owned context of one render.
+    record visual-context {
+        /// Width in terminal cells.
+        width: u16,
+        /// Diff layout name.
+        diff_layout: string,
+        /// Working directory, when known.
+        working_directory: string?,
+        /// Renderer-owned presentation identity, for invalidating derived presentation.
+        @default theme_fingerprint: u64,
+        /// Context version; it says which of the later fields the renderer supplies.
+        context_version: u32,
+        /// Resolved structural presentation (a `TuiVisualPresentation`), from context
+        /// version 3. A presentation the adapter cannot read is ignored.
+        presentation: json?,
+        /// A request draft's live mode, from context version 4.
+        streaming_live: streaming-live?,
+    }
+
+    /// Render one visual through an exact manifest adapter.
+    record visual-render-request {
+        /// Adapter contract version the host speaks.
+        version: u32,
+        /// The manifest adapter.
+        adapter_id: string,
+        /// The invocation the visual belongs to.
+        invocation_id: string,
+        /// Payload schema.
+        schema: string,
+        /// Payload schema version.
+        schema_version: u32,
+        /// The payload to render.
+        payload: json,
+        /// Renderer-owned context.
+        context: visual-context,
+    }
+
+    /// Half-open source interval a display row represents.
+    record source-range {
+        /// Adapter-owned source identity.
+        identity: string,
+        /// Inclusive start.
+        start: u64,
+        /// Exclusive end.
+        end: u64,
+    }
+
+    /// Adapter-owned correspondence within one visual.
+    record anchor {
+        /// Correspondence key, scoped to the invocation and producer by the host.
+        key: string,
+        /// Row index.
+        row: u64,
+        /// Source interval, from response version 4.
+        source: source-range?,
+    }
+
+    /// One named, producer-rendered body of a tool unit.
+    record section {
+        /// Host section name or a namespaced plugin name.
+        name: string,
+        /// Display label; absent lets the renderer derive one.
+        label: string?,
+        /// Section body rows.
+        @default rows: list<row>,
+    }
+
+    /// A rendered visual.
+    record visual-render-response {
+        /// Adapter contract version of the response.
+        version: u32,
+        /// Render mode: empty, `inline`, `transcript_block` or `full_block`.
+        @default render_mode: string,
+        /// Title hint.
+        title: string?,
+        /// How long the visual stays current, in milliseconds.
+        timeout_ms: u64?,
+        /// Rows.
+        @default rows: list<row>,
+        /// Correspondence, from response version 3.
+        @default anchors: list<anchor>,
+        /// One-line tool summary, from response version 5.
+        summary: string?,
+        /// Operation target, from response version 5.
+        target: string?,
+        /// Ordered named sections, from response version 5.
+        @default sections: list<section>,
+        /// A page the visual embeds after its rows (a `PageRef` as its artifact metadata),
+        /// from response version 6.
+        page: json?,
+    }
+
+    /// Bounded artifact bytes for an adapter.
+    record artifact-chunk-data {
+        /// Tool call that produced the artifact.
+        tool_call_id: string,
+        /// Artifact identity.
+        artifact_id: string,
+        /// Reference key.
+        reference_key: string,
+        /// Producing plugin.
+        producer_plugin_id: string,
+        /// Artifact schema.
+        schema: string,
+        /// Artifact schema version.
+        schema_version: u32,
+        /// Content type.
+        content_type: string?,
+        /// Offset of these bytes.
+        offset: u64,
+        /// Total artifact size.
+        total_bytes: u64,
+        /// Artifact revision.
+        revision: u64,
+        /// Whether the artifact is complete.
+        finalized: bool,
+        /// The bytes, base64 with the standard alphabet.
+        bytes_base64: string,
+    }
+
+    /// An artifact update for one exact adapter.
+    record artifact-chunk-delivery {
+        /// Adapter contract version the host speaks.
+        version: u32,
+        /// The manifest adapter.
+        adapter_id: string,
+        /// The chunk.
+        chunk: artifact-chunk-data,
+    }
+
+    /// Render one bounded visual.
+    command render(request: visual-render-request) -> visual-render-response;
+
+    /// Deliver one bounded artifact chunk.
+    command artifact-chunk(request: artifact-chunk-delivery) -> unit;
+}

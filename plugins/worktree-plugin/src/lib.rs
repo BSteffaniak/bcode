@@ -617,7 +617,8 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 bcode_plugin_sdk::define_plugin!(concurrent WorktreePlugin, include_str!("../bcode-plugin.toml"));
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::tui_visual::service_contract());
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(worktree_tui_registry),

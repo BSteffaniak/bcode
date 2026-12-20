@@ -2,4 +2,5 @@
 
 fn main() {
     bcode_bpdl_build::generate("bpdl/composer.bpdl", "composer.rs");
+    bcode_bpdl_build::generate("bpdl/tui-visual-adapter.bpdl", "tui_visual_adapter.rs");
 }

@@ -36,7 +36,7 @@ Plugin fallback remains contract-driven: `SessionView` transports invocation ide
 TUI visual selection is an ordered frontend policy over manifest-declared routes. Stable adapter
 references combine plugin ID and manifest adapter ID. Bundled/static native implementations are
 registered by exact adapter ID; user-installed dynamic implementations execute through the
-versioned serialized `bcode.tui-visual-adapter/v1` service. Its portable contract lives in
+versioned serialized `tui-visual-adapter/v1` service. Its portable contract lives in
 `bcode_plugin_sdk::tui_visual` and cannot depend on terminal, IPC, web, or plugin implementation
 types. Dynamic work is bounded and precomputed outside frame rendering. The selected adapter returns
 rows plus render-mode/header hints, but the TUI retains ownership of composition, timing/lifecycle

@@ -976,7 +976,7 @@ mod tests {
             &bcode_plugin::PluginSelection::all_enabled(),
         )
         .expect("static plugin manifests parse");
-        let service_interface = bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_INTERFACE_ID;
+        let service_interface = bcode_plugin_sdk::tui_visual::contract::INTERFACE_ID_STR;
         for (manifest, _) in &selected {
             // Adapters declared on the serialized visual-adapter service render through the
             // plugin's daemon service (as Atlas asks for them), not a frontend registry.

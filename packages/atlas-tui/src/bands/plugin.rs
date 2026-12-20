@@ -210,7 +210,7 @@ pub fn plugin_band<'a>(band: DetailBand, plugin: &PluginData<'a>, data: &BandDat
     rows
 }
 
-/// The `bcode.tui-visual-adapter/v1` `render` request for `node`'s rich visual.
+/// The `tui-visual-adapter/v1` `render` request for `node`'s rich visual.
 ///
 /// It is drawn `width` cells wide by the adapter `adapter_id`: the contributing plugin's
 /// matching `[[visual_adapters]]` entry for `declaration.schema`.

@@ -21,9 +21,7 @@ use bcode_atlas::coordinator::Command;
 use bcode_atlas::driver::AtlasDriver;
 use bcode_atlas::plugins::{ClientPluginHost, PluginLimits, PluginTask, run_task};
 use bcode_client::{BcodeClient, DaemonPresence, SessionSubscriptions};
-use bcode_plugin_models::tui_visual::{
-    OP_RENDER_TUI_VISUAL, RenderTuiVisualRequest, SerializedTuiRow, TUI_VISUAL_ADAPTER_INTERFACE_ID,
-};
+use bcode_plugin_models::tui_visual::{RenderTuiVisualRequest, SerializedTuiRow};
 use bcode_session_models::{
     MAX_HOSTED_OBSERVATION_UPDATES, SESSION_OBSERVATION_SCHEMA_VERSION, SessionCatalogQuery,
     SessionDiscoveryScope, SessionId, SessionObservationRequest, SessionSubscriptionBudgets,
@@ -803,18 +801,19 @@ impl ClientHost {
 /// How long a visual adapter may take before its node falls back to the generic presentation.
 const VISUAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Invoke the producing plugin's `bcode.tui-visual-adapter/v1` `render` with `request`.
+/// Invoke the producing plugin's `tui-visual-adapter/v1` `render` with `request`.
 async fn render_visual(
     client: &BcodeClient,
     plugin: &str,
     request: &RenderTuiVisualRequest,
 ) -> Result<Vec<SerializedTuiRow>, String> {
-    let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+    let render =
+        bcode_plugin_sdk::tui_visual::render_request(request).map_err(|error| error.to_string())?;
     let call = client.invoke_plugin_service(
         plugin.to_owned(),
-        TUI_VISUAL_ADAPTER_INTERFACE_ID.to_owned(),
-        OP_RENDER_TUI_VISUAL.to_owned(),
-        payload,
+        render.interface_id,
+        render.operation,
+        render.payload,
     );
     let response = tokio::time::timeout(VISUAL_TIMEOUT, call)
         .await
