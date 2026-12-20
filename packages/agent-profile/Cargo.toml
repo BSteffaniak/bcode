@@ -36,12 +36,7 @@ default          = []
 fail-on-warnings = []
 
 [package.metadata.cargo-machete]
-# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc` and `bmux_plugin_sdk`
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc` and `switchy_uuid`
 # (`bmux_plugin_ident` on wasm32); machete cannot trace build scripts or OUT_DIR.
 # `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
-ignored = [
-    "bcode_bpdl_build",
-    "bmux_ipc",
-    "bmux_plugin_ident",
-    "bmux_plugin_sdk",
-]
+ignored = ["bcode_bpdl_build", "bmux_ipc", "bmux_plugin_ident", "switchy_uuid"]
