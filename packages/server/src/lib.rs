@@ -190,11 +190,9 @@ pub use session_import::HistoryRetrievalError;
 pub mod session_search;
 
 use bcode_agent_profile::{
-    AGENT_PROFILE_INTERFACE_ID, AgentContextRequest, AgentContextResponse, AgentDecision,
-    AgentInfo, AgentList, AgentListRequest, AgentPolicyProfileIdentity, EvaluateToolCallRequest,
-    EvaluateToolCallResponse, OP_AGENT_CONTEXT, OP_EVALUATE_TOOL_CALL, OP_LIST_AGENTS,
-    OP_POLICY_STATUS, PolicyStatusResponse, ToolPolicyAuthorizationMetadata,
-    tool_policy_authorization_metadata,
+    AgentContextRequest, AgentContextResponse, AgentDecision, AgentInfo, AgentListRequest,
+    AgentPolicyProfileIdentity, EvaluateToolCallRequest, EvaluateToolCallResponse,
+    PolicyStatusResponse, ToolPolicyAuthorizationMetadata, tool_policy_authorization_metadata,
 };
 use bcode_agent_runtime::{
     AgentRuntime, ArtifactCommitGuard, CancellationToken, InvocationArtifactSink,
@@ -23645,16 +23643,31 @@ async fn update_provider_metadata_state(
     provider_state.save();
 }
 
+/// Call the agent-profile owner through the generated endpoint `E`. Boxed: generated calls are
+/// large futures, and these sit on the paths of every tool authorization and plugin invocation.
+async fn call_agent_profile<E>(
+    state: &ServerState,
+    request: E::Request,
+) -> Result<E::Response, bcode_plugin::PluginServiceCallError>
+where
+    E: bcode_agent_profile::TypedServiceEndpoint,
+    E::Request: Send,
+{
+    Box::pin(async move {
+        state
+            .plugins
+            .invoke_endpoint_by_interface::<E>(&request)
+            .await
+    })
+    .await
+}
+
 async fn load_agent_policy_status(state: &ServerState) -> Option<PolicyStatusResponse> {
-    let mut status = state
-        .plugins
-        .invoke_service_by_interface_json::<_, PolicyStatusResponse>(
-            AGENT_PROFILE_INTERFACE_ID,
-            OP_POLICY_STATUS,
-            &serde_json::json!({}),
-        )
-        .await
-        .ok()?;
+    let mut status = call_agent_profile::<
+        bcode_agent_profile::contract::client::PolicyStatusEndpoint,
+    >(state, ())
+    .await
+    .ok()?;
     let discovered_tools = collect_available_tool_names(state).await;
     append_missing_enabled_tool_diagnostics(&mut status, &discovered_tools);
     Some(status)
@@ -23771,19 +23784,15 @@ async fn plugin_profiles(
 ) -> Vec<AgentInfo> {
     let request = AgentListRequest {
         effective_config_toml: config
-            .and_then(|config| bcode_config::encode_effective_config(config).ok())
-            .map(Box::new),
+            .and_then(|config| bcode_config::encode_effective_config(config).ok()),
     };
-    state
-        .plugins
-        .invoke_service_by_interface_json::<_, AgentList>(
-            AGENT_PROFILE_INTERFACE_ID,
-            OP_LIST_AGENTS,
-            &request,
-        )
-        .await
-        .ok()
-        .map_or_else(default_profiles, |list| list.agents)
+    call_agent_profile::<bcode_agent_profile::contract::client::ListAgentsEndpoint>(
+        state,
+        bcode_agent_profile::contract::client::ListAgentsRequest { request },
+    )
+    .await
+    .ok()
+    .map_or_else(default_profiles, |list| list.agents)
 }
 
 async fn warn_on_unregistered_agent_ids(state: &ServerState, configured_agent_ids: &[String]) {
@@ -23873,7 +23882,7 @@ async fn agent_context_with_tools(
         .map(|tool| tool.name.clone())
         .collect::<Vec<_>>();
     let request = AgentContextRequest {
-        session_id,
+        session_id: session_id.into(),
         // A contributed profile narrows its base agent, which the agent provider knows.
         agent_id: profile.as_ref().map_or_else(
             || agent_id.to_string(),
@@ -23881,18 +23890,14 @@ async fn agent_context_with_tools(
         ),
         available_tools,
         available_tools_authoritative: false,
-        effective_config_toml: bcode_config::encode_effective_config(&config)
-            .ok()
-            .map(Box::new),
+        effective_config_toml: bcode_config::encode_effective_config(&config).ok(),
         claimed_tools,
         claimed_mutating_tools,
     };
-    let response = state
-        .plugins
-        .invoke_service_by_interface_json::<_, AgentContextResponse>(
-            AGENT_PROFILE_INTERFACE_ID,
-            OP_AGENT_CONTEXT,
-            &request,
+    let response =
+        call_agent_profile::<bcode_agent_profile::contract::client::AgentContextEndpoint>(
+            state,
+            bcode_agent_profile::contract::client::AgentContextRequest { request },
         )
         .await
         .ok();
@@ -32545,7 +32550,10 @@ async fn admit_plugin_process(
             };
             let mut prompt = call.clone();
             prompt.name.clone_from(&process_name);
-            prompt.arguments = serde_json::to_value(&metadata.operation)
+            prompt.arguments =
+                serde_json::to_value(bcode_agent_profile::contract::ToolPolicyOperation::from(
+                    metadata.operation.clone(),
+                ))
                 .map_err(|_| "invalid process operation".to_owned())?;
             let allowed = match decision.decision {
                 AgentDecision::Allow if !must_ask => true,
@@ -33999,27 +34007,25 @@ async fn evaluate_agent_tool_policy_with_metadata(
             .ok()
             .map(Box::new),
     };
-    state
-        .plugins
-        .invoke_service_by_interface_json::<_, EvaluateToolCallResponse>(
-            AGENT_PROFILE_INTERFACE_ID,
-            OP_EVALUATE_TOOL_CALL,
-            &request,
-        )
-        .await
-        .ok()
-        .unwrap_or(EvaluateToolCallResponse {
-            decision: if metadata.requires_permission {
-                AgentDecision::Ask
-            } else {
-                AgentDecision::Allow
-            },
-            reason: None,
-            shell: None,
-            uncertain: false,
-            resources: Vec::new(),
-            remember_options: Vec::new(),
-        })
+    call_agent_profile::<bcode_agent_profile::contract::client::EvaluateToolCallEndpoint>(
+        state,
+        bcode_agent_profile::wire::evaluate_tool_call_request(request),
+    )
+    .await
+    .ok()
+    .map(EvaluateToolCallResponse::from)
+    .unwrap_or(EvaluateToolCallResponse {
+        decision: if metadata.requires_permission {
+            AgentDecision::Ask
+        } else {
+            AgentDecision::Allow
+        },
+        reason: None,
+        shell: None,
+        uncertain: false,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
+    })
 }
 
 async fn skill_tool_decision_key(
@@ -76136,7 +76142,10 @@ library = "libbcode_shell_plugin.dylib"
             schema_version: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_SCHEMA_VERSION,
             action: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_ACTION_INVOKE.to_owned(),
             resource: Some(call.name.clone()),
-            metadata: serde_json::to_value(metadata).expect("metadata"),
+            metadata: serde_json::to_value(
+                bcode_agent_profile::contract::ToolPolicyAuthorizationMetadata::from(metadata),
+            )
+            .expect("metadata"),
         }];
         let request = ToolAuthorizationRequest {
             index: 0,
@@ -76312,7 +76321,10 @@ library = "libbcode_shell_plugin.dylib"
                 schema_version: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_SCHEMA_VERSION,
                 action: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_ACTION_INVOKE.to_owned(),
                 resource: Some(call.name.clone()),
-                metadata: serde_json::to_value(metadata).expect("metadata"),
+                metadata: serde_json::to_value(
+                    bcode_agent_profile::contract::ToolPolicyAuthorizationMetadata::from(metadata),
+                )
+                .expect("metadata"),
             }];
             ToolAuthorizationRequest {
                 index: 0,
@@ -77582,7 +77594,7 @@ mod external_admission_contract_tests {
         assert!(
             decode_external_admission(&request(
                 "authorize",
-                serde_json::to_value(bcode_agent_profile::ToolPolicyOperation::Web {
+                serde_json::to_value(bcode_agent_profile::contract::ToolPolicyOperation::Web {
                     url: Some("https://example.com".into())
                 })
                 .unwrap()
@@ -77620,7 +77632,7 @@ mod external_admission_contract_tests {
         ] {
             assert!(decode_external_admission(&request(url(unsafe_url))).is_err());
         }
-        let read = bcode_agent_profile::ToolPolicyOperation::Read {
+        let read = bcode_agent_profile::contract::ToolPolicyOperation::Read {
             paths: vec!["/tmp/x".into()],
         };
         assert!(decode_external_admission(&request(serde_json::to_value(read).unwrap())).is_err());

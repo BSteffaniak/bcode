@@ -449,13 +449,11 @@ fn build_native_agent_context_request(
     config: &bcode_config::BcodeConfig,
 ) -> bcode_agent_profile::AgentContextRequest {
     bcode_agent_profile::AgentContextRequest {
-        session_id,
+        session_id: session_id.into(),
         agent_id,
         available_tools: exposed_tools,
         available_tools_authoritative: true,
-        effective_config_toml: bcode_config::encode_effective_config(config)
-            .ok()
-            .map(Box::new),
+        effective_config_toml: bcode_config::encode_effective_config(config).ok(),
         claimed_tools: Vec::new(),
         claimed_mutating_tools: Vec::new(),
     }
@@ -524,6 +522,8 @@ async fn native_agent_instructions(
     session_id: SessionId,
     agent_id: String,
 ) -> Option<String> {
+    use bcode_agent_profile::contract::client::{AgentContextEndpoint, AgentContextRequest};
+    use bmux_plugin_sdk::TypedServiceEndpoint as _;
     let config = bcode_config::load_config().unwrap_or_default();
     let host_client = commands.host_client();
     let (exposed_tools, bridge_tool_prefix) = match commands.binding().await {
@@ -559,18 +559,22 @@ async fn native_agent_instructions(
     let request = build_native_agent_context_request(session_id, agent_id, exposed_tools, &config);
     let response = host_client
         .call_plugin_service(
-            bcode_agent_profile::AGENT_PROFILE_INTERFACE_ID.to_owned(),
-            bcode_agent_profile::OP_AGENT_CONTEXT.to_owned(),
-            serde_json::to_vec(&request).ok()?,
+            AgentContextEndpoint::INTERFACE_ID.as_str().to_owned(),
+            AgentContextEndpoint::OPERATION.as_str().to_owned(),
+            bcode_plugin_sdk::endpoint_request_payload::<AgentContextEndpoint>(
+                &AgentContextRequest { request },
+            )
+            .ok()?,
         )
         .await
         .ok()?;
     if response.error.is_some() {
         return None;
     }
-    let decoded =
-        serde_json::from_slice::<bcode_agent_profile::AgentContextResponse>(&response.payload)
-            .ok()?;
+    let decoded = bcode_plugin_sdk::decode_endpoint_response_payload::<AgentContextEndpoint>(
+        &response.payload,
+    )
+    .ok()?;
     finalize_native_agent_instructions(decoded, bridged_active, bridge_tool_prefix.as_deref())
 }
 

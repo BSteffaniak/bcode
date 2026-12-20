@@ -2351,9 +2351,10 @@ async fn handle_session_io_command(
 }
 
 fn permission_check(agent: String, command: String, json: bool) -> Result<(), CliError> {
-    use bcode_agent_profile::{
-        AGENT_PROFILE_INTERFACE_ID, OP_PREVIEW_COMMAND, PreviewCommandRequest,
-        PreviewCommandResponse,
+    use bcode_agent_profile::PreviewCommandRequest;
+    use bcode_agent_profile::contract::{
+        self,
+        client::{PreviewCommandEndpoint, PreviewCommandRequest as PreviewCommandCall},
     };
     let config = bcode_config::load_config()?;
     let request = PreviewCommandRequest {
@@ -2363,21 +2364,26 @@ fn permission_check(agent: String, command: String, json: bool) -> Result<(), Cl
         effective_config_toml: bcode_config::encode_effective_config(&config)?,
     };
     let mut host = load_plugin_service_host(&[])?;
-    let result = host.invoke_service_by_interface(
-        AGENT_PROFILE_INTERFACE_ID,
-        OP_PREVIEW_COMMAND,
-        serde_json::to_vec(&request)?,
-    );
-    let deactivation = host.deactivate_all();
-    let response = result?;
-    deactivation?;
-    if let Some(error) = response.error {
-        return Err(CliError::PluginService {
-            code: error.code,
-            message: error.message,
+    let result = host
+        .service_registry()
+        .unique_provider(contract::INTERFACE_ID_STR)
+        .map(str::to_owned)
+        .map_err(CliError::from)
+        .and_then(|plugin_id| {
+            host.invoke_endpoint::<PreviewCommandEndpoint>(
+                &plugin_id,
+                &PreviewCommandCall { request },
+            )
+            .map_err(|error| match error {
+                bcode_plugin::PluginServiceCallError::Service { code, message } => {
+                    CliError::PluginService { code, message }
+                }
+                error => CliError::from(error),
+            })
         });
-    }
-    let preview: PreviewCommandResponse = serde_json::from_slice(&response.payload)?;
+    let deactivation = host.deactivate_all();
+    let preview = result?;
+    deactivation?;
     write_permission_preview(&mut std::io::stdout().lock(), &preview, json)
 }
 

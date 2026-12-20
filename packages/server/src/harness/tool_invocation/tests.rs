@@ -287,7 +287,10 @@ fn pinned(grant: &Grant) -> Arc<RetainedPreparation> {
             schema_version: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_SCHEMA_VERSION,
             action: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_ACTION_INVOKE.into(),
             resource: Some(call.name.clone()),
-            metadata: serde_json::to_value(metadata).unwrap(),
+            metadata: serde_json::to_value(
+                bcode_agent_profile::contract::ToolPolicyAuthorizationMetadata::from(metadata),
+            )
+            .unwrap(),
         }],
         descriptor: serde_json::json!({"pinned":true}),
     };

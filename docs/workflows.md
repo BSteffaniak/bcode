@@ -284,7 +284,7 @@ person launching the run chooses them, and only for that run:
 * **Preview.** Before starting, the launchers ask the workflow service what the run's agents will
   likely ask about (`preview-approvals`, read-only). The service reads the definition's agent
   steps (grouped by profile and `tools.allow`) and asks the agent policy owner
-  (`bcode.agent-profile/v1` `preview_tool_approvals`) which of each agent's tools its rules make
+  (`agent-profile/v1` `preview-tool-approvals`) which of each agent's tools its rules make
   ask: an exact `ask` rule, or the shell, file write/edit/read and web rule categories whose
   fallback asks ("asks") or that have an `ask` rule for some commands, paths or URLs ("may ask").
   It is best effort: a tool without rules that changes something asks too when its call is

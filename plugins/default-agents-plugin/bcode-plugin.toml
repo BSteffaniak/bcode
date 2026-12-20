@@ -4,10 +4,26 @@ version = "0.0.1"
 
 [[services]]
 description  = "Default plan/build agent profiles and policy evaluation"
-interface_id = "bcode.agent-profile/v1"
+interface_id = "agent-profile/v1"
 name         = "Default Agents"
 
 [agent_defaults]
+build_preauthorizations = [
+    # The outcome ledger changes only this session's record of requested outcomes.
+    "harness.ledger",
+    # Feedback tools change only feedback records; agents cannot verify or dismiss items.
+    "feedback.record",
+    "feedback.triage",
+    "feedback.set_status",
+    "feedback.link",
+    "feedback.note",
+    "feedback.attach",
+    "feedback.report",
+    "feedback.adjudicate",
+    "feedback.merge",
+    "feedback.unmerge",
+    "feedback.detach_occurrence",
+]
 build_tools = [
     "shell.run",
     # Background commands shell.run started: status, output, wait, terminate.
@@ -122,24 +138,7 @@ build_tools = [
     "feedback.unmerge",
     "feedback.detach_occurrence",
 ]
-build_preauthorizations = [
-    # The outcome ledger changes only this session's record of requested outcomes.
-    "harness.ledger",
-    # Feedback tools change only feedback records; agents cannot verify or dismiss items.
-    "feedback.record",
-    "feedback.triage",
-    "feedback.set_status",
-    "feedback.link",
-    "feedback.note",
-    "feedback.attach",
-    "feedback.report",
-    "feedback.adjudicate",
-    "feedback.merge",
-    "feedback.unmerge",
-    "feedback.detach_occurrence",
-]
 # Reporting friction never changes the workspace, so plan reports without asking too.
-plan_preauthorizations = ["feedback.report"]
 plan_disabled_tools = [
     "filesystem.write",
     "filesystem.edit",
@@ -182,6 +181,7 @@ plan_disabled_tools = [
     "feedback.unmerge",
     "feedback.detach_occurrence",
 ]
+plan_preauthorizations = ["feedback.report"]
 
 # Bundled plugin tools the default profiles deliberately do not offer, with the reason. Every
 # other tool a bundled plugin registers must be in `build_tools`.

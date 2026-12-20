@@ -1,0 +1,441 @@
+/// Agent profiles: generic session-scoped operating profiles (`plan`, `build`,
+/// project agents) with their prompt context and tool-call policy. One plugin
+/// owns them; the daemon, the frontends, the command line and workflows ask it.
+plugin bcode.agent_profile version 1;
+
+import tool = bcode.tool;
+import shell = bcode.shell_command_analysis;
+
+capability AGENT_PROFILE = bcode.agent_profile.provider;
+
+/// The agent-profile owner's profiles and policy. Every operation is a read
+/// (nothing grants or stores anything), but they share one interface and so
+/// one scheduling class, so every operation is a `command`.
+@capability(AGENT_PROFILE)
+@interface-version(1)
+interface agent-profile {
+    /// Agent policy decision for a tool call.
+    enum agent-decision {
+        /// Run the tool without an extra prompt.
+        allow,
+        /// Ask via Bcode's normal permission prompt path.
+        ask,
+        /// Deny the tool call and return the reason to the model.
+        deny,
+    }
+
+    /// Agent profile metadata shown in the TUI and command palette.
+    record agent-info {
+        /// Stable profile identifier, e.g. `plan` or `build`.
+        id: string,
+        /// Human-readable display name.
+        name: string,
+        /// Human-readable description.
+        description: string,
+        /// Optional compact UI badge.
+        badge: string?,
+        /// Optional UI accent color, encoded as `#RRGGBB`.
+        accent: string?,
+        /// Optional slash-command aliases.
+        @default aliases: list<string>,
+        /// Whether this profile is the provider's default.
+        @default is_default: bool,
+        /// Whether the profile only reads and plans, never changing files or running edits.
+        /// Native agents run such a profile in their own read-only (plan) mode.
+        @default read_only: bool,
+    }
+
+    /// Asks for the profiles the caller's configuration enables.
+    record agent-list-request {
+        /// Fully resolved declarative configuration encoded as TOML by the client. Providers
+        /// layer their own manifest-declared defaults beneath it and the runtime permissions
+        /// state above it.
+        @default effective_config_toml: string?,
+    }
+
+    /// The available agent profiles.
+    record agent-list {
+        agents: list<agent-info>,
+    }
+
+    /// Asks for the prompt and tool context of the session's active agent.
+    record agent-context-request {
+        /// Session using the active agent.
+        session_id: uuid,
+        /// Active agent profile id.
+        agent_id: string,
+        /// Tool definitions discovered from currently loaded tool provider plugins.
+        @default available_tools: list<tool.tool-definition>,
+        /// When `true`, `available_tools` is the exhaustive set of Bcode tools exposed to this
+        /// caller, so an empty list means zero Bcode tools (rather than every configured
+        /// agent tool).
+        @default available_tools_authoritative: bool,
+        /// Fully resolved declarative configuration encoded as TOML by the client.
+        effective_config_toml: string?,
+        /// Tools a connected client application offers in this session through a session
+        /// claim. The claim exposes them like default-enabled tools; it grants no permission.
+        @default claimed_tools: list<string>,
+        /// The claimed tools whose provider declared them mutating, a subset of
+        /// `claimed_tools`. Agents that must not change project state leave these hidden.
+        @default claimed_mutating_tools: list<string>,
+    }
+
+    /// The active agent's prompt and tool context.
+    record agent-context-response {
+        /// Optional system-prompt suffix contributed by the active agent.
+        @default system_prompt_suffix: string?,
+        /// Optional generic operating-mode label, such as `read_only` or `implementation`.
+        @default operating_mode: string?,
+        /// Optional exact list of tool names exposed to the model.
+        @default enabled_tools: list<string>?,
+    }
+
+    /// Source-ecosystem alias a tool provider declares it can satisfy.
+    record tool-compatibility-alias {
+        /// Source ecosystem that defined the alias, such as `claude` or `opencode`.
+        ecosystem: string,
+        /// Tool name used by that ecosystem.
+        name: string,
+    }
+
+    /// Tool-owner-produced agent policy operation and the resources it reaches.
+    @tag("kind")
+    variant tool-policy-operation {
+        /// Shell command policy over owner-produced structured analysis. Exactly one of
+        /// `analysis` or `analysis_error` is expected.
+        command {
+            /// Original command retained for diagnostics and schema compatibility checks.
+            command: string?,
+            /// Complete or explicitly incomplete analysis produced by the shell owner.
+            analysis: shell.shell-analysis?,
+            /// Fatal owner-side analysis failure.
+            analysis_error: shell.shell-analysis-error?,
+        },
+        /// Web policy for an owner-extracted URL.
+        web { url: string? },
+        /// Read policy for owner-extracted paths.
+        read { paths: list<string> },
+        /// Write/edit policy for owner-extracted paths.
+        write { paths: list<string>, category: string },
+        /// Literal, non-shell process execution. The executable has its own
+        /// `process.<name>` tool selector; argv never becomes shell text or grants
+        /// resource access.
+        process {
+            executable: string,
+            arguments: list<string>,
+            working_directory: string?,
+            read_paths: list<string>,
+            write_paths: list<string>,
+            network_urls: list<string>,
+        },
+        /// All resource operations must be authorized. Nested compounds are rejected by
+        /// policy.
+        compound { operations: list<tool-policy-operation> },
+        /// Read-only operation requiring no domain-specific evaluation.
+        read-only,
+        /// Mutating operation requiring explicit tool enablement/permission.
+        mutating,
+    }
+
+    /// The metadata of the standard agent policy authorization fact
+    /// (`bcode.agent-policy.tool`) a tool owner prepares for each invocation.
+    record tool-policy-authorization-metadata {
+        /// Whether the owner requires explicit permission absent a stronger policy decision.
+        requires_permission: bool,
+        /// Tool aliases used for policy selector matching.
+        aliases: list<string>,
+        /// Source-ecosystem aliases used for policy selector matching.
+        compatibility_aliases: list<tool-compatibility-alias>,
+        /// Owner-declared capabilities used for policy selector matching.
+        capabilities: list<string>,
+        /// Owner-declared permission category.
+        permission_category: string?,
+        /// Owner-extracted policy operation and resources.
+        operation: tool-policy-operation,
+    }
+
+    /// Exact normalized, non-secret policy/profile identity suitable for durable execution
+    /// pinning.
+    @strict
+    record agent-policy-profile-identity {
+        version: u32,
+        provider_id: string,
+        profile_id: string,
+        policy_digest_sha256: string,
+    }
+
+    /// Asks for one exact normalized policy/profile identity.
+    @strict
+    record resolve-agent-policy-profile-identity-request {
+        profile_id: string,
+        /// Fully resolved declarative configuration encoded as TOML by the client.
+        effective_config_toml: string?,
+    }
+
+    /// Asks whether a tool call may run under an agent profile.
+    record evaluate-tool-call-request {
+        /// Session executing the call.
+        session_id: uuid,
+        /// Active agent profile id.
+        agent_id: string,
+        /// Contributed profile the session runs under (`<provider_id>.<name>`), when its
+        /// active agent is one a connected application contributes; `agent_id` is then its
+        /// base agent. The profile grants nothing by itself.
+        client_profile: string?,
+        /// Tool name requested by the model.
+        tool_name: string,
+        /// Tool-owner-produced operation and resources.
+        operation: tool-policy-operation,
+        /// Tool aliases used for profile enablement lookup.
+        @default aliases: list<string>,
+        /// Whether the tool owner requires explicit permission absent a stronger decision.
+        @default requires_permission: bool,
+        /// Whether a connected client application offers this tool in the session through a
+        /// claim. The claim exposes the tool; it grants no permission.
+        @default claimed: bool,
+        /// Exact pinned policy/profile identity for unattended execution.
+        policy_profile: agent-policy-profile-identity?,
+        /// Host current working directory for path-boundary policy checks.
+        cwd: string?,
+        /// Fully resolved declarative configuration encoded as TOML by the client.
+        effective_config_toml: string?,
+    }
+
+    /// Kind of shell-policy subject that determined an aggregate decision.
+    enum shell-policy-subject-kind {
+        /// Independently executable command leaf.
+        command,
+        /// Syntax-derived filesystem redirection.
+        redirection,
+    }
+
+    /// Structured shell-policy diagnostic for permission prompts, traces and debugging.
+    record shell-policy-diagnostic {
+        /// Complete original shell source.
+        original_source: string,
+        /// Exact command subject source slice or redirection path that determined the result.
+        subject: string,
+        /// Source span of the determining subject when it came from shell syntax.
+        span: shell.shell-source-span?,
+        /// Analyzed shell dialect.
+        dialect: shell.shell-dialect,
+        /// Match candidate evaluated against policy.
+        match_candidate: string,
+        /// Winning policy rule or explicit missing-rule marker.
+        matched_rule: string,
+        /// Configured rule action, distinct from final authorization.
+        rule_action: agent-decision?,
+        /// `definite` or `possible`; possible restrictions conservatively retain their action.
+        match_certainty: string?,
+        /// Whether the subject is a command or redirection.
+        subject_kind: shell-policy-subject-kind,
+        /// Decision for the determining command or redirection.
+        subject_decision: agent-decision,
+        /// Aggregate shell-program decision.
+        aggregate_decision: agent-decision,
+        /// Safe literal and broadened patterns that may be persisted from a permission
+        /// prompt. Empty when the subject has no static executable identity.
+        @default remember_patterns: list<string>,
+        /// Human-readable aggregate explanation.
+        aggregate_reason: string,
+    }
+
+    /// What a remembered permission choice covers.
+    enum permission-remember-scope {
+        /// Exactly the URLs of the request.
+        exact-urls,
+        /// Every URL on the hosts of the request.
+        hosts,
+    }
+
+    /// One permission rule a remembered choice adds, in the policy owner's pattern syntax.
+    record permission-rule-proposal {
+        /// Permission category (`web`, `read`, ...).
+        category: string,
+        /// Rule pattern.
+        pattern: string,
+        /// Rule action (`allow`, `ask` or `deny`).
+        action: string,
+    }
+
+    /// A choice that approves a request and remembers it as permission rules of the
+    /// requesting agent.
+    record permission-remember-option {
+        /// What the choice covers.
+        scope: permission-remember-scope,
+        /// The rules it adds.
+        rules: list<permission-rule-proposal>,
+    }
+
+    /// The policy decision for one tool call.
+    record evaluate-tool-call-response {
+        /// Policy decision.
+        decision: agent-decision,
+        /// Optional user/model-facing reason.
+        reason: string?,
+        /// Structured shell diagnostic when shell policy determined the result.
+        shell: shell-policy-diagnostic?,
+        /// A denial that holds only because the policy cannot tell exactly what the command
+        /// does. Interactive callers ask the person instead (and permission bypass allows
+        /// it), unless the agent declares itself read-only.
+        @default uncertain: bool,
+        /// Resources an asked operation reaches (the URLs it fetches), for the approval to
+        /// show.
+        @default resources: list<string>,
+        /// Choices that approve an asked operation and remember it as rules of this policy.
+        @default remember_options: list<permission-remember-option>,
+    }
+
+    /// Asks for a read-only declarative command-policy preview; never executes or grants
+    /// permission.
+    record preview-command-request {
+        /// Agent profile to inspect.
+        agent_id: string,
+        /// Shell source, used only for analysis and never echoed in the response.
+        command: string,
+        /// Explicit working directory for path-policy interpretation.
+        cwd: string,
+        /// Resolved declarative configuration. Invalid configuration must not fall back.
+        effective_config_toml: string,
+    }
+
+    /// A parsed word represented without its potentially sensitive value.
+    record preview-command-word {
+        /// Source range in the original command.
+        span: shell.shell-source-span,
+        /// Whether the complete value requires runtime expansion.
+        dynamic: bool,
+        /// Parser-proven argv cardinality: `one` or `many`; absent for static words.
+        cardinality: string?,
+    }
+
+    /// Secret-safe parsed command leaf, without argument or assignment values.
+    record preview-command-subject {
+        /// Source range in the original command.
+        span: shell.shell-source-span,
+        /// Word source ranges and whether expansion is required.
+        words: list<preview-command-word>,
+        /// Assignment source ranges; names and values are deliberately omitted.
+        assignments: list<shell.shell-source-span>,
+    }
+
+    /// One configured rule matched by the canonical policy evaluator. Rules are represented
+    /// by indices rather than potentially secret text.
+    record preview-command-match {
+        /// Zero-based parsed command index.
+        subject_index: u32,
+        /// Zero is the implicit legacy base; explicit layers start at one.
+        layer_index: u32,
+        /// Zero-based rule index within its sorted rule map.
+        rule_index: u32,
+        /// `command` or `command_patterns`.
+        rule_kind: string,
+        /// Whether this rule determined the leaf decision.
+        winning: bool,
+        /// Configured action, not a runtime grant.
+        decision: agent-decision,
+        /// Whether the rule is broad rather than an exact literal rule.
+        broad: bool,
+        /// Regex flags used by slash-delimited word regex tokens.
+        regex_flags: list<string>,
+        /// Whether runtime expansion prevents proving that this rule applies for every value.
+        /// For allows, a possible match is diagnostic-only and grants no permission.
+        uncertain: bool,
+    }
+
+    /// A declarative command-policy preview. An allow is not a full authorization.
+    record preview-command-response {
+        /// Profile inspected.
+        agent_id: string,
+        /// Always `declarative_command_policy`.
+        scope: string,
+        /// Always false: resource, tool, skill and runtime approvals are not granted.
+        full_authorization: bool,
+        /// Aggregate policy result through the enforcement evaluator.
+        decision: agent-decision,
+        /// Whether the evaluator selected a configured rule.
+        matched_rule: bool,
+        /// Secret-safe rule locators emitted by the canonical enforcement evaluator.
+        matches: list<preview-command-match>,
+        /// Parsed leaves, represented only by source geometry.
+        subjects: list<preview-command-subject>,
+        /// False for unsupported or malformed shell syntax; the result fails closed.
+        analysis_valid: bool,
+    }
+
+    /// Asks which tools an agent will likely ask a person about under the current policy.
+    record preview-tool-approvals-request {
+        /// Agent profile to preview; the provider's default agent when absent.
+        @default agent_id: string?,
+        /// Exact tools the agent's turns are limited to; every tool the agent enables when
+        /// absent.
+        @default tool_allowlist: list<string>?,
+        /// Resolved declarative configuration; the provider's own configuration when absent.
+        @default effective_config_toml: string?,
+    }
+
+    /// How likely a tool is to ask a person, from its rules alone (no particular call).
+    enum tool-approval-likelihood {
+        /// Calls the rules do not single out ask: the tool's fallback is `ask`.
+        asks,
+        /// Some calls ask: a rule for particular commands, paths or URLs says `ask`.
+        may-ask,
+    }
+
+    /// One tool that will likely ask.
+    record tool-approval-preview {
+        /// Exact model-callable tool name.
+        tool: string,
+        /// How likely it asks.
+        likelihood: tool-approval-likelihood,
+        /// Why, in a short phrase.
+        reason: string,
+    }
+
+    /// The tools that will likely ask. Best effort: a tool without rules that changes
+    /// something asks too when the call is mutating, which no preview can tell; such tools
+    /// are not listed.
+    record preview-tool-approvals-response {
+        /// The agent previewed.
+        agent_id: string,
+        /// The tools that will likely ask, in tool-name order.
+        tools: list<tool-approval-preview>,
+    }
+
+    /// Agent policy provider status.
+    record policy-status-response {
+        /// Human-readable source label.
+        source: string,
+        /// True when the provider is using built-in fallback policy.
+        using_default: bool,
+        /// Enabled tools for the implementation/build agent after policy composition.
+        @default build_enabled_tools: list<string>,
+        /// Enabled tools for the planning/read-only agent after policy composition.
+        @default plan_enabled_tools: list<string>,
+        /// Non-fatal degradation diagnostics surfaced by the policy provider.
+        @default diagnostics: list<string>,
+    }
+
+    /// The profiles the caller's configuration enables.
+    command list-agents(request: agent-list-request) -> agent-list;
+
+    /// Prompt and tool context for the active agent profile.
+    command agent-context(request: agent-context-request) -> agent-context-response;
+
+    /// Evaluate a tool call against an agent profile.
+    command evaluate-tool-call(request: evaluate-tool-call-request) -> evaluate-tool-call-response;
+
+    /// Read-only declarative command-policy preview.
+    command preview-command(request: preview-command-request) -> preview-command-response;
+
+    /// Read-only, best-effort preview of the tools an agent will likely ask about.
+    command preview-tool-approvals(request: preview-tool-approvals-request)
+        -> preview-tool-approvals-response;
+
+    /// The active policy configuration's source and status.
+    command policy-status() -> policy-status-response;
+
+    /// Resolve one exact normalized policy/profile identity.
+    command resolve-policy-profile-identity(request: resolve-agent-policy-profile-identity-request)
+        -> agent-policy-profile-identity;
+}

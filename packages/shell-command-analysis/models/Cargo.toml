@@ -13,9 +13,31 @@ version     = { workspace = true }
 [dependencies]
 serde = { workspace = true, features = ["derive", "std"] }
 
+# The generated wire types; a browser (wasm32) build generates the data types alone.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bmux_ipc        = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bmux_plugin_ident = { workspace = true }
+
+[build-dependencies]
+bcode_bpdl_build = { workspace = true }
+
 [dev-dependencies]
 serde_json = { workspace = true }
 
 [features]
 default          = []
 fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc` and `bmux_plugin_sdk`
+# (`bmux_plugin_ident` on wasm32); machete cannot trace build scripts or OUT_DIR.
+# `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
+ignored = [
+    "bcode_bpdl_build",
+    "bmux_ipc",
+    "bmux_plugin_ident",
+    "bmux_plugin_sdk",
+]

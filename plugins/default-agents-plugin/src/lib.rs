@@ -9,11 +9,10 @@ use bcode_agent_policy::{
     AgentConfig, AgentPermissionConfig, BUILD_AGENT, PLAN_AGENT, active_tools_for, agent_config,
     default_config as policy_default_config,
 };
+use bcode_agent_profile::contract::{self, client};
 use bcode_agent_profile::{
-    AGENT_PROFILE_INTERFACE_ID, AgentContextRequest, AgentContextResponse, AgentDecision,
-    AgentInfo, AgentList, AgentListRequest, EvaluateToolCallRequest, EvaluateToolCallResponse,
-    OP_AGENT_CONTEXT, OP_EVALUATE_TOOL_CALL, OP_LIST_AGENTS, OP_POLICY_STATUS,
-    OP_RESOLVE_POLICY_PROFILE_IDENTITY, PolicyStatusResponse,
+    AgentContextRequest, AgentContextResponse, AgentDecision, AgentInfo, AgentList,
+    AgentListRequest, EvaluateToolCallRequest, EvaluateToolCallResponse, PolicyStatusResponse,
     ResolveAgentPolicyProfileIdentityRequest,
 };
 use bcode_plugin_sdk::prelude::*;
@@ -146,27 +145,73 @@ pub struct DefaultAgentsPlugin;
 
 impl RustPlugin for DefaultAgentsPlugin {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != AGENT_PROFILE_INTERFACE_ID {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported agent profile service interface",
-            );
+        dispatch(&context.request)
+    }
+}
+
+/// Answer one `agent-profile/v1` call.
+fn dispatch(request: &ServiceRequest) -> ServiceResponse {
+    if request.interface_id != contract::INTERFACE_ID_STR {
+        return ServiceResponse::error(
+            "unsupported_interface",
+            "unsupported agent profile service interface",
+        );
+    }
+    let operation = request.operation.as_str();
+    match operation {
+        _ if operation == contract::OP_LIST_AGENTS.as_str() => {
+            answer::<client::ListAgentsEndpoint>(request, |call| Ok(list_agents(&call.request)))
         }
-        match context.request.operation.as_str() {
-            OP_LIST_AGENTS => list_agents(&context.request),
-            OP_AGENT_CONTEXT => agent_context(&context.request),
-            OP_EVALUATE_TOOL_CALL => evaluate_tool(&context.request),
-            OP_POLICY_STATUS => json_response(&policy_status()),
-            bcode_agent_profile::OP_PREVIEW_COMMAND => preview_command(&context.request),
-            bcode_agent_profile::OP_PREVIEW_TOOL_APPROVALS => {
-                preview_tool_approvals(&context.request)
-            }
-            OP_RESOLVE_POLICY_PROFILE_IDENTITY => resolve_policy_profile_identity(&context.request),
-            _ => ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported agent profile operation",
-            ),
+        _ if operation == contract::OP_AGENT_CONTEXT.as_str() => {
+            answer::<client::AgentContextEndpoint>(request, |call| Ok(agent_context(&call.request)))
         }
+        _ if operation == contract::OP_EVALUATE_TOOL_CALL.as_str() => {
+            answer::<client::EvaluateToolCallEndpoint>(request, |call| {
+                Ok(evaluate_tool(&call.request.into()).into())
+            })
+        }
+        _ if operation == contract::OP_POLICY_STATUS.as_str() => {
+            answer::<client::PolicyStatusEndpoint>(request, |()| Ok(policy_status()))
+        }
+        _ if operation == contract::OP_PREVIEW_COMMAND.as_str() => {
+            answer::<client::PreviewCommandEndpoint>(request, |call| {
+                preview_command_request(&call.request)
+                    .map_err(|message| ServiceResponse::error("invalid_preview", message))
+            })
+        }
+        _ if operation == contract::OP_PREVIEW_TOOL_APPROVALS.as_str() => {
+            answer::<client::PreviewToolApprovalsEndpoint>(request, |call| {
+                preview_tool_approvals(&call.request)
+                    .map_err(|message| ServiceResponse::error("invalid_preview", message))
+            })
+        }
+        _ if operation == contract::OP_RESOLVE_POLICY_PROFILE_IDENTITY.as_str() => {
+            answer::<client::ResolvePolicyProfileIdentityEndpoint>(request, |call| {
+                resolve_policy_profile_identity(&call.request)
+                    .map_err(|error| ServiceResponse::error("encode_failed", error))
+            })
+        }
+        _ => ServiceResponse::error(
+            "unsupported_operation",
+            "unsupported agent profile operation",
+        ),
+    }
+}
+
+/// Answer one operation with the generated client's checked frames: decode `request` as `E`'s
+/// request frame and encode what `respond` answers, or the error response either returns.
+fn answer<E>(
+    request: &ServiceRequest,
+    respond: impl FnOnce(E::Request) -> Result<E::Response, ServiceResponse>,
+) -> ServiceResponse
+where
+    E: bcode_agent_profile::TypedServiceEndpoint,
+    E::Request: serde::de::DeserializeOwned,
+    E::Response: serde::Serialize,
+{
+    match bcode_plugin_sdk::decode_endpoint_request::<E>(request).and_then(respond) {
+        Ok(response) => bcode_plugin_sdk::endpoint_response::<E>(&response),
+        Err(error) => error,
     }
 }
 
@@ -225,25 +270,14 @@ fn agent_list_with_config(effective_config_toml: Option<&str>) -> AgentList {
     }
 }
 
-fn list_agents(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<AgentListRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    json_response(&agent_list_with_config(
-        request.effective_config_toml.as_deref().map(String::as_str),
-    ))
+fn list_agents(request: &AgentListRequest) -> AgentList {
+    agent_list_with_config(request.effective_config_toml.as_deref())
 }
 
-fn agent_context(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<AgentContextRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    let (config, tools_config) = policy_and_tools_from_effective_toml(
-        request.effective_config_toml.as_deref().map(String::as_str),
-    )
-    .unwrap_or_else(|| (load_config().0, load_tools_config()));
+fn agent_context(request: &AgentContextRequest) -> AgentContextResponse {
+    let (config, tools_config) =
+        policy_and_tools_from_effective_toml(request.effective_config_toml.as_deref())
+            .unwrap_or_else(|| (load_config().0, load_tools_config()));
     let mut agent = agent_config(&config, &request.agent_id);
     apply_tool_selection(&mut agent, &tools_config, &request.available_tools);
     let claimed = request
@@ -286,11 +320,11 @@ fn agent_context(request: &ServiceRequest) -> ServiceResponse {
         }
         .to_string(),
     );
-    json_response(&AgentContextResponse {
+    AgentContextResponse {
         system_prompt_suffix,
         operating_mode,
         enabled_tools,
-    })
+    }
 }
 
 fn enabled_tools_from_available_metadata(
@@ -461,19 +495,13 @@ enum ToolRuleCategory {
     Web,
 }
 
-fn preview_tool_approvals(request: &ServiceRequest) -> ServiceResponse {
-    let Ok(request) = request.payload_json::<bcode_agent_profile::PreviewToolApprovalsRequest>()
-    else {
-        return ServiceResponse::error("invalid_request", "invalid tool approval preview request");
-    };
-    let (config, tools_config) = policy_and_tools_from_effective_toml(
-        request.effective_config_toml.as_deref().map(String::as_str),
-    )
-    .unwrap_or_else(|| (load_config().0, load_tools_config()));
-    match tool_approval_preview(&config, &tools_config, &request) {
-        Ok(response) => json_response(&response),
-        Err(message) => ServiceResponse::error("invalid_preview", message),
-    }
+fn preview_tool_approvals(
+    request: &bcode_agent_profile::PreviewToolApprovalsRequest,
+) -> Result<bcode_agent_profile::PreviewToolApprovalsResponse, String> {
+    let (config, tools_config) =
+        policy_and_tools_from_effective_toml(request.effective_config_toml.as_deref())
+            .unwrap_or_else(|| (load_config().0, load_tools_config()));
+    tool_approval_preview(&config, &tools_config, request)
 }
 
 /// The tools `request`'s agent will likely ask about, from its rules: what an approval prompt
@@ -579,16 +607,6 @@ fn tool_approval_likelihood(
         .then(|| (MayAsk, "asks before paths outside the workspace".to_owned()))
 }
 
-fn preview_command(request: &ServiceRequest) -> ServiceResponse {
-    let Ok(request) = request.payload_json::<bcode_agent_profile::PreviewCommandRequest>() else {
-        return ServiceResponse::error("invalid_request", "invalid command preview request");
-    };
-    match preview_command_request(&request) {
-        Ok(response) => json_response(&response),
-        Err(message) => ServiceResponse::error("invalid_preview", message),
-    }
-}
-
 fn preview_command_request(
     request: &bcode_agent_profile::PreviewCommandRequest,
 ) -> Result<bcode_agent_profile::PreviewCommandResponse, &'static str> {
@@ -620,11 +638,11 @@ fn preview_command_request(
             .commands
             .iter()
             .map(|subject| PreviewCommandSubject {
-                span: subject.span,
+                span: subject.span.into(),
                 words: std::iter::once(&subject.executable)
                     .chain(&subject.arguments)
                     .map(|word| PreviewCommandWord {
-                        span: word.span(),
+                        span: word.span().into(),
                         dynamic: matches!(word, ShellWord::Dynamic { .. }),
                         cardinality: match word {
                             ShellWord::Static { .. } => None,
@@ -638,7 +656,7 @@ fn preview_command_request(
                 assignments: subject
                     .assignments
                     .iter()
-                    .map(|assignment| assignment.span)
+                    .map(|assignment| assignment.span.into())
                     .collect(),
             })
             .collect()
@@ -680,22 +698,15 @@ fn preview_command_request(
     })
 }
 
-fn evaluate_tool(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<EvaluateToolCallRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    match evaluate_tool_request(&request) {
-        Ok(evaluation) => json_response(&evaluation),
-        Err(error) => json_response(&EvaluateToolCallResponse {
-            decision: AgentDecision::Ask,
-            reason: Some(error),
-            shell: None,
-            uncertain: false,
-            resources: Vec::new(),
-            remember_options: Vec::new(),
-        }),
-    }
+fn evaluate_tool(request: &EvaluateToolCallRequest) -> EvaluateToolCallResponse {
+    evaluate_tool_request(request).unwrap_or_else(|error| EvaluateToolCallResponse {
+        decision: AgentDecision::Ask,
+        reason: Some(error),
+        shell: None,
+        uncertain: false,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
+    })
 }
 
 fn policy_profile_identity(
@@ -721,20 +732,13 @@ fn policy_profile_identity(
     )
 }
 
-fn resolve_policy_profile_identity(request: &ServiceRequest) -> ServiceResponse {
-    let request: ResolveAgentPolicyProfileIdentityRequest = match request.payload_json() {
-        Ok(request) => request,
-        Err(error) => {
-            return ServiceResponse::error("invalid_request", error.to_string());
-        }
-    };
-    match policy_profile_identity(
+fn resolve_policy_profile_identity(
+    request: &ResolveAgentPolicyProfileIdentityRequest,
+) -> Result<bcode_agent_profile::AgentPolicyProfileIdentity, String> {
+    policy_profile_identity(
         &request.profile_id,
-        request.effective_config_toml.as_deref().map(String::as_str),
-    ) {
-        Ok(identity) => json_response(&identity),
-        Err(error) => ServiceResponse::error("encode_failed", error),
-    }
+        request.effective_config_toml.as_deref(),
+    )
 }
 
 fn policy_status() -> PolicyStatusResponse {
@@ -897,15 +901,6 @@ fn agent_only_config_value(value: &Value) -> Value {
     Value::Table(root)
 }
 
-fn json_response<T: serde::Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("serialization_failed", error.to_string()))
-}
-
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
-}
-
 bcode_plugin_sdk::define_plugin!(
     DefaultAgentsPlugin,
     metadata = bcode_plugin_sdk::definition::PluginMetadata {
@@ -920,7 +915,12 @@ bcode_plugin_sdk::define_plugin!(
         }],
         manifest_toml: Some(MANIFEST.into()),
     },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default(),
+    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            contract::INTERFACE_ID,
+            contract::SERVICE_CONTRACT,
+            bcode_agent_profile::bpdl::SERVICE_PACKAGES,
+        )),
 );
 
 #[cfg(test)]
@@ -1500,7 +1500,7 @@ command = { "python3 *" = "allow" }
             let request = AgentContextRequest {
                 claimed_tools: Vec::new(),
                 claimed_mutating_tools: Vec::new(),
-                session_id: SessionId::new(),
+                session_id: SessionId::new().into(),
                 agent_id: agent.to_owned(),
                 available_tools: names
                     .iter()
@@ -1511,15 +1511,9 @@ command = { "python3 *" = "allow" }
                     })
                     .collect(),
                 available_tools_authoritative: false,
-                effective_config_toml: Some(Box::new(config.to_owned())),
+                effective_config_toml: Some(config.to_owned()),
             };
-            let response = agent_context(&ServiceRequest {
-                interface_id: AGENT_PROFILE_INTERFACE_ID.to_owned(),
-                operation: OP_AGENT_CONTEXT.to_owned(),
-                payload: serde_json::to_vec(&request).unwrap(),
-            });
-            let decoded: AgentContextResponse = serde_json::from_slice(&response.payload).unwrap();
-            decoded.enabled_tools.unwrap()
+            agent_context(&request).enabled_tools.unwrap()
         };
         let available = [
             "filesystem.multi_edit",
@@ -1565,7 +1559,7 @@ command = { "python3 *" = "allow" }
             let request = AgentContextRequest {
                 claimed_tools: Vec::new(),
                 claimed_mutating_tools: Vec::new(),
-                session_id: SessionId::new(),
+                session_id: SessionId::new().into(),
                 agent_id: agent.to_owned(),
                 available_tools: names
                     .iter()
@@ -1576,14 +1570,9 @@ command = { "python3 *" = "allow" }
                     })
                     .collect(),
                 available_tools_authoritative: authoritative,
-                effective_config_toml: Some(Box::default()),
+                effective_config_toml: Some(String::new()),
             };
-            let response = agent_context(&ServiceRequest {
-                interface_id: AGENT_PROFILE_INTERFACE_ID.to_owned(),
-                operation: OP_AGENT_CONTEXT.to_owned(),
-                payload: serde_json::to_vec(&request).unwrap(),
-            });
-            serde_json::from_slice(&response.payload).unwrap()
+            agent_context(&request)
         };
 
         // Authoritative empty list omits ocr.extract and harness.delegate guidance.
@@ -1619,7 +1608,7 @@ command = { "python3 *" = "allow" }
             let request = AgentContextRequest {
                 claimed_tools: Vec::new(),
                 claimed_mutating_tools: Vec::new(),
-                session_id: SessionId::new(),
+                session_id: SessionId::new().into(),
                 agent_id: agent.to_owned(),
                 available_tools: names
                     .iter()
@@ -1630,14 +1619,9 @@ command = { "python3 *" = "allow" }
                     })
                     .collect(),
                 available_tools_authoritative: false,
-                effective_config_toml: Some(Box::default()),
+                effective_config_toml: Some(String::new()),
             };
-            let response = agent_context(&ServiceRequest {
-                interface_id: AGENT_PROFILE_INTERFACE_ID.to_owned(),
-                operation: OP_AGENT_CONTEXT.to_owned(),
-                payload: serde_json::to_vec(&request).unwrap(),
-            });
-            serde_json::from_slice::<AgentContextResponse>(&response.payload).unwrap()
+            agent_context(&request)
         };
         let delegation = [
             "harness.delegate",
@@ -1777,12 +1761,16 @@ tools = { "filesystem.read" = true }
         assert!(tools.contains(&"filesystem.grep".to_string()));
     }
 
-    fn approval_preview_response(request: &impl serde::Serialize) -> ServiceResponse {
-        preview_tool_approvals(&ServiceRequest {
-            interface_id: AGENT_PROFILE_INTERFACE_ID.to_owned(),
-            operation: bcode_agent_profile::OP_PREVIEW_TOOL_APPROVALS.to_owned(),
-            payload: serde_json::to_vec(request).unwrap(),
-        })
+    /// Ask the plugin for a tool approval preview through the contract's checked frames.
+    fn approval_preview_response(
+        request: bcode_agent_profile::PreviewToolApprovalsRequest,
+    ) -> ServiceResponse {
+        dispatch(
+            &bcode_plugin_sdk::endpoint_request::<client::PreviewToolApprovalsEndpoint>(
+                &client::PreviewToolApprovalsRequest { request },
+            )
+            .unwrap(),
+        )
     }
 
     #[test]
@@ -1796,11 +1784,13 @@ tools = { "filesystem.read" = true }
                 agent_id: agent.map(str::to_owned),
                 tool_allowlist: allowlist
                     .map(|tools| tools.iter().map(|tool| (*tool).to_owned()).collect()),
-                effective_config_toml: Some(Box::new(config.to_owned())),
+                effective_config_toml: Some(config.to_owned()),
             };
-            let response = approval_preview_response(&request);
-            let response: bcode_agent_profile::PreviewToolApprovalsResponse =
-                serde_json::from_slice(&response.payload).expect("preview");
+            let response = approval_preview_response(request);
+            let response = bcode_plugin_sdk::decode_endpoint_response::<
+                client::PreviewToolApprovalsEndpoint,
+            >(&response)
+            .expect("preview");
             response
                 .tools
                 .into_iter()
@@ -1871,9 +1861,10 @@ tools = { "filesystem.read" = true }
 
         // An unknown agent is refused rather than guessed.
         let response =
-            approval_preview_response(&bcode_agent_profile::PreviewToolApprovalsRequest {
+            approval_preview_response(bcode_agent_profile::PreviewToolApprovalsRequest {
                 agent_id: Some("nobody".to_owned()),
-                ..Default::default()
+                tool_allowlist: None,
+                effective_config_toml: None,
             });
         assert!(response.error.is_some());
     }

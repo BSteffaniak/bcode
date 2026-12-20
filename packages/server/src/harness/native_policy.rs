@@ -300,15 +300,15 @@ async fn agent_decision(
             .ok()
             .map(Box::new),
     };
-    let response = state
-        .plugins
-        .invoke_service_by_interface_json::<_, bcode_agent_profile::EvaluateToolCallResponse>(
-            crate::AGENT_PROFILE_INTERFACE_ID,
-            bcode_agent_profile::OP_EVALUATE_TOOL_CALL,
-            &request,
-        )
-        .await
-        .ok()?;
+    let response = crate::call_agent_profile::<
+        bcode_agent_profile::contract::client::EvaluateToolCallEndpoint,
+    >(
+        state,
+        bcode_agent_profile::wire::evaluate_tool_call_request(request),
+    )
+    .await
+    .map(bcode_agent_profile::EvaluateToolCallResponse::from)
+    .ok()?;
     // A denial that holds only because the policy cannot tell exactly what the command does is
     // the person's call, so permission bypass allows it.
     let read_only = response.uncertain

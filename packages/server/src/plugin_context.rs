@@ -317,6 +317,21 @@ struct BoundContext {
     scope: bcode_plugin::PluginInvocationScope,
 }
 
+/// Ask the agent policy whether a read-only bridge evaluation may run.
+async fn evaluate_read_only(
+    state: &ServerState,
+    evaluation: bcode_agent_profile::EvaluateToolCallRequest,
+) -> Result<
+    bcode_agent_profile::contract::EvaluateToolCallResponse,
+    bcode_plugin::PluginServiceCallError,
+> {
+    super::call_agent_profile::<bcode_agent_profile::contract::client::EvaluateToolCallEndpoint>(
+        state,
+        bcode_agent_profile::wire::evaluate_tool_call_request(evaluation),
+    )
+    .await
+}
+
 async fn validated_agent(
     state: &ServerState,
     config: &bcode_config::BcodeConfig,
@@ -326,23 +341,21 @@ async fn validated_agent(
         .plugins
         .registry()
         .service_registry()
-        .unique_provider(super::AGENT_PROFILE_INTERFACE_ID)
+        .unique_provider(bcode_agent_profile::contract::INTERFACE_ID_STR)
         .is_err()
     {
         return Err(rejected_stage("agent_provider_or_identity"));
     }
     let request = super::AgentListRequest {
-        effective_config_toml: Some(Box::new(
+        effective_config_toml: Some(
             bcode_config::encode_effective_config(config)
                 .map_err(|_| rejected_stage("agent_catalog_or_config"))?,
-        )),
+        ),
     };
-    let profiles = state
-        .plugins
-        .invoke_service_by_interface_json::<_, super::AgentList>(
-            super::AGENT_PROFILE_INTERFACE_ID,
-            super::OP_LIST_AGENTS,
-            &request,
+    let profiles =
+        super::call_agent_profile::<bcode_agent_profile::contract::client::ListAgentsEndpoint>(
+            state,
+            bcode_agent_profile::contract::client::ListAgentsRequest { request },
         )
         .await
         .map_err(|_| rejected_stage("agent_catalog_or_config"))?
@@ -1012,14 +1025,7 @@ async fn authorize_resource_path(
             Err(_) => return denied(),
         },
     };
-    let decision = state
-        .plugins
-        .invoke_service_by_interface_json::<_, bcode_agent_profile::EvaluateToolCallResponse>(
-            super::AGENT_PROFILE_INTERFACE_ID,
-            super::OP_EVALUATE_TOOL_CALL,
-            &evaluation,
-        )
-        .await;
+    let decision = evaluate_read_only(state, evaluation.clone()).await;
     if !decision.is_ok_and(|decision| decision.decision == super::AgentDecision::Allow) {
         return denied();
     }
@@ -1141,14 +1147,7 @@ async fn authorize_workspace(
             Err(_) => return denied(),
         },
     };
-    let decision = state
-        .plugins
-        .invoke_service_by_interface_json::<_, bcode_agent_profile::EvaluateToolCallResponse>(
-            super::AGENT_PROFILE_INTERFACE_ID,
-            super::OP_EVALUATE_TOOL_CALL,
-            &evaluation,
-        )
-        .await;
+    let decision = evaluate_read_only(state, evaluation.clone()).await;
     if !decision.is_ok_and(|decision| decision.decision == super::AgentDecision::Allow) {
         return denied();
     }

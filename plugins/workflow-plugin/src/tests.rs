@@ -79,7 +79,7 @@ impl bcode_workflow::PluginServices for LinkedPlugins {
             bcode_workflow::models::contract::template::INTERFACE_ID_STR => {
                 vec![TEMPLATE_PLUGIN.to_owned()]
             }
-            bcode_agent_profile::AGENT_PROFILE_INTERFACE_ID => vec![POLICY_PLUGIN.to_owned()],
+            bcode_agent_profile::contract::INTERFACE_ID_STR => vec![POLICY_PLUGIN.to_owned()],
             _ => Vec::new(),
         };
         plugins
@@ -110,9 +110,9 @@ impl bcode_workflow::PluginServices for LinkedPlugins {
         if call.plugin_id == POLICY_PLUGIN {
             assert_eq!(
                 call.operation,
-                bcode_agent_profile::OP_PREVIEW_TOOL_APPROVALS
+                bcode_agent_profile::contract::OP_PREVIEW_TOOL_APPROVALS.as_str()
             );
-            let request: bcode_agent_profile::PreviewToolApprovalsRequest =
+            let bcode_agent_profile::contract::client::PreviewToolApprovalsRequest { request } =
                 serde_json::from_value(call.payload).expect("preview request");
             // A policy whose agents ask before shell commands and file writes.
             let tools = ["filesystem.write", "shell.run"]

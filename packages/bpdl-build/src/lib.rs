@@ -52,6 +52,11 @@ pub const IMPORTABLE: &[(&str, &str, &str)] = &[
         "::bcode_session_models::bpdl",
     ),
     (
+        "bcode.shell_command_analysis",
+        "packages/shell-command-analysis/models/bpdl/shell-command-analysis.bpdl",
+        "::bcode_shell_command_analysis_models::bpdl",
+    ),
+    (
         "bcode.tool",
         "packages/tool/bpdl/tool.bpdl",
         "::bcode_tool::bpdl",

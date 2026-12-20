@@ -1,0 +1,304 @@
+/// Parser-independent shell command analysis: the policy-relevant facts a shell
+/// owner extracts from one program. Tool owners carry them in the agent policy
+/// authorization fact and the agent-profile contract imports them from here.
+plugin bcode.shell_command_analysis version 1;
+
+/// Shell analysis types. They describe only policy-relevant shell behavior,
+/// never a parser's syntax tree. Nothing stores them, and decoding stays
+/// lenient so a newer analyzer can add fields.
+interface shell-analysis {
+    /// Shell language selected for analysis.
+    enum shell-dialect {
+        /// POSIX shell syntax compatible with Bcode's Unix `sh` execution path.
+        posix,
+    }
+
+    /// Half-open UTF-8 byte range in the original shell source.
+    record shell-source-span {
+        /// Inclusive start byte offset.
+        start: u32,
+        /// Exclusive end byte offset.
+        end: u32,
+    }
+
+    /// Stable identifier for one extracted executable command.
+    newtype shell-command-id = u32;
+
+    /// Source or destination file descriptor in a redirection.
+    newtype shell-file-descriptor = u16;
+
+    /// Parent syntax relationship for an extracted command.
+    enum shell-command-relation {
+        /// Top-level command.
+        root,
+        /// Child of a grouped command or control-flow construct.
+        nested,
+        /// Command contained in a command substitution.
+        command-substitution,
+        /// Command contained in a process substitution.
+        process-substitution,
+        /// Command in a recursively analyzed literal nested shell script.
+        nested-shell,
+    }
+
+    /// Conservative argument-language facts; never resolved by executing shell code.
+    @tag("kind")
+    variant shell-argument-shape {
+        /// Exactly one value, retaining proven literal boundaries around unknown contents.
+        one {
+            /// Literal prefix of every possible value.
+            prefix: string,
+            /// Literal suffix of every possible value.
+            suffix: string,
+        },
+        /// Zero or more arbitrary values (splitting, globbing, positional arrays, or unknown
+        /// syntax).
+        many,
+    }
+
+    /// Expansion that prevents a shell word from being fully static.
+    enum shell-expansion-kind {
+        /// Parameter expansion such as `$name`.
+        parameter,
+        /// Command substitution such as `$(command)`.
+        command,
+        /// Arithmetic expansion.
+        arithmetic,
+        /// Tilde expansion dependent on runtime environment.
+        tilde,
+        /// Process substitution.
+        process,
+        /// Glob or pattern expansion.
+        pattern,
+        /// Expansion syntax whose executable work cannot yet be analyzed safely.
+        unsupported,
+    }
+
+    /// A policy-relevant shell word.
+    @tag("kind")
+    variant shell-word {
+        /// A statically known word value.
+        static {
+            /// Expanded literal value suitable for identity analysis.
+            value: string,
+            /// Source range for the original word.
+            span: shell-source-span,
+        },
+        /// A word whose complete value is not statically known.
+        dynamic {
+            /// Parser-owned possible expanded argv shape.
+            shape: shell-argument-shape,
+            /// Expansion kinds that make the value dynamic.
+            expansions: list<shell-expansion-kind>,
+            /// Source range for the original word.
+            span: shell-source-span,
+        },
+    }
+
+    /// Assignment prefix associated with a command.
+    record shell-assignment {
+        /// Assignment variable name.
+        name: string,
+        /// Assignment value, which may be dynamic.
+        value: shell-word,
+        /// Source range for the complete assignment.
+        span: shell-source-span,
+    }
+
+    /// Position of a command within its pipeline.
+    record shell-pipeline-position {
+        /// Zero-based command index in the pipeline.
+        index: u16,
+        /// Number of commands in the pipeline.
+        count: u16,
+        /// Whether pipeline output is negated with `!`.
+        negated: bool,
+    }
+
+    /// Control-flow and nesting context for an executable command.
+    record shell-command-context {
+        /// Pipeline membership, when present.
+        pipeline: shell-pipeline-position?,
+        /// Whether execution occurs in a conditional position or branch.
+        conditional: bool,
+        /// Whether execution is asynchronous via `&`.
+        background: bool,
+        /// Number of enclosing loops.
+        loop_depth: u16,
+        /// Number of enclosing command/process substitutions.
+        substitution_depth: u16,
+    }
+
+    /// Origin of a command policy match candidate.
+    enum shell-command-match-candidate-kind {
+        /// Exact original command source slice.
+        original,
+        /// Conservatively canonicalized syntax.
+        canonical,
+        /// Command-domain alias (reserved for explicit, compatibility-defined adapters).
+        domain-alias,
+    }
+
+    /// Candidate shell subject evaluated against wildcard command rules.
+    record shell-command-match-candidate {
+        /// Candidate subject text.
+        subject: string,
+        /// Candidate origin.
+        kind: shell-command-match-candidate-kind,
+        /// Human-readable transformation label for diagnostics.
+        transformation: string?,
+    }
+
+    /// One independently executable shell command.
+    record shell-command {
+        /// Stable identifier within this analysis result.
+        id: shell-command-id,
+        /// Parent command when this command is nested inside another command's word or script.
+        parent_id: shell-command-id?,
+        /// Relationship to the parent syntax node.
+        relation: shell-command-relation,
+        /// Exact source range for this command subject.
+        span: shell-source-span,
+        /// Exact source slice for diagnostics.
+        source: string,
+        /// Executable word.
+        executable: shell-word,
+        /// Argument words, excluding assignment prefixes and redirections.
+        @default arguments: list<shell-word>,
+        /// Environment/variable assignments preceding the executable.
+        @default assignments: list<shell-assignment>,
+        /// Execution context.
+        context: shell-command-context,
+        /// Ordered policy match candidates, always retaining the original candidate.
+        match_candidates: list<shell-command-match-candidate>,
+    }
+
+    /// Shell redirection kind relevant to filesystem policy.
+    enum shell-redirection-kind {
+        /// Read from a file.
+        input,
+        /// Open/truncate a file for output.
+        output-truncate,
+        /// Open a file for appended output.
+        output-append,
+        /// Read and write a file.
+        input-output,
+        /// Duplicate an existing file descriptor.
+        duplicate,
+        /// Close a file descriptor.
+        close,
+        /// Here-document input.
+        here-document,
+        /// Here-string input (non-POSIX extension).
+        here-string,
+    }
+
+    /// One syntax-derived shell redirection.
+    record shell-redirection {
+        /// Command that owns this redirection, when applicable.
+        command_id: shell-command-id?,
+        /// Redirection behavior.
+        kind: shell-redirection-kind,
+        /// Explicit source descriptor, if present.
+        source_fd: shell-file-descriptor?,
+        /// Target word or descriptor spelling.
+        target: shell-word,
+        /// Statically resolved path, when the target is a path and fully literal.
+        static_path: string?,
+        /// Exact source range for the complete redirection.
+        span: shell-source-span,
+    }
+
+    /// Analysis resource bound that was exceeded.
+    enum shell-analysis-limit-kind {
+        /// Input source bytes.
+        source-bytes,
+        /// Visited parser/adapter nodes.
+        nodes,
+        /// Shell syntax nesting depth.
+        nesting-depth,
+        /// Nested substitutions.
+        substitutions,
+        /// Extracted commands.
+        commands,
+        /// Extracted redirections.
+        redirections,
+    }
+
+    /// Reason analysis could not prove complete coverage.
+    @tag("kind")
+    variant shell-incomplete-reason {
+        /// Executable identity depends on runtime expansion.
+        dynamic-executable { span: shell-source-span },
+        /// A construct can execute dynamically supplied shell source.
+        dynamic-shell-source { span: shell-source-span },
+        /// Syntax is not supported by the selected execution dialect or adapter.
+        unsupported-construct { construct: string, span: shell-source-span? },
+        /// A configured resource bound was exceeded.
+        limit-exceeded { limit: shell-analysis-limit-kind, maximum: u32 },
+    }
+
+    /// Whether analysis covered every execution-capable construct.
+    @tag("status")
+    variant shell-analysis-completeness {
+        /// Every execution-capable construct was traversed.
+        complete,
+        /// Analysis produced useful facts but cannot authorize automatically.
+        incomplete { reasons: list<shell-incomplete-reason> },
+    }
+
+    /// Non-fatal analysis diagnostic.
+    record shell-analysis-diagnostic {
+        /// Stable diagnostic code.
+        code: string,
+        /// Human-readable diagnostic message.
+        message: string,
+        /// Related source range, if available.
+        span: shell-source-span?,
+    }
+
+    /// Successful shell analysis result, which may still be incomplete and therefore fail
+    /// closed.
+    record shell-analysis {
+        /// Serialized contract version.
+        schema_version: u32,
+        /// Analyzed dialect.
+        dialect: shell-dialect,
+        /// Exact original source.
+        source: string,
+        /// Extracted executable leaves in source traversal order.
+        commands: list<shell-command>,
+        /// Extracted redirections in source traversal order.
+        redirections: list<shell-redirection>,
+        /// Traversal completeness.
+        completeness: shell-analysis-completeness,
+        /// Non-fatal diagnostics.
+        @default diagnostics: list<shell-analysis-diagnostic>,
+    }
+
+    /// Analysis failure category independent of the parser implementation.
+    enum shell-analysis-error-kind {
+        /// Request contract version is unsupported.
+        unsupported-schema,
+        /// Requested dialect is unsupported on this implementation.
+        unsupported-dialect,
+        /// Input exceeds source limits before parsing.
+        source-limit-exceeded,
+        /// Shell source is syntactically invalid.
+        syntax,
+        /// Parser failed without a safely usable partial result.
+        parser,
+    }
+
+    /// Fatal shell analysis error represented entirely by Bcode-owned fields.
+    record shell-analysis-error {
+        /// Stable error category.
+        kind: shell-analysis-error-kind,
+        /// Human-readable error message.
+        message: string,
+        /// Requested dialect.
+        dialect: shell-dialect,
+        /// Related source range, if available.
+        span: shell-source-span?,
+    }
+}

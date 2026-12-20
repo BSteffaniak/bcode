@@ -9,6 +9,22 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod wire;
+
+/// The shell analysis wire types generated from `bpdl/shell-command-analysis.bpdl`, which
+/// contracts carrying an analysis import.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/shell_command_analysis.rs"));
+}
+
 /// Current serialized shell analysis schema version.
 pub const SHELL_ANALYSIS_SCHEMA_VERSION: u32 = 2;
 

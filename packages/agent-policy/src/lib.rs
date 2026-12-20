@@ -783,9 +783,9 @@ fn preview_command_matches(
                 continue;
             }
             matches.push(bcode_agent_profile::PreviewCommandMatch {
-                subject_index,
-                layer_index,
-                rule_index,
+                subject_index: preview_index(subject_index),
+                layer_index: preview_index(layer_index),
+                rule_index: preview_index(rule_index),
                 rule_kind: "command".to_owned(),
                 winning: locator == Some((layer_index, false, rule_index)),
                 decision: agent_decision(rule.action),
@@ -796,9 +796,9 @@ fn preview_command_matches(
         }
         for (rule_index, rule) in legacy_symbolic::restrictions(layer, subject) {
             matches.push(bcode_agent_profile::PreviewCommandMatch {
-                subject_index,
-                layer_index,
-                rule_index,
+                subject_index: preview_index(subject_index),
+                layer_index: preview_index(layer_index),
+                rule_index: preview_index(rule_index),
                 rule_kind: "command".to_owned(),
                 winning: locator == Some((layer_index, false, rule_index)),
                 decision: agent_decision(rule.action),
@@ -815,9 +815,9 @@ fn preview_command_matches(
             }
             let (broad, regex_flags) = rule.preview_metadata();
             matches.push(bcode_agent_profile::PreviewCommandMatch {
-                subject_index,
-                layer_index,
-                rule_index,
+                subject_index: preview_index(subject_index),
+                layer_index: preview_index(layer_index),
+                rule_index: preview_index(rule_index),
                 rule_kind: "command_patterns".to_owned(),
                 winning: locator == Some((layer_index, true, rule_index)),
                 decision: agent_decision(rule.action),
@@ -828,6 +828,12 @@ fn preview_command_matches(
         }
     }
     matches
+}
+
+/// A preview locator index on the wire. Analysis limits keep subjects, layers and rules far
+/// below `u32::MAX`; an index beyond it saturates rather than wrapping.
+fn preview_index(index: usize) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
 }
 
 fn evaluate_base_subject(
@@ -1114,7 +1120,8 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
     let winner_index = analysis
         .commands
         .iter()
-        .position(|command| Some(command.span) == winner.span && command.source == winner.subject);
+        .position(|command| Some(command.span) == winner.span && command.source == winner.subject)
+        .map(preview_index);
     let possible = matches.iter().any(|matched| {
         Some(matched.subject_index) == winner_index && matched.winning && matched.uncertain
     });

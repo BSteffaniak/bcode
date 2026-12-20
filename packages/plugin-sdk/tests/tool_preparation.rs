@@ -42,8 +42,11 @@ fn preparation_dispatches_to_owner_definition_without_transport_fields() {
     );
     assert_eq!(fact.action, TOOL_POLICY_AUTHORIZATION_ACTION_INVOKE);
     assert_eq!(fact.resource.as_deref(), Some("owner.tool"));
-    let metadata: ToolPolicyAuthorizationMetadata =
-        serde_json::from_value(fact.metadata.clone()).expect("fact should decode");
+    let metadata: ToolPolicyAuthorizationMetadata = serde_json::from_value::<
+        bcode_agent_profile::contract::ToolPolicyAuthorizationMetadata,
+    >(fact.metadata.clone())
+    .expect("fact should decode")
+    .into();
     assert_eq!(
         metadata.operation,
         bcode_agent_profile::ToolPolicyOperation::Mutating

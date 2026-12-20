@@ -3,16 +3,16 @@
 //!
 //! The definition's agent steps are read statically (scripts start agents a static read cannot
 //! see; they are previewed as the default agent), grouped by profile and tool allowlist, and the
-//! agent-profile owner (`bcode.agent-profile/v1`, `preview_tool_approvals`) says which of each
+//! agent-profile owner (`agent-profile/v1`, `preview-tool-approvals`) says which of each
 //! agent's tools its rules make ask. Nothing here grants anything: the person chooses what to
 //! pre-approve, and the launch records exactly that choice.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use bcode_agent_profile::contract::{self, client};
 use bcode_agent_profile::{
-    AGENT_PROFILE_INTERFACE_ID, OP_PREVIEW_TOOL_APPROVALS, PreviewToolApprovalsRequest,
-    PreviewToolApprovalsResponse, ToolApprovalLikelihood,
+    PreviewToolApprovalsRequest, PreviewToolApprovalsResponse, ToolApprovalLikelihood,
 };
 use bcode_workflow::models::{Body, Step, StepKind, Workflow};
 use bcode_workflow::{PluginCall, PluginServices};
@@ -106,7 +106,7 @@ pub async fn preview(
     }
     let owner = services.and_then(|services| {
         services
-            .providers(AGENT_PROFILE_INTERFACE_ID)
+            .providers(contract::INTERFACE_ID_STR)
             .into_iter()
             .next()
             .map(|plugin| (services, plugin))
@@ -125,12 +125,14 @@ pub async fn preview(
             tool_allowlist: agent.tool_allowlist.clone(),
             effective_config_toml: None,
         };
-        let answer = match serde_json::to_value(&request) {
+        // The request crosses as the generated request frame's JSON, which the host bridges to
+        // the contract's checked frame.
+        let answer = match serde_json::to_value(client::PreviewToolApprovalsRequest { request }) {
             Ok(payload) => services
                 .call(PluginCall {
                     plugin_id: plugin_id.clone(),
-                    interface_id: AGENT_PROFILE_INTERFACE_ID.to_owned(),
-                    operation: OP_PREVIEW_TOOL_APPROVALS.to_owned(),
+                    interface_id: contract::INTERFACE_ID_STR.to_owned(),
+                    operation: contract::OP_PREVIEW_TOOL_APPROVALS.as_str().to_owned(),
                     payload,
                     timeout: PREVIEW_TIMEOUT,
                 })
