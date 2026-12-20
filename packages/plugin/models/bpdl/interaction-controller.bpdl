@@ -1,11 +1,12 @@
 /// Dynamic interaction controllers: the producer of a pending exchange owns its
 /// transitions, and the host keeps the opaque controller state only while the
-/// exchange is pending. Inputs and outputs are renderer-neutral semantic values
+/// exchange is pending; producers may separately opt in to durable checkpoints. Inputs and outputs are renderer-neutral semantic values
 /// (`InteractionInput` and `InteractionOutput` JSON), owned and validated by the
 /// tool models.
 plugin bcode.interaction_controller version 1;
 
 capability INTERACTION_CONTROLLER = bcode.interaction.controller;
+capability INTERACTION_DURABLE = bcode.interaction.durable;
 
 /// Discover a producer's controller routes, open a controller for a pending
 /// exchange, and apply input to it. Every operation is a command: opening and input
@@ -93,4 +94,166 @@ interface interaction-controller {
 
     /// Apply input to an open controller.
     command input(request: input-request) -> transition;
+}
+
+/// Opt-in durable producer operations, separate from the ephemeral controller: discover
+/// a producer's checkpoint capabilities, export a transition as a producer checkpoint,
+/// restore a controller from one, and complete, answer or cancel a committed exchange.
+/// Hosts persist the checkpoints and views in their own stored form; nothing here grants
+/// persistence or execution authority. Every operation is a command.
+@capability(INTERACTION_DURABLE)
+@interface-version(1)
+interface interaction-durable {
+    /// Compatibility fence for a producer checkpoint and pure continuation.
+    @strict
+    record durable-capability {
+        /// Exact ephemeral controller route.
+        route: interaction-controller.controller-route,
+        /// Producer-owned durable representation identifier.
+        checkpoint_schema: string,
+        /// Exact supported checkpoint version.
+        checkpoint_version: u32,
+        /// Producer-owned deterministic completion compatibility identifier.
+        continuation_schema: string,
+        /// Exact completion version.
+        continuation_version: u32,
+    }
+
+    /// Original canonical identity of a durable exchange.
+    @strict
+    record durable-binding {
+        /// Original session identity.
+        session_id: string,
+        /// Original turn identity.
+        turn_id: string,
+        /// Original invocation.
+        invocation_id: string,
+        /// Canonical positioned invocation request sequence.
+        request_sequence: u64,
+        /// Original exchange identity.
+        exchange_id: string,
+        /// Original tool identity.
+        tool_name: string,
+        /// Host-verified SHA-256 of the original canonical request (lowercase hex).
+        request_digest: string,
+        /// Exact exchange request version.
+        exchange_schema_version: u32,
+        /// Pinned producer and recovery compatibility fence.
+        capability: durable-capability,
+    }
+
+    /// An explicit producer checkpoint.
+    @strict
+    record producer-checkpoint {
+        /// Original identity and compatibility fence.
+        binding: durable-binding,
+        /// Committed host revision.
+        revision: u64,
+        /// Bounded, producer-defined durable representation.
+        payload: json,
+    }
+
+    /// A pure post-exchange result for the current execution owner to commit.
+    @strict
+    record invocation-completion {
+        /// Exact original identity.
+        binding: durable-binding,
+        /// Stable identity of the canonical terminal resolution.
+        completion_id: string,
+        /// The tool response, interpreted by the tool owner.
+        response: json,
+    }
+
+    /// Discovery at a protocol version.
+    @strict
+    record durable-discover-request {
+        /// Protocol version.
+        version: u32,
+    }
+
+    /// A producer's opt-in capabilities.
+    @strict
+    record durable-capabilities {
+        /// Exact capabilities.
+        capabilities: list<durable-capability>,
+    }
+
+    /// Export one validated producer transition before host acknowledgment.
+    @strict
+    record export-request {
+        /// Protocol version.
+        version: u32,
+        /// Canonical identity verified by the application owner.
+        binding: durable-binding,
+        /// Proposed host revision.
+        revision: u64,
+        /// Producer transition, including ephemeral state (never persisted verbatim).
+        transition: interaction-controller.transition,
+    }
+
+    /// Restore producer state from its exact durable representation.
+    @strict
+    record restore-request {
+        /// Protocol version.
+        version: u32,
+        /// Expected original identity.
+        binding: durable-binding,
+        /// Canonical checkpoint.
+        checkpoint: producer-checkpoint,
+    }
+
+    /// Complete a committed terminal exchange.
+    @strict
+    record complete-request {
+        /// Protocol version.
+        version: u32,
+        /// Expected original identity.
+        binding: durable-binding,
+        /// Canonical terminal checkpoint.
+        checkpoint: producer-checkpoint,
+        /// Stable canonical completion identity; retries reuse it.
+        completion_id: string,
+    }
+
+    /// Apply one consumer's complete exchange response to a nonterminal checkpoint.
+    @strict
+    record respond-request {
+        /// Protocol version.
+        version: u32,
+        /// Expected original identity.
+        binding: durable-binding,
+        /// Canonical nonterminal checkpoint the response answers.
+        checkpoint: producer-checkpoint,
+        /// Producer-schema response payload.
+        payload: json,
+    }
+
+    /// End a nonterminal checkpoint because its original invocation was cancelled.
+    @strict
+    record cancel-request {
+        /// Protocol version.
+        version: u32,
+        /// Expected original identity.
+        binding: durable-binding,
+        /// Canonical nonterminal checkpoint being cancelled.
+        checkpoint: producer-checkpoint,
+    }
+
+    /// The producer's exact opt-in capabilities.
+    command discover(request: durable-discover-request) -> durable-capabilities;
+
+    /// Export a transition as a producer checkpoint.
+    command export(request: export-request) -> producer-checkpoint;
+
+    /// Recreate the controller and its authoritative snapshot from a checkpoint.
+    command restore(request: restore-request) -> interaction-controller.transition;
+
+    /// Pure terminal response of a committed exchange.
+    command complete(request: complete-request) -> invocation-completion;
+
+    /// The terminal transition a consumer's response implies.
+    command respond(request: respond-request) -> interaction-controller.transition;
+
+    /// The cancelled transition of a nonterminal checkpoint.
+    command cancel(request: cancel-request) -> interaction-controller.transition;
 }

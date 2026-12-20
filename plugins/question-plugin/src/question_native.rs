@@ -8,7 +8,6 @@ use bcode_tool::{
     ToolCompatibilityAlias, ToolDefinition, ToolExchangeRequest, ToolExchangeResolution,
     ToolExchangeResponsePolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
 };
-use serde::Serialize;
 use serde_json::{Value, json};
 
 #[derive(Debug, Default)]
@@ -46,7 +45,9 @@ fn invoke_question_service(context: &NativeServiceContext) -> ServiceResponse {
         bcode_plugin_models::interaction_controller::controller_contract::INTERFACE_ID_STR => {
             question_controller::invoke(context)
         }
-        "bcode.interaction-durable/v1" => question_controller::invoke_durable(context),
+        bcode_plugin_models::interaction_controller::durable_contract::INTERFACE_ID_STR => {
+            question_controller::invoke_durable(context)
+        }
         _ => ServiceResponse::error(
             "unsupported_interface",
             "unsupported question plugin service interface",
@@ -231,13 +232,6 @@ fn question_response(
         .unwrap_or_else(|()| tool_error("question outcome could not be encoded".into()))
 }
 
-pub fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
-    }
-}
-
 const fn tool_error(output: String) -> ToolInvocationResponse {
     ToolInvocationResponse {
         output,
@@ -319,6 +313,11 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
     .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
         bcode_plugin_models::interaction_controller::controller_contract::INTERFACE_ID,
         bcode_plugin_models::interaction_controller::controller_contract::SERVICE_CONTRACT,
+        bcode_plugin_models::interaction_controller::bpdl::SERVICE_PACKAGES,
+    ))
+    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+        bcode_plugin_models::interaction_controller::durable_contract::INTERFACE_ID,
+        bcode_plugin_models::interaction_controller::durable_contract::SERVICE_CONTRACT,
         bcode_plugin_models::interaction_controller::bpdl::SERVICE_PACKAGES,
     ))
 }

@@ -5,7 +5,10 @@
 //!
 //! The controller service, `interaction-controller/v1` ([`controller_contract`]), is
 //! declared in `bpdl/interaction-controller.bpdl`. The domain types here keep the
-//! validation, and [`wire`] converts them to and from its records.
+//! validation, and [`wire`] converts them to and from its records. The separate opt-in
+//! durable producer service, `interaction-durable/v1` ([`durable_contract`]), is declared in
+//! the same file; its checkpoint, completion and view types are stored as JSON in the event
+//! log and the durable interaction tables, so they stay hand-written here.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,6 +69,9 @@ pub mod bpdl {
 /// Interface identity, operations and endpoints of `interaction-controller/v1`:
 /// `discover`, `open` and `input`.
 pub use bpdl::interaction_controller as controller_contract;
+/// Interface identity, operations and endpoints of `interaction-durable/v1`: `discover`,
+/// `export`, `restore`, `complete`, `respond` and `cancel`.
+pub use bpdl::interaction_durable as durable_contract;
 
 pub mod wire;
 /// Current controller contract version.
@@ -187,8 +193,6 @@ pub struct InteractionControllerSnapshot {
 /// Separate opt-in durable producer protocol. Implementing these DTOs alone does not
 /// establish persistence, acknowledgment, execution authority, or recovery in a host.
 pub const DURABLE_INTERACTION_VERSION: u32 = 1;
-/// Discovery and pure checkpoint/continuation service; distinct from ephemeral v1.
-pub const DURABLE_INTERACTION_SERVICE_ID: &str = "bcode.interaction-durable/v1";
 
 /// Explicit compatibility fence for a producer checkpoint and pure continuation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

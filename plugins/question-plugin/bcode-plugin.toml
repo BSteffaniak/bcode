@@ -14,7 +14,7 @@ name         = "Question Interaction Controller"
 
 [[services]]
 description  = "Opt-in producer-owned question checkpoints and pure completion"
-interface_id = "bcode.interaction-durable/v1"
+interface_id = "interaction-durable/v1"
 name         = "Durable Question Interaction"
 
 [[visual_adapters]]

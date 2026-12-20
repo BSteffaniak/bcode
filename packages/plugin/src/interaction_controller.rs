@@ -17,10 +17,11 @@ use bcode_plugin_models::interaction_controller::{
 use serde::Serialize;
 use serde_json::Value;
 
+use bcode_plugin_models::interaction_controller::wire::DurableCall;
 use bcode_plugin_models::interaction_controller::{
-    DURABLE_INTERACTION_SERVICE_ID, DURABLE_INTERACTION_VERSION, DurableInteractionBinding,
-    DurableInteractionCapability, DurableInteractionRequest, DurableInteractionResponse,
-    DurableInvocationCompletion, ProducerInteractionCheckpoint, validate_durable_size,
+    DURABLE_INTERACTION_VERSION, DurableInteractionBinding, DurableInteractionCapability,
+    DurableInteractionRequest, DurableInteractionResponse, DurableInvocationCompletion,
+    ProducerInteractionCheckpoint, durable_contract, validate_durable_size,
 };
 
 use crate::{PluginInvocationScope, PluginRuntimeHost};
@@ -147,7 +148,6 @@ pub async fn discover_durable_controller(
     let response = invoke_durable(
         plugins,
         producer,
-        "discover",
         &DurableInteractionRequest::Discover {
             version: DURABLE_INTERACTION_VERSION,
         },
@@ -202,14 +202,38 @@ fn select_durable_capability(
     Ok(capability.clone())
 }
 
+/// Call one durable operation on `producer`, reporting every failure as unavailable.
+async fn call_durable<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    plugins: &PluginRuntimeHost,
+    producer: &str,
+    request: &E::Request,
+    scope: PluginInvocationScope,
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+) -> Result<E::Response, InteractionControllerError> {
+    plugins
+        .invoke_endpoint_scoped_cancellable::<E>(
+            producer,
+            request,
+            scope,
+            CONTROLLER_TIMEOUT,
+            cancellation,
+        )
+        .await
+        .map_err(|_| InteractionControllerError::Unavailable)
+}
+
 async fn invoke_durable(
     plugins: &PluginRuntimeHost,
     producer: &str,
-    operation: &str,
     request: &DurableInteractionRequest,
     scope: PluginInvocationScope,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
 ) -> Result<DurableInteractionResponse, InteractionControllerError> {
+    use durable_contract::client::{
+        CancelEndpoint, CancelRequest, CompleteEndpoint, CompleteRequest, DiscoverEndpoint,
+        DiscoverRequest, ExportEndpoint, ExportRequest, RespondEndpoint, RespondRequest,
+        RestoreEndpoint, RestoreRequest,
+    };
     request.validate()?;
     if cancellation.is_cancelled() {
         return Err(InteractionControllerError::Unavailable);
@@ -217,37 +241,82 @@ async fn invoke_durable(
     if !plugins
         .registry()
         .service_registry()
-        .providers_for(DURABLE_INTERACTION_SERVICE_ID)
+        .providers_for(durable_contract::INTERFACE_ID_STR)
         .is_some_and(|providers| providers.contains(producer))
     {
         return Err(InteractionControllerError::Unsupported);
     }
-    let response = plugins
-        .invoke_service_json_response_scoped_cancellable(
-            producer,
-            DURABLE_INTERACTION_SERVICE_ID,
-            operation,
-            request,
-            scope,
-            CONTROLLER_TIMEOUT,
-            cancellation,
-        )
-        .await
-        .map_err(|_| InteractionControllerError::Unavailable)?;
-    decode_durable_response(&response)
-}
-
-fn decode_durable_response(
-    response: &crate::ServiceResponse,
-) -> Result<DurableInteractionResponse, InteractionControllerError> {
-    if response.payload.len() > MAX_CONTROLLER_BYTES {
-        return Err(InteractionControllerError::LimitExceeded);
-    }
-    if response.error.is_some() {
-        return Err(InteractionControllerError::Unavailable);
-    }
-    let response: DurableInteractionResponse = serde_json::from_slice(&response.payload)
-        .map_err(|_| InteractionControllerError::InvalidContract)?;
+    let response = match DurableCall::try_from(request.clone())? {
+        DurableCall::Discover(request) => DurableInteractionResponse::Capabilities(
+            call_durable::<DiscoverEndpoint>(
+                plugins,
+                producer,
+                &DiscoverRequest { request },
+                scope,
+                cancellation,
+            )
+            .await?
+            .capabilities
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        ),
+        DurableCall::Export(request) => DurableInteractionResponse::Exported(
+            call_durable::<ExportEndpoint>(
+                plugins,
+                producer,
+                &ExportRequest { request },
+                scope,
+                cancellation,
+            )
+            .await?
+            .into(),
+        ),
+        DurableCall::Restore(request) => DurableInteractionResponse::Restored(
+            call_durable::<RestoreEndpoint>(
+                plugins,
+                producer,
+                &RestoreRequest { request },
+                scope,
+                cancellation,
+            )
+            .await?
+            .try_into()?,
+        ),
+        DurableCall::Complete(request) => DurableInteractionResponse::Completed(
+            call_durable::<CompleteEndpoint>(
+                plugins,
+                producer,
+                &CompleteRequest { request },
+                scope,
+                cancellation,
+            )
+            .await?
+            .into(),
+        ),
+        DurableCall::Respond(request) => DurableInteractionResponse::Restored(
+            call_durable::<RespondEndpoint>(
+                plugins,
+                producer,
+                &RespondRequest { request },
+                scope,
+                cancellation,
+            )
+            .await?
+            .try_into()?,
+        ),
+        DurableCall::Cancel(request) => DurableInteractionResponse::Restored(
+            call_durable::<CancelEndpoint>(
+                plugins,
+                producer,
+                &CancelRequest { request },
+                scope,
+                cancellation,
+            )
+            .await?
+            .try_into()?,
+        ),
+    };
     validate_durable_size(&response)?;
     Ok(response)
 }
@@ -351,7 +420,6 @@ pub async fn export_durable_controller(
     let response = invoke_durable(
         plugins,
         &binding.capability.route.producer_id,
-        "export",
         &DurableInteractionRequest::Export {
             version: DURABLE_INTERACTION_VERSION,
             binding: binding.clone(),
@@ -379,7 +447,6 @@ async fn restore_durable_unchecked(
     let response = invoke_durable(
         plugins,
         &binding.capability.route.producer_id,
-        "restore",
         &DurableInteractionRequest::Restore {
             version: DURABLE_INTERACTION_VERSION,
             binding: binding.clone(),
@@ -468,7 +535,6 @@ pub async fn complete_durable_controller(
     let response = invoke_durable(
         plugins,
         &binding.capability.route.producer_id,
-        "complete",
         &request,
         scope,
         cancellation,
@@ -510,7 +576,6 @@ pub async fn respond_durable_controller(
     let response = invoke_durable(
         plugins,
         &binding.capability.route.producer_id,
-        "respond",
         &request,
         scope,
         cancellation,
@@ -554,7 +619,6 @@ pub async fn cancel_durable_controller(
     let response = invoke_durable(
         plugins,
         &binding.capability.route.producer_id,
-        "cancel",
         &request,
         scope,
         cancellation,
@@ -1141,32 +1205,6 @@ mod tests {
             })
             .unwrap(),
         }
-    }
-
-    #[test]
-    fn durable_wire_decode_checks_size_before_parsing_and_rejects_malformed_contract() {
-        let expected = DurableInteractionResponse::Capabilities(vec![]);
-        assert_eq!(
-            decode_durable_response(&crate::ServiceResponse::json(&expected).unwrap()),
-            Ok(expected)
-        );
-        let mut response = crate::ServiceResponse::json(&json!({})).unwrap();
-        assert_eq!(
-            decode_durable_response(&response),
-            Err(InteractionControllerError::InvalidContract)
-        );
-        response.payload = vec![b' '; MAX_CONTROLLER_BYTES + 1];
-        assert_eq!(
-            decode_durable_response(&response),
-            Err(InteractionControllerError::LimitExceeded)
-        );
-        assert_eq!(
-            decode_durable_response(&crate::ServiceResponse::error(
-                "producer_error",
-                "private detail"
-            )),
-            Err(InteractionControllerError::Unavailable)
-        );
     }
 
     #[test]

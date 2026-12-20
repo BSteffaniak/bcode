@@ -8,7 +8,7 @@ use bcode_plugin_models::interaction_controller::{
 };
 #[cfg(feature = "native")]
 use bcode_plugin_models::interaction_controller::{
-    InteractionControllerDiscovery, controller_contract,
+    InteractionControllerDiscovery, controller_contract, durable_contract,
 };
 #[cfg(feature = "native")]
 use bcode_plugin_sdk::{NativeServiceContext, ServiceResponse};
@@ -421,32 +421,76 @@ pub(super) fn durable_question_response(
     })
 }
 
-/// Route only the separate durable producer service. Service registration belongs
-/// to the plugin manifest/native adapter; ephemeral v1 operations are unchanged.
+/// Route only the separate durable producer service, `interaction-durable/v1`. Service
+/// registration belongs to the plugin manifest/native adapter; ephemeral v1 operations
+/// are unchanged.
 #[must_use]
 #[cfg(feature = "native")]
 pub fn invoke_durable(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.payload.len() > MAX_CONTROLLER_BYTES {
+    use bcode_plugin_models::interaction_controller::durable_contract::client::{
+        CancelEndpoint, CompleteEndpoint, DiscoverEndpoint, ExportEndpoint, RespondEndpoint,
+        RestoreEndpoint,
+    };
+    use bcode_plugin_models::interaction_controller::wire::DurableCall;
+    use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
+    let request = &context.request;
+    if request.payload.len() > MAX_CONTROLLER_BYTES {
         return invalid();
     }
-    let Ok(request) = context.request.payload_json::<DurableInteractionRequest>() else {
+    let operation = request.operation.as_str();
+    let call = if operation == durable_contract::OP_DISCOVER.as_str() {
+        decode_endpoint_request::<DiscoverEndpoint>(request)
+            .map(|call| DurableCall::Discover(call.request))
+    } else if operation == durable_contract::OP_EXPORT.as_str() {
+        decode_endpoint_request::<ExportEndpoint>(request)
+            .map(|call| DurableCall::Export(call.request))
+    } else if operation == durable_contract::OP_RESTORE.as_str() {
+        decode_endpoint_request::<RestoreEndpoint>(request)
+            .map(|call| DurableCall::Restore(call.request))
+    } else if operation == durable_contract::OP_COMPLETE.as_str() {
+        decode_endpoint_request::<CompleteEndpoint>(request)
+            .map(|call| DurableCall::Complete(call.request))
+    } else if operation == durable_contract::OP_RESPOND.as_str() {
+        decode_endpoint_request::<RespondEndpoint>(request)
+            .map(|call| DurableCall::Respond(call.request))
+    } else if operation == durable_contract::OP_CANCEL.as_str() {
+        decode_endpoint_request::<CancelEndpoint>(request)
+            .map(|call| DurableCall::Cancel(call.request))
+    } else {
+        return ServiceResponse::error(
+            "unsupported_operation",
+            "unsupported durable question operation",
+        );
+    };
+    let Ok(request) = call
+        .map_err(drop)
+        .and_then(|call| DurableInteractionRequest::try_from(call).map_err(drop))
+    else {
         return invalid();
     };
-    let operation = match &request {
-        DurableInteractionRequest::Discover { .. } => "discover",
-        DurableInteractionRequest::Export { .. } => "export",
-        DurableInteractionRequest::Restore { .. } => "restore",
-        DurableInteractionRequest::Complete { .. } => "complete",
-        DurableInteractionRequest::Respond { .. } => "respond",
-        DurableInteractionRequest::Cancel { .. } => "cancel",
-    };
-    if context.request.operation != operation {
+    let Ok(response) = durable_transition(request) else {
         return invalid();
+    };
+    match response {
+        DurableInteractionResponse::Capabilities(capabilities)
+            if operation == durable_contract::OP_DISCOVER.as_str() =>
+        {
+            endpoint_response::<DiscoverEndpoint>(&durable_contract::DurableCapabilities {
+                capabilities: capabilities.into_iter().map(Into::into).collect(),
+            })
+        }
+        DurableInteractionResponse::Exported(checkpoint) => {
+            endpoint_response::<ExportEndpoint>(&checkpoint.into())
+        }
+        DurableInteractionResponse::Completed(completion) => {
+            endpoint_response::<CompleteEndpoint>(&completion.into())
+        }
+        DurableInteractionResponse::Restored(transition) => transition.try_into().map_or_else(
+            |_| invalid(),
+            |transition| endpoint_response::<RestoreEndpoint>(&transition),
+        ),
+        DurableInteractionResponse::Capabilities(_) => invalid(),
     }
-    durable_transition(request).map_or_else(
-        |_| invalid(),
-        |response| super::question_native::json_response(&response),
-    )
 }
 
 /// Return the exact producer route supported by this controller.
