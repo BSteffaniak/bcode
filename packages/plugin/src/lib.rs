@@ -5096,6 +5096,41 @@ impl PluginRuntimeHost {
         decode_endpoint_service_response::<E>(&response)
     }
 
+    /// Call one operation of a BPDL-generated contract on a loaded plugin with explicit scope,
+    /// a deadline and caller-owned cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when admission, invocation, cancellation or the deadline fails, the
+    /// plugin returns a service error, or the request or response does not match the
+    /// endpoint's contract.
+    pub async fn invoke_endpoint_scoped_cancellable<E>(
+        &self,
+        plugin_id: &str,
+        request: &E::Request,
+        scope: PluginInvocationScope,
+        timeout: std::time::Duration,
+        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    ) -> Result<E::Response, PluginServiceCallError>
+    where
+        E: bmux_plugin_sdk::TypedServiceEndpoint,
+    {
+        let request = endpoint_service_request::<E>(request)?;
+        let response = self
+            .invoke_service_response_with_bridge_scoped_cancellable(
+                plugin_id,
+                request.interface_id,
+                request.operation,
+                request.payload,
+                scope,
+                None,
+                timeout,
+                cancellation,
+            )
+            .await?;
+        decode_endpoint_service_response::<E>(&response)
+    }
+
     /// Invoke a service operation on a loaded plugin by ID with JSON payloads and explicit scope.
     ///
     /// # Errors

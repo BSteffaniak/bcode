@@ -77,14 +77,9 @@ fn invoke_shell_service(context: &NativeServiceContext) -> ServiceResponse {
     {
         return crate::workflow_step::jobs().respond(&context.request);
     }
-    if context.request.interface_id == bcode_plugin_sdk::background_job::INTERFACE_ID {
-        return match crate::background::jobs()
-            .respond(&context.request.operation, &context.request.payload)
-        {
-            Ok(value) => ServiceResponse::json(&value)
-                .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string())),
-            Err((code, message)) => ServiceResponse::error(code, message),
-        };
+    if context.request.interface_id == bcode_plugin_sdk::background_job::contract::INTERFACE_ID_STR
+    {
+        return crate::background::jobs().respond(&context.request);
     }
     if !tool_service::is_tool_request(&context.request) {
         return ServiceResponse::error(

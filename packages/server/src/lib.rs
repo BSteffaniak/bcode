@@ -32337,11 +32337,13 @@ async fn resolve_server_plugin_bridge_request(
             )
         }
         ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id == bcode_plugin_sdk::background_job::HOST_INTERFACE_ID =>
+            if request.interface_id
+                == bcode_plugin_sdk::background_job::host_contract::INTERFACE_ID_STR =>
         {
             let resolution = if request.invocation_id != call.id
                 || request.route_id.is_some()
-                || request.operation != bcode_plugin_sdk::background_job::OP_REGISTER
+                || request.operation
+                    != bcode_plugin_sdk::background_job::host_contract::OP_REGISTER.as_str()
                 || cancel_state.is_cancelled()
             {
                 ToolInvocationServiceResolution::Cancelled
@@ -54730,7 +54732,7 @@ interface_id = "workflow-step/v1"
 
 [[services]]
 name = "Shell Background Jobs"
-interface_id = "bcode.background-job/v1"
+interface_id = "background-job/v1"
 
 [[event_subscriptions]]
 topic = "example.subscribed"

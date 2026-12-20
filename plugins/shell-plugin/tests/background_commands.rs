@@ -50,10 +50,15 @@ impl ProductHostBridge for FakeHost {
         };
         self.registered.lock().unwrap().push((
             request.invocation_id.clone(),
-            request.payload["job_id"].as_str().unwrap().to_owned(),
+            request.payload["request"]["job_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
         ));
         Ok(ServiceBridgeResponse::Service(
-            ToolInvocationServiceResolution::Responded { payload: json!({}) },
+            ToolInvocationServiceResolution::Responded {
+                payload: Value::Null,
+            },
         ))
     }
 }
@@ -172,18 +177,18 @@ impl Session {
 }
 
 fn status(job_id: &str) -> StatusResponse {
-    ShellPlugin
-        .invoke_service_concurrent(context(ServiceRequest {
-            interface_id: bcode_plugin_sdk::background_job::INTERFACE_ID.to_owned(),
-            operation: bcode_plugin_sdk::background_job::OP_STATUS.to_owned(),
-            payload: serde_json::to_vec(&JobRequest {
-                job_id: job_id.to_owned(),
-                artifact_root: None,
-            })
-            .unwrap(),
-        }))
-        .payload_json()
-        .expect("status")
+    use bcode_plugin_sdk::background_job::contract::client::{StatusEndpoint, StatusRequest};
+    let request = bcode_plugin_sdk::endpoint_request::<StatusEndpoint>(&StatusRequest {
+        request: JobRequest {
+            job_id: job_id.to_owned(),
+            artifact_root: None,
+        },
+    })
+    .unwrap();
+    bcode_plugin_sdk::decode_endpoint_response::<StatusEndpoint>(
+        &ShellPlugin.invoke_service_concurrent(context(request)),
+    )
+    .expect("status")
 }
 
 #[test]

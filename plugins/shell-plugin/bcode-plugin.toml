@@ -20,7 +20,7 @@ name         = "Shell Workflow Step"
 [[services]]
 class        = "control"
 description  = "Report and terminate background shell commands the host follows for their sessions"
-interface_id = "bcode.background-job/v1"
+interface_id = "background-job/v1"
 name         = "Shell Background Jobs"
 
 [[tool_presentations]]

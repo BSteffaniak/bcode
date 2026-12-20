@@ -43,9 +43,10 @@ impl ProductHostBridge for FakeHost {
         let ServiceBridgeRequest::InvokeService(request) = request else {
             return Err(ServiceBridgeError::Unavailable);
         };
-        assert_eq!(request.interface_id, HOST_INTERFACE_ID);
-        assert_eq!(request.operation, OP_REGISTER);
-        let register: RegisterRequest = serde_json::from_value(request.payload.clone()).unwrap();
+        assert_eq!(request.interface_id, host_contract::INTERFACE_ID_STR);
+        assert_eq!(request.operation, host_contract::OP_REGISTER.as_str());
+        let host_contract::client::RegisterRequest { request: register } =
+            serde_json::from_value(request.payload.clone()).unwrap();
         if self.refuse {
             return Ok(ServiceBridgeResponse::Service(
                 ToolInvocationServiceResolution::Failed {
@@ -228,7 +229,7 @@ impl Fixture {
     fn request(&self, job_id: &str) -> JobRequest {
         JobRequest {
             job_id: job_id.to_owned(),
-            artifact_root: Some(self.artifacts().to_path_buf()),
+            artifact_root: Some(self.artifacts().display().to_string()),
         }
     }
 

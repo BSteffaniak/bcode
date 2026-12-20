@@ -4,7 +4,7 @@
 use super::*;
 use crate::tests::{load_test_plugins, shared_test_plugin, test_server_state};
 use crate::{SessionManager, TurnCancelState, native_delegation};
-use bcode_plugin_sdk::background_job::{HOST_INTERFACE_ID, Notification, OP_REGISTER};
+use bcode_plugin_sdk::background_job::{Notification, TerminateResponse};
 use bcode_session_models::delegation::{
     NATIVE_DELEGATION_DELEGATE_OPERATION, NATIVE_DELEGATION_INTERFACE_ID,
     NATIVE_DELEGATION_WAIT_OPERATION, NativeDelegateRequest, NativeDelegationLimits,
@@ -14,7 +14,7 @@ use bcode_session_models::{SessionEventKind, SubmissionRecord};
 use std::collections::BTreeSet;
 
 const PLUGIN: &str = "bcode.fake-jobs";
-const MANIFEST: &str = "id='bcode.fake-jobs'\nname='Jobs'\nversion='0.0.1'\n[[services]]\nclass='control'\ninterface_id='bcode.background-job/v1'\nname='Jobs'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const MANIFEST: &str = "id='bcode.fake-jobs'\nname='Jobs'\nversion='0.0.1'\n[[services]]\nclass='control'\ninterface_id='background-job/v1'\nname='Jobs'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
 /// The fake plugin's jobs, by identifier: what `status` answers.
 static JOBS: Mutex<BTreeMap<String, StatusResponse>> = Mutex::new(BTreeMap::new());
@@ -45,15 +45,26 @@ impl bcode_plugin_sdk::RustPlugin for FakeJobs {
         &mut self,
         context: bcode_plugin_sdk::NativeServiceContext,
     ) -> bcode_plugin_sdk::ServiceResponse {
-        let request: JobRequest = context.request.payload_json().unwrap();
-        ARTIFACT_ROOTS
-            .lock()
-            .unwrap()
-            .insert(request.job_id.clone(), request.artifact_root.clone());
-        if context.request.operation == OP_TERMINATE {
+        use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
+        use contract::client::{StatusEndpoint, TerminateEndpoint};
+        let terminate = context.request.operation == contract::OP_TERMINATE.as_str();
+        let request = if terminate {
+            decode_endpoint_request::<TerminateEndpoint>(&context.request)
+                .unwrap()
+                .request
+        } else {
+            decode_endpoint_request::<StatusEndpoint>(&context.request)
+                .unwrap()
+                .request
+        };
+        ARTIFACT_ROOTS.lock().unwrap().insert(
+            request.job_id.clone(),
+            request.artifact_root.clone().map(std::path::PathBuf::from),
+        );
+        if terminate {
             TERMINATED.lock().unwrap().push(request.job_id.clone());
             let known = JOBS.lock().unwrap().remove(&request.job_id).is_some();
-            return bcode_plugin_sdk::ServiceResponse::json(&TerminateResponse { known }).unwrap();
+            return endpoint_response::<TerminateEndpoint>(&TerminateResponse { known });
         }
         let status = JOBS
             .lock()
@@ -61,7 +72,7 @@ impl bcode_plugin_sdk::RustPlugin for FakeJobs {
             .get(&request.job_id)
             .cloned()
             .unwrap_or(StatusResponse::Unknown);
-        bcode_plugin_sdk::ServiceResponse::json(&status).unwrap()
+        endpoint_response::<StatusEndpoint>(&status)
     }
 }
 
@@ -180,9 +191,9 @@ impl Fixture {
                 invocation_id: "call".into(),
                 request_id: format!("register-{job_id}"),
                 route_id: None,
-                interface_id: HOST_INTERFACE_ID.into(),
-                operation: OP_REGISTER.into(),
-                payload: serde_json::json!({ "job_id": job_id }),
+                interface_id: host_contract::INTERFACE_ID_STR.into(),
+                operation: host_contract::OP_REGISTER.as_str().into(),
+                payload: serde_json::json!({ "request": { "job_id": job_id } }),
             },
         )
     }

@@ -2,10 +2,11 @@
 //!
 //! A tool that starts work outliving its invocation (for example a background shell command)
 //! registers the job with the host during that invocation through the nested service
-//! [`HOST_INTERFACE_ID`]. The host binds the job to the invoking plugin and to the session that
-//! owns the invocation; the plugin never names a session. The host then asks the plugin about
-//! the job through [`INTERFACE_ID`] until the job exits or is unknown, and delivers the plugin's
-//! notification to the bound session at most once per job. When that session is deleted, the
+//! `background-job-host/v1` ([`host_contract`]). The host binds the job to the invoking plugin
+//! and to the session that owns the invocation; the plugin never names a session. The host then
+//! asks the plugin about the job through `background-job/v1` ([`contract`]) until the job exits
+//! or is unknown, and delivers the plugin's notification to the bound session at most once per
+//! job. When that session is deleted, the
 //! host asks the plugin to terminate its jobs.
 //!
 //! Jobs may outlive the daemon. The host keeps registrations across daemon restarts and, after
@@ -13,19 +14,30 @@
 //! ([`JobRequest::artifact_root`]) so a plugin that keeps its job state there can find it. A
 //! plugin that no longer knows a job answers [`StatusResponse::Unknown`] and nothing is
 //! delivered.
-use serde::{Deserialize, Serialize};
+//!
+//! Both contracts are declared in `bpdl/background-job.bpdl`; calls cross as their generated
+//! clients' checked frames (the host-served registration as its request frame's JSON over the
+//! invocation bridge).
 
-/// Nested host service an invocation calls to register a job it started.
-pub const HOST_INTERFACE_ID: &str = "bcode.background-job-host/v1";
-/// Register one job from a [`RegisterRequest`]; answers a [`RegisterResponse`].
-pub const OP_REGISTER: &str = "register";
+/// The background-job contracts generated from `bpdl/background-job.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/background_job.rs"));
+}
 
-/// Interface a plugin offers so the host can follow its registered jobs.
-pub const INTERFACE_ID: &str = "bcode.background-job/v1";
-/// Report one job's state from a [`JobRequest`]; answers a [`StatusResponse`].
-pub const OP_STATUS: &str = "status";
-/// Terminate one job from a [`JobRequest`]; answers a [`TerminateResponse`].
-pub const OP_TERMINATE: &str = "terminate";
+/// The interface a plugin serves so the host can follow its registered jobs.
+pub use bpdl::background_job as contract;
+pub use bpdl::background_job::{JobRequest, Notification, StatusResponse, TerminateResponse};
+/// The nested host service an invocation calls to register a job it started.
+pub use bpdl::background_job_host as host_contract;
+pub use bpdl::background_job_host::RegisterRequest;
 
 /// Largest job identifier, in bytes.
 pub const MAX_JOB_ID_BYTES: usize = 128;
@@ -42,60 +54,6 @@ pub fn is_valid_job_id(job_id: &str) -> bool {
         && job_id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-/// Register a job the current invocation started.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegisterRequest {
-    /// Plugin-scoped job identifier, unique across daemon restarts (the host keeps
-    /// registrations across them).
-    pub job_id: String,
-}
-
-/// The host accepted the registration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegisterResponse {}
-
-/// One job the host asks about.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct JobRequest {
-    /// Registered job identifier.
-    pub job_id: String,
-    /// Artifact directory of the session that owns the job, when it has one. A plugin that
-    /// keeps durable job state under it reads the job from there after a daemon restart.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact_root: Option<std::path::PathBuf>,
-}
-
-/// One notification for the session that owns a job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Notification {
-    /// Model-visible text, delivered as a user-role message attributed to the plugin.
-    pub text: String,
-    /// Presentation label recorded in the turn origin.
-    pub display_label: String,
-}
-
-/// A job's state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StatusResponse {
-    /// The job is still running.
-    Running,
-    /// The job exited. `notification`, when present, is delivered once to the owning session;
-    /// `None` sends nothing (for example when the session already learned of the exit).
-    Exited {
-        /// Notification to deliver.
-        #[serde(default)]
-        notification: Option<Notification>,
-    },
-    /// The plugin does not know the job (for example its state was removed). The host stops
-    /// following it.
-    Unknown,
-}
-
 impl StatusResponse {
     /// Whether the notification, when present, is nonempty and within its bounds.
     #[must_use]
@@ -110,14 +68,6 @@ impl StatusResponse {
         text(&notification.text, MAX_NOTIFICATION_TEXT_BYTES)
             && text(&notification.display_label, MAX_NOTIFICATION_LABEL_BYTES)
     }
-}
-
-/// Result of a terminate request.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TerminateResponse {
-    /// Whether the plugin knew the job.
-    pub known: bool,
 }
 
 #[cfg(test)]
@@ -167,7 +117,7 @@ mod tests {
         );
         let located = JobRequest {
             job_id: "job-1".into(),
-            artifact_root: Some("/sessions/session-artifacts/s".into()),
+            artifact_root: Some("/sessions/session-artifacts/s".to_owned()),
         };
         assert_eq!(
             serde_json::from_value::<JobRequest>(serde_json::to_value(&located).unwrap()).unwrap(),

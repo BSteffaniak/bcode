@@ -1,5 +1,5 @@
 //! Background shell commands: `shell.run` with `background: true`, the `shell.job` tool, and
-//! the `bcode.background-job/v1` service the host follows jobs through.
+//! the `background-job/v1` service the host follows jobs through.
 //!
 //! A background command is a durable job this plugin owns. Its files live under the session's
 //! artifact directory, `shell-jobs/<job>.*` (see [`crate::job_supervisor`]): the job record is
@@ -32,8 +32,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bcode_plugin_sdk::background_job::{
-    HOST_INTERFACE_ID, JobRequest, MAX_NOTIFICATION_TEXT_BYTES, Notification, OP_REGISTER,
-    OP_STATUS, OP_TERMINATE, RegisterRequest, StatusResponse, TerminateResponse,
+    JobRequest, MAX_NOTIFICATION_TEXT_BYTES, Notification, RegisterRequest, StatusResponse,
+    TerminateResponse, contract, host_contract,
 };
 use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_tool::{ToolInvocationResponse, ToolInvocationServiceRequest};
@@ -335,10 +335,13 @@ fn register(owner: &Owner<'_>, job_id: &str) -> Result<(), String> {
                 invocation_id: owner.invocation_id.to_owned(),
                 request_id: format!("background-job-{job_id}"),
                 route_id: None,
-                interface_id: HOST_INTERFACE_ID.to_owned(),
-                operation: OP_REGISTER.to_owned(),
-                payload: serde_json::to_value(RegisterRequest {
-                    job_id: job_id.to_owned(),
+                interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
+                operation: host_contract::OP_REGISTER.as_str().to_owned(),
+                // The invocation bridge carries JSON: the generated request frame's.
+                payload: serde_json::to_value(host_contract::client::RegisterRequest {
+                    request: RegisterRequest {
+                        job_id: job_id.to_owned(),
+                    },
                 })
                 .map_err(|error| error.to_string())?,
             },
@@ -980,14 +983,14 @@ impl BackgroundJobs {
         Self::find(&mut state, job_id, None).map(|job| job.view())
     }
 
-    /// Answer the host's `bcode.background-job/v1` status request.
+    /// Answer the host's `background-job/v1` status request.
     #[must_use]
     pub fn status(&self, request: &JobRequest) -> StatusResponse {
         let mut state = self.lock();
         let Some(job) = Self::find(
             &mut state,
             &request.job_id,
-            request.artifact_root.as_deref(),
+            request.artifact_root.as_deref().map(Path::new),
         ) else {
             return StatusResponse::Unknown;
         };
@@ -1014,7 +1017,7 @@ impl BackgroundJobs {
             Self::find(
                 &mut state,
                 &request.job_id,
-                request.artifact_root.as_deref(),
+                request.artifact_root.as_deref().map(Path::new),
             )
             .map(|job| job.files.clone())
         };
@@ -1052,28 +1055,31 @@ impl BackgroundJobs {
         }
     }
 
-    /// Answer one `bcode.background-job/v1` call.
-    ///
-    /// # Errors
-    /// Returns a code and message for an unknown operation or an undecodable request.
+    /// Answer one `background-job/v1` call with the generated client's checked frames.
+    #[must_use]
     pub fn respond(
         &self,
-        operation: &str,
-        payload: &[u8],
-    ) -> Result<serde_json::Value, (String, String)> {
-        let request: JobRequest = serde_json::from_slice(payload)
-            .map_err(|error| ("invalid_request".to_owned(), error.to_string()))?;
-        let encoded = match operation {
-            OP_STATUS => serde_json::to_value(self.status(&request)),
-            OP_TERMINATE => serde_json::to_value(self.terminate(&request)),
-            other => {
-                return Err((
-                    "unsupported_operation".to_owned(),
-                    format!("background jobs do not support {other}"),
-                ));
-            }
-        };
-        encoded.map_err(|error| ("encode_failed".to_owned(), error.to_string()))
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> bcode_plugin_sdk::ServiceResponse {
+        use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
+        use contract::client::{StatusEndpoint, TerminateEndpoint};
+        let operation = request.operation.as_str();
+        if operation == contract::OP_STATUS.as_str() {
+            return match decode_endpoint_request::<StatusEndpoint>(request) {
+                Ok(call) => endpoint_response::<StatusEndpoint>(&self.status(&call.request)),
+                Err(response) => response,
+            };
+        }
+        if operation == contract::OP_TERMINATE.as_str() {
+            return match decode_endpoint_request::<TerminateEndpoint>(request) {
+                Ok(call) => endpoint_response::<TerminateEndpoint>(&self.terminate(&call.request)),
+                Err(response) => response,
+            };
+        }
+        bcode_plugin_sdk::ServiceResponse::error(
+            "unsupported_operation",
+            format!("background jobs do not support {operation}"),
+        )
     }
 }
 

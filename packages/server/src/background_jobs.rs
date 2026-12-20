@@ -1,7 +1,8 @@
 //! Background-job producer of session notifications.
 //!
 //! A tool that starts a job outliving its invocation (a background shell command) registers it
-//! during that invocation through [`bcode_plugin_sdk::background_job::HOST_INTERFACE_ID`]. The
+//! during that invocation through `background-job-host/v1`
+//! ([`bcode_plugin_sdk::background_job::host_contract`]). The
 //! host binds the job to the invoking plugin and to the session that owns the invocation; the
 //! plugin never names a session. The host then asks the plugin about the job until it exits or
 //! is unknown, and delivers the plugin's wording to the bound session at most once per job
@@ -26,8 +27,7 @@ use super::session_notifications::{self, SessionNotification};
 use bcode_plugin::PluginInvocationScope;
 use bcode_plugin_sdk::ServiceCancellation;
 use bcode_plugin_sdk::background_job::{
-    INTERFACE_ID, JobRequest, OP_STATUS, OP_TERMINATE, RegisterRequest, RegisterResponse,
-    StatusResponse, TerminateResponse, is_valid_job_id,
+    JobRequest, StatusResponse, contract, host_contract, is_valid_job_id,
 };
 use bcode_session_models::SessionId;
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
@@ -242,7 +242,9 @@ fn registry_dir(state: &ServerState) -> Option<PathBuf> {
 fn request(state: &ServerState, job_id: &str, session: SessionId) -> JobRequest {
     JobRequest {
         job_id: job_id.to_owned(),
-        artifact_root: super::session_artifact_dir(state, session).ok(),
+        artifact_root: super::session_artifact_dir(state, session)
+            .ok()
+            .map(|root| root.display().to_string()),
     }
 }
 
@@ -254,7 +256,10 @@ pub fn register(
     plugin_id: &str,
     request: &ToolInvocationServiceRequest,
 ) -> ToolInvocationServiceResolution {
-    let Ok(register) = serde_json::from_value::<RegisterRequest>(request.payload.clone()) else {
+    // The invocation bridge carries JSON: the generated request frame's.
+    let Ok(host_contract::client::RegisterRequest { request: register }) =
+        serde_json::from_value(request.payload.clone())
+    else {
         return failed("invalid_request", "invalid background job registration");
     };
     if !is_valid_job_id(&register.job_id) {
@@ -296,8 +301,7 @@ pub fn register(
         false,
     ));
     ToolInvocationServiceResolution::Responded {
-        payload: serde_json::to_value(RegisterResponse::default())
-            .unwrap_or(serde_json::Value::Null),
+        payload: serde_json::Value::Null,
     }
 }
 
@@ -410,13 +414,13 @@ async fn follow(
         if state.background_jobs.owner(&plugin_id, &job_id) != Some(session) {
             return;
         }
-        let status: Result<StatusResponse, _> = state
+        let status = state
             .plugins
-            .invoke_service_json_scoped_cancellable(
+            .invoke_endpoint_scoped_cancellable::<contract::client::StatusEndpoint>(
                 &plugin_id,
-                INTERFACE_ID,
-                OP_STATUS,
-                &request(&state, &job_id, session),
+                &contract::client::StatusRequest {
+                    request: request(&state, &job_id, session),
+                },
                 PluginInvocationScope::session(session.to_string()),
                 CALL_TIMEOUT,
                 &ServiceCancellation::default(),
@@ -496,13 +500,13 @@ async fn exited(
 
 /// Ask `plugin_id` to terminate a job; whether the plugin answered.
 async fn terminate(state: &ServerState, plugin_id: &str, job_id: &str, session: SessionId) -> bool {
-    let terminated: Result<TerminateResponse, _> = state
+    let terminated = state
         .plugins
-        .invoke_service_json_scoped_cancellable(
+        .invoke_endpoint_scoped_cancellable::<contract::client::TerminateEndpoint>(
             plugin_id,
-            INTERFACE_ID,
-            OP_TERMINATE,
-            &request(state, job_id, session),
+            &contract::client::TerminateRequest {
+                request: request(state, job_id, session),
+            },
             PluginInvocationScope::session(session.to_string()),
             CALL_TIMEOUT,
             &ServiceCancellation::default(),

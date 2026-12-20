@@ -115,8 +115,8 @@ session receives a notification with the exit status and the log path.
   preparation, the authorization facts and the command's working directory and
   environment are the same; `background` changes only how the process runs.
 
-The host side is generic (`bcode.background-job-host/v1` and
-`bcode.background-job/v1` in `bcode_plugin_sdk::background_job`). During the
+The host side is generic (`background-job-host/v1` and
+`background-job/v1` in `bcode_plugin_sdk::background_job`). During the
 invocation that starts a job, the plugin registers it through the nested host
 service; the host binds it to the invoking plugin and to the session that owns
 the invocation, so a plugin never names the session it notifies. The host polls

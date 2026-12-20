@@ -1,5 +1,6 @@
-//! Generate the host-failure observer contract from its BPDL declaration.
+//! Generate the SDK's service contracts from their BPDL declarations.
 
 fn main() {
     bcode_bpdl_build::generate("bpdl/host-failure.bpdl", "host_failure.rs");
+    bcode_bpdl_build::generate("bpdl/background-job.bpdl", "background_job.rs");
 }

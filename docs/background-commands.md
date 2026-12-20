@@ -126,12 +126,13 @@ of the session, so they stay unique across restarts.
 
 ## Host contract
 
-The host side is generic; the shell plugin is its only producer today.
+The host side is generic; the shell plugin is its only producer today. Both contracts are
+declared in `packages/plugin-sdk/bpdl/background-job.bpdl` (`bcode_plugin_sdk::background_job`).
 
-* `bcode.background-job-host/v1` `register` (nested invocation service): the plugin registers a
+* `background-job-host/v1` `register` (nested invocation service): the plugin registers a
   job during the invocation that starts it, before the process starts. The host binds the job
   to the invoking plugin and the invocation's session. A plugin never names a session.
-* `bcode.background-job/v1` (plugin service): `status` answers `running`, `exited` with an
+* `background-job/v1` (plugin service): `status` answers `running`, `exited` with an
   optional notification, or `unknown`; `terminate` kills and forgets a job. Requests carry the
   owning session's artifact directory (`artifact_root`), where the plugin finds a job started by
   an earlier daemon.

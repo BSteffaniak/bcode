@@ -1,0 +1,80 @@
+/// Plugin-owned background jobs whose exits the host reports to the owning
+/// session. A tool that starts work outliving its invocation registers the job
+/// with the host during that invocation (`background-job-host`); the host binds
+/// it to the invoking plugin and the invocation's session, then asks the plugin
+/// about the job (`background-job`) until it exits or is unknown, and delivers
+/// the plugin's notification to that session at most once per job. Bounds are
+/// checked by the hand-written helpers in `bcode_plugin_sdk::background_job`.
+plugin bcode.background_job version 1;
+
+capability BACKGROUND_JOB_HOST = bcode.background_job.host;
+capability BACKGROUND_JOB = bcode.background_job.follow;
+
+/// The nested host service an invocation calls to register a job it started. The
+/// host serves it over the tool-invocation bridge, where it crosses as JSON.
+@capability(BACKGROUND_JOB_HOST)
+@interface-version(1)
+interface background-job-host {
+    /// Register a job the current invocation started.
+    @strict
+    record register-request {
+        /// Plugin-scoped job identifier, unique across daemon restarts (the host keeps
+        /// registrations across them): nonempty visible ASCII, at most 128 bytes.
+        job_id: string,
+    }
+
+    /// Register one job; the host binds it to the invoking plugin and session.
+    command register(request: register-request) -> unit;
+}
+
+/// The interface a plugin serves so the host can follow its registered jobs.
+@capability(BACKGROUND_JOB)
+@interface-version(1)
+interface background-job {
+    /// One job the host asks about.
+    @strict
+    record job-request {
+        /// Registered job identifier.
+        job_id: string,
+        /// Artifact directory (absolute) of the session that owns the job, when it has
+        /// one. A plugin that keeps durable job state under it reads the job from there
+        /// after a daemon restart.
+        artifact_root: string?,
+    }
+
+    /// One notification for the session that owns a job.
+    @strict
+    record notification {
+        /// Model-visible text, delivered as a user-role message attributed to the plugin;
+        /// nonempty, at most 4096 bytes.
+        text: string,
+        /// Presentation label recorded in the turn origin; nonempty, at most 64 bytes.
+        display_label: string,
+    }
+
+    /// A job's state.
+    @strict
+    @tag("state")
+    variant status-response {
+        /// The job is still running.
+        running,
+        /// The job exited. The notification, when present, is delivered once to the
+        /// owning session; absent sends nothing.
+        exited { notification: notification? },
+        /// The plugin does not know the job; the host stops following it.
+        unknown,
+    }
+
+    /// Result of a terminate request.
+    @strict
+    record terminate-response {
+        /// Whether the plugin knew the job.
+        known: bool,
+    }
+
+    /// Report one job's state.
+    command status(request: job-request) -> status-response;
+
+    /// Terminate one job.
+    command terminate(request: job-request) -> terminate-response;
+}
