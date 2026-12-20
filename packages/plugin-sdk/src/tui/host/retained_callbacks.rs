@@ -1,5 +1,5 @@
 //! Author-owned callback retention over the independently negotiated product session.
-use super::{CONTRACT, MAX_BYTES, PluginHostServices};
+use super::{CAPABILITY, MAX_BYTES, PluginHostServices, contract};
 use crate::definition::host_session::{HostSessionClientError, ProductHostSessionClient};
 use crate::definition::host_session_models::{
     HostSessionRequest as Q, HostSessionResponse as R, JobReservation, SessionJobRecord,
@@ -81,10 +81,9 @@ impl RetainedCallbacks {
         request: bmux_plugin_sdk::HostServiceOwnedRequest,
         response: Option<crate::tui::portable::settlement::ResponseId>,
     ) -> bmux_plugin_sdk::Result<Vec<u8>> {
-        if request.capability != CONTRACT
-            || request.interface != CONTRACT
+        if request.capability != CAPABILITY
+            || request.interface != contract::INTERFACE_ID_STR
             || request.kind != bmux_plugin_sdk::ServiceKind::Command
-            || request.operation != "invoke"
             || request.payload.len() > MAX_BYTES
         {
             return Err(unavailable());

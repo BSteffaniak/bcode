@@ -1,4 +1,7 @@
-//! Invocation-bound product TUI host wire contract. No daemon or Tokio handles cross it.
+//! Invocation-bound product TUI host contract, `tui-host/v1` ([`contract`]).
+//!
+//! Declared in `bpdl/tui-host.bpdl`. No daemon or Tokio handles cross it. [`Request`] and
+//! [`Response`] are the routing types on each side; a call is sent as the operation it is.
 mod retained_callbacks;
 pub(super) use retained_callbacks::RetainedCallbacks;
 
@@ -9,17 +12,454 @@ use super::{
 };
 use bmux_plugin_sdk::definition::PluginHostServices;
 use serde::{Deserialize, Serialize};
-/// Exact typed TUI callback service.
-pub const CONTRACT: &str = "bcode.tui.host/v1";
+/// The TUI host contract generated from `bpdl/tui-host.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/tui_host.rs"));
+}
+
+/// Interface identity, operations and endpoints of `tui-host/v1`.
+pub use bpdl::tui_host as contract;
+
+/// Capability a host call to this contract names.
+pub const CAPABILITY: &str = "bcode.tui.host";
+
+mod wire {
+    //! Crossing [`Request`] and [`Response`] as `tui-host/v1` operations.
+    //!
+    //! A request is sent as the operation it is, carrying that operation's checked request
+    //! frame; its response is that operation's response frame. Payloads owned by other
+    //! models cross as their JSON.
+
+    use super::contract::{self, client};
+    use super::{GenerationStatus, PluginTuiHostError, Request, Response};
+    use bmux_plugin_sdk::TypedServiceEndpoint;
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+
+    impl From<PluginTuiHostError> for contract::HostError {
+        fn from(error: PluginTuiHostError) -> Self {
+            match error {
+                PluginTuiHostError::Unsupported(message) => Self::Unsupported(message),
+                PluginTuiHostError::PermissionDenied(message) => Self::PermissionDenied(message),
+                PluginTuiHostError::InvalidRequest(message) => Self::InvalidRequest(message),
+                PluginTuiHostError::Internal(message) => Self::Internal(message),
+            }
+        }
+    }
+
+    impl From<contract::HostError> for PluginTuiHostError {
+        fn from(error: contract::HostError) -> Self {
+            match error {
+                contract::HostError::Unsupported(message) => Self::Unsupported(message),
+                contract::HostError::PermissionDenied(message) => Self::PermissionDenied(message),
+                contract::HostError::InvalidRequest(message) => Self::InvalidRequest(message),
+                contract::HostError::Internal(message) => Self::Internal(message),
+            }
+        }
+    }
+
+    fn protocol() -> PluginTuiHostError {
+        super::protocol_error()
+    }
+
+    fn json<T: Serialize>(value: &T) -> Result<serde_json::Value, PluginTuiHostError> {
+        serde_json::to_value(value).map_err(|_| protocol())
+    }
+
+    fn value<T: DeserializeOwned>(value: serde_json::Value) -> Option<T> {
+        serde_json::from_value(value).ok()
+    }
+
+    fn frame<E: TypedServiceEndpoint>(
+        request: &E::Request,
+    ) -> Result<(String, Vec<u8>), PluginTuiHostError> {
+        crate::endpoint_request_payload::<E>(request)
+            .map(|payload| (E::OPERATION.as_str().to_owned(), payload))
+            .map_err(|_| protocol())
+    }
+
+    fn decoded<E: TypedServiceEndpoint>(payload: &[u8]) -> Option<E::Request>
+    where
+        E::Request: DeserializeOwned,
+    {
+        crate::decode_endpoint_request_payload::<E>(payload).ok()
+    }
+
+    fn respond<E: TypedServiceEndpoint>(
+        response: &E::Response,
+    ) -> Result<Vec<u8>, PluginTuiHostError>
+    where
+        E::Response: Serialize,
+    {
+        bmux_plugin_sdk::encode_service_message(response)
+            .map(|payload| bmux_plugin_sdk::service_contract::encode_response(&payload))
+            .map_err(|_| protocol())
+    }
+
+    fn answer<E: TypedServiceEndpoint>(payload: &[u8]) -> Option<E::Response> {
+        crate::decode_endpoint_response_payload::<E>(payload).ok()
+    }
+
+    type WireResult<T> = Result<T, contract::HostError>;
+
+    fn wire<T, U>(
+        result: Result<T, PluginTuiHostError>,
+        map: impl FnOnce(T) -> Result<U, PluginTuiHostError>,
+    ) -> Result<WireResult<U>, PluginTuiHostError> {
+        match result {
+            Ok(value) => map(value).map(Ok),
+            Err(error) => Ok(Err(error.into())),
+        }
+    }
+
+    fn domain<T, U>(
+        result: WireResult<T>,
+        map: impl FnOnce(T) -> Option<U>,
+    ) -> Option<Result<U, PluginTuiHostError>> {
+        match result {
+            Ok(value) => map(value).map(Ok),
+            Err(error) => Some(Err(error.into())),
+        }
+    }
+
+    impl Request {
+        /// The operation this request is sent as, and its checked request frame.
+        ///
+        /// # Errors
+        ///
+        /// Returns a protocol error when the request cannot be encoded.
+        pub fn call(&self) -> Result<(String, Vec<u8>), PluginTuiHostError> {
+            match self {
+                Self::CopyText { text } => {
+                    frame::<client::CopyTextEndpoint>(&client::CopyTextRequest {
+                        text: text.clone(),
+                    })
+                }
+                Self::Redraw {} => frame::<client::RedrawEndpoint>(&()),
+                Self::SubscribeSession { request } => {
+                    frame::<client::SubscribeSessionEndpoint>(&client::SubscribeSessionRequest {
+                        request: json(request)?,
+                    })
+                }
+                Self::PollSession { subscription } => {
+                    frame::<client::PollSessionEndpoint>(&client::PollSessionRequest {
+                        subscription: (*subscription).into(),
+                    })
+                }
+                Self::CloseSession { subscription } => {
+                    frame::<client::CloseSessionEndpoint>(&client::CloseSessionRequest {
+                        subscription: (*subscription).into(),
+                    })
+                }
+                Self::StartGeneration { request } => {
+                    frame::<client::StartGenerationEndpoint>(&client::StartGenerationRequest {
+                        request: json(request)?,
+                    })
+                }
+                Self::PollGeneration { generation } => {
+                    frame::<client::PollGenerationEndpoint>(&client::PollGenerationRequest {
+                        generation: (*generation).into(),
+                    })
+                }
+                Self::CancelGeneration { generation } => {
+                    frame::<client::CancelGenerationEndpoint>(&client::CancelGenerationRequest {
+                        generation: (*generation).into(),
+                    })
+                }
+                Self::ValidateJudgementSetup { selection } => {
+                    frame::<client::ValidateJudgementSetupEndpoint>(
+                        &client::ValidateJudgementSetupRequest {
+                            selection: json(selection)?,
+                        },
+                    )
+                }
+                Self::JudgementSetup {} => frame::<client::JudgementSetupEndpoint>(&()),
+                Self::UsageReport { query } => {
+                    frame::<client::UsageReportEndpoint>(&client::UsageReportRequest {
+                        query: json(query)?,
+                    })
+                }
+                Self::CollectUsage { session_id, query } => {
+                    frame::<client::CollectUsageEndpoint>(&client::CollectUsageRequest {
+                        request: contract::CollectUsageRequest {
+                            session_id: (*session_id).into(),
+                            query: json(query)?,
+                        },
+                    })
+                }
+                Self::PrepareFreshSession { existing } => {
+                    frame::<client::PrepareFreshSessionEndpoint>(
+                        &client::PrepareFreshSessionRequest {
+                            existing: existing.map(Into::into),
+                        },
+                    )
+                }
+                Self::SessionWorkingDocument { request } => {
+                    frame::<client::SessionWorkingDocumentEndpoint>(
+                        &client::SessionWorkingDocumentRequest {
+                            request: json(request)?,
+                        },
+                    )
+                }
+                Self::GenerateStructuredOutput { request } => {
+                    frame::<client::GenerateStructuredOutputEndpoint>(
+                        &client::GenerateStructuredOutputRequest {
+                            request: json(request)?,
+                        },
+                    )
+                }
+            }
+        }
+
+        /// Read a call of `operation` carrying `payload`; `None` when either is not the
+        /// contract's.
+        #[must_use]
+        pub fn decode(operation: &str, payload: &[u8]) -> Option<Self> {
+            let is = |endpoint: bmux_plugin_sdk::OperationId| operation == endpoint.as_str();
+            if is(contract::OP_COPY_TEXT) {
+                let call = decoded::<client::CopyTextEndpoint>(payload)?;
+                Some(Self::CopyText { text: call.text })
+            } else if is(contract::OP_REDRAW) {
+                decoded::<client::RedrawEndpoint>(payload).map(|()| Self::Redraw {})
+            } else if is(contract::OP_SUBSCRIBE_SESSION) {
+                let call = decoded::<client::SubscribeSessionEndpoint>(payload)?;
+                Some(Self::SubscribeSession {
+                    request: value(call.request)?,
+                })
+            } else if is(contract::OP_POLL_SESSION) {
+                let call = decoded::<client::PollSessionEndpoint>(payload)?;
+                Some(Self::PollSession {
+                    subscription: call.subscription.into_inner(),
+                })
+            } else if is(contract::OP_CLOSE_SESSION) {
+                let call = decoded::<client::CloseSessionEndpoint>(payload)?;
+                Some(Self::CloseSession {
+                    subscription: call.subscription.into_inner(),
+                })
+            } else if is(contract::OP_START_GENERATION) {
+                let call = decoded::<client::StartGenerationEndpoint>(payload)?;
+                Some(Self::StartGeneration {
+                    request: value(call.request)?,
+                })
+            } else if is(contract::OP_POLL_GENERATION) {
+                let call = decoded::<client::PollGenerationEndpoint>(payload)?;
+                Some(Self::PollGeneration {
+                    generation: call.generation.into_inner(),
+                })
+            } else if is(contract::OP_CANCEL_GENERATION) {
+                let call = decoded::<client::CancelGenerationEndpoint>(payload)?;
+                Some(Self::CancelGeneration {
+                    generation: call.generation.into_inner(),
+                })
+            } else if is(contract::OP_VALIDATE_JUDGEMENT_SETUP) {
+                let call = decoded::<client::ValidateJudgementSetupEndpoint>(payload)?;
+                Some(Self::ValidateJudgementSetup {
+                    selection: value(call.selection)?,
+                })
+            } else if is(contract::OP_JUDGEMENT_SETUP) {
+                decoded::<client::JudgementSetupEndpoint>(payload).map(|()| Self::JudgementSetup {})
+            } else if is(contract::OP_USAGE_REPORT) {
+                let call = decoded::<client::UsageReportEndpoint>(payload)?;
+                Some(Self::UsageReport {
+                    query: value(call.query)?,
+                })
+            } else if is(contract::OP_COLLECT_USAGE) {
+                let call = decoded::<client::CollectUsageEndpoint>(payload)?;
+                Some(Self::CollectUsage {
+                    session_id: call.request.session_id.into(),
+                    query: value(call.request.query)?,
+                })
+            } else if is(contract::OP_PREPARE_FRESH_SESSION) {
+                let call = decoded::<client::PrepareFreshSessionEndpoint>(payload)?;
+                Some(Self::PrepareFreshSession {
+                    existing: call.existing.map(Into::into),
+                })
+            } else if is(contract::OP_SESSION_WORKING_DOCUMENT) {
+                let call = decoded::<client::SessionWorkingDocumentEndpoint>(payload)?;
+                Some(Self::SessionWorkingDocument {
+                    request: value(call.request)?,
+                })
+            } else if is(contract::OP_GENERATE_STRUCTURED_OUTPUT) {
+                let call = decoded::<client::GenerateStructuredOutputEndpoint>(payload)?;
+                Some(Self::GenerateStructuredOutput {
+                    request: value(call.request)?,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Response {
+        /// This response's frame (the response of the operation it answers).
+        ///
+        /// # Errors
+        ///
+        /// Returns a protocol error when the response cannot be encoded.
+        pub fn frame(&self) -> Result<Vec<u8>, PluginTuiHostError> {
+            match self.clone() {
+                Self::CopyText(result) => respond::<client::CopyTextEndpoint>(&wire(result, Ok)?),
+                Self::Redrawn => respond::<client::RedrawEndpoint>(&()),
+                Self::Subscribed(result) => {
+                    respond::<client::SubscribeSessionEndpoint>(&wire(result, |id| Ok(id.into()))?)
+                }
+                Self::SessionUpdate(result) => {
+                    respond::<client::PollSessionEndpoint>(&wire(result, |update| json(&update))?)
+                }
+                Self::Closed(result) => respond::<client::CloseSessionEndpoint>(&wire(result, Ok)?),
+                Self::GenerationStarted(result) => {
+                    respond::<client::StartGenerationEndpoint>(&wire(result, |id| Ok(id.into()))?)
+                }
+                Self::GenerationStatus(result) => {
+                    respond::<client::PollGenerationEndpoint>(&wire(result, |status| {
+                        Ok(contract::GenerationStatus {
+                            session_id: status.session_id.map(Into::into),
+                            result: status
+                                .result
+                                .map(|result| wire(result, |result| json(&result)))
+                                .transpose()?,
+                        })
+                    })?)
+                }
+                Self::CancellationRequested(result) => {
+                    respond::<client::CancelGenerationEndpoint>(&wire(result, Ok)?)
+                }
+                Self::ValidateJudgementSetup(result) => {
+                    respond::<client::ValidateJudgementSetupEndpoint>(&wire(result, Ok)?)
+                }
+                Self::JudgementSetup(result) => {
+                    respond::<client::JudgementSetupEndpoint>(&wire(result, |catalog| {
+                        json(&catalog)
+                    })?)
+                }
+                Self::UsageReport(result) => {
+                    respond::<client::UsageReportEndpoint>(&wire(result, |report| json(&report))?)
+                }
+                Self::CollectUsage(result) => {
+                    respond::<client::CollectUsageEndpoint>(&wire(result, |page| json(&page))?)
+                }
+                Self::PrepareFreshSession(result) => {
+                    respond::<client::PrepareFreshSessionEndpoint>(&wire(result, |id| {
+                        Ok(id.into())
+                    })?)
+                }
+                Self::SessionWorkingDocument(result) => {
+                    respond::<client::SessionWorkingDocumentEndpoint>(&wire(result, |document| {
+                        json(&document)
+                    })?)
+                }
+                Self::GenerateStructuredOutput(result) => {
+                    respond::<client::GenerateStructuredOutputEndpoint>(&wire(result, |output| {
+                        json(&output)
+                    })?)
+                }
+            }
+        }
+
+        /// Read the response frame of `operation`; `None` when it is not the contract's
+        /// or does not read back.
+        #[must_use]
+        pub fn decode(operation: &str, payload: &[u8]) -> Option<Self> {
+            let is = |endpoint: bmux_plugin_sdk::OperationId| operation == endpoint.as_str();
+            if is(contract::OP_COPY_TEXT) {
+                Some(Self::CopyText(domain(
+                    answer::<client::CopyTextEndpoint>(payload)?,
+                    Some,
+                )?))
+            } else if is(contract::OP_REDRAW) {
+                answer::<client::RedrawEndpoint>(payload).map(|()| Self::Redrawn)
+            } else if is(contract::OP_SUBSCRIBE_SESSION) {
+                Some(Self::Subscribed(domain(
+                    answer::<client::SubscribeSessionEndpoint>(payload)?,
+                    |id| Some(id.into_inner()),
+                )?))
+            } else if is(contract::OP_POLL_SESSION) {
+                Some(Self::SessionUpdate(domain(
+                    answer::<client::PollSessionEndpoint>(payload)?,
+                    value,
+                )?))
+            } else if is(contract::OP_CLOSE_SESSION) {
+                Some(Self::Closed(domain(
+                    answer::<client::CloseSessionEndpoint>(payload)?,
+                    Some,
+                )?))
+            } else if is(contract::OP_START_GENERATION) {
+                Some(Self::GenerationStarted(domain(
+                    answer::<client::StartGenerationEndpoint>(payload)?,
+                    |id| Some(id.into_inner()),
+                )?))
+            } else if is(contract::OP_POLL_GENERATION) {
+                Some(Self::GenerationStatus(domain(
+                    answer::<client::PollGenerationEndpoint>(payload)?,
+                    |status| {
+                        let result = match status.result {
+                            Some(result) => Some(domain(result, value)?),
+                            None => None,
+                        };
+                        Some(Box::new(GenerationStatus {
+                            session_id: status.session_id.map(Into::into),
+                            result,
+                        }))
+                    },
+                )?))
+            } else if is(contract::OP_CANCEL_GENERATION) {
+                Some(Self::CancellationRequested(domain(
+                    answer::<client::CancelGenerationEndpoint>(payload)?,
+                    Some,
+                )?))
+            } else if is(contract::OP_VALIDATE_JUDGEMENT_SETUP) {
+                Some(Self::ValidateJudgementSetup(domain(
+                    answer::<client::ValidateJudgementSetupEndpoint>(payload)?,
+                    Some,
+                )?))
+            } else if is(contract::OP_JUDGEMENT_SETUP) {
+                Some(Self::JudgementSetup(domain(
+                    answer::<client::JudgementSetupEndpoint>(payload)?,
+                    value,
+                )?))
+            } else if is(contract::OP_USAGE_REPORT) {
+                Some(Self::UsageReport(domain(
+                    answer::<client::UsageReportEndpoint>(payload)?,
+                    value,
+                )?))
+            } else if is(contract::OP_COLLECT_USAGE) {
+                Some(Self::CollectUsage(domain(
+                    answer::<client::CollectUsageEndpoint>(payload)?,
+                    value,
+                )?))
+            } else if is(contract::OP_PREPARE_FRESH_SESSION) {
+                Some(Self::PrepareFreshSession(domain(
+                    answer::<client::PrepareFreshSessionEndpoint>(payload)?,
+                    |id| Some(id.into()),
+                )?))
+            } else if is(contract::OP_SESSION_WORKING_DOCUMENT) {
+                Some(Self::SessionWorkingDocument(domain(
+                    answer::<client::SessionWorkingDocumentEndpoint>(payload)?,
+                    value,
+                )?))
+            } else if is(contract::OP_GENERATE_STRUCTURED_OUTPUT) {
+                Some(Self::GenerateStructuredOutput(domain(
+                    answer::<client::GenerateStructuredOutputEndpoint>(payload)?,
+                    value,
+                )?))
+            } else {
+                None
+            }
+        }
+    }
+}
 /// Maximum callback bytes.
 pub const MAX_BYTES: usize = crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES;
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(
-    tag = "operation",
-    content = "arguments",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+/// One TUI host callback, as the operation it is sent as ([`Request::call`]).
+#[derive(Debug, Clone)]
 pub enum Request {
     /// Copy text using the exact frontend-owned clipboard policy.
     CopyText {
@@ -72,13 +512,8 @@ pub enum Request {
         request: PluginStructuredGenerationRequest,
     },
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(
-    tag = "response",
-    content = "result",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+/// The answer to one TUI host callback ([`Response::frame`]).
+#[derive(Debug, Clone)]
 pub enum Response {
     CopyText(Result<(), PluginTuiHostError>),
     Redrawn,
@@ -151,38 +586,38 @@ pub(super) struct RemoteHost {
 impl RemoteHost {
     /// Execute only the explicitly synchronous presentation callbacks.
     pub(super) fn synchronous(&self, request: &Request) -> Result<Response, PluginTuiHostError> {
-        let payload = serde_json::to_vec(&request).map_err(|_| protocol_error())?;
+        let (operation, payload) = request.call()?;
         if payload.len() > MAX_BYTES {
             return Err(protocol_error());
         }
         let bytes = self
             .services
             .invoke(bmux_plugin_sdk::HostServiceRequest::new(
-                CONTRACT,
+                CAPABILITY,
                 bmux_plugin_sdk::ServiceKind::Command,
-                CONTRACT,
-                "invoke",
+                contract::INTERFACE_ID_STR,
+                &operation,
                 &payload,
             ))
             .map_err(|_| protocol_error())?;
         if bytes.len() > MAX_BYTES {
             return Err(protocol_error());
         }
-        serde_json::from_slice(&bytes).map_err(|_| protocol_error())
+        Response::decode(&operation, &bytes).ok_or_else(protocol_error)
     }
 
     pub(super) async fn request(&self, request: Request) -> Result<Response, PluginTuiHostError> {
-        let payload = serde_json::to_vec(&request).map_err(|_| protocol_error())?;
+        let (operation, payload) = request.call()?;
         if payload.len() > MAX_BYTES {
             return Err(protocol_error());
         }
         let bytes = self
             .services
             .call_service_async(bmux_plugin_sdk::HostServiceOwnedRequest::new(
-                CONTRACT,
+                CAPABILITY,
                 bmux_plugin_sdk::ServiceKind::Command,
-                CONTRACT,
-                "invoke",
+                contract::INTERFACE_ID_STR,
+                operation.clone(),
                 payload,
             ))
             .await
@@ -194,7 +629,7 @@ impl RemoteHost {
         if bytes.len() > MAX_BYTES {
             return Err(protocol_error());
         }
-        serde_json::from_slice(&bytes).map_err(|_| protocol_error())
+        Response::decode(&operation, &bytes).ok_or_else(protocol_error)
     }
 }
 fn protocol_error() -> PluginTuiHostError {
@@ -204,7 +639,8 @@ fn protocol_error() -> PluginTuiHostError {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONTRACT, GenerationStatus, PluginTuiHost, PluginTuiHostError, Request, Response, SessionId,
+        CAPABILITY, GenerationStatus, PluginTuiHost, PluginTuiHostError, Request, Response,
+        SessionId, contract,
     };
     use crate::tui::{FocusedTextFieldEditResult, TokioPluginTuiHost};
     use bmux_plugin_sdk::definition::PluginHostServices;
@@ -219,20 +655,22 @@ mod tests {
             .with_async(move |request| {
                 let observed = Arc::clone(&observed);
                 Box::pin(async move {
-                    assert_eq!(request.capability, CONTRACT);
-                    assert_eq!(request.interface, CONTRACT);
-                    assert_eq!(request.operation, "invoke");
+                    assert_eq!(request.capability, CAPABILITY);
+                    assert_eq!(request.interface, contract::INTERFACE_ID_STR);
+                    assert_eq!(
+                        request.operation,
+                        contract::OP_PREPARE_FRESH_SESSION.as_str()
+                    );
                     assert_eq!(request.kind, bmux_plugin_sdk::ServiceKind::Command);
-                    let Request::PrepareFreshSession { existing } =
-                        serde_json::from_slice(&request.payload).unwrap()
+                    let Some(Request::PrepareFreshSession { existing }) =
+                        Request::decode(&request.operation, &request.payload)
                     else {
                         panic!("wrong typed callback");
                     };
                     observed.fetch_add(1, Ordering::Relaxed);
-                    Ok(
-                        serde_json::to_vec(&Response::PrepareFreshSession(Ok(existing.unwrap())))
-                            .unwrap(),
-                    )
+                    Ok(Response::PrepareFreshSession(Ok(existing.unwrap()))
+                        .frame()
+                        .unwrap())
                 })
             });
         let (sender, _) = mpsc::channel(1);
@@ -260,31 +698,30 @@ mod tests {
     }
 
     #[test]
-    fn callback_wire_rejects_unknown_authority_and_preserves_nested_results() {
-        let request = Request::CancelGeneration {
-            generation: uuid::Uuid::new_v4(),
-        };
-        let value = serde_json::to_value(&request).unwrap();
-        let decoded: Request = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
-        let mut forged = value;
-        forged["arguments"]["activation"] = serde_json::json!("forged");
-        assert!(serde_json::from_value::<Request>(forged).is_err());
-        assert!(
-            serde_json::from_str::<Request>(r#"{"operation":"future_callback","arguments":{}}"#)
-                .is_err()
-        );
+    fn callbacks_cross_as_their_operation_and_preserve_nested_results() {
+        let generation = uuid::Uuid::new_v4();
+        let request = Request::CancelGeneration { generation };
+        let (operation, payload) = request.call().unwrap();
+        assert_eq!(operation, contract::OP_CANCEL_GENERATION.as_str());
+        assert!(matches!(
+            Request::decode(&operation, &payload),
+            Some(Request::CancelGeneration { generation: decoded }) if decoded == generation
+        ));
+        assert!(Request::decode(contract::OP_REDRAW.as_str(), &payload).is_none());
+        assert!(Request::decode("invoke", &payload).is_none());
         let response = Response::GenerationStatus(Ok(Box::new(GenerationStatus {
             session_id: None,
             result: Some(Err(PluginTuiHostError::PermissionDenied(
                 "denied".to_owned(),
             ))),
         })));
-        let encoded = serde_json::to_vec(&response).unwrap();
-        let decoded: Response = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            serde_json::to_value(decoded).unwrap()
-        );
+        let frame = response.frame().unwrap();
+        let decoded = Response::decode(contract::OP_POLL_GENERATION.as_str(), &frame).unwrap();
+        assert!(matches!(
+            decoded,
+            Response::GenerationStatus(Ok(status))
+                if status.session_id.is_none()
+                    && status.result == Some(Err(PluginTuiHostError::PermissionDenied("denied".to_owned())))
+        ));
     }
 }

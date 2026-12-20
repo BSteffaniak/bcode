@@ -1,0 +1,88 @@
+/// The selected frontend's typed TUI host callbacks: clipboard and redraw, session
+/// observers, observable generation, judgement setup, usage, fresh sessions, working
+/// documents and structured output. A frontend component calls them through its
+/// invocation-bound host port; no daemon or runtime handle crosses. Payloads owned by
+/// other models (session views, generation requests and results, usage, judgement
+/// setup) cross as their JSON.
+plugin bcode.tui_host version 1;
+
+capability TUI_HOST = bcode.tui.host;
+
+/// TUI host callbacks. Every operation is a command.
+@capability(TUI_HOST)
+@interface-version(1)
+interface tui-host {
+    /// A host capability failure.
+    variant host-error {
+        /// The host does not support the capability.
+        unsupported(string),
+        /// The plugin may not use the capability.
+        permission_denied(string),
+        /// The plugin asked for an invalid operation.
+        invalid_request(string),
+        /// The host failed while preparing the operation.
+        internal(string),
+    }
+
+    /// One bounded observation of host-owned generation.
+    record generation-status {
+        /// The generation's session, once known.
+        session_id: uuid?,
+        /// The terminal outcome (a `PluginStructuredGenerationResult`), once finished.
+        result: result<json, host-error>?,
+    }
+
+    /// A session's usage page request.
+    record collect-usage-request {
+        /// The session.
+        session_id: uuid,
+        /// The query (a `SessionUsageQuery`).
+        query: json,
+    }
+
+    /// Copy text using the frontend-owned clipboard policy.
+    command copy-text(text: string) -> result<unit, host-error>;
+
+    /// Invalidate the owning frontend only.
+    command redraw() -> unit;
+
+    /// Open one bounded semantic session observer (a `PluginSessionViewSubscriptionRequest`).
+    command subscribe-session(request: json) -> result<uuid, host-error>;
+
+    /// Read one observer update (an optional `PluginSessionViewUpdate`), without replay.
+    command poll-session(subscription: uuid) -> result<json, host-error>;
+
+    /// Release one observer owned by this callback port.
+    command close-session(subscription: uuid) -> result<unit, host-error>;
+
+    /// Start observable generation exactly once (a `PluginStructuredGenerationRequest`).
+    command start-generation(request: json) -> result<uuid, host-error>;
+
+    /// Read a generation's observation and outcome without starting new work.
+    command poll-generation(generation: uuid) -> result<generation-status, host-error>;
+
+    /// Request cancellation; not terminal acknowledgement.
+    command cancel-generation(generation: uuid) -> result<unit, host-error>;
+
+    /// Whether a judgement setup selection (a `SetupSelection`) is valid.
+    command validate-judgement-setup(selection: json) -> result<bool, host-error>;
+
+    /// The judgement setup catalog (a `SetupCatalog`).
+    command judgement-setup() -> result<json, host-error>;
+
+    /// A usage report (a `UsageReport`) for a query (a `UsageQuery`).
+    command usage-report(query: json) -> result<json, host-error>;
+
+    /// A session's usage page (a `SessionUsagePage`).
+    command collect-usage(request: collect-usage-request) -> result<json, host-error>;
+
+    /// Prepare a fresh session, reusing `existing` when given.
+    command prepare-fresh-session(existing: uuid?) -> result<uuid, host-error>;
+
+    /// A session's working document (an optional `SessionWorkingDocument`) for a request
+    /// (a `SessionWorkingDocumentRequest`).
+    command session-working-document(request: json) -> result<json, host-error>;
+
+    /// Generate structured output (a `PluginStructuredGenerationResult`) for a request.
+    command generate-structured-output(request: json) -> result<json, host-error>;
+}

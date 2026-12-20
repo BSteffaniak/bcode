@@ -659,7 +659,7 @@ impl PluginTuiPresentation {
         let async_fallback = original_sync.clone();
         let synchronous = binding.clone();
         let services = bmux_plugin_sdk::definition::PluginHostServices::new(move |request| {
-            if request.interface != bcode_plugin_sdk::tui::host::CONTRACT {
+            if request.interface != bcode_plugin_sdk::tui::host::contract::INTERFACE_ID_STR {
                 return original_sync.invoke(request);
             }
             let services = synchronous
@@ -672,11 +672,12 @@ impl PluginTuiPresentation {
             services.invoke(request)
         })
         .with_async(move |request| {
-            let services = if request.interface == bcode_plugin_sdk::tui::host::CONTRACT {
-                binding.lock().ok().and_then(|slot| slot.clone())
-            } else {
-                Some(async_fallback.clone())
-            };
+            let services =
+                if request.interface == bcode_plugin_sdk::tui::host::contract::INTERFACE_ID_STR {
+                    binding.lock().ok().and_then(|slot| slot.clone())
+                } else {
+                    Some(async_fallback.clone())
+                };
             Box::pin(async move {
                 let services =
                     services.ok_or_else(|| bmux_plugin_sdk::PluginError::ServiceProtocol {
@@ -3158,21 +3159,21 @@ library = "libcomposer_fixture.dylib"
         let services = super::host::services(retained, scope).unwrap();
         let requests = [host::Request::Redraw {}, host::Request::JudgementSetup {}];
         for request in requests {
-            let expected = serde_json::to_value(&request).unwrap()["operation"].clone();
+            let (expected, payload) = request.call().unwrap();
             let bytes = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 services.call_service_async(bmux_plugin_sdk::HostServiceOwnedRequest::new(
-                    host::CONTRACT,
+                    host::CAPABILITY,
                     bmux_plugin_sdk::ServiceKind::Command,
-                    host::CONTRACT,
-                    "invoke",
-                    serde_json::to_vec(&request).unwrap(),
+                    host::contract::INTERFACE_ID_STR,
+                    expected.clone(),
+                    payload,
                 )),
             )
             .await
             .expect("bounded application callback")
             .unwrap();
-            let response: host::Response = serde_json::from_slice(&bytes).unwrap();
+            let response = host::Response::decode(&expected, &bytes).unwrap();
             match response {
                 host::Response::Redrawn => assert!(redraw.take()),
                 host::Response::JudgementSetup(Err(PluginTuiHostError::Internal(_))) => {}
@@ -3231,55 +3232,54 @@ library = "libcomposer_fixture.dylib"
             .unwrap();
         let host = Arc::new(Host::default());
         let services = super::host::services(host.clone(), scope.clone()).unwrap();
-        let request = |payload| {
+        let request = |call: &host::Request| {
+            let (operation, payload) = call.call().unwrap();
             bmux_plugin_sdk::HostServiceOwnedRequest::new(
-                host::CONTRACT,
+                host::CAPABILITY,
                 bmux_plugin_sdk::ServiceKind::Command,
-                host::CONTRACT,
-                "invoke",
+                host::contract::INTERFACE_ID_STR,
+                operation,
                 payload,
             )
         };
         let id = bcode_session_models::SessionId::new();
+        let prepare = host::Request::PrepareFreshSession { existing: Some(id) };
         let bytes = services
-            .call_service_async(request(
-                serde_json::to_vec(&host::Request::PrepareFreshSession { existing: Some(id) })
-                    .unwrap(),
-            ))
+            .call_service_async(request(&prepare))
             .await
             .unwrap();
+        let (operation, _) = prepare.call().unwrap();
         assert!(
-            matches!(serde_json::from_slice::<host::Response>(&bytes).unwrap(), host::Response::PrepareFreshSession(Ok(result)) if result == id)
+            matches!(host::Response::decode(&operation, &bytes).unwrap(), host::Response::PrepareFreshSession(Ok(result)) if result == id)
         );
         assert_eq!(host.sessions.load(Ordering::Relaxed), 1);
-        assert!(services.call_service_async(request(br#"{"operation":"prepare_fresh_session","arguments":{"existing":null,"authority":"forged"}}"#.to_vec())).await.is_err());
+        // A frame of another operation never reaches the host.
+        let mut forged = request(&prepare);
+        forged.payload = host::Request::Redraw {}.call().unwrap().1;
+        assert!(services.call_service_async(forged).await.is_err());
         assert_eq!(host.sessions.load(Ordering::Relaxed), 1);
-        let text = serde_json::to_vec(&host::Request::CopyText {
+        let (operation, text) = host::Request::CopyText {
             text: "界e\u{301}".to_owned(),
-        })
+        }
+        .call()
         .unwrap();
         services
             .invoke(bmux_plugin_sdk::HostServiceRequest::new(
-                host::CONTRACT,
+                host::CAPABILITY,
                 bmux_plugin_sdk::ServiceKind::Command,
-                host::CONTRACT,
-                "invoke",
+                host::contract::INTERFACE_ID_STR,
+                &operation,
                 &text,
             ))
             .unwrap();
         assert_eq!(*host.copies.lock().unwrap(), vec!["界e\u{301}".to_owned()]);
-        assert!(
-            services
-                .call_service_async(request(vec![0; host::MAX_BYTES + 1]))
-                .await
-                .is_err()
-        );
+        let mut oversized = request(&host::Request::Redraw {});
+        oversized.payload = vec![0; host::MAX_BYTES + 1];
+        assert!(services.call_service_async(oversized).await.is_err());
         scope.close().unwrap();
         assert!(
             services
-                .call_service_async(request(
-                    serde_json::to_vec(&host::Request::Redraw {}).unwrap()
-                ))
+                .call_service_async(request(&host::Request::Redraw {}))
                 .await
                 .is_err()
         );

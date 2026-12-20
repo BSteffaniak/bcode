@@ -231,53 +231,53 @@ pub(super) fn services(
         let _admission = synchronous_scope
             .try_admit()
             .map_err(|_| protocol_error())?;
-        if request.capability != host::CONTRACT
+        if request.capability != host::CAPABILITY
             || request.kind != bmux_plugin_sdk::ServiceKind::Command
-            || request.interface != host::CONTRACT
-            || request.operation != "invoke"
+            || request.interface != host::contract::INTERFACE_ID_STR
             || request.payload.len() > host::MAX_BYTES
         {
             return Err(protocol_error());
         }
-        let response =
-            match serde_json::from_slice(request.payload).map_err(|_| protocol_error())? {
-                host::Request::CopyText { text } => {
-                    host::Response::CopyText(synchronous_host.copy_text(text))
-                }
-                host::Request::Redraw {} => {
-                    synchronous_host.request_redraw();
-                    host::Response::Redrawn
-                }
-                host::Request::CloseSession { subscription } => {
-                    let result = synchronous_resources
-                        .lock()
-                        .map_err(|_| invalid())
-                        .and_then(|mut resources| {
-                            resources
-                                .subscriptions
-                                .remove(&subscription)
-                                .ok_or_else(invalid)
-                                .map(drop)
-                        });
-                    host::Response::Closed(result)
-                }
-                host::Request::CancelGeneration { generation } => {
-                    let result = synchronous_resources
-                        .lock()
-                        .map_err(|_| invalid())
-                        .and_then(|resources| {
-                            resources
-                                .generations
-                                .get(&generation)
-                                .and_then(Option::as_ref)
-                                .ok_or_else(invalid)
-                                .map(|operation| operation.control.cancel())
-                        });
-                    host::Response::CancellationRequested(result)
-                }
-                _ => return Err(protocol_error()),
-            };
-        serde_json::to_vec(&response).map_err(|_| protocol_error())
+        let response = match host::Request::decode(request.operation, request.payload)
+            .ok_or_else(protocol_error)?
+        {
+            host::Request::CopyText { text } => {
+                host::Response::CopyText(synchronous_host.copy_text(text))
+            }
+            host::Request::Redraw {} => {
+                synchronous_host.request_redraw();
+                host::Response::Redrawn
+            }
+            host::Request::CloseSession { subscription } => {
+                let result = synchronous_resources
+                    .lock()
+                    .map_err(|_| invalid())
+                    .and_then(|mut resources| {
+                        resources
+                            .subscriptions
+                            .remove(&subscription)
+                            .ok_or_else(invalid)
+                            .map(drop)
+                    });
+                host::Response::Closed(result)
+            }
+            host::Request::CancelGeneration { generation } => {
+                let result = synchronous_resources
+                    .lock()
+                    .map_err(|_| invalid())
+                    .and_then(|resources| {
+                        resources
+                            .generations
+                            .get(&generation)
+                            .and_then(Option::as_ref)
+                            .ok_or_else(invalid)
+                            .map(|operation| operation.control.cancel())
+                    });
+                host::Response::CancellationRequested(result)
+            }
+            _ => return Err(protocol_error()),
+        };
+        response.frame().map_err(|_| protocol_error())
     })
     .with_async(move |request| {
         let host = Arc::clone(&host);
@@ -285,18 +285,17 @@ pub(super) fn services(
         let resources = Arc::clone(&resources);
         Box::pin(async move {
             let _admission = scope.try_admit().map_err(|_| protocol_error())?;
-            if request.capability != host::CONTRACT
+            if request.capability != host::CAPABILITY
                 || request.kind != bmux_plugin_sdk::ServiceKind::Command
-                || request.interface != host::CONTRACT
-                || request.operation != "invoke"
+                || request.interface != host::contract::INTERFACE_ID_STR
                 || request.payload.len() > host::MAX_BYTES
             {
                 return Err(protocol_error());
             }
-            let request: host::Request =
-                serde_json::from_slice(&request.payload).map_err(|_| protocol_error())?;
+            let request = host::Request::decode(&request.operation, &request.payload)
+                .ok_or_else(protocol_error)?;
             let response = dispatch(host.as_ref(), &scope, &resources, request).await;
-            let bytes = serde_json::to_vec(&response).map_err(|_| protocol_error())?;
+            let bytes = response.frame().map_err(|_| protocol_error())?;
             if bytes.len() > host::MAX_BYTES {
                 return Err(protocol_error());
             }
