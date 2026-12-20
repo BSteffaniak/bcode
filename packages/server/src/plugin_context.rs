@@ -2747,7 +2747,7 @@ library = "libtest_wait_second.dylib"
         }
     }
 
-    /// Routing fixtures assert what discovery returns, not how fast: their searches'
+    /// Routing and composer fixtures assert what discovery returns, not how fast: their searches'
     /// `timeout_ms` budget is measured on a clock that stands still, so slow host
     /// authorization round trips on a loaded machine cannot end them with `time_limit`.
     #[derive(Default)]
@@ -2854,7 +2854,7 @@ library = "libtest_wait_second.dylib"
             ),
             crate::tests::shared_test_plugin(
                 include_str!("../../../plugins/filesystem-plugin/bcode-plugin.toml"),
-                bcode_filesystem_plugin::plugin_definition,
+                bcode_filesystem_plugin::plugin_definition_with_search_clock::<StillSearchClock>,
             ),
             crate::tests::shared_test_plugin(
                 include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
