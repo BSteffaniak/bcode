@@ -301,20 +301,9 @@ In `on` mode, Bcode may automatically activate matching skills, but this should 
 
 ## Plugin interface
 
-Skills use a versioned service interface so folder skills and plugin-provided skills can share one host path.
-
-Interface ID:
-
-```text
-bcode.skill/v1
-```
-
-Operations:
-
-* `list`: return compact `SkillSummary` values.
-* `describe`: return validated metadata and diagnostics for a skill.
-* `context`: return bounded prompt/context text for a skill activation.
-* `invoke`: optional operation for plugin-backed behavior.
+No plugin service interface provides skills yet: skills come from skill folders. A skill
+provider contract, when one is added, will be declared in BPDL like the other plugin
+interfaces.
 
 Folder-based skills are handled by the server-side registry. Plugin-provided skills should not receive direct filesystem or shell privileges; they must still route execution through Bcode tools and permissions.
 

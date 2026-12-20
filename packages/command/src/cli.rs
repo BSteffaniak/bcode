@@ -15,9 +15,6 @@ pub const CLI_CLASSIFY_CONTRACT: &str = "bcode.cli.classify/v1";
 /// Local-authorized JSON `CliArgvRequest` -> `CliOutcome`, exactly once.
 pub const CLI_INVOKE_CONTRACT: &str = "bcode.cli.invoke/v1";
 
-/// Versioned application extension contract; never exposed as a model tool.
-pub const CLI_EXTENSION_CONTRACT: &str = "bcode.cli/v1";
-
 /// Inert per-command policy supplied alongside the shared command declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

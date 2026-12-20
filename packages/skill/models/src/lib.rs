@@ -14,21 +14,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
-/// Plugin service interface for skill providers.
-pub const SKILL_INTERFACE_ID: &str = "bcode.skill/v1";
-
-/// Operation to list compact skill summaries.
-pub const OP_LIST_SKILLS: &str = "list";
-
-/// Operation to describe one skill.
-pub const OP_DESCRIBE_SKILL: &str = "describe";
-
-/// Operation to load bounded skill model context.
-pub const OP_SKILL_CONTEXT: &str = "context";
-
-/// Operation to invoke optional plugin-backed skill behavior.
-pub const OP_INVOKE_SKILL: &str = "invoke";
-
 /// Stable skill identifier.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -294,7 +279,7 @@ pub enum SkillDiagnosticSeverity {
     Error,
 }
 
-/// Response to `OP_LIST_SKILLS`.
+/// Compact skill summaries and the diagnostics found while listing them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillList {
     pub skills: Vec<SkillSummary>,
