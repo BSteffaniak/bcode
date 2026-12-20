@@ -125,6 +125,39 @@ fn runtime_work_settled(inputs: &[LiveInput]) -> bool {
     open.is_empty()
 }
 
+/// How long a wait may go without any new session input before it fails as stalled.
+const STALL_WINDOW: Duration = Duration::from_secs(60);
+
+/// A wait for a turn that fails when the session stops progressing, never at a deadline: a
+/// loaded machine slows a turn, but its history keeps growing until the turn settles. A turn
+/// that never starts (its wakeup lost) stalls at once.
+struct Progress {
+    latest: Option<u64>,
+    since: std::time::Instant,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            latest: None,
+            since: std::time::Instant::now(),
+        }
+    }
+
+    /// Record the newest position seen; fail once it has not advanced for [`STALL_WINDOW`].
+    fn observe(&mut self, latest: Option<u64>, what: &str) -> TestResult<()> {
+        if latest > self.latest {
+            self.latest = latest;
+            self.since = std::time::Instant::now();
+            return Ok(());
+        }
+        require(
+            self.since.elapsed() < STALL_WINDOW,
+            &format!("{what}: the session stalled (no new input for {STALL_WINDOW:?})"),
+        )
+    }
+}
+
 async fn exercise(client: &BcodeClient, root: &Path) -> TestResult<()> {
     super::ready(client).await?;
     let session = client
@@ -186,27 +219,25 @@ async fn oversized_tail_loads_in_byte_bounded_pages(
             &format!("submission accepted: {submitted}"),
         )?;
         let reply = format!("fake: {text}");
-        tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                let HistoryLoaded::Window(window) = load_native(client, tail).await? else {
-                    return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
-                        "tail window expected".into(),
-                    );
-                };
-                let inputs = window
-                    .events
-                    .into_iter()
-                    .map(|event| LiveInput::Durable(Box::new(event)))
-                    .collect::<Vec<_>>();
-                // Wait for the whole turn, not only its reply: the tails compared below are
-                // read one after the other, so history must have stopped growing first.
-                if answered(&inputs, &reply) && runtime_work_settled(&inputs) {
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut progress = Progress::new();
+        loop {
+            let HistoryLoaded::Window(window) = load_native(client, tail).await? else {
+                return Err("tail window expected".into());
+            };
+            let latest = window.events.last().map(|event| event.sequence);
+            let inputs = window
+                .events
+                .into_iter()
+                .map(|event| LiveInput::Durable(Box::new(event)))
+                .collect::<Vec<_>>();
+            // Wait for the whole turn, not only its reply: the tails compared below are read
+            // one after the other, so history must have stopped growing first.
+            if answered(&inputs, &reply) && runtime_work_settled(&inputs) {
+                break;
             }
-        })
-        .await??;
+            progress.observe(latest, &format!("turn {turn}"))?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     let HistoryLoaded::Window(native) = load_native(client, tail).await? else {
         return Err("tail window expected".into());
@@ -279,23 +310,22 @@ async fn stream_turn(
     let reply = format!("fake: {text}");
     let mut inputs = Vec::new();
     let mut cursor = start.cursor;
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while !answered(&inputs, &reply) {
-            let batch = live(router, session, Some(cursor)).await?;
-            require(
-                batch.continuity == Continuity::Continuous,
-                "an attached feed resumes continuously",
-            )?;
-            require(
-                batch.cursor.epoch == cursor.epoch && batch.cursor.offset >= cursor.offset,
-                "cursors advance monotonically within one epoch",
-            )?;
-            cursor = batch.cursor;
-            inputs.extend(batch.inputs);
-        }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-    })
-    .await??;
+    // Each poll waits for new input (the long poll), so the turn is followed by its progress.
+    let mut progress = Progress::new();
+    while !answered(&inputs, &reply) {
+        let batch = live(router, session, Some(cursor)).await?;
+        require(
+            batch.continuity == Continuity::Continuous,
+            "an attached feed resumes continuously",
+        )?;
+        require(
+            batch.cursor.epoch == cursor.epoch && batch.cursor.offset >= cursor.offset,
+            "cursors advance monotonically within one epoch",
+        )?;
+        cursor = batch.cursor;
+        inputs.extend(batch.inputs);
+        progress.observe(Some(cursor.offset), "the streamed turn")?;
+    }
     let sequences = durable_sequences(&inputs);
     require(
         sequences.windows(2).all(|pair| pair[0] < pair[1]),

@@ -12778,6 +12778,18 @@ fn steering_refusal(
     }
 }
 
+/// Test fixtures order work between a submission's preparation and its admission lock.
+#[cfg(test)]
+async fn before_submission_admission() {
+    if let Ok(hook) = tests::BEFORE_SUBMISSION_ADMISSION.try_with(Arc::clone) {
+        hook().await;
+    }
+}
+
+#[cfg(not(test))]
+#[allow(clippy::unused_async)] // Mirrors the awaited test fixture hook.
+async fn before_submission_admission() {}
+
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_prompt_submission_inner(
     state: &Arc<ServerState>,
@@ -12813,9 +12825,13 @@ async fn enqueue_prompt_submission_inner(
         &admission,
     ))
     .await?;
-    let handle = live_submission_runtime(state, session_id).await;
+    before_submission_admission().await;
     let admission_lock = turn_admission_lock(state, session_id).await;
     let admission_guard = admission_lock.lock().await;
+    // An idle runtime retires under this lock once it finds no pending submission, so only a
+    // runtime looked up while holding it stays live until the acceptance below is durable. One
+    // looked up before could retire in between and drop the wakeup on its closed channel.
+    let handle = live_submission_runtime(state, session_id).await;
     let previous = state
         .sessions
         .submission(session_id, submission_id.clone())
@@ -57864,6 +57880,108 @@ library = "libbcode_shell_plugin.dylib"
         drop(state);
     }
 
+    /// A follow-up submitted while its session's runtime retires (an idle actor closes its
+    /// channels under the turn admission lock) still starts: it is woken in a live runtime,
+    /// never in the retired one, whose closed channel would drop the only wakeup.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_follow_up_submitted_while_its_runtime_retires_still_starts() {
+        let workspace = tempfile::tempdir().unwrap();
+        let sessions = SessionManager::persistent(workspace.path().join("sessions")).unwrap();
+        let session_id = sessions
+            .create_session(None, test_working_directory())
+            .await
+            .unwrap()
+            .id;
+        let state = Arc::new(test_server_state(sessions));
+        state.share(&state);
+        // The runtime that will retire: this test owns its receiving ends.
+        let (followup_commands, followups) = mpsc::channel(1);
+        let (steering_commands, steering) = mpsc::channel(1);
+        let (cancel_commands, cancels) = mpsc::channel(1);
+        let retiring_turn = Arc::new(Mutex::new(None));
+        state.session_runtimes.lock().await.insert(
+            session_id,
+            SessionRuntimeHandle {
+                followup_commands,
+                steering_commands,
+                cancel_commands,
+                queued_followups: Arc::new(ActivityCounter::new(0)),
+                queued_steering: Arc::new(ActivityCounter::new(0)),
+                phase: Arc::new(ActivityMutex::new(SessionRuntimePhase::Idle)),
+                current_turn: Arc::clone(&retiring_turn),
+            },
+        );
+        let receivers = Arc::new(std::sync::Mutex::new(Some((followups, steering, cancels))));
+        // The submission has prepared its admission when the idle runtime retires, exactly as
+        // `run_session_runtime_inner` does: under the admission lock, close and deregister.
+        let retire: tests::SubmissionAdmissionHook = {
+            let state = Arc::clone(&state);
+            Arc::new(move || {
+                let state = Arc::clone(&state);
+                let receivers = Arc::clone(&receivers);
+                let retiring_turn = Arc::clone(&retiring_turn);
+                Box::pin(async move {
+                    let lock = turn_admission_lock(&state, session_id).await;
+                    let _guard = lock.lock().await;
+                    drop(receivers.lock().unwrap().take());
+                    remove_session_runtime_if_current(&state, session_id, &retiring_turn).await;
+                })
+            })
+        };
+        let mut mutations = state.sessions.subscribe_mutations();
+        let receipt = tests::BEFORE_SUBMISSION_ADMISSION
+            .scope(
+                retire,
+                enqueue_prompt_submission(
+                    &state,
+                    session_id,
+                    ClientId::new(),
+                    bcode_session_models::SubmissionId("during-retirement".into()),
+                    "queued while retiring".into(),
+                    bcode_session_models::SubmissionPlacement::FollowUp,
+                    false,
+                    bcode_session_models::TurnAdmissionMetadata::default(),
+                ),
+            )
+            .await
+            .unwrap();
+        let live = state
+            .session_runtimes
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned();
+        assert!(
+            live.is_some_and(|handle| !handle.followup_commands.is_closed()),
+            "the pending submission has a live runtime to start it"
+        );
+        // The live runtime activates it; each session mutation re-checks.
+        loop {
+            let record = state
+                .sessions
+                .submission(session_id, receipt.submission_id.clone())
+                .await
+                .unwrap()
+                .expect("accepted submission");
+            if !matches!(
+                record.status,
+                bcode_session_models::SubmissionStatus::Pending
+            ) {
+                assert!(matches!(
+                    record.status,
+                    bcode_session_models::SubmissionStatus::Activated { .. }
+                ));
+                break;
+            }
+            match mutations.recv().await {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("session mutations closed"),
+            }
+        }
+        state.request_shutdown();
+        drop(state);
+    }
+
     #[tokio::test]
     async fn clear_queue_cancels_durable_submission_without_activation() {
         let workspace = tempfile::tempdir().unwrap();
@@ -67170,7 +67288,13 @@ library = "libbcode_shell_plugin.dylib"
     tokio::task_local! {
         // Crash fixtures stop after canonical acceptance, before any activation is enqueued.
         pub(super) static AFTER_TURN_ACCEPTANCE: fn();
+        // Ordering fixtures act after a prompt submission is prepared, before it takes the
+        // session's turn admission lock.
+        pub(super) static BEFORE_SUBMISSION_ADMISSION: SubmissionAdmissionHook;
     }
+
+    pub type SubmissionAdmissionHook =
+        Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
     /// The provider-turn bridge only serves `provider-auth/v1` requests, and only when the
     /// request carries the turn's own invocation identity and the caller owns the target provider.

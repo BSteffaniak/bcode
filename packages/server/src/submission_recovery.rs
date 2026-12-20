@@ -364,9 +364,11 @@ async fn resume_inner(
         )
         .await
         .map_err(|error| session_failure(state, &error))?;
-    let handle = live_submission_runtime(state, session_id).await;
     let lock = turn_admission_lock(state, session_id).await;
     let guard = lock.lock().await;
+    // Looked up under the admission lock, so the runtime cannot retire before authorization
+    // makes the submission pending again (see `enqueue_prompt_submission_inner`).
+    let handle = live_submission_runtime(state, session_id).await;
     require_representable_auth_binding(state, session_id).await?;
     let result = state
         .sessions
