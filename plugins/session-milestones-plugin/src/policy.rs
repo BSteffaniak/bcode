@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 
 /// Versioned plugin service boundary, independent of provider wire formats.
 pub const INTERFACE_ID: &str = "bcode.session-milestones/v1";
-/// Host operation bridge; canonical storage and auxiliary execution are host-owned.
-pub const HOST_INTERFACE_ID: &str = "bcode.session-milestones-host/v1";
 
 /// Bounded canonical facts; counts exclude milestone events, queued input and tool details.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

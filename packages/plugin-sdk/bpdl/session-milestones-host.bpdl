@@ -1,0 +1,39 @@
+/// The host's session-milestones bridge: reads, explicit generation and
+/// automatic evaluation of a session's milestones, requested by the milestones
+/// policy plugin. The host owns identities, source ranges, persistence and
+/// auxiliary model execution; reads stay available without the policy plugin.
+/// It is served over the tool-invocation bridge, where it crosses as JSON.
+plugin bcode.session_milestones_host version 1;
+
+capability SESSION_MILESTONES_HOST = bcode.session_milestones.host;
+
+/// Read, generate or evaluate a session's milestones.
+@capability(SESSION_MILESTONES_HOST)
+@interface-version(1)
+interface session-milestones-host {
+    /// The session an operation applies to; it must match the caller's canonical
+    /// command or settled-turn context.
+    @strict
+    record milestones-host-request {
+        /// Canonical session.
+        session_id: uuid,
+    }
+
+    /// Bounded plain-text result; never exposes model prompts or provider errors.
+    @strict
+    record milestones-host-response {
+        /// Whether the operation succeeded or intentionally skipped.
+        success: bool,
+        /// Plain text for native frontend adaptation.
+        text: string,
+    }
+
+    /// One bounded read page, formatted by the host from canonical values.
+    command read(request: milestones-host-request) -> milestones-host-response;
+
+    /// Explicit paid generation under opt-in policy and ordinary host authorization.
+    command generate(request: milestones-host-request) -> milestones-host-response;
+
+    /// Automatic evaluation, requested only by an authenticated settled-turn observer.
+    command evaluate-settled(request: milestones-host-request) -> milestones-host-response;
+}

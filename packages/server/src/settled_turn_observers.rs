@@ -1693,9 +1693,11 @@ mod tests {
                     invocation_id: "observer".into(),
                     request_id: "request".into(),
                     route_id: None,
-                    interface_id: bcode_plugin_sdk::milestones::MILESTONES_HOST_INTERFACE_ID.into(),
-                    operation: "request".into(),
-                    payload: serde_json::json!({"operation":"evaluate_settled", "session_id":session_id}),
+                    interface_id: bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR.into(),
+                    operation: bcode_plugin_sdk::milestones::contract::OP_EVALUATE_SETTLED
+                        .as_str()
+                        .into(),
+                    payload: serde_json::json!({"request": {"session_id": session_id}}),
                 },
             )
         };

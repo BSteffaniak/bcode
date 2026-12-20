@@ -36268,12 +36268,12 @@ async fn resolve_session_plugin_application_request(
             message: "managed command callbacks must retain their authenticated plugin and invocation identity".into(),
         }));
     }
-    if request.interface_id == bcode_plugin_sdk::milestones::MILESTONES_HOST_INTERFACE_ID {
-        let payload =
-            serde_json::from_value::<bcode_plugin_sdk::milestones::MilestonesHostRequest>(
-                request.payload,
-            )
-            .map_err(|_| "invalid milestone request".to_owned())?;
+    if request.interface_id == bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR {
+        let payload = bcode_plugin_sdk::milestones::MilestonesHostRequest::from_bridge_call(
+            &request.operation,
+            request.payload,
+        )
+        .ok_or_else(|| "invalid milestone request".to_owned())?;
         if matches!(
             &payload,
             bcode_plugin_sdk::milestones::MilestonesHostRequest::EvaluateSettled { .. }
@@ -36281,13 +36281,7 @@ async fn resolve_session_plugin_application_request(
         {
             return Err("automatic evaluation requires settled observer authority".into());
         }
-        let target = match &payload {
-            bcode_plugin_sdk::milestones::MilestonesHostRequest::Read { session_id }
-            | bcode_plugin_sdk::milestones::MilestonesHostRequest::Generate { session_id }
-            | bcode_plugin_sdk::milestones::MilestonesHostRequest::EvaluateSettled { session_id } => {
-                *session_id
-            }
-        };
+        let target = payload.session_id();
         if authorized_session_id != Some(target) {
             return Err("milestone request requires matching canonical command context".into());
         }

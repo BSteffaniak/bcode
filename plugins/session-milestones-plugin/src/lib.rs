@@ -11,7 +11,7 @@ use bcode_command::{
     CommandSessionRequirement, CommandSurface, CommandTextFormat, InvokeCommandResponse,
     SlashCommandContribution,
 };
-use bcode_plugin_sdk::milestones::{MilestonesHostRequest, MilestonesHostResponse};
+use bcode_plugin_sdk::milestones::{self, MilestonesHostRequest, MilestonesHostResponse};
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
@@ -93,14 +93,18 @@ fn observer_response(
     {
         return ObserverResponse::NoAction;
     }
+    let (operation, payload) = MilestonesHostRequest::EvaluateSettled {
+        session_id: facts.session_id,
+    }
+    .bridge_call();
     ObserverResponse::Application {
         request: ToolInvocationServiceRequest {
             invocation_id: "settled-turn".into(),
             request_id: format!("settled-{}-{}", facts.session_id, facts.trigger_sequence),
             route_id: None,
-            interface_id: policy::HOST_INTERFACE_ID.into(),
-            operation: "request".into(),
-            payload: serde_json::json!({"operation": "evaluate_settled", "session_id": facts.session_id}),
+            interface_id: milestones::contract::INTERFACE_ID_STR.into(),
+            operation,
+            payload,
         },
     }
 }
@@ -179,16 +183,14 @@ fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
         Ok(request) => request,
         Err(error) => return ServiceResponse::error("invalid_arguments", error),
     };
-    let Ok(payload) = serde_json::to_value(host_request) else {
-        return ServiceResponse::error("encode_failed", "cannot encode milestone request");
-    };
+    let (operation, payload) = host_request.bridge_call();
     let response = context.bridge.request(&ServiceBridgeRequest::InvokeService(
         ToolInvocationServiceRequest {
             invocation_id: COMMAND_ID.into(),
             request_id: format!("{COMMAND_ID}-{session_id}"),
             route_id: None,
-            interface_id: policy::HOST_INTERFACE_ID.into(),
-            operation: "request".into(),
+            interface_id: milestones::contract::INTERFACE_ID_STR.into(),
+            operation,
             payload,
         },
     ));
@@ -302,7 +304,17 @@ mod observer_tests {
         let ObserverResponse::Application { request } = observer_response(&facts) else {
             panic!("eligible turn");
         };
-        assert_eq!(request.payload["operation"], "evaluate_settled");
+        assert_eq!(
+            bcode_plugin_sdk::milestones::MilestonesHostRequest::from_bridge_call(
+                &request.operation,
+                request.payload
+            ),
+            Some(
+                bcode_plugin_sdk::milestones::MilestonesHostRequest::EvaluateSettled {
+                    session_id: facts.session_id
+                }
+            )
+        );
         for excluded in [
             SettledTurn {
                 cancellation_requested: true,

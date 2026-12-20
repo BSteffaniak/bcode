@@ -711,7 +711,7 @@ fn command_application_request_allowed(
                 && bound_identity(&request.invocation_id, bound_id))
     }) && request.route_id.is_none()
         && (request.interface_id == bcode_plugin_sdk::SESSION_DERIVATION_INTERFACE_ID
-            || request.interface_id == bcode_plugin_sdk::milestones::MILESTONES_HOST_INTERFACE_ID
+            || request.interface_id == bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR
             || request.interface_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID)
 }
 
