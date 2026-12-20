@@ -240,7 +240,8 @@ The service answers JSON operations typed in `bcode_atlas_models::plugin`:
   sessions on the plane), with the revision each page was read at.
 * `group` assigns sessions to zone segments for a declared grouper.
 * `decorate` returns badges and a status line for session panels.
-* `bcode.watch_notifications` (optional) pushes changes through the
+* A `plugin-notification/v1` watch of the Atlas interface (optional, a second
+  declared service) pushes changes through the
   [notification channel](#plugin-change-notifications) with the scopes
   `contributions`, `nodes`, `groups` and `decorations`. Atlas never polls: a
   provider without it is read once per resynchronization.
@@ -258,25 +259,31 @@ plugin is the bundled example: it watches the listed repositories' Git metadata
 ## Plugin change notifications
 
 Any plugin service interface can push "my data changed" events instead of being
-polled. The contract is `bcode_plugin_models::notification`; the plugin side is
-`bcode_plugin_sdk::notifications::NotificationFeed`.
+polled. The contract is `plugin-notification/v1`, declared in
+`packages/plugin/models/bpdl/plugin-notification.bpdl` and generated into
+`bcode_plugin_models::notification`; the plugin side is
+`bcode_plugin_sdk::notifications::NotificationFeed`. A notifying plugin declares
+`plugin-notification/v1` beside the watched interface, in its manifest and with
+`bcode_plugin_sdk::notifications::service_contract()` in its registrations.
 
-* **Plugin to daemon.** The daemon opens one long-lived invocation of the
-  reserved `bcode.watch_notifications` operation on each provider of an interface
-  a client subscribes to. The provider emits `PluginNotification { revision,
-  scopes }` events: one when the watch starts, then one per change. `revision` is
+* **Plugin to daemon.** The daemon opens one long-lived `watch` invocation
+  (naming the watched interface) on each provider of an interface a client
+  subscribes to. The provider emits `plugin-notification { revision, scopes }`
+  events: one when the watch starts, then one per change. `revision` is
   the provider's opaque data revision; `scopes` names what changed in the
   interface's own vocabulary (at most 64), and `None` means anything. A plugin
   keeps a `NotificationFeed`, calls `notify(scopes)` from wherever it learns of a
-  change, and answers the operation with `feed.serve(&context)`, which coalesces
+  change, and answers the watch of that interface (`watched_interface`) with
+  `feed.serve(&context)`, which coalesces
   bursts and waits on the invocation's event credit, so a slow consumer never
   makes it queue. Serving plugins must be concurrent (`ConcurrentRustPlugin`):
   the watch holds one of the plugin's declared concurrency slots for its
   lifetime. Streams use their own runtime lane (at most 32 across plugins), so
   they never take capacity from tool, model or query work, and deactivating the
-  runtime cancels them before plugins deactivate. A provider that answers the
-  operation with `unsupported_operation` (or runs exclusively) is reported as
-  unsupported and is not retried.
+  runtime cancels them before plugins deactivate. A provider that does not
+  declare `plugin-notification/v1`, answers the watch with an unsupported
+  interface or operation, or runs exclusively is reported as unsupported and is
+  not retried.
 * **Daemon to client.** A multiplexed subscription connection subscribes with
   `SessionSubscriptionTarget::PluginNotifications { interface_id }` under the
   `plugins` budget (see [Atlas daemon contracts](atlas-daemon-contracts.md#plugin-notifications)).

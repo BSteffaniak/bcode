@@ -1,0 +1,38 @@
+/// Plugin service change notifications: a push channel from a plugin service to the
+/// host. A provider that pushes changes of one of its service interfaces serves this
+/// contract beside it; the host opens one long-lived `watch` of the watched interface
+/// and the provider emits a notification whenever that interface's data changes, until
+/// the host cancels the invocation. What a notification's scopes mean is defined by the
+/// watched interface, not by the host.
+plugin bcode.plugin_notification version 1;
+
+capability PLUGIN_NOTIFICATION = bcode.plugin_notification.provider;
+
+/// Watch one of the provider's service interfaces for changes. The watch is a command
+/// because it holds an invocation open for as long as the host consumes it.
+@capability(PLUGIN_NOTIFICATION)
+@interface-version(1)
+interface plugin-notification {
+    /// Which interface to watch.
+    @strict
+    record watch-subject {
+        /// The watched service interface, one the provider declares (such as `atlas/v1`).
+        interface_id: string,
+    }
+
+    /// One change notification.
+    record plugin-notification {
+        /// The provider's opaque data revision after the change; the host passes it through
+        /// without assuming any order.
+        revision: u64,
+        /// What changed since the provider's previous notification on this watch, in the
+        /// watched interface's vocabulary; absent means anything may have changed.
+        scopes: list<string>?,
+    }
+
+    /// Watch `request.interface_id`: emit one notification as soon as the watch starts
+    /// (scopes absent), then one whenever its data changes, until the host cancels. The
+    /// event credit window is the backpressure: a provider whose consumer is behind waits
+    /// to emit and folds further changes into its next notification.
+    command watch(request: watch-subject) -> unit emits plugin-notification;
+}

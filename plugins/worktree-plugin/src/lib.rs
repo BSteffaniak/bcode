@@ -86,6 +86,9 @@ impl ConcurrentRustPlugin for WorktreePlugin {
             _ if command_service::is_command_request(&context.request) => {
                 invoke_command_service(&context.request)
             }
+            _ if bcode_plugin_sdk::notifications::is_notification_request(&context.request) => {
+                atlas::invoke_notification_service(&self.atlas, &context)
+            }
             _ if atlas::is_atlas_request(&context.request) => {
                 atlas::invoke_atlas_service(&self.atlas, &context)
             }
@@ -618,7 +621,8 @@ bcode_plugin_sdk::define_plugin!(concurrent WorktreePlugin, include_str!("../bco
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::tui_visual::service_contract());
+        .with_service_contract(bcode_plugin_sdk::tui_visual::service_contract())
+        .with_service_contract(bcode_plugin_sdk::notifications::service_contract());
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(worktree_tui_registry),

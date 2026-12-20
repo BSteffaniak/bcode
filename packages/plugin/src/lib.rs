@@ -5707,11 +5707,11 @@ impl<'a> RunningPluginInvocation<'a> {
         Self::counted(metrics, false)
     }
 
-    /// An invocation of `operation`; the notification watch operation is passive.
-    fn service(metrics: &'a PluginExecutorMetrics, operation: &str) -> Self {
+    /// An invocation of `interface_id`; a notification watch is passive.
+    fn service(metrics: &'a PluginExecutorMetrics, interface_id: &str) -> Self {
         Self::counted(
             metrics,
-            operation == bcode_plugin_models::notification::OP_WATCH_NOTIFICATIONS,
+            interface_id == bcode_plugin_models::notification::contract::INTERFACE_ID_STR,
         )
     }
 
@@ -5759,7 +5759,7 @@ fn execute_plugin_service_invocation(
             invocation_id: invocation.id,
         });
     }
-    let mut running = RunningPluginInvocation::service(metrics, &invocation.operation);
+    let mut running = RunningPluginInvocation::service(metrics, &invocation.interface_id);
     let started_at = Instant::now();
     tracing::debug!(
         target: "bcode_plugin::runtime",

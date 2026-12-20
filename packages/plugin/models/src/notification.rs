@@ -1,11 +1,13 @@
-//! Plugin service change notifications: a typed, versioned push channel from a plugin service
-//! to the host and on to subscribed clients.
+//! Plugin service change notifications: a typed push channel from a plugin service to the
+//! host and on to subscribed clients.
 //!
 //! Any plugin service interface can push "my data changed" notifications instead of being
-//! polled. The host opens one long-lived invocation of [`OP_WATCH_NOTIFICATIONS`] on each
-//! provider of an interface that clients subscribe to; the provider answers it by emitting
-//! [`PluginNotification`]s as invocation events until the host cancels the invocation. What a
-//! notification's scopes mean is defined by the interface that carries it, not by the host.
+//! polled. Its provider serves `plugin-notification/v1` ([`contract`], declared in
+//! `bpdl/plugin-notification.bpdl`) beside it; the host opens one long-lived `watch` of the
+//! interface on each provider that clients subscribe to, and the provider answers it by
+//! emitting [`PluginNotification`]s as invocation events until the host cancels the
+//! invocation. What a notification's scopes mean is defined by the watched interface, not by
+//! the host.
 //!
 //! # Plugin to host
 //!
@@ -17,8 +19,8 @@
 //!   `None` means anything may have changed.
 //! * The invocation's event credit window is the backpressure: a provider whose consumer is
 //!   behind waits to emit, and coalesces further changes into its next notification.
-//! * A provider that does not implement the operation answers it with an error; the host then
-//!   reports the provider as [`PluginNotificationStatus::Unsupported`].
+//! * A provider that does not serve `plugin-notification/v1`, or answers the watch with an
+//!   unsupported-interface error, is reported as [`PluginNotificationStatus::Unsupported`].
 //!
 //! # Host to client
 //!
@@ -40,12 +42,31 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Operation every notifying service interface answers with a notification stream.
-pub const OP_WATCH_NOTIFICATIONS: &str = "bcode.watch_notifications";
-/// Current notification contract version.
-pub const PLUGIN_NOTIFICATION_CONTRACT_VERSION: u32 = 1;
-/// Oldest notification contract version hosts accept.
-pub const MIN_PLUGIN_NOTIFICATION_CONTRACT_VERSION: u32 = 1;
+/// The notification contract generated from `bpdl/plugin-notification.bpdl`.
+///
+/// `unused_variables`: the generated plain dispatcher decodes a request body that an
+/// interface whose only operation streams never reads.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub,
+    unused_variables
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/plugin_notification.rs"));
+}
+
+/// Interface identity, operation and endpoint of `plugin-notification/v1`: `watch` (a
+/// [`WatchSubject`] answered by a stream of [`PluginNotification`] events).
+pub use bpdl::plugin_notification as contract;
+/// One change notification, emitted by a provider as an event of its watch invocation.
+pub use bpdl::plugin_notification::PluginNotification;
+/// Which of the provider's interfaces a watch observes.
+pub use bpdl::plugin_notification::WatchSubject;
+
 /// Maximum scopes named by one notification or delivered change.
 pub const MAX_NOTIFICATION_SCOPES: usize = 64;
 /// Maximum UTF-8 bytes of one scope.
@@ -56,13 +77,6 @@ pub const MAX_NOTIFICATION_BYTES: usize = 32 * 1024;
 pub const MAX_NOTIFICATION_PROVIDERS: usize = 64;
 /// Maximum UTF-8 bytes of a status message.
 pub const MAX_NOTIFICATION_MESSAGE_BYTES: usize = 512;
-
-/// Whether `version` is a notification contract version hosts accept.
-#[must_use]
-pub const fn supported_notification_version(version: u32) -> bool {
-    version >= MIN_PLUGIN_NOTIFICATION_CONTRACT_VERSION
-        && version <= PLUGIN_NOTIFICATION_CONTRACT_VERSION
-}
 
 /// Whether `scope` is a valid scope: 1..=[`MAX_NOTIFICATION_SCOPE_BYTES`] bytes without control
 /// characters.
@@ -87,66 +101,63 @@ pub fn normalize_scopes(scopes: Option<Vec<String>>) -> Option<Vec<String>> {
     (scopes.len() <= MAX_NOTIFICATION_SCOPES).then_some(scopes)
 }
 
-/// Request payload of [`OP_WATCH_NOTIFICATIONS`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WatchNotificationsRequest {
-    /// Notification contract version the host speaks.
-    pub contract_version: u32,
-}
-
-impl Default for WatchNotificationsRequest {
-    fn default() -> Self {
-        Self {
-            contract_version: PLUGIN_NOTIFICATION_CONTRACT_VERSION,
-        }
+/// A notification that anything may have changed.
+#[must_use]
+pub const fn everything(revision: u64) -> PluginNotification {
+    PluginNotification {
+        revision,
+        scopes: None,
     }
 }
 
-/// One change notification, emitted by a provider as an event of its watch invocation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginNotification {
-    /// Notification contract version of this event.
-    pub contract_version: u32,
-    /// The provider's opaque data revision after the change.
-    pub revision: u64,
-    /// What changed since the previous notification on this watch, in the interface's
-    /// vocabulary; `None` means anything may have changed.
-    #[serde(default)]
-    pub scopes: Option<Vec<String>>,
+/// The checked request frame of a watch of `interface_id`.
+///
+/// # Errors
+///
+/// Returns an error when the request cannot be encoded.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn watch_payload(interface_id: &str) -> Result<Vec<u8>, String> {
+    let message = bmux_plugin_sdk::encode_service_message(&contract::client::WatchRequest {
+        request: WatchSubject {
+            interface_id: interface_id.to_owned(),
+        },
+    })
+    .map_err(|error| error.to_string())?;
+    bmux_plugin_sdk::service_contract::encode(
+        contract::INTERFACE_ID_STR,
+        contract::SERVICE_CONTRACT,
+        &message,
+    )
+    .map_err(|error| error.to_string())
 }
 
-impl PluginNotification {
-    /// A notification that anything may have changed.
-    #[must_use]
-    pub const fn everything(revision: u64) -> Self {
-        Self {
-            contract_version: PLUGIN_NOTIFICATION_CONTRACT_VERSION,
-            revision,
-            scopes: None,
-        }
-    }
+/// Encode one notification as the watch's typed event frame.
+///
+/// # Errors
+///
+/// Returns an error when the notification cannot be encoded.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode(notification: &PluginNotification) -> Result<Vec<u8>, String> {
+    bmux_plugin_sdk::encode_service_message::<contract::client::WatchEvent>(notification)
+        .map_err(|error| error.to_string())
+}
 
-    /// Decode, version-check and normalize one notification event.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the event is larger than [`MAX_NOTIFICATION_BYTES`], does not
-    /// decode, or uses an unsupported contract version.
-    pub fn decode(payload: &[u8]) -> Result<Self, String> {
-        if payload.len() > MAX_NOTIFICATION_BYTES {
-            return Err("notification too large".to_owned());
-        }
-        let mut notification: Self =
-            serde_json::from_slice(payload).map_err(|error| error.to_string())?;
-        if !supported_notification_version(notification.contract_version) {
-            return Err(format!(
-                "unsupported notification contract version {}",
-                notification.contract_version
-            ));
-        }
-        notification.scopes = normalize_scopes(notification.scopes.take());
-        Ok(notification)
+/// Decode and normalize one notification event frame.
+///
+/// # Errors
+///
+/// Returns an error when the event is larger than [`MAX_NOTIFICATION_BYTES`] or is not a
+/// notification frame.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode(payload: &[u8]) -> Result<PluginNotification, String> {
+    if payload.len() > MAX_NOTIFICATION_BYTES {
+        return Err("notification too large".to_owned());
     }
+    let mut notification =
+        bmux_plugin_sdk::decode_service_message::<contract::client::WatchEvent>(payload)
+            .map_err(|error| error.to_string())?;
+    notification.scopes = normalize_scopes(notification.scopes.take());
+    Ok(notification)
 }
 
 /// The state of one provider's notification stream.
@@ -269,20 +280,21 @@ mod tests {
 
     #[test]
     fn notifications_decode_and_normalize_scopes() {
-        let decoded = PluginNotification::decode(
-            br#"{"contract_version":1,"revision":7,"scopes":["nodes","decorations","nodes"]}"#,
-        )
-        .unwrap();
+        let frame = |scopes: &[&str]| {
+            encode(&PluginNotification {
+                revision: 7,
+                scopes: Some(scopes.iter().map(|scope| (*scope).to_owned()).collect()),
+            })
+            .unwrap()
+        };
+        let decoded = decode(&frame(&["nodes", "decorations", "nodes"])).unwrap();
         assert_eq!(decoded.revision, 7);
         assert_eq!(
             decoded.scopes,
             Some(vec!["decorations".to_owned(), "nodes".to_owned()])
         );
 
-        let widened = PluginNotification::decode(
-            br#"{"contract_version":1,"revision":1,"scopes":["ok","bad\nscope"]}"#,
-        )
-        .unwrap();
+        let widened = decode(&frame(&["ok", "bad\nscope"])).unwrap();
         assert_eq!(widened.scopes, None);
 
         let many: Vec<String> = (0..=MAX_NOTIFICATION_SCOPES)
@@ -290,9 +302,12 @@ mod tests {
             .collect();
         assert_eq!(normalize_scopes(Some(many)), None);
 
-        assert!(PluginNotification::decode(br#"{"contract_version":9,"revision":1}"#).is_err());
-        assert!(PluginNotification::decode(b"not json").is_err());
-        assert!(PluginNotification::decode(&vec![b' '; MAX_NOTIFICATION_BYTES + 1]).is_err());
+        assert_eq!(
+            decode(&encode(&everything(3)).unwrap()).unwrap(),
+            everything(3)
+        );
+        assert!(decode(b"not a frame").is_err());
+        assert!(decode(&vec![b' '; MAX_NOTIFICATION_BYTES + 1]).is_err());
     }
 
     #[test]

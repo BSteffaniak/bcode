@@ -304,10 +304,9 @@ async fn a_lost_daemon_ends_every_subscription_and_a_replacement_serves_new_ones
 mod plugin_notifications {
     use super::*;
     use bcode_plugin_models::notification::{
-        OP_WATCH_NOTIFICATIONS, PluginNotificationChange, PluginNotificationSnapshot,
-        PluginNotificationStatus,
+        PluginNotificationChange, PluginNotificationSnapshot, PluginNotificationStatus,
     };
-    use bcode_plugin_sdk::notifications::NotificationFeed;
+    use bcode_plugin_sdk::notifications::{NotificationFeed, watched_interface};
     use bcode_plugin_sdk::{NativeServiceContext, ServiceResponse};
     use std::sync::LazyLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -327,11 +326,8 @@ mod plugin_notifications {
 
     impl bcode_plugin_sdk::ConcurrentRustPlugin for Notifier {
         fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-            if context.request.operation != OP_WATCH_NOTIFICATIONS {
-                return ServiceResponse::error("unsupported_operation", "unsupported");
-            }
             OPEN_WATCHES.fetch_add(1, Ordering::SeqCst);
-            let response = FEED.serve(&context);
+            let response = serve_watch(&FEED, &context);
             OPEN_WATCHES.fetch_sub(1, Ordering::SeqCst);
             response
         }
@@ -347,10 +343,7 @@ mod plugin_notifications {
 
     impl bcode_plugin_sdk::ConcurrentRustPlugin for PassiveNotifier {
         fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-            if context.request.operation != OP_WATCH_NOTIFICATIONS {
-                return ServiceResponse::error("unsupported_operation", "unsupported");
-            }
-            PASSIVE_FEED.serve(&context)
+            serve_watch(&PASSIVE_FEED, &context)
         }
     }
 
@@ -360,11 +353,27 @@ mod plugin_notifications {
 
     impl bcode_plugin_sdk::RustPlugin for Silent {}
 
+    /// Serve `context` from `feed` when it watches [`INTERFACE`].
+    fn serve_watch(feed: &NotificationFeed, context: &NativeServiceContext) -> ServiceResponse {
+        match watched_interface(&context.request) {
+            Ok(interface) if interface == INTERFACE => feed.serve(context),
+            Ok(_) => ServiceResponse::error("unsupported_interface", "unsupported"),
+            Err(response) => response,
+        }
+    }
+
+    /// A manifest declaring [`INTERFACE`], and the notification contract when `notifying`.
     fn manifest(id: &str, concurrency: &str) -> &'static str {
+        let notifying = if concurrency == "concurrent" {
+            "[[services]]\ninterface_id = \"plugin-notification/v1\"\nname = \"Notifications\"\n\n"
+        } else {
+            ""
+        };
         Box::leak(
             format!(
                 "id = \"{id}\"\nname = \"Notification test\"\nversion = \"0.0.1\"\n\n\
                  [[services]]\ninterface_id = \"{INTERFACE}\"\nname = \"Notifying\"\n\n\
+                 {notifying}\
                  [concurrency]\ntype = \"{concurrency}\"\n\n\
                  [runtime]\ntype = \"native\"\nlibrary = \"libnotification_test.dylib\"\n\
                  abi_version = 5\n"

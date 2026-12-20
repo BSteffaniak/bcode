@@ -1,8 +1,7 @@
 //! Long-lived plugin service notification streams.
 //!
-//! A notification stream is one invocation of
-//! [`OP_WATCH_NOTIFICATIONS`](bcode_plugin_models::notification::OP_WATCH_NOTIFICATIONS) that
-//! stays open while the host consumes it; the provider emits change notifications as ordinary
+//! A notification stream is one `plugin-notification/v1` `watch` invocation
+//! ([`bcode_plugin_models::notification`]) of one watched interface that stays open while the host consumes it; the provider emits change notifications as ordinary
 //! invocation events under the consumer's credit window (see `event_credit`). Streams are
 //! admitted through their own bounded lane, so they never occupy capacity reserved for tool,
 //! model or query work, but each still holds one of its plugin's declared concurrency slots.
@@ -15,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use bcode_plugin_models::notification::{OP_WATCH_NOTIFICATIONS, WatchNotificationsRequest};
+use bcode_plugin_models::notification::contract;
 use tokio::sync::oneshot;
 
 use crate::{
@@ -104,8 +103,8 @@ impl PluginRuntimeHost {
     ///
     /// # Errors
     ///
-    /// Returns an error when the plugin is not loaded, does not declare `interface_id`, runs
-    /// exclusively, or the runtime is shutting down.
+    /// Returns an error when the plugin is not loaded, does not declare `interface_id` or
+    /// `plugin-notification/v1`, runs exclusively, or the runtime is shutting down.
     pub async fn open_notification_stream(
         &self,
         plugin_id: &str,
@@ -120,18 +119,23 @@ impl PluginRuntimeHost {
             plugin_id: plugin_id.to_owned(),
             reason: reason.to_owned(),
         };
-        if !executor
-            .manifest
-            .services
-            .iter()
-            .any(|service| service.interface_id == interface_id)
-        {
+        let declares = |declared: &str| {
+            executor
+                .manifest
+                .services
+                .iter()
+                .any(|service| service.interface_id == declared)
+        };
+        if !declares(interface_id) {
             return Err(unsupported("the plugin does not declare this interface"));
+        }
+        if !declares(contract::INTERFACE_ID_STR) {
+            return Err(unsupported("the plugin does not serve notifications"));
         }
         if matches!(executor.executor, PluginExecutorKind::Exclusive(_)) {
             return Err(unsupported("the plugin runs exclusively"));
         }
-        let payload = serde_json::to_vec(&WatchNotificationsRequest::default())
+        let payload = bcode_plugin_models::notification::watch_payload(interface_id)
             .map_err(|_| unsupported("the watch request did not encode"))?;
         let class = PluginInvocationClass::Service;
         let resource_permit = self
@@ -154,8 +158,8 @@ impl PluginRuntimeHost {
             .insert(invocation_id, cancel.clone());
         let invocation = executor
             .start_service_with_events_scoped(
-                interface_id.to_owned(),
-                OP_WATCH_NOTIFICATIONS.to_owned(),
+                contract::INTERFACE_ID_STR.to_owned(),
+                contract::OP_WATCH.as_str().to_owned(),
                 payload,
                 class,
                 PluginInvocationScope::Global,

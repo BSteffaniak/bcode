@@ -20,6 +20,11 @@ interface_id = "bcode.atlas/v1"
 name         = "Worktree Atlas Contributions"
 
 [[services]]
+description  = "Pushes changes of the worktree Atlas contributions"
+interface_id = "plugin-notification/v1"
+name         = "Worktree Atlas Notifications"
+
+[[services]]
 description  = "Worktree node cards for the Atlas plane"
 interface_id = "tui-visual-adapter/v1"
 name         = "Worktree Node Cards"

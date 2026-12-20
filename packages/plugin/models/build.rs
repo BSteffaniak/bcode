@@ -6,5 +6,6 @@ fn main() {
         "bpdl/interaction-controller.bpdl",
         "interaction_controller.rs",
     );
+    bcode_bpdl_build::generate("bpdl/plugin-notification.bpdl", "plugin_notification.rs");
     bcode_bpdl_build::generate("bpdl/tui-visual-adapter.bpdl", "tui_visual_adapter.rs");
 }

@@ -27,7 +27,6 @@ use bcode_plugin_models::tui_visual::{
     RenderTuiVisualResponse, SerializedTuiRow, SerializedTuiSpan, SerializedTuiStyleRole,
     SerializedTuiToolPresentation, TUI_VISUAL_ADAPTER_CONTRACT_VERSION, contract as visual,
 };
-use bcode_plugin_sdk::notifications::OP_WATCH_NOTIFICATIONS;
 use bcode_plugin_sdk::prelude::*;
 use bcode_worktree_models::WorktreeInfo;
 
@@ -48,12 +47,26 @@ pub fn is_atlas_request(request: &ServiceRequest) -> bool {
     request.interface_id == ATLAS_PLUGIN_INTERFACE_ID
 }
 
-/// Serve one Atlas operation. The notification watch blocks for as long as the host keeps it
-/// open.
+/// Serve a `plugin-notification/v1` watch of the Atlas interface. It blocks for as long as
+/// the host keeps it open.
+pub fn invoke_notification_service(
+    watch: &AtlasWatch,
+    context: &NativeServiceContext,
+) -> ServiceResponse {
+    match bcode_plugin_sdk::notifications::watched_interface(&context.request) {
+        Ok(interface) if interface == ATLAS_PLUGIN_INTERFACE_ID => watch.feed().serve(context),
+        Ok(_) => ServiceResponse::error(
+            "unsupported_interface",
+            "the worktree plugin pushes notifications only for Atlas",
+        ),
+        Err(response) => response,
+    }
+}
+
+/// Serve one Atlas operation.
 pub fn invoke_atlas_service(watch: &AtlasWatch, context: &NativeServiceContext) -> ServiceResponse {
     let request = &context.request;
     let response = match request.operation.as_str() {
-        OP_WATCH_NOTIFICATIONS => return watch.feed().serve(context),
         OP_DESCRIBE => ServiceResponse::json(&contributions()),
         OP_LIST_NODES => match request.payload_json::<ListNodesRequest>() {
             Ok(request) => ServiceResponse::json(&list_nodes(&request, |directory| {
@@ -611,8 +624,6 @@ mod tests {
         };
         assert!(invoke("activate", b"{}").error.is_some());
         assert!(invoke(OP_LIST_NODES, b"not json").error.is_some());
-        // Without a host event stream the watch is refused rather than blocking.
-        assert!(invoke(OP_WATCH_NOTIFICATIONS, b"{}").error.is_some());
         let described = invoke(OP_DESCRIBE, b"{}");
         assert!(described.error.is_none());
         let decoded: AtlasContributions = serde_json::from_slice(&described.payload).unwrap();

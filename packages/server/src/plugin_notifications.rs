@@ -15,9 +15,8 @@
 
 use bcode_plugin::{PluginLoadError, PluginRuntimeHost, StreamingServiceInvocationEvent};
 use bcode_plugin_models::notification::{
-    MAX_NOTIFICATION_MESSAGE_BYTES, MAX_NOTIFICATION_PROVIDERS, PluginNotification,
-    PluginNotificationProvider, PluginNotificationSnapshot, PluginNotificationStatus,
-    normalize_scopes, valid_scope,
+    MAX_NOTIFICATION_MESSAGE_BYTES, MAX_NOTIFICATION_PROVIDERS, PluginNotificationProvider,
+    PluginNotificationSnapshot, PluginNotificationStatus, normalize_scopes, valid_scope,
 };
 use bcode_session_models::application::SessionApplicationFailure as Failure;
 use std::collections::{BTreeMap, VecDeque};
@@ -427,7 +426,7 @@ async fn fold_stream(
     loop {
         match stream.next_event().await {
             Ok(StreamingServiceInvocationEvent::Event(payload)) => {
-                match PluginNotification::decode(&payload) {
+                match bcode_plugin_models::notification::decode(&payload) {
                     Ok(notification) => {
                         received = true;
                         *backoff = RETRY_INITIAL;

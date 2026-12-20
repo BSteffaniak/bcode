@@ -43,7 +43,7 @@ A daemon is idle when it has no work. Work is:
 * session migrations in progress;
 * managed native sessions with live work (a running turn, unsettled background work) for a
   session the daemon still has loaded;
-* running plugin tasks (a plugin's open notification watch, `bcode.watch_notifications`, waits
+* running plugin tasks (a plugin's open notification watch, a `plugin-notification/v1` `watch`, waits
   for changes on behalf of subscribers and is not a task: it is reported as watching);
 * background jobs the daemon follows for their exit notification (a `shell.run` background
   command). Stopping would not kill them (they outlive the daemon, and the next daemon resumes
