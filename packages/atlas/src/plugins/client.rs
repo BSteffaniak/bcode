@@ -1,11 +1,11 @@
 //! The plugin host over the daemon client.
 //!
-//! Providers are the enabled daemon plugins whose manifests declare
-//! [`ATLAS_PLUGIN_INTERFACE_ID`]. They and their change notifications are pushed through one
+//! Providers are the enabled daemon plugins whose manifests declare `atlas/v1`
+//! ([`contract`]). They and their change notifications are pushed through one
 //! plugin notification subscription on a dedicated multiplexed subscription connection; calls
 //! use the ordinary public plugin service invocation, without workspace capabilities.
 
-use bcode_atlas_models::plugin::ATLAS_PLUGIN_INTERFACE_ID;
+use bcode_atlas_models::plugin::contract;
 use bcode_client::BcodeClient;
 use bcode_session_models::{
     SessionSubscriptionBudgets, SessionSubscriptionPayload, SessionSubscriptionTarget,
@@ -47,7 +47,7 @@ impl AtlasPluginHost for ClientPluginHost {
             .map_err(|error| host_error(&error))?;
         let subscription = subscriptions
             .subscribe(SessionSubscriptionTarget::PluginNotifications {
-                interface_id: ATLAS_PLUGIN_INTERFACE_ID.to_owned(),
+                interface_id: contract::INTERFACE_ID_STR.to_owned(),
             })
             .await
             .map_err(|error| host_error(&error))?;
@@ -75,15 +75,15 @@ impl AtlasPluginHost for ClientPluginHost {
     async fn call(
         &self,
         plugin: String,
-        operation: &'static str,
+        operation: String,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, PluginCallError> {
         let response = self
             .client
             .invoke_plugin_service(
                 plugin,
-                ATLAS_PLUGIN_INTERFACE_ID.to_owned(),
-                operation.to_owned(),
+                contract::INTERFACE_ID_STR.to_owned(),
+                operation,
                 payload,
             )
             .await

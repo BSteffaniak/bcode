@@ -1,0 +1,268 @@
+/// Atlas plugin contributions: nodes, zone groupers, panel decorations and view presets a
+/// plugin adds to the Atlas session plane. Every contribution is display data only: it
+/// affects how the plugin's own nodes, zones and badges are presented, never authorization,
+/// dispatch or the presentation of other producers' units. Hosts normalize and validate
+/// every response against the bounds in `bcode_atlas_models::plugin`.
+///
+/// A provider whose contributions change pushes notifications through
+/// `plugin-notification/v1`, naming what changed with the scopes `contributions`, `nodes`,
+/// `groups` and `decorations`.
+plugin bcode.atlas version 1;
+
+import visual = bcode.tui_visual_adapter;
+
+capability ATLAS = bcode.atlas.provider;
+
+/// Read a plugin's Atlas contributions. Every operation is a read-only query.
+@capability(ATLAS)
+@interface-version(1)
+interface atlas {
+    /// One node kind a plugin provides.
+    record node-kind-declaration {
+        /// Plugin-local kind identifier.
+        kind: string,
+        /// Display label, such as "Worktree".
+        label: string,
+        /// Optional description.
+        description: string?,
+        /// Optional rich renderer adapter for this kind's nodes.
+        visual: node-visual-declaration?,
+    }
+
+    /// A serialized visual adapter (a `[[visual_adapters]]` entry of the same plugin,
+    /// invoked through `tui-visual-adapter/v1`) that renders a node kind's visual payload.
+    record node-visual-declaration {
+        /// Artifact schema the adapter is declared for.
+        schema: string,
+        /// Schema version of node payloads.
+        schema_version: u32,
+        /// ID of the plugin's own `[[visual_adapters]]` entry that renders the payload.
+        adapter: string?,
+    }
+
+    /// One zone grouping strategy a plugin provides.
+    record grouper-declaration {
+        /// Plugin-local identifier; views select it qualified as `<plugin>/<id>`.
+        id: string,
+        /// Display label, such as "Branch".
+        label: string,
+        /// Optional description.
+        description: string?,
+    }
+
+    /// A named view preset.
+    record view-preset {
+        /// Plugin-local identifier.
+        id: string,
+        /// Display label, such as "Worktrees".
+        label: string,
+        /// Optional description.
+        description: string?,
+        /// The view settings (Atlas's persisted `ViewSettings` document; unset fields take
+        /// their defaults) a view created from this preset starts with.
+        settings: json,
+    }
+
+    /// Everything a plugin contributes to Atlas.
+    record atlas-contributions {
+        /// Node kinds the plugin provides; empty when it provides no nodes.
+        @default node_kinds: list<node-kind-declaration>,
+        /// Zone grouping strategies.
+        @default groupers: list<grouper-declaration>,
+        /// Named view presets.
+        @default view_presets: list<view-preset>,
+        /// Whether the plugin answers `decorate`.
+        @default decorations: bool,
+    }
+
+    /// What a node-discovery request covers: what the plane currently shows. Providers may
+    /// ignore it.
+    record node-scope {
+        /// Distinct working directories of resident sessions.
+        @default working_directories: list<string>,
+        /// Resident sessions a provider may attach nodes to.
+        @default sessions: list<uuid>,
+    }
+
+    /// Read one page of nodes.
+    @strict
+    record list-nodes-request {
+        /// What to cover.
+        scope: node-scope,
+        /// Opaque cursor from the previous page; absent starts from the beginning.
+        cursor: string?,
+        /// Largest page the host accepts.
+        limit: u32,
+    }
+
+    /// Where a plugin node sits on the plane.
+    @tag("kind")
+    variant node-parent {
+        /// Top level, in the zone a session with these facts would be grouped into.
+        zone {
+            /// Working directory used by directory-based grouping.
+            working_directory: string?,
+            /// Creation time used by date grouping, in Unix milliseconds.
+            created_at_ms: u64?,
+        },
+        /// Nested inside a session panel, beside its children.
+        session {
+            /// The parent session.
+            session_id: uuid,
+        },
+        /// Nested inside another node of the same plugin.
+        node {
+            /// The parent node's key.
+            key: string,
+        },
+    }
+
+    /// A short labelled marker with a semantic role.
+    record atlas-badge {
+        /// Short label.
+        label: string,
+        /// Semantic role resolved by the renderer's theme; absent is plain text.
+        role: visual.style-role?,
+        /// Longer explanation for hover or detail bands.
+        detail: string?,
+    }
+
+    /// Summary, target and named sections, in the tool presentation vocabulary.
+    record node-body {
+        /// One-line summary.
+        @default summary: string?,
+        /// Operation target.
+        @default target: string?,
+        /// Ordered named sections.
+        @default sections: list<visual.section>,
+    }
+
+    /// Renderer-neutral presentation of one plugin node.
+    record node-presentation {
+        /// One-line title.
+        title: string,
+        /// Primary status: its role colours the node's dot and its label follows the title.
+        status: atlas-badge?,
+        /// Further badges.
+        @default badges: list<atlas-badge>,
+        /// Summary, target and sections.
+        @default body: node-body,
+    }
+
+    /// What activating a node does beyond flying to it.
+    @tag("kind")
+    variant node-activation {
+        /// Fly to and select a session.
+        session {
+            /// Target session.
+            session_id: uuid,
+        },
+        /// Invoke one of the plugin's command contributions.
+        command {
+            /// The plugin's command ID.
+            command_id: string,
+        },
+        /// Open one of the plugin's renderer-native surfaces (a `[[tui_surfaces]]` kind).
+        surface {
+            /// Surface kind.
+            surface: string,
+        },
+    }
+
+    /// One node a plugin contributes to the plane.
+    record plugin-node {
+        /// Plugin-owned stable key.
+        key: string,
+        /// A declared node kind.
+        kind: string,
+        /// Where the node sits.
+        parent: node-parent,
+        /// Renderer-neutral presentation.
+        presentation: node-presentation,
+        /// What snapping or activating the node does, beyond flying to it.
+        activation: node-activation?,
+        /// Payload for the kind's visual adapter.
+        visual: json?,
+    }
+
+    /// One page of nodes.
+    record node-page {
+        /// Nodes on this page, at most the requested limit.
+        @default nodes: list<plugin-node>,
+        /// Cursor for the next page, when more remain.
+        next_cursor: string?,
+        /// Revision of the provider's node set this page was read at.
+        revision: u64,
+    }
+
+    /// Facts about one session given to groupers and decorators.
+    record session-subject {
+        /// The session.
+        session_id: uuid,
+        /// Its working directory.
+        working_directory: string,
+        /// Its parent session, when it is a child.
+        parent_id: uuid?,
+        /// Creation time in Unix milliseconds.
+        created_at_ms: u64,
+    }
+
+    /// Assign sessions to zone segments with one declared grouper.
+    @strict
+    record group-request {
+        /// A declared grouper ID.
+        grouper: string,
+        /// Sessions to assign.
+        subjects: list<session-subject>,
+    }
+
+    /// One session's zone segment.
+    record group-assignment {
+        /// The session.
+        session_id: uuid,
+        /// Stable segment key; absent leaves the session ungrouped at this level.
+        segment: string?,
+    }
+
+    /// Zone segments for the sessions of a group request.
+    record group-response {
+        /// One entry per assigned session; sessions left out stay ungrouped at this level.
+        @default assignments: list<group-assignment>,
+    }
+
+    /// Decorate session panels.
+    @strict
+    record decorate-request {
+        /// Sessions to decorate.
+        subjects: list<session-subject>,
+    }
+
+    /// Plugin-owned badges and status for one session panel.
+    record panel-decoration {
+        /// Decorated session.
+        session_id: uuid,
+        /// Badges.
+        @default badges: list<atlas-badge>,
+        /// One status line.
+        status: string?,
+    }
+
+    /// Decorations for the sessions of a decorate request.
+    record decorate-response {
+        /// One entry per decorated session; sessions left out carry no decoration from this
+        /// plugin.
+        @default decorations: list<panel-decoration>,
+    }
+
+    /// Describe the plugin's contributions.
+    query describe() -> atlas-contributions;
+
+    /// Read one page of nodes.
+    query list-nodes(request: list-nodes-request) -> node-page;
+
+    /// Assign sessions to zone segments.
+    query group(request: group-request) -> group-response;
+
+    /// Decorate session panels.
+    query decorate(request: decorate-request) -> decorate-response;
+}

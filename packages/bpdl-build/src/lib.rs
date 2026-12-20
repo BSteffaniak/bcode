@@ -67,6 +67,11 @@ pub const IMPORTABLE: &[(&str, &str, &str)] = &[
         "::bcode_tool::bpdl",
     ),
     (
+        "bcode.tui_visual_adapter",
+        "packages/plugin/models/bpdl/tui-visual-adapter.bpdl",
+        "::bcode_plugin_models::tui_visual::bpdl",
+    ),
+    (
         "bcode.workflow_contracts",
         "packages/workflow/models/bpdl/workflow-contracts.bpdl",
         "::bcode_workflow_models::bpdl",

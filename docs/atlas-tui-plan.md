@@ -424,13 +424,12 @@ itself stays in Atlas. The contracts live in `bcode_atlas_models::plugin` and th
 host plumbing in `bcode_atlas::plugins`; see [Atlas contributions](plugins.md#atlas-contributions)
 for the plugin side.
 
-* **Declaration.** A plugin declares the `bcode.atlas/v1` service in its manifest.
-  Its `describe` operation returns the typed `AtlasContributions`: node kinds,
-  groupers, view presets and whether it decorates panels. Every request and
-  response carries `contract_version` (currently 2; version 1 providers are still
-  accepted); responses outside the supported range are rejected and the provider
-  backs off.
-* **Node providers.** `list_nodes` returns bounded pages (at most 64 nodes, an
+* **Declaration.** A plugin declares the `atlas/v1` service in its manifest (the
+  contract is declared in `packages/atlas/models/bpdl/atlas.bpdl`). Its `describe`
+  query returns `AtlasContributions`: node kinds, groupers, view presets and
+  whether it decorates panels. A description that does not decode or validate is
+  rejected and the provider backs off.
+* **Node providers.** `list-nodes` returns bounded pages (at most 64 nodes, an
   opaque cursor and the revision they were read at) for a `NodeScope` listing the
   working directories of top-level sessions and the visible sessions. Pages are
   re-read only when the provider pushes a change or the scope changes. A node's parent is a zone (grouped like a session with the

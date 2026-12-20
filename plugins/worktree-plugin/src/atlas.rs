@@ -1,4 +1,4 @@
-//! Worktree contributions to the Atlas plane (`bcode.atlas/v1`).
+//! Worktree contributions to the Atlas plane (`atlas/v1`).
 //!
 //! * Each Git worktree of a repository the plane shows becomes a node in that repository's
 //!   zone, titled by its branch.
@@ -17,10 +17,9 @@ use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 
 use bcode_atlas_models::plugin::{
-    ATLAS_PLUGIN_CONTRACT_VERSION, ATLAS_PLUGIN_INTERFACE_ID, AtlasBadge, AtlasContributions,
-    DecorateRequest, DecorateResponse, ListNodesRequest, MAX_NODE_PAGE, NodeKindDeclaration,
-    NodePage, NodeParent, NodePresentation, NodeScope, NodeVisualDeclaration, OP_DECORATE,
-    OP_DESCRIBE, OP_LIST_NODES, PanelDecoration, PluginNode, ViewPreset,
+    AtlasBadge, AtlasContributions, DecorateRequest, DecorateResponse, ListNodesRequest,
+    MAX_NODE_PAGE, NodeKindDeclaration, NodePage, NodeParent, NodePresentation, NodeScope,
+    NodeVisualDeclaration, PanelDecoration, PluginNode, ViewPreset, contract,
 };
 use bcode_atlas_models::{GroupingStrategy, ViewSettings};
 use bcode_plugin_models::tui_visual::{
@@ -44,7 +43,7 @@ const MANAGED_MARKER: [&str; 2] = [".bcode", "worktrees"];
 
 /// Whether `request` targets the Atlas interface.
 pub fn is_atlas_request(request: &ServiceRequest) -> bool {
-    request.interface_id == ATLAS_PLUGIN_INTERFACE_ID
+    request.interface_id == contract::INTERFACE_ID_STR
 }
 
 /// Serve a `plugin-notification/v1` watch of the Atlas interface. It blocks for as long as
@@ -54,7 +53,7 @@ pub fn invoke_notification_service(
     context: &NativeServiceContext,
 ) -> ServiceResponse {
     match bcode_plugin_sdk::notifications::watched_interface(&context.request) {
-        Ok(interface) if interface == ATLAS_PLUGIN_INTERFACE_ID => watch.feed().serve(context),
+        Ok(interface) if interface == contract::INTERFACE_ID_STR => watch.feed().serve(context),
         Ok(_) => ServiceResponse::error(
             "unsupported_interface",
             "the worktree plugin pushes notifications only for Atlas",
@@ -66,33 +65,50 @@ pub fn invoke_notification_service(
 /// Serve one Atlas operation.
 pub fn invoke_atlas_service(watch: &AtlasWatch, context: &NativeServiceContext) -> ServiceResponse {
     let request = &context.request;
-    let response = match request.operation.as_str() {
-        OP_DESCRIBE => ServiceResponse::json(&contributions()),
-        OP_LIST_NODES => match request.payload_json::<ListNodesRequest>() {
-            Ok(request) => ServiceResponse::json(&list_nodes(&request, |directory| {
-                let listed = list_repository(directory);
-                if let Some((root, _)) = &listed {
-                    // Watch before the listing is answered, so no change can fall between.
-                    watch.register(root);
-                }
-                listed
-            })),
-            Err(error) => return invalid(&error),
-        },
-        OP_DECORATE => match request.payload_json::<DecorateRequest>() {
-            Ok(request) => ServiceResponse::json(&decorate(&request)),
-            Err(error) => return invalid(&error),
-        },
-        _ => {
-            return ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported worktree atlas operation",
-            );
+    let operation = request.operation.as_str();
+    match operation {
+        _ if operation == contract::OP_DESCRIBE.as_str() => {
+            answer::<contract::client::DescribeEndpoint>(request, |()| contributions().into())
         }
-    };
-    response.unwrap_or_else(|_| {
-        ServiceResponse::error("encode_failed", "worktree atlas response failed to encode")
-    })
+        _ if operation == contract::OP_LIST_NODES.as_str() => {
+            answer::<contract::client::ListNodesEndpoint>(request, |call| {
+                list_nodes(&call.request.into(), |directory| {
+                    let listed = list_repository(directory);
+                    if let Some((root, _)) = &listed {
+                        // Watch before the listing is answered, so no change can fall between.
+                        watch.register(root);
+                    }
+                    listed
+                })
+                .into()
+            })
+        }
+        _ if operation == contract::OP_DECORATE.as_str() => {
+            answer::<contract::client::DecorateEndpoint>(request, |call| {
+                decorate(&call.request.into()).into()
+            })
+        }
+        _ => ServiceResponse::error(
+            "unsupported_operation",
+            "unsupported worktree atlas operation",
+        ),
+    }
+}
+
+/// Answer one `atlas/v1` call with its checked response frame.
+fn answer<E>(
+    request: &ServiceRequest,
+    respond: impl FnOnce(E::Request) -> E::Response,
+) -> ServiceResponse
+where
+    E: bcode_atlas_models::plugin::TypedServiceEndpoint,
+    E::Request: serde::de::DeserializeOwned,
+    E::Response: serde::Serialize,
+{
+    match bcode_plugin_sdk::decode_endpoint_request::<E>(request) {
+        Ok(call) => bcode_plugin_sdk::endpoint_response::<E>(&respond(call)),
+        Err(error) => error,
+    }
 }
 
 /// Whether `request` targets the plugin's serialized visual adapter
@@ -174,10 +190,6 @@ fn node_card(payload: &serde_json::Value) -> Vec<SerializedTuiRow> {
     rows
 }
 
-fn invalid(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
-}
-
 fn contributions() -> AtlasContributions {
     AtlasContributions {
         node_kinds: vec![NodeKindDeclaration {
@@ -201,7 +213,6 @@ fn contributions() -> AtlasContributions {
             },
         }],
         decorations: true,
-        ..AtlasContributions::new()
     }
 }
 
@@ -327,7 +338,6 @@ fn list_nodes(
         .clamp(1, MAX_NODE_PAGE);
     let end = start.saturating_add(limit).min(nodes.len());
     NodePage {
-        contract_version: ATLAS_PLUGIN_CONTRACT_VERSION,
         nodes: nodes[start..end].to_vec(),
         next_cursor: (end < nodes.len()).then(|| end.to_string()),
         revision,
@@ -388,10 +398,7 @@ fn decorate(request: &DecorateRequest) -> DecorateResponse {
             })
         })
         .collect();
-    DecorateResponse {
-        contract_version: ATLAS_PLUGIN_CONTRACT_VERSION,
-        decorations,
-    }
+    DecorateResponse { decorations }
 }
 
 #[cfg(test)]
@@ -553,7 +560,6 @@ mod tests {
     #[test]
     fn pages_follow_the_cursor_and_revision_tracks_content() {
         let request = |cursor: Option<&str>| ListNodesRequest {
-            contract_version: ATLAS_PLUGIN_CONTRACT_VERSION,
             scope: scope(&["/repo"]),
             cursor: cursor.map(str::to_owned),
             limit: 2,
@@ -580,7 +586,6 @@ mod tests {
         let inside = SessionId::new();
         let outside = SessionId::new();
         let response = decorate(&DecorateRequest {
-            contract_version: ATLAS_PLUGIN_CONTRACT_VERSION,
             subjects: vec![
                 SessionSubject {
                     session_id: inside,
@@ -602,6 +607,20 @@ mod tests {
     }
 
     #[test]
+    fn manifest_declares_the_served_atlas_and_notification_contracts() {
+        let manifest = include_str!("../bcode-plugin.toml");
+        for interface in [
+            contract::INTERFACE_ID_STR,
+            bcode_plugin_sdk::notifications::contract::INTERFACE_ID_STR,
+        ] {
+            assert!(
+                manifest.contains(&format!("interface_id = \"{interface}\"")),
+                "{interface}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_operations_and_bad_payloads_fail_closed() {
         let watch = AtlasWatch::default();
         let invoke = |operation: &str, payload: &[u8]| {
@@ -610,7 +629,7 @@ mod tests {
                 &NativeServiceContext {
                     plugin_id: "bcode.worktree".to_owned(),
                     request: ServiceRequest {
-                        interface_id: ATLAS_PLUGIN_INTERFACE_ID.to_owned(),
+                        interface_id: contract::INTERFACE_ID_STR.to_owned(),
                         operation: operation.to_owned(),
                         payload: payload.to_vec(),
                     },
@@ -623,10 +642,21 @@ mod tests {
             )
         };
         assert!(invoke("activate", b"{}").error.is_some());
-        assert!(invoke(OP_LIST_NODES, b"not json").error.is_some());
-        let described = invoke(OP_DESCRIBE, b"{}");
+        assert!(
+            invoke(contract::OP_LIST_NODES.as_str(), b"not a frame")
+                .error
+                .is_some()
+        );
+        let frame =
+            bcode_plugin_sdk::endpoint_request_payload::<contract::client::DescribeEndpoint>(&())
+                .unwrap();
+        let described = invoke(contract::OP_DESCRIBE.as_str(), &frame);
         assert!(described.error.is_none());
-        let decoded: AtlasContributions = serde_json::from_slice(&described.payload).unwrap();
+        let decoded = bcode_plugin_sdk::decode_endpoint_response_payload::<
+            contract::client::DescribeEndpoint,
+        >(&described.payload)
+        .unwrap();
+        let decoded = AtlasContributions::try_from(decoded).unwrap();
         assert_eq!(decoded.view_presets[0].id, "worktrees");
     }
 }

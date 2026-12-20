@@ -223,20 +223,23 @@ affecting session storage or normal session use.
 
 Plugins can contribute to Atlas, the zoomable session plane
 ([design](atlas-tui-plan.md#plugin-extension-points-m6)), by declaring the
-`bcode.atlas/v1` service:
+`atlas/v1` service:
 
 ```toml
 [[services]]
 description  = "Worktree nodes, a Worktrees view preset and worktree badges for the Atlas plane"
-interface_id = "bcode.atlas/v1"
+interface_id = "atlas/v1"
 name         = "Worktree Atlas Contributions"
 ```
 
-The service answers JSON operations typed in `bcode_atlas_models::plugin`:
+The contract is declared in `packages/atlas/models/bpdl/atlas.bpdl` and generated
+into `bcode_atlas_models::plugin::contract`; the domain types the host validates
+(and their conversions) are in `bcode_atlas_models::plugin`. Its queries, answered
+with the generated frames:
 
 * `describe` returns `AtlasContributions`: node kinds, groupers, view presets,
   and whether the plugin decorates session panels.
-* `list_nodes` pages the plugin's nodes for a scope (the working directories and
+* `list-nodes` pages the plugin's nodes for a scope (the working directories and
   sessions on the plane), with the revision each page was read at.
 * `group` assigns sessions to zone segments for a declared grouper.
 * `decorate` returns badges and a status line for session panels.

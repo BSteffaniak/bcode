@@ -167,7 +167,7 @@ pub enum SessionSubscriptionTarget {
     /// Change notifications pushed by every loaded provider of one plugin service interface,
     /// together with the provider list itself.
     PluginNotifications {
-        /// The service interface, such as `bcode.atlas/v1`.
+        /// The service interface, such as `atlas/v1`.
         interface_id: String,
     },
 }

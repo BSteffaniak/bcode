@@ -9,11 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use bcode_atlas_models::plugin::{
-    ATLAS_PLUGIN_CONTRACT_VERSION, AtlasContributions, DecorateRequest, GroupAssignment,
-    GroupRequest, GrouperDeclaration, MAX_NODE_PAGE, MAX_SCOPE_ENTRIES, MAX_SUBJECTS,
-    NodeKindDeclaration, NodeScope, PanelDecoration, PluginNode, SCOPE_CONTRIBUTIONS,
-    SCOPE_DECORATIONS, SCOPE_GROUPS, SCOPE_NODES, SessionSubject, ViewPreset, normalize_segment,
-    qualified_id, split_qualified_id,
+    AtlasContributions, DecorateRequest, GroupAssignment, GroupRequest, GrouperDeclaration,
+    MAX_NODE_PAGE, MAX_SCOPE_ENTRIES, MAX_SUBJECTS, NodeKindDeclaration, NodeScope,
+    PanelDecoration, PluginNode, SCOPE_CONTRIBUTIONS, SCOPE_DECORATIONS, SCOPE_GROUPS, SCOPE_NODES,
+    SessionSubject, ViewPreset, normalize_segment, qualified_id, split_qualified_id,
 };
 use bcode_atlas_models::{GroupingStrategy, PluginNodeKey};
 use bcode_plugin_models::notification::{
@@ -187,7 +186,6 @@ pub async fn run_task<H: AtlasPluginHost>(
             host,
             plugin,
             GroupRequest {
-                contract_version: ATLAS_PLUGIN_CONTRACT_VERSION,
                 grouper: grouper.clone(),
                 subjects: subjects.clone(),
             },
@@ -198,7 +196,6 @@ pub async fn run_task<H: AtlasPluginHost>(
             host,
             plugin,
             DecorateRequest {
-                contract_version: ATLAS_PLUGIN_CONTRACT_VERSION,
                 subjects: subjects.clone(),
             },
         )

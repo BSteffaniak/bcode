@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use bcode_atlas::graph::{SessionNode, SessionOutline};
 use bcode_atlas::source::{SessionGlance, SubtreeProbe};
-use bcode_atlas_models::plugin::{PanelDecoration, PluginNode};
+use bcode_atlas_models::plugin::{PanelDecoration, PluginNode, contract};
 use bcode_atlas_models::{DataTier, DetailBand, PluginNodeKey};
 use bcode_plugin_models::tui_visual::SerializedTuiRow;
 use bcode_session_models::{SessionActivity, SessionActivityState, SessionId, SessionSummary};
@@ -374,8 +374,8 @@ impl<'a> BandData<'a> {
             }
             BandSubject::Plugin(plugin) => {
                 plugin.key.hash(&mut hasher);
-                // Plugin nodes are bounded and serializable; their JSON is their identity.
-                serde_json::to_string(plugin.node)
+                // Plugin nodes are bounded; their wire JSON is their identity.
+                serde_json::to_string(&contract::PluginNode::from(plugin.node.clone()))
                     .unwrap_or_default()
                     .hash(&mut hasher);
                 match plugin.adapter {
@@ -447,7 +447,7 @@ fn hash_session(session: &SessionData<'_>, band: DetailBand, hasher: &mut Defaul
     session.child_count().hash(hasher);
     for (plugin, decoration) in session.decorations {
         plugin.hash(hasher);
-        serde_json::to_string(decoration)
+        serde_json::to_string(&contract::PanelDecoration::from((*decoration).clone()))
             .unwrap_or_default()
             .hash(hasher);
     }

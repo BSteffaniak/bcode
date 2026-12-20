@@ -16,7 +16,7 @@ name                  = "Worktree Commands"
 
 [[services]]
 description  = "Worktree nodes, a Worktrees view preset and worktree badges for the Atlas plane"
-interface_id = "bcode.atlas/v1"
+interface_id = "atlas/v1"
 name         = "Worktree Atlas Contributions"
 
 [[services]]

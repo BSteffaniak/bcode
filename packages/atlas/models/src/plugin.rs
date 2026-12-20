@@ -1,52 +1,41 @@
 //! Plugin extension contracts for Atlas (milestone M6).
 //!
-//! A plugin takes part in Atlas by declaring the [`ATLAS_PLUGIN_INTERFACE_ID`] service in its
-//! manifest and answering its operations with the typed, JSON-serialized payloads below. Every
-//! contribution is display data only: it affects how the plugin's own nodes, zones and badges
-//! are presented on the plane, never authorization, dispatch or the presentation of other
-//! producers' units.
+//! A plugin takes part in Atlas by serving `atlas/v1` ([`contract`], declared in
+//! `bpdl/atlas.bpdl`). Every contribution is display data only: it affects how the plugin's
+//! own nodes, zones and badges are presented on the plane, never authorization, dispatch or
+//! the presentation of other producers' units.
 //!
-//! * **Node providers** ([`OP_LIST_NODES`]) contribute nodes of the kinds the plugin declares.
+//! * **Node providers** (`list-nodes`) contribute nodes of the kinds the plugin declares.
 //!   Discovery is paged and bounded.
-//! * **Groupers** ([`OP_GROUP`]) add zone strategies, selected in a view as
+//! * **Groupers** (`group`) add zone strategies, selected in a view as
 //!   [`crate::GroupingStrategy::Plugin`] with a [`qualified_id`].
-//! * **Panel decorations** ([`OP_DECORATE`]) add badges and a status line to session panels.
-//! * **View presets** are named [`ViewSettings`] returned by [`OP_DESCRIBE`].
+//! * **Panel decorations** (`decorate`) add badges and a status line to session panels.
+//! * **View presets** are named [`ViewSettings`] returned by `describe`.
+//!
+//! The domain types here keep the bounds, normalization and validation the host applies to
+//! every response; [`wire`](self) conversions (`From`/`TryFrom` with the generated records)
+//! cross them.
 //!
 //! # Change notifications
 //!
-//! Hosts never poll. A provider whose contributions change pushes notifications by answering
-//! the generic
-//! [`OP_WATCH_NOTIFICATIONS`](bcode_plugin_models::notification::OP_WATCH_NOTIFICATIONS)
-//! operation on this interface (see [`bcode_plugin_models::notification`]), naming what changed
-//! with the scopes below: [`SCOPE_CONTRIBUTIONS`], [`SCOPE_NODES`], [`SCOPE_GROUPS`] and
-//! [`SCOPE_DECORATIONS`]. Unknown scopes, and notifications without scopes, make the host
-//! re-read everything of that provider. A provider that does not push is read once when it
-//! appears and again only when the host resynchronizes (after a reconnect).
+//! Hosts never poll. A provider whose contributions change also serves
+//! `plugin-notification/v1` (see [`bcode_plugin_models::notification`]) for this interface,
+//! naming what changed with the scopes below: [`SCOPE_CONTRIBUTIONS`], [`SCOPE_NODES`],
+//! [`SCOPE_GROUPS`] and [`SCOPE_DECORATIONS`]. Unknown scopes, and notifications without
+//! scopes, make the host re-read everything of that provider. A provider that does not push is
+//! read once when it appears and again only when the host resynchronizes (after a reconnect).
 //!
 //! # Presentation
 //!
 //! Node presentation reuses the serialized visual vocabulary plugins already produce for tool
-//! units: semantic [`SerializedTuiStyleRole`]s, and a [`SerializedTuiToolPresentation`] body
-//! with a one-line summary, a target and named sections of styled rows. Those types are
-//! renderer-neutral despite their historical names: roles are resolved by each renderer's
-//! theme. [`NodePresentation::at_band`] selects what each [`DetailBand`] shows, so every
-//! frontend draws plugin nodes the same way without plugin-specific code. A node kind may
-//! additionally name a serialized visual adapter (the existing
-//! `tui-visual-adapter/v1` contract) for a richer renderer-specific body; the generic
-//! presentation always remains the fallback.
-//!
-//! # Compatibility
-//!
-//! Every request and response carries `contract_version`. Hosts send
-//! [`ATLAS_PLUGIN_CONTRACT_VERSION`]; plugins answer with a version they implement, and hosts
-//! reject responses outside [`MIN_ATLAS_PLUGIN_CONTRACT_VERSION`]..=
-//! [`ATLAS_PLUGIN_CONTRACT_VERSION`] rather than guessing. Within a version, unknown fields are
-//! ignored, so additive fields stay compatible.
-//!
-//! Version 2 replaced revision polling with change notifications: the `nodes_revision`
-//! operation and the `refresh_ms` description field are gone. Version 1 providers remain
-//! accepted; hosts ignore their `refresh_ms` and never call `nodes_revision`.
+//! units (`tui-visual-adapter/v1`'s records, imported by the contract): semantic
+//! [`SerializedTuiStyleRole`]s, and a [`SerializedTuiToolPresentation`] body with a one-line
+//! summary, a target and named sections of styled rows. Those types are renderer-neutral
+//! despite their historical names: roles are resolved by each renderer's theme.
+//! [`NodePresentation::at_band`] selects what each [`DetailBand`] shows, so every frontend
+//! draws plugin nodes the same way without plugin-specific code. A node kind may additionally
+//! name a serialized visual adapter (the existing `tui-visual-adapter/v1` contract) for a
+//! richer renderer-specific body; the generic presentation always remains the fallback.
 
 use std::path::PathBuf;
 
@@ -55,25 +44,30 @@ use bcode_plugin_models::tui_visual::{
     bounded_optional_line, valid_section_name,
 };
 use bcode_session_models::SessionId;
-use serde::{Deserialize, Serialize};
 
 use crate::{DetailBand, PluginNodeKey, ViewSettings};
 
-/// Versioned service interface a plugin declares in its manifest to contribute to Atlas.
-pub const ATLAS_PLUGIN_INTERFACE_ID: &str = "bcode.atlas/v1";
-/// Current contract version.
-pub const ATLAS_PLUGIN_CONTRACT_VERSION: u32 = 2;
-/// Oldest contract version hosts accept.
-pub const MIN_ATLAS_PLUGIN_CONTRACT_VERSION: u32 = 1;
+/// The Atlas contract generated from `bpdl/atlas.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/atlas.rs"));
+}
 
-/// Describe the plugin's contributions: [`DescribeRequest`] → [`AtlasContributions`].
-pub const OP_DESCRIBE: &str = "describe";
-/// Read one page of nodes: [`ListNodesRequest`] → [`NodePage`].
-pub const OP_LIST_NODES: &str = "list_nodes";
-/// Assign sessions to zone segments: [`GroupRequest`] → [`GroupResponse`].
-pub const OP_GROUP: &str = "group";
-/// Decorate session panels: [`DecorateRequest`] → [`DecorateResponse`].
-pub const OP_DECORATE: &str = "decorate";
+/// The endpoint trait the generated client's endpoints implement.
+#[cfg(not(target_arch = "wasm32"))]
+pub use bmux_plugin_sdk::TypedServiceEndpoint;
+/// Interface identity, operations and endpoints of `atlas/v1`: `describe`, `list-nodes`,
+/// `group` and `decorate`.
+pub use bpdl::atlas as contract;
+
+mod wire;
 
 /// Maximum node kinds, groupers and view presets in one description (each).
 pub const MAX_DECLARATIONS: usize = 16;
@@ -110,12 +104,6 @@ pub const SCOPE_GROUPS: &str = "groups";
 /// Notification scope: the provider's panel decorations changed.
 pub const SCOPE_DECORATIONS: &str = "decorations";
 
-/// Whether `version` is a contract version hosts accept.
-#[must_use]
-pub const fn supported_version(version: u32) -> bool {
-    version >= MIN_ATLAS_PLUGIN_CONTRACT_VERSION && version <= ATLAS_PLUGIN_CONTRACT_VERSION
-}
-
 /// The view-wide identity of a plugin-local grouper or preset ID: `<plugin>/<id>`.
 #[must_use]
 pub fn qualified_id(plugin: &str, id: &str) -> String {
@@ -144,46 +132,24 @@ pub fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY_BYTES && !key.chars().any(char::is_control)
 }
 
-/// Request for [`OP_DESCRIBE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DescribeRequest {
-    /// Contract version the host speaks.
-    pub contract_version: u32,
-}
-
-impl Default for DescribeRequest {
-    fn default() -> Self {
-        Self {
-            contract_version: ATLAS_PLUGIN_CONTRACT_VERSION,
-        }
-    }
-}
-
-/// Everything a plugin contributes to Atlas, returned by [`OP_DESCRIBE`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Everything a plugin contributes to Atlas, returned by `describe`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct AtlasContributions {
-    /// Contract version of this response.
-    pub contract_version: u32,
     /// Node kinds the plugin provides; empty when it provides no nodes.
-    #[serde(default)]
     pub node_kinds: Vec<NodeKindDeclaration>,
     /// Zone grouping strategies.
-    #[serde(default)]
     pub groupers: Vec<GrouperDeclaration>,
     /// Named view presets.
-    #[serde(default)]
     pub view_presets: Vec<ViewPreset>,
-    /// Whether the plugin answers [`OP_DECORATE`].
-    #[serde(default)]
+    /// Whether the plugin answers `decorate`.
     pub decorations: bool,
 }
 
 impl AtlasContributions {
-    /// An empty description at the current contract version.
+    /// An empty description.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            contract_version: ATLAS_PLUGIN_CONTRACT_VERSION,
             node_kinds: Vec::new(),
             groupers: Vec::new(),
             view_presets: Vec::new(),
@@ -217,16 +183,9 @@ impl AtlasContributions {
     /// # Errors
     ///
     /// Returns an error when:
-    /// * the contract version is unsupported;
     /// * an identifier is invalid or repeated within its list;
     /// * a label is blank.
     pub fn validate(&self) -> Result<(), String> {
-        if !supported_version(self.contract_version) {
-            return Err(format!(
-                "unsupported atlas contract version {}",
-                self.contract_version
-            ));
-        }
         unique_ids(self.node_kinds.iter().map(|kind| (&kind.kind, &kind.label)))?;
         unique_ids(
             self.groupers
@@ -277,17 +236,15 @@ fn unique_ids<'a>(entries: impl Iterator<Item = (&'a String, &'a String)>) -> Re
 }
 
 /// One node kind a plugin provides.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeKindDeclaration {
     /// Plugin-local kind identifier (see [`valid_id`]).
     pub kind: String,
     /// Display label, such as "Worktree".
     pub label: String,
     /// Optional description.
-    #[serde(default)]
     pub description: Option<String>,
     /// Optional rich renderer adapter for this kind's nodes.
-    #[serde(default)]
     pub visual: Option<NodeVisualDeclaration>,
 }
 
@@ -296,7 +253,7 @@ pub struct NodeKindDeclaration {
 /// The adapter is an ordinary `[[visual_adapters]]` manifest entry of the same plugin for
 /// `schema` at `schema_version`, invoked through `tui-visual-adapter/v1`. Renderers
 /// without it, or whose call fails, draw the generic [`NodePresentation`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeVisualDeclaration {
     /// Artifact schema the adapter is declared for.
     pub schema: String,
@@ -305,31 +262,28 @@ pub struct NodeVisualDeclaration {
     /// ID of the plugin's own `[[visual_adapters]]` entry that renders the payload. Renderers
     /// invoke the producing plugin's `tui-visual-adapter/v1` service with it; without
     /// one they draw the generic presentation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
 }
 
 /// One zone grouping strategy a plugin provides.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrouperDeclaration {
     /// Plugin-local identifier; views select `GroupingStrategy::Plugin(qualified_id(..))`.
     pub id: String,
     /// Display label, such as "Branch".
     pub label: String,
     /// Optional description.
-    #[serde(default)]
     pub description: Option<String>,
 }
 
 /// A named view preset.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ViewPreset {
     /// Plugin-local identifier.
     pub id: String,
     /// Display label, such as "Worktrees".
     pub label: String,
     /// Optional description.
-    #[serde(default)]
     pub description: Option<String>,
     /// The settings a view created from this preset starts with.
     pub settings: ViewSettings,
@@ -339,13 +293,11 @@ pub struct ViewPreset {
 ///
 /// The host lists what the plane currently shows, so a provider can scope discovery to it
 /// (for example, the repositories of visible sessions). Providers may ignore it.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NodeScope {
     /// Distinct working directories of resident sessions, at most [`MAX_SCOPE_ENTRIES`].
-    #[serde(default)]
     pub working_directories: Vec<PathBuf>,
     /// Resident sessions a provider may attach nodes to, at most [`MAX_SCOPE_ENTRIES`].
-    #[serde(default)]
     pub sessions: Vec<SessionId>,
 }
 
@@ -361,37 +313,30 @@ impl NodeScope {
     }
 }
 
-/// Request for [`OP_LIST_NODES`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Request for `list-nodes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListNodesRequest {
-    /// Contract version the host speaks.
-    pub contract_version: u32,
     /// What to cover.
     pub scope: NodeScope,
     /// Opaque cursor from the previous page; `None` starts from the beginning.
-    #[serde(default)]
     pub cursor: Option<String>,
     /// Largest page the host accepts, at most [`MAX_NODE_PAGE`].
     pub limit: u32,
 }
 
 /// One page of nodes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodePage {
-    /// Contract version of this response.
-    pub contract_version: u32,
     /// Nodes on this page, at most the requested limit.
-    #[serde(default)]
     pub nodes: Vec<PluginNode>,
     /// Cursor for the next page, when more remain.
-    #[serde(default)]
     pub next_cursor: Option<String>,
     /// Revision of the provider's node set this page was read at.
     pub revision: u64,
 }
 
 /// One node a plugin contributes to the plane.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginNode {
     /// Plugin-owned stable key (see [`valid_key`]); the host pairs it with the plugin ID to
     /// form [`crate::NodeId::Plugin`].
@@ -403,11 +348,9 @@ pub struct PluginNode {
     /// Renderer-neutral presentation.
     pub presentation: NodePresentation,
     /// What snapping or activating the node does, beyond flying to it.
-    #[serde(default)]
     pub activation: Option<NodeActivation>,
     /// Payload for the kind's [`NodeVisualDeclaration`] adapter, at most
     /// [`MAX_VISUAL_PAYLOAD_BYTES`] serialized.
-    #[serde(default)]
     pub visual: Option<serde_json::Value>,
 }
 
@@ -466,18 +409,15 @@ impl PluginNode {
 }
 
 /// Where a plugin node sits on the plane.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeParent {
     /// Top level, in the zone a session with these facts would be grouped into under the
     /// view's grouping (project, worktree, date). Facts that are absent leave the node at the
     /// enclosing level.
     Zone {
         /// Working directory used by directory-based grouping.
-        #[serde(default)]
         working_directory: Option<PathBuf>,
         /// Creation time used by date grouping, in Unix milliseconds.
-        #[serde(default)]
         created_at_ms: Option<u64>,
     },
     /// Nested inside a session panel, beside its children.
@@ -493,15 +433,13 @@ pub enum NodeParent {
 }
 
 /// A short labelled marker with a semantic role.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtlasBadge {
     /// Short label, at most [`MAX_BADGE_LABEL_BYTES`].
     pub label: String,
     /// Semantic role resolved by the renderer's theme; `None` is plain text.
-    #[serde(default)]
     pub role: Option<SerializedTuiStyleRole>,
     /// Longer explanation for hover or detail bands, at most [`MAX_DETAIL_BYTES`].
-    #[serde(default)]
     pub detail: Option<String>,
 }
 
@@ -531,18 +469,15 @@ fn normalize_badges(badges: &mut Vec<AtlasBadge>) {
 }
 
 /// Renderer-neutral presentation of one plugin node.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NodePresentation {
     /// One-line title, at most [`MAX_TITLE_BYTES`].
     pub title: String,
     /// Primary status: its role colours the node's dot and its label follows the title.
-    #[serde(default)]
     pub status: Option<AtlasBadge>,
     /// Further badges, at most [`MAX_BADGES`].
-    #[serde(default)]
     pub badges: Vec<AtlasBadge>,
     /// Summary, target and named sections, in the tool presentation vocabulary.
-    #[serde(default)]
     pub body: SerializedTuiToolPresentation,
 }
 
@@ -671,8 +606,7 @@ impl<'a> BandSection<'a> {
 ///
 /// Commands and surfaces are resolved against the contributing plugin's own declarations; a
 /// renderer that cannot open the target only flies to the node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeActivation {
     /// Fly to and select a session.
     Session {
@@ -713,24 +647,21 @@ impl NodeActivation {
 }
 
 /// Facts about one session given to groupers and decorators.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSubject {
     /// The session.
     pub session_id: SessionId,
     /// Its working directory.
     pub working_directory: PathBuf,
     /// Its parent session, when it is a child.
-    #[serde(default)]
     pub parent_id: Option<SessionId>,
     /// Creation time in Unix milliseconds.
     pub created_at_ms: u64,
 }
 
-/// Request for [`OP_GROUP`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Request for `group`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupRequest {
-    /// Contract version the host speaks.
-    pub contract_version: u32,
     /// A declared [`GrouperDeclaration::id`].
     pub grouper: String,
     /// Sessions to assign, at most [`MAX_SUBJECTS`].
@@ -738,23 +669,19 @@ pub struct GroupRequest {
 }
 
 /// Zone segments for the sessions of a [`GroupRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupResponse {
-    /// Contract version of this response.
-    pub contract_version: u32,
     /// One entry per assigned session; sessions left out stay ungrouped at this level.
-    #[serde(default)]
     pub assignments: Vec<GroupAssignment>,
 }
 
 /// One session's zone segment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupAssignment {
     /// The session.
     pub session_id: SessionId,
     /// Stable segment key, at most [`MAX_SEGMENT_BYTES`]; `None` leaves the session ungrouped
     /// at this level.
-    #[serde(default)]
     pub segment: Option<String>,
 }
 
@@ -764,36 +691,29 @@ pub fn normalize_segment(segment: Option<&str>) -> Option<String> {
     bounded_optional_line(segment, MAX_SEGMENT_BYTES).map(|segment| segment.replace('/', "∕"))
 }
 
-/// Request for [`OP_DECORATE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Request for `decorate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecorateRequest {
-    /// Contract version the host speaks.
-    pub contract_version: u32,
     /// Sessions to decorate, at most [`MAX_SUBJECTS`].
     pub subjects: Vec<SessionSubject>,
 }
 
 /// Decorations for the sessions of a [`DecorateRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecorateResponse {
-    /// Contract version of this response.
-    pub contract_version: u32,
     /// One entry per decorated session; sessions left out carry no decoration from this
     /// plugin.
-    #[serde(default)]
     pub decorations: Vec<PanelDecoration>,
 }
 
 /// Plugin-owned badges and status for one session panel. Display data only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelDecoration {
     /// Decorated session.
     pub session_id: SessionId,
     /// Badges, at most [`MAX_BADGES`].
-    #[serde(default)]
     pub badges: Vec<AtlasBadge>,
     /// One status line, at most [`MAX_DETAIL_BYTES`].
-    #[serde(default)]
     pub status: Option<String>,
 }
 
@@ -862,7 +782,6 @@ mod tests {
                 },
             }],
             decorations: true,
-            ..AtlasContributions::new()
         }
     }
 
@@ -916,20 +835,15 @@ mod tests {
         described.normalize();
         described.validate().unwrap();
 
-        // A version 1 description with its retired refresh interval still decodes.
-        let legacy: AtlasContributions =
-            serde_json::from_str(r#"{"contract_version":1,"refresh_ms":15000}"#).unwrap();
-        legacy.validate().unwrap();
+        AtlasContributions::new().validate().unwrap();
 
         let mut repeated = contributions();
         repeated.groupers.push(repeated.groupers[0].clone());
         assert!(repeated.validate().is_err());
 
-        let future = AtlasContributions {
-            contract_version: ATLAS_PLUGIN_CONTRACT_VERSION + 1,
-            ..AtlasContributions::new()
-        };
-        assert!(future.validate().is_err());
+        // The generated wire carries every field, including the preset's settings document.
+        let wire = contract::AtlasContributions::from(described.clone());
+        assert_eq!(AtlasContributions::try_from(wire).unwrap(), described);
     }
 
     #[test]
@@ -941,8 +855,8 @@ mod tests {
         assert_eq!(node.presentation.badges.len(), 1);
         node.validate(&described).unwrap();
 
-        let text = serde_json::to_string(&node).unwrap();
-        assert_eq!(serde_json::from_str::<PluginNode>(&text).unwrap(), node);
+        let wire = contract::PluginNode::from(node.clone());
+        assert_eq!(PluginNode::from(wire), node);
 
         let mut undeclared = node.clone();
         undeclared.kind = "review".into();

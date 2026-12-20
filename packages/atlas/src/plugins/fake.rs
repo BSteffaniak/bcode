@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use bcode_atlas_models::plugin::contract::{self, client};
 use bcode_atlas_models::plugin::{
-    ATLAS_PLUGIN_CONTRACT_VERSION, ATLAS_PLUGIN_INTERFACE_ID, AtlasContributions, DecorateRequest,
-    DecorateResponse, GroupAssignment, GroupRequest, GroupResponse, ListNodesRequest, NodePage,
-    OP_DECORATE, OP_DESCRIBE, OP_GROUP, OP_LIST_NODES, PanelDecoration, PluginNode,
+    AtlasContributions, DecorateRequest, DecorateResponse, GroupAssignment, GroupRequest,
+    GroupResponse, ListNodesRequest, NodePage, PanelDecoration, PluginNode,
 };
 use bcode_plugin_models::notification::{
     PluginNotificationProvider, PluginNotificationSnapshot, PluginNotificationStatus,
@@ -15,7 +15,9 @@ use bcode_session_models::SessionId;
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 
-use super::host::{AtlasPluginHost, PluginCallError, PluginNotifications};
+use super::host::{
+    AtlasPluginHost, PluginCallError, PluginNotifications, decode_request_frame, response_frame,
+};
 
 /// One fake plugin's answers.
 #[derive(Debug, Clone, Default)]
@@ -95,7 +97,7 @@ impl Inner {
             stream.published = stream.sequence;
         }
         PluginNotificationSnapshot {
-            interface_id: ATLAS_PLUGIN_INTERFACE_ID.to_owned(),
+            interface_id: contract::INTERFACE_ID_STR.to_owned(),
             providers,
         }
     }
@@ -221,7 +223,6 @@ impl FakePluginHost {
         operation: &str,
         payload: &[u8],
     ) -> Result<Vec<u8>, PluginCallError> {
-        let malformed = |error: serde_json::Error| PluginCallError::Malformed(error.to_string());
         self.with(|inner| {
             inner.calls.push((plugin.to_owned(), operation.to_owned()));
             let Some(provider) = inner.providers.get(plugin).cloned() else {
@@ -236,12 +237,14 @@ impl FakePluginHost {
                     message: format!("{operation} failed"),
                 });
             }
-            let version = ATLAS_PLUGIN_CONTRACT_VERSION;
             match operation {
-                OP_DESCRIBE => serde_json::to_vec(&provider.contributions).map_err(malformed),
-                OP_LIST_NODES => {
-                    let request: ListNodesRequest =
-                        serde_json::from_slice(payload).map_err(malformed)?;
+                _ if operation == contract::OP_DESCRIBE.as_str() => {
+                    response_frame::<client::DescribeEndpoint>(&provider.contributions.into())
+                }
+                _ if operation == contract::OP_LIST_NODES.as_str() => {
+                    let request = ListNodesRequest::from(
+                        decode_request_frame::<client::ListNodesEndpoint>(payload)?.request,
+                    );
                     let limit = request.limit as usize;
                     inner.largest_page = inner.largest_page.max(limit);
                     let start = request
@@ -249,17 +252,19 @@ impl FakePluginHost {
                         .and_then(|cursor| cursor.parse::<usize>().ok())
                         .unwrap_or(0);
                     let end = start.saturating_add(limit).min(provider.nodes.len());
-                    serde_json::to_vec(&NodePage {
-                        contract_version: version,
-                        nodes: provider.nodes.get(start..end).unwrap_or_default().to_vec(),
-                        next_cursor: (end < provider.nodes.len()).then(|| end.to_string()),
-                        revision: provider.revision,
-                    })
-                    .map_err(malformed)
+                    response_frame::<client::ListNodesEndpoint>(
+                        &NodePage {
+                            nodes: provider.nodes.get(start..end).unwrap_or_default().to_vec(),
+                            next_cursor: (end < provider.nodes.len()).then(|| end.to_string()),
+                            revision: provider.revision,
+                        }
+                        .into(),
+                    )
                 }
-                OP_GROUP => {
-                    let request: GroupRequest =
-                        serde_json::from_slice(payload).map_err(malformed)?;
+                _ if operation == contract::OP_GROUP.as_str() => {
+                    let request = GroupRequest::from(
+                        decode_request_frame::<client::GroupEndpoint>(payload)?.request,
+                    );
                     inner.largest_batch = inner.largest_batch.max(request.subjects.len());
                     let assignments = request
                         .subjects
@@ -272,15 +277,12 @@ impl FakePluginHost {
                                 .cloned(),
                         })
                         .collect();
-                    serde_json::to_vec(&GroupResponse {
-                        contract_version: version,
-                        assignments,
-                    })
-                    .map_err(malformed)
+                    response_frame::<client::GroupEndpoint>(&GroupResponse { assignments }.into())
                 }
-                OP_DECORATE => {
-                    let request: DecorateRequest =
-                        serde_json::from_slice(payload).map_err(malformed)?;
+                _ if operation == contract::OP_DECORATE.as_str() => {
+                    let request = DecorateRequest::from(
+                        decode_request_frame::<client::DecorateEndpoint>(payload)?.request,
+                    );
                     inner.largest_batch = inner.largest_batch.max(request.subjects.len());
                     let decorations = request
                         .subjects
@@ -288,11 +290,9 @@ impl FakePluginHost {
                         .filter_map(|subject| provider.decorations.get(&subject.session_id))
                         .cloned()
                         .collect();
-                    serde_json::to_vec(&DecorateResponse {
-                        contract_version: version,
-                        decorations,
-                    })
-                    .map_err(malformed)
+                    response_frame::<client::DecorateEndpoint>(
+                        &DecorateResponse { decorations }.into(),
+                    )
                 }
                 _ => Err(PluginCallError::Service {
                     code: "unsupported_operation".into(),
@@ -324,9 +324,9 @@ impl AtlasPluginHost for FakePluginHost {
     fn call(
         &self,
         plugin: String,
-        operation: &'static str,
+        operation: String,
         payload: Vec<u8>,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, PluginCallError>> + Send {
-        std::future::ready(self.answer(&plugin, operation, &payload))
+        std::future::ready(self.answer(&plugin, &operation, &payload))
     }
 }

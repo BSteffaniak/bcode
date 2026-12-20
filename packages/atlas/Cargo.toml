@@ -17,9 +17,9 @@ bcode_config_layers  = { workspace = true }
 bcode_plugin_models  = { workspace = true }
 bcode_session_models = { workspace = true }
 bmux_arrange         = { workspace = true }
+bmux_plugin_sdk      = { workspace = true }
 futures              = { workspace = true, features = ["std"] }
 serde                = { workspace = true, features = ["derive", "std"] }
-serde_json           = { workspace = true }
 thiserror            = { workspace = true, features = ["std"] }
 toml                 = { workspace = true }
 

@@ -622,7 +622,12 @@ bcode_plugin_sdk::define_plugin!(concurrent WorktreePlugin, include_str!("../bco
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
         .with_service_contract(bcode_plugin_sdk::tui_visual::service_contract())
-        .with_service_contract(bcode_plugin_sdk::notifications::service_contract());
+        .with_service_contract(bcode_plugin_sdk::notifications::service_contract())
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            bcode_atlas_models::plugin::contract::INTERFACE_ID,
+            bcode_atlas_models::plugin::contract::SERVICE_CONTRACT,
+            bcode_atlas_models::plugin::bpdl::SERVICE_PACKAGES,
+        ));
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(worktree_tui_registry),

@@ -1,16 +1,21 @@
 //! Typed calls to Atlas plugin services over a byte-level host.
+//!
+//! Requests cross as `atlas/v1`'s checked request frames and responses as its checked response
+//! frames (see [`bcode_atlas_models::plugin::contract`]); the domain types are decoded from the
+//! generated records before the host normalizes and validates them.
 
 use std::future::Future;
 
+use bcode_atlas_models::plugin::contract::client::{
+    DecorateEndpoint, DescribeEndpoint, GroupEndpoint, ListNodesEndpoint,
+};
 use bcode_atlas_models::plugin::{
-    ATLAS_PLUGIN_CONTRACT_VERSION, AtlasContributions, DecorateRequest, DecorateResponse,
-    DescribeRequest, GroupRequest, GroupResponse, ListNodesRequest, NodePage, NodeScope,
-    OP_DECORATE, OP_DESCRIBE, OP_GROUP, OP_LIST_NODES, supported_version,
+    AtlasContributions, DecorateRequest, DecorateResponse, GroupRequest, GroupResponse,
+    ListNodesRequest, NodePage, NodeScope,
 };
 use bcode_plugin_models::notification::PluginNotificationSnapshot;
+use bmux_plugin_sdk::TypedServiceEndpoint;
 use futures::stream::BoxStream;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 
 /// Why a plugin call failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -34,9 +39,6 @@ pub enum PluginCallError {
     /// The response did not decode as the contract's type.
     #[error("malformed plugin response: {0}")]
     Malformed(String),
-    /// The response used a contract version this build does not accept.
-    #[error("unsupported atlas contract version {0}")]
-    UnsupportedVersion(u32),
 }
 
 /// Pushed notification snapshots of the Atlas interface's providers. The stream ends when the
@@ -46,7 +48,7 @@ pub type PluginNotifications = BoxStream<'static, PluginNotificationSnapshot>;
 /// Routes Atlas plugin calls to enabled plugins.
 ///
 /// Implementations push the enabled plugins that declare
-/// [`bcode_atlas_models::plugin::ATLAS_PLUGIN_INTERFACE_ID`], with their change notifications,
+/// `atlas/v1` ([`bcode_atlas_models::plugin::contract`]), with their change notifications,
 /// and invoke that interface through the host's ordinary plugin service invocation.
 /// [`crate::plugins::ClientPluginHost`] (feature `client`) uses the daemon; tests use
 /// [`crate::plugins::FakePluginHost`].
@@ -58,54 +60,104 @@ pub trait AtlasPluginHost: Send + Sync + 'static {
         &self,
     ) -> impl Future<Output = Result<PluginNotifications, PluginCallError>> + Send;
 
-    /// Invoke `operation` of `plugin`'s Atlas service with a JSON payload, returning the
-    /// JSON response payload.
+    /// Invoke `operation` of `plugin`'s Atlas service with a checked request frame, returning
+    /// the checked response frame.
     fn call(
         &self,
         plugin: String,
-        operation: &'static str,
+        operation: String,
         payload: Vec<u8>,
     ) -> impl Future<Output = Result<Vec<u8>, PluginCallError>> + Send;
 }
 
-async fn call_typed<H, Req, Resp>(
-    host: &H,
-    plugin: &str,
-    operation: &'static str,
-    request: &Req,
-) -> Result<Resp, PluginCallError>
-where
-    H: AtlasPluginHost,
-    Req: Serialize + Sync,
-    Resp: DeserializeOwned,
-{
-    let payload = serde_json::to_vec(request)
-        .map_err(|error| PluginCallError::Malformed(error.to_string()))?;
-    let response = host.call(plugin.to_owned(), operation, payload).await?;
-    serde_json::from_slice(&response).map_err(|error| PluginCallError::Malformed(error.to_string()))
+fn malformed(error: &impl std::fmt::Display) -> PluginCallError {
+    PluginCallError::Malformed(error.to_string())
 }
 
-const fn check_version(version: u32) -> Result<(), PluginCallError> {
-    if supported_version(version) {
-        Ok(())
-    } else {
-        Err(PluginCallError::UnsupportedVersion(version))
-    }
+/// The checked request frame of one `E` call.
+///
+/// # Errors
+///
+/// Returns an error when the request cannot be encoded.
+pub fn request_frame<E: TypedServiceEndpoint>(
+    request: &E::Request,
+) -> Result<Vec<u8>, PluginCallError> {
+    let message = bmux_plugin_sdk::encode_service_message(request).map_err(|e| malformed(&e))?;
+    bmux_plugin_sdk::service_contract::encode(
+        E::INTERFACE_ID.as_str(),
+        E::SERVICE_CONTRACT,
+        &message,
+    )
+    .map_err(|error| malformed(&error))
+}
+
+/// Decode one `E` call's checked request frame.
+///
+/// # Errors
+///
+/// Returns an error when `payload` is not `E`'s request frame.
+pub fn decode_request_frame<E: TypedServiceEndpoint>(
+    payload: &[u8],
+) -> Result<E::Request, PluginCallError>
+where
+    E::Request: serde::de::DeserializeOwned,
+{
+    bmux_plugin_sdk::service_contract::decode_for(
+        E::INTERFACE_ID.as_str(),
+        E::SERVICE_CONTRACT,
+        payload,
+    )
+    .and_then(bmux_plugin_sdk::decode_service_message)
+    .map_err(|error| malformed(&error))
+}
+
+/// The checked response frame answering one `E` call.
+///
+/// # Errors
+///
+/// Returns an error when the response cannot be encoded.
+pub fn response_frame<E: TypedServiceEndpoint>(
+    response: &E::Response,
+) -> Result<Vec<u8>, PluginCallError>
+where
+    E::Response: serde::Serialize,
+{
+    bmux_plugin_sdk::encode_service_message(response)
+        .map(|message| bmux_plugin_sdk::service_contract::encode_response(&message))
+        .map_err(|error| malformed(&error))
+}
+
+async fn call_typed<H, E>(
+    host: &H,
+    plugin: &str,
+    request: &E::Request,
+) -> Result<E::Response, PluginCallError>
+where
+    H: AtlasPluginHost,
+    E: TypedServiceEndpoint,
+{
+    let payload = request_frame::<E>(request)?;
+    let response = host
+        .call(plugin.to_owned(), E::OPERATION.as_str().to_owned(), payload)
+        .await?;
+    bmux_plugin_sdk::service_contract::decode_response(&response)
+        .and_then(bmux_plugin_sdk::decode_service_message)
+        .map_err(|error| malformed(&error))
 }
 
 /// Read `plugin`'s contributions, normalized and validated.
 ///
 /// # Errors
 ///
-/// Returns an error when the call fails, the response is malformed or uses an unsupported
-/// version, or the description is invalid.
+/// Returns an error when the call fails, the response is malformed, or the description is
+/// invalid.
 pub async fn describe<H: AtlasPluginHost>(
     host: &H,
     plugin: &str,
 ) -> Result<AtlasContributions, PluginCallError> {
-    let mut contributions: AtlasContributions =
-        call_typed(host, plugin, OP_DESCRIBE, &DescribeRequest::default()).await?;
-    check_version(contributions.contract_version)?;
+    let described = call_typed::<H, DescribeEndpoint>(host, plugin, &()).await?;
+    let mut contributions =
+        AtlasContributions::try_from(described).map_err(PluginCallError::Malformed)?;
     contributions.normalize();
     contributions
         .validate()
@@ -117,7 +169,7 @@ pub async fn describe<H: AtlasPluginHost>(
 ///
 /// # Errors
 ///
-/// Returns an error when the call fails or the response is malformed or unsupported.
+/// Returns an error when the call fails or the response is malformed.
 pub async fn list_nodes<H: AtlasPluginHost>(
     host: &H,
     plugin: &str,
@@ -125,48 +177,60 @@ pub async fn list_nodes<H: AtlasPluginHost>(
     cursor: Option<String>,
     limit: u32,
 ) -> Result<NodePage, PluginCallError> {
-    let page: NodePage = call_typed(
+    let request = ListNodesRequest {
+        scope,
+        cursor,
+        limit,
+    };
+    let page = call_typed::<H, ListNodesEndpoint>(
         host,
         plugin,
-        OP_LIST_NODES,
-        &ListNodesRequest {
-            contract_version: ATLAS_PLUGIN_CONTRACT_VERSION,
-            scope,
-            cursor,
-            limit,
+        &bcode_atlas_models::plugin::contract::client::ListNodesRequest {
+            request: request.into(),
         },
     )
     .await?;
-    check_version(page.contract_version)?;
-    Ok(page)
+    Ok(page.into())
 }
 
 /// Assign sessions to zone segments with one of `plugin`'s groupers.
 ///
 /// # Errors
 ///
-/// Returns an error when the call fails or the response is malformed or unsupported.
+/// Returns an error when the call fails or the response is malformed.
 pub async fn group<H: AtlasPluginHost>(
     host: &H,
     plugin: &str,
     request: GroupRequest,
 ) -> Result<GroupResponse, PluginCallError> {
-    let response: GroupResponse = call_typed(host, plugin, OP_GROUP, &request).await?;
-    check_version(response.contract_version)?;
-    Ok(response)
+    let response = call_typed::<H, GroupEndpoint>(
+        host,
+        plugin,
+        &bcode_atlas_models::plugin::contract::client::GroupRequest {
+            request: request.into(),
+        },
+    )
+    .await?;
+    Ok(response.into())
 }
 
 /// Read `plugin`'s decorations for session panels.
 ///
 /// # Errors
 ///
-/// Returns an error when the call fails or the response is malformed or unsupported.
+/// Returns an error when the call fails or the response is malformed.
 pub async fn decorate<H: AtlasPluginHost>(
     host: &H,
     plugin: &str,
     request: DecorateRequest,
 ) -> Result<DecorateResponse, PluginCallError> {
-    let response: DecorateResponse = call_typed(host, plugin, OP_DECORATE, &request).await?;
-    check_version(response.contract_version)?;
-    Ok(response)
+    let response = call_typed::<H, DecorateEndpoint>(
+        host,
+        plugin,
+        &bcode_atlas_models::plugin::contract::client::DecorateRequest {
+            request: request.into(),
+        },
+    )
+    .await?;
+    Ok(response.into())
 }

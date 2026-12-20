@@ -11,9 +11,8 @@ use bcode_atlas::plugins::{
     PluginNotifications, PluginTask, PluginTaskInput, run_task,
 };
 use bcode_atlas_models::plugin::{
-    ATLAS_PLUGIN_CONTRACT_VERSION, AtlasBadge, AtlasContributions, GrouperDeclaration,
-    NodeKindDeclaration, NodeParent, NodePresentation, PanelDecoration, PluginNode, ViewPreset,
-    qualified_id,
+    AtlasBadge, AtlasContributions, GrouperDeclaration, NodeKindDeclaration, NodeParent,
+    NodePresentation, PanelDecoration, PluginNode, ViewPreset, qualified_id,
 };
 use bcode_atlas_models::{
     BandThresholds, DataTier, DetailBand, FrameId, GroupingStrategy, NamedView, NodeId,
@@ -92,7 +91,6 @@ fn contributions() -> AtlasContributions {
             settings: ViewSettings::default(),
         }],
         decorations: true,
-        ..AtlasContributions::new()
     }
 }
 
@@ -314,7 +312,7 @@ fn node_discovery_is_paged_validated_and_bounded() {
         .host
         .calls()
         .iter()
-        .filter(|(_, operation)| operation == "list_nodes")
+        .filter(|(_, operation)| operation == "list-nodes")
         .count();
     assert_eq!(pages, 3, "stops once the node limit is reached");
     assert_eq!(harness.host.high_water().0, 40);
@@ -442,7 +440,7 @@ fn providers_that_cannot_push_are_read_once_and_starting_streams_wait() {
     let mut plugins = AtlasPlugins::new(PluginLimits::default());
     let mut graph = graph_with(Vec::new());
     let entry = |status| PluginNotificationSnapshot {
-        interface_id: "bcode.atlas/v1".into(),
+        interface_id: "atlas/v1".into(),
         providers: vec![PluginNotificationProvider {
             plugin_id: PLUGIN.into(),
             stream: 9,
@@ -564,12 +562,11 @@ fn disabling_a_plugin_removes_every_contribution() {
 }
 
 #[test]
-fn unsupported_versions_and_failures_back_off_without_contributions() {
+fn invalid_descriptions_and_failures_back_off_without_contributions() {
+    let mut invalid = contributions();
+    invalid.groupers.push(invalid.groupers[0].clone());
     let provider = FakeProvider {
-        contributions: AtlasContributions {
-            contract_version: ATLAS_PLUGIN_CONTRACT_VERSION + 1,
-            ..contributions()
-        },
+        contributions: invalid,
         ..FakeProvider::default()
     };
     let mut harness = Harness::new(provider, Vec::new(), PluginLimits::default());
@@ -577,11 +574,11 @@ fn unsupported_versions_and_failures_back_off_without_contributions() {
     assert_eq!(ran.len(), 1, "one describe, then back off");
     let (_, status) = harness.plugins.providers().next().unwrap();
     assert!(status.contributions.is_none());
-    assert!(status.issue.unwrap().contains("unsupported"));
+    assert!(status.issue.unwrap().contains("repeated"));
 
     harness.host.update(PLUGIN, |provider| {
         provider.contributions = contributions();
-        provider.failing = vec!["list_nodes".into()];
+        provider.failing = vec!["list-nodes".into()];
     });
     harness.now_ms += PluginLimits::default().retry_after_ms;
     harness.settle();
