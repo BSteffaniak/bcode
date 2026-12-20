@@ -684,8 +684,13 @@ mod tests {
         let registration = super::default_agents_plugin();
         let definition = bcode_default_agents_plugin::plugin_definition();
         assert_eq!(definition.metadata.plugin_id, "bcode.default-agents");
-        let embedded: toml::Value =
+        let mut embedded: toml::Value =
             toml::from_str(definition.metadata.manifest_toml.as_deref().unwrap()).unwrap();
+        // The served agent-profile contract adds its checked-frame identity and the schema
+        // JSON callers are bridged through.
+        let declared = embedded.as_table_mut().unwrap();
+        assert!(declared.remove("modeled_service_contracts").is_some());
+        assert!(declared.remove("service_schemas").is_some());
         let mut registered: toml::Value = toml::from_str(registration.manifest_toml).unwrap();
         // Shared declarations add generic dispatch facts without changing any
         // product-owned fields, including the complete default-agent policy.
