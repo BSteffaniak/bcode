@@ -4900,6 +4900,7 @@ async fn load_plugin_session_status(
     Vec<bcode_session_view_models::PluginStatusView>,
     Option<String>,
 ) {
+    use bcode_plugin_sdk::session_status::session_status as status;
     let services = match client.plugin_services().await {
         Ok(services) => services,
         Err(error) => return (Vec::new(), Some(error.to_string())),
@@ -4908,30 +4909,36 @@ async fn load_plugin_session_status(
     let mut first_error = None;
     for service in services
         .into_iter()
-        .filter(|service| service.interface_id == bcode_plugin_sdk::SESSION_STATUS_INTERFACE_ID)
+        .filter(|service| service.interface_id == status::INTERFACE_ID_STR)
     {
         let plugin_id = service.plugin_id.clone();
-        let payload =
-            match serde_json::to_vec(&bcode_plugin_sdk::SessionStatusRequest { session_id }) {
-                Ok(payload) => payload,
-                Err(error) => {
-                    first_error.get_or_insert_with(|| error.to_string());
-                    continue;
-                }
-            };
+        let payload = match bcode_plugin_sdk::endpoint_request_payload::<
+            status::client::SessionStatusEndpoint,
+        >(&status::client::SessionStatusRequest {
+            request: bcode_plugin_sdk::SessionStatusRequest {
+                session_id: session_id.into(),
+            },
+        }) {
+            Ok(payload) => payload,
+            Err(error) => {
+                first_error.get_or_insert_with(|| error.to_string());
+                continue;
+            }
+        };
         match client
             .invoke_plugin_service(
                 service.plugin_id,
-                bcode_plugin_sdk::SESSION_STATUS_INTERFACE_ID.to_owned(),
-                bcode_plugin_sdk::OP_SESSION_STATUS.to_owned(),
+                status::INTERFACE_ID_STR.to_owned(),
+                status::OP_SESSION_STATUS.as_str().to_owned(),
                 payload,
             )
             .await
         {
             Ok(response) if response.error.is_none() => {
-                match serde_json::from_slice::<bcode_plugin_sdk::SessionStatusResponse>(
-                    &response.payload,
-                ) {
+                match bcode_plugin_sdk::decode_endpoint_response_payload::<
+                    status::client::SessionStatusEndpoint,
+                >(&response.payload)
+                {
                     Ok(response) => {
                         contributions.extend(response.contribution.map(|contribution| {
                             bcode_session_view_models::PluginStatusView {

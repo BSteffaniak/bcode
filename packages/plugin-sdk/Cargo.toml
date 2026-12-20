@@ -38,6 +38,7 @@ bmux_tui_components = { workspace = true, features = [
 clap = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
+switchy_uuid = { workspace = true, features = ["serde", "uuid"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 toml = { workspace = true, features = ["display"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
@@ -73,4 +74,6 @@ tui = [
 # `switchy` is named only to select its Tokio backend for hosts (outside
 # `cfg(bmux_plugin_dylib)`); the SDK reaches switchy through bmux, never by name.
 # `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
-ignored = ["bcode_bpdl_build", "switchy"]
+# The BPDL code build.rs generates into OUT_DIR references `switchy_uuid`; machete cannot
+# trace OUT_DIR.
+ignored = ["bcode_bpdl_build", "switchy", "switchy_uuid"]

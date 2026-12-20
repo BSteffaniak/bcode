@@ -1,0 +1,38 @@
+/// Plugin-owned active session status: a frontend asks every plugin that
+/// serves `session-status` for one compact contribution to show near the
+/// composer while it applies. Missing contributors are a no-op.
+plugin bcode.session_status version 1;
+
+capability SESSION_STATUS = bcode.session_status.contributor;
+
+/// Contribute active session status.
+@capability(SESSION_STATUS)
+@interface-version(1)
+interface session-status {
+    /// A request for one plugin's active status contribution to a session.
+    record session-status-request {
+        /// Session whose active status is requested.
+        session_id: uuid,
+    }
+
+    /// Renderer-neutral active status supplied by a plugin.
+    record session-status-contribution {
+        /// Stable contribution identity within the plugin.
+        contribution_id: string,
+        /// Compact text suitable for display near the composer.
+        text: string,
+        /// Lower values are retained before higher values in constrained layouts.
+        @default priority: u16,
+        /// Plugin-owned structured detail for richer hosts and diagnostics.
+        @default metadata: map<string, json>,
+    }
+
+    /// A contribution only while it should occupy active status UI.
+    record session-status-response {
+        /// Active contribution, or absent when stale or terminal status must be removed.
+        @default contribution: session-status-contribution?,
+    }
+
+    /// One plugin's status contribution for a session.
+    command session-status(request: session-status-request) -> session-status-response;
+}
