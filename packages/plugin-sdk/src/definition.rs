@@ -662,7 +662,7 @@ impl ProductRegistrations {
         if contract.is_empty()
             || contract.len() > 256
             || contract.chars().any(char::is_control)
-            || contract.starts_with("bcode.cli.")
+            || crate::cli_extension::is_cli_contract(&contract)
             || contract == ACTIVATION_CONTRIBUTIONS_EXTENSION
             || contract == resources::INTERACTION_RESOURCE_CONTRACT
             || contract == composer::COMPOSER_ACTIVATE_CONTRACT
@@ -855,15 +855,13 @@ impl<P: ProductImplementation> ProductInstance<P> {
         contract: &str,
         payload: &[u8],
     ) -> PluginResult<Vec<u8>> {
-        use bcode_command::cli::{
-            CLI_CLASSIFY_CONTRACT, CLI_DESCRIBE_CONTRACT, CLI_INVOKE_CONTRACT,
+        use crate::cli_extension::{
+            CLASSIFY, DESCRIBE, INVOKE, classify_contract, decode_request_frame, describe_contract,
+            invoke_contract,
         };
-        if contract == CLI_DESCRIBE_CONTRACT {
-            if !payload.is_empty() {
-                return Err(PluginCommandError::invalid_arguments(
-                    "CLI describe expects no payload",
-                ));
-            }
+        if contract == DESCRIBE {
+            decode_request_frame::<describe_contract::client::DescribeEndpoint>(payload)
+                .map_err(|_| PluginCommandError::invalid_arguments("invalid CLI describe"))?;
             let descriptor = if self.role == ComponentRole::Frontend {
                 self.registrations
                     .cli
@@ -875,9 +873,11 @@ impl<P: ProductImplementation> ProductInstance<P> {
             } else {
                 None
             };
-            return encode_extension(&descriptor);
+            return encode_cli_response::<describe_contract::client::DescribeEndpoint>(
+                &descriptor.map(Into::into),
+            );
         }
-        if contract == CLI_CLASSIFY_CONTRACT || contract == CLI_INVOKE_CONTRACT {
+        if contract == CLASSIFY || contract == INVOKE {
             if self.role != ComponentRole::Frontend {
                 return Err(PluginCommandError::unavailable(
                     "CLI requires frontend component",
@@ -887,14 +887,20 @@ impl<P: ProductImplementation> ProductInstance<P> {
                 .registrations
                 .cli
                 .ok_or_else(|| PluginCommandError::unavailable("CLI not registered"))?;
-            let request: bcode_command::cli::CliArgvRequest = serde_json::from_slice(payload)
-                .map_err(|_| PluginCommandError::invalid_arguments("invalid CLI argv"))?;
+            let request: bcode_command::cli::CliArgvRequest = if contract == CLASSIFY {
+                decode_request_frame::<classify_contract::client::ClassifyEndpoint>(payload)
+                    .map(|call| call.request.into())
+            } else {
+                decode_request_frame::<invoke_contract::client::InvokeEndpoint>(payload)
+                    .map(|call| call.request.into())
+            }
+            .map_err(|_| PluginCommandError::invalid_arguments("invalid CLI argv"))?;
             let matches = match bcode_command::cli::descriptor::parse_local(
                 (registration.command)(),
                 &request,
             ) {
                 Ok(matches) => matches,
-                Err(error) if contract == CLI_INVOKE_CONTRACT => {
+                Err(error) if contract == INVOKE => {
                     // Help/parser diagnostics are values, never process output.
                     let mut result = bcode_command::cli::CliOutcome {
                         exit_code: if error.use_stderr() { 2 } else { 0 },
@@ -905,7 +911,9 @@ impl<P: ProductImplementation> ProductInstance<P> {
                     } else {
                         result.stdout = error.to_string().into_bytes();
                     }
-                    return encode_extension(&result);
+                    return encode_cli_response::<invoke_contract::client::InvokeEndpoint>(
+                        &result.into(),
+                    );
                 }
                 Err(_) => {
                     return Err(PluginCommandError::invalid_arguments(
@@ -913,10 +921,13 @@ impl<P: ProductImplementation> ProductInstance<P> {
                     ));
                 }
             };
-            if contract == CLI_CLASSIFY_CONTRACT {
-                return encode_extension(&bcode_command::cli::CliClassification {
-                    requires_daemon: (registration.requires_daemon)(&matches),
-                });
+            if contract == CLASSIFY {
+                return encode_cli_response::<classify_contract::client::ClassifyEndpoint>(
+                    &bcode_command::cli::CliClassification {
+                        requires_daemon: (registration.requires_daemon)(&matches),
+                    }
+                    .into(),
+                );
             }
             if call.cancellation.is_cancelled() {
                 return Err(PluginCommandError::unavailable("CLI invocation cancelled"));
@@ -934,12 +945,29 @@ impl<P: ProductImplementation> ProductInstance<P> {
                     "CLI host action conflicts with output or failure",
                 ));
             }
-            return encode_extension(&outcome);
+            return encode_cli_response::<invoke_contract::client::InvokeEndpoint>(&outcome.into());
         }
         Err(PluginCommandError::invalid_arguments(
             "unsupported CLI contract",
         ))
     }
+}
+
+/// `E`'s response frame for a command line extension call, within the response bound.
+fn encode_cli_response<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    response: &E::Response,
+) -> PluginResult<Vec<u8>>
+where
+    E::Response: Serialize,
+{
+    let encoded = crate::cli_extension::response_frame::<E>(response)
+        .map_err(|_| PluginCommandError::failed("component response encoding failed"))?;
+    if encoded.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+        return Err(PluginCommandError::failed(
+            "component response exceeds bound; do not replay operation",
+        ));
+    }
+    Ok(encoded)
 }
 
 impl<P: ProductImplementation> PluginInstance for ProductInstance<P> {
@@ -1024,9 +1052,6 @@ impl<P: ProductImplementation> PluginInstance for ProductInstance<P> {
         payload: Vec<u8>,
     ) -> PluginFuture<'_, PluginResult<Vec<u8>>> {
         Box::pin(async move {
-            use bcode_command::cli::{
-                CLI_CLASSIFY_CONTRACT, CLI_DESCRIBE_CONTRACT, CLI_INVOKE_CONTRACT,
-            };
             if payload.len() > crate::SERVICE_BRIDGE_MAX_REQUEST_BYTES {
                 return Err(PluginCommandError::invalid_arguments(
                     "component request exceeds bound",
@@ -1049,10 +1074,7 @@ impl<P: ProductImplementation> PluginInstance for ProductInstance<P> {
                     native_frontend,
                 });
             }
-            if matches!(
-                contract.as_str(),
-                CLI_DESCRIBE_CONTRACT | CLI_CLASSIFY_CONTRACT | CLI_INVOKE_CONTRACT
-            ) {
+            if crate::cli_extension::is_cli_contract(&contract) {
                 return self.invoke_cli_extension(call, &contract, &payload).await;
             }
             if contract == composer::COMPOSER_ACTIVATE_CONTRACT {
@@ -1119,10 +1141,10 @@ impl<P: ProductImplementation> PluginInstance for ProductInstance<P> {
         ];
         if self.role == ComponentRole::Frontend {
             if self.registrations.cli.is_some() {
-                interfaces.push(bcode_command::cli::CLI_DESCRIBE_CONTRACT.to_owned());
-                interfaces.push(bcode_command::cli::CLI_CLASSIFY_CONTRACT.to_owned());
+                interfaces.push(crate::cli_extension::DESCRIBE.to_owned());
+                interfaces.push(crate::cli_extension::CLASSIFY.to_owned());
                 if self.registrations.portable_cli.is_some() {
-                    interfaces.push(bcode_command::cli::CLI_INVOKE_CONTRACT.to_owned());
+                    interfaces.push(crate::cli_extension::INVOKE.to_owned());
                 }
             }
             if self.registrations.composer.is_some() {

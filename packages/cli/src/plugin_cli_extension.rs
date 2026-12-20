@@ -1,8 +1,9 @@
 //! Selected native CLI extension handles. Loader-owned handles retain activation
 //! authority; discovery payloads cannot choose an instance or grant execution.
-use bcode_command::cli::{
-    CLI_CLASSIFY_CONTRACT, CLI_DESCRIBE_CONTRACT, CLI_INVOKE_CONTRACT, CliArgvRequest,
-    CliClassification, CliDescriptor, CliOutcome,
+use bcode_command::cli::{CliArgvRequest, CliClassification, CliDescriptor, CliOutcome};
+use bcode_plugin_sdk::cli_extension::{
+    CLASSIFY, DESCRIBE, INVOKE, classify_contract, decode_response_frame, describe_contract,
+    invoke_contract, request_frame,
 };
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -65,45 +66,66 @@ impl SelectedCliExtension {
         })
     }
 
-    async fn request<T: serde::de::DeserializeOwned>(
+    async fn request<E: bmux_plugin_sdk::TypedServiceEndpoint>(
         &self,
         contract: &'static str,
-        payload: Vec<u8>,
-    ) -> Result<T, String> {
+        request: &E::Request,
+    ) -> Result<E::Response, String> {
+        let payload = request_frame::<E>(request).map_err(|_| "invalid CLI request".to_owned())?;
         let bytes = self.extension.call(contract, payload).await.map_err(|_| {
             "plugin CLI extension call failed; effects may be unresolved".to_owned()
         })?;
         if bytes.len() > self.max_response_bytes {
             return Err("plugin CLI response exceeds negotiated limit".to_owned());
         }
-        serde_json::from_slice(&bytes).map_err(|_| "invalid plugin CLI response".to_owned())
+        decode_response_frame::<E>(&bytes).map_err(|_| "invalid plugin CLI response".to_owned())
     }
 
-    /// Query inert grammar. No activation hooks may be rerun by this operation.
+    /// Query inert grammar (`cli-describe/v1`). No activation hooks may be rerun by this
+    /// operation.
     ///
     /// # Errors
     /// Returns owner admission, transport, response-bound or descriptor decoding failures.
     pub async fn describe(&self) -> Result<Option<CliDescriptor>, String> {
-        self.request(CLI_DESCRIBE_CONTRACT, Vec::new()).await
+        self.request::<describe_contract::client::DescribeEndpoint>(DESCRIBE, &())
+            .await
+            .map(|descriptor| descriptor.map(Into::into))
     }
 
-    /// Parse/classify inside the author process without executing the command.
+    /// Parse/classify inside the author process without executing the command
+    /// (`cli-classify/v1`).
     ///
     /// # Errors
     /// Returns argument, owner admission, transport or response decoding failures.
     pub async fn classify(&self, request: &CliArgvRequest) -> Result<CliClassification, String> {
-        let payload = serde_json::to_vec(request).map_err(|_| "invalid CLI request".to_owned())?;
-        self.request(CLI_CLASSIFY_CONTRACT, payload).await
+        self.request::<classify_contract::client::ClassifyEndpoint>(
+            CLASSIFY,
+            &classify_contract::client::ClassifyRequest {
+                request: request.clone().into(),
+            },
+        )
+        .await
+        .map(Into::into)
     }
 
-    /// Invoke once; buffer growth must not reexecute the author handler.
+    /// Invoke once (`cli-invoke/v1`); buffer growth must not reexecute the author handler.
     ///
     /// # Errors
     /// Returns admission, invocation, transport or response decoding failures.
     /// An error does not establish absence of effects; do not automatically retry.
     pub async fn invoke(&self, request: &CliArgvRequest) -> Result<CliOutcome, String> {
-        let payload = serde_json::to_vec(request).map_err(|_| "invalid CLI request".to_owned())?;
-        self.request(CLI_INVOKE_CONTRACT, payload).await
+        self.request::<invoke_contract::client::InvokeEndpoint>(
+            INVOKE,
+            &invoke_contract::client::InvokeRequest {
+                request: request.clone().into(),
+            },
+        )
+        .await
+        .and_then(|outcome| {
+            outcome
+                .try_into()
+                .map_err(|_| "invalid plugin CLI response".to_owned())
+        })
     }
 }
 

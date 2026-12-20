@@ -2,6 +2,7 @@
 
 fn main() {
     bcode_bpdl_build::generate("bpdl/host-failure.bpdl", "host_failure.rs");
+    bcode_bpdl_build::generate("bpdl/cli-extension.bpdl", "cli_extension.rs");
     bcode_bpdl_build::generate("bpdl/background-job.bpdl", "background_job.rs");
     bcode_bpdl_build::generate("bpdl/prompt-contribution.bpdl", "prompt_contribution.rs");
     bcode_bpdl_build::generate("bpdl/session-status.bpdl", "session_status.rs");

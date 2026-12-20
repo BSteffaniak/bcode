@@ -1,4 +1,8 @@
 //! Bcode-owned CLI extension policy and results, independent of clap and ABI layout.
+//!
+//! The component extension contracts that carry them (`cli-describe/v1`,
+//! `cli-classify/v1` and `cli-invoke/v1`) are declared in BPDL by the plugin SDK, which
+//! converts these types to and from their records.
 
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -7,13 +11,6 @@ use serde::{Deserialize, Serialize};
 
 pub mod descriptor;
 pub use descriptor::{CliArgvRequest, CliClassification, CliDescriptor};
-
-/// Inert descriptor query: empty bytes; response is JSON `Option<CliDescriptor>`.
-pub const CLI_DESCRIBE_CONTRACT: &str = "bcode.cli.describe/v1";
-/// Side-effect-free JSON `CliArgvRequest` -> `CliClassification`.
-pub const CLI_CLASSIFY_CONTRACT: &str = "bcode.cli.classify/v1";
-/// Local-authorized JSON `CliArgvRequest` -> `CliOutcome`, exactly once.
-pub const CLI_INVOKE_CONTRACT: &str = "bcode.cli.invoke/v1";
 
 /// Inert per-command policy supplied alongside the shared command declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

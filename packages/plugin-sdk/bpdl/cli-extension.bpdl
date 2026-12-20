@@ -1,0 +1,192 @@
+/// A frontend component's command line, as component extensions of the actual
+/// selected plugin instance: the inert grammar it declares, side-effect-free
+/// classification of a parsed argv, and one structured invocation. Each contract is
+/// a single operation; the extension call carries its checked frames, and the
+/// extension contract id is the interface id. The author's parser stays
+/// authoritative.
+plugin bcode.cli_extension version 1;
+
+capability CLI_EXTENSION = bcode.cli.extension;
+
+/// The component's portable command grammar.
+@capability(CLI_EXTENSION)
+@interface-version(1)
+interface cli-describe {
+    /// Portable argument action.
+    enum argument-action {
+        /// Replace a value.
+        set,
+        /// Collect repeated values.
+        append,
+        /// Boolean on.
+        set_true,
+        /// Boolean off.
+        set_false,
+        /// Count occurrences.
+        count,
+    }
+
+    /// Portable argument presentation and parsing facts.
+    @strict
+    record argument-descriptor {
+        /// Stable argument identity.
+        id: string,
+        /// Long spelling, without dashes.
+        long: string?,
+        /// Short spelling.
+        short: char?,
+        /// Accepted long aliases.
+        aliases: list<string>,
+        /// Visible long aliases.
+        visible_aliases: list<string>,
+        /// Accepted short aliases.
+        short_aliases: list<char>,
+        /// Visible short aliases.
+        visible_short_aliases: list<char>,
+        /// Positional index, one-based.
+        index: u64?,
+        /// Required by the author grammar.
+        required: bool,
+        /// Inherited by descendants.
+        global: bool,
+        /// Hidden from help and completion.
+        hidden: bool,
+        /// Short help.
+        help: string?,
+        /// Extended help.
+        long_help: string?,
+        /// Help heading.
+        help_heading: string?,
+        /// Value display names.
+        value_names: list<string>,
+        /// Action.
+        action: argument-action,
+        /// Minimum values per occurrence.
+        min_values: u64,
+        /// Maximum values; none is unbounded.
+        max_values: u64?,
+        /// Completion choices, hidden values included.
+        possible_values: list<string>,
+        /// Declared default values.
+        default_values: list<string>,
+        /// Default-missing values, interpreted by the author parser.
+        default_missing_values: list<string>,
+        /// Delimiter for multiple values.
+        value_delimiter: char?,
+        /// End marker for a variadic value list.
+        value_terminator: string?,
+        /// Trailing passthrough arguments.
+        trailing_var_arg: bool,
+        /// Positional requires `--`.
+        last: bool,
+        /// Option values may begin with dashes.
+        allow_hyphen_values: bool,
+        /// Option requires equals syntax.
+        require_equals: bool,
+        /// Completion hint in portable spelling.
+        value_hint: string,
+    }
+
+    /// Portable recursive command grammar.
+    @strict
+    record command-descriptor {
+        /// Command token.
+        name: string,
+        /// Accepted aliases, hidden aliases included.
+        aliases: list<string>,
+        /// Aliases shown in help and completion.
+        visible_aliases: list<string>,
+        /// Short description.
+        about: string?,
+        /// Extended description.
+        long_about: string?,
+        /// Hidden from parent help and completion.
+        hidden: bool,
+        /// Require a child command.
+        subcommand_required: bool,
+        /// Show help when no arguments are present.
+        arg_required_else_help: bool,
+        /// Child commands negate parent required arguments.
+        subcommand_negates_reqs: bool,
+        /// Parent arguments and child commands conflict.
+        args_conflicts_with_subcommands: bool,
+        /// Later flags override earlier occurrences.
+        args_override_self: bool,
+        /// Allow unknown child commands as trailing argv.
+        external_subcommands: bool,
+        /// Declared argument grammar.
+        arguments: list<argument-descriptor>,
+        /// Child commands.
+        subcommands: list<command-descriptor>,
+        /// Author-rendered help.
+        help: string,
+        /// Author-rendered extended help.
+        long_help: string,
+    }
+
+    /// The component's declared grammar, if it declares a command line.
+    query describe() -> command-descriptor?;
+}
+
+/// Authoritative author-local parsing without executing the handler.
+@capability(CLI_EXTENSION)
+@interface-version(1)
+interface cli-classify {
+    /// Plugin-local argv, without the plugin's top-level command token.
+    @strict
+    record argv-request {
+        /// Exact ordered tokens, any `--` boundary included.
+        arguments: list<string>,
+    }
+
+    /// Classification of a parsed argv.
+    @strict
+    record classification {
+        /// Argument-dependent daemon requirement.
+        requires_daemon: bool,
+    }
+
+    /// Parse and classify `request` without executing the command.
+    query classify(request: argv-request) -> classification;
+}
+
+/// One structured command-line invocation, exactly once.
+@capability(CLI_EXTENSION)
+@interface-version(1)
+interface cli-invoke {
+    /// A local application action the command asks the terminal host for.
+    @strict
+    @tag("kind")
+    variant host-action {
+        /// Open a plugin surface through the local frontend.
+        open_tui_surface {
+            /// Plugin-owned surface kind.
+            surface_kind: string,
+            /// Repository context, resolved by the local host.
+            repo_path: string?,
+            /// Plugin-owned options.
+            options: map<string, string>,
+        },
+        /// Attach to a session through the normal session application boundary.
+        attach_session {
+            /// The session.
+            session_id: uuid,
+        },
+    }
+
+    /// Explicit, bounded command output.
+    @strict
+    record outcome {
+        /// Process-compatible status; zero is success.
+        exit_code: u8,
+        /// Standard output bytes, base64 with the standard alphabet.
+        @default stdout_base64: string,
+        /// Diagnostic bytes, base64 with the standard alphabet.
+        @default stderr_base64: string,
+        /// A local action; forbidden alongside output or a failed status.
+        host_action: host-action?,
+    }
+
+    /// Invoke the command for `request` once; never replayed.
+    command invoke(request: cli-classify.argv-request) -> outcome;
+}

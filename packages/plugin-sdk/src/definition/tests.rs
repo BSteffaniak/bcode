@@ -360,6 +360,10 @@ fn actual_cli_registration_is_component_scoped() {
 
 #[test]
 fn attached_cli_discovery_and_classification_use_author_parser() {
+    use crate::cli_extension::{
+        CLASSIFY, DESCRIBE, INVOKE, classify_contract, decode_response_frame, describe_contract,
+        invoke_contract, request_frame,
+    };
     let instance = ProductInstance {
         scope: scope("00000000-0000-0000-0000-000000000009"),
         implementation: Arc::new(Concurrent(Counter::default())),
@@ -383,36 +387,45 @@ fn attached_cli_discovery_and_classification_use_author_parser() {
     };
     let mut describe = instance.extension(
         call(),
-        bcode_command::cli::CLI_DESCRIBE_CONTRACT.to_owned(),
-        Vec::new(),
+        DESCRIBE.to_owned(),
+        request_frame::<describe_contract::client::DescribeEndpoint>(&()).unwrap(),
     );
     let mut task = std::task::Context::from_waker(std::task::Waker::noop());
     let std::task::Poll::Ready(result) = describe.as_mut().poll(&mut task) else {
         panic!("inert discovery must be ready");
     };
-    let descriptor: Option<bcode_command::cli::CliDescriptor> =
-        serde_json::from_slice(&result.unwrap()).unwrap();
+    let descriptor =
+        decode_response_frame::<describe_contract::client::DescribeEndpoint>(&result.unwrap())
+            .unwrap();
     assert_eq!(descriptor.unwrap().name, "example");
-    let payload = serde_json::to_vec(&bcode_command::cli::CliArgvRequest {
+    let argv = classify_contract::ArgvRequest {
         arguments: Vec::new(),
-    })
-    .unwrap();
+    };
     let mut classify = instance.extension(
         call(),
-        bcode_command::cli::CLI_CLASSIFY_CONTRACT.to_owned(),
-        payload.clone(),
+        CLASSIFY.to_owned(),
+        request_frame::<classify_contract::client::ClassifyEndpoint>(
+            &classify_contract::client::ClassifyRequest {
+                request: argv.clone(),
+            },
+        )
+        .unwrap(),
     );
     let std::task::Poll::Ready(result) = classify.as_mut().poll(&mut task) else {
         panic!("classification must be ready");
     };
-    let classification: bcode_command::cli::CliClassification =
-        serde_json::from_slice(&result.unwrap()).unwrap();
+    let classification =
+        decode_response_frame::<classify_contract::client::ClassifyEndpoint>(&result.unwrap())
+            .unwrap();
     assert!(!classification.requires_daemon);
     // The legacy print handler must never be substituted for structured output.
     let mut invoke = instance.extension(
         call(),
-        bcode_command::cli::CLI_INVOKE_CONTRACT.to_owned(),
-        payload,
+        INVOKE.to_owned(),
+        request_frame::<invoke_contract::client::InvokeEndpoint>(
+            &invoke_contract::client::InvokeRequest { request: argv },
+        )
+        .unwrap(),
     );
     let std::task::Poll::Ready(result) = invoke.as_mut().poll(&mut task) else {
         panic!("missing handler must fail immediately");
@@ -422,12 +435,12 @@ fn attached_cli_discovery_and_classification_use_author_parser() {
     assert!(
         contracts
             .iter()
-            .any(|contract| contract.interface == bcode_command::cli::CLI_DESCRIBE_CONTRACT)
+            .any(|contract| contract.interface == DESCRIBE)
     );
     assert!(
         !contracts
             .iter()
-            .any(|contract| contract.interface == bcode_command::cli::CLI_INVOKE_CONTRACT)
+            .any(|contract| contract.interface == INVOKE)
     );
 }
 

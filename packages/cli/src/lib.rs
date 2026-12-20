@@ -2656,14 +2656,22 @@ mod selected_cli_dispatch_tests {
             payload: Vec<u8>,
         ) -> plugin_cli_extension::CliExtensionFuture<'_> {
             Box::pin(async move {
-                assert_eq!(contract, bcode_command::cli::CLI_DESCRIBE_CONTRACT);
-                assert_eq!(payload, Vec::<u8>::new());
+                assert_eq!(contract, bcode_plugin_sdk::cli_extension::DESCRIBE);
+                assert!(
+                    bcode_plugin_sdk::cli_extension::decode_request_frame::<
+                        bcode_plugin_sdk::cli_extension::describe_contract::client::DescribeEndpoint,
+                    >(&payload)
+                    .is_ok()
+                );
                 self.0.fetch_add(1, Ordering::SeqCst);
                 let command = clap::Command::new("selected-example").subcommand(
                     clap::Command::new("inspect").arg(clap::Arg::new("value").required(true)),
                 );
                 let descriptor = bcode_command::cli::CliDescriptor::extract(command).unwrap();
-                Ok(serde_json::to_vec(&Some(descriptor)).unwrap())
+                Ok(bcode_plugin_sdk::cli_extension::response_frame::<
+                    bcode_plugin_sdk::cli_extension::describe_contract::client::DescribeEndpoint,
+                >(&Some(descriptor.into()))
+                .unwrap())
             })
         }
     }

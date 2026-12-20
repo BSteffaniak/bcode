@@ -10,6 +10,7 @@ pub mod artifact_resources;
 pub mod auxiliary_generation;
 pub mod background_job;
 pub mod child_outcome;
+pub mod cli_extension;
 pub mod command_service;
 pub mod composer;
 pub mod definition;

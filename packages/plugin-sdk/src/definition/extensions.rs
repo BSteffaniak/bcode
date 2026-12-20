@@ -6,7 +6,7 @@
 
 use super::{
     Arc, BcodePluginService, ComponentRole, Deserialize, PluginCommandError, PluginFuture,
-    PluginResult, Serialize, encode_extension,
+    PluginResult, Serialize,
 };
 #[cfg(test)]
 mod tests;
@@ -286,18 +286,22 @@ impl ProductExtensions {
             .as_ref()
             .and_then(|provider| provider.cli_registration()))
     }
-    /// Resolve B4's portable CLI descriptor on this exact selected component.
+    /// Resolve B4's portable CLI descriptor on this exact selected component
+    /// (`cli-describe/v1`).
     ///
     /// # Errors
     /// Returns admission, compatibility or decoding failure.
     pub async fn cli_descriptor(&self) -> PluginResult<Option<bcode_command::cli::CliDescriptor>> {
-        let bytes = self
-            .invoke(bcode_command::cli::CLI_DESCRIBE_CONTRACT, Vec::new())
-            .await?;
-        serde_json::from_slice(&bytes)
+        use crate::cli_extension::describe_contract::client::DescribeEndpoint;
+        let request = crate::cli_extension::request_frame::<DescribeEndpoint>(&())
+            .map_err(|_| PluginCommandError::failed("CLI describe encoding failed"))?;
+        let bytes = self.invoke(crate::cli_extension::DESCRIBE, request).await?;
+        crate::cli_extension::decode_response_frame::<DescribeEndpoint>(&bytes)
+            .map(|descriptor| descriptor.map(Into::into))
             .map_err(|_| PluginCommandError::failed("invalid CLI descriptor"))
     }
-    /// Classify with the author's actual parser before daemon admission.
+    /// Classify with the author's actual parser before daemon admission
+    /// (`cli-classify/v1`).
     ///
     /// # Errors
     /// Returns parsing, admission or protocol failure.
@@ -305,16 +309,18 @@ impl ProductExtensions {
         &self,
         request: &bcode_command::cli::CliArgvRequest,
     ) -> PluginResult<bcode_command::cli::CliClassification> {
-        let bytes = self
-            .invoke(
-                bcode_command::cli::CLI_CLASSIFY_CONTRACT,
-                encode_extension(request)?,
-            )
-            .await?;
-        serde_json::from_slice(&bytes)
+        use crate::cli_extension::classify_contract::client::{ClassifyEndpoint, ClassifyRequest};
+        let request = crate::cli_extension::request_frame::<ClassifyEndpoint>(&ClassifyRequest {
+            request: request.clone().into(),
+        })
+        .map_err(|_| PluginCommandError::invalid_arguments("invalid CLI request"))?;
+        let bytes = self.invoke(crate::cli_extension::CLASSIFY, request).await?;
+        crate::cli_extension::decode_response_frame::<ClassifyEndpoint>(&bytes)
+            .map(Into::into)
             .map_err(|_| PluginCommandError::failed("invalid CLI classification"))
     }
-    /// Invoke structured-output CLI once, never as a model tool operation.
+    /// Invoke structured-output CLI once, never as a model tool operation
+    /// (`cli-invoke/v1`).
     ///
     /// # Errors
     /// Returns admission, parsing, invocation or protocol failure. Errors do not
@@ -323,14 +329,16 @@ impl ProductExtensions {
         &self,
         request: &bcode_command::cli::CliArgvRequest,
     ) -> PluginResult<bcode_command::cli::CliOutcome> {
-        let bytes = self
-            .invoke(
-                bcode_command::cli::CLI_INVOKE_CONTRACT,
-                encode_extension(request)?,
-            )
-            .await?;
-        serde_json::from_slice(&bytes)
-            .map_err(|_| PluginCommandError::failed("invalid CLI outcome"))
+        use crate::cli_extension::invoke_contract::client::{InvokeEndpoint, InvokeRequest};
+        let request = crate::cli_extension::request_frame::<InvokeEndpoint>(&InvokeRequest {
+            request: request.clone().into(),
+        })
+        .map_err(|_| PluginCommandError::invalid_arguments("invalid CLI request"))?;
+        let bytes = self.invoke(crate::cli_extension::INVOKE, request).await?;
+        crate::cli_extension::decode_response_frame::<InvokeEndpoint>(&bytes)
+            .ok()
+            .and_then(|outcome| outcome.try_into().ok())
+            .ok_or_else(|| PluginCommandError::failed("invalid CLI outcome"))
     }
     /// Construct a fresh selected frontend registry and retain its owner. Dynamic
     /// components must supply B3's negotiated embedded surface adapter; absence is an error.

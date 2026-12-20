@@ -1,4 +1,5 @@
 use super::*;
+use crate::definition::encode_extension;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct Port {
