@@ -2,39 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Service for producer-owned activity projection; hosts route to an explicitly selected plugin.
-pub const ACTIVITY_PRESENTATION_INTERFACE_ID: &str = "bcode.activity-presentation/v1";
-/// Project one explicitly associated activity boundary.
-pub const OP_PROJECT_ACTIVITY: &str = "project";
-
-/// Maximum encoded projection request, checked before decoding at the producer boundary.
-pub const MAX_ACTIVITY_PROJECTION_REQUEST_BYTES: usize = 1_048_576;
-
-/// Read-only projection input. No field grants execution or document access authority.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivityProjectionRequest {
-    /// Producer-defined stage, not inferred from user text.
-    pub stage: String,
-    /// Producer activity revision supplied by the lifecycle owner.
-    pub revision: u64,
-    /// Already admitted structured input supplied by the host.
-    pub input: serde_json::Value,
-    /// Optional host-authorized working-document capture, separate from model input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub working_document: Option<ActivityWorkingDocument>,
-}
-
-/// Bounded read-only document capture for producer-owned progress interpretation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivityWorkingDocument {
-    /// Owning run/document scope, not a prompt-derived filesystem path.
-    pub scope_id: String,
-    /// Host capture time in Unix milliseconds.
-    pub captured_at_ms: u64,
-    /// Complete bounded document text, or unavailable on read failure.
-    pub text: Option<String>,
-}
-
 /// Current generic activity envelope version; producer payload versions evolve separately.
 pub const ACTIVITY_PRESENTATION_VERSION: u32 = 1;
 /// Maximum encoded envelope size, including the fallback and producer payload.

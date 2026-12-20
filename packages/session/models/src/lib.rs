@@ -274,9 +274,7 @@ pub use child::*;
 
 mod activity;
 pub use activity::{
-    ACTIVITY_PRESENTATION_INTERFACE_ID, ACTIVITY_PRESENTATION_VERSION, ActivityPresentation,
-    ActivityProjectionRequest, ActivityWorkingDocument, MAX_ACTIVITY_PRESENTATION_BYTES,
-    MAX_ACTIVITY_PROJECTION_REQUEST_BYTES, OP_PROJECT_ACTIVITY,
+    ACTIVITY_PRESENTATION_VERSION, ActivityPresentation, MAX_ACTIVITY_PRESENTATION_BYTES,
 };
 
 pub mod context_generation;

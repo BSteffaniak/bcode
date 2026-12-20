@@ -450,7 +450,6 @@ async fn invoke_prepared_service(
         super::command_invocation_session(&interface_id, &operation, &payload);
     let command_owner = command_callback_owner(&plugin_id, &interface_id, &operation, &payload);
     let (bridge, bridge_requests) = super::server_plugin_bridge();
-    let activity_revision = activity_request_revision(&interface_id, &operation, &payload)?;
     let invocation = async {
         let call = state.plugins.invoke_service_with_bridge_scoped(
             &plugin_id,
@@ -491,60 +490,7 @@ async fn invoke_prepared_service(
     .await
     .map(|response| project_service_response(json_call.finish(response)))
     .map_err(|error| normalize_error(&error))?;
-    if let Some(revision) = activity_revision.filter(|_| result.error.is_none()) {
-        validate_activity_response(&plugin_id, revision, &result.payload)?;
-    }
     Ok(result)
-}
-
-fn activity_request_revision(
-    interface_id: &str,
-    operation: &str,
-    payload: &[u8],
-) -> Result<Option<u64>, PublicPluginError> {
-    if interface_id == bcode_session_models::ACTIVITY_PRESENTATION_INTERFACE_ID {
-        validate_activity_request(operation, payload).map(Some)
-    } else {
-        Ok(None)
-    }
-}
-
-fn validate_activity_request(operation: &str, payload: &[u8]) -> Result<u64, PublicPluginError> {
-    let invalid = || PublicPluginError {
-        code: "invalid_activity_request",
-        message: "activity projection request is unsupported or invalid",
-    };
-    if operation != bcode_session_models::OP_PROJECT_ACTIVITY
-        || payload.len() > bcode_session_models::MAX_ACTIVITY_PROJECTION_REQUEST_BYTES
-    {
-        return Err(invalid());
-    }
-    let request: bcode_session_models::ActivityProjectionRequest =
-        serde_json::from_slice(payload).map_err(|_| invalid())?;
-    if request.revision == 0 {
-        return Err(invalid());
-    }
-    Ok(request.revision)
-}
-
-fn validate_activity_response(
-    producer: &str,
-    revision: u64,
-    payload: &[u8],
-) -> Result<(), PublicPluginError> {
-    let invalid = || PublicPluginError {
-        code: "invalid_activity_presentation",
-        message: "activity producer returned an unsupported or invalid presentation",
-    };
-    if payload.len() > bcode_session_models::MAX_ACTIVITY_PRESENTATION_BYTES {
-        return Err(invalid());
-    }
-    let presentation: bcode_session_models::ActivityPresentation =
-        serde_json::from_slice(payload).map_err(|_| invalid())?;
-    if presentation.revision != revision {
-        return Err(invalid());
-    }
-    presentation.validate(producer).map_err(|_| invalid())
 }
 
 pub struct ModelOwnerGuard {
@@ -690,12 +636,6 @@ pub async fn call_service(
             message: "managed tool queue requires daemon admission",
         });
     }
-    if interface_id == bcode_session_models::ACTIVITY_PRESENTATION_INTERFACE_ID {
-        return Err(PublicPluginError {
-            code: "activity_producer_required",
-            message: "activity projection requires an explicitly selected producer",
-        });
-    }
     let plugin_id = state
         .plugins
         .registry()
@@ -754,134 +694,6 @@ mod tests {
                 Err(super::RouteInvocationInputError::TooLarge)
             );
         }
-    }
-
-    #[test]
-    fn activity_response_requires_selected_producer_and_supported_envelope() {
-        let mut view = bcode_session_models::ActivityPresentation {
-            version: bcode_session_models::ACTIVITY_PRESENTATION_VERSION,
-            producer: "example.plugin".into(),
-            activity_id: "activity:1".into(),
-            revision: 1,
-            schema: "unknown.schema".into(),
-            schema_version: 99,
-            fallback: "Readable fallback".into(),
-            payload: serde_json::json!({}),
-        };
-        let bytes = serde_json::to_vec(&view).unwrap();
-        assert!(super::validate_activity_response("example.plugin", 1, &bytes).is_ok());
-        assert!(super::validate_activity_response("other.plugin", 1, &bytes).is_err());
-        assert!(super::validate_activity_response("example.plugin", 2, &bytes).is_err());
-        view.version = 99;
-        assert!(
-            super::validate_activity_response(
-                "example.plugin",
-                1,
-                &serde_json::to_vec(&view).unwrap()
-            )
-            .is_err()
-        );
-        assert!(super::validate_activity_response("example.plugin", 1, b"not json").is_err());
-        assert!(
-            super::validate_activity_response(
-                "example.plugin",
-                1,
-                &vec![b' '; bcode_session_models::MAX_ACTIVITY_PRESENTATION_BYTES + 1]
-            )
-            .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn activity_interface_discovery_cannot_bypass_producer_validation() {
-        let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
-        let result = super::call_service(
-            &state,
-            bcode_session_models::ACTIVITY_PRESENTATION_INTERFACE_ID,
-            "project".into(),
-            Vec::new(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(result.code, "activity_producer_required");
-        let unrelated =
-            super::call_service(&state, "example.other/v1", "project".into(), Vec::new())
-                .await
-                .unwrap_err();
-        drop(state);
-        assert_eq!(unrelated.code, "plugin_error");
-    }
-
-    #[tokio::test]
-    async fn activity_invocation_validates_before_plugin_lookup() {
-        let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
-        let interface = bcode_session_models::ACTIVITY_PRESENTATION_INTERFACE_ID;
-        let invalid = super::invoke_service(
-            &state,
-            "missing.plugin",
-            interface,
-            "project".into(),
-            b"invalid".to_vec(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(invalid.code, "invalid_activity_request");
-        let request = bcode_session_models::ActivityProjectionRequest {
-            working_document: None,
-            stage: "producer_stage".into(),
-            revision: 1,
-            input: serde_json::json!({}),
-        };
-        let missing = super::invoke_service(
-            &state,
-            "missing.plugin",
-            interface,
-            "project".into(),
-            serde_json::to_vec(&request).unwrap(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(missing.code, "plugin_error");
-        let unrelated = super::invoke_service(
-            &state,
-            "missing.plugin",
-            "example.other/v1",
-            "project".into(),
-            b"invalid".to_vec(),
-        )
-        .await
-        .unwrap_err();
-        drop(state);
-        assert_eq!(unrelated.code, "plugin_error");
-    }
-
-    #[test]
-    fn activity_request_is_bounded_and_requires_nonzero_revision() {
-        let mut request = bcode_session_models::ActivityProjectionRequest {
-            working_document: None,
-            stage: "producer_defined".into(),
-            revision: 3,
-            input: serde_json::json!({}),
-        };
-        let bytes = serde_json::to_vec(&request).unwrap();
-        assert_eq!(
-            super::validate_activity_request("project", &bytes).unwrap(),
-            3
-        );
-        assert!(super::validate_activity_request("unknown", &bytes).is_err());
-        assert!(super::validate_activity_request("project", b"invalid").is_err());
-        request.revision = 0;
-        assert!(
-            super::validate_activity_request("project", &serde_json::to_vec(&request).unwrap())
-                .is_err()
-        );
-        assert!(
-            super::validate_activity_request(
-                "project",
-                &vec![b' '; bcode_session_models::MAX_ACTIVITY_PROJECTION_REQUEST_BYTES + 1]
-            )
-            .is_err()
-        );
     }
 
     #[test]
