@@ -445,16 +445,16 @@ impl Pruner {
         {
             return Ok(());
         }
-        self.watcher
-            .watch(&target.path, RecursiveMode::NonRecursive)?;
         let path = target.path.clone();
-        self.watched.insert(path.clone());
         let filter = match &target.kind {
             WatchKind::Worktree { common_dir } => Some(IgnoreFilter::new(&path, common_dir)),
             WatchKind::GitDir => None,
         };
         self.targets.push((target, filter));
-        self.add_tree(self.targets.len() - 1, &path);
+        if let Err(error) = self.add_tree(self.targets.len() - 1, &path) {
+            self.unwatch(&path);
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -466,9 +466,31 @@ impl Pruner {
             .filter(|watched| watched.starts_with(path) && !self.wanted(watched))
             .cloned()
             .collect();
-        for directory in gone {
-            let _ = self.watcher.unwatch(&directory);
-            self.watched.remove(&directory);
+        self.remove_watches(&gone);
+    }
+
+    /// Stop watching `directories`, all at once (see [`Self::add_tree`]).
+    fn remove_watches(&mut self, directories: &[PathBuf]) {
+        if directories.is_empty() {
+            return;
+        }
+        let mut paths = self.watcher.paths_mut();
+        for directory in directories {
+            let _ = paths.remove(directory);
+            self.watched.remove(directory);
+        }
+        if let Err(error) = paths.commit() {
+            self.degrade(&error);
+        }
+    }
+
+    /// Report once that watching is incomplete.
+    fn degrade(&mut self, error: &notify::Error) {
+        if !self.degraded {
+            self.degraded = true;
+            (self.sink)(SourceEvent::Degraded(format!(
+                "not every directory can be watched: {error}"
+            )));
         }
     }
 
@@ -510,21 +532,21 @@ impl Pruner {
     }
 
     /// Watch `directory` and every directory beneath it that target `index` wants.
-    fn add_tree(&mut self, index: usize, directory: &Path) {
+    ///
+    /// Every new watch starts in one change of the watcher's paths: notify's `FSEvents` backend
+    /// restarts its stream for each change, and a restart per directory made watching even a
+    /// fresh repository take seconds whenever the machine was busy.
+    ///
+    /// # Errors
+    /// * When `directory` itself cannot be watched (nothing beneath it is then watched), or
+    ///   the watcher cannot start again with the new paths.
+    fn add_tree(&mut self, index: usize, directory: &Path) -> Result<(), notify::Error> {
         self.counters.walks.fetch_add(1, Ordering::Relaxed);
+        let mut unwatched = Vec::new();
         let mut stack = vec![directory.to_owned()];
         while let Some(current) = stack.pop() {
             if !self.watched.contains(&current) {
-                if let Err(error) = self.watcher.watch(&current, RecursiveMode::NonRecursive) {
-                    if !self.degraded {
-                        self.degraded = true;
-                        (self.sink)(SourceEvent::Degraded(format!(
-                            "not every directory can be watched: {error}"
-                        )));
-                    }
-                    continue;
-                }
-                self.watched.insert(current.clone());
+                unwatched.push(current.clone());
             }
             let Ok(entries) = std::fs::read_dir(&current) else {
                 continue;
@@ -538,6 +560,33 @@ impl Pruner {
                 }
             }
         }
+        if unwatched.is_empty() {
+            return Ok(());
+        }
+        let mut paths = self.watcher.paths_mut();
+        let mut failed = None;
+        let mut root = Ok(());
+        for current in unwatched {
+            match paths.add(&current, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    self.watched.insert(current);
+                }
+                Err(error) if current == directory => {
+                    root = Err(error);
+                    break;
+                }
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
+            }
+        }
+        // Every change of paths is committed, even after a failure: `FSEvents` stops its
+        // stream until then.
+        let committed = paths.commit();
+        if let Some(error) = failed {
+            self.degrade(&error);
+        }
+        root.and(committed)
     }
 
     fn native(&mut self, result: notify::Result<notify::Event>) {
@@ -562,10 +611,7 @@ impl Pruner {
                     .filter(|watched| watched.starts_with(&path))
                     .cloned()
                     .collect();
-                for directory in gone {
-                    let _ = self.watcher.unwatch(&directory);
-                    self.watched.remove(&directory);
-                }
+                self.remove_watches(&gone);
             }
         }
     }
@@ -582,7 +628,9 @@ impl Pruner {
         if !self.wants(index, directory) {
             return;
         }
-        self.add_tree(index, directory);
+        if let Err(error) = self.add_tree(index, directory) {
+            self.degrade(&error);
+        }
         (self.sink)(SourceEvent::Changed(vec![directory.to_owned()]));
     }
 
@@ -596,7 +644,124 @@ impl Pruner {
         }
         if let Some(directory) = file.parent() {
             let directory = directory.to_owned();
-            self.add_tree(index, &directory);
+            if let Err(error) = self.add_tree(index, &directory) {
+                self.degrade(&error);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// What a [`Restarting`] watcher was asked to do.
+    #[derive(Default)]
+    struct Restarts {
+        /// Times its native stream would have restarted.
+        count: usize,
+        watched: BTreeSet<PathBuf>,
+    }
+
+    /// A watcher that, like notify's `FSEvents` backend, restarts its native stream on every
+    /// `watch` and `unwatch`, and once per [`notify::Watcher::paths_mut`] commit.
+    struct Restarting(Arc<Mutex<Restarts>>);
+
+    struct RestartingPaths<'a>(&'a Restarting);
+
+    impl notify::PathsMut for RestartingPaths<'_> {
+        fn add(&mut self, path: &Path, _mode: RecursiveMode) -> notify::Result<()> {
+            self.0.0.lock().unwrap().watched.insert(path.to_owned());
+            Ok(())
+        }
+
+        fn remove(&mut self, path: &Path) -> notify::Result<()> {
+            self.0.0.lock().unwrap().watched.remove(path);
+            Ok(())
+        }
+
+        fn commit(self: Box<Self>) -> notify::Result<()> {
+            self.0.0.lock().unwrap().count += 1;
+            Ok(())
+        }
+    }
+
+    impl Watcher for Restarting {
+        fn new<F: notify::EventHandler>(
+            _handler: F,
+            _config: notify::Config,
+        ) -> notify::Result<Self> {
+            Ok(Self(Arc::default()))
+        }
+
+        fn watch(&mut self, path: &Path, _mode: RecursiveMode) -> notify::Result<()> {
+            let mut restarts = self.0.lock().unwrap();
+            restarts.count += 1;
+            restarts.watched.insert(path.to_owned());
+            drop(restarts);
+            Ok(())
+        }
+
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            let mut restarts = self.0.lock().unwrap();
+            restarts.count += 1;
+            restarts.watched.remove(path);
+            drop(restarts);
+            Ok(())
+        }
+
+        fn paths_mut<'me>(&'me mut self) -> Box<dyn notify::PathsMut + 'me> {
+            Box::new(RestartingPaths(self))
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::Fsevent
+        }
+    }
+
+    /// Watching a tree, or letting it go, restarts a native stream once, not once per
+    /// directory: under load each restart took about a second, so a fresh repository's git
+    /// directory (five directories) took longer to watch than clients waited for its first
+    /// scan.
+    #[test]
+    fn a_tree_is_watched_and_let_go_with_one_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        for index in 0..10 {
+            std::fs::create_dir_all(root.join(format!("refs/{index}/nested"))).unwrap();
+        }
+        let restarts = Arc::new(Mutex::new(Restarts::default()));
+        let shared = restarts.clone();
+        let mut source = PrunedSource::start(Arc::new(|_| {}), move |_| {
+            Ok(Box::new(Restarting(shared)) as AnyWatcher)
+        })
+        .unwrap();
+
+        source
+            .watch(&WatchTarget {
+                path: root.clone(),
+                kind: WatchKind::GitDir,
+            })
+            .unwrap();
+        {
+            let restarts = restarts.lock().unwrap();
+            assert_eq!(restarts.watched.len(), 22);
+            assert_eq!(restarts.count, 1);
+        }
+
+        source.unwatch(&root);
+        // Commands run in order, so the reply to this watch means the unwatch is done.
+        let other = tempfile::tempdir().unwrap();
+        source
+            .watch(&WatchTarget {
+                path: std::fs::canonicalize(other.path()).unwrap(),
+                kind: WatchKind::GitDir,
+            })
+            .unwrap();
+        let restarts = restarts.lock().unwrap();
+        assert_eq!(restarts.watched.len(), 1);
+        assert_eq!(restarts.count, 3);
     }
 }
