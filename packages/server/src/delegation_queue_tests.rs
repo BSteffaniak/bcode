@@ -15,7 +15,7 @@ use bcode_session_models::delegation_queue::{
 use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
 
 const PLUGIN: &str = "bcode.harness";
-const NOTIFIER_MANIFEST: &str = "id='bcode.harness'\nname='Notifier'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.child-outcome-notifier/v1'\nname='Children'\n[[services]]\ninterface_id='bcode.dispatch-notifier/v1'\nname='Queue'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const NOTIFIER_MANIFEST: &str = "id='bcode.harness'\nname='Notifier'\nversion='0.0.1'\n[[services]]\ninterface_id='child-outcome-notifier/v1'\nname='Children'\n[[services]]\ninterface_id='dispatch-notifier/v1'\nname='Queue'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
 /// Words child outcomes and dispatch events, as the enqueuing plugin.
 #[derive(Default)]
@@ -26,32 +26,40 @@ impl bcode_plugin_sdk::RustPlugin for FakeNotifier {
         &mut self,
         context: bcode_plugin_sdk::NativeServiceContext,
     ) -> bcode_plugin_sdk::ServiceResponse {
+        use bcode_plugin_sdk::child_outcome::contract::client::ComposeEndpoint as ChildEndpoint;
+        use bcode_plugin_sdk::dispatch_notification::contract::client::ComposeEndpoint as DispatchEndpoint;
         let text = if context.request.interface_id
-            == bcode_plugin_sdk::dispatch_notification::INTERFACE_ID
+            == bcode_plugin_sdk::dispatch_notification::contract::INTERFACE_ID_STR
         {
-            let request: bcode_plugin_sdk::dispatch_notification::ComposeRequest =
-                context.request.payload_json().unwrap();
+            let request =
+                bcode_plugin_sdk::decode_endpoint_request::<DispatchEndpoint>(&context.request)
+                    .unwrap()
+                    .request;
             format!(
                 "queue: task {} {}",
                 request.task.task_id,
                 request.event.as_str()
             )
         } else {
-            let request: bcode_plugin_sdk::child_outcome::ComposeRequest =
-                context.request.payload_json().unwrap();
+            let request =
+                bcode_plugin_sdk::decode_endpoint_request::<ChildEndpoint>(&context.request)
+                    .unwrap()
+                    .request;
             format!(
                 "child {} {}",
                 request.child.session_id,
                 request.outcome.as_str()
             )
         };
-        bcode_plugin_sdk::ServiceResponse::json(&bcode_plugin_sdk::child_outcome::ComposeResponse {
-            notification: Some(bcode_plugin_sdk::child_outcome::Notification {
-                text,
-                display_label: "Update".into(),
-            }),
-        })
-        .unwrap()
+        // Both notifiers answer the same response.
+        bcode_plugin_sdk::endpoint_response::<ChildEndpoint>(
+            &bcode_plugin_sdk::child_outcome::ComposeResponse {
+                notification: Some(bcode_plugin_sdk::child_outcome::Notification {
+                    text,
+                    display_label: "Update".into(),
+                }),
+            },
+        )
     }
 }
 

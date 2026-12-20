@@ -18,8 +18,7 @@ use super::session_notifications::{self, Delivery, SessionNotification};
 use bcode_plugin::PluginInvocationScope;
 use bcode_plugin_sdk::ServiceCancellation;
 use bcode_plugin_sdk::child_outcome::{
-    ChildOutcome, ComposeRequest, ComposeResponse, INTERFACE_ID, MAX_RESULT_PREVIEW_BYTES,
-    OP_COMPOSE,
+    ChildOutcome, ComposeRequest, ComposeResponse, MAX_RESULT_PREVIEW_BYTES, contract,
 };
 use bcode_session_models::delegation::bounded_single_line;
 use bcode_session_models::{ModelTurnOutcome, SessionId};
@@ -222,19 +221,19 @@ pub async fn notify(
         child
     };
     let request = ComposeRequest {
-        parent_session_id: parent,
+        parent_session_id: parent.into(),
         child_turn_id: turn_id.to_owned(),
         outcome,
-        child: child_summary,
-        lanes: super::outcome_ledger::lane_facts(state, parent, excluding).await,
+        child: child_summary.into(),
+        lanes: super::outcome_ledger::lane_facts(state, parent, excluding)
+            .await
+            .map(Into::into),
     };
     let response: ComposeResponse = state
         .plugins
-        .invoke_service_json_scoped_cancellable(
+        .invoke_endpoint_scoped_cancellable::<contract::client::ComposeEndpoint>(
             &producer,
-            INTERFACE_ID,
-            OP_COMPOSE,
-            &request,
+            &contract::client::ComposeRequest { request },
             PluginInvocationScope::session(parent.to_string()),
             COMPOSE_TIMEOUT,
             &ServiceCancellation::default(),

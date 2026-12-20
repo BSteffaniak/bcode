@@ -16,7 +16,7 @@ use bcode_session_models::{
 use session_notifications::{Delivery, SessionNotification};
 
 const PLUGIN: &str = "bcode.harness";
-const NOTIFIER_MANIFEST: &str = "id='bcode.harness'\nname='Notifier'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.child-outcome-notifier/v1'\nname='Notifier'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const NOTIFIER_MANIFEST: &str = "id='bcode.harness'\nname='Notifier'\nversion='0.0.1'\n[[services]]\ninterface_id='child-outcome-notifier/v1'\nname='Notifier'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
 /// Children the fake notifier was asked about.
 static COMPOSED: std::sync::Mutex<Vec<SessionId>> = std::sync::Mutex::new(Vec::new());
@@ -30,9 +30,16 @@ impl bcode_plugin_sdk::RustPlugin for FakeNotifier {
         &mut self,
         context: bcode_plugin_sdk::NativeServiceContext,
     ) -> bcode_plugin_sdk::ServiceResponse {
-        let request: ComposeRequest = context.request.payload_json().unwrap();
-        COMPOSED.lock().unwrap().push(request.child.session_id);
-        bcode_plugin_sdk::ServiceResponse::json(&ComposeResponse {
+        use bcode_plugin_sdk::child_outcome::contract::client::ComposeEndpoint;
+        let request: ComposeRequest =
+            bcode_plugin_sdk::decode_endpoint_request::<ComposeEndpoint>(&context.request)
+                .unwrap()
+                .request;
+        COMPOSED
+            .lock()
+            .unwrap()
+            .push(SessionId::from(request.child.session_id));
+        bcode_plugin_sdk::endpoint_response::<ComposeEndpoint>(&ComposeResponse {
             notification: Some(Notification {
                 text: format!(
                     "automatic message from Bcode: child {} {}",
@@ -42,7 +49,6 @@ impl bcode_plugin_sdk::RustPlugin for FakeNotifier {
                 display_label: "Delegated child update".into(),
             }),
         })
-        .unwrap()
     }
 }
 

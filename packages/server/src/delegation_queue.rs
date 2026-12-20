@@ -26,7 +26,7 @@
 //! not only once its queue changes or one of its children settles.
 //!
 //! Each start, and each task that cannot start, is reported to the session through a session
-//! notification worded by the plugin that enqueued the task (`bcode.dispatch-notifier/v1`).
+//! notification worded by the plugin that enqueued the task (`dispatch-notifier/v1`).
 //! Only one pass runs per session at a time; triggers during a pass rerun it.
 //!
 //! A task whose new worktree is refused because its filesystem is below the free-space floor
@@ -46,7 +46,7 @@ use std::time::Duration;
 use bcode_plugin::PluginInvocationScope;
 use bcode_plugin_sdk::ServiceCancellation;
 use bcode_plugin_sdk::dispatch_notification::{
-    ComposeRequest, ComposeResponse, DispatchEvent, INTERFACE_ID, OP_COMPOSE,
+    ComposeRequest, ComposeResponse, DispatchEvent, contract,
 };
 use bcode_session_models::delegation::{
     NativeChildStatus, NativeDelegateRequest, NativeDelegationLimits, SessionDelegationPermissions,
@@ -1042,9 +1042,9 @@ async fn notify(
         return Ok(());
     }
     let request = ComposeRequest {
-        session_id: session,
+        session_id: session.into(),
         event,
-        task: NativeQueueTaskView::from(task),
+        task: NativeQueueTaskView::from(task).into(),
         queued: u32::try_from(
             queue
                 .tasks
@@ -1054,15 +1054,15 @@ async fn notify(
         )
         .unwrap_or(u32::MAX),
         target_concurrency: queue.target_concurrency,
-        lanes: crate::outcome_ledger::lane_facts(state, session, session).await,
+        lanes: crate::outcome_ledger::lane_facts(state, session, session)
+            .await
+            .map(Into::into),
     };
     let response: ComposeResponse = state
         .plugins
-        .invoke_service_json_scoped_cancellable(
+        .invoke_endpoint_scoped_cancellable::<contract::client::ComposeEndpoint>(
             &producer,
-            INTERFACE_ID,
-            OP_COMPOSE,
-            &request,
+            &contract::client::ComposeRequest { request },
             PluginInvocationScope::session(session.to_string()),
             COMPOSE_TIMEOUT,
             &ServiceCancellation::default(),

@@ -1,0 +1,87 @@
+/// Plugin-owned wording of delegation notifications: delegated children's
+/// outcomes and the delegation queue's dispatch events. The host verifies the
+/// delegation link, asks the plugin that delegated the child (or enqueued the
+/// task) to word a notification, bounds it, attributes it to that plugin and
+/// delivers it to the verified parent only.
+plugin bcode.delegation_notifiers version 1;
+
+import delegation = bcode.native_delegation;
+
+capability CHILD_OUTCOME_NOTIFIER = bcode.child_outcome_notifier;
+capability DISPATCH_NOTIFIER = bcode.dispatch_notifier;
+
+/// Word a notification of a delegated child's outcome.
+@capability(CHILD_OUTCOME_NOTIFIER)
+@interface-version(1)
+interface child-outcome-notifier {
+    /// What happened to the child's turn.
+    enum child-outcome {
+        settled,
+        failed,
+        interrupted,
+        waiting-on-user,
+    }
+
+    /// The outcome to word, for the verified parent.
+    @strict
+    record child-outcome-request {
+        /// The verified parent that receives the notification.
+        parent_session_id: uuid,
+        /// The child turn the outcome belongs to.
+        child_turn_id: string,
+        outcome: child-outcome,
+        /// The child, as delegation tools present it.
+        child: delegation.native-child-summary,
+        /// The parent's lane facts, when it coordinates delegated work.
+        @default lanes: delegation.native-lane-facts?,
+    }
+
+    /// A bounded notification the host delivers.
+    @strict
+    record notification {
+        /// Message text, at most 4096 bytes and not blank.
+        text: string,
+        /// Short label, at most 64 bytes and not blank.
+        display_label: string,
+    }
+
+    /// The plugin's notification, or none to stay silent.
+    @strict
+    record compose-response {
+        @default notification: notification?,
+    }
+
+    /// Word the notification.
+    command compose(request: child-outcome-request) -> compose-response;
+}
+
+/// Word a notification of a delegation queue dispatch event.
+@capability(DISPATCH_NOTIFIER)
+@interface-version(1)
+interface dispatch-notifier {
+    /// What the dispatcher did with a queued task.
+    enum dispatch-event {
+        /// Started as its child session.
+        started,
+        /// Cannot start until someone acts.
+        blocked,
+        /// Deferred for a transient reason (low free space).
+        deferred,
+    }
+
+    /// The dispatch event to word, for the session owning the queue.
+    @strict
+    record dispatch-request {
+        /// The session that owns the queue.
+        session_id: uuid,
+        event: dispatch-event,
+        task: delegation.native-queue-task-view,
+        /// Open tasks still queued.
+        queued: u32,
+        target_concurrency: u32,
+        @default lanes: delegation.native-lane-facts?,
+    }
+
+    /// Word the notification.
+    command compose(request: dispatch-request) -> child-outcome-notifier.compose-response;
+}

@@ -62,7 +62,7 @@ Producers:
 * **Child outcomes.** When a delegated child's turn settles, fails, is
   interrupted, or starts waiting on the user, the host verifies the durable
   delegation link and asks the plugin that delegated the child to word a
-  notification (`bcode.child-outcome-notifier/v1`); the plugin may decline. The
+  notification (`child-outcome-notifier/v1`); the plugin may decline. The
   host delivers it to the verified parent, never to a session named by a
   plugin. Children created with `notify_parent: false` are not reported.
   Detection is host-side rather than a settled-turn observer because an
@@ -71,7 +71,7 @@ Producers:
   [native delegation](native-delegation.md#outcome-notifications).
 * **Background commands** (section 2).
 * **Dispatcher events** (section 3): a queued task started, or was found
-  blocked. Worded by the enqueuing plugin (`bcode.dispatch-notifier/v1`) and
+  blocked. Worded by the enqueuing plugin (`dispatch-notifier/v1`) and
   delivered to the session that owns the queue, keyed by task, attempt and
   event.
 
@@ -167,7 +167,7 @@ store's `delegation-queues/` directory, found by a bounded scan; the canonical
 queue event still decides what starts), so a queue of a session released cleanly
 also dispatches after a restart. Each start sends
 a dispatcher notification, worded by the enqueuing plugin
-(`bcode.dispatch-notifier/v1`), so the coordinator knows which lane began. A
+(`dispatch-notifier/v1`), so the coordinator knows which lane began. A
 task whose dependency failed, was interrupted, or was cancelled becomes
 `blocked` and is reported, not started. A task that cannot start because the
 parent's execution context is unavailable, or for another reason than a full

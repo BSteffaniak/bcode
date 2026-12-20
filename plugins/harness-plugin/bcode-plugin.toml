@@ -30,13 +30,13 @@ name                  = "Local Native Harness Registrations"
 [[services]]
 class        = "control"
 description  = "Word the notifications a parent receives when its delegated children finish, fail, are interrupted or wait on the user"
-interface_id = "bcode.child-outcome-notifier/v1"
+interface_id = "child-outcome-notifier/v1"
 name         = "Delegated Child Notifications"
 
 [[services]]
 class        = "control"
 description  = "Word the notifications a session receives when its work queue starts a task or finds one that cannot start"
-interface_id = "bcode.dispatch-notifier/v1"
+interface_id = "dispatch-notifier/v1"
 name         = "Work Queue Notifications"
 
 [concurrency]

@@ -20,21 +20,19 @@ const TITLE_BYTES: usize = 120;
 /// Bytes of one pending interaction preview quoted in a notification.
 const PENDING_PREVIEW_BYTES: usize = 160;
 
-/// Answer [`bcode_plugin_sdk::child_outcome::OP_COMPOSE`].
+/// Answer `child-outcome-notifier/v1`'s `compose`.
 pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.operation != bcode_plugin_sdk::child_outcome::OP_COMPOSE {
-        return ServiceResponse::error("unsupported_operation", "unsupported notifier operation");
+    use bcode_plugin_sdk::child_outcome::contract::client::ComposeEndpoint;
+    match bcode_plugin_sdk::decode_endpoint_request::<ComposeEndpoint>(&context.request) {
+        Ok(call) => bcode_plugin_sdk::endpoint_response::<ComposeEndpoint>(&compose(&call.request)),
+        Err(refusal) => refusal,
     }
-    let Ok(request) = context.request.payload_json::<ComposeRequest>() else {
-        return ServiceResponse::error("invalid_request", "invalid child outcome request");
-    };
-    crate::json_response(&compose(&request))
 }
 
 /// Compose the parent's notification for one child outcome.
 #[must_use]
 pub fn compose(request: &ComposeRequest) -> ComposeResponse {
-    let child = &request.child;
+    let child = &bcode_session_models::delegation::NativeChildSummary::from(request.child.clone());
     let title = child.title.as_deref().map_or_else(String::new, |title| {
         format!(" \"{}\"", bounded_single_line(title, TITLE_BYTES))
     });
@@ -96,7 +94,11 @@ pub fn compose(request: &ComposeRequest) -> ComposeResponse {
             bounded_single_line(result, RESULT_PREVIEW_BYTES)
         ));
     }
-    if let Some(refill) = request.lanes.as_ref().and_then(crate::native::refill_cue) {
+    let lane_facts = request
+        .lanes
+        .clone()
+        .map(bcode_session_models::delegation::NativeLaneFacts::from);
+    if let Some(refill) = lane_facts.as_ref().and_then(crate::native::refill_cue) {
         lines.push(refill);
     }
     lines.push(
@@ -125,18 +127,15 @@ pub fn compose(request: &ComposeRequest) -> ComposeResponse {
     }
 }
 
-/// Answer [`bcode_plugin_sdk::dispatch_notification::OP_COMPOSE`].
+/// Answer `dispatch-notifier/v1`'s `compose`.
 pub fn invoke_dispatch(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.operation != bcode_plugin_sdk::dispatch_notification::OP_COMPOSE {
-        return ServiceResponse::error("unsupported_operation", "unsupported notifier operation");
+    use bcode_plugin_sdk::dispatch_notification::contract::client::ComposeEndpoint;
+    match bcode_plugin_sdk::decode_endpoint_request::<ComposeEndpoint>(&context.request) {
+        Ok(call) => {
+            bcode_plugin_sdk::endpoint_response::<ComposeEndpoint>(&compose_dispatch(&call.request))
+        }
+        Err(refusal) => refusal,
     }
-    let Ok(request) = context
-        .request
-        .payload_json::<bcode_plugin_sdk::dispatch_notification::ComposeRequest>()
-    else {
-        return ServiceResponse::error("invalid_request", "invalid dispatch request");
-    };
-    crate::json_response(&compose_dispatch(&request))
 }
 
 /// Compose the session's notification for one dispatch event of its work queue.
@@ -145,7 +144,8 @@ pub fn compose_dispatch(
     request: &bcode_plugin_sdk::dispatch_notification::ComposeRequest,
 ) -> ComposeResponse {
     use bcode_plugin_sdk::dispatch_notification::DispatchEvent;
-    let task = &request.task;
+    let task =
+        &bcode_session_models::delegation_queue::NativeQueueTaskView::from(request.task.clone());
     let mut label = task.key.as_deref().map_or_else(
         || format!("task {}", task.task_id),
         |key| format!("task {}", bounded_single_line(key, TITLE_BYTES)),
@@ -189,7 +189,11 @@ pub fn compose_dispatch(
             "Dispatch retries when a child settles or the queue changes. Free space if you can do so safely (remove worktrees whose work is integrated, or unneeded build outputs), then call harness.dispatch (for example paused false) to retry now; harness.context reports free space. You are not notified again while space stays low.".to_owned(),
         ],
     };
-    if let Some(refill) = request.lanes.as_ref().and_then(crate::native::refill_cue) {
+    let lane_facts = request
+        .lanes
+        .clone()
+        .map(bcode_session_models::delegation::NativeLaneFacts::from);
+    if let Some(refill) = lane_facts.as_ref().and_then(crate::native::refill_cue) {
         lines.push(refill);
     }
     let mut text = lines.join("\n");
@@ -214,7 +218,7 @@ mod tests {
 
     fn request(outcome: ChildOutcome, result: Option<String>) -> ComposeRequest {
         ComposeRequest {
-            parent_session_id: SessionId::new(),
+            parent_session_id: SessionId::new().into(),
             child_turn_id: "turn-1".into(),
             outcome,
             child: NativeChildSummary {
@@ -226,7 +230,8 @@ mod tests {
                 failure: None,
                 pending: Vec::new(),
                 issue: None,
-            },
+            }
+            .into(),
             lanes: None,
         }
     }
@@ -255,7 +260,7 @@ mod tests {
         use bcode_session_models::delegation_queue::{DelegationTaskState, NativeQueueTaskView};
         let task_id = SessionId::new();
         bcode_plugin_sdk::dispatch_notification::ComposeRequest {
-            session_id: SessionId::new(),
+            session_id: SessionId::new().into(),
             event,
             task: NativeQueueTaskView {
                 task_id,
@@ -271,7 +276,8 @@ mod tests {
                 depends_on: vec!["lane-a".into()],
                 ledger_refs: Vec::new(),
                 reason: reason.map(str::to_owned),
-            },
+            }
+            .into(),
             queued: 3,
             target_concurrency: 2,
             lanes: None,
@@ -296,7 +302,7 @@ mod tests {
         assert!(text.contains("Reason: dependency lane-a failed"));
         assert!(text.contains("harness.dequeue"));
         let mut deferred = dispatch(DispatchEvent::Deferred, Some("only 1.0 GiB free"));
-        deferred.task.state = DelegationTaskState::Queued;
+        deferred.task.state = DelegationTaskState::Queued.into();
         let response = compose_dispatch(&deferred);
         assert!(response.is_bounded());
         let text = response.notification.unwrap().text;
@@ -332,7 +338,7 @@ mod tests {
             ],
         };
         let mut settled = request(ChildOutcome::Settled, Some("done".into()));
-        settled.lanes = Some(lanes.clone());
+        settled.lanes = Some(lanes.clone().into());
         let text = compose(&settled).notification.unwrap().text;
         assert!(text.contains("Lanes are draining"), "{text}");
         assert!(text.contains("docs (not_started): \"Document the 'login' flow\""));
@@ -342,7 +348,7 @@ mod tests {
             bcode_plugin_sdk::dispatch_notification::DispatchEvent::Blocked,
             Some("dependency failed"),
         );
-        blocked.lanes = Some(lanes.clone());
+        blocked.lanes = Some(lanes.clone().into());
         assert!(
             compose_dispatch(&blocked)
                 .notification
@@ -366,7 +372,7 @@ mod tests {
                 ..lanes
             },
         ] {
-            settled.lanes = Some(busy);
+            settled.lanes = Some(busy.into());
             assert!(
                 !compose(&settled)
                     .notification
@@ -380,15 +386,18 @@ mod tests {
     #[test]
     fn waiting_notifications_name_the_pending_request_without_the_result() {
         let mut request = request(ChildOutcome::WaitingOnUser, Some("partial".into()));
-        request.child.pending.push(NativePendingInteraction {
-            request_id: "p1".into(),
-            kind: NativePendingKind::Permission,
-            tool_name: Some("shell.run".into()),
-            prompt: None,
-            arguments_preview: Some("command: cargo test".into()),
-            policy_reason: None,
-            resources: Vec::new(),
-        });
+        request.child.pending.push(
+            NativePendingInteraction {
+                request_id: "p1".into(),
+                kind: NativePendingKind::Permission,
+                tool_name: Some("shell.run".into()),
+                prompt: None,
+                arguments_preview: Some("command: cargo test".into()),
+                policy_reason: None,
+                resources: Vec::new(),
+            }
+            .into(),
+        );
         let text = compose(&request).notification.unwrap().text;
         assert!(text.contains("is waiting for the user"));
         assert!(text.contains("permission: shell.run command: cargo test"));

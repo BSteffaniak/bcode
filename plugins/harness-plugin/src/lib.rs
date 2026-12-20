@@ -81,8 +81,10 @@ impl ConcurrentRustPlugin for HarnessPlugin {
             {
                 configuration::invoke(&context)
             }
-            bcode_plugin_sdk::child_outcome::INTERFACE_ID => notifications::invoke(&context),
-            bcode_plugin_sdk::dispatch_notification::INTERFACE_ID => {
+            bcode_plugin_sdk::child_outcome::contract::INTERFACE_ID_STR => {
+                notifications::invoke(&context)
+            }
+            bcode_plugin_sdk::dispatch_notification::contract::INTERFACE_ID_STR => {
                 notifications::invoke_dispatch(&context)
             }
             _ if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) => {
@@ -156,14 +158,25 @@ fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
     }
 }
 
-pub(crate) fn json_response<T: serde::Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value).unwrap_or_else(|_| {
-        ServiceResponse::error(
-            "encode_failed",
-            "managed harness response could not be encoded",
-        )
-    })
+// One declaration serves bundled and native packaging; implementations export no ABI symbols.
+/// The generated contracts the plugin serves beyond those the SDK declares itself.
+fn registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+    use bcode_plugin_sdk::definition::{ProductRegistrations, ProductServiceContract};
+    use bcode_plugin_sdk::{child_outcome, dispatch_notification};
+    ProductRegistrations::default()
+        .with_service_contract(ProductServiceContract::new(
+            child_outcome::contract::INTERFACE_ID,
+            child_outcome::contract::SERVICE_CONTRACT,
+            child_outcome::bpdl::SERVICE_PACKAGES,
+        ))
+        .with_service_contract(ProductServiceContract::new(
+            dispatch_notification::contract::INTERFACE_ID,
+            dispatch_notification::contract::SERVICE_CONTRACT,
+            child_outcome::bpdl::SERVICE_PACKAGES,
+        ))
 }
 
-// One declaration serves bundled and native packaging; implementations export no ABI symbols.
-bcode_plugin_sdk::define_plugin!(concurrent HarnessPlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::define_plugin!(
+    concurrent HarnessPlugin, include_str!("../bcode-plugin.toml"),
+    registrations = registrations(),
+);

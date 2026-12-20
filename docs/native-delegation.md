@@ -219,7 +219,7 @@ coordinator learns about finished lanes while it integrates or reviews instead o
   parent, and the intent must not opt out. Notifications go to that parent only. Nothing in a
   plugin's answer names a target session.
 * **Wording is plugin-owned.** The host asks the plugin that delegated the child (the intent's
-  producer) to compose the message through `bcode.child-outcome-notifier/v1`
+  producer) to compose the message through `child-outcome-notifier/v1`
   (`bcode_plugin_sdk::child_outcome`), passing the outcome and a bounded child summary whose
   latest result is cut to 1 KiB. The plugin may decline. The harness plugin writes a short update
   framed as an automatic message from Bcode: child ID and title, the failure or the pending
@@ -324,7 +324,7 @@ a daemon restart queued `inherit` tasks start enforcing.
 
 **Notifications.** Each start, each task found blocked, and each low-space deferral is reported to
 the session through a [session notification](orchestration-runtime.md#1-session-notifications)
-worded by the enqueuing plugin (`bcode.dispatch-notifier/v1` in
+worded by the enqueuing plugin (`dispatch-notifier/v1` in
 `bcode_plugin_sdk::dispatch_notification`). The idempotency key
 `queue:<task_id>:<attempt>:<started|blocked>` delivers each at most once; the attempt grows each
 time a blocked task is returned to the queue. A deferral's key adds the episode's start time
