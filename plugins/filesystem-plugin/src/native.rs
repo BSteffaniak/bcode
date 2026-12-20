@@ -2554,7 +2554,12 @@ const fn configure_command_for_timeout(_command: &mut Command) {}
 #[cfg(unix)]
 fn terminate_child_after_timeout(child: &mut Child) -> Result<ExitStatus, std::io::Error> {
     let process_group_id = i32::try_from(child.id()).map_err(std::io::Error::other)?;
-    send_signal_to_process_group(process_group_id, SIGTERM)?;
+    // A group nothing in which can be signalled still gets its grace period; whether the
+    // command has exited is settled by reaping it below.
+    match send_signal_to_process_group(process_group_id, SIGTERM) {
+        Err(error) if error.raw_os_error() == Some(EPERM) => {}
+        result => result?,
+    }
     let grace_started = Instant::now();
     let mut status = None;
     loop {
@@ -2568,8 +2573,23 @@ fn terminate_child_after_timeout(child: &mut Child) -> Result<ExitStatus, std::i
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    send_signal_to_process_group(process_group_id, SIGKILL)?;
-    status.map_or_else(|| child.wait(), Ok)
+    match send_signal_to_process_group(process_group_id, SIGKILL) {
+        // Darwin answers EPERM, not ESRCH, when every process left in the group has exited
+        // but is not yet reaped: a command that finished as its timeout fired, or the
+        // pipeline members it leaves behind after the leader is reaped. The command has
+        // ended; its status is what remains. A leader still running here really could not
+        // be signalled, and waiting for it would hang, so that stays an error.
+        Err(error) if error.raw_os_error() == Some(EPERM) => {
+            if status.is_none() {
+                status = child.try_wait()?;
+            }
+            status.ok_or(error)
+        }
+        result => {
+            result?;
+            status.map_or_else(|| child.wait(), Ok)
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -2582,6 +2602,8 @@ fn terminate_child_after_timeout(child: &mut Child) -> Result<ExitStatus, std::i
 const SIGTERM: i32 = 15;
 #[cfg(unix)]
 const SIGKILL: i32 = 9;
+#[cfg(unix)]
+const EPERM: i32 = 1;
 #[cfg(unix)]
 const ESRCH: i32 = 3;
 
@@ -4088,6 +4110,29 @@ mod tests {
         assert_eq!(image.metadata.width, Some(1));
         assert_eq!(image.metadata.height, Some(1));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A command that exits as its timeout fires leaves a process group holding only
+    /// processes nobody has reaped yet. Terminating it reports the command's status.
+    #[test]
+    #[cfg(unix)]
+    fn timeout_termination_of_an_exited_unreaped_group_reports_its_status() {
+        let mut command = Command::new("sh");
+        configure_command_for_timeout(&mut command);
+        command.arg("-c").arg("exit 7").stdout(Stdio::piped());
+        let mut child = command.spawn().expect("spawn");
+        let mut stdout = child.stdout.take().expect("stdout");
+        // End of output: the shell is exiting.
+        std::io::Read::read_to_end(&mut stdout, &mut Vec::new()).expect("read");
+        let group = i32::try_from(child.id()).expect("pid");
+        // Until the shell is a zombie, signal 0 still reaches it. Darwin then refuses
+        // to signal the group at all (EPERM); elsewhere the zombie still accepts it.
+        // SAFETY: signal 0 only probes the group this test created; nothing is delivered.
+        while cfg!(target_os = "macos") && unsafe { kill(-group, 0) } == 0 {
+            std::thread::yield_now();
+        }
+        let status = terminate_child_after_timeout(&mut child).expect("terminated");
+        assert_eq!(status.code(), Some(7));
     }
 
     #[test]
