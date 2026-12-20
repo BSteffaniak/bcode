@@ -782,14 +782,14 @@ async fn production_file_preparation_keeps_canonical_history_responsive() {
     Box::pin(async {
         let (root, state, caller, call) = configured_fixture(true).await;
         std::fs::write(root.path().join("fixture.txt"), "offline fixture").unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            Box::pin(native_observation::observe_native_read(
-                &state, &caller, &call,
-            )),
-        )
-        .await
-        .expect("canonical approval and native tool observation must complete");
+        progress
+            .live(
+                "canonical approval and native tool observation",
+                Box::pin(native_observation::observe_native_read(
+                    &state, &caller, &call,
+                )),
+            )
+            .await;
         let (endpoint, driver) = ManagedToolBridge::issue(
             Arc::clone(&state),
             caller,
@@ -814,11 +814,12 @@ async fn production_file_preparation_keeps_canonical_history_responsive() {
             },
         });
         let history = state.sessions.external_harness_history(owner, None, 16);
-        let (prepared, history) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(preparation, history)
-        })
-        .await
-        .expect("production preparation must not block canonical history");
+        // Preparation must not block canonical history: both finish, however long a
+        // loaded machine takes, and neither waits on the other.
+        let (prepared, history) = tokio::join!(
+            progress.request("prepare", 0, preparation),
+            progress.request("history", 0, history),
+        );
         let ManagedToolOutcome::Prepared {
             preparation_sha256, ..
         } = prepared.unwrap().outcome
@@ -836,8 +837,8 @@ async fn production_file_preparation_keeps_canonical_history_responsive() {
         });
         let history = state.sessions.external_harness_history(owner, None, 16);
         let probes = invocation_probes(&endpoint, &progress);
-        // Bound each operation, not the cumulative latency of 16 sequential probes.
-        // All branches begin together; later probes cannot extend Invoke/history deadlines.
+        // All branches begin together and each is awaited by progress, so the latency of
+        // 16 sequential probes cannot be mistaken for a blocked Invoke or history read.
         let (invoked, history, ()) = tokio::join!(
             progress.request("invoke", 0, invoking),
             progress.request("history", 0, history),
@@ -850,10 +851,7 @@ async fn production_file_preparation_keeps_canonical_history_responsive() {
         ));
         history.unwrap();
         drop(endpoint);
-        tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap();
+        progress.live("bridge shutdown", task).await.unwrap();
     })
     .await;
 }

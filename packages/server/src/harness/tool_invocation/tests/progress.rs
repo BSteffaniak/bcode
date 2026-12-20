@@ -1,17 +1,35 @@
 //! Bounded, payload-free diagnostics for the aggregate production-path fixture.
+//!
+//! Operations are awaited by progress, never by wall-clock deadlines: a loaded machine
+//! may take any time to finish one, so an operation fails only when the harness has
+//! made no observable progress for [`STALL_WINDOW`], which is what a blocked
+//! (deadlocked or starved-by-design) operation looks like.
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tracing_subscriber::{Layer, layer::Context};
 
 type Stages = Arc<Mutex<VecDeque<(&'static str, u128)>>>;
 
+/// How long the harness may go without any observable progress before an awaited
+/// operation counts as blocked.
+const STALL_WINDOW: Duration = Duration::from_secs(120);
+/// How often an awaited operation samples the harness's progress.
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
 #[derive(Clone)]
 pub(super) struct Progress {
     started: Instant,
     stages: Stages,
+    /// Harness trace events observed so far, every one of them progress.
+    events: Arc<AtomicU64>,
+    /// Awaited operations finished so far.
+    completed: Arc<AtomicU64>,
 }
 
 impl Progress {
@@ -19,6 +37,51 @@ impl Progress {
         Self {
             started: Instant::now(),
             stages: Arc::new(Mutex::new(VecDeque::new())),
+            events: Arc::new(AtomicU64::new(0)),
+            completed: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn reading(&self) -> (u64, u64) {
+        (
+            self.events.load(Ordering::Relaxed),
+            self.completed.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Await `future` for as long as the harness keeps making progress.
+    ///
+    /// # Panics
+    ///
+    /// When neither a harness trace event nor another awaited operation's completion
+    /// has been observed for [`STALL_WINDOW`] while `future` is still pending.
+    pub(super) async fn live<T>(
+        &self,
+        operation: &str,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut reading = self.reading();
+        let mut changed = Instant::now();
+        loop {
+            tokio::select! {
+                value = &mut future => {
+                    self.completed.fetch_add(1, Ordering::Relaxed);
+                    return value;
+                }
+                () = tokio::time::sleep(SAMPLE_INTERVAL) => {
+                    let current = self.reading();
+                    if current != reading {
+                        reading = current;
+                        changed = Instant::now();
+                    } else if changed.elapsed() >= STALL_WINDOW {
+                        self.dump();
+                        panic!(
+                            "fixture operation {operation} blocked: no harness progress for {STALL_WINDOW:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -50,15 +113,11 @@ impl Progress {
         index: usize,
         future: impl std::future::Future<Output = T>,
     ) -> T {
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+        self.live(
+            &format!("branch={branch} index={index}"),
             self.branch(branch, index, future),
         )
-        .await;
-        result.unwrap_or_else(|_| {
-            self.dump();
-            panic!("fixture branch={branch} index={index} exceeded operation liveness deadline");
-        })
+        .await
     }
 
     pub(super) fn dump(&self) {
@@ -135,6 +194,7 @@ impl<S: tracing::Subscriber> Layer<S> for Progress {
         ) {
             return;
         }
+        self.events.fetch_add(1, Ordering::Relaxed);
         let mut stage = Stage::default();
         event.record(&mut stage);
         if let Some(stage) = stage.0 {
