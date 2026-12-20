@@ -6,7 +6,7 @@ version    = "0.0.1"
 [[services]]
 class        = "control"
 description  = "Opt-in milestone threshold, prompt and validation policy"
-interface_id = "bcode.session-milestones/v1"
+interface_id = "session-milestones-policy/v1"
 name         = "Session Milestones Policy"
 
 [[services]]

@@ -15,7 +15,6 @@ use bcode_plugin_sdk::milestones::{self, MilestonesHostRequest, MilestonesHostRe
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
-use policy::{PolicyRequest, PolicyResponse};
 use std::collections::BTreeSet;
 
 const PLUGIN_ID: &str = "bcode.session-milestones";
@@ -38,7 +37,9 @@ impl RustPlugin for SessionMilestonesPlugin {
         {
             return invoke_observer(&context);
         }
-        if context.request.interface_id == policy::INTERFACE_ID {
+        if context.request.interface_id
+            == bcode_plugin_sdk::milestones::policy_contract::INTERFACE_ID_STR
+        {
             return invoke_policy(&context);
         }
         if !command_service::is_command_request(&context.request)
@@ -129,32 +130,51 @@ fn invoke_observer(context: &NativeServiceContext) -> ServiceResponse {
 }
 
 fn invoke_policy(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.operation != "request" {
-        return ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported milestone policy operation",
-        );
+    use bcode_plugin_sdk::milestones::policy_contract::{self as contract, client};
+    let request = &context.request;
+    let operation = request.operation.as_str();
+    if operation == contract::OP_DECIDE.as_str() {
+        return answer::<client::DecideEndpoint>(request, |call| {
+            Ok(policy::decide(
+                &policy::config(call.request.config),
+                &call.request.facts,
+            ))
+        });
     }
-    let Ok(request) = context.request.payload_json::<PolicyRequest>() else {
-        return ServiceResponse::error("invalid_request", "invalid milestone policy request");
-    };
-    let response = match request {
-        PolicyRequest::Decide { config, facts } => PolicyResponse::Decide {
-            decision: policy::decide(&config, &facts),
-        },
-        PolicyRequest::Prompt {
-            context,
-            max_input_tokens,
-        } => match policy::prompt(&context, max_input_tokens) {
-            Ok((system, user)) => PolicyResponse::Prompt { system, user },
-            Err(error) => return ServiceResponse::error("invalid_context", error),
-        },
-        PolicyRequest::Validate { text } => match policy::validate(&text) {
-            Ok(generated) => PolicyResponse::Validate { generated },
-            Err(error) => return ServiceResponse::error("invalid_output", error),
-        },
-    };
-    json_response(&response)
+    if operation == contract::OP_PROMPT.as_str() {
+        return answer::<client::PromptEndpoint>(request, |call| {
+            policy::prompt(&call.request.context.into(), call.request.max_input_tokens)
+                .map(|(system, user)| contract::MilestonePrompt { system, user })
+                .map_err(|error| ServiceResponse::error("invalid_context", error))
+        });
+    }
+    if operation == contract::OP_VALIDATE.as_str() {
+        return answer::<client::ValidateEndpoint>(request, |call| {
+            policy::validate(&call.request.text)
+                .map(Into::into)
+                .map_err(|error| ServiceResponse::error("invalid_output", error))
+        });
+    }
+    ServiceResponse::error(
+        "unsupported_operation",
+        "unsupported milestone policy operation",
+    )
+}
+
+/// Answer one policy call with its checked response frame.
+fn answer<E>(
+    request: &bcode_plugin_sdk::ServiceRequest,
+    respond: impl FnOnce(E::Request) -> Result<E::Response, ServiceResponse>,
+) -> ServiceResponse
+where
+    E: bcode_plugin_sdk::TypedServiceEndpoint,
+    E::Request: serde::de::DeserializeOwned,
+    E::Response: serde::Serialize,
+{
+    match bcode_plugin_sdk::decode_endpoint_request::<E>(request).and_then(respond) {
+        Ok(response) => bcode_plugin_sdk::endpoint_response::<E>(&response),
+        Err(error) => error,
+    }
 }
 
 fn command_request(
@@ -228,12 +248,6 @@ fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
     })
 }
 
-fn json_response<T: serde::Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value).unwrap_or_else(|_| {
-        ServiceResponse::error("encode_failed", "cannot encode milestone response")
-    })
-}
-
 bcode_plugin_sdk::define_plugin!(
     SessionMilestonesPlugin,
     metadata = bcode_plugin_sdk::definition::PluginMetadata {
@@ -249,7 +263,8 @@ bcode_plugin_sdk::define_plugin!(
         manifest_toml: Some(include_str!("../bcode-plugin.toml").into()),
     },
     registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::settled_turn::service_contract()),
+        .with_service_contract(bcode_plugin_sdk::settled_turn::service_contract())
+        .with_service_contract(bcode_plugin_sdk::milestones::policy_service_contract()),
 );
 
 #[cfg(test)]

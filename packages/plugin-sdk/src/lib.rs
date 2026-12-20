@@ -41,6 +41,10 @@ pub use workspace_access::WorkspaceContext;
 #[doc(hidden)]
 pub use bmux_plugin_sdk as __shared;
 
+/// The endpoint trait every BPDL-generated client endpoint implements, which
+/// [`decode_endpoint_request`] and [`endpoint_response`] serve.
+pub use bmux_plugin_sdk::TypedServiceEndpoint;
+
 pub use bcode_agent_profile::{ToolPolicyIdentity, ToolPolicyOperation, ToolPolicyPreparation};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;

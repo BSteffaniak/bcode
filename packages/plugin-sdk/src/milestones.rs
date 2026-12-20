@@ -4,6 +4,10 @@
 //! `bpdl/session-milestones-host.bpdl`. The host serves it over the invocation bridge, so a
 //! call carries the JSON of the generated request frame ([`MilestonesHostRequest::bridge_call`])
 //! and the host reads it back ([`MilestonesHostRequest::from_bridge_call`]).
+//!
+//! The plugin-owned policy the host consults before and after generation
+//! (`session-milestones-policy/v1`, [`policy_contract`]) is declared in
+//! `bpdl/session-milestones-policy.bpdl` and crosses as checked frames.
 
 pub use crate::auxiliary_generation::{AuxiliaryGenerationRequest, AuxiliaryGenerationResult};
 
@@ -20,6 +24,34 @@ use bcode_session_models::SessionId;
 )]
 pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/session_milestones_host.rs"));
+}
+
+/// The milestone policy contract generated from `bpdl/session-milestones-policy.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod policy_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/session_milestones_policy.rs"));
+}
+
+/// Interface identity, operations and endpoints of `session-milestones-policy/v1`: `decide`,
+/// `prompt` and `validate`.
+pub use policy_bpdl::session_milestones_policy as policy_contract;
+
+/// The registration that declares the `session-milestones-policy/v1` contract the policy
+/// plugin serves.
+#[must_use]
+pub const fn policy_service_contract() -> crate::definition::ProductServiceContract {
+    crate::definition::ProductServiceContract::new(
+        policy_contract::INTERFACE_ID,
+        policy_contract::SERVICE_CONTRACT,
+        policy_bpdl::SERVICE_PACKAGES,
+    )
 }
 
 /// Interface identity, operations and endpoints of `session-milestones-host/v1`.

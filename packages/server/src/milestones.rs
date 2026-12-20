@@ -12,7 +12,27 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-const POLICY_INTERFACE: &str = "bcode.session-milestones/v1";
+use bcode_plugin_sdk::milestones::policy_contract::{self as policy_contract, client};
+
+/// The plugin-owned policy interface, `session-milestones-policy/v1`.
+const POLICY_INTERFACE: &str = policy_contract::INTERFACE_ID_STR;
+
+/// The configuration a `decide` request carries.
+fn policy_config(config: &bcode_config::MilestonesConfig) -> policy_contract::MilestonesConfig {
+    policy_contract::MilestonesConfig {
+        enabled: config.enabled,
+        follow_title: config.follow_title,
+        model_profile: config.model_profile.clone(),
+        first_turns: config.first_turns,
+        subsequent_turns: config.subsequent_turns,
+        subsequent_tokens: config.subsequent_tokens,
+        min_interval_secs: config.min_interval_secs,
+        max_input_tokens: config.max_input_tokens,
+        max_output_tokens: config.max_output_tokens,
+        max_concurrent: config.max_concurrent,
+        max_requests_per_session: config.max_requests_per_session,
+    }
+}
 
 /// Bounded non-queuing operation admission, independent of feature trigger policy.
 #[derive(Default)]
@@ -58,12 +78,15 @@ fn scheduler() -> &'static Arc<Admission> {
 
 /// Invoke plugin-owned typed policy through the ordinary cancellable service boundary.
 /// Missing or ambiguous routes fail closed before any provider work.
-async fn policy(
+async fn policy<E>(
     state: &ServerState,
     session_id: SessionId,
-    request: serde_json::Value,
+    request: &E::Request,
     cancellation: &ServiceCancellation,
-) -> Result<serde_json::Value, String> {
+) -> Result<E::Response, String>
+where
+    E: bcode_plugin_sdk::TypedServiceEndpoint,
+{
     if cancellation.is_cancelled() {
         return Err("milestone operation cancelled".into());
     }
@@ -76,11 +99,9 @@ async fn policy(
         .to_owned();
     state
         .plugins
-        .invoke_service_json_scoped_cancellable(
+        .invoke_endpoint_scoped_cancellable::<E>(
             &plugin_id,
-            POLICY_INTERFACE,
-            "request",
-            &request,
+            request,
             PluginInvocationScope::session(session_id.to_string()),
             Duration::from_secs(5),
             cancellation,
@@ -103,30 +124,22 @@ async fn policy(
 pub async fn infer_admitted(
     state: &ServerState,
     request: AuxiliaryGenerationRequest,
-    context: serde_json::Value,
+    context: policy_contract::MilestoneContext,
+    max_input_tokens: u32,
     cancellation: ServiceCancellation,
-) -> Result<(serde_json::Value, AuxiliaryGenerationResult), String> {
-    let prepared = policy(
+) -> Result<(policy_contract::Generated, AuxiliaryGenerationResult), String> {
+    let policy_contract::MilestonePrompt { system, user } = policy::<client::PromptEndpoint>(
         state,
         request.session_id,
-        serde_json::json!({
-            "operation": "prompt",
-            "context": context,
-            "max_input_tokens": request.max_input_tokens,
-        }),
+        &client::PromptRequest {
+            request: policy_contract::PromptRequest {
+                context,
+                max_input_tokens,
+            },
+        },
         &cancellation,
     )
     .await?;
-    let system = prepared
-        .get("system")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "invalid milestone prompt response".to_owned())?
-        .to_owned();
-    let user = prepared
-        .get("user")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "invalid milestone prompt response".to_owned())?
-        .to_owned();
     let session_id = request.session_id;
     let result = Box::pin(super::auxiliary_generation::generate(
         state,
@@ -138,12 +151,14 @@ pub async fn infer_admitted(
         cancellation.clone(),
     ))
     .await?;
-    let validated = policy(
+    let validated = policy::<client::ValidateEndpoint>(
         state,
         session_id,
-        serde_json::json!({
-            "operation": "validate", "text": &result.text,
-        }),
+        &client::ValidateRequest {
+            request: policy_contract::ValidateRequest {
+                text: result.text.clone(),
+            },
+        },
         &cancellation,
     )
     .await?;
@@ -162,7 +177,7 @@ struct Publication {
 async fn publish_generated(
     state: &ServerState,
     publication: Publication,
-    validated: serde_json::Value,
+    validated: policy_contract::Generated,
     result: AuxiliaryGenerationResult,
     cancellation: &ServiceCancellation,
 ) -> Result<MilestonesHostResponse, String> {
@@ -186,11 +201,8 @@ async fn publish_generated(
         .service_registry()
         .unique_provider(POLICY_INTERFACE)
         .map_err(|_| "milestone generation plugin unavailable".to_owned())?;
-    let generated = validated
-        .get("generated")
-        .ok_or("invalid milestone validation response")?;
-    match generated.get("kind").and_then(serde_json::Value::as_str) {
-        Some("no_milestone") => {
+    match validated {
+        policy_contract::Generated::NoMilestone => {
             state
                 .sessions
                 .complete_session_milestone_evaluation(
@@ -204,17 +216,10 @@ async fn publish_generated(
                 text: "No new milestone.".into(),
             })
         }
-        Some("milestone") => {
-            let header = generated
-                .get("header")
-                .and_then(serde_json::Value::as_str)
-                .ok_or("invalid milestone header")?
-                .to_owned();
-            let description = generated
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .ok_or("invalid milestone description")?
-                .to_owned();
+        policy_contract::Generated::Milestone {
+            header,
+            description,
+        } => {
             let automatic_title = follow_title.then(|| header.clone());
             let text = format!("{header}\n{description}");
             state
@@ -243,7 +248,6 @@ async fn publish_generated(
                 text,
             })
         }
-        _ => Err("invalid milestone validation result".into()),
     }
 }
 
@@ -361,19 +365,25 @@ async fn generate(
     let elapsed_secs = cooldown_at_ms.map_or(0, |timestamp| {
         current_time_ms().saturating_sub(timestamp) / 1_000
     });
-    let decision = policy(
+    let decision = policy::<client::DecideEndpoint>(
         state,
         session_id,
-        serde_json::json!({
-            "operation": "decide", "config": &config,
-            "facts": { "new_turns": context.new_turns, "new_tokens": context.new_tokens,
-                "previously_evaluated": cooldown_at_ms.is_some(),
-                "elapsed_secs": elapsed_secs, "explicit": explicit }
-        }),
+        &client::DecideRequest {
+            request: policy_contract::DecideRequest {
+                config: policy_config(&config),
+                facts: policy_contract::TriggerFacts {
+                    new_turns: context.new_turns,
+                    new_tokens: context.new_tokens,
+                    previously_evaluated: cooldown_at_ms.is_some(),
+                    elapsed_secs,
+                    explicit,
+                },
+            },
+        },
         &cancellation,
     )
     .await?;
-    if decision.get("decision").and_then(serde_json::Value::as_str) != Some("due") {
+    if decision != policy_contract::Decision::Due {
         return Ok(MilestonesHostResponse {
             success: false,
             text: "Milestone evaluation is not due.".into(),
@@ -445,9 +455,11 @@ async fn admit_and_generate(
     let (validated, result) = Box::pin(infer_admitted(
         state,
         request,
-        serde_json::json!({
-            "text": context.text, "truncated": context.truncated,
-        }),
+        policy_contract::MilestoneContext {
+            text: context.text,
+            truncated: context.truncated,
+        },
+        config.max_input_tokens,
         cancellation.clone(),
     ))
     .await?;

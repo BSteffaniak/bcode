@@ -25,4 +25,8 @@ fn main() {
         "bpdl/session-milestones-host.bpdl",
         "session_milestones_host.rs",
     );
+    bcode_bpdl_build::generate(
+        "bpdl/session-milestones-policy.bpdl",
+        "session_milestones_policy.rs",
+    );
 }

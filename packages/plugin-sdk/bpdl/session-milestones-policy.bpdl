@@ -1,0 +1,132 @@
+/// Plugin-owned session milestone policy: the deterministic admission decision, the
+/// request-only generation prompt and strict validation of generated output. The host owns
+/// identities, source ranges, persistence and every provider call; nothing here grants
+/// persistence, provider or permission authority.
+plugin bcode.session_milestones_policy version 1;
+
+capability SESSION_MILESTONES_POLICY = bcode.session_milestones.policy;
+
+/// The single milestone policy provider the host requires before any provider work. Every
+/// operation is a pure query over its request.
+@capability(SESSION_MILESTONES_POLICY)
+@interface-version(1)
+interface session-milestones-policy {
+    /// The session's milestone configuration, as configured.
+    @strict
+    record milestones-config {
+        /// Paid generation opt-in; false prohibits all discovery and inference.
+        enabled: bool,
+        /// Follow the newest accepted milestone unless the session has an explicit name.
+        follow_title: bool,
+        /// Named conversational model profile.
+        model_profile: string?,
+        /// Settled conversational turns before the first evaluation.
+        first_turns: u32,
+        /// Newly settled conversational turns between subsequent evaluations.
+        subsequent_turns: u32,
+        /// Alternative threshold, counting only eligible normalized context tokens.
+        subsequent_tokens: u64,
+        /// Minimum interval between evaluations, including no-milestone results.
+        min_interval_secs: u64,
+        /// Bounded request context budget.
+        max_input_tokens: u32,
+        /// Maximum generated output tokens.
+        max_output_tokens: u32,
+        /// Global concurrently admitted auxiliary operations.
+        max_concurrent: u32,
+        /// Durable per-session paid request allowance.
+        max_requests_per_session: u64,
+    }
+
+    /// Bounded canonical facts; counts exclude milestone events, queued input and tool
+    /// details.
+    @strict
+    record trigger-facts {
+        /// Eligible settled conversational turns after the last evaluation.
+        new_turns: u32,
+        /// Eligible context tokens after the last evaluation, not total provider usage.
+        new_tokens: u64,
+        /// Whether a durable evaluation has already been requested.
+        previously_evaluated: bool,
+        /// Elapsed seconds since that request; clock rollback must produce zero.
+        elapsed_secs: u64,
+        /// Explicit generation bypasses thresholds but not opt-in, selection, or limits.
+        explicit: bool,
+    }
+
+    /// Ask for the admission decision.
+    @strict
+    record decide-request {
+        config: milestones-config,
+        facts: trigger-facts,
+    }
+
+    /// Policy result.
+    enum decision {
+        /// Paid generation was not enabled.
+        disabled,
+        /// Invalid bounded limits.
+        invalid_configuration,
+        /// No explicit model profile was supplied.
+        missing_selection,
+        /// Threshold or minimum interval not reached.
+        not_due,
+        /// Host may attempt admission under its ordinary authorization and ownership rules.
+        due,
+    }
+
+    /// Exactly the normalized settled content the canonical bounded context API admitted.
+    @strict
+    record milestone-context {
+        /// Activated user messages and final assistant responses, with normalized outcomes.
+        text: string,
+        /// Whether eligible source context was omitted.
+        truncated: bool,
+    }
+
+    /// Ask for the generation prompt.
+    @strict
+    record prompt-request {
+        context: milestone-context,
+        /// Bounded input budget the context must fit.
+        max_input_tokens: u32,
+    }
+
+    /// The request-only system and user prompts.
+    record milestone-prompt {
+        system: string,
+        user: string,
+    }
+
+    /// Ask to validate generated output.
+    @strict
+    record validate-request {
+        /// The model's output text.
+        text: string,
+    }
+
+    /// Validated advisory result; IDs, ranges and title ownership are chosen by the host.
+    @strict
+    @tag("kind")
+    variant generated {
+        /// No meaningful new accomplishment or change of direction.
+        no_milestone,
+        /// Concise advisory header and description, not a completion certificate.
+        milestone {
+            /// Single-line plain-text label.
+            header: string,
+            /// Plain-text concise description.
+            description: string,
+        },
+    }
+
+    /// Decide eligibility before discovery or any inference.
+    query decide(request: decide-request) -> decision;
+
+    /// Build the request-only prompts; fails when the context exceeds the bounded input.
+    query prompt(request: prompt-request) -> milestone-prompt;
+
+    /// Strictly decode and validate model text; fails on oversized, malformed or invalid
+    /// output.
+    query validate(request: validate-request) -> generated;
+}

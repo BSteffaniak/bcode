@@ -3,40 +3,11 @@
 use bcode_config::MilestonesConfig;
 use serde::{Deserialize, Serialize};
 
-/// Versioned plugin service boundary, independent of provider wire formats.
-pub const INTERFACE_ID: &str = "bcode.session-milestones/v1";
-
-/// Bounded canonical facts; counts exclude milestone events, queued input and tool details.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TriggerFacts {
-    /// Number of eligible settled conversational turns after the last evaluation.
-    pub new_turns: u32,
-    /// Eligible context tokens after the last evaluation, not total provider usage.
-    pub new_tokens: u64,
-    /// Whether a durable evaluation has already been requested, even if no milestone resulted.
-    pub previously_evaluated: bool,
-    /// Elapsed seconds since that request; clock rollback must produce zero.
-    pub elapsed_secs: u64,
-    /// Explicit generation bypasses thresholds but not opt-in, selection, or limits.
-    pub explicit: bool,
-}
-
+use bcode_plugin_sdk::milestones::policy_contract as contract;
 /// Policy result; never grants persistence, provider or permission authority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Decision {
-    /// Paid generation was not enabled.
-    Disabled,
-    /// Invalid bounded limits.
-    InvalidConfiguration,
-    /// No explicit model profile was supplied.
-    MissingSelection,
-    /// Threshold or minimum interval not reached.
-    NotDue,
-    /// Host may attempt admission under its ordinary authorization and ownership rules.
-    Due,
-}
+pub use bcode_plugin_sdk::milestones::policy_contract::Decision;
+/// Bounded canonical facts; counts exclude milestone events, queued input and tool details.
+pub use bcode_plugin_sdk::milestones::policy_contract::TriggerFacts;
 
 /// Determine eligibility before discovery or any inference.
 #[must_use]
@@ -151,34 +122,46 @@ pub fn validate(text: &str) -> Result<Generated, String> {
     Ok(generated)
 }
 
-/// Serialized plugin policy service request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PolicyRequest {
-    /// Evaluate deterministic policy before provider discovery.
-    Decide {
-        config: MilestonesConfig,
-        facts: TriggerFacts,
-    },
-    /// Prepare a bounded request-only prompt.
-    Prompt {
-        context: Context,
-        max_input_tokens: u32,
-    },
-    /// Validate output without another provider call.
-    Validate { text: String },
+/// The configuration a `decide` request carries.
+#[must_use]
+pub fn config(config: contract::MilestonesConfig) -> MilestonesConfig {
+    MilestonesConfig {
+        enabled: config.enabled,
+        follow_title: config.follow_title,
+        model_profile: config.model_profile,
+        first_turns: config.first_turns,
+        subsequent_turns: config.subsequent_turns,
+        subsequent_tokens: config.subsequent_tokens,
+        min_interval_secs: config.min_interval_secs,
+        max_input_tokens: config.max_input_tokens,
+        max_output_tokens: config.max_output_tokens,
+        max_concurrent: config.max_concurrent,
+        max_requests_per_session: config.max_requests_per_session,
+    }
 }
 
-/// Serialized policy response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PolicyResponse {
-    /// Deterministic admission decision.
-    Decide { decision: Decision },
-    /// No-tools auxiliary request prompt.
-    Prompt { system: String, user: String },
-    /// Validated advisory result.
-    Validate { generated: Generated },
+impl From<contract::MilestoneContext> for Context {
+    fn from(context: contract::MilestoneContext) -> Self {
+        Self {
+            text: context.text,
+            truncated: context.truncated,
+        }
+    }
+}
+
+impl From<Generated> for contract::Generated {
+    fn from(generated: Generated) -> Self {
+        match generated {
+            Generated::NoMilestone => Self::NoMilestone,
+            Generated::Milestone {
+                header,
+                description,
+            } => Self::Milestone {
+                header,
+                description,
+            },
+        }
+    }
 }
 
 #[cfg(test)]
