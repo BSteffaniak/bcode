@@ -104,6 +104,27 @@ fn answered(inputs: &[LiveInput], text: &str) -> bool {
     })
 }
 
+/// Whether every runtime work item that started in `inputs` has also finished. A turn keeps
+/// appending events after its reply (model usage, turn and work completion), so a reply alone
+/// does not mean the session's history has stopped growing.
+fn runtime_work_settled(inputs: &[LiveInput]) -> bool {
+    let durable = inputs.iter().filter_map(|input| match input {
+        LiveInput::Durable(event) => Some(&event.kind),
+        LiveInput::Stream(_) => None,
+    });
+    let mut open = Vec::new();
+    for kind in durable {
+        match kind {
+            SessionEventKind::RuntimeWorkStarted { work_id, .. } => open.push(work_id),
+            SessionEventKind::RuntimeWorkFinished { work_id, .. } => {
+                open.retain(|started| *started != work_id);
+            }
+            _ => {}
+        }
+    }
+    open.is_empty()
+}
+
 async fn exercise(client: &BcodeClient, root: &Path) -> TestResult<()> {
     super::ready(client).await?;
     let session = client
@@ -177,7 +198,9 @@ async fn oversized_tail_loads_in_byte_bounded_pages(
                     .into_iter()
                     .map(|event| LiveInput::Durable(Box::new(event)))
                     .collect::<Vec<_>>();
-                if answered(&inputs, &reply) {
+                // Wait for the whole turn, not only its reply: the tails compared below are
+                // read one after the other, so history must have stopped growing first.
+                if answered(&inputs, &reply) && runtime_work_settled(&inputs) {
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
