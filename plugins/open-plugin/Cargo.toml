@@ -39,13 +39,18 @@ tempfile  = { workspace = true }
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
 # component with one of them; workspace builds never select them.
-default = []
-dynamic-backend = []
+default          = []
+dynamic-backend  = []
 dynamic-frontend = []
 fail-on-warnings = []
 # The built-in engine: the owned bmux_html native engine, SVG and image islands, and scripts on
 # QuickJS with canvases drawn by bmux_canvas. Without it pages print their text.
-html-pages = ["tui", "bmux_html/native", "bmux_html/svg-raster", "bmux_html/canvas"]
+html-pages = [
+    "tui",
+    "bmux_html/native",
+    "bmux_html/svg-raster",
+    "bmux_html/canvas",
+]
 tui = [
     "bcode_plugin_sdk/tui",
     "dep:bcode_config",
