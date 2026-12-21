@@ -318,6 +318,27 @@ pub(crate) struct PluginState {
     auth: auth::AuthFlows,
     tool_queues: BTreeMap<String, Arc<Mutex<tool_bridge::Queue>>>,
 }
+impl Drop for PluginState {
+    fn drop(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        // The host may release the plugin from an async task (the daemon's final server
+        // state release during shutdown), where a Tokio runtime cannot be destroyed: its
+        // blocking-pool shutdown waits. Destroy the runtime, and the native processes whose
+        // I/O it drives, on a dedicated thread instead.
+        let processes = std::mem::take(&mut self.processes);
+        std::thread::scope(|scope| {
+            let _ = scope
+                .spawn(move || {
+                    drop(processes);
+                    drop(runtime);
+                })
+                .join();
+        });
+    }
+}
+
 impl PluginState {
     fn record_host_tools_status(&self, process: &Process, identity: String) -> Option<()> {
         let client = process.client.clone();

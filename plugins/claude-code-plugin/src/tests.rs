@@ -1310,3 +1310,20 @@ fn plugin_manifest_declares_managed_tools_bridge_prefix_and_covered_tools() {
         ]
     );
 }
+
+#[test]
+fn releasing_the_plugin_inside_an_async_task_does_not_destroy_its_runtime_there() {
+    let host = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut plugin = PluginState::default();
+    plugin.runtime = Some(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    // A Tokio runtime destroyed on an async worker panics; the daemon releases plugins there.
+    host.block_on(async move { drop(plugin) });
+}
