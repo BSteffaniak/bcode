@@ -3,7 +3,7 @@
 use super::storage_read_admission;
 use super::{
     ServerState, SessionId, TurnCancelState, baseline_context_selection, consumer_observation,
-    invoke_optional_feature_service, optional_context_task, prepare_context_judgement,
+    invoke_optional_feature_endpoint, optional_context_task, prepare_context_judgement,
     selection_observation, validated_context_admission,
 };
 use bcode_model::{ContentBlock, MessageRole, ModelMessage};
@@ -60,7 +60,9 @@ pub async fn append(
         budget_bytes: Some(config.model.tool_output.context_chars),
     };
     let baseline = baseline_context_selection(&input);
-    let selection = serde_json::to_value(&input).unwrap_or_default();
+    let selection = bcode_plugin_sdk::advisory_selection::context_contract::SelectionRequest::from(
+        input.clone(),
+    );
     let advice = prepare_context_judgement(state, &selection, config, cancel, &observation).await;
     if cancel.is_cancelled() {
         return super::context_lineage::Incorporated::default();
@@ -68,11 +70,16 @@ pub async fn append(
     let result = if config
         .judgement
         .enabled(bcode_model::judgement::Feature::ContextReranking)
-        && let Some(value) = invoke_optional_feature_service(
+        && let Some(applied) = invoke_optional_feature_endpoint::<
+            bcode_plugin_sdk::advisory_selection::context_contract::client::ApplyEndpoint,
+        >(
             state,
-            "bcode.context-selection/v1",
-            "apply",
-            serde_json::json!({"selection": selection, "judgement": advice}),
+            &bcode_plugin_sdk::advisory_selection::context_contract::client::ApplyRequest {
+                request: bcode_plugin_sdk::advisory_selection::context_contract::ApplyRequest {
+                    selection,
+                    judgement: advice.into(),
+                },
+            },
             config,
             cancel,
             observation.operation.as_ref(),
@@ -80,14 +87,12 @@ pub async fn append(
         .await
         && validated_context_admission(
             &input.candidates,
-            &value,
+            &applied,
             config.model.tool_output.context_chars,
         )
         .is_some()
-        && let Ok(result) =
-            serde_json::from_value::<bcode_session_models::ContextSelectionResponse>(value)
     {
-        result
+        bcode_session_models::ContextSelectionResponse::from(applied)
     } else {
         baseline
     };
@@ -95,15 +100,16 @@ pub async fn append(
         return super::context_lineage::Incorporated::default();
     }
     let lineage = install(messages, &input.candidates, &result.included_ids);
-    let originals = input
-        .candidates
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_default();
     observation.finish(
         result.applied,
-        selection_observation(&originals, &result.ordered_ids, &result.included_ids),
+        selection_observation(
+            input
+                .candidates
+                .iter()
+                .map(|candidate| candidate.id.as_str()),
+            &result.ordered_ids,
+            &result.included_ids,
+        ),
     );
     lineage
 }

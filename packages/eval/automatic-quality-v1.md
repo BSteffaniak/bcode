@@ -53,7 +53,7 @@ is consumer/scorer validation, not evidence that a model improves product qualit
   allowlisted optional request, invokes `judgement optional-judge --request-json`, and applies
   `diagnosis::attach_advisory`. The harness must inspect the result and the unchanged
   deterministic labels. Advisory labels never replace the oracle.
-* Context integration uses `bcode.context-selection/v1` prepare/apply over already retrieved
+* Context integration uses `context-selection/v1` prepare/apply over already retrieved
   candidates; the acceptance inputs cover file, history, memory and tool-result candidates.
   Only bounded supplied candidates are permitted—no canonical replay or retrieval repair.
 * Ordinary-session progress uses the loop-owned bounded observation

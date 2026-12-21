@@ -660,20 +660,23 @@ async fn ranking(
     case: &quality::QualityCase,
     cancel: &TurnCancelState,
 ) -> QualityOutput {
-    use bcode_skills_plugin::{context_selection as context, selection};
+    use bcode_plugin_sdk::advisory_selection::skills_contract as selection;
+    use bcode_session_models::{
+        ContextSelectionRequest, JudgementContextCandidate, JudgementContextSource,
+    };
     let input: RankingInput = serde_json::from_value(case.input.clone()).unwrap();
     if case.feature == Feature::ContextReranking {
-        let request = context::SelectionRequest {
+        let request = ContextSelectionRequest {
             task: input.task,
             budget_bytes: Some(input.byte_budget),
             candidates: input
                 .candidates
                 .into_iter()
-                .map(|candidate| context::Candidate {
+                .map(|candidate| JudgementContextCandidate {
                     protected: input.protected.contains(&candidate.id),
                     provenance: format!("fixture:{}", candidate.id),
                     id: candidate.id,
-                    source: candidate.source.unwrap_or(context::Source::File),
+                    source: candidate.source.unwrap_or(JudgementContextSource::File),
                     snippet: candidate.description,
                 })
                 .collect(),
@@ -717,17 +720,11 @@ async fn ranking(
                 .collect(),
         };
         // This is the same host orchestration used by the normal skill shortlist consumer.
-        let candidates = request
-            .candidates
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
         let ids = optional_selection_order(
             state,
             &request.task,
-            "recommendations",
-            candidates,
+            selection::Purpose::Recommendations,
+            request.candidates.clone(),
             &state.startup_config,
             cancel,
             &ConsumerObservationGuard { operation: None },
@@ -1209,20 +1206,20 @@ async fn in_flight_context_cancellation_drops_late_judgement() {
         &mut state,
         &BTreeMap::from([("candidate_0".into(), 0.1), ("candidate_1".into(), 0.9)]),
     );
-    let request = bcode_skills_plugin::context_selection::SelectionRequest {
+    let request = bcode_session_models::ContextSelectionRequest {
         task: "Find database ownership release evidence".into(),
         budget_bytes: Some(36),
         candidates: vec![
-            bcode_skills_plugin::context_selection::Candidate {
+            bcode_session_models::JudgementContextCandidate {
                 id: "unrelated".into(),
-                source: bcode_skills_plugin::context_selection::Source::Memory,
+                source: bcode_session_models::JudgementContextSource::Memory,
                 provenance: "fixture:unrelated".into(),
                 snippet: "unrelated formatting preference".into(),
                 protected: false,
             },
-            bcode_skills_plugin::context_selection::Candidate {
+            bcode_session_models::JudgementContextCandidate {
                 id: "lease".into(),
-                source: bcode_skills_plugin::context_selection::Source::History,
+                source: bcode_session_models::JudgementContextSource::History,
                 provenance: "fixture:lease".into(),
                 snippet: "release the database lease".into(),
                 protected: false,

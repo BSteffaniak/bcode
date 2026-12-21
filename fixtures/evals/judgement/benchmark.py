@@ -292,8 +292,8 @@ TRIGGER_CONTRACTS = {
 # These are implemented public routing operations, not claims of automatic turn hooks.
 SUPPORTED_OPERATIONS = {
     "tool_result_triage": ("service", "bcode.loop.tool-result-triage/v1:triage"),
-    "context_reranking": ("service", "bcode.context-selection/v1:prepare+optional_judge+apply"),
-    "recommendations": ("service", "bcode.skills-selection/v1:prepare+optional_judge+apply"),
+    "context_reranking": ("service", "context-selection/v1:prepare+optional_judge+apply"),
+    "recommendations": ("service", "skills-selection/v1:prepare+optional_judge+apply"),
     "progress_monitoring": ("service", "bcode.loop.progress-monitoring/v1:observe"),
     "session_categorization": ("service", "session-categorization/v1:categorize"),
     "eval_categorization": ("eval_diagnosis", "eval.diagnosis.optional_judge"),

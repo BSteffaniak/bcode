@@ -38,7 +38,7 @@ fn fixture() -> SelectionRequest {
     SelectionRequest {
         task: "Fix parser lookahead regression".into(),
         candidates,
-        budget_bytes: Some(budget_bytes),
+        budget_bytes: Some(u64::try_from(budget_bytes).unwrap()),
     }
 }
 
@@ -245,7 +245,7 @@ fn no_budget_pressure_no_optional_advice_and_protected_slots_survive_zero_budget
         zero.ordered_ids,
         ["read-distractor", "explicit", "search-relevant"]
     );
-    input.budget_bytes = Some(usize::MAX);
+    input.budget_bytes = Some(u64::MAX);
     assert!(prepare(&input).judgement.is_none());
     let all = apply(&advised(input));
     assert_eq!(all.included_ids, all.ordered_ids);

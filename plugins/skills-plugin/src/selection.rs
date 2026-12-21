@@ -5,75 +5,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_model::judgement::{self, Answer, Feature, OptionalRequest, OptionalResponse, Question};
-use serde::{Deserialize, Serialize};
 
-/// Compatible portable selection service.
-pub const INTERFACE_ID: &str = "bcode.skills-selection/v1";
-/// Prepare one bounded advisory judgement, or decline an uninformative trigger.
-pub const OP_PREPARE: &str = "prepare";
-/// Apply validated, confident advice while retaining protected slots and every candidate.
-pub const OP_APPLY: &str = "apply";
+/// Selection contract types, generated from `skills-selection/v1`.
+pub use bcode_plugin_sdk::advisory_selection::skills_contract::{
+    Candidate, Purpose, SelectionRequest, SelectionResult,
+};
+
 /// Maximum eligible shortlist size, not a catalog or history limit.
 pub const MAX_CANDIDATES: usize = 32;
 
-/// Semantics of the independently gated enhancement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Purpose {
-    /// Optional retrieved context only; never canonical history or mandatory instructions.
-    Context,
-    /// Already eligible skills and tools; never permission or activation decisions.
-    Recommendations,
-}
-
-/// One caller-owned eligible candidate, in deterministic baseline order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Candidate {
-    /// Stable opaque identity within the shortlist.
-    pub id: String,
-    /// Bounded semantic description, not credentials or provider-private metadata.
-    pub description: String,
-    /// Mandatory or explicitly requested candidates retain their exact baseline slot.
-    pub protected: bool,
-}
-
-/// Portable transient selection input. The host must exclude ineligible candidates beforehand.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SelectionRequest {
-    /// Independently gated feature semantics.
-    pub purpose: Purpose,
-    /// Bounded current task; no full history replay.
-    pub task: String,
-    /// Complete eligible shortlist in baseline order.
-    pub candidates: Vec<Candidate>,
-}
-
 /// Provider-neutral preparation result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedSelection {
     /// Pass to application `optional_judge`; `None` means no meaningful bounded trigger.
     pub judgement: Option<OptionalRequest>,
 }
 
-/// Host returns the exact input alongside central validated advice.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The exact prepared input alongside central validated advice.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ApplyRequest {
     /// Exact shortlist supplied to prepare.
     pub selection: SelectionRequest,
     /// Central optional access outcome; absence always preserves baseline.
     pub judgement: OptionalResponse,
-}
-
-/// Advisory complete permutation; the host must retain original content and constraints.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SelectionResult {
-    /// Every input ID exactly once, including all protected IDs at their original slots.
-    pub ordered_ids: Vec<String>,
-    /// Whether confident advice changed baseline order.
-    pub applied: bool,
 }
 
 fn meaningful(input: &SelectionRequest) -> bool {

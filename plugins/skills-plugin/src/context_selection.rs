@@ -3,30 +3,38 @@
 //! Producers own provenance and eligibility. This service neither retrieves evidence nor
 //! edits chronological messages. The host retains and incorporates original admitted snippets.
 use bcode_model::judgement::OptionalResponse;
-use serde::{Deserialize, Serialize};
 
 use crate::selection;
 
-/// Independently compatible evidence selection service.
-pub const INTERFACE_ID: &str = "bcode.context-selection/v1";
-
-pub use bcode_session_models::{
-    JudgementContextCandidate as Candidate, JudgementContextSource as Source,
-};
-
-/// Portable application-owned envelope shared by all producers.
-pub use bcode_session_models::{
-    ContextSelectionRequest as SelectionRequest, ContextSelectionResponse as SelectionResult,
+/// Evidence selection contract types, generated from `context-selection/v1`.
+pub use bcode_plugin_sdk::advisory_selection::context_contract::{
+    Candidate, SelectionRequest, SelectionResult, Source,
 };
 
 /// Apply central access advice; unavailable/error/off outcomes use `response: None`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ApplyRequest {
     /// Exactly the request passed to prepare.
     pub selection: SelectionRequest,
     /// Centrally resolved advice; this plugin has no authentication/network/retry path.
     pub judgement: OptionalResponse,
+}
+
+/// Whether an original contribution satisfies the portable bounds.
+fn valid_candidate(candidate: &Candidate) -> bool {
+    !candidate.id.trim().is_empty()
+        && candidate.id.len() <= 128
+        && !candidate.provenance.trim().is_empty()
+        && candidate.provenance.len() <= 1024
+        && !candidate.snippet.trim().is_empty()
+        && candidate.snippet.len() <= 2048
+}
+
+/// The whole-snippet byte budget, when the producer supplied one.
+fn budget(input: &SelectionRequest) -> Option<usize> {
+    input
+        .budget_bytes
+        .map(|budget| usize::try_from(budget).unwrap_or(usize::MAX))
 }
 
 fn ranking(input: &SelectionRequest) -> selection::SelectionRequest {
@@ -52,7 +60,7 @@ fn valid(input: &SelectionRequest) -> bool {
         && input
             .candidates
             .iter()
-            .all(|candidate| candidate.is_valid() && ids.insert(&candidate.id))
+            .all(|candidate| valid_candidate(candidate) && ids.insert(&candidate.id))
 }
 
 /// Prepare relevance advice only under real optional byte-budget pressure.
@@ -65,9 +73,7 @@ pub fn prepare(input: &SelectionRequest) -> selection::PreparedSelection {
         .iter()
         .filter(|candidate| {
             !candidate.protected
-                && input
-                    .budget_bytes
-                    .is_none_or(|budget| candidate.snippet.len() <= budget)
+                && budget(input).is_none_or(|budget| candidate.snippet.len() <= budget)
         })
         .fold(0usize, |sum, candidate| {
             sum.saturating_add(candidate.snippet.len())
@@ -75,11 +81,7 @@ pub fn prepare(input: &SelectionRequest) -> selection::PreparedSelection {
     // Without a budget every valid snippet is included. Protected slots consume
     // no budget and oversized optional snippets consume nothing; if all individually
     // fitting optional snippets fit together, no permutation can change inclusion.
-    if !valid(input)
-        || input
-            .budget_bytes
-            .is_none_or(|budget| budget == 0 || bytes <= budget)
-    {
+    if !valid(input) || budget(input).is_none_or(|budget| budget == 0 || bytes <= budget) {
         return selection::PreparedSelection { judgement: None };
     }
     let mut prepared = selection::prepare(&ranking(input));
@@ -149,7 +151,7 @@ pub fn apply(input: &ApplyRequest) -> SelectionResult {
         .iter()
         .map(|candidate| (candidate.id.as_str(), candidate))
         .collect();
-    let mut remaining = input.selection.budget_bytes.unwrap_or(usize::MAX);
+    let mut remaining = budget(&input.selection).unwrap_or(usize::MAX);
     let included_ids = order
         .ordered_ids
         .iter()

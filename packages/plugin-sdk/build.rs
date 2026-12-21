@@ -39,4 +39,5 @@ fn main() {
         "bpdl/session-categorization.bpdl",
         "session_categorization.rs",
     );
+    bcode_bpdl_build::generate("bpdl/advisory-selection.bpdl", "advisory_selection.rs");
 }

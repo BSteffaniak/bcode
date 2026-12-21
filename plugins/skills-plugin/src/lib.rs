@@ -19,6 +19,8 @@ use bcode_command::{
     CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
     InvokeCommandRequest, InvokeCommandResponse,
 };
+use bcode_model::judgement::OptionalResponse;
+use bcode_plugin_sdk::advisory_selection::{context_contract, skills_contract};
 use bcode_plugin_sdk::prelude::*;
 use bcode_skill::{SkillRegistry, SkillRegistryOptions, SkillSourceRoot};
 use bcode_skill_models::SkillSourceKind;
@@ -31,7 +33,6 @@ use bmux_tui::style::{Modifier, Style};
 use bmux_tui::text::{Line, Span};
 use bmux_tui_components::pane::{Pane, PaneComponent, PaneState, PaneStyles};
 use bmux_tui_components::text_view::{TextViewComponent, TextViewPolicy, TextViewStyles};
-use serde::Serialize;
 
 /// skills command plugin.
 #[derive(Default)]
@@ -52,10 +53,10 @@ impl RustPlugin for SkillsPlugin {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == context_selection::INTERFACE_ID {
+        if context.request.interface_id == context_contract::INTERFACE_ID_STR {
             return context_selection_service(&context.request);
         }
-        if context.request.interface_id == selection::INTERFACE_ID {
+        if context.request.interface_id == skills_contract::INTERFACE_ID_STR {
             return selection_service(&context.request);
         }
         if !command_service::is_command_request(&context.request) {
@@ -137,58 +138,81 @@ fn skills_command(id: &str, title: &str, description: &str) -> CommandContributi
 }
 
 fn context_selection_service(request: &ServiceRequest) -> ServiceResponse {
+    use context_contract::client;
     if request.payload.len() > 128 * 1024 {
         return ServiceResponse::error(
             "invalid_request",
             "context selection input exceeds size limit",
         );
     }
-    match request.operation.as_str() {
-        selection::OP_PREPARE => request
-            .payload_json::<context_selection::SelectionRequest>()
-            .map_or_else(
-                |_| ServiceResponse::error("invalid_request", "invalid context selection request"),
-                |input| json_response(&context_selection::prepare(&input)),
-            ),
-        selection::OP_APPLY => request
-            .payload_json::<context_selection::ApplyRequest>()
-            .map_or_else(
-                |_| ServiceResponse::error("invalid_request", "invalid context selection advice"),
-                |input| json_response(&context_selection::apply(&input)),
-            ),
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unknown context selection operation",
-        ),
+    if request.operation == context_contract::OP_PREPARE.as_str() {
+        return answer::<client::PrepareEndpoint>(request, |call| {
+            Ok(context_contract::PreparedSelection {
+                judgement: context_selection::prepare(&call.request)
+                    .judgement
+                    .map(Into::into),
+            })
+        });
     }
+    if request.operation == context_contract::OP_APPLY.as_str() {
+        return answer::<client::ApplyEndpoint>(request, |call| {
+            let selection = call.request.selection;
+            let judgement = OptionalResponse::try_from(call.request.judgement).map_err(|_| {
+                ServiceResponse::error("invalid_request", "invalid context selection advice")
+            })?;
+            Ok(context_selection::apply(&context_selection::ApplyRequest {
+                selection,
+                judgement,
+            }))
+        });
+    }
+    ServiceResponse::error(
+        "unsupported_operation",
+        "unknown context selection operation",
+    )
 }
 
 fn selection_service(request: &ServiceRequest) -> ServiceResponse {
+    use skills_contract::client;
     // Bound decoding before accepting caller-provided strings or candidate collections.
     if request.payload.len() > 96 * 1024 {
         return ServiceResponse::error("invalid_request", "selection input exceeds size limit");
     }
-    match request.operation.as_str() {
-        selection::OP_PREPARE => request
-            .payload_json::<selection::SelectionRequest>()
-            .map_or_else(
-                |_| ServiceResponse::error("invalid_request", "invalid selection request"),
-                |input| json_response(&selection::prepare(&input)),
-            ),
-        selection::OP_APPLY => request
-            .payload_json::<selection::ApplyRequest>()
-            .map_or_else(
-                |_| ServiceResponse::error("invalid_request", "invalid selection result request"),
-                |input| json_response(&selection::apply(&input)),
-            ),
-        _ => ServiceResponse::error("unsupported_operation", "unknown selection operation"),
+    if request.operation == skills_contract::OP_PREPARE.as_str() {
+        return answer::<client::PrepareEndpoint>(request, |call| {
+            Ok(skills_contract::PreparedSelection {
+                judgement: selection::prepare(&call.request).judgement.map(Into::into),
+            })
+        });
     }
+    if request.operation == skills_contract::OP_APPLY.as_str() {
+        return answer::<client::ApplyEndpoint>(request, |call| {
+            let selection = call.request.selection;
+            let judgement = OptionalResponse::try_from(call.request.judgement).map_err(|_| {
+                ServiceResponse::error("invalid_request", "invalid selection result request")
+            })?;
+            Ok(selection::apply(&selection::ApplyRequest {
+                selection,
+                judgement,
+            }))
+        });
+    }
+    ServiceResponse::error("unsupported_operation", "unknown selection operation")
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
+/// Answer one selection call with its checked response frame.
+fn answer<E>(
+    request: &ServiceRequest,
+    respond: impl FnOnce(E::Request) -> Result<E::Response, ServiceResponse>,
+) -> ServiceResponse
+where
+    E: bcode_plugin_sdk::TypedServiceEndpoint,
+    E::Request: serde::de::DeserializeOwned,
+    E::Response: serde::Serialize,
+{
+    match bcode_plugin_sdk::decode_endpoint_request::<E>(request).and_then(respond) {
+        Ok(response) => bcode_plugin_sdk::endpoint_response::<E>(&response),
+        Err(error) => error,
     }
 }
 
@@ -217,6 +241,8 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         frontend: Some(skills_tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
+    .with_service_contract(bcode_plugin_sdk::advisory_selection::skills_service_contract())
+    .with_service_contract(bcode_plugin_sdk::advisory_selection::context_service_contract())
 }
 
 bcode_plugin_sdk::define_plugin!(

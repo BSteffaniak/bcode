@@ -314,24 +314,32 @@ fn stable_usefulness_partition_retains_each_band_and_protected_slots() {
 
 #[test]
 fn actual_service_dispatch_roundtrip_supports_both_features() {
-    use bcode_plugin_sdk::prelude::*;
+    use bcode_plugin_sdk::advisory_selection::skills_contract::client;
     for purpose in [Purpose::Context, Purpose::Recommendations] {
         let input = selection(purpose);
-        let prepare_request = ServiceRequest {
-            interface_id: INTERFACE_ID.into(),
-            operation: OP_PREPARE.into(),
-            payload: serde_json::to_vec(&input).unwrap(),
-        };
+        let prepare_request = bcode_plugin_sdk::endpoint_request::<client::PrepareEndpoint>(
+            &client::PrepareRequest {
+                request: input.clone(),
+            },
+        )
+        .unwrap();
         let prepared = crate::selection_service(&prepare_request);
-        let prepared: PreparedSelection = serde_json::from_slice(&prepared.payload).unwrap();
+        let prepared =
+            bcode_plugin_sdk::decode_endpoint_response::<client::PrepareEndpoint>(&prepared)
+                .unwrap();
         assert!(prepared.judgement.is_some());
-        let request = ServiceRequest {
-            interface_id: INTERFACE_ID.into(),
-            operation: OP_APPLY.into(),
-            payload: serde_json::to_vec(&advice(input, 0.1, 0.9)).unwrap(),
-        };
+        let advice = advice(input, 0.1, 0.9);
+        let request =
+            bcode_plugin_sdk::endpoint_request::<client::ApplyEndpoint>(&client::ApplyRequest {
+                request: bcode_plugin_sdk::advisory_selection::skills_contract::ApplyRequest {
+                    selection: advice.selection,
+                    judgement: advice.judgement.into(),
+                },
+            })
+            .unwrap();
         let result = crate::selection_service(&request);
-        let result: SelectionResult = serde_json::from_slice(&result.payload).unwrap();
+        let result =
+            bcode_plugin_sdk::decode_endpoint_response::<client::ApplyEndpoint>(&result).unwrap();
         assert_eq!(result.ordered_ids, ["high", "explicit", "low"]);
     }
 }

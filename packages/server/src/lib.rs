@@ -25124,10 +25124,25 @@ async fn prepare_static_model_turn_context_inner(
         .map(|invocation| invocation.skill_id.clone());
     let skill_prompt_options = skill_prompt_options_from_config(&config.skills.prompt);
     skill_summaries.retain(|skill| skill_prompt_options.advertises(skill));
-    let shortlist: Vec<_> = skill_summaries.iter().enumerate().take(32).map(|(index, skill)| {
-        let description = skill.description.as_deref().unwrap_or(&skill.name);
-        serde_json::json!({ "id": index.to_string(), "description": &description[..description.floor_char_boundary(description.len().min(1024))], "protected": execution.skill_contexts.iter().any(|context| context.skill_id == skill.id) || protected_skill.as_ref() == Some(&skill.id) })
-    }).collect();
+    let shortlist: Vec<_> = skill_summaries
+        .iter()
+        .enumerate()
+        .take(32)
+        .map(|(index, skill)| {
+            let description = skill.description.as_deref().unwrap_or(&skill.name);
+            bcode_plugin_sdk::advisory_selection::skills_contract::Candidate {
+                id: index.to_string(),
+                description: description
+                    [..description.floor_char_boundary(description.len().min(1024))]
+                    .to_owned(),
+                protected: execution
+                    .skill_contexts
+                    .iter()
+                    .any(|context| context.skill_id == skill.id)
+                    || protected_skill.as_ref() == Some(&skill.id),
+            }
+        })
+        .collect();
     let skill_catalog_eligible = config.system_prompt.sections.skill_catalog
         && skill_prompt_options.mode != SkillPromptCatalogMode::Off
         && skill_prompt_options.max_bytes != Some(0);
@@ -25158,13 +25173,13 @@ async fn prepare_static_model_turn_context_inner(
     let original_skill_ids: Vec<String> = shortlist
         .iter()
         .filter_map(|candidate| {
-            let index = candidate.get("id")?.as_str()?.parse::<usize>().ok()?;
+            let index = candidate.id.parse::<usize>().ok()?;
             Some(skill_summaries.get(index)?.id.to_string())
         })
         .collect();
     let mut final_skill_order: Vec<String> = shortlist
         .iter()
-        .filter_map(|candidate| candidate.get("id")?.as_str().map(str::to_owned))
+        .map(|candidate| candidate.id.clone())
         .collect();
     let mut skill_ranking_applied = false;
     if !projection_only
@@ -25183,29 +25198,32 @@ async fn prepare_static_model_turn_context_inner(
     {
         let original = skill_summaries.clone();
         for (slot, id) in shortlist.iter().zip(&order) {
-            if let (Some(slot), Ok(index)) = (
-                slot.get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|id| id.parse::<usize>().ok()),
-                id.parse::<usize>(),
-            ) {
+            if let (Ok(slot), Ok(index)) = (slot.id.parse::<usize>(), id.parse::<usize>()) {
                 skill_summaries[slot] = original[index].clone();
             }
         }
         final_skill_order.clone_from(&order);
-        skill_ranking_applied = shortlist.iter().zip(&order).any(|(candidate, id)| {
-            candidate.get("id").and_then(serde_json::Value::as_str) != Some(id.as_str())
-        });
+        skill_ranking_applied = shortlist
+            .iter()
+            .zip(&order)
+            .any(|(candidate, id)| candidate.id != *id);
         if pressure {
             observation.finish(
                 skill_ranking_applied,
-                selection_observation(&shortlist, &order, &order),
+                selection_observation(
+                    shortlist.iter().map(|candidate| candidate.id.as_str()),
+                    &order,
+                    &order,
+                ),
             );
         }
     }
     if !pressure
-        && let Some(selection) =
-            selection_observation(&shortlist, &final_skill_order, &final_skill_order)
+        && let Some(selection) = selection_observation(
+            shortlist.iter().map(|candidate| candidate.id.as_str()),
+            &final_skill_order,
+            &final_skill_order,
+        )
     {
         observation.finish_recommendation(
             bcode_model::judgement::RecommendationDomain::Skills,
@@ -25440,10 +25458,23 @@ async fn prepare_static_model_turn_context_inner(
         execution.tools,
         execution.allow_user_questions,
     );
-    let shortlist: Vec<_> = base_tools.iter().take(32).map(|tool| {
-        let description = &tool.description;
-        serde_json::json!({ "id": tool.name, "description": &description[..description.floor_char_boundary(description.len().min(1024))], "protected": execution.tool_allowlist.as_ref().is_some_and(|allowlist| allowlist.contains(&tool.name)) })
-    }).collect();
+    let shortlist: Vec<_> = base_tools
+        .iter()
+        .take(32)
+        .map(|tool| {
+            let description = &tool.description;
+            bcode_plugin_sdk::advisory_selection::skills_contract::Candidate {
+                id: tool.name.clone(),
+                description: description
+                    [..description.floor_char_boundary(description.len().min(1024))]
+                    .to_owned(),
+                protected: execution
+                    .tool_allowlist
+                    .as_ref()
+                    .is_some_and(|allowlist| allowlist.contains(&tool.name)),
+            }
+        })
+        .collect();
     let observation = consumer_observation(
         cancel_state,
         config,
@@ -25452,7 +25483,7 @@ async fn prepare_static_model_turn_context_inner(
     );
     let original_tool_ids: Vec<String> = shortlist
         .iter()
-        .filter_map(|candidate| candidate.get("id")?.as_str().map(str::to_owned))
+        .map(|candidate| candidate.id.clone())
         .collect();
     let mut final_tool_order = original_tool_ids.clone();
     let tool_ranking_applied = if projection_only {
@@ -25461,7 +25492,7 @@ async fn prepare_static_model_turn_context_inner(
         optional_selection_order(
             state,
             newest_task,
-            "recommendations",
+            bcode_plugin_sdk::advisory_selection::skills_contract::Purpose::Recommendations,
             shortlist.clone(),
             config,
             cancel_state,
@@ -25479,8 +25510,11 @@ async fn prepare_static_model_turn_context_inner(
             order != original_tool_ids
         })
     };
-    if let Some(selection) = selection_observation(&shortlist, &final_tool_order, &final_tool_order)
-    {
+    if let Some(selection) = selection_observation(
+        shortlist.iter().map(|candidate| candidate.id.as_str()),
+        &final_tool_order,
+        &final_tool_order,
+    ) {
         observation.finish_recommendation(
             bcode_model::judgement::RecommendationDomain::Tools,
             original_tool_ids,
@@ -29242,17 +29276,18 @@ fn skill_catalog_ranking_purpose(
     rendered: bool,
     budget_pressure: bool,
     config: &bcode_config::JudgementConfig,
-) -> Option<&'static str> {
+) -> Option<bcode_plugin_sdk::advisory_selection::skills_contract::Purpose> {
     use bcode_model::judgement::Feature;
+    use bcode_plugin_sdk::advisory_selection::skills_contract::Purpose;
     if !rendered {
         return None;
     }
     if budget_pressure && config.enabled(Feature::ContextReranking) {
-        return Some("context");
+        return Some(Purpose::Context);
     }
     config
         .enabled(Feature::Recommendations)
-        .then_some("recommendations")
+        .then_some(Purpose::Recommendations)
 }
 
 struct ConsumerObservationGuard {
@@ -29319,15 +29354,12 @@ fn consumer_observation(
     }
 }
 
-fn selection_observation(
-    candidates: &[serde_json::Value],
+fn selection_observation<'a>(
+    candidate_ids: impl IntoIterator<Item = &'a str>,
     order: &[String],
     admitted: &[String],
 ) -> Option<bcode_model::judgement::SelectionObservation> {
-    let ids = candidates
-        .iter()
-        .map(|candidate| candidate.get("id")?.as_str())
-        .collect::<Option<Vec<_>>>()?;
+    let ids: Vec<&str> = candidate_ids.into_iter().collect();
     Some(bcode_model::judgement::SelectionObservation {
         candidate_count: ids.len(),
         ordered: order
@@ -29346,37 +29378,43 @@ fn selection_observation(
 async fn optional_selection_order(
     state: &ServerState,
     task: &str,
-    purpose: &str,
-    candidates: Vec<serde_json::Value>,
+    purpose: bcode_plugin_sdk::advisory_selection::skills_contract::Purpose,
+    candidates: Vec<bcode_plugin_sdk::advisory_selection::skills_contract::Candidate>,
     config: &bcode_config::BcodeConfig,
     cancel: &TurnCancelState,
     observation: &ConsumerObservationGuard,
 ) -> Option<Vec<String>> {
+    use bcode_plugin_sdk::advisory_selection::skills_contract::{self, Purpose, client};
     if candidates.len() < 2
         || candidates.len() > 32
         || task.is_empty()
-        || !config.judgement.enabled(if purpose == "context" {
-            bcode_model::judgement::Feature::ContextReranking
-        } else {
-            bcode_model::judgement::Feature::Recommendations
+        || !config.judgement.enabled(match purpose {
+            Purpose::Context => bcode_model::judgement::Feature::ContextReranking,
+            Purpose::Recommendations => bcode_model::judgement::Feature::Recommendations,
         })
     {
         return None;
     }
-    let selection =
-        serde_json::json!({ "purpose": purpose, "task": task, "candidates": candidates });
-    let prepared = invoke_optional_feature_service(
+    let baseline: Vec<(String, bool)> = candidates
+        .iter()
+        .map(|candidate| (candidate.id.clone(), candidate.protected))
+        .collect();
+    let selection = skills_contract::SelectionRequest {
+        purpose,
+        task: task.to_owned(),
+        candidates,
+    };
+    let prepared = invoke_optional_feature_endpoint::<client::PrepareEndpoint>(
         state,
-        "bcode.skills-selection/v1",
-        "prepare",
-        selection.clone(),
+        &client::PrepareRequest {
+            request: selection.clone(),
+        },
         config,
         cancel,
         observation.operation.as_ref(),
     )
     .await?;
-    let input = decode_prepared_selection(&prepared).ok()?;
-    let Some(input) = input else {
+    let Some(input) = prepared.judgement else {
         if let Some(operation) = &observation.operation {
             operation.record_not_applicable();
         }
@@ -29385,58 +29423,44 @@ async fn optional_selection_order(
     let judgement = tokio::select! {
         biased;
         () = cancel.cancelled() => return None,
-        result = plugin_operations::judge_correlated_optional(state, config, input, observation.operation.as_ref()) => result,
+        result = plugin_operations::judge_correlated_optional(state, config, input.into(), observation.operation.as_ref()) => result,
     };
-    let applied = invoke_optional_feature_service(
+    let applied = invoke_optional_feature_endpoint::<client::ApplyEndpoint>(
         state,
-        "bcode.skills-selection/v1",
-        "apply",
-        serde_json::json!({ "selection": selection, "judgement": judgement }),
+        &client::ApplyRequest {
+            request: skills_contract::ApplyRequest {
+                selection,
+                judgement: judgement.into(),
+            },
+        },
         config,
         cancel,
         observation.operation.as_ref(),
     )
     .await?;
-    let ids: Vec<String> = serde_json::from_value(applied.get("ordered_ids")?.clone()).ok()?;
-    valid_advisory_permutation(&candidates, &ids).then_some(ids)
+    valid_advisory_permutation(
+        baseline
+            .iter()
+            .map(|(id, protected)| (id.as_str(), *protected)),
+        &applied.ordered_ids,
+    )
+    .then_some(applied.ordered_ids)
 }
 
-fn decode_prepared_selection(
-    prepared: &serde_json::Value,
-) -> Result<Option<bcode_model::judgement::OptionalRequest>, ()> {
-    // The existing plugin contract explicitly returns {"judgement": null} for abstention.
-    // Missing, extra or malformed fields are not evidence of a no-work prerequisite.
-    let object = prepared.as_object().ok_or(())?;
-    if object.len() != 1 {
-        return Err(());
-    }
-    let judgement = object.get("judgement").ok_or(())?;
-    if judgement.is_null() {
-        return Ok(None);
-    }
-    serde_json::from_value(judgement.clone())
-        .map(Some)
-        .map_err(|_| ())
-}
-
-fn valid_advisory_permutation(candidates: &[serde_json::Value], ids: &[String]) -> bool {
-    let Some(baseline) = candidates
-        .iter()
-        .map(|candidate| candidate.get("id").and_then(serde_json::Value::as_str))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
+/// Whether `ids` is a permutation of the baseline identities that keeps every protected
+/// identity at its baseline slot.
+fn valid_advisory_permutation<'a>(
+    baseline: impl IntoIterator<Item = (&'a str, bool)>,
+    ids: &[String],
+) -> bool {
+    let baseline: Vec<(&str, bool)> = baseline.into_iter().collect();
     ids.len() == baseline.len()
         && ids.iter().map(String::as_str).collect::<BTreeSet<_>>()
-            == baseline.iter().copied().collect::<BTreeSet<_>>()
-        && !candidates.iter().enumerate().any(|(index, candidate)| {
-            candidate
-                .get("protected")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-                && ids[index] != baseline[index]
-        })
+            == baseline.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>()
+        && !baseline
+            .iter()
+            .zip(ids)
+            .any(|((id, protected), advised)| *protected && advised != id)
 }
 
 #[cfg(test)]
@@ -29450,16 +29474,16 @@ mod advisory_selection_boundary_tests {
         );
         assert_eq!(
             super::skill_catalog_ranking_purpose(true, true, &config),
-            Some("context")
+            Some(bcode_plugin_sdk::advisory_selection::skills_contract::Purpose::Context)
         );
         assert_eq!(
             super::skill_catalog_ranking_purpose(true, false, &config),
-            Some("recommendations")
+            Some(bcode_plugin_sdk::advisory_selection::skills_contract::Purpose::Recommendations)
         );
         config.context_reranking = bcode_config::JudgementMode::Off;
         assert_eq!(
             super::skill_catalog_ranking_purpose(true, true, &config),
-            Some("recommendations")
+            Some(bcode_plugin_sdk::advisory_selection::skills_contract::Purpose::Recommendations)
         );
         config.recommendations = bcode_config::JudgementMode::Off;
         assert_eq!(
@@ -29473,7 +29497,7 @@ mod advisory_selection_boundary_tests {
         );
         assert_eq!(
             super::skill_catalog_ranking_purpose(true, true, &config),
-            Some("context")
+            Some(bcode_plugin_sdk::advisory_selection::skills_contract::Purpose::Context)
         );
         config.mode = bcode_config::JudgementMode::Off;
         assert_eq!(
@@ -29483,47 +29507,31 @@ mod advisory_selection_boundary_tests {
     }
 
     #[test]
-    fn prepared_abstention_requires_exact_explicit_contract() {
-        assert!(matches!(
-            super::decode_prepared_selection(&serde_json::json!({"judgement": null})),
-            Ok(None)
-        ));
-        for malformed in [
-            serde_json::json!({}),
-            serde_json::json!({"judgement": false}),
-            serde_json::json!({"judgement": null, "future": true}),
-            serde_json::Value::Null,
-        ] {
-            assert!(super::decode_prepared_selection(&malformed).is_err());
-        }
-    }
-
-    #[test]
     fn permutations_preserve_membership_and_protected_slots() {
-        let candidates = vec![
-            serde_json::json!({"id":"explicit","protected":true}),
-            serde_json::json!({"id":"optional-a","protected":false}),
-            serde_json::json!({"id":"optional-b","protected":false}),
+        let candidates = [
+            ("explicit", true),
+            ("optional-a", false),
+            ("optional-b", false),
         ];
         let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
         assert!(super::valid_advisory_permutation(
-            &candidates,
+            candidates,
             &ids(&["explicit", "optional-b", "optional-a"])
         ));
         assert!(!super::valid_advisory_permutation(
-            &candidates,
+            candidates,
             &ids(&["optional-a", "explicit", "optional-b"])
         ));
         assert!(!super::valid_advisory_permutation(
-            &candidates,
+            candidates,
             &ids(&["explicit", "optional-a", "optional-a"])
         ));
         assert!(!super::valid_advisory_permutation(
-            &candidates,
+            candidates,
             &ids(&["explicit", "optional-a"])
         ));
         assert!(!super::valid_advisory_permutation(
-            &candidates,
+            candidates,
             &ids(&["explicit", "optional-a", "foreign"])
         ));
     }
@@ -29565,6 +29573,7 @@ async fn select_optional_context(
     config: &bcode_config::BcodeConfig,
     cancel: &TurnCancelState,
 ) -> bcode_session_models::ContextSelectionResponse {
+    use bcode_plugin_sdk::advisory_selection::context_contract::{self, client};
     let observation = consumer_observation(
         cancel,
         config,
@@ -29593,12 +29602,12 @@ async fn select_optional_context(
     {
         return baseline();
     }
-    let payload = serde_json::to_value(input).unwrap_or_default();
-    let Some(prepared) = invoke_optional_feature_service(
+    let selection = context_contract::SelectionRequest::from(input.clone());
+    let Some(prepared) = invoke_optional_feature_endpoint::<client::PrepareEndpoint>(
         state,
-        "bcode.context-selection/v1",
-        "prepare",
-        payload.clone(),
+        &client::PrepareRequest {
+            request: selection.clone(),
+        },
         config,
         cancel,
         None,
@@ -29607,21 +29616,22 @@ async fn select_optional_context(
     else {
         return baseline();
     };
-    let judgement = if let Some(request) = prepared.get("judgement").and_then(|value| {
-        serde_json::from_value::<bcode_model::judgement::OptionalRequest>(value.clone()).ok()
-    }) {
-        tokio::select! { biased; () = cancel.cancelled() => return baseline(), response = plugin_operations::judge_correlated_optional(state, config, request, observation.operation.as_ref()) => response }
+    let judgement = if let Some(request) = prepared.judgement {
+        tokio::select! { biased; () = cancel.cancelled() => return baseline(), response = plugin_operations::judge_correlated_optional(state, config, request.into(), observation.operation.as_ref()) => response }
     } else {
         bcode_model::judgement::OptionalResponse {
             observation: None,
             response: None,
         }
     };
-    let Some(applied) = invoke_optional_feature_service(
+    let Some(applied) = invoke_optional_feature_endpoint::<client::ApplyEndpoint>(
         state,
-        "bcode.context-selection/v1",
-        "apply",
-        serde_json::json!({"selection": payload, "judgement": judgement}),
+        &client::ApplyRequest {
+            request: context_contract::ApplyRequest {
+                selection,
+                judgement: judgement.into(),
+            },
+        },
         config,
         cancel,
         None,
@@ -29630,31 +29640,27 @@ async fn select_optional_context(
     else {
         return baseline();
     };
-    let originals = input
-        .candidates
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_default();
-    let Ok(response) =
-        serde_json::from_value::<bcode_session_models::ContextSelectionResponse>(applied.clone())
-    else {
-        return baseline();
-    };
-    if !valid_advisory_permutation(&originals, &response.ordered_ids)
-        || validated_context_admission(
-            &input.candidates,
-            &applied,
-            input.budget_bytes.unwrap_or(usize::MAX),
-        )
-        .is_none()
+    if validated_context_admission(
+        &input.candidates,
+        &applied,
+        input.budget_bytes.unwrap_or(usize::MAX),
+    )
+    .is_none()
         || cancel.is_cancelled()
     {
         return baseline();
     }
+    let response = bcode_session_models::ContextSelectionResponse::from(applied);
     observation.finish(
         response.applied,
-        selection_observation(&originals, &response.ordered_ids, &response.included_ids),
+        selection_observation(
+            input
+                .candidates
+                .iter()
+                .map(|candidate| candidate.id.as_str()),
+            &response.ordered_ids,
+            &response.included_ids,
+        ),
     );
     response
 }
@@ -29707,9 +29713,13 @@ async fn append_optional_context(
     if candidates.is_empty() || cancel.is_cancelled() {
         return context_lineage::Incorporated::default();
     }
-    let task = optional_context_task(messages);
-    let selection =
-        serde_json::json!({"task": task, "candidates": candidates, "budget_bytes": budget_bytes});
+    let selection = bcode_plugin_sdk::advisory_selection::context_contract::SelectionRequest::from(
+        bcode_session_models::ContextSelectionRequest {
+            task: optional_context_task(messages),
+            candidates: candidates.clone(),
+            budget_bytes: Some(budget_bytes),
+        },
+    );
     let judgement =
         prepare_context_judgement(state, &selection, config, cancel, &observation).await;
     if cancel.is_cancelled() {
@@ -29731,11 +29741,6 @@ async fn append_optional_context(
             })
             .collect::<Vec<_>>()
     };
-    let originals = candidates
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_default();
     let mut order = candidates
         .iter()
         .map(|candidate| candidate.id.clone())
@@ -29744,11 +29749,16 @@ async fn append_optional_context(
     let included = if config
         .judgement
         .enabled(bcode_model::judgement::Feature::ContextReranking)
-        && let Some(applied) = invoke_optional_feature_service(
+        && let Some(applied) = invoke_optional_feature_endpoint::<
+            bcode_plugin_sdk::advisory_selection::context_contract::client::ApplyEndpoint,
+        >(
             state,
-            "bcode.context-selection/v1",
-            "apply",
-            serde_json::json!({"selection": selection, "judgement": judgement}),
+            &bcode_plugin_sdk::advisory_selection::context_contract::client::ApplyRequest {
+                request: bcode_plugin_sdk::advisory_selection::context_contract::ApplyRequest {
+                    selection,
+                    judgement: judgement.into(),
+                },
+            },
             config,
             cancel,
             observation.operation.as_ref(),
@@ -29756,9 +29766,8 @@ async fn append_optional_context(
         .await
         && let Some(admitted) = validated_context_admission(&candidates, &applied, budget_bytes)
     {
-        order = serde_json::from_value(applied["ordered_ids"].clone()).unwrap_or_default();
-        advisory_applied =
-            applied.get("applied").and_then(serde_json::Value::as_bool) == Some(true);
+        order = applied.ordered_ids;
+        advisory_applied = applied.applied;
         admitted
     } else {
         baseline()
@@ -29768,7 +29777,11 @@ async fn append_optional_context(
     }
     let (incorporated, lineage) =
         incorporate_optional_context_tracked(messages, &captured, &included);
-    let final_selection = selection_observation(&originals, &order, &incorporated);
+    let final_selection = selection_observation(
+        candidates.iter().map(|candidate| candidate.id.as_str()),
+        &order,
+        &incorporated,
+    );
     observation.finish(
         advisory_applied && incorporated == included,
         final_selection,
@@ -29792,27 +29805,28 @@ fn optional_context_task(messages: &[ModelMessage]) -> String {
 
 async fn prepare_context_judgement(
     state: &ServerState,
-    selection: &serde_json::Value,
+    selection: &bcode_plugin_sdk::advisory_selection::context_contract::SelectionRequest,
     config: &bcode_config::BcodeConfig,
     cancel: &TurnCancelState,
     observation: &ConsumerObservationGuard,
 ) -> bcode_model::judgement::OptionalResponse {
+    use bcode_plugin_sdk::advisory_selection::context_contract::client;
     if config
         .judgement
         .enabled(bcode_model::judgement::Feature::ContextReranking)
-        && let Some(prepared) = invoke_optional_feature_service(
+        && let Some(prepared) = invoke_optional_feature_endpoint::<client::PrepareEndpoint>(
             state,
-            "bcode.context-selection/v1",
-            "prepare",
-            selection.clone(),
+            &client::PrepareRequest {
+                request: selection.clone(),
+            },
             config,
             cancel,
             observation.operation.as_ref(),
         )
         .await
-        && let Some(input) = prepared.get("judgement").cloned().and_then(|value| {
-            serde_json::from_value::<bcode_model::judgement::OptionalRequest>(value).ok()
-        })
+        && let Some(input) = prepared
+            .judgement
+            .map(bcode_model::judgement::OptionalRequest::from)
         && input.feature == bcode_model::judgement::Feature::ContextReranking
     {
         tokio::select! {
@@ -29830,19 +29844,17 @@ async fn prepare_context_judgement(
 
 fn validated_context_admission(
     candidates: &[bcode_session_models::JudgementContextCandidate],
-    applied: &serde_json::Value,
+    applied: &bcode_plugin_sdk::advisory_selection::context_contract::SelectionResult,
     budget_bytes: usize,
 ) -> Option<Vec<String>> {
-    let order: Vec<String> = serde_json::from_value(applied.get("ordered_ids")?.clone()).ok()?;
-    let admitted: Vec<String> =
-        serde_json::from_value(applied.get("included_ids")?.clone()).ok()?;
-    let originals = candidates
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    (valid_advisory_permutation(&originals, &order)
-        && admitted.iter().collect::<BTreeSet<_>>().len() == admitted.len()
+    let order = &applied.ordered_ids;
+    let admitted = applied.included_ids.clone();
+    (valid_advisory_permutation(
+        candidates
+            .iter()
+            .map(|candidate| (candidate.id.as_str(), candidate.protected)),
+        order,
+    ) && admitted.iter().collect::<BTreeSet<_>>().len() == admitted.len()
         && admitted.iter().all(|id| order.contains(id))
         && candidates
             .iter()
@@ -40730,7 +40742,7 @@ id = "bcode.test-advisory-boundary"
 name = "Advisory Boundary Fixture"
 version = "0.0.1"
 [[services]]
-interface_id = "bcode.context-selection/v1"
+interface_id = "context-selection/v1"
 [[services]]
 interface_id = "bcode.loop.progress-monitoring/v1"
 [[services]]
@@ -40783,24 +40795,34 @@ abi_version = 5
                     },
                 );
             }
-            let payload: serde_json::Value = context.request.payload_json().unwrap();
-            if context.request.interface_id == "bcode.context-selection/v1" {
-                if context.request.operation == "prepare" {
-                    return bcode_plugin_sdk::ServiceResponse::json(
-                        &serde_json::json!({"judgement":null}),
-                    )
-                    .unwrap();
+            if context.request.interface_id
+                == bcode_plugin_sdk::advisory_selection::context_contract::INTERFACE_ID_STR
+            {
+                use bcode_plugin_sdk::advisory_selection::context_contract::{self, client};
+                if context.request.operation == context_contract::OP_PREPARE.as_str() {
+                    return bcode_plugin_sdk::endpoint_response::<client::PrepareEndpoint>(
+                        &context_contract::PreparedSelection { judgement: None },
+                    );
                 }
-                let candidates = payload["selection"]["candidates"].as_array().unwrap();
-                let ids = candidates
-                    .iter()
-                    .map(|candidate| candidate["id"].as_str().unwrap())
-                    .collect::<Vec<_>>();
-                return bcode_plugin_sdk::ServiceResponse::json(&serde_json::json!({
-                    "ordered_ids":ids, "included_ids":ids, "applied":false,
-                }))
+                let client::ApplyRequest { request } = bcode_plugin_sdk::decode_endpoint_request::<
+                    client::ApplyEndpoint,
+                >(&context.request)
                 .unwrap();
+                let ids = request
+                    .selection
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| candidate.id)
+                    .collect::<Vec<_>>();
+                return bcode_plugin_sdk::endpoint_response::<client::ApplyEndpoint>(
+                    &context_contract::SelectionResult {
+                        ordered_ids: ids.clone(),
+                        included_ids: ids,
+                        applied: false,
+                    },
+                );
             }
+            let payload: serde_json::Value = context.request.payload_json().unwrap();
             if context.request.interface_id == "bcode.loop.progress-monitoring/v1" {
                 let observations = payload["observations"].as_array().unwrap();
                 let latest = observations.last().unwrap();
@@ -41095,6 +41117,18 @@ abi_version = 5
         );
     }
 
+    fn skill_candidate(
+        id: &str,
+        description: &str,
+        protected: bool,
+    ) -> bcode_plugin_sdk::advisory_selection::skills_contract::Candidate {
+        bcode_plugin_sdk::advisory_selection::skills_contract::Candidate {
+            id: id.into(),
+            description: description.into(),
+            protected,
+        }
+    }
+
     #[tokio::test]
     async fn tool_ranking_protected_shortlist_plugin_abstention_closes_zero_inference() {
         use bcode_model::judgement::{
@@ -41122,15 +41156,15 @@ abi_version = 5
         config.judgement.mode = bcode_config::JudgementMode::Auto;
         config.judgement.recommendations = bcode_config::JudgementMode::Auto;
         let candidates = vec![
-            serde_json::json!({"id":"required.read", "description":"protected reader", "protected":true}),
-            serde_json::json!({"id":"required.write", "description":"protected writer", "protected":true}),
-            serde_json::json!({"id":"optional.check", "description":"one optional check", "protected":false}),
+            skill_candidate("required.read", "protected reader", true),
+            skill_candidate("required.write", "protected writer", true),
+            skill_candidate("optional.check", "one optional check", false),
         ];
         let observation = consumer_observation(&cancel, &config, Feature::Recommendations, true);
         let order = optional_selection_order(
             &state,
             "repair task",
-            "recommendations",
+            bcode_plugin_sdk::advisory_selection::skills_contract::Purpose::Recommendations,
             candidates.clone(),
             &config,
             &cancel,
@@ -41146,7 +41180,12 @@ abi_version = 5
         observation.finish_recommendation(
             bcode_model::judgement::RecommendationDomain::Tools,
             baseline.clone(),
-            selection_observation(&candidates, &baseline, &baseline).unwrap(),
+            selection_observation(
+                candidates.iter().map(|candidate| candidate.id.as_str()),
+                &baseline,
+                &baseline,
+            )
+            .unwrap(),
             false,
         );
         drop(observation);

@@ -68,7 +68,7 @@ privacy, and persistence lifetimes.
 
 ## Consumer scope
 
-`bcode.skills-selection/v1` prepares and applies bounded advisory ranking. Context mode ranks
+`skills-selection/v1` prepares and applies bounded advisory ranking. Context mode ranks
 actual optional skill metadata before the prompt catalog's existing byte budget; it is not a
 general retrieval facility or chronological history reorder. The catalog chooses enabled context
 ranking under genuine byte-budget pressure, otherwise enabled recommendations, not two

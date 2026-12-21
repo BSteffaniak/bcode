@@ -5,7 +5,7 @@ use crate::judgement_benchmark::{ConsumerOutput, TerminalOutcome};
 use bcode_client::BcodeClient;
 use bcode_model::judgement::{Feature, OptionalRequest};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Real producer service algorithms, distinct from normal automatic turn triggers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +95,29 @@ async fn endpoint<E: bmux_plugin_sdk::TypedServiceEndpoint>(
         .call_plugin_endpoint::<E>(request)
         .await
         .map_err(|_| ())
+}
+
+/// The central optional judgement of a prepared selection, or an absent answer when the
+/// producer declined; a prepared request for another feature is refused.
+async fn advise(
+    client: &BcodeClient,
+    prepared: Option<bcode_model::judgement::application_contract::OptionalRequest>,
+    feature: Feature,
+    capture: &mut ConsumerCapture,
+) -> Result<bcode_model::judgement::application_contract::OptionalResponse, ()> {
+    let Some(query) = prepared.map(OptionalRequest::from) else {
+        capture.telemetry.decisions.skipped();
+        return Ok(
+            bcode_model::judgement::application_contract::OptionalResponse {
+                response: None,
+                observation: None,
+            },
+        );
+    };
+    if query.feature != feature {
+        return Err(());
+    }
+    Ok(judge(client, &query, capture).await?.into())
 }
 
 pub(super) async fn judge(
@@ -210,90 +233,93 @@ pub(super) async fn execute(
             ConsumerOutput::Progress { label, detected_ms }
         }
         ServiceConsumer::ContextSelection { input } => {
-            capture.operation = "bcode.context-selection/v1:prepare+optional_judge+apply".into();
-            let prepared = service(client, "bcode.context-selection/v1", "prepare", &input).await?;
-            let prepared = prepared.get("judgement").ok_or(())?;
-            let result = if prepared.is_null() {
-                capture.telemetry.decisions.skipped();
-                json!({"response":null})
-            } else {
-                let query: OptionalRequest =
-                    serde_json::from_value(prepared.clone()).map_err(|_| ())?;
-                if query.feature != Feature::ContextReranking {
-                    return Err(());
-                }
-                let response = judge(client, &query, capture).await?;
-                serde_json::to_value(response).map_err(|_| ())?
-            };
-            let response = service(
+            use bcode_plugin_sdk::advisory_selection::context_contract::{self, client};
+            capture.operation = format!(
+                "{}:prepare+optional_judge+apply",
+                context_contract::INTERFACE_ID_STR
+            );
+            let selection: context_contract::SelectionRequest = input_request(&input)?;
+            let prepared = endpoint::<client::PrepareEndpoint>(
                 client,
-                "bcode.context-selection/v1",
-                "apply",
-                &json!({"selection":input,"judgement":result}),
+                &client::PrepareRequest {
+                    request: selection.clone(),
+                },
             )
             .await?;
-            capture
-                .telemetry
-                .decisions
-                .applied(response.get("applied").and_then(Value::as_bool));
+            let judgement = advise(
+                client,
+                prepared.judgement,
+                Feature::ContextReranking,
+                capture,
+            )
+            .await?;
+            let response = endpoint::<client::ApplyEndpoint>(
+                client,
+                &client::ApplyRequest {
+                    request: context_contract::ApplyRequest {
+                        selection,
+                        judgement,
+                    },
+                },
+            )
+            .await?;
+            capture.telemetry.decisions.applied(Some(response.applied));
             ConsumerOutput::Ranking {
-                order: serde_json::from_value(response.get("ordered_ids").ok_or(())?.clone())
-                    .map_err(|_| ())?,
-                admitted: serde_json::from_value(response.get("included_ids").ok_or(())?.clone())
-                    .map_err(|_| ())?,
+                order: response.ordered_ids,
+                admitted: response.included_ids,
             }
         }
         ServiceConsumer::Recommendations { input } => {
-            if input["purpose"] != "recommendations" {
+            use bcode_plugin_sdk::advisory_selection::skills_contract::{self, Purpose, client};
+            capture.operation = format!(
+                "{}:prepare+optional_judge+apply",
+                skills_contract::INTERFACE_ID_STR
+            );
+            let selection: skills_contract::SelectionRequest = input_request(&input)?;
+            if selection.purpose != Purpose::Recommendations {
                 return Err(());
             }
-            capture.operation = "bcode.skills-selection/v1:prepare+optional_judge+apply".into();
-            let prepared = service(client, "bcode.skills-selection/v1", "prepare", &input).await?;
-            let prepared = prepared.get("judgement").ok_or(())?;
-            let result = if prepared.is_null() {
-                capture.telemetry.decisions.skipped();
-                json!({"response":null})
-            } else {
-                let query: OptionalRequest =
-                    serde_json::from_value(prepared.clone()).map_err(|_| ())?;
-                if query.feature != Feature::Recommendations {
-                    return Err(());
-                }
-                let response = judge(client, &query, capture).await?;
-                serde_json::to_value(response).map_err(|_| ())?
-            };
-            let response = service(
+            let prepared = endpoint::<client::PrepareEndpoint>(
                 client,
-                "bcode.skills-selection/v1",
-                "apply",
-                &json!({"selection":input,"judgement":result}),
+                &client::PrepareRequest {
+                    request: selection.clone(),
+                },
             )
             .await?;
-            capture
-                .telemetry
-                .decisions
-                .applied(response.get("applied").and_then(Value::as_bool));
-            let order: Vec<String> =
-                serde_json::from_value(response.get("ordered_ids").ok_or(())?.clone())
-                    .map_err(|_| ())?;
-            let original: Vec<&str> = input["candidates"]
-                .as_array()
-                .ok_or(())?
-                .iter()
-                .map(|candidate| candidate["id"].as_str().ok_or(()))
-                .collect::<Result<_, _>>()?;
+            let judgement = advise(
+                client,
+                prepared.judgement,
+                Feature::Recommendations,
+                capture,
+            )
+            .await?;
+            let response = endpoint::<client::ApplyEndpoint>(
+                client,
+                &client::ApplyRequest {
+                    request: skills_contract::ApplyRequest {
+                        selection: selection.clone(),
+                        judgement,
+                    },
+                },
+            )
+            .await?;
+            capture.telemetry.decisions.applied(Some(response.applied));
+            let order = response.ordered_ids;
             let actual: std::collections::BTreeSet<&str> =
                 order.iter().map(String::as_str).collect();
-            let expected: std::collections::BTreeSet<&str> = original.iter().copied().collect();
-            if order.len() != original.len()
+            let expected: std::collections::BTreeSet<&str> = selection
+                .candidates
+                .iter()
+                .map(|candidate| candidate.id.as_str())
+                .collect();
+            if order.len() != selection.candidates.len()
                 || actual != expected
                 || actual.len() != order.len()
-                || input["candidates"]
-                    .as_array()
-                    .ok_or(())?
+                || selection
+                    .candidates
                     .iter()
                     .zip(&order)
-                    .any(|(candidate, id)| candidate["protected"] == true && candidate["id"] != *id)
+                    .any(|(candidate, id)| candidate.protected && candidate.id != *id)
             {
                 return Err(());
             }

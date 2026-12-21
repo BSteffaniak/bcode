@@ -251,8 +251,8 @@ typed inputs for triage, context, recommendations, progress and session labels, 
 `ConsumerRequest::EvalDiagnosis` for terminal eval diagnosis. The operation identities are:
 
 * `bcode.loop.tool-result-triage/v1:triage`
-* `bcode.context-selection/v1:prepare+optional_judge+apply`
-* `bcode.skills-selection/v1:prepare+optional_judge+apply`
+* `context-selection/v1:prepare+optional_judge+apply`
+* `skills-selection/v1:prepare+optional_judge+apply`
 * `bcode.loop.progress-monitoring/v1:observe` (trajectory replay uses ordered prefixes)
 * `session-categorization/v1:categorize`
 * `eval.diagnosis.optional_judge` (advisory attachment to independent oracle/diagnosis)

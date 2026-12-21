@@ -1,0 +1,159 @@
+/// Plugin-owned advisory ordering of already eligible candidates. The host owns
+/// eligibility and invokes central optional judgement between `prepare` and
+/// `apply`; neither operation loads context, activates skills, removes tools,
+/// retrieves evidence, edits messages or grants authority. Inputs are transient
+/// and never persisted.
+plugin bcode.advisory_selection version 1;
+
+import judgement = bcode.judgement;
+
+capability ADVISORY_SELECTION = bcode.advisory_selection;
+
+/// Relevance ordering of optional context, skills and tools.
+@capability(ADVISORY_SELECTION)
+@interface-version(1)
+interface skills-selection {
+    /// Semantics of the independently gated enhancement.
+    enum purpose {
+        /// Optional retrieved context only; never canonical history or mandatory
+        /// instructions.
+        context,
+        /// Already eligible skills and tools; never permission or activation decisions.
+        recommendations,
+    }
+
+    /// One caller-owned eligible candidate, in deterministic baseline order.
+    @strict
+    record candidate {
+        /// Stable opaque identity within the shortlist.
+        id: string,
+        /// Bounded semantic description, not credentials or provider-private metadata.
+        description: string,
+        /// Mandatory or explicitly requested candidates retain their exact baseline
+        /// slot.
+        protected: bool,
+    }
+
+    /// Transient selection input; the host excludes ineligible candidates beforehand.
+    @strict
+    record selection-request {
+        /// Independently gated feature semantics.
+        purpose: purpose,
+        /// Bounded current task; no full history replay.
+        task: string,
+        /// Complete eligible shortlist in baseline order.
+        candidates: list<candidate>,
+    }
+
+    /// Provider-neutral preparation result.
+    record prepared-selection {
+        /// The optional judgement to request; absent when the trigger is uninformative.
+        judgement: judgement.optional-request?,
+    }
+
+    /// The exact prepared input alongside central validated advice.
+    @strict
+    record apply-request {
+        /// Exact shortlist supplied to `prepare`.
+        selection: selection-request,
+        /// Central optional judgement outcome; absent advice preserves baseline.
+        judgement: judgement.optional-response,
+    }
+
+    /// Advisory complete permutation; the host retains original content and
+    /// constraints.
+    record selection-result {
+        /// Every input identity exactly once, protected identities at their original
+        /// slots.
+        ordered_ids: list<string>,
+        /// Whether confident advice changed baseline order.
+        applied: bool,
+    }
+
+    /// Prepare relevance questions, or decline an uninformative trigger.
+    query prepare(request: selection-request) -> prepared-selection;
+
+    /// Apply validated, confident advice, retaining protected slots and every candidate.
+    query apply(request: apply-request) -> selection-result;
+}
+
+/// Ranking and whole-snippet byte-budget admission of producer-owned optional
+/// evidence. Producers own provenance and eligibility; the host retains and
+/// incorporates the original admitted snippets.
+@capability(ADVISORY_SELECTION)
+@interface-version(1)
+interface context-selection {
+    /// Producer domain of an original evidence snippet.
+    enum source {
+        /// Confined file range.
+        file,
+        /// Bounded search hit.
+        search,
+        /// Bounded history excerpt.
+        history,
+        /// Evidence from an available memory producer.
+        memory,
+        /// Optional tool supplement, never its mandatory protocol response.
+        tool_result,
+    }
+
+    /// Original producer-owned snippet; ranking selects identities but never rewrites
+    /// content.
+    @strict
+    record candidate {
+        /// Stable opaque identity, bounded to 128 UTF-8 bytes.
+        id: string,
+        /// Owning source domain.
+        source: source,
+        /// Original source locator, bounded to 1024 UTF-8 bytes.
+        provenance: string,
+        /// Whole original snippet, bounded to 2048 UTF-8 bytes.
+        snippet: string,
+        /// Mandatory or explicit evidence retains its slot and is never excluded.
+        protected: bool,
+    }
+
+    /// Bounded request-only optional evidence selection.
+    @strict
+    record selection-request {
+        /// Current bounded task, never canonical history.
+        task: string,
+        /// Original producer-owned candidates; at most 32 unique identities.
+        candidates: list<candidate>,
+        /// Whole-snippet byte admission; absent when the producer already measured
+        /// pressure.
+        budget_bytes: u64?,
+    }
+
+    /// Provider-neutral preparation result.
+    record prepared-selection {
+        /// The optional judgement to request; absent without real budget pressure.
+        judgement: judgement.optional-request?,
+    }
+
+    /// The exact prepared input alongside central validated advice.
+    @strict
+    record apply-request {
+        /// Exactly the request passed to `prepare`.
+        selection: selection-request,
+        /// Central optional judgement outcome; absent advice preserves baseline.
+        judgement: judgement.optional-response,
+    }
+
+    /// Original identities only; unavailable advice preserves deterministic baseline.
+    record selection-result {
+        /// Full original-identity permutation, protected slots unchanged.
+        ordered_ids: list<string>,
+        /// Admitted identities, or the full ordering for producer-owned admission.
+        included_ids: list<string>,
+        /// Whether confident advice changed the baseline ordering.
+        applied: bool,
+    }
+
+    /// Prepare relevance advice only under real optional byte-budget pressure.
+    query prepare(request: selection-request) -> prepared-selection;
+
+    /// Admit whole snippets in advised order within the budget; invalid envelopes admit
+    /// nothing.
+    query apply(request: apply-request) -> selection-result;
+}
