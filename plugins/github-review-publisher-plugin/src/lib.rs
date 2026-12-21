@@ -20,8 +20,11 @@ use bcode_code_review_models::{
     ReviewPublisherCapabilities, ReviewPublisherManifest, ReviewSourcePullsActivityRequest,
     ReviewSubmitRequest, ReviewVerdict,
 };
+use bcode_code_review_models::{
+    review_importer_contract, review_publisher_contract, review_source_contract,
+};
 use bcode_code_review_provider::{ProviderCallError, ReviewSourceProvider};
-use bcode_plugin_sdk::prelude::*;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::env;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -35,34 +38,69 @@ const DEFAULT_SUBMIT_EVENT: &str = "COMMENT";
 #[derive(Default)]
 pub struct GitHubReviewPublisherPlugin;
 
-impl RustPlugin for GitHubReviewPublisherPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
+impl Plugin for GitHubReviewPublisherPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn review_source_contract::v1::ReviewSource>()
+            .provide::<dyn review_publisher_contract::v1::ReviewPublisher>()
+            .provide::<dyn review_importer_contract::v1::ReviewImporter>();
+    }
+}
+
+bcode_code_review_provider::review_source_provider!(GitHubReviewPublisherPlugin, |_plugin| {
+    GitHubReviewSource
+});
+
+/// `review-publisher/v1`: submits through the provider's `review-submit`.
+impl review_publisher_contract::v1::ReviewPublisher for GitHubReviewPublisherPlugin {
+    fn manifest(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<ReviewPublisherManifest>> + Send {
+        std::future::ready(Ok(github_manifest()))
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        match context.request.interface_id.as_str() {
-            bcode_code_review_models::review_publisher_contract::INTERFACE_ID_STR => {
-                publish(&context.request)
-            }
-            bcode_code_review_models::review_importer_contract::INTERFACE_ID_STR => {
-                import(&context.request)
-            }
-            bcode_code_review_models::review_source_contract::INTERFACE_ID_STR => {
-                match bcode_code_review_provider::serve_review_source(
-                    &GitHubReviewSource,
-                    &context.request.operation,
-                    &context.request.payload,
-                ) {
-                    Ok(payload) => ServiceResponse::ok(payload),
-                    Err(error) => ServiceResponse::error(error.code, error.message),
-                }
-            }
-            _ => ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported GitHub review interface",
-            ),
-        }
+    fn preview(
+        &self,
+        _cx: &Call,
+        request: ExternalPublishReviewRequest,
+    ) -> impl Future<Output = author::Result<PublishReviewPreviewResponse>> + Send {
+        std::future::ready(
+            preview_for_request(&request).map_err(|error| {
+                author::Error::service("github_preview_failed", error.to_string())
+            }),
+        )
+    }
+
+    fn submit(
+        &self,
+        _cx: &Call,
+        request: ExternalPublishReviewRequest,
+    ) -> impl Future<Output = author::Result<PublishReviewResponse>> + Send {
+        std::future::ready(
+            submit_for_request(&request)
+                .map_err(|error| author::Error::service("github_submit_failed", error.to_string())),
+        )
+    }
+}
+
+/// `review-importer/v1`: reads the provider's `pulls-activity`, read-only.
+impl review_importer_contract::v1::ReviewImporter for GitHubReviewPublisherPlugin {
+    fn manifest(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<ReviewImporterManifest>> + Send {
+        std::future::ready(Ok(github_importer_manifest()))
+    }
+
+    fn import_review(
+        &self,
+        _cx: &Call,
+        request: ExternalReviewImportRequest,
+    ) -> impl Future<Output = author::Result<ExternalReviewImportResponse>> + Send {
+        std::future::ready(
+            import_for_request(&request)
+                .map_err(|error| author::Error::service("github_import_failed", error.to_string())),
+        )
     }
 }
 
@@ -78,30 +116,6 @@ fn github_importer_manifest() -> ReviewImporterManifest {
                 "pull_request": { "type": "string", "description": "Pull request number. Defaults to gh pr view, then branch patterns like pr/123." }
             }
         }),
-    }
-}
-
-/// Answer one `review-importer/v1` operation.
-fn import(request: &ServiceRequest) -> ServiceResponse {
-    use bcode_code_review_models::review_importer_contract::client as importer;
-    use bcode_code_review_provider::{TypedServiceEndpoint as _, serve};
-    let operation = request.operation.as_str();
-    let answer = if operation == importer::ManifestEndpoint::OPERATION.as_str() {
-        serve::<importer::ManifestEndpoint>(&request.payload, |()| Ok(github_importer_manifest()))
-    } else if operation == importer::ImportReviewEndpoint::OPERATION.as_str() {
-        serve::<importer::ImportReviewEndpoint>(&request.payload, |call| {
-            import_for_request(&call.request)
-                .map_err(|error| ProviderCallError::new("github_import_failed", error.to_string()))
-        })
-    } else {
-        Err(ProviderCallError::new(
-            "unsupported_operation",
-            "unsupported GitHub importer operation",
-        ))
-    };
-    match answer {
-        Ok(payload) => ServiceResponse::ok(payload),
-        Err(error) => ServiceResponse::error(error.code, error.message),
     }
 }
 
@@ -312,37 +326,6 @@ fn github_manifest() -> ReviewPublisherManifest {
             }
         }),
         route: None,
-    }
-}
-
-/// Answer one `review-publisher/v1` operation.
-fn publish(request: &ServiceRequest) -> ServiceResponse {
-    use bcode_code_review_models::review_publisher_contract::client as publisher;
-    use bcode_code_review_provider::{TypedServiceEndpoint as _, serve};
-    let failed = |code: &str| {
-        let code = code.to_owned();
-        move |error: GitHubPublisherError| ProviderCallError::new(&code, error.to_string())
-    };
-    let operation = request.operation.as_str();
-    let answer = if operation == publisher::ManifestEndpoint::OPERATION.as_str() {
-        serve::<publisher::ManifestEndpoint>(&request.payload, |()| Ok(github_manifest()))
-    } else if operation == publisher::PreviewEndpoint::OPERATION.as_str() {
-        serve::<publisher::PreviewEndpoint>(&request.payload, |call| {
-            preview_for_request(&call.request).map_err(failed("github_preview_failed"))
-        })
-    } else if operation == publisher::SubmitEndpoint::OPERATION.as_str() {
-        serve::<publisher::SubmitEndpoint>(&request.payload, |call| {
-            submit_for_request(&call.request).map_err(failed("github_submit_failed"))
-        })
-    } else {
-        Err(ProviderCallError::new(
-            "unsupported_operation",
-            "unsupported GitHub publisher operation",
-        ))
-    };
-    match answer {
-        Ok(payload) => ServiceResponse::ok(payload),
-        Err(error) => ServiceResponse::error(error.code, error.message),
     }
 }
 
@@ -727,48 +710,24 @@ enum GitHubPublisherError {
     Provider(#[from] ProviderCallError),
 }
 
-bcode_plugin_sdk::define_plugin!(
+bcode_plugin_sdk::declared_plugin!(
     GitHubReviewPublisherPlugin,
-    metadata = bcode_plugin_sdk::definition::PluginMetadata {
-        plugin_id: "bcode.github_review_publisher".into(),
-        version: "0.0.1".into(),
-        roles: vec![bcode_plugin_sdk::definition::ComponentRole::Backend],
-        required_capabilities: Vec::new(),
-        contracts: vec![bcode_plugin_sdk::definition::ContractDescriptor {
-            interface_id: bcode_plugin_sdk::definition::PRODUCT_SERVICE_INTERFACE.into(),
-            major: 1,
-            minor: 0,
-        }],
-        manifest_toml: Some(include_str!("../bcode-plugin.toml").into()),
-    },
-    registrations = product_registrations(),
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            review_source_contract::SERVICE_DESCRIPTOR,
+            bcode_code_review_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            review_publisher_contract::SERVICE_DESCRIPTOR,
+            bcode_code_review_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            review_importer_contract::SERVICE_DESCRIPTOR,
+            bcode_code_review_models::bpdl::SERVICE_PACKAGES
+        ),
+    ],
 );
-
-/// The BPDL contracts the plugin serves.
-#[must_use]
-pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    use bcode_code_review_models::{
-        review_importer_contract, review_publisher_contract, review_source_contract,
-    };
-    use bcode_plugin_sdk::definition::{ProductRegistrations, ProductServiceContract};
-    let packages = bcode_code_review_models::bpdl::SERVICE_PACKAGES;
-    ProductRegistrations::default()
-        .with_service_contract(ProductServiceContract::new(
-            review_source_contract::INTERFACE_ID,
-            review_source_contract::SERVICE_CONTRACT,
-            packages,
-        ))
-        .with_service_contract(ProductServiceContract::new(
-            review_publisher_contract::INTERFACE_ID,
-            review_publisher_contract::SERVICE_CONTRACT,
-            packages,
-        ))
-        .with_service_contract(ProductServiceContract::new(
-            review_importer_contract::INTERFACE_ID,
-            review_importer_contract::SERVICE_CONTRACT,
-            packages,
-        ))
-}
 
 #[cfg(test)]
 mod tests {

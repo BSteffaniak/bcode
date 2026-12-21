@@ -18,6 +18,7 @@ bcode_code_review_github   = { workspace = true }
 bcode_code_review_models   = { workspace = true }
 bcode_code_review_provider = { workspace = true }
 bcode_plugin_sdk           = { workspace = true }
+bmux_plugin_sdk            = { workspace = true }
 serde_json                 = { workspace = true }
 thiserror                  = { workspace = true }
 

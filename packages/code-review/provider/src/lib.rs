@@ -354,6 +354,75 @@ pub fn serve_review_source(
     ))
 }
 
+/// A provider failure as the author error a generated provider answers with: its stable
+/// code survives as the service error code.
+#[must_use]
+pub fn author_error(error: ProviderCallError) -> bmux_plugin_sdk::author::Error {
+    bmux_plugin_sdk::author::Error::service(error.code, error.message)
+}
+
+/// Implement the generated `review-source/v1` provider trait for `$plugin`.
+///
+/// Every operation is answered by the [`ReviewSourceProvider`] `$source` evaluates to (with
+/// the named binding bound to the plugin). Failures keep their review-source error codes.
+///
+/// ```ignore
+/// bcode_code_review_provider::review_source_provider!(MyPlugin, |_plugin| MySource);
+/// ```
+#[macro_export]
+macro_rules! review_source_provider {
+    ($plugin:ty, |$this:ident| $source:expr $(,)?) => {
+        impl ::bcode_code_review_models::review_source_contract::v1::ReviewSource for $plugin {
+            $crate::review_source_provider!(@op $this $source;
+                manifest() -> ReviewSourceProviderManifest => manifest;
+            );
+            $crate::review_source_provider!(@op $this $source;
+                pulls_list(ReviewSourcePullsListRequest) -> ReviewSourcePullsListResponse => list_pulls,
+                pulls_get(ReviewSourcePullsGetRequest) -> ReviewSourcePullsGetResponse => get_pulls,
+                pulls_history(ReviewSourcePullsHistoryRequest) -> ReviewSourcePullsHistoryResponse => get_history,
+                stack_resolve(ReviewSourceStackResolveRequest) -> ReviewSourceStackResolveResponse => resolve_stack,
+                pull_fetch(ReviewSourcePullFetchRequest) -> ReviewPullFetchResult => fetch_pull,
+                pulls_fetch(ReviewSourcePullsFetchRequest) -> ReviewSourcePullsFetchResponse => fetch_pulls,
+                pulls_activity(ReviewSourcePullsActivityRequest) -> ReviewSourcePullsActivityResponse => get_activity,
+                pulls_watch(ReviewSourcePullsWatchRequest) -> ReviewSourcePullsWatchResponse => watch_pulls,
+                thread_reply(ThreadReplyRequest) -> CommentPostedResponse => reply_to_thread,
+                thread_resolve(ThreadResolveRequest) -> ThreadResolveResponse => resolve_thread,
+                comment_post(CommentPostRequest) -> CommentPostedResponse => post_comment,
+                review_preview(ReviewSubmitRequest) -> ReviewPreviewResponse => preview_review,
+                review_submit(ReviewSubmitRequest) -> ReviewSubmitResponse => submit_review,
+            );
+        }
+    };
+    (@op $this:ident $source:expr; manifest() -> $response:ident => $method:ident;) => {
+        fn manifest(
+            &self,
+            _cx: &::bmux_plugin_sdk::author::Call,
+        ) -> impl ::std::future::Future<
+            Output = ::bmux_plugin_sdk::author::Result<::bcode_code_review_models::$response>,
+        > + Send {
+            let $this = self;
+            ::std::future::ready(Ok($crate::ReviewSourceProvider::$method(&$source)))
+        }
+    };
+    (@op $this:ident $source:expr; $($op:ident($request:ident) -> $response:ident => $method:ident,)*) => {
+        $(
+            fn $op(
+                &self,
+                _cx: &::bmux_plugin_sdk::author::Call,
+                request: ::bcode_code_review_models::$request,
+            ) -> impl ::std::future::Future<
+                Output = ::bmux_plugin_sdk::author::Result<::bcode_code_review_models::$response>,
+            > + Send {
+                let $this = self;
+                ::std::future::ready(
+                    $crate::ReviewSourceProvider::$method(&$source, &request)
+                        .map_err($crate::author_error),
+                )
+            }
+        )*
+    };
+}
+
 /// Answer one `review-discovery/v1` operation with `contributor`: its checked request frame
 /// in, its checked response frame out.
 ///
