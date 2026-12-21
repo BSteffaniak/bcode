@@ -40,4 +40,5 @@ fn main() {
         "session_categorization.rs",
     );
     bcode_bpdl_build::generate("bpdl/advisory-selection.bpdl", "advisory_selection.rs");
+    bcode_bpdl_build::generate("bpdl/loop-advisory.bpdl", "loop_advisory.rs");
 }

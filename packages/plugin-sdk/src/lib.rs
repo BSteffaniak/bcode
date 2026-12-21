@@ -22,6 +22,7 @@ pub mod harness;
 pub mod host_failure;
 pub mod interaction;
 pub mod interaction_application;
+pub mod loop_advisory;
 pub mod managed_session;
 pub mod milestones;
 pub mod model_provider_service;

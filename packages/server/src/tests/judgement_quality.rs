@@ -611,26 +611,6 @@ fn state(arm: QualityArm, feature: Feature) -> ServerState {
     state
 }
 
-async fn service<T: serde::Serialize + Sync, R: serde::de::DeserializeOwned>(
-    state: &ServerState,
-    interface: &str,
-    operation: &str,
-    input: &T,
-    cancel: &TurnCancelState,
-) -> Option<R> {
-    let value = invoke_optional_feature_service(
-        state,
-        interface,
-        operation,
-        serde_json::to_value(input).unwrap(),
-        &state.startup_config,
-        cancel,
-        None,
-    )
-    .await?;
-    serde_json::from_value(value).ok()
-}
-
 async fn endpoint<E: bcode_plugin_sdk::TypedServiceEndpoint>(
     state: &ServerState,
     request: &E::Request,
@@ -741,6 +721,55 @@ async fn ranking(
     }
 }
 
+/// Capture one tool-result triage case through the loop plugin's contract.
+async fn capture_triage(
+    state: &ServerState,
+    case: &quality::QualityCase,
+    cancel: &TurnCancelState,
+) -> QualityOutput {
+    use bcode_loop_plugin::tool_result_triage as triage;
+    use bcode_plugin_sdk::loop_advisory::triage_contract::client;
+    #[derive(Deserialize)]
+    struct Input {
+        tool: String,
+        settled_success: bool,
+        excerpt: String,
+    }
+    let input: Input = serde_json::from_value(case.input.clone()).unwrap();
+    let response = endpoint::<client::TriageEndpoint>(
+        state,
+        &client::TriageRequest {
+            request: triage::TriageRequest {
+                version: 1,
+                invocation_id: case.id.clone(),
+                tool_name: input.tool,
+                is_error: !input.settled_success,
+                partial: false,
+                excerpt_truncated: false,
+                output_excerpt: input.excerpt,
+            },
+        },
+        cancel,
+    )
+    .await;
+    response
+        .and_then(|response| response.advisory)
+        .map_or(QualityOutput::Absent, |advice| QualityOutput::Labels {
+            values: BTreeMap::from([(
+                "category".into(),
+                match advice.category {
+                    triage::Category::Auth => "permission",
+                    triage::Category::Inconclusive => "uncertain",
+                    triage::Category::Code => "code",
+                    triage::Category::Environment => "environment",
+                    triage::Category::Transient => "transient",
+                    triage::Category::Partial => "partial",
+                }
+                .into(),
+            )]),
+        })
+}
+
 async fn capture(
     state: &ServerState,
     case: &quality::QualityCase,
@@ -748,60 +777,19 @@ async fn capture(
 ) -> QualityOutput {
     match case.feature {
         Feature::Recommendations | Feature::ContextReranking => ranking(state, case, cancel).await,
-        Feature::ToolResultTriage => {
-            use bcode_loop_plugin::tool_result_triage as triage;
-            #[derive(Deserialize)]
-            struct Input {
-                tool: String,
-                settled_success: bool,
-                excerpt: String,
-            }
-            let input: Input = serde_json::from_value(case.input.clone()).unwrap();
-            let response: triage::TriageResponse = service(
-                state,
-                triage::INTERFACE_ID,
-                triage::OP_TRIAGE,
-                &triage::TriageRequest {
-                    version: 1,
-                    invocation_id: case.id.clone(),
-                    tool_name: input.tool,
-                    is_error: !input.settled_success,
-                    partial: false,
-                    excerpt_truncated: false,
-                    output_excerpt: input.excerpt,
-                },
-                cancel,
-            )
-            .await
-            .unwrap_or_default();
-            response
-                .advisory
-                .map_or(QualityOutput::Absent, |advice| QualityOutput::Labels {
-                    values: BTreeMap::from([(
-                        "category".into(),
-                        match advice.category {
-                            triage::Category::Auth => "permission",
-                            triage::Category::Inconclusive => "uncertain",
-                            triage::Category::Code => "code",
-                            triage::Category::Environment => "environment",
-                            triage::Category::Transient => "transient",
-                            triage::Category::Partial => "partial",
-                        }
-                        .into(),
-                    )]),
-                })
-        }
+        Feature::ToolResultTriage => capture_triage(state, case, cancel).await,
         Feature::ProgressMonitoring => {
             use bcode_loop_plugin::session_progress as progress;
+            use bcode_plugin_sdk::loop_advisory::progress_contract::client;
             let fixtures: BTreeMap<String, progress::ProgressRequest> = serde_json::from_str(
                 include_str!("../../../eval/fixtures/automatic-quality-progress-v1.json"),
             )
             .unwrap();
-            let response: Option<progress::ProgressResponse> = service(
+            let response = endpoint::<client::ObserveEndpoint>(
                 state,
-                progress::INTERFACE_ID,
-                progress::OP_OBSERVE,
-                &fixtures[&case.id],
+                &client::ObserveRequest {
+                    request: fixtures[&case.id].clone(),
+                },
                 cancel,
             )
             .await;

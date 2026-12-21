@@ -7,137 +7,82 @@
 use bcode_model::judgement::{
     self, Answer, Feature, OptionalRequest, OptionalResponse, Question, State,
 };
+use bcode_plugin_sdk::loop_advisory::progress_contract::TriggerDisposition;
+use bcode_plugin_sdk::loop_advisory::triage_contract::client;
 use bcode_plugin_sdk::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Compatible loop-owned diagnostic service.
-pub const INTERFACE_ID: &str = "bcode.loop.tool-result-triage/v1";
-/// Classify a settled result without changing it.
-pub const OP_TRIAGE: &str = "triage";
+/// Triage contract types, generated from `tool-result-triage/v1`.
+pub use bcode_plugin_sdk::loop_advisory::triage_contract::{
+    Advisory, Category, TriageRequest, TriageResponse,
+};
+
 /// Maximum encoded service request size.
 pub const MAX_INPUT_BYTES: usize = 16_384;
 /// Maximum UTF-8 diagnostic excerpt size supplied by the application.
 pub const MAX_EXCERPT_BYTES: usize = 8_192;
 const QUESTION_ID: &str = "diagnostic_category";
 
-/// Settled facts supplied by the normal tool-completion path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TriageRequest {
-    /// Compatibility version; only version one is supported.
-    pub version: u32,
-    /// Original invocation identity; used only to scope transient service work.
-    pub invocation_id: String,
-    /// Canonical tool name, not an executable or an argument string.
-    pub tool_name: String,
-    /// Original settled error flag.
-    pub is_error: bool,
-    /// Trustworthy partial-result fact, independent of excerpt truncation.
-    pub partial: bool,
-    /// Whether the application bounded the original output excerpt.
-    pub excerpt_truncated: bool,
-    /// Transient, potentially sensitive output. Never forwarded, echoed or persisted by this service.
-    /// Only fixed allowlisted indicators extracted locally may enter external judgement.
-    pub output_excerpt: String,
-}
-
-/// Diagnostic category; none implies a permissible retry or any change in authority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Category {
-    /// The operation reports a code or input defect.
-    Code,
-    /// The operation reports missing or incompatible environment prerequisites.
-    Environment,
-    /// The operation reports authentication or authorization failure.
-    Auth,
-    /// The operation reports a potentially temporary failure.
-    Transient,
-    /// Only partial observations are available.
-    Partial,
-    /// Observations do not support a narrower diagnosis.
-    Inconclusive,
-}
-
-impl Category {
-    const fn message(self) -> &'static str {
-        match self {
-            Self::Code => {
-                "Diagnostic advisory: compare the failing operation's reported inputs with the documented contract before changing code; rerun only after inspecting the mismatch."
-            }
-            Self::Environment => {
-                "Diagnostic advisory: verify the missing prerequisite's documented preparation and configured location before retrying; do not substitute or fabricate required data."
-            }
-            Self::Auth => {
-                "Diagnostic advisory: check the denied operation's required authorization; do not retry with broader access or change permissions without approval."
-            }
-            Self::Transient => {
-                "Diagnostic advisory: the failure may be temporary; no operation was retried."
-            }
-            Self::Partial => {
-                "Diagnostic advisory: observations are partial; do not infer unobserved success."
-            }
-            Self::Inconclusive => {
-                "Diagnostic advisory: the available observations do not establish a cause."
-            }
+/// The plugin-owned, secret-safe message of a diagnostic category.
+const fn category_message(category: Category) -> &'static str {
+    match category {
+        Category::Code => {
+            "Diagnostic advisory: compare the failing operation's reported inputs with the documented contract before changing code; rerun only after inspecting the mismatch."
+        }
+        Category::Environment => {
+            "Diagnostic advisory: verify the missing prerequisite's documented preparation and configured location before retrying; do not substitute or fabricate required data."
+        }
+        Category::Auth => {
+            "Diagnostic advisory: check the denied operation's required authorization; do not retry with broader access or change permissions without approval."
+        }
+        Category::Transient => {
+            "Diagnostic advisory: the failure may be temporary; no operation was retried."
+        }
+        Category::Partial => {
+            "Diagnostic advisory: observations are partial; do not infer unobserved success."
+        }
+        Category::Inconclusive => {
+            "Diagnostic advisory: the available observations do not establish a cause."
         }
     }
 }
 
-/// Fixed diagnostic text, never a provider-native explanation or original-result replacement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Advisory {
-    /// Tentative diagnostic category.
-    pub category: Category,
-    /// Plugin-owned, secret-safe diagnostic message.
-    pub message: String,
-}
-
-/// Absence retains baseline behavior for disabled, unavailable, invalid or failed judgement.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TriageResponse {
-    /// Optional diagnostic only.
-    pub advisory: Option<Advisory>,
-    /// Transient central operation facts; absent for no trigger or legacy replies.
-    #[serde(default)]
-    pub observation: Option<judgement::OptionalOperationObservation>,
-    /// Plugin-owned prerequisite fact, not proof of inference completion or application.
-    /// Missing legacy facts remain unknown; only `NotApplicable` certifies no central work.
-    #[serde(default)]
-    pub trigger: Option<judgement::TriggerDisposition>,
+/// A response without advice; `trigger` records whether the prerequisite was checked.
+const fn no_advice(trigger: Option<TriggerDisposition>) -> TriageResponse {
+    TriageResponse {
+        advisory: None,
+        observation: None,
+        trigger,
+    }
 }
 
 /// Invoke the diagnostic service. Unsupported envelopes fail closed; optional access failures
 /// produce an absent advisory. The cancellation-aware bridge owns dispatch and transport.
 #[must_use]
 pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.interface_id != INTERFACE_ID || context.request.operation != OP_TRIAGE {
-        return ServiceResponse::error("unsupported_operation", "unsupported diagnostic service");
-    }
     if context.request.payload.len() > MAX_INPUT_BYTES {
         return ServiceResponse::error("invalid_request", "diagnostic input exceeds limit");
     }
-    let Ok(input) = context.request.payload_json::<TriageRequest>() else {
-        return ServiceResponse::error("invalid_request", "invalid diagnostic input");
-    };
-    if !valid_input(&input) {
-        return ServiceResponse::error(
-            "invalid_request",
-            "unsupported or oversized diagnostic input",
-        );
-    }
-    let mut response = if context.cancellation.is_cancelled() {
-        TriageResponse::default()
-    } else {
-        classify(&context.bridge, &input).unwrap_or_default()
-    };
-    if context.cancellation.is_cancelled() {
-        response.advisory = None;
-    }
-    super::json_response(&response)
+    super::answer::<client::TriageEndpoint>(
+        &context.request,
+        |client::TriageRequest { request: input }| {
+            if !valid_input(&input) {
+                return Err(ServiceResponse::error(
+                    "invalid_request",
+                    "unsupported or oversized diagnostic input",
+                ));
+            }
+            let mut response = if context.cancellation.is_cancelled() {
+                no_advice(None)
+            } else {
+                classify(&context.bridge, &input).unwrap_or(no_advice(None))
+            };
+            if context.cancellation.is_cancelled() {
+                response.advisory = None;
+            }
+            Ok(response)
+        },
+    )
 }
 
 fn valid_input(input: &TriageRequest) -> bool {
@@ -312,18 +257,10 @@ fn classify(bridge: &ServiceBridge, input: &TriageRequest) -> Option<TriageRespo
         return None;
     }
     let Some(request) = judgement_request(input) else {
-        return Some(TriageResponse {
-            trigger: Some(judgement::TriggerDisposition::NotApplicable),
-            ..TriageResponse::default()
-        });
+        return Some(no_advice(Some(TriggerDisposition::NotApplicable)));
     };
     // Eligibility is known before dispatch. A missing reply cannot certify zero work.
-    Some(
-        query(bridge, input, &request).unwrap_or_else(|| TriageResponse {
-            trigger: Some(judgement::TriggerDisposition::Triggered),
-            ..TriageResponse::default()
-        }),
-    )
+    Some(query(bridge, input, &request).unwrap_or(no_advice(Some(TriggerDisposition::Triggered))))
 }
 
 fn query(
@@ -362,8 +299,8 @@ fn apply_optional(request: &OptionalRequest, response: OptionalResponse) -> Tria
             .response
             .as_ref()
             .and_then(|response| apply(request, response)),
-        observation: response.observation,
-        trigger: Some(judgement::TriggerDisposition::Triggered),
+        observation: response.observation.map(Into::into),
+        trigger: Some(TriggerDisposition::Triggered),
     }
 }
 
@@ -392,7 +329,7 @@ fn apply(request: &OptionalRequest, response: &judgement::Response) -> Option<Ad
     let message = if category == Category::Code && key_error {
         "Diagnostic advisory: the operation reported a missing mapping key. Compare the selected schema/configuration with the actual input fields before editing code; a KeyError alone does not establish a missing environment prerequisite."
     } else {
-        category.message()
+        category_message(category)
     };
     Some(Advisory {
         category,
@@ -544,10 +481,7 @@ mod tests {
         assert_eq!(request, original);
         let unavailable = classify(&ServiceBridge::default(), &request).unwrap();
         assert!(unavailable.advisory.is_none());
-        assert_eq!(
-            unavailable.trigger,
-            Some(judgement::TriggerDisposition::Triggered)
-        );
+        assert_eq!(unavailable.trigger, Some(TriggerDisposition::Triggered));
     }
 
     #[test]
@@ -585,19 +519,14 @@ mod tests {
         let context = context(&request, bridge(&fixture));
         context.cancellation.cancel();
         let reply = invoke(&context);
-        let response: TriageResponse = serde_json::from_slice(&reply.payload).unwrap();
+        let response =
+            bcode_plugin_sdk::decode_endpoint_response::<client::TriageEndpoint>(&reply).unwrap();
         assert!(response.advisory.is_none());
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn service_preserves_central_observation_without_advice_and_legacy_is_unknown() {
-        let legacy: TriageResponse = serde_json::from_value(serde_json::json!({
-            "advisory": null
-        }))
-        .unwrap();
-        assert!(legacy.observation.is_none());
-        assert!(legacy.trigger.is_none());
+    fn service_preserves_central_observation_without_advice() {
         for outcome in [
             judgement::OptionalOperationOutcome::Disabled,
             judgement::OptionalOperationOutcome::TimedOut,
@@ -619,9 +548,9 @@ mod tests {
             };
             let response = invoke(&context(&input(), bridge(&fixture)));
             assert!(response.error.is_none());
-            let response: TriageResponse = serde_json::from_slice(&response.payload).unwrap();
+            let response = decoded(&response);
             assert!(response.advisory.is_none());
-            assert_eq!(response.observation, Some(observation));
+            assert_eq!(response.observation, Some(observation.into()));
             assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
         }
     }
@@ -650,7 +579,7 @@ mod tests {
                 .advisory
                 .unwrap();
             assert_eq!(advisory.category, category);
-            assert_eq!(advisory.message, category.message());
+            assert_eq!(advisory.message, category_message(category));
             assert_eq!(original, unchanged);
             assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
         }
@@ -676,20 +605,22 @@ mod tests {
         }
         let unavailable = classify(&ServiceBridge::default(), &input()).unwrap();
         assert!(unavailable.advisory.is_none());
-        assert_eq!(
-            unavailable.trigger,
-            Some(judgement::TriggerDisposition::Triggered)
-        );
+        assert_eq!(unavailable.trigger, Some(TriggerDisposition::Triggered));
+    }
+
+    fn decoded(response: &ServiceResponse) -> TriageResponse {
+        bcode_plugin_sdk::decode_endpoint_response::<client::TriageEndpoint>(response).unwrap()
     }
 
     fn context(request: &TriageRequest, bridge: ServiceBridge) -> NativeServiceContext {
         NativeServiceContext {
             plugin_id: "bcode.loop".into(),
-            request: ServiceRequest {
-                interface_id: INTERFACE_ID.into(),
-                operation: OP_TRIAGE.into(),
-                payload: serde_json::to_vec(request).unwrap(),
-            },
+            request: bcode_plugin_sdk::endpoint_request::<client::TriageEndpoint>(
+                &client::TriageRequest {
+                    request: request.clone(),
+                },
+            )
+            .unwrap(),
             config: bcode_plugin_sdk::PluginConfigContext::default(),
             events: ServiceEventEmitter::default(),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
@@ -708,42 +639,27 @@ mod tests {
         };
         let response = invoke(&context(&input(), bridge(&fixture)));
         assert!(response.error.is_none());
-        let response: TriageResponse = serde_json::from_slice(&response.payload).unwrap();
+        let response = decoded(&response);
         assert_eq!(response.advisory.unwrap().category, Category::Auth);
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
 
         let response = invoke(&context(&input(), ServiceBridge::default()));
         assert!(response.error.is_none());
-        let response: TriageResponse = serde_json::from_slice(&response.payload).unwrap();
-        assert_eq!(
-            response,
-            TriageResponse {
-                trigger: Some(judgement::TriggerDisposition::Triggered),
-                ..TriageResponse::default()
-            }
-        );
+        let response = decoded(&response);
+        assert_eq!(response, no_advice(Some(TriggerDisposition::Triggered)));
 
         let mut successful = input();
         successful.is_error = false;
         let response = invoke(&context(&successful, bridge(&fixture)));
         assert!(response.error.is_none());
-        let response: TriageResponse = serde_json::from_slice(&response.payload).unwrap();
-        assert_eq!(
-            response,
-            TriageResponse {
-                trigger: Some(judgement::TriggerDisposition::NotApplicable),
-                ..TriageResponse::default()
-            }
-        );
+        let response = decoded(&response);
+        assert_eq!(response, no_advice(Some(TriggerDisposition::NotApplicable)));
         let mut uncertain_error = input();
         uncertain_error.output_excerpt = "unrecognized diagnostic".into();
         let response = invoke(&context(&uncertain_error, bridge(&fixture)));
         assert!(response.error.is_none());
-        let response: TriageResponse = serde_json::from_slice(&response.payload).unwrap();
-        assert_eq!(
-            response.trigger,
-            Some(judgement::TriggerDisposition::NotApplicable)
-        );
+        let response = decoded(&response);
+        assert_eq!(response.trigger, Some(TriggerDisposition::NotApplicable));
         assert!(response.advisory.is_none());
         assert!(response.observation.is_none());
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
@@ -752,8 +668,8 @@ mod tests {
         cancelled.cancellation.cancel();
         let response = invoke(&cancelled);
         assert!(response.error.is_none());
-        let response: TriageResponse = serde_json::from_slice(&response.payload).unwrap();
-        assert_eq!(response, TriageResponse::default());
+        let response = decoded(&response);
+        assert_eq!(response, no_advice(None));
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
 
         let mut invalid = input();
@@ -899,10 +815,7 @@ mod tests {
         let bridge = bridge(&fixture);
         let assert_not_applicable = |request: &TriageRequest| {
             let response = classify(&bridge, request).unwrap();
-            assert_eq!(
-                response.trigger,
-                Some(judgement::TriggerDisposition::NotApplicable)
-            );
+            assert_eq!(response.trigger, Some(TriggerDisposition::NotApplicable));
             assert!(response.advisory.is_none());
             assert!(response.observation.is_none());
         };
@@ -938,10 +851,7 @@ mod tests {
                 response: payload,
             };
             let response = classify(&bridge(&fixture), &input()).unwrap();
-            assert_eq!(
-                response.trigger,
-                Some(judgement::TriggerDisposition::Triggered)
-            );
+            assert_eq!(response.trigger, Some(TriggerDisposition::Triggered));
             assert!(response.advisory.is_none());
             assert!(response.observation.is_none());
             assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
@@ -956,10 +866,7 @@ mod tests {
             bcode_plugin_sdk::ServiceCancellation::default(),
         );
         let response = classify(&bridge, &input()).unwrap();
-        assert_eq!(
-            response.trigger,
-            Some(judgement::TriggerDisposition::Triggered)
-        );
+        assert_eq!(response.trigger, Some(TriggerDisposition::Triggered));
         assert!(response.advisory.is_none());
         assert!(response.observation.is_none());
     }

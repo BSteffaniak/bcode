@@ -185,27 +185,6 @@ impl CaptureTelemetry {
     }
 
     /// Retain additive producer telemetry; silence is unknown, never a disabled zero-call baseline.
-    pub(super) fn retain_service_response(
-        &mut self,
-        response: &serde_json::Value,
-    ) -> Result<(), ()> {
-        let observation = response
-            .get("observation")
-            .filter(|value| !value.is_null())
-            .map(|value| {
-                serde_json::from_value::<bcode_model::judgement::OptionalOperationObservation>(
-                    value.clone(),
-                )
-            })
-            .transpose()
-            .map_err(|_| ())?
-            .map(Into::into);
-        self.retain_service_outcome(
-            observation,
-            response.get("applied").and_then(serde_json::Value::as_bool),
-        )
-    }
-
     /// Retain an advisory service's central operation facts and whether it applied advice.
     pub(super) fn retain_service_outcome(
         &mut self,

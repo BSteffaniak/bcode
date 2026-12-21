@@ -6,106 +6,20 @@
 use bcode_model::judgement::{
     self, Answer, Feature, OptionalRequest, OptionalResponse, Question, State,
 };
+use bcode_plugin_sdk::loop_advisory::progress_contract::client;
 use bcode_plugin_sdk::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Versioned plugin-owned bounded-observation service.
-pub const INTERFACE_ID: &str = "bcode.loop.progress-monitoring/v1";
-/// Observe recent settled work without changing its authoritative state.
-pub const OP_OBSERVE: &str = "observe";
+/// Progress contract types, generated from `progress-monitoring/v1`.
+pub use bcode_plugin_sdk::loop_advisory::progress_contract::{
+    ProgressAdvice, ProgressAdviceKind, ProgressObservation, ProgressRequest, ProgressResponse,
+    ProgressScope, TriggerDisposition,
+};
+
 /// Maximum encoded observation or optional judgement request size.
 pub const MAX_INPUT_BYTES: usize = 16_384;
 /// Maximum number of recent observations; not a session lifetime limit.
 pub const MAX_OBSERVATIONS: usize = 8;
-
-/// Application-owned identity for transient advice, not execution authority.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProgressScope {
-    /// An ordinary conversational session, independent of goals or loops.
-    Session {
-        /// Canonical session identity.
-        id: String,
-    },
-}
-
-/// One bounded settled observation; strings are untrusted task data, not instructions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProgressObservation {
-    /// Strictly increasing application observation sequence within this scope.
-    pub sequence: u64,
-    /// Bounded semantic action label; never raw tool arguments.
-    pub action: String,
-    /// Application-owned normalized failure fingerprint, if the action failed.
-    pub failure_key: Option<String>,
-    /// Application-owned identity of newly verified evidence, not a claimed success flag.
-    pub evidence_key: Option<String>,
-    /// Bounded summary of settled outcome, excluding raw artifacts and credentials.
-    pub summary: String,
-}
-
-/// Request-only bounded window supplied by a generic application extension.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProgressRequest {
-    /// Compatibility version; only one is supported.
-    pub version: u32,
-    /// Session owning these observations.
-    pub scope: ProgressScope,
-    /// Current explicit user objective; this service never invents or rewrites it.
-    pub objective: String,
-    /// Chronological recent window; callers must not replay history to construct it.
-    pub observations: Vec<ProgressObservation>,
-}
-
-/// Fixed advisory presentation category, never an executable command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProgressAdviceKind {
-    /// A repeated unsuccessful approach without intervening new evidence.
-    RepeatedFailure,
-    /// Confident divergence from the supplied objective.
-    Drift,
-}
-
-/// Transient event payload returned to generic application presentation/context adaptation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProgressAdvice {
-    /// Scope to which the advice applies; host must reject stale or mismatched scope.
-    pub scope: ProgressScope,
-    /// Last supplied observation; host must discard superseded replies.
-    pub through_sequence: u64,
-    /// Plugin-owned fixed presentation category.
-    pub kind: ProgressAdviceKind,
-    /// Fixed advisory text, not provider prose or an objective/completion instruction.
-    pub message: String,
-    /// Advisory probability, not authoritative progress or a completion verdict.
-    pub progress_probability: f64,
-    /// Advisory probability of stalled work.
-    pub stall_probability: f64,
-    /// Advisory probability of objective drift.
-    pub drift_probability: f64,
-}
-
-/// No advice means preserve baseline, including unavailable providers and uncertain answers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProgressResponse {
-    /// Compatibility version; currently one.
-    pub version: u32,
-    /// Request-only/live-only payload; must not be appended to canonical history.
-    pub advice: Option<ProgressAdvice>,
-    /// Transient central operation facts; absent for no trigger or legacy replies.
-    #[serde(default)]
-    pub observation: Option<judgement::OptionalOperationObservation>,
-    /// Plugin-owned prerequisite fact; missing legacy facts remain unknown.
-    /// Only `NotApplicable` certifies that no central work was requested.
-    #[serde(default)]
-    pub trigger: Option<judgement::TriggerDisposition>,
-}
 
 fn bounded_text(text: &str, limit: usize) -> bool {
     !text.trim().is_empty() && text.len() <= limit
@@ -247,7 +161,7 @@ fn observe(
             version: 1,
             advice: None,
             observation: None,
-            trigger: Some(judgement::TriggerDisposition::NotApplicable),
+            trigger: Some(TriggerDisposition::NotApplicable),
         });
     };
     Some(
@@ -255,7 +169,7 @@ fn observe(
             version: 1,
             advice: None,
             observation: None,
-            trigger: Some(judgement::TriggerDisposition::Triggered),
+            trigger: Some(TriggerDisposition::Triggered),
         }),
     )
 }
@@ -297,8 +211,8 @@ fn apply_optional(input: &ProgressRequest, response: OptionalResponse) -> Progre
             .response
             .as_ref()
             .and_then(|response| apply(input, response)),
-        observation: response.observation,
-        trigger: Some(judgement::TriggerDisposition::Triggered),
+        observation: response.observation.map(Into::into),
+        trigger: Some(TriggerDisposition::Triggered),
     }
 }
 
@@ -306,31 +220,33 @@ pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
     if context.request.payload.len() > MAX_INPUT_BYTES {
         return ServiceResponse::error("invalid_request", "progress input exceeds byte limit");
     }
-    let Ok(input) = context.request.payload_json::<ProgressRequest>() else {
-        return ServiceResponse::error("invalid_request", "invalid progress input");
-    };
-    if !valid(&input) {
-        return ServiceResponse::error(
-            "invalid_request",
-            "unsupported or oversized progress input",
-        );
-    }
-    let mut response = if context.cancellation.is_cancelled() {
-        None
-    } else {
-        let ProgressScope::Session { id } = &input.scope;
-        observe(&context.bridge, id, &input)
-    }
-    .unwrap_or(ProgressResponse {
-        version: 1,
-        advice: None,
-        observation: None,
-        trigger: None,
-    });
-    if context.cancellation.is_cancelled() {
-        response.advice = None;
-    }
-    super::json_response(&response)
+    super::answer::<client::ObserveEndpoint>(
+        &context.request,
+        |client::ObserveRequest { request: input }| {
+            if !valid(&input) {
+                return Err(ServiceResponse::error(
+                    "invalid_request",
+                    "unsupported or oversized progress input",
+                ));
+            }
+            let mut response = if context.cancellation.is_cancelled() {
+                None
+            } else {
+                let ProgressScope::Session { id } = &input.scope;
+                observe(&context.bridge, id, &input)
+            }
+            .unwrap_or(ProgressResponse {
+                version: 1,
+                advice: None,
+                observation: None,
+                trigger: None,
+            });
+            if context.cancellation.is_cancelled() {
+                response.advice = None;
+            }
+            Ok(response)
+        },
+    )
 }
 
 fn probabilities(response: &judgement::Response) -> Option<BTreeMap<&str, f64>> {
@@ -590,11 +506,8 @@ mod tests {
             },
         );
         assert!(response.advice.is_none());
-        assert_eq!(response.observation, Some(observation));
-        assert_eq!(
-            response.trigger,
-            Some(judgement::TriggerDisposition::Triggered)
-        );
+        assert_eq!(response.observation, Some(observation.into()));
+        assert_eq!(response.trigger, Some(TriggerDisposition::Triggered));
     }
 
     #[test]
@@ -615,10 +528,7 @@ mod tests {
             let mut window = request.clone();
             window.observations.truncate(count);
             let response = observe(&bridge, "session", &window).unwrap();
-            assert_eq!(
-                response.trigger,
-                Some(judgement::TriggerDisposition::NotApplicable)
-            );
+            assert_eq!(response.trigger, Some(TriggerDisposition::NotApplicable));
             assert!(response.advice.is_none());
             assert!(response.observation.is_none());
         }
@@ -641,10 +551,7 @@ mod tests {
         );
         let response = observe(&bridge, "session", &request).unwrap();
         assert_eq!(calls, 1);
-        assert_eq!(
-            response.trigger,
-            Some(judgement::TriggerDisposition::Triggered)
-        );
+        assert_eq!(response.trigger, Some(TriggerDisposition::Triggered));
         assert!(response.advice.is_none());
         assert!(response.observation.is_none());
     }
@@ -724,11 +631,12 @@ mod tests {
                 let input = input(scope);
                 let context = NativeServiceContext {
                     plugin_id: super::super::PLUGIN_ID.into(),
-                    request: ServiceRequest {
-                        interface_id: INTERFACE_ID.into(),
-                        operation: OP_OBSERVE.into(),
-                        payload: serde_json::to_vec(&input).unwrap(),
-                    },
+                    request: bcode_plugin_sdk::endpoint_request::<client::ObserveEndpoint>(
+                        &client::ObserveRequest {
+                            request: input.clone(),
+                        },
+                    )
+                    .unwrap(),
                     config: bcode_plugin_sdk::PluginConfigContext::default(),
                     events: ServiceEventEmitter::default(),
                     cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
@@ -741,14 +649,18 @@ mod tests {
                 };
                 let response = super::super::LoopPlugin.invoke_service(context);
                 assert!(response.error.is_none());
-                let response: ProgressResponse = serde_json::from_slice(&response.payload).unwrap();
+                let response =
+                    bcode_plugin_sdk::decode_endpoint_response::<client::ObserveEndpoint>(
+                        &response,
+                    )
+                    .unwrap();
                 assert_eq!(response.version, 1);
-                assert_eq!(
-                    response.trigger,
-                    Some(judgement::TriggerDisposition::Triggered)
-                );
+                assert_eq!(response.trigger, Some(TriggerDisposition::Triggered));
                 assert_eq!(response.advice.is_some(), mode == 1);
-                let observation = response.observation.unwrap();
+                let observation = judgement::OptionalOperationObservation::try_from(
+                    response.observation.unwrap(),
+                )
+                .unwrap();
                 assert_eq!(observation.verification_invocations, 1);
                 assert_eq!(observation.elapsed_ms, 37);
                 assert_eq!(
@@ -774,10 +686,7 @@ mod tests {
             id: "session".into(),
         });
         let unavailable = observe(&ServiceBridge::default(), "request", &input).unwrap();
-        assert_eq!(
-            unavailable.trigger,
-            Some(judgement::TriggerDisposition::Triggered)
-        );
+        assert_eq!(unavailable.trigger, Some(TriggerDisposition::Triggered));
         assert!(unavailable.advice.is_none());
         assert!(unavailable.observation.is_none());
         let mut response = answers(0.1, 0.9, 0.1);

@@ -918,42 +918,26 @@ impl SessionTurnPermit {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct DiagnosticAdvisory {
-    category: DiagnosticCategory,
-    message: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum DiagnosticCategory {
-    Code,
-    Environment,
-    Auth,
-    Transient,
-    Partial,
-    Inconclusive,
-}
-
-impl DiagnosticAdvisory {
-    fn model_message(&self) -> ModelMessage {
-        ModelMessage {
-            role: MessageRole::System,
-            content: vec![ContentBlock::Text {
-                text: format!(
-                    "Read-only diagnostic advisory {:?} (not permission, retry or completion authority): {}",
-                    self.category, self.message
-                ),
-            }],
-        }
+/// A settled tool result's triage advice, as the request-only model message it becomes.
+fn diagnostic_advisory_message(
+    advisory: &bcode_plugin_sdk::loop_advisory::triage_contract::Advisory,
+) -> ModelMessage {
+    ModelMessage {
+        role: MessageRole::System,
+        content: vec![ContentBlock::Text {
+            text: format!(
+                "Read-only diagnostic advisory {:?} (not permission, retry or completion authority): {}",
+                advisory.category, advisory.message
+            ),
+        }],
     }
 }
 
 #[derive(Debug, Default)]
 pub struct TurnCancelState {
     token: CancellationToken,
-    diagnostic_advisories: StdMutex<Vec<DiagnosticAdvisory>>,
+    diagnostic_advisories:
+        StdMutex<Vec<bcode_plugin_sdk::loop_advisory::triage_contract::Advisory>>,
     marker_commit: Mutex<()>,
     judgement_observation: StdMutex<Option<judgement::TurnObservationHandle>>,
     settled_tool_observations: std::sync::atomic::AtomicUsize,
@@ -1001,12 +985,7 @@ impl TurnCancelState {
     fn advisory_messages(&self) -> Vec<ModelMessage> {
         self.diagnostic_advisories.lock().map_or_else(
             |_| Vec::new(),
-            |advisories| {
-                advisories
-                    .iter()
-                    .map(DiagnosticAdvisory::model_message)
-                    .collect()
-            },
+            |advisories| advisories.iter().map(diagnostic_advisory_message).collect(),
         )
     }
 
@@ -29919,31 +29898,6 @@ fn incorporate_optional_context_tracked(
     (incorporated, lineage)
 }
 
-/// Invoke one uniquely discovered advisory service without granting tool or artifact authority.
-/// Only the central optional judgement application operation is available to the consumer.
-async fn invoke_optional_feature_service(
-    state: &ServerState,
-    interface_id: &str,
-    operation: &str,
-    payload: serde_json::Value,
-    config: &bcode_config::BcodeConfig,
-    cancel_state: &TurnCancelState,
-    observation: Option<&judgement::ConsumerOperationHandle>,
-) -> Option<serde_json::Value> {
-    let payload = serde_json::to_vec(&payload).ok()?;
-    let response = invoke_optional_feature_raw(
-        state,
-        interface_id,
-        operation,
-        payload,
-        config,
-        cancel_state,
-        observation,
-    )
-    .await?;
-    serde_json::from_slice(&response).ok()
-}
-
 /// Invoke operation `E` of one uniquely discovered advisory service, without granting tool or
 /// artifact authority; the request and response cross as `E`'s checked frames. Only the
 /// central optional judgement application operation is available to the consumer. Absence
@@ -30132,6 +30086,7 @@ async fn observe_settled_tool_triage(
     call: &bcode_model::ToolCall,
     result: &ToolInvocationResponse,
 ) {
+    use bcode_plugin_sdk::loop_advisory::{progress_contract, triage_contract};
     let triage_config = invoker.state.session_config(invoker.session_id).await;
     let triage_observation = consumer_observation(
         invoker.cancel_state,
@@ -30147,37 +30102,33 @@ async fn observe_settled_tool_triage(
         let end = result
             .output
             .floor_char_boundary(result.output.len().min(8192));
-        let advisory = invoke_optional_feature_service(
+        let response = invoke_optional_feature_endpoint::<triage_contract::client::TriageEndpoint>(
             invoker.state,
-            "bcode.loop.tool-result-triage/v1",
-            "triage",
-            serde_json::json!({
-                "version": 1,
-                "invocation_id": call.id,
-                "tool_name": call.name,
-                "is_error": result.is_error,
-                "partial": false,
-                "excerpt_truncated": end < result.output.len(),
-                "output_excerpt": &result.output[..end],
-            }),
+            &triage_contract::client::TriageRequest {
+                request: triage_contract::TriageRequest {
+                    version: 1,
+                    invocation_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    is_error: result.is_error,
+                    partial: false,
+                    excerpt_truncated: end < result.output.len(),
+                    output_excerpt: result.output[..end].to_owned(),
+                },
+            },
             &triage_config,
             invoker.cancel_state,
             triage_observation.operation.as_ref(),
         )
         .await;
-        if let Some(response) = &advisory
-            && response.get("trigger").and_then(serde_json::Value::as_str) == Some("not_applicable")
-            && response
-                .get("advisory")
-                .is_none_or(serde_json::Value::is_null)
-            && response
-                .get("observation")
-                .is_none_or(serde_json::Value::is_null)
+        if let Some(response) = &response
+            && response.trigger == Some(progress_contract::TriggerDisposition::NotApplicable)
+            && response.advisory.is_none()
+            && response.observation.is_none()
             && let Some(operation) = &triage_observation.operation
         {
             operation.record_not_applicable();
         }
-        if let Some(advisory) = advisory.and_then(|response| response.get("advisory").cloned()) {
+        if let Some(advisory) = response.and_then(|response| response.advisory) {
             let accepted = deliver_diagnostic_advisory(invoker, &call.id, advisory).await;
             triage_observation.finish(accepted, None);
         }
@@ -30209,6 +30160,7 @@ async fn observe_persisted_session_tool(
     result: &ToolInvocationResponse,
     evidence: &judgement::SettledProgressEvidence,
 ) {
+    use bcode_plugin_sdk::loop_advisory::progress_contract::{self, client};
     let config = state.session_config(session_id).await;
     if cancel_state.is_cancelled() {
         return;
@@ -30225,7 +30177,9 @@ async fn observe_persisted_session_tool(
         );
         return;
     }
-    let scope = serde_json::json!({"kind": "session", "id": session_id.to_string()});
+    let scope = bcode_plugin_sdk::loop_advisory::progress_contract::ProgressScope::Session {
+        id: session_id.to_string(),
+    };
     let request = state.progress_windows.lock().ok().and_then(|mut windows| {
         windows.get_mut(&session_id)?.observe_with_evidence(
             &scope,
@@ -30249,11 +30203,11 @@ async fn observe_persisted_session_tool(
     let Some(request) = request else {
         return;
     };
-    let Some(reply) = invoke_optional_feature_service(
+    let Some(reply) = invoke_optional_feature_endpoint::<client::ObserveEndpoint>(
         state,
-        "bcode.loop.progress-monitoring/v1",
-        "observe",
-        request.clone(),
+        &client::ObserveRequest {
+            request: request.clone(),
+        },
         &config,
         cancel_state,
         observation.operation.as_ref(),
@@ -30265,41 +30219,42 @@ async fn observe_persisted_session_tool(
     if cancel_state.is_cancelled() {
         return;
     }
-    if reply.get("trigger").and_then(serde_json::Value::as_str) == Some("not_applicable")
-        && reply.get("advice").is_none_or(serde_json::Value::is_null)
-        && reply
-            .get("observation")
-            .is_none_or(serde_json::Value::is_null)
+    if reply.trigger == Some(progress_contract::TriggerDisposition::NotApplicable)
+        && reply.advice.is_none()
+        && reply.observation.is_none()
         && let Some(operation) = &observation.operation
     {
         operation.record_not_applicable();
     }
-    let payload = state.progress_windows.lock().ok().and_then(|mut windows| {
+    let advice = state.progress_windows.lock().ok().and_then(|mut windows| {
         windows
             .get_mut(&session_id)?
             .accept(&scope, &request, &reply)
     });
-    let Some(payload) = payload else {
+    let Some(advice) = advice else {
         return;
     };
     observation.finish(true, None);
-    deliver_progress_advisory(state, session_id, call, payload).await;
+    deliver_progress_advisory(state, session_id, call, &advice).await;
 }
 
 async fn deliver_progress_advisory(
     state: &ServerState,
     session_id: SessionId,
     call: &bcode_model::ToolCall,
-    payload: serde_json::Value,
+    advice: &bcode_plugin_sdk::loop_advisory::progress_contract::ProgressAdvice,
 ) {
     let Some(producer) = state
         .plugins
         .registry()
         .service_registry()
-        .unique_provider("bcode.loop.progress-monitoring/v1")
+        .unique_provider(bcode_plugin_sdk::loop_advisory::progress_contract::INTERFACE_ID_STR)
         .ok()
         .map(str::to_owned)
     else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_value(advice) else {
         return;
     };
     let envelope = bcode_session_models::ToolContributionEnvelope::new(
@@ -30323,9 +30278,9 @@ async fn deliver_progress_advisory(
 async fn deliver_diagnostic_advisory(
     invoker: &ServerToolInvoker<'_>,
     invocation_id: &str,
-    payload: serde_json::Value,
+    advisory: bcode_plugin_sdk::loop_advisory::triage_contract::Advisory,
 ) -> bool {
-    let Ok(advisory) = serde_json::from_value::<DiagnosticAdvisory>(payload.clone()) else {
+    let Ok(payload) = serde_json::to_value(&advisory) else {
         return false;
     };
     if advisory.message.is_empty()
@@ -30354,7 +30309,7 @@ async fn deliver_diagnostic_advisory(
         .plugins
         .registry()
         .service_registry()
-        .unique_provider("bcode.loop.tool-result-triage/v1")
+        .unique_provider(bcode_plugin_sdk::loop_advisory::triage_contract::INTERFACE_ID_STR)
         .ok()
         .map(str::to_owned)
     else {
@@ -40744,9 +40699,9 @@ version = "0.0.1"
 [[services]]
 interface_id = "context-selection/v1"
 [[services]]
-interface_id = "bcode.loop.progress-monitoring/v1"
+interface_id = "progress-monitoring/v1"
 [[services]]
-interface_id = "bcode.loop.tool-result-triage/v1"
+interface_id = "tool-result-triage/v1"
 [[services]]
 interface_id = "session-categorization/v1"
 [[services]]
@@ -40822,41 +40777,73 @@ abi_version = 5
                     },
                 );
             }
-            let payload: serde_json::Value = context.request.payload_json().unwrap();
-            if context.request.interface_id == "bcode.loop.progress-monitoring/v1" {
-                let observations = payload["observations"].as_array().unwrap();
-                let latest = observations.last().unwrap();
-                let repeated = observations.len() > 1
-                    && latest["failure_key"].is_string()
-                    && observations[observations.len() - 2]["failure_key"] == latest["failure_key"];
-                let advice = repeated.then(|| serde_json::json!({
-                    "scope":payload["scope"], "through_sequence":latest["sequence"],
-                    "kind":"repeated_failure", "message":"Fixture progress advisory",
-                    "progress_probability":0.1, "stall_probability":0.9, "drift_probability":0.0,
-                }));
-                return bcode_plugin_sdk::ServiceResponse::json(
-                    &serde_json::json!({"version":1,"advice":advice}),
-                )
-                .unwrap();
+            if context.request.interface_id
+                == bcode_plugin_sdk::loop_advisory::progress_contract::INTERFACE_ID_STR
+            {
+                return fixture_progress(&context.request);
             }
-            assert_eq!(context.request.operation, "triage");
-            TRIAGE_FIXTURE_CALLS.fetch_add(1, Ordering::SeqCst);
-            assert!(payload.get("arguments").is_none());
-            assert!(payload.get("full_output").is_none());
-            let excerpt = payload["output_excerpt"].as_str().unwrap();
-            assert!(excerpt.len() <= 8192);
-            assert!(excerpt.starts_with("Authentication failed"));
-            if excerpt.contains("fixture-provider-failure") {
-                return bcode_plugin_sdk::ServiceResponse::error(
-                    "unavailable",
-                    "normalized fixture failure",
-                );
-            }
-            bcode_plugin_sdk::ServiceResponse::json(
-                &serde_json::json!({"advisory":{"category":"auth","message":"Fixture advisory"}}),
-            )
-            .unwrap()
+            fixture_triage(&context.request)
         }
+    }
+
+    /// The advisory fixture's progress answer: advice after a repeated failure.
+    fn fixture_progress(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> bcode_plugin_sdk::ServiceResponse {
+        use bcode_plugin_sdk::loop_advisory::progress_contract::{self, client};
+        let client::ObserveRequest { request } =
+            bcode_plugin_sdk::decode_endpoint_request::<client::ObserveEndpoint>(request).unwrap();
+        let latest = request.observations.last().unwrap();
+        let repeated = request.observations.len() > 1
+            && latest.failure_key.is_some()
+            && request.observations[request.observations.len() - 2].failure_key
+                == latest.failure_key;
+        let advice = repeated.then(|| progress_contract::ProgressAdvice {
+            scope: request.scope.clone(),
+            through_sequence: latest.sequence,
+            kind: progress_contract::ProgressAdviceKind::RepeatedFailure,
+            message: "Fixture progress advisory".into(),
+            progress_probability: 0.1,
+            stall_probability: 0.9,
+            drift_probability: 0.0,
+        });
+        bcode_plugin_sdk::endpoint_response::<client::ObserveEndpoint>(
+            &progress_contract::ProgressResponse {
+                version: 1,
+                advice,
+                observation: None,
+                trigger: None,
+            },
+        )
+    }
+
+    /// The advisory fixture's triage answer: an authorization advisory, or a provider
+    /// failure when the excerpt asks for one.
+    fn fixture_triage(
+        request: &bcode_plugin_sdk::ServiceRequest,
+    ) -> bcode_plugin_sdk::ServiceResponse {
+        use bcode_plugin_sdk::loop_advisory::triage_contract::{self, client};
+        let client::TriageRequest { request } =
+            bcode_plugin_sdk::decode_endpoint_request::<client::TriageEndpoint>(request).unwrap();
+        TRIAGE_FIXTURE_CALLS.fetch_add(1, Ordering::SeqCst);
+        assert!(request.output_excerpt.len() <= 8192);
+        assert!(request.output_excerpt.starts_with("Authentication failed"));
+        if request.output_excerpt.contains("fixture-provider-failure") {
+            return bcode_plugin_sdk::ServiceResponse::error(
+                "unavailable",
+                "normalized fixture failure",
+            );
+        }
+        bcode_plugin_sdk::endpoint_response::<client::TriageEndpoint>(
+            &triage_contract::TriageResponse {
+                advisory: Some(triage_contract::Advisory {
+                    category: triage_contract::Category::Auth,
+                    message: "Fixture advisory".into(),
+                }),
+                observation: None,
+                trigger: None,
+            },
+        )
     }
 
     fn advisory_boundary_fixture_state() -> ServerState {
@@ -74242,13 +74229,15 @@ library = "libbcode_shell_plugin.dylib"
         window.set_objective("objective".into());
         let request = window
             .observe_with_evidence(
-                &serde_json::json!({"kind":"session", "id":session}),
+                &bcode_plugin_sdk::loop_advisory::progress_contract::ProgressScope::Session {
+                    id: session.to_string(),
+                },
                 "fixture.tool",
                 None,
                 &evidence,
             )
             .unwrap();
-        assert!(request["observations"][0]["evidence_key"].is_string());
+        assert!(request.observations[0].evidence_key.is_some());
         assert!(window.advice.is_none());
         for settlement in [
             bcode_agent_runtime::ToolCallSettlement::Unresolved,
@@ -74262,13 +74251,15 @@ library = "libbcode_shell_plugin.dylib"
             );
             let request = window
                 .observe_with_evidence(
-                    &serde_json::json!({"kind":"session", "id":session}),
+                    &bcode_plugin_sdk::loop_advisory::progress_contract::ProgressScope::Session {
+                        id: session.to_string(),
+                    },
                     "fixture.tool",
                     None,
                     &unknown,
                 )
                 .unwrap();
-            assert!(request["observations"][0]["evidence_key"].is_null());
+            assert!(request.observations[0].evidence_key.is_none());
             assert!(window.advice.is_none());
         }
     }

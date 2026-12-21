@@ -5,6 +5,7 @@
 
 use bcode_model::judgement::{self, ModelList, ProviderRequest, Request, Response};
 use bcode_plugin::PluginInvocationScope;
+use bcode_plugin_sdk::loop_advisory::progress_contract as progress;
 
 use crate::ServerState;
 
@@ -401,21 +402,8 @@ impl ConsumerOperationHandle {
 pub struct ProgressWindow {
     objective: String,
     sequence: u64,
-    observations: std::collections::VecDeque<serde_json::Value>,
-    pub(crate) advice: Option<ProgressAdvice>,
-}
-
-/// Portable consumer reply, validated before transient presentation.
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProgressAdvice {
-    scope: serde_json::Value,
-    through_sequence: u64,
-    kind: String,
-    pub(crate) message: String,
-    progress_probability: f64,
-    stall_probability: f64,
-    drift_probability: f64,
+    observations: std::collections::VecDeque<progress::ProgressObservation>,
+    pub(crate) advice: Option<progress::ProgressAdvice>,
 }
 
 /// Identity of a successful canonical terminal record, not a claim of objective progress.
@@ -492,11 +480,11 @@ impl ProgressWindow {
 
     pub(crate) fn observe_with_evidence(
         &mut self,
-        scope: &serde_json::Value,
+        scope: &progress::ProgressScope,
         action: &str,
         failure_key: Option<String>,
         evidence: &SettledProgressEvidence,
-    ) -> Option<serde_json::Value> {
+    ) -> Option<progress::ProgressRequest> {
         if self.objective.is_empty() || action.is_empty() || action.len() > 256 {
             return None;
         }
@@ -510,40 +498,40 @@ impl ProgressWindow {
             self.observations.pop_front();
         }
         let evidence_key = failure_key.is_none().then(|| evidence.key()).flatten();
-        self.observations.push_back(serde_json::json!({
-            "sequence": self.sequence,
-            "action": action,
-            "failure_key": serde_json::Value::from(failure_key),
-            "evidence_key": evidence_key,
-            "summary": if evidence_key.is_some() {
-                "Canonical successful invocation settled; objective progress not certified"
-            } else {
-                "Settled outcome; no verified evidence supplied"
-            },
-        }));
-        let request = serde_json::json!({
-            "version": 1, "scope": scope, "objective": self.objective,
-            "observations": self.observations,
+        let summary = if evidence_key.is_some() {
+            "Canonical successful invocation settled; objective progress not certified"
+        } else {
+            "Settled outcome; no verified evidence supplied"
+        };
+        self.observations.push_back(progress::ProgressObservation {
+            sequence: self.sequence,
+            action: action.to_owned(),
+            failure_key,
+            evidence_key,
+            summary: summary.to_owned(),
         });
+        let request = progress::ProgressRequest {
+            version: 1,
+            scope: scope.clone(),
+            objective: self.objective.clone(),
+            observations: self.observations.iter().cloned().collect(),
+        };
         (serde_json::to_vec(&request).ok()?.len() <= 16_384).then_some(request)
     }
 
+    /// Accept validated advice answering `request`, the window's latest observation.
     pub(crate) fn accept(
         &mut self,
-        scope: &serde_json::Value,
-        request: &serde_json::Value,
-        reply: &serde_json::Value,
-    ) -> Option<serde_json::Value> {
-        if reply.get("version")?.as_u64()? != 1
-            || request.get("objective")?.as_str()? != self.objective
-        {
+        scope: &progress::ProgressScope,
+        request: &progress::ProgressRequest,
+        reply: &progress::ProgressResponse,
+    ) -> Option<progress::ProgressAdvice> {
+        if reply.version != 1 || request.objective != self.objective {
             return None;
         }
-        let payload = reply.get("advice")?.clone();
-        let advice: ProgressAdvice = serde_json::from_value(payload.clone()).ok()?;
+        let advice = reply.advice.clone()?;
         if advice.scope != *scope
             || advice.through_sequence != self.sequence
-            || !matches!(advice.kind.as_str(), "repeated_failure" | "drift")
             || advice.message.trim().is_empty()
             || advice.message.len() > 1024
             || [
@@ -556,8 +544,8 @@ impl ProgressWindow {
         {
             return None;
         }
-        self.advice = Some(advice);
-        Some(payload)
+        self.advice = Some(advice.clone());
+        Some(advice)
     }
 }
 
@@ -1068,13 +1056,15 @@ mod observation_tests {
             window.set_objective("objective".into());
             let request = window
                 .observe_with_evidence(
-                    &serde_json::json!({"kind":"session", "id":session}),
+                    &progress::ProgressScope::Session {
+                        id: session.to_string(),
+                    },
                     "action",
                     None,
                     &evidence,
                 )
                 .unwrap();
-            assert!(request["observations"][0]["evidence_key"].is_null());
+            assert!(request.observations[0].evidence_key.is_none());
             assert!(window.advice.is_none());
         }
     }

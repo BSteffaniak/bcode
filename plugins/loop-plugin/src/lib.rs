@@ -16,9 +16,9 @@
 //! * [`continuation_gate`]: a settled-turn observer that keeps coordinator sessions from ending
 //!   a turn while requested work remains actionable.
 
+use bcode_plugin_sdk::loop_advisory::{progress_contract, triage_contract};
 use bcode_plugin_sdk::prelude::*;
 use bcode_workflow_models::contract::{step, template};
-use serde::Serialize;
 
 mod cli;
 pub mod commands;
@@ -66,11 +66,13 @@ impl ConcurrentRustPlugin for LoopPlugin {
     fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
         let request = &context.request;
         match request.interface_id.as_str() {
-            session_progress::INTERFACE_ID if request.operation == session_progress::OP_OBSERVE => {
+            progress_contract::INTERFACE_ID_STR
+                if request.operation == progress_contract::OP_OBSERVE.as_str() =>
+            {
                 session_progress::invoke(&context)
             }
-            tool_result_triage::INTERFACE_ID
-                if request.operation == tool_result_triage::OP_TRIAGE =>
+            triage_contract::INTERFACE_ID_STR
+                if request.operation == triage_contract::OP_TRIAGE.as_str() =>
             {
                 tool_result_triage::invoke(&context)
             }
@@ -87,9 +89,20 @@ impl ConcurrentRustPlugin for LoopPlugin {
     }
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
+/// Answer one advisory call with its checked response frame.
+fn answer<E>(
+    request: &ServiceRequest,
+    respond: impl FnOnce(E::Request) -> Result<E::Response, ServiceResponse>,
+) -> ServiceResponse
+where
+    E: bcode_plugin_sdk::TypedServiceEndpoint,
+    E::Request: serde::de::DeserializeOwned,
+    E::Response: serde::Serialize,
+{
+    match bcode_plugin_sdk::decode_endpoint_request::<E>(request).and_then(respond) {
+        Ok(response) => bcode_plugin_sdk::endpoint_response::<E>(&response),
+        Err(error) => error,
+    }
 }
 
 /// The plugin-owned `bcode goal` command.
@@ -106,6 +119,8 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
     .with_service_contract(bcode_plugin_sdk::settled_turn::service_contract())
+    .with_service_contract(bcode_plugin_sdk::loop_advisory::progress_service_contract())
+    .with_service_contract(bcode_plugin_sdk::loop_advisory::triage_service_contract())
     .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
         step::INTERFACE_ID,
         step::SERVICE_CONTRACT,

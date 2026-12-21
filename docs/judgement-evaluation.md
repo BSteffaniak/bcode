@@ -250,10 +250,10 @@ Concrete supported capture inputs are `ConsumerRequest::Service` with producer-o
 typed inputs for triage, context, recommendations, progress and session labels, and
 `ConsumerRequest::EvalDiagnosis` for terminal eval diagnosis. The operation identities are:
 
-* `bcode.loop.tool-result-triage/v1:triage`
+* `tool-result-triage/v1:triage`
 * `context-selection/v1:prepare+optional_judge+apply`
 * `skills-selection/v1:prepare+optional_judge+apply`
-* `bcode.loop.progress-monitoring/v1:observe` (trajectory replay uses ordered prefixes)
+* `progress-monitoring/v1:observe` (trajectory replay uses ordered prefixes)
 * `session-categorization/v1:categorize`
 * `eval.diagnosis.optional_judge` (advisory attachment to independent oracle/diagnosis)
 

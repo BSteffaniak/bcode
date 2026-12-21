@@ -1,6 +1,6 @@
 //! Public service microbench adapters. Wire inputs remain producer-owned versioned schemas.
 //! No provider answers are injected; prepare/central access/apply is the actual plugin algorithm.
-use super::{CaptureStatus, ConsumerCapture, MAX_CAPTURE_BYTES};
+use super::{CaptureStatus, ConsumerCapture};
 use crate::judgement_benchmark::{ConsumerOutput, TerminalOutcome};
 use bcode_client::BcodeClient;
 use bcode_model::judgement::{Feature, OptionalRequest};
@@ -56,25 +56,28 @@ impl ServiceConsumer {
     }
 }
 
-async fn service(
+/// Observe one progress window, retaining its central facts; the advice's label, if any.
+async fn observe_progress(
     client: &BcodeClient,
-    interface: &str,
-    operation: &str,
-    input: &Value,
-) -> Result<Value, ()> {
-    let payload = serde_json::to_vec(input).map_err(|_| ())?;
-    if payload.len() > 16_384 {
+    request: bcode_plugin_sdk::loop_advisory::progress_contract::ProgressRequest,
+    capture: &mut ConsumerCapture,
+) -> Result<Option<String>, ()> {
+    use bcode_plugin_sdk::loop_advisory::progress_contract::{ProgressAdviceKind, client};
+    let response =
+        endpoint::<client::ObserveEndpoint>(client, &client::ObserveRequest { request }).await?;
+    capture
+        .telemetry
+        .retain_service_outcome(response.observation, None)?;
+    if response.version != 1 {
         return Err(());
     }
-    // Unique public routing fails closed when no producer or multiple producers are registered.
-    let response = client
-        .call_plugin_service(interface.into(), operation.into(), payload)
-        .await
-        .map_err(|_| ())?;
-    if response.error.is_some() || response.payload.len() > MAX_CAPTURE_BYTES {
-        return Err(());
-    }
-    serde_json::from_slice(&response.payload).map_err(|_| ())
+    Ok(response.advice.map(|advice| {
+        match advice.kind {
+            ProgressAdviceKind::RepeatedFailure => "stall",
+            ProgressAdviceKind::Drift => "drift",
+        }
+        .to_owned()
+    }))
 }
 
 /// A corpus input as the request of a producer-owned contract, within the microbench bound.
@@ -140,44 +143,34 @@ pub(super) async fn execute(
     capture.scope = super::CaptureScope::ServiceMicrobenchmark;
     let output = match input {
         ServiceConsumer::ToolResultTriage { input } => {
-            capture.operation = "bcode.loop.tool-result-triage/v1:triage".into();
+            use bcode_plugin_sdk::loop_advisory::triage_contract::{self, Category, client};
+            capture.operation = format!("{}:triage", triage_contract::INTERFACE_ID_STR);
+            let request = input_request(&input)?;
             let response =
-                service(client, "bcode.loop.tool-result-triage/v1", "triage", &input).await?;
-            capture.telemetry.retain_service_response(&response)?;
-            let advisory = response.get("advisory").ok_or(())?;
-            let label = if advisory.is_null() {
-                None
-            } else {
-                Some(advisory["category"].as_str().ok_or(())?.to_owned())
-            };
+                endpoint::<client::TriageEndpoint>(client, &client::TriageRequest { request })
+                    .await?;
+            capture
+                .telemetry
+                .retain_service_outcome(response.observation, None)?;
+            let label = response.advisory.map(|advisory| {
+                match advisory.category {
+                    Category::Code => "code",
+                    Category::Environment => "environment",
+                    Category::Auth => "auth",
+                    Category::Transient => "transient",
+                    Category::Partial => "partial",
+                    Category::Inconclusive => "inconclusive",
+                }
+                .to_owned()
+            });
             ConsumerOutput::Classification { label }
         }
         ServiceConsumer::ProgressMonitoring { input } => {
-            capture.operation = "bcode.loop.progress-monitoring/v1:observe".into();
-            let response = service(
-                client,
-                "bcode.loop.progress-monitoring/v1",
-                "observe",
-                &input,
-            )
-            .await?;
-            capture.telemetry.retain_service_response(&response)?;
-            if response["version"] != 1 {
-                return Err(());
-            }
-            let advice = response.get("advice").ok_or(())?;
-            let label = if advice.is_null() {
-                None
-            } else {
-                Some(
-                    match advice["kind"].as_str().ok_or(())? {
-                        "repeated_failure" => "stall",
-                        "drift" => "drift",
-                        _ => return Err(()),
-                    }
-                    .to_owned(),
-                )
-            };
+            capture.operation = format!(
+                "{}:observe",
+                bcode_plugin_sdk::loop_advisory::progress_contract::INTERFACE_ID_STR
+            );
+            let label = observe_progress(client, input_request(&input)?, capture).await?;
             // A microbench invocation has no normal-turn detection timeline. Delay stays unknown.
             ConsumerOutput::Progress {
                 label,
@@ -188,11 +181,14 @@ pub(super) async fn execute(
             input,
             observation_times_ms,
         } => {
-            capture.operation =
-                "bcode.loop.progress-monitoring/v1:observe_prefix_trajectory".into();
-            let observations = input["observations"].as_array().ok_or(())?;
-            if observations.len() != observation_times_ms.len()
-                || observations.len() > 8
+            capture.operation = format!(
+                "{}:observe_prefix_trajectory",
+                bcode_plugin_sdk::loop_advisory::progress_contract::INTERFACE_ID_STR
+            );
+            let request: bcode_plugin_sdk::loop_advisory::progress_contract::ProgressRequest =
+                input_request(&input)?;
+            if request.observations.len() != observation_times_ms.len()
+                || request.observations.len() > 8
                 || observation_times_ms
                     .windows(2)
                     .any(|pair| pair[0] >= pair[1])
@@ -204,29 +200,11 @@ pub(super) async fn execute(
             // Replay supplied timeline prefixes serially. Detection is in corpus timeline units,
             // not wall time or a normal automatic trigger. No future observations reach the service.
             for (index, time) in observation_times_ms.iter().enumerate() {
-                let mut prefix = input.clone();
-                prefix["observations"] = Value::Array(observations[..=index].to_vec());
-                let response = service(
-                    client,
-                    "bcode.loop.progress-monitoring/v1",
-                    "observe",
-                    &prefix,
-                )
-                .await?;
-                capture.telemetry.retain_service_response(&response)?;
-                if response["version"] != 1 {
-                    return Err(());
-                }
-                let advice = response.get("advice").ok_or(())?;
-                if !advice.is_null() && label.is_none() {
-                    label = Some(
-                        match advice["kind"].as_str().ok_or(())? {
-                            "repeated_failure" => "stall",
-                            "drift" => "drift",
-                            _ => return Err(()),
-                        }
-                        .to_owned(),
-                    );
+                let mut prefix = request.clone();
+                prefix.observations.truncate(index + 1);
+                let advised = observe_progress(client, prefix, capture).await?;
+                if advised.is_some() && label.is_none() {
+                    label = advised;
                     detected_ms = Some(*time);
                 }
             }

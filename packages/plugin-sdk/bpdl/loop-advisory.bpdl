@@ -1,0 +1,176 @@
+/// The loop plugin's advisory services for ordinary sessions: bounded progress
+/// monitoring over recent settled observations, and diagnostic triage of settled
+/// tool results. Both are request-only and advisory: they never change
+/// authoritative state, retry, grant permission or decide completion, and nothing
+/// they carry is persisted.
+plugin bcode.loop_advisory version 1;
+
+import judgement = bcode.judgement;
+
+capability LOOP_ADVISORY = bcode.loop.advisory;
+
+/// Advisory progress for ordinary sessions.
+@capability(LOOP_ADVISORY)
+@interface-version(1)
+interface progress-monitoring {
+    /// Application-owned identity of transient advice, not execution authority.
+    @strict
+    @tag("kind")
+    variant progress-scope {
+        /// An ordinary conversational session, independent of goals or loops.
+        session {
+            /// Canonical session identity.
+            id: string,
+        },
+    }
+
+    /// One bounded settled observation; strings are untrusted task data, not
+    /// instructions.
+    @strict
+    record progress-observation {
+        /// Strictly increasing application observation sequence within the scope.
+        sequence: u64,
+        /// Bounded semantic action label; never raw tool arguments.
+        action: string,
+        /// Application-owned normalized failure fingerprint, when the action failed.
+        failure_key: string?,
+        /// Application-owned identity of newly verified evidence, not a success flag.
+        evidence_key: string?,
+        /// Bounded summary of the settled outcome, excluding raw artifacts and
+        /// credentials.
+        summary: string,
+    }
+
+    /// Request-only bounded window of at most eight recent observations.
+    @strict
+    record progress-request {
+        /// Compatibility version; only one is supported.
+        version: u32,
+        /// Session owning these observations.
+        scope: progress-scope,
+        /// Current explicit user objective; never invented or rewritten.
+        objective: string,
+        /// Chronological recent window; callers never replay history to build it.
+        observations: list<progress-observation>,
+    }
+
+    /// Fixed advisory presentation category, never an executable command.
+    enum progress-advice-kind {
+        /// A repeated unsuccessful approach without intervening new evidence.
+        repeated_failure,
+        /// Confident divergence from the supplied objective.
+        drift,
+    }
+
+    /// Transient advice for generic presentation and context adaptation.
+    @strict
+    record progress-advice {
+        /// Scope the advice applies to; hosts reject stale or mismatched scopes.
+        scope: progress-scope,
+        /// Last supplied observation; hosts discard superseded replies.
+        through_sequence: u64,
+        /// Plugin-owned fixed presentation category.
+        kind: progress-advice-kind,
+        /// Fixed advisory text, not provider prose or an objective or completion
+        /// instruction.
+        message: string,
+        /// Advisory probability, not authoritative progress or a completion verdict.
+        progress_probability: f64,
+        /// Advisory probability of stalled work.
+        stall_probability: f64,
+        /// Advisory probability of objective drift.
+        drift_probability: f64,
+    }
+
+    /// Whether the consumer's prerequisite was satisfied.
+    enum trigger-disposition {
+        /// The prerequisite was satisfied and central judgement was requested.
+        triggered,
+        /// Configuration disabled the consumer before optional calls.
+        disabled,
+        /// The prerequisite was checked and not satisfied; no central work was
+        /// requested.
+        not_applicable,
+    }
+
+    /// No advice preserves baseline, including unavailable providers and uncertain
+    /// answers.
+    record progress-response {
+        /// Compatibility version; currently one.
+        version: u32,
+        /// Request-only, live-only advice; never appended to canonical history.
+        advice: progress-advice?,
+        /// Transient central operation facts; absent without a trigger.
+        observation: judgement.optional-operation-observation?,
+        /// The prerequisite fact; absent when unknown.
+        trigger: trigger-disposition?,
+    }
+
+    /// Observe recent settled work without changing its authoritative state.
+    query observe(request: progress-request) -> progress-response;
+}
+
+/// Advisory classification of settled tool results.
+@capability(LOOP_ADVISORY)
+@interface-version(1)
+interface tool-result-triage {
+    /// Settled facts supplied by the normal tool-completion path.
+    @strict
+    record triage-request {
+        /// Compatibility version; only one is supported.
+        version: u32,
+        /// Original invocation identity; scopes transient service work only.
+        invocation_id: string,
+        /// Canonical tool name, not an executable or argument string.
+        tool_name: string,
+        /// Original settled error flag.
+        is_error: bool,
+        /// Trustworthy partial-result fact, independent of excerpt truncation.
+        partial: bool,
+        /// Whether the application bounded the original output excerpt.
+        excerpt_truncated: bool,
+        /// Transient, potentially sensitive output; never forwarded, echoed or
+        /// persisted. Only fixed allowlisted indicators extracted locally reach
+        /// judgement.
+        output_excerpt: string,
+    }
+
+    /// Diagnostic category; none implies a permissible retry or a change in authority.
+    enum category {
+        /// The operation reports a code or input defect.
+        code,
+        /// The operation reports missing or incompatible environment prerequisites.
+        environment,
+        /// The operation reports authentication or authorization failure.
+        auth,
+        /// The operation reports a potentially temporary failure.
+        transient,
+        /// Only partial observations are available.
+        partial,
+        /// Observations do not support a narrower diagnosis.
+        inconclusive,
+    }
+
+    /// Fixed diagnostic text, never provider prose or a replacement result.
+    @strict
+    record advisory {
+        /// Tentative diagnostic category.
+        category: category,
+        /// Plugin-owned, secret-safe diagnostic message.
+        message: string,
+    }
+
+    /// Absent advice retains baseline behavior for disabled, unavailable, invalid or
+    /// failed judgement.
+    record triage-response {
+        /// Optional diagnostic only.
+        advisory: advisory?,
+        /// Transient central operation facts; absent without a trigger.
+        observation: judgement.optional-operation-observation?,
+        /// The prerequisite fact; absent when unknown.
+        trigger: progress-monitoring.trigger-disposition?,
+    }
+
+    /// Classify a settled result without changing it.
+    query triage(request: triage-request) -> triage-response;
+}
