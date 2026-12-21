@@ -47,15 +47,16 @@ impl RustPlugin for SessionDerivationPlugin {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == bcode_session_models::CATEGORIZATION_INTERFACE_ID
-            && context.request.operation == bcode_session_models::OP_RANK_CATEGORIZATION
         {
-            return categorization::invoke_rank(&context);
-        }
-        if context.request.interface_id == bcode_session_models::CATEGORIZATION_INTERFACE_ID
-            && context.request.operation == bcode_session_models::OP_CATEGORIZE
-        {
-            return categorization::invoke(&context);
+            use bcode_plugin_sdk::categorization::contract;
+            if context.request.interface_id == contract::INTERFACE_ID_STR {
+                if context.request.operation == contract::OP_RANK.as_str() {
+                    return categorization::invoke_rank(&context);
+                }
+                if context.request.operation == contract::OP_CATEGORIZE.as_str() {
+                    return categorization::invoke(&context);
+                }
+            }
         }
         if !command_service::is_command_request(&context.request)
             || context.request.operation != bcode_command::contract::OP_INVOKE.as_str()
@@ -573,6 +574,7 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         frontend: Some(session_derivation_tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
+    .with_service_contract(bcode_plugin_sdk::categorization::service_contract())
 }
 
 bcode_plugin_sdk::define_plugin!(

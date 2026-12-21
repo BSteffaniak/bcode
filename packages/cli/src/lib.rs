@@ -3533,7 +3533,7 @@ enum SessionCommand {
     },
     /// Rank a bounded title-free page through the categorization plugin.
     RankCategories {
-        /// JSON `SessionCategoryRankRequest` containing the caller-eligible page.
+        /// JSON `session-categorization/v1` rank request containing the caller-eligible page.
         #[arg(long)]
         file: PathBuf,
     },
@@ -6177,7 +6177,8 @@ async fn print_ranked_categories(file: PathBuf) -> Result<(), CliError> {
             "category ranking request exceeds 64 KiB",
         )));
     }
-    let request: bcode_session_models::SessionCategoryRankRequest = serde_json::from_slice(&bytes)?;
+    let request: bcode_plugin_sdk::categorization::contract::RankRequest =
+        serde_json::from_slice(&bytes)?;
     ensure_server_running().await?;
     let response = BcodeClient::default_endpoint()
         .rank_session_categories(&request)

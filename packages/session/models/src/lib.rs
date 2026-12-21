@@ -273,10 +273,7 @@ pub use judgement_context::{
 
 mod categorization;
 pub use categorization::{
-    CATEGORIZATION_INTERFACE_ID, CategorizationRequest, CategorizationResponse,
-    MAX_CATEGORIZATION_REQUEST_BYTES, MAX_CATEGORIZATION_SOURCE_BYTES, OP_CATEGORIZE,
-    OP_RANK_CATEGORIZATION, SessionCategorization, SessionCategoryRankCandidate,
-    SessionCategoryRankRequest, SessionCategoryRankResponse,
+    MAX_CATEGORIZATION_REQUEST_BYTES, MAX_CATEGORIZATION_SOURCE_BYTES, SessionCategorization,
 };
 
 mod permission_control;

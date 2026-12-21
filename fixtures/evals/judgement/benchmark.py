@@ -295,7 +295,7 @@ SUPPORTED_OPERATIONS = {
     "context_reranking": ("service", "bcode.context-selection/v1:prepare+optional_judge+apply"),
     "recommendations": ("service", "bcode.skills-selection/v1:prepare+optional_judge+apply"),
     "progress_monitoring": ("service", "bcode.loop.progress-monitoring/v1:observe"),
-    "session_categorization": ("service", "bcode.session-categorization/v1:categorize"),
+    "session_categorization": ("service", "session-categorization/v1:categorize"),
     "eval_categorization": ("eval_diagnosis", "eval.diagnosis.optional_judge"),
 }
 PREFLIGHT_FACTS = (

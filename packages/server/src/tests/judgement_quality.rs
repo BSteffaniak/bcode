@@ -631,6 +631,14 @@ async fn service<T: serde::Serialize + Sync, R: serde::de::DeserializeOwned>(
     serde_json::from_value(value).ok()
 }
 
+async fn endpoint<E: bcode_plugin_sdk::TypedServiceEndpoint>(
+    state: &ServerState,
+    request: &E::Request,
+    cancel: &TurnCancelState,
+) -> Option<E::Response> {
+    invoke_optional_feature_endpoint::<E>(state, request, &state.startup_config, cancel, None).await
+}
+
 #[derive(Deserialize)]
 struct RankingInput {
     task: String,
@@ -814,14 +822,15 @@ async fn capture(
                 })
         }
         Feature::SessionCategorization => {
-            let response: Option<bcode_session_models::CategorizationResponse> = service(
+            use bcode_plugin_sdk::categorization::contract::{self, client};
+            let response = endpoint::<client::CategorizeEndpoint>(
                 state,
-                bcode_session_models::CATEGORIZATION_INTERFACE_ID,
-                bcode_session_models::OP_CATEGORIZE,
-                &bcode_session_models::CategorizationRequest {
-                    session_id: SessionId::new(),
-                    source_sequence: 1,
-                    newest_request: case.input["newest_request"].as_str().unwrap().into(),
+                &client::CategorizeRequest {
+                    request: contract::CategorizeRequest {
+                        session_id: SessionId::new().into(),
+                        source_sequence: 1,
+                        newest_request: case.input["newest_request"].as_str().unwrap().into(),
+                    },
                 },
                 cancel,
             )

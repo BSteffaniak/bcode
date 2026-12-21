@@ -1,0 +1,90 @@
+/// Plugin-owned advisory session categorization: fixed-vocabulary task and domain
+/// labels for one newly activated request, and an advisory ordering of already
+/// eligible session cards by those labels. Labels are disposable advisory metadata,
+/// never task, permission, authority or completion state, and are not persisted.
+plugin bcode.session_categorization version 1;
+
+import judgement = bcode.judgement;
+
+capability SESSION_CATEGORIZATION = bcode.session_categorization;
+
+/// Categorize a newest request and rank session cards by their labels.
+@capability(SESSION_CATEGORIZATION)
+@interface-version(1)
+interface session-categorization {
+    /// One transient trigger. Do not log, persist or echo its source text. Hosts supply
+    /// only the newest activated normal request, truncated on a UTF-8 boundary; provider
+    /// requests carry only plugin-owned allowlisted signals, never this text.
+    @strict
+    record categorize-request {
+        /// Session owning the disposable advisory result.
+        session_id: uuid,
+        /// Canonical activation sequence; hosts reject stale results.
+        source_sequence: u64,
+        /// Bounded request-only input; never provider state or durable session content.
+        newest_request: string,
+    }
+
+    /// Advisory fixed-vocabulary labels.
+    @strict
+    record categorization {
+        /// Source activation sequence.
+        source_sequence: u64,
+        /// Fixed-vocabulary task label.
+        task: string,
+        /// Fixed-vocabulary domain label.
+        domain: string,
+    }
+
+    /// Absent labels retain baseline behavior and any existing advisory state.
+    record categorize-response {
+        /// Optional labels only; never source text, extracted facts or provider metadata.
+        categorization: categorization?,
+        /// Transient central operation facts; absent when no judgement was requested.
+        observation: judgement.optional-operation-observation?,
+    }
+
+    /// Bounded title-free caller-eligible session card; labels are advisory only.
+    @strict
+    record rank-candidate {
+        /// Original identity; never opened or mutated by ranking.
+        session_id: uuid,
+        /// Current activation identity against which labels are checked.
+        source_sequence: u64,
+        /// Missing labels preserve baseline; stale labels are not usable matches.
+        categorization: categorization?,
+    }
+
+    /// Portable navigation input; no titles or raw requests are accepted.
+    @strict
+    record rank-request {
+        /// Independently evolving operation version; currently one.
+        version: u32,
+        /// Exact fixed-vocabulary task query, distinct from domain.
+        task: string?,
+        /// Exact fixed-vocabulary domain query, distinct from task.
+        domain: string?,
+        /// Complete caller-eligible bounded page in baseline order, at most 100 cards.
+        candidates: list<rank-candidate>,
+    }
+
+    /// Stable advisory ordering of every original identity, not discovery or authority.
+    record rank-response {
+        /// Compatible operation version.
+        version: u32,
+        /// Full original-identity permutation; ties retain baseline order.
+        ordered_session_ids: list<uuid>,
+        /// Exact matching identities in baseline order.
+        matched_session_ids: list<uuid>,
+        /// Whether the advisory ordering differs from baseline.
+        applied: bool,
+    }
+
+    /// Categorize one newly activated request without reading session history; absent
+    /// labels when judgement is off, unavailable or inconclusive.
+    query categorize(request: categorize-request) -> categorize-response;
+
+    /// Rank already eligible cards without model work; fails on future versions, invalid
+    /// vocabulary, oversized pages or duplicate identities.
+    query rank(request: rank-request) -> rank-response;
+}

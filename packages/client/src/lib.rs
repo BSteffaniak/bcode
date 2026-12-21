@@ -6020,24 +6020,16 @@ impl BcodeClient {
     /// Returns transport, unavailable-plugin, invalid-input or incompatible-response errors.
     pub async fn rank_session_categories(
         &self,
-        request: &bcode_session_models::SessionCategoryRankRequest,
-    ) -> Result<bcode_session_models::SessionCategoryRankResponse, ClientError> {
-        let payload = serde_json::to_vec(request).map_err(|_| ClientError::UnexpectedResponse)?;
-        let response = self
-            .call_plugin_service(
-                bcode_session_models::CATEGORIZATION_INTERFACE_ID.to_owned(),
-                bcode_session_models::OP_RANK_CATEGORIZATION.to_owned(),
-                payload,
-            )
-            .await?;
-        if response.error.is_some() {
-            return Err(ClientError::UnexpectedResponse);
-        }
-        let ranking: bcode_session_models::SessionCategoryRankResponse =
-            serde_json::from_slice(&response.payload)
-                .map_err(|_| ClientError::UnexpectedResponse)?;
-        ranking
-            .validate_for(request)
+        request: &bcode_plugin_sdk::categorization::contract::RankRequest,
+    ) -> Result<bcode_plugin_sdk::categorization::contract::RankResponse, ClientError> {
+        use bcode_plugin_sdk::categorization::{self, contract::client};
+        let ranking = self
+            .call_plugin_endpoint::<client::RankEndpoint>(&client::RankRequest {
+                request: request.clone(),
+            })
+            .await
+            .map_err(|_| ClientError::UnexpectedResponse)?;
+        categorization::validate_ranking(&ranking, request)
             .map_err(|_| ClientError::UnexpectedResponse)?;
         Ok(ranking)
     }
@@ -12276,6 +12268,27 @@ impl BcodeClient {
         &self,
         request: &E::Request,
     ) -> Result<E::Response, bcode_session_import::application::ImportApplicationFailure> {
+        self.call_plugin_endpoint::<E>(request)
+            .await
+            .map_err(
+                |error| bcode_session_import::application::ImportApplicationFailure {
+                    code: error.code,
+                    message: error.message,
+                },
+            )
+    }
+
+    /// Call operation `E` of the loaded daemon plugin that uniquely serves its interface; the
+    /// request and response cross as `E`'s checked frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport failure, the plugin's service error, or `invalid_response` when
+    /// the response is not `E`'s.
+    pub async fn call_plugin_endpoint<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+        &self,
+        request: &E::Request,
+    ) -> Result<E::Response, bcode_plugin_sdk::ServiceError> {
         bcode_plugin_sdk::call_endpoint::<E, _, _>(
             |request: bcode_plugin_sdk::ServiceRequest| async move {
                 match self
@@ -12298,12 +12311,6 @@ impl BcodeClient {
             request,
         )
         .await
-        .map_err(
-            |error| bcode_session_import::application::ImportApplicationFailure {
-                code: error.code,
-                message: error.message,
-            },
-        )
     }
 }
 impl bcode_session_import::application::ImportApplication for BcodeClient {

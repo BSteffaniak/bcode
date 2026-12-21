@@ -35,4 +35,8 @@ fn main() {
         "session_milestones_policy.rs",
     );
     bcode_bpdl_build::generate("bpdl/session-derivation.bpdl", "session_derivation.rs");
+    bcode_bpdl_build::generate(
+        "bpdl/session-categorization.bpdl",
+        "session_categorization.rs",
+    );
 }

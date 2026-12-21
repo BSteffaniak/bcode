@@ -24,7 +24,8 @@ pub enum ServiceConsumer {
     ContextSelection { input: Value },
     /// Producer `SelectionRequest`: purpose recommendations, original eligible candidates.
     Recommendations { input: Value },
-    /// Portable `CategorizationRequest` and one independently preregistered output dimension.
+    /// `session-categorization/v1` categorize request and one independently preregistered
+    /// output dimension.
     SessionCategorization {
         input: Value,
         dimension: CategorizationDimension,
@@ -74,6 +75,26 @@ async fn service(
         return Err(());
     }
     serde_json::from_slice(&response.payload).map_err(|_| ())
+}
+
+/// A corpus input as the request of a producer-owned contract, within the microbench bound.
+fn input_request<T: serde::de::DeserializeOwned>(input: &Value) -> Result<T, ()> {
+    if serde_json::to_vec(input).map_err(|_| ())?.len() > 16_384 {
+        return Err(());
+    }
+    serde_json::from_value(input.clone()).map_err(|_| ())
+}
+
+/// Call operation `E` of the producer that uniquely serves its interface; unique public
+/// routing fails closed when no producer or multiple producers are registered.
+async fn endpoint<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    client: &BcodeClient,
+    request: &E::Request,
+) -> Result<E::Response, ()> {
+    client
+        .call_plugin_endpoint::<E>(request)
+        .await
+        .map_err(|_| ())
 }
 
 pub(super) async fn judge(
@@ -282,31 +303,25 @@ pub(super) async fn execute(
             }
         }
         ServiceConsumer::SessionCategorization { input, dimension } => {
-            capture.operation = "bcode.session-categorization/v1:categorize".into();
-            let response = service(
+            use bcode_plugin_sdk::categorization::contract::{self, client};
+            capture.operation = format!("{}:categorize", contract::INTERFACE_ID_STR);
+            let request: contract::CategorizeRequest = input_request(&input)?;
+            let source_sequence = request.source_sequence;
+            let response = endpoint::<client::CategorizeEndpoint>(
                 client,
-                "bcode.session-categorization/v1",
-                "categorize",
-                &input,
+                &client::CategorizeRequest { request },
             )
             .await?;
-            capture.telemetry.retain_service_response(&response)?;
-            let labels = response.get("categorization").ok_or(())?;
-            let label = if labels.is_null() {
-                None
-            } else {
-                if labels["source_sequence"] != input["source_sequence"] {
-                    return Err(());
-                }
-                Some(
-                    labels[match dimension {
-                        CategorizationDimension::Task => "task",
-                        CategorizationDimension::Domain => "domain",
-                    }]
-                    .as_str()
-                    .ok_or(())?
-                    .to_owned(),
-                )
+            capture
+                .telemetry
+                .retain_service_outcome(response.observation, None)?;
+            let label = match response.categorization {
+                None => None,
+                Some(labels) if labels.source_sequence != source_sequence => return Err(()),
+                Some(labels) => Some(match dimension {
+                    CategorizationDimension::Task => labels.task,
+                    CategorizationDimension::Domain => labels.domain,
+                }),
             };
             ConsumerOutput::Classification { label }
         }

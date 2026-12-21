@@ -18557,30 +18557,26 @@ async fn prepare_model_turn_setup(
             text.len()
                 .min(bcode_session_models::MAX_CATEGORIZATION_SOURCE_BYTES),
         );
-        let request = bcode_session_models::CategorizationRequest {
-            session_id,
-            source_sequence: trigger_event.sequence,
-            newest_request: text[..end].to_owned(),
+        let request = bcode_plugin_sdk::categorization::contract::client::CategorizeRequest {
+            request: bcode_plugin_sdk::categorization::contract::CategorizeRequest {
+                session_id: session_id.into(),
+                source_sequence: trigger_event.sequence,
+                newest_request: text[..end].to_owned(),
+            },
         };
-        if let Ok(payload) = serde_json::to_value(request)
-            && let Some(value) = invoke_optional_feature_service(
-                state,
-                bcode_session_models::CATEGORIZATION_INTERFACE_ID,
-                bcode_session_models::OP_CATEGORIZE,
-                payload,
-                &turn_config,
-                cancel_state,
-                categorization_observation.operation.as_ref(),
-            )
-            .await
-            && let Ok(labels) =
-                serde_json::from_value::<Option<bcode_session_models::SessionCategorization>>(
-                    value
-                        .get("categorization")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null),
-                )
-            && let Some(labels) = labels
+        if let Some(response) = invoke_optional_feature_endpoint::<
+            bcode_plugin_sdk::categorization::contract::client::CategorizeEndpoint,
+        >(
+            state,
+            &request,
+            &turn_config,
+            cancel_state,
+            categorization_observation.operation.as_ref(),
+        )
+        .await
+            && let Some(labels) = response
+                .categorization
+                .map(bcode_session_models::SessionCategorization::from)
             && labels.source_sequence == trigger_event.sequence
             && labels.task.len() <= 64
             && labels.domain.len() <= 64
@@ -29922,6 +29918,55 @@ async fn invoke_optional_feature_service(
     cancel_state: &TurnCancelState,
     observation: Option<&judgement::ConsumerOperationHandle>,
 ) -> Option<serde_json::Value> {
+    let payload = serde_json::to_vec(&payload).ok()?;
+    let response = invoke_optional_feature_raw(
+        state,
+        interface_id,
+        operation,
+        payload,
+        config,
+        cancel_state,
+        observation,
+    )
+    .await?;
+    serde_json::from_slice(&response).ok()
+}
+
+/// Invoke operation `E` of one uniquely discovered advisory service, without granting tool or
+/// artifact authority; the request and response cross as `E`'s checked frames. Only the
+/// central optional judgement application operation is available to the consumer. Absence
+/// (no unique provider, cancellation, the deadline, an error or an invalid response) retains
+/// the caller's baseline behavior.
+async fn invoke_optional_feature_endpoint<E: bcode_plugin_sdk::TypedServiceEndpoint>(
+    state: &ServerState,
+    request: &E::Request,
+    config: &bcode_config::BcodeConfig,
+    cancel_state: &TurnCancelState,
+    observation: Option<&judgement::ConsumerOperationHandle>,
+) -> Option<E::Response> {
+    let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(request).ok()?;
+    let response = invoke_optional_feature_raw(
+        state,
+        E::INTERFACE_ID.as_str(),
+        E::OPERATION.as_str(),
+        payload,
+        config,
+        cancel_state,
+        observation,
+    )
+    .await?;
+    bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response).ok()
+}
+
+async fn invoke_optional_feature_raw(
+    state: &ServerState,
+    interface_id: &str,
+    operation: &str,
+    payload: Vec<u8>,
+    config: &bcode_config::BcodeConfig,
+    cancel_state: &TurnCancelState,
+    observation: Option<&judgement::ConsumerOperationHandle>,
+) -> Option<Vec<u8>> {
     let plugin_id = state
         .plugins
         .registry()
@@ -29929,7 +29974,6 @@ async fn invoke_optional_feature_service(
         .unique_provider(interface_id)
         .ok()?
         .to_owned();
-    let payload = serde_json::to_vec(&payload).ok()?;
     if payload.len() > bcode_model::judgement::MAX_REQUEST_BYTES || cancel_state.is_cancelled() {
         return None;
     }
@@ -29986,7 +30030,7 @@ async fn invoke_optional_feature_service(
                         drop(invocation);
                         let response = response.ok()?;
                         if response.error.is_some() || response.payload.len() > bcode_model::judgement::MAX_RESPONSE_BYTES { return None; }
-                        return serde_json::from_slice(&response.payload).ok();
+                        return Some(response.payload);
                     }
                 }
             }
@@ -40692,7 +40736,7 @@ interface_id = "bcode.loop.progress-monitoring/v1"
 [[services]]
 interface_id = "bcode.loop.tool-result-triage/v1"
 [[services]]
-interface_id = "bcode.session-categorization/v1"
+interface_id = "session-categorization/v1"
 [[services]]
 interface_id = "judgement-model-provider/v1"
 [runtime]
@@ -40715,25 +40759,31 @@ abi_version = 5
                     "disabled provider called",
                 );
             }
-            let payload: serde_json::Value = context.request.payload_json().unwrap();
-            if context.request.interface_id == bcode_session_models::CATEGORIZATION_INTERFACE_ID {
-                let request: bcode_session_models::CategorizationRequest =
-                    serde_json::from_value(payload).unwrap();
+            if context.request.interface_id
+                == bcode_plugin_sdk::categorization::contract::INTERFACE_ID_STR
+            {
+                use bcode_plugin_sdk::categorization::contract::{self, client};
+                let client::CategorizeRequest { request } =
+                    bcode_plugin_sdk::decode_endpoint_request::<client::CategorizeEndpoint>(
+                        &context.request,
+                    )
+                    .unwrap();
                 assert!(
                     request.newest_request.len()
                         <= bcode_session_models::MAX_CATEGORIZATION_SOURCE_BYTES
                 );
-                return bcode_plugin_sdk::ServiceResponse::json(
-                    &bcode_session_models::CategorizationResponse {
-                        categorization: Some(bcode_session_models::SessionCategorization {
+                return bcode_plugin_sdk::endpoint_response::<client::CategorizeEndpoint>(
+                    &contract::CategorizeResponse {
+                        categorization: Some(contract::Categorization {
                             source_sequence: request.source_sequence,
                             task: "implementation".into(),
                             domain: "backend".into(),
                         }),
+                        observation: None,
                     },
-                )
-                .unwrap();
+                );
             }
+            let payload: serde_json::Value = context.request.payload_json().unwrap();
             if context.request.interface_id == "bcode.context-selection/v1" {
                 if context.request.operation == "prepare" {
                     return bcode_plugin_sdk::ServiceResponse::json(
@@ -41319,25 +41369,24 @@ abi_version = 5
 
     #[tokio::test]
     async fn categorization_service_returns_sequence_correlated_portable_labels() {
+        use bcode_plugin_sdk::categorization::contract::{self, client};
         let state = advisory_boundary_fixture_state();
-        let request = bcode_session_models::CategorizationRequest {
-            session_id: SessionId::new(),
+        let request = contract::CategorizeRequest {
+            session_id: SessionId::new().into(),
             source_sequence: 29,
             newest_request: "Fix backend auth".into(),
         };
-        let response = invoke_optional_feature_service(
+        let response = invoke_optional_feature_endpoint::<client::CategorizeEndpoint>(
             &state,
-            bcode_session_models::CATEGORIZATION_INTERFACE_ID,
-            bcode_session_models::OP_CATEGORIZE,
-            serde_json::to_value(&request).unwrap(),
+            &client::CategorizeRequest {
+                request: request.clone(),
+            },
             &state.startup_config,
             &TurnCancelState::default(),
             None,
         )
         .await
         .unwrap();
-        let response: bcode_session_models::CategorizationResponse =
-            serde_json::from_value(response).unwrap();
         assert_eq!(
             response.categorization.unwrap().source_sequence,
             request.source_sequence

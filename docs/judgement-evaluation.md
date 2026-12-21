@@ -254,7 +254,7 @@ typed inputs for triage, context, recommendations, progress and session labels, 
 * `bcode.context-selection/v1:prepare+optional_judge+apply`
 * `bcode.skills-selection/v1:prepare+optional_judge+apply`
 * `bcode.loop.progress-monitoring/v1:observe` (trajectory replay uses ordered prefixes)
-* `bcode.session-categorization/v1:categorize`
+* `session-categorization/v1:categorize`
 * `eval.diagnosis.optional_judge` (advisory attachment to independent oracle/diagnosis)
 
 These execute actual algorithms through the public application/plugin boundary, but remain

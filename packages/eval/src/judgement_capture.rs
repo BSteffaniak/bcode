@@ -189,9 +189,35 @@ impl CaptureTelemetry {
         &mut self,
         response: &serde_json::Value,
     ) -> Result<(), ()> {
-        if let Some(value) = response.get("observation").filter(|value| !value.is_null()) {
-            let observation: bcode_model::judgement::OptionalOperationObservation =
-                serde_json::from_value(value.clone()).map_err(|_| ())?;
+        let observation = response
+            .get("observation")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                serde_json::from_value::<bcode_model::judgement::OptionalOperationObservation>(
+                    value.clone(),
+                )
+            })
+            .transpose()
+            .map_err(|_| ())?
+            .map(Into::into);
+        self.retain_service_outcome(
+            observation,
+            response.get("applied").and_then(serde_json::Value::as_bool),
+        )
+    }
+
+    /// Retain an advisory service's central operation facts and whether it applied advice.
+    pub(super) fn retain_service_outcome(
+        &mut self,
+        observation: Option<
+            bcode_model::judgement::application_contract::OptionalOperationObservation,
+        >,
+        applied: Option<bool>,
+    ) -> Result<(), ()> {
+        if let Some(observation) = observation {
+            let observation =
+                bcode_model::judgement::OptionalOperationObservation::try_from(observation)
+                    .map_err(|_| ())?;
             if let Some(projection) = &observation.decision {
                 self.decisions
                     .observe_projection(projection, observation.outcome);
@@ -199,7 +225,7 @@ impl CaptureTelemetry {
                 self.decisions
                     .observe_service(Some(observation.outcome), None);
             }
-            if let Some(applied) = response.get("applied").and_then(serde_json::Value::as_bool) {
+            if let Some(applied) = applied {
                 self.decisions.applied(Some(applied));
             }
             self.retain_optional_response(&bcode_model::judgement::OptionalResponse {
@@ -207,10 +233,7 @@ impl CaptureTelemetry {
                 observation: Some(observation),
             });
         } else {
-            self.decisions.observe_service(
-                None,
-                response.get("applied").and_then(serde_json::Value::as_bool),
-            );
+            self.decisions.observe_service(None, applied);
             self.retain_optional_response(&bcode_model::judgement::OptionalResponse {
                 response: None,
                 observation: None,

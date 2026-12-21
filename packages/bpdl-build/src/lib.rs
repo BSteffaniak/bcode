@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use bmux_plugin_schema::ast::Schema;
+use std::collections::BTreeSet;
+
+use bmux_plugin_schema::ast::{InterfaceItem, Primitive, Schema, TypeRef};
 use bmux_plugin_schema::codegen_rust::{ImportInfo, ImportMap};
 
 /// BPDL packages other contracts import: package id, schema path from the workspace root,
@@ -125,6 +127,7 @@ pub fn generate(schema_path: &str, output: &str) {
     } else {
         bmux_plugin_schema::codegen_rust::emit_with_imports(&schema, &imports)
     };
+    relax_imported_eq(&schema, &imports, &mut generated);
     let packages =
         std::iter::once(&schema).chain(resolver.reached.iter().map(|(_, schema)| schema));
     let _ = write!(
@@ -218,6 +221,160 @@ impl Resolver {
         self.reached.push((package.to_owned(), schema.clone()));
         (schema, crate_path)
     }
+}
+
+/// A type by its interface and BPDL name.
+type TypeKey = (String, String);
+
+/// Drop `Eq` from the generated records and variants that reach a non-`Eq` imported type.
+///
+/// BMUX's Rust codegen derives `Eq` unless a float (or a handle) reaches a type through its
+/// own schema; it assumes every type of another schema is `Eq`. A contract carrying an
+/// imported record that holds floats (such as a judgement observation) would then not
+/// compile. The imported schemas are at hand here, so the types that reach such a record
+/// derive `PartialEq` alone, as BMUX derives for a type holding a float of its own.
+fn relax_imported_eq(schema: &Schema, imports: &ImportMap, generated: &mut String) {
+    let imported: BTreeMap<String, BTreeSet<TypeKey>> = imports
+        .iter()
+        .map(|(alias, import)| {
+            (
+                alias.clone(),
+                non_eq_types(&import.schema, &BTreeMap::new()),
+            )
+        })
+        .collect();
+    let local = non_eq_types(schema, &imported);
+    if local.is_empty() {
+        return;
+    }
+    let mut module = String::new();
+    let lines: Vec<&str> = generated.lines().collect();
+    let mut relaxed: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(name) = line
+            .strip_prefix("pub mod ")
+            .and_then(|rest| rest.strip_suffix(" {"))
+        {
+            name.clone_into(&mut module);
+            continue;
+        }
+        let Some(name) = line
+            .strip_prefix("    pub struct ")
+            .or_else(|| line.strip_prefix("    pub enum "))
+            .and_then(|rest| rest.split([' ', '(', '{', ';']).next())
+        else {
+            continue;
+        };
+        let reaches = local.iter().any(|(interface, item)| {
+            interface.replace(['-', '.'], "_") == module && pascal_case(item) == name
+        });
+        if !reaches {
+            continue;
+        }
+        for attribute in (0..index).rev() {
+            if !lines[attribute].starts_with("    #[") {
+                break;
+            }
+            if lines[attribute].starts_with("    #[derive(") {
+                relaxed[attribute] = lines[attribute].replace("PartialEq, Eq, ", "PartialEq, ");
+                break;
+            }
+        }
+    }
+    let mut text = relaxed.join("\n");
+    if generated.ends_with('\n') {
+        text.push('\n');
+    }
+    *generated = text;
+}
+
+/// The records and variants of `schema` that a float, a handle or a non-`Eq` imported type
+/// reaches. `imported` holds each import alias's non-`Eq` types; an unknown alias names an
+/// interface of `schema` itself.
+fn non_eq_types(
+    schema: &Schema,
+    imported: &BTreeMap<String, BTreeSet<TypeKey>>,
+) -> BTreeSet<TypeKey> {
+    fn reaches(
+        ty: &TypeRef,
+        interface: &str,
+        found: &BTreeSet<TypeKey>,
+        imported: &BTreeMap<String, BTreeSet<TypeKey>>,
+    ) -> bool {
+        match ty {
+            TypeRef::Primitive(Primitive::F32 | Primitive::F64)
+            | TypeRef::Stream(_)
+            | TypeRef::Future(_)
+            | TypeRef::Own(_)
+            | TypeRef::Borrow(_) => true,
+            TypeRef::Primitive(_) | TypeRef::Unit => false,
+            TypeRef::Named(name) => found.contains(&(interface.to_owned(), name.clone())),
+            TypeRef::Qualified { alias, name } => imported.get(alias).map_or_else(
+                || found.contains(&(alias.clone(), name.clone())),
+                |types| types.iter().any(|(_, item)| item == name),
+            ),
+            TypeRef::Option(inner) | TypeRef::List(inner) => {
+                reaches(inner, interface, found, imported)
+            }
+            TypeRef::Map(key, value) | TypeRef::Result(key, value) => {
+                reaches(key, interface, found, imported)
+                    || reaches(value, interface, found, imported)
+            }
+            TypeRef::Tuple(items) => items
+                .iter()
+                .any(|item| reaches(item, interface, found, imported)),
+        }
+    }
+    let mut found = BTreeSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for interface in &schema.interfaces {
+            for item in &interface.items {
+                let (name, types): (&String, Vec<&TypeRef>) = match item {
+                    InterfaceItem::Record(record) => (
+                        &record.name,
+                        record.fields.iter().map(|field| &field.ty).collect(),
+                    ),
+                    InterfaceItem::Variant(variant) => (
+                        &variant.name,
+                        variant
+                            .cases
+                            .iter()
+                            .flat_map(|case| {
+                                case.payload
+                                    .iter()
+                                    .map(|field| &field.ty)
+                                    .chain(&case.value)
+                            })
+                            .collect(),
+                    ),
+                    InterfaceItem::Newtype(newtype) => (&newtype.name, vec![&newtype.inner]),
+                    _ => continue,
+                };
+                if types
+                    .iter()
+                    .any(|ty| reaches(ty, &interface.name, &found, imported))
+                    && found.insert((interface.name.clone(), name.clone()))
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A BPDL name as BMUX's codegen spells its Rust type.
+fn pascal_case(name: &str) -> String {
+    name.split(['-', '_', '.'])
+        .map(|part| {
+            let mut chars = part.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect()
+            })
+        })
+        .collect()
 }
 
 /// The lowered packages as JSON, documentation removed.

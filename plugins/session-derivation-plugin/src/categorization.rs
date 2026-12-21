@@ -11,13 +11,13 @@ mod intent;
 use bcode_model::judgement::{
     self, Answer, Feature, OptionalRequest, OptionalResponse, Question, Request, State,
 };
+use bcode_plugin_sdk::categorization::contract::{
+    Categorization, CategorizeRequest, CategorizeResponse, RankRequest, RankResponse, client,
+};
 use bcode_plugin_sdk::{
     NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse, ServiceResponse,
 };
-use bcode_session_models::{
-    CategorizationRequest, MAX_CATEGORIZATION_REQUEST_BYTES, MAX_CATEGORIZATION_SOURCE_BYTES,
-    SessionCategorization,
-};
+use bcode_session_models::{MAX_CATEGORIZATION_REQUEST_BYTES, MAX_CATEGORIZATION_SOURCE_BYTES};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -186,10 +186,10 @@ fn optional_request(facts: &NewestRequestFacts) -> Option<OptionalRequest> {
 }
 
 fn labels(
-    request: &CategorizationRequest,
+    request: &CategorizeRequest,
     query: &Request,
     result: OptionalResponse,
-) -> Option<SessionCategorization> {
+) -> Option<Categorization> {
     let response = result.response?;
     // Central access validates model capabilities and numerical values. Correlate the
     // returned envelope with exactly our caller-owned questions, kinds, and options.
@@ -217,38 +217,27 @@ fn labels(
         Some(Answer::Choice { selected, .. }) => selected.clone(),
         _ => "other".to_owned(),
     };
-    Some(SessionCategorization {
+    Some(Categorization {
         source_sequence: request.source_sequence,
         task: axis("task"),
         domain: axis("domain"),
     })
 }
 
-/// Transient service envelope; operation facts are not portable session labels or history.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct CategorizationServiceResponse {
-    categorization: Option<SessionCategorization>,
-    #[serde(default)]
-    observation: Option<judgement::OptionalOperationObservation>,
-}
-
 fn apply_optional(
-    request: &CategorizationRequest,
+    request: &CategorizeRequest,
     query: &Request,
     mut response: OptionalResponse,
-) -> CategorizationServiceResponse {
-    let observation = response.observation.take();
-    CategorizationServiceResponse {
+) -> CategorizeResponse {
+    let observation = response.observation.take().map(Into::into);
+    CategorizeResponse {
         categorization: labels(request, query, response),
         observation,
     }
 }
 
 #[cfg(test)]
-use bcode_session_models::SessionCategoryRankCandidate as RankCandidate;
-use bcode_session_models::{
-    SessionCategoryRankRequest as RankRequest, SessionCategoryRankResponse as RankResponse,
-};
+use bcode_plugin_sdk::categorization::contract::RankCandidate;
 
 /// Rank already eligible cards without IO, inference, persistence or title inspection.
 ///
@@ -320,17 +309,13 @@ pub(crate) fn invoke_rank(context: &NativeServiceContext) -> ServiceResponse {
     if context.request.payload.len() > 65_536 {
         return ServiceResponse::error("invalid_request", "ranking input exceeds bound");
     }
-    let Ok(request) = context.request.payload_json::<RankRequest>() else {
-        return ServiceResponse::error("invalid_request", "invalid ranking input");
-    };
-    rank(&request).map_or_else(
-        |_| ServiceResponse::error("invalid_request", "invalid ranking input"),
-        |response| {
-            ServiceResponse::json(&response).unwrap_or_else(|_| {
-                ServiceResponse::error("serialization_failed", "ranking unavailable")
-            })
-        },
-    )
+    match bcode_plugin_sdk::decode_endpoint_request::<client::RankEndpoint>(&context.request) {
+        Ok(client::RankRequest { request }) => rank(&request).map_or_else(
+            |_| ServiceResponse::error("invalid_request", "invalid ranking input"),
+            |response| bcode_plugin_sdk::endpoint_response::<client::RankEndpoint>(&response),
+        ),
+        Err(response) => response,
+    }
 }
 
 pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
@@ -339,10 +324,10 @@ pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
         if context.request.payload.len() > MAX_CATEGORIZATION_REQUEST_BYTES {
             return None;
         }
-        let request = context
-            .request
-            .payload_json::<CategorizationRequest>()
-            .ok()?;
+        let client::CategorizeRequest { request } = bcode_plugin_sdk::decode_endpoint_request::<
+            client::CategorizeEndpoint,
+        >(&context.request)
+        .ok()?;
         if request.newest_request.len() > MAX_CATEGORIZATION_SOURCE_BYTES {
             return None;
         }
@@ -380,14 +365,12 @@ pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
             judgement::read_optional_response_payload(payload).ok()?,
         ))
     })();
-    serde_json::to_value(result.unwrap_or_default()).map_or_else(
-        |_| ServiceResponse::error("serialization_failed", "categorization unavailable"),
-        |payload| {
-            ServiceResponse::json(&payload).unwrap_or_else(|_| {
-                ServiceResponse::error("serialization_failed", "categorization unavailable")
-            })
+    bcode_plugin_sdk::endpoint_response::<client::CategorizeEndpoint>(&result.unwrap_or(
+        CategorizeResponse {
+            categorization: None,
+            observation: None,
         },
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -396,9 +379,9 @@ mod tests {
     use bcode_session_models::SessionId;
     fn card(task: Option<&str>, domain: &str) -> RankCandidate {
         RankCandidate {
-            session_id: SessionId::new(),
+            session_id: SessionId::new().into(),
             source_sequence: 9,
-            categorization: task.map(|task| SessionCategorization {
+            categorization: task.map(|task| Categorization {
                 source_sequence: 9,
                 task: task.into(),
                 domain: domain.into(),
@@ -464,11 +447,10 @@ mod tests {
         let expected = rank(&request).unwrap();
         let context = NativeServiceContext {
             plugin_id: "bcode.session-derivation".into(),
-            request: bcode_plugin_sdk::ServiceRequest {
-                interface_id: bcode_session_models::CATEGORIZATION_INTERFACE_ID.into(),
-                operation: bcode_session_models::OP_RANK_CATEGORIZATION.into(),
-                payload: serde_json::to_vec(&request).unwrap(),
-            },
+            request: bcode_plugin_sdk::endpoint_request::<client::RankEndpoint>(
+                &client::RankRequest { request },
+            )
+            .unwrap(),
             config: bcode_plugin_sdk::PluginConfigContext::default(),
             events: bcode_plugin_sdk::ServiceEventEmitter::default(),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
@@ -482,8 +464,8 @@ mod tests {
         let mut plugin = crate::SessionDerivationPlugin;
         let reply = plugin.invoke_service(context);
         assert!(reply.error.is_none());
-        let portable: bcode_session_models::SessionCategoryRankResponse =
-            serde_json::from_slice(&reply.payload).unwrap();
+        let portable =
+            bcode_plugin_sdk::decode_endpoint_response::<client::RankEndpoint>(&reply).unwrap();
         assert_eq!(portable, expected);
     }
 
@@ -502,10 +484,7 @@ mod tests {
             request.task = task;
             let response = rank(&request).unwrap();
             assert_eq!(response.ordered_session_ids, baseline);
-            assert_eq!(
-                response.matched_session_ids,
-                [] as [bcode_session_models::SessionId; 0]
-            );
+            assert_eq!(response.matched_session_ids.len(), 0);
             assert!(!response.applied);
         }
         request.candidates[1]
@@ -514,10 +493,7 @@ mod tests {
             .unwrap()
             .source_sequence = 9;
         request.task = Some("other".into());
-        assert_eq!(
-            rank(&request).unwrap().matched_session_ids,
-            [] as [bcode_session_models::SessionId; 0]
-        );
+        assert_eq!(rank(&request).unwrap().matched_session_ids.len(), 0);
         request.candidates.push(request.candidates[0].clone());
         assert!(rank(&request).is_err());
         request.candidates.pop();
@@ -594,18 +570,17 @@ mod tests {
                 .unwrap(),
                 captured: std::sync::Mutex::new(Vec::new()),
             };
-            let request = CategorizationRequest {
-                session_id: SessionId::new(),
+            let request = CategorizeRequest {
+                session_id: SessionId::new().into(),
                 source_sequence: 7,
                 newest_request: "fix backend private-token-marker".into(),
             };
             let context = NativeServiceContext {
                 plugin_id: "bcode.session-derivation".into(),
-                request: bcode_plugin_sdk::ServiceRequest {
-                    interface_id: "bcode.session-categorization/v1".into(),
-                    operation: "categorize".into(),
-                    payload: serde_json::to_vec(&request).unwrap(),
-                },
+                request: bcode_plugin_sdk::endpoint_request::<client::CategorizeEndpoint>(
+                    &client::CategorizeRequest { request },
+                )
+                .unwrap(),
                 config: bcode_plugin_sdk::PluginConfigContext::default(),
                 events: bcode_plugin_sdk::ServiceEventEmitter::default(),
                 cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
@@ -643,20 +618,12 @@ mod tests {
                 }))
             );
             assert!(reply.error.is_none());
-            let decoded: CategorizationServiceResponse =
-                serde_json::from_slice(&reply.payload).unwrap();
+            let decoded =
+                bcode_plugin_sdk::decode_endpoint_response::<client::CategorizeEndpoint>(&reply)
+                    .unwrap();
             assert!(decoded.categorization.is_none());
-            assert_eq!(decoded.observation, expected);
-            let value: serde_json::Value = serde_json::from_slice(&reply.payload).unwrap();
-            let portable: bcode_session_models::CategorizationResponse = serde_json::from_value(
-                serde_json::json!({"categorization": value["categorization"]}),
-            )
-            .unwrap();
-            assert!(portable.categorization.is_none());
+            assert_eq!(decoded.observation, expected.map(Into::into));
         }
-        let old: CategorizationServiceResponse =
-            serde_json::from_value(serde_json::json!({"categorization": null})).unwrap();
-        assert!(old.observation.is_none());
     }
 
     #[test]
@@ -711,8 +678,8 @@ mod tests {
                 );
             }
         }
-        let request = CategorizationRequest {
-            session_id: SessionId::new(),
+        let request = CategorizeRequest {
+            session_id: SessionId::new().into(),
             source_sequence: 12,
             newest_request: "Fix this".into(),
         };
@@ -757,7 +724,7 @@ mod tests {
             if accepted {
                 assert_eq!(
                     result,
-                    Some(SessionCategorization {
+                    Some(Categorization {
                         source_sequence: 12,
                         task: "debugging".into(),
                         domain: "other".into(),
@@ -900,8 +867,8 @@ mod tests {
 
     #[test]
     fn intent_keeps_abstention_and_unavailable_response_behavior() {
-        let request = CategorizationRequest {
-            session_id: bcode_session_models::SessionId::new(),
+        let request = CategorizeRequest {
+            session_id: bcode_session_models::SessionId::new().into(),
             source_sequence: 1,
             newest_request: "Document tooling by implementing an example. Implement backend."
                 .to_owned(),
@@ -971,8 +938,8 @@ mod tests {
             ("backend", "domain", "backend", "other", "backend"),
             ("debug", "task", "debugging", "debugging", "other"),
         ] {
-            let request = CategorizationRequest {
-                session_id: SessionId::new(),
+            let request = CategorizeRequest {
+                session_id: SessionId::new().into(),
                 source_sequence: 13,
                 newest_request: source.to_owned(),
             };
@@ -1002,7 +969,7 @@ mod tests {
             };
             assert_eq!(
                 labels(&request, &query, response),
-                Some(SessionCategorization {
+                Some(Categorization {
                     source_sequence: 13,
                     task: task.to_owned(),
                     domain: domain.to_owned(),
@@ -1014,8 +981,8 @@ mod tests {
 
     #[test]
     fn single_axis_rejects_wrong_answer_kind_and_unknown_authored_id() {
-        let request = CategorizationRequest {
-            session_id: SessionId::new(),
+        let request = CategorizeRequest {
+            session_id: SessionId::new().into(),
             source_sequence: 14,
             newest_request: "backend".to_owned(),
         };
@@ -1081,8 +1048,8 @@ mod tests {
 
     #[test]
     fn validated_labels_retain_source_identity_without_request_facts() {
-        let request = CategorizationRequest {
-            session_id: SessionId::new(),
+        let request = CategorizeRequest {
+            session_id: SessionId::new().into(),
             source_sequence: 11,
             newest_request: "fix backend".to_owned(),
         };
@@ -1115,7 +1082,7 @@ mod tests {
         };
         assert_eq!(
             labels(&request, &query, response),
-            Some(SessionCategorization {
+            Some(Categorization {
                 source_sequence: 11,
                 task: "debugging".into(),
                 domain: "backend".into()
@@ -1125,8 +1092,8 @@ mod tests {
 
     #[test]
     fn mismatched_question_kind_option_or_count_is_rejected() {
-        let request = CategorizationRequest {
-            session_id: SessionId::new(),
+        let request = CategorizeRequest {
+            session_id: SessionId::new().into(),
             source_sequence: 3,
             newest_request: "fix backend".into(),
         };
@@ -1176,8 +1143,8 @@ mod tests {
 
     #[test]
     fn unavailable_and_invalid_answers_retain_baseline() {
-        let request = CategorizationRequest {
-            session_id: SessionId::new(),
+        let request = CategorizeRequest {
+            session_id: SessionId::new().into(),
             source_sequence: 7,
             newest_request: "fix backend".to_owned(),
         };
