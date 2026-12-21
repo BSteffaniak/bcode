@@ -121,7 +121,7 @@ fn retained_ids_parent_and_working_directory_build_existing_start() {
     options.open_id = Some("retained-open".into());
     options.cwd = Some(std::env::current_dir().unwrap());
     let call = options.build_call(instance()).unwrap();
-    assert_eq!(call.session_id, Some(session));
+    assert_eq!(call.session_id, Some(session.into()));
     assert_eq!(call.parent_session_id, Some(parent.to_string()));
     assert!(call.assistance_destination_session_id.is_none());
     assert_eq!(call.harness.request_id, "retained-open");
@@ -134,10 +134,8 @@ fn retained_ids_parent_and_working_directory_build_existing_start() {
     assert!(PathBuf::from(&open.working_directory).is_absolute());
     assert!(open.resume.is_none());
     assert!(open.parent_assistance.is_none());
-    let request = envelope(&call).unwrap();
-    request.validate_envelope().unwrap();
-    request.decode_call().unwrap();
-    assert_eq!(request.operation, ManagedSessionOperation::Start);
+    let frame = start_frame(&call).unwrap();
+    assert_eq!(CallOperation::Start.decode_frame(&frame).unwrap(), call);
     assert_eq!(
         serde_json::to_value(&call).unwrap(),
         serde_json::to_value(options.build_call(instance()).unwrap()).unwrap()
@@ -155,8 +153,8 @@ fn generated_ids_are_exact_and_never_resume_or_self_parent() {
     assert_eq!(open.session_id, call.session_id.unwrap().to_string());
     assert!(uuid::Uuid::parse_str(&open.open_id).is_ok());
     assert!(call.parent_session_id.is_none());
-    options.session_id = call.session_id;
-    options.parent = call.session_id;
+    options.session_id = call.session_id.map(Into::into);
+    options.parent = call.session_id.map(Into::into);
     assert!(options.build_call(instance()).is_err());
 }
 

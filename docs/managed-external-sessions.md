@@ -324,9 +324,9 @@ same canonical workspace, and every operation still passes tool permission polic
 ownership, generation and retained-target admission. Creation remains limited to the calling
 session as parent. Clients keep their own admission routes.
 
-Two invocation-only reads support delegation (`bcode_harness_models::delegation`):
-`binding` returns the child's exact retained instance and prepared/confirmed target (or none
-when no session with that identity exists yet), and `history` drains at most one bounded native
+Two invocation-only reads of `managed-session/v1` support delegation
+(`bcode_plugin_sdk::managed_session`): `delegated-binding` returns the child's exact retained instance and prepared/confirmed target (or none
+when no session with that identity exists yet), and `delegated-history` drains at most one bounded native
 observation page with the committed acknowledgement cursor before returning one bounded
 canonical history page. Neither grants mutation, replay, resume or transport authority.
 
@@ -659,7 +659,7 @@ segment still finalizes.
 
 ### Mid-session configuration
 
-`ManagedSessionOperation::Configure` (CLI: `bcode harness configure --request`) is an
+The `managed-session/v1` `configure` operation (CLI: `bcode harness configure --request`) is an
 interactive client control. Tool invocations are refused before admission. The
 daemon admits the current client and owner, requires the selected backend's declared
 `model_switch` or `permission_mode` capability (`Supported` or `Constrained`), retains a

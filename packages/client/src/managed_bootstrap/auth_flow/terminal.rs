@@ -2,9 +2,8 @@
 use super::{ManagedSessionAuthFlow, invalid};
 use crate::ClientError;
 use bcode_harness_models::HarnessLoginPlan;
-use bcode_ipc::harness::{
-    ManagedSessionHandoffRequest, ManagedSessionOperation as Op,
-    ManagedSessionPrepareHandoffRequest,
+use bcode_plugin_sdk::managed_session::{
+    ManagedTerminalPrepareRequest, ManagedTerminalRequest, contract::client as endpoint,
 };
 use bcode_provider_auth_models::managed::{
     ManagedFlowPhase, ManagedFlowSnapshot, SensitiveAuthInteraction,
@@ -71,19 +70,26 @@ impl ManagedSessionAuthFlow {
 
     async fn finish_terminal(
         &mut self,
-        selection: &ManagedSessionHandoffRequest,
+        selection: &ManagedTerminalRequest,
         child_exit_success: bool,
     ) -> Result<(bool, ManagedFlowSnapshot), ClientError> {
-        let payload = serde_json::to_string(selection).map_err(|_| invalid())?;
-        let reaped: serde_json::Value = self.exchange(Op::AuthReaped, payload.clone()).await?;
-        require_reaped(&reaped)?;
-        let snapshot: ManagedFlowSnapshot =
-            self.exchange(Op::AuthContinue, payload.clone()).await?;
+        self.exchange::<endpoint::TerminalReapedEndpoint>(&endpoint::TerminalReapedRequest {
+            request: selection.clone(),
+        })
+        .await?;
+        let snapshot = self
+            .exchange::<endpoint::TerminalContinueEndpoint>(&endpoint::TerminalContinueRequest {
+                request: selection.clone(),
+            })
+            .await?;
         let snapshot = self.accept(snapshot)?;
         if snapshot.phase == ManagedFlowPhase::Settled {
-            let acknowledgement: serde_json::Value =
-                self.exchange(Op::AuthAcknowledge, payload).await?;
-            require_acknowledged(&acknowledgement)?;
+            self.exchange::<endpoint::TerminalAcknowledgeEndpoint>(
+                &endpoint::TerminalAcknowledgeRequest {
+                    request: selection.clone(),
+                },
+            )
+            .await?;
         }
         Ok((child_exit_success, snapshot))
     }
@@ -91,7 +97,7 @@ impl ManagedSessionAuthFlow {
     async fn prepare_terminal(
         &mut self,
         interface_id: String,
-    ) -> Result<(ManagedSessionHandoffRequest, HarnessLoginPlan), ClientError> {
+    ) -> Result<(ManagedTerminalRequest, HarnessLoginPlan), ClientError> {
         if interface_id.is_empty()
             || interface_id.len() > 256
             || interface_id.chars().any(char::is_control)
@@ -99,50 +105,52 @@ impl ManagedSessionAuthFlow {
             return Err(invalid());
         }
         self.begin_attempted = true;
-        let request = ManagedSessionPrepareHandoffRequest {
-            session_id: self.session_id,
+        let request = ManagedTerminalPrepareRequest {
+            session_id: self.session_id.into(),
             instance_id: self.instance_id.clone(),
             interface_id: interface_id.clone(),
         };
-        let snapshot: ManagedFlowSnapshot = self
-            .exchange(
-                Op::AuthPrepare,
-                serde_json::to_string(&request).map_err(|_| invalid())?,
-            )
+        let snapshot = self
+            .exchange::<endpoint::TerminalPrepareEndpoint>(&endpoint::TerminalPrepareRequest {
+                request,
+            })
             .await?;
         let snapshot = self.accept(snapshot)?;
         if snapshot.phase != ManagedFlowPhase::Pending || !snapshot.needs_sensitive_interaction {
             return Err(invalid());
         }
-        let mut selection = ManagedSessionHandoffRequest {
-            session_id: self.session_id,
+        let mut selection = ManagedTerminalRequest {
+            session_id: self.session_id.into(),
             instance_id: self.instance_id.clone(),
             interface_id,
             handle: snapshot.handle,
             interaction_id: String::new(),
         };
-        let interaction: Option<(u64, SensitiveAuthInteraction)> = self
-            .exchange(
-                Op::AuthStatus,
-                serde_json::to_string(&selection).map_err(|_| invalid())?,
+        let interaction = self
+            .exchange::<endpoint::TerminalInteractionEndpoint>(
+                &endpoint::TerminalInteractionRequest {
+                    request: selection.clone(),
+                },
             )
             .await?;
-        let Some((revision, interaction @ SensitiveAuthInteraction::NativeHandoff { .. })) =
-            interaction
-        else {
+        let Some(interaction) = interaction else {
             return Err(invalid());
         };
+        let revision = interaction.revision;
+        let interaction = &interaction.interaction;
+        if !matches!(interaction, SensitiveAuthInteraction::NativeHandoff { .. }) {
+            return Err(invalid());
+        }
         if !interaction.is_valid() || self.revision.is_some_and(|previous| revision < previous) {
             self.uncertain = true;
             return Err(invalid());
         }
         self.revision = Some(revision);
         selection.interaction_id = interaction.request_id().to_owned();
-        let plan: HarnessLoginPlan = self
-            .exchange(
-                Op::AuthHandoff,
-                serde_json::to_string(&selection).map_err(|_| invalid())?,
-            )
+        let plan = self
+            .exchange::<endpoint::TerminalHandoffEndpoint>(&endpoint::TerminalHandoffRequest {
+                request: selection.clone(),
+            })
             .await?;
         plan.validate().map_err(|_| invalid())?;
         if plan.namespace != self.namespace || plan.method.custody != self.custody {
@@ -151,24 +159,6 @@ impl ManagedSessionAuthFlow {
         }
         Ok((selection, plan))
     }
-}
-
-fn require_reaped(value: &serde_json::Value) -> Result<(), ClientError> {
-    if value.get("reaped").and_then(serde_json::Value::as_bool) != Some(true) {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-fn require_acknowledged(value: &serde_json::Value) -> Result<(), ClientError> {
-    if value
-        .get("acknowledged")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-    {
-        return Err(invalid());
-    }
-    Ok(())
 }
 
 async fn verify_executable(plan: &HarnessLoginPlan) -> Result<(), ClientError> {
@@ -295,46 +285,86 @@ mod tests {
         settled: ManagedFlowSnapshot,
         plan: serde_json::Value,
     ) {
+        use bcode_ipc::ManagedSessionResponse as Response;
+        let plan: HarnessLoginPlan = serde_json::from_value(plan).unwrap();
         let mut stream = listener.accept().await.unwrap();
-        for (operation, response) in [
-            (Op::AuthPrepare, serde_json::to_value(&pending).unwrap()),
-            (
-                Op::AuthStatus,
-                serde_json::json!([1, {"kind": "native_handoff", "request_id": "native-request"}]),
-            ),
-            (Op::AuthHandoff, plan),
-            (Op::AuthReaped, serde_json::json!({"reaped": true})),
-            (Op::AuthContinue, serde_json::to_value(&settled).unwrap()),
-            (
-                Op::AuthAcknowledge,
-                serde_json::json!({"acknowledged": true}),
-            ),
-        ] {
+        let expect_selection = |request: &ManagedTerminalRequest, interaction: &str| {
+            assert_eq!(request.session_id, session_id.into());
+            assert_eq!(request.instance_id, "primary");
+            assert_eq!(request.interface_id, "native.login/v1");
+            assert_eq!(request.handle, pending.handle);
+            assert_eq!(request.interaction_id, interaction);
+        };
+        for step in 0..6 {
             let envelope = bcode_ipc::recv_envelope(&mut stream).await.unwrap();
             let bcode_ipc::Request::ManagedSession { request } =
                 bcode_ipc::decode_request(&envelope.payload).unwrap()
             else {
                 panic!("only sealed managed auth requests allowed")
             };
-            assert_eq!(request.operation, operation);
-            let payload: serde_json::Value = serde_json::from_str(&request.request_json).unwrap();
-            assert_eq!(payload["session_id"], serde_json::json!(session_id));
-            assert_eq!(payload["instance_id"], "primary");
-            assert_eq!(payload["interface_id"], "native.login/v1");
-            if operation != Op::AuthPrepare {
-                assert_eq!(payload["handle"], serde_json::json!(pending.handle));
+            let response = match step {
+                0 => {
+                    let prepare = request
+                        .decode::<endpoint::TerminalPrepareEndpoint>()
+                        .unwrap()
+                        .request;
+                    assert_eq!(prepare.session_id, session_id.into());
+                    assert_eq!(prepare.instance_id, "primary");
+                    assert_eq!(prepare.interface_id, "native.login/v1");
+                    Response::new::<endpoint::TerminalPrepareEndpoint>(&pending)
+                }
+                1 => {
+                    let read = request
+                        .decode::<endpoint::TerminalInteractionEndpoint>()
+                        .unwrap()
+                        .request;
+                    expect_selection(&read, "");
+                    Response::new::<endpoint::TerminalInteractionEndpoint>(&Some(
+                        bcode_plugin_sdk::managed_session::ManagedAuthInteraction {
+                            revision: 1,
+                            interaction: SensitiveAuthInteraction::NativeHandoff {
+                                request_id: "native-request".into(),
+                            },
+                        },
+                    ))
+                }
+                2 => {
+                    let handoff = request
+                        .decode::<endpoint::TerminalHandoffEndpoint>()
+                        .unwrap()
+                        .request;
+                    expect_selection(&handoff, "native-request");
+                    Response::new::<endpoint::TerminalHandoffEndpoint>(&plan)
+                }
+                3 => {
+                    let reaped = request
+                        .decode::<endpoint::TerminalReapedEndpoint>()
+                        .unwrap()
+                        .request;
+                    expect_selection(&reaped, "native-request");
+                    Response::new::<endpoint::TerminalReapedEndpoint>(&())
+                }
+                4 => {
+                    let continued = request
+                        .decode::<endpoint::TerminalContinueEndpoint>()
+                        .unwrap()
+                        .request;
+                    expect_selection(&continued, "native-request");
+                    Response::new::<endpoint::TerminalContinueEndpoint>(&settled)
+                }
+                _ => {
+                    let acknowledged = request
+                        .decode::<endpoint::TerminalAcknowledgeEndpoint>()
+                        .unwrap()
+                        .request;
+                    expect_selection(&acknowledged, "native-request");
+                    Response::new::<endpoint::TerminalAcknowledgeEndpoint>(&())
+                }
             }
-            if operation != Op::AuthPrepare && operation != Op::AuthStatus {
-                assert_eq!(payload["interaction_id"], "native-request");
-            }
+            .unwrap();
             let response = bcode_ipc::response_envelope(
                 envelope.request_id,
-                &bcode_ipc::Response::Ok(bcode_ipc::ResponsePayload::ManagedSession {
-                    response: bcode_ipc::harness::ManagedSessionResponse {
-                        schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                        response_json: serde_json::to_string(&response).unwrap(),
-                    },
-                }),
+                &bcode_ipc::Response::Ok(bcode_ipc::ResponsePayload::ManagedSession { response }),
             )
             .unwrap();
             bcode_ipc::send_envelope(&mut stream, &response)
@@ -346,12 +376,23 @@ mod tests {
     #[tokio::test]
     async fn invalid_reap_response_never_continues_or_acknowledges() {
         use bcode_provider_auth_models::managed::{AuthNamespace, ManagedAuthHandle};
+        let snapshot = ManagedFlowSnapshot {
+            handle: ManagedAuthHandle {
+                daemon_epoch: "boot".into(),
+                flow_id: 1,
+            },
+            revision: 1,
+            phase: ManagedFlowPhase::Settled,
+            readiness: bcode_provider_auth_models::managed::AuthReadiness::Ready,
+            needs_sensitive_interaction: false,
+        };
         for reaped in [
-            serde_json::json!({"reaped": false}),
-            serde_json::json!({"acknowledged": true}),
-            serde_json::json!({"reaped": "true"}),
-            serde_json::json!({"success": true, "readiness": "ready"}),
-            serde_json::json!(null),
+            b"not a frame".to_vec(),
+            Vec::new(),
+            bcode_ipc::ManagedSessionResponse::new::<endpoint::TerminalContinueEndpoint>(&snapshot)
+                .unwrap()
+                .frame
+                .clone(),
         ] {
             for child_exit_success in [false, true] {
                 let (_directory, endpoint, listener) = terminal_socket();
@@ -360,8 +401,8 @@ mod tests {
                     plugin_id: "example.native".into(),
                     credential_namespace: "/native/config".into(),
                 };
-                let selection = ManagedSessionHandoffRequest {
-                    session_id,
+                let selection = ManagedTerminalRequest {
+                    session_id: session_id.into(),
                     instance_id: "primary".into(),
                     handle: ManagedAuthHandle {
                         daemon_epoch: "boot".into(),
@@ -370,7 +411,7 @@ mod tests {
                     interaction_id: "native-request".into(),
                     interface_id: "native.login/v1".into(),
                 };
-                let response_json = serde_json::to_string(&reaped).unwrap();
+                let frame = reaped.clone();
                 let server = tokio::spawn(async move {
                     let mut stream = listener.accept().await.unwrap();
                     let envelope = bcode_ipc::recv_envelope(&mut stream).await.unwrap();
@@ -379,14 +420,11 @@ mod tests {
                     else {
                         panic!("only sealed managed auth requests allowed")
                     };
-                    assert_eq!(request.operation, Op::AuthReaped);
+                    assert_eq!(request.operation, "terminal-reaped");
                     let response = bcode_ipc::response_envelope(
                         envelope.request_id,
                         &bcode_ipc::Response::Ok(bcode_ipc::ResponsePayload::ManagedSession {
-                            response: bcode_ipc::harness::ManagedSessionResponse {
-                                schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                                response_json,
-                            },
+                            response: bcode_ipc::ManagedSessionResponse { frame },
                         }),
                     )
                     .unwrap();
@@ -458,25 +496,6 @@ mod tests {
             uncertain: false,
             begin_attempted: false,
             terminal_attempted: true,
-        }
-    }
-
-    #[test]
-    fn terminal_reap_and_acknowledgement_are_distinct_evidence() {
-        require_reaped(&serde_json::json!({"reaped": true})).unwrap();
-        require_acknowledged(&serde_json::json!({"acknowledged": true})).unwrap();
-        assert!(require_reaped(&serde_json::json!({"acknowledged": true})).is_err());
-        assert!(require_acknowledged(&serde_json::json!({"reaped": true})).is_err());
-        for value in [
-            serde_json::json!({"success": true}),
-            serde_json::json!({"readiness": "ready"}),
-            serde_json::json!({"acknowledged": false}),
-            serde_json::json!({"reaped": false}),
-            serde_json::json!({"reaped": "true"}),
-            serde_json::json!(null),
-        ] {
-            assert!(require_reaped(&value).is_err());
-            assert!(require_acknowledged(&value).is_err());
         }
     }
 }

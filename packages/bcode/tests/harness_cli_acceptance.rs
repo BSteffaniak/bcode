@@ -738,8 +738,11 @@ impl Cli {
         let path = self.root.path().join("auth-request.json");
         // Auth route is not a HarnessRequest and cannot choose a method,
         // ownership fence, or positive native-inactivity assertion.
-        let request = json!({"session_id":session_id,"instance_id":"offline-claude",
-            "handle":null,"input":null,"sensitive_interaction":sensitive});
+        let mut request = json!({"session_id":session_id,"instance_id":"offline-claude"});
+        if sensitive {
+            // There is no stdout command for sensitive interactions; asking for one is refused.
+            request["sensitive_interaction"] = json!(true);
+        }
         std::fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
         self.run(
             &self.config,
@@ -2064,30 +2067,67 @@ fn terminal_probe_error(error: &bcode_client::ClientError) {
     terminal_probe_stage(label);
 }
 
+/// The client-terminal login operations of `managed-session/v1`.
+#[cfg(all(unix, feature = "daemon-client"))]
+mod terminal_op {
+    pub const PREPARE: &str = "terminal-prepare";
+    pub const INTERACTION: &str = "terminal-interaction";
+    pub const HANDOFF: &str = "terminal-handoff";
+    pub const REAPED: &str = "terminal-reaped";
+    pub const CONTINUE: &str = "terminal-continue";
+    pub const ACKNOWLEDGE: &str = "terminal-acknowledge";
+}
+
+/// Send one client-terminal login operation, whose request is the JSON form of its contract
+/// record, on the dedicated sensitive connection, and return its response as JSON.
 #[cfg(all(unix, feature = "daemon-client"))]
 async fn terminal_auth_call(
     client: &mut bcode_client::ClientConnection,
-    operation: bcode_ipc::harness::ManagedSessionOperation,
+    operation: &str,
     value: &Value,
 ) -> Result<Value, bcode_client::ClientError> {
-    let response = client
-        .managed_session_auth(bcode_ipc::harness::ManagedSessionRequest {
-            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-            operation,
-            request_json: serde_json::to_string(value).unwrap(),
-        })
-        .await
-        .inspect_err(terminal_probe_error)?;
-    let value: Value = serde_json::from_str(&response.response_json)
-        .map_err(|_| bcode_client::ClientError::Protocol("invalid auth response".into()))?;
+    use bcode_plugin_sdk::managed_session::contract::client as endpoint;
+    let invalid = || bcode_client::ClientError::Protocol("invalid auth exchange".into());
+    macro_rules! exchange {
+        ($endpoint:ident, $request:ident) => {{
+            let request =
+                bcode_ipc::ManagedSessionRequest::new::<endpoint::$endpoint>(&endpoint::$request {
+                    request: serde_json::from_value(value.clone()).map_err(|_| invalid())?,
+                })
+                .map_err(|_| invalid())?;
+            let response = client
+                .managed_session_auth(request)
+                .await
+                .inspect_err(terminal_probe_error)?;
+            serde_json::to_value(
+                response
+                    .decode::<endpoint::$endpoint>()
+                    .map_err(|_| invalid())?,
+            )
+            .map_err(|_| invalid())?
+        }};
+    }
+    let value = match operation {
+        terminal_op::PREPARE => exchange!(TerminalPrepareEndpoint, TerminalPrepareRequest),
+        terminal_op::INTERACTION => {
+            exchange!(TerminalInteractionEndpoint, TerminalInteractionRequest)
+        }
+        terminal_op::HANDOFF => exchange!(TerminalHandoffEndpoint, TerminalHandoffRequest),
+        terminal_op::REAPED => exchange!(TerminalReapedEndpoint, TerminalReapedRequest),
+        terminal_op::CONTINUE => exchange!(TerminalContinueEndpoint, TerminalContinueRequest),
+        terminal_op::ACKNOWLEDGE => {
+            exchange!(TerminalAcknowledgeEndpoint, TerminalAcknowledgeRequest)
+        }
+        _ => return Err(invalid()),
+    };
     terminal_probe_stage(if value.get("handle").is_some() {
         "response:flow_snapshot"
     } else if value.get("executable").is_some() {
         "response:native_plan"
-    } else if value.is_array() {
+    } else if value.get("interaction").is_some() {
         "response:interaction"
     } else if value.is_null() {
-        "response:no_interaction"
+        "response:no_interaction_or_acknowledgement"
     } else {
         "response:other"
     });
@@ -2169,7 +2209,7 @@ async fn diagnose_terminal_identity(executable: &Path, expected: Option<&bcode_i
 // previous one left, so splitting it would only scatter that sequence.
 #[allow(clippy::too_many_lines)]
 async fn terminal_claim_probe() {
-    use bcode_ipc::harness::ManagedSessionOperation as Op;
+    use terminal_op as Op;
     terminal_probe_stage("setup:config");
     let root = std::env::current_dir().unwrap();
     let config = bcode_config::load_config_from_paths(&[root.join("online.toml")]).unwrap();
@@ -2282,11 +2322,11 @@ async fn terminal_claim_probe() {
     let prepare = json!({"session_id":PROBE_SESSION,"instance_id":"offline-claude",
         "interface_id":"harness-terminal-auth/v1"});
     terminal_probe_stage("owner:prepare");
-    let first = terminal_auth_call(&mut owner, Op::AuthPrepare, &prepare)
+    let first = terminal_auth_call(&mut owner, Op::PREPARE, &prepare)
         .await
         .unwrap();
     terminal_probe_stage("owner:repeat_prepare");
-    let retained = terminal_auth_call(&mut owner, Op::AuthPrepare, &prepare)
+    let retained = terminal_auth_call(&mut owner, Op::PREPARE, &prepare)
         .await
         .unwrap();
     assert!(
@@ -2296,7 +2336,7 @@ async fn terminal_claim_probe() {
     let mut shared = prepare.clone();
     shared["session_id"] = json!(PROBE_CHILD);
     terminal_probe_stage("waiter:prepare");
-    let joined = terminal_auth_call(&mut waiter, Op::AuthPrepare, &shared)
+    let joined = terminal_auth_call(&mut waiter, Op::PREPARE, &shared)
         .await
         .unwrap();
     assert!(
@@ -2307,10 +2347,10 @@ async fn terminal_claim_probe() {
     selection["handle"] = first["handle"].clone();
     selection["interaction_id"] = json!("");
     terminal_probe_stage("owner:interaction");
-    let interaction = terminal_auth_call(&mut owner, Op::AuthStatus, &selection)
+    let interaction = terminal_auth_call(&mut owner, Op::INTERACTION, &selection)
         .await
         .unwrap();
-    selection["interaction_id"] = interaction[1]["request_id"].clone();
+    selection["interaction_id"] = interaction["interaction"]["request_id"].clone();
     assert!(
         selection["interaction_id"]
             .as_str()
@@ -2320,12 +2360,12 @@ async fn terminal_claim_probe() {
     let mut stale = selection.clone();
     stale["interaction_id"] = json!("stale-offline-interaction");
     assert!(
-        terminal_auth_call(&mut owner, Op::AuthHandoff, &stale)
+        terminal_auth_call(&mut owner, Op::HANDOFF, &stale)
             .await
             .is_err()
     );
     terminal_probe_stage("owner:claim");
-    let plan = terminal_auth_call(&mut owner, Op::AuthHandoff, &selection)
+    let plan = terminal_auth_call(&mut owner, Op::HANDOFF, &selection)
         .await
         .unwrap();
     terminal_probe_stage("owner:validate_plan");
@@ -2349,21 +2389,21 @@ async fn terminal_claim_probe() {
         plan["namespace"]["credential_namespace"]
     );
     assert!(
-        terminal_auth_call(&mut owner, Op::AuthContinue, &selection)
+        terminal_auth_call(&mut owner, Op::CONTINUE, &selection)
             .await
             .is_err(),
         "readiness continuation must wait for exact claimed-child reap"
     );
     terminal_probe_stage("owner:continue_before_reap_reject");
     assert!(
-        terminal_auth_call(&mut owner, Op::AuthContinue, &selection)
+        terminal_auth_call(&mut owner, Op::CONTINUE, &selection)
             .await
             .is_err(),
         "continuation must not bypass exact child reap"
     );
     terminal_probe_stage("owner:repeat_claim_reject");
     assert!(
-        terminal_auth_call(&mut owner, Op::AuthHandoff, &selection)
+        terminal_auth_call(&mut owner, Op::HANDOFF, &selection)
             .await
             .is_err()
     );
@@ -2371,13 +2411,13 @@ async fn terminal_claim_probe() {
     let mut other_selection = selection.clone();
     other_selection["session_id"] = json!(PROBE_CHILD);
     assert!(
-        terminal_auth_call(&mut waiter, Op::AuthHandoff, &other_selection)
+        terminal_auth_call(&mut waiter, Op::HANDOFF, &other_selection)
             .await
             .is_err()
     );
     terminal_probe_stage("waiter:prepare_after_claim_reject");
     assert!(
-        terminal_auth_call(&mut waiter, Op::AuthPrepare, &shared)
+        terminal_auth_call(&mut waiter, Op::PREPARE, &shared)
             .await
             .is_err()
     );
@@ -2393,13 +2433,13 @@ async fn terminal_claim_probe() {
         .unwrap();
     terminal_probe_stage("replacement:claim_reject");
     assert!(
-        terminal_auth_call(&mut replacement, Op::AuthHandoff, &selection)
+        terminal_auth_call(&mut replacement, Op::HANDOFF, &selection)
             .await
             .is_err()
     );
     terminal_probe_stage("replacement:prepare_reject");
     assert!(
-        terminal_auth_call(&mut replacement, Op::AuthPrepare, &shared)
+        terminal_auth_call(&mut replacement, Op::PREPARE, &shared)
             .await
             .is_err()
     );
@@ -2456,20 +2496,20 @@ async fn terminal_completion_case(
     exit_success: bool,
     ready: bool,
 ) {
-    use bcode_ipc::harness::ManagedSessionOperation as Op;
+    use terminal_op as Op;
     let prepare = json!({"session_id":PROBE_SESSION,"instance_id":"offline-claude",
         "interface_id":"harness-terminal-auth/v1"});
-    let first = terminal_auth_call(owner, Op::AuthPrepare, &prepare)
+    let first = terminal_auth_call(owner, Op::PREPARE, &prepare)
         .await
         .unwrap();
     let mut selection = prepare;
     selection["handle"] = first["handle"].clone();
     selection["interaction_id"] = json!("");
-    let interaction = terminal_auth_call(owner, Op::AuthStatus, &selection)
+    let interaction = terminal_auth_call(owner, Op::INTERACTION, &selection)
         .await
         .unwrap();
-    selection["interaction_id"] = interaction[1]["request_id"].clone();
-    let plan = terminal_auth_call(owner, Op::AuthHandoff, &selection)
+    selection["interaction_id"] = interaction["interaction"]["request_id"].clone();
+    let plan = terminal_auth_call(owner, Op::HANDOFF, &selection)
         .await
         .unwrap();
     let pinned = selection.clone();
@@ -2496,15 +2536,15 @@ async fn finish_terminal_fixture_claim(
     native: &Path,
     ready: bool,
 ) {
-    use bcode_ipc::harness::ManagedSessionOperation as Op;
+    use terminal_op as Op;
     terminal_probe_stage("completion:report_reap");
-    let reaped = terminal_auth_call(owner, Op::AuthReaped, selection)
+    let reaped = terminal_auth_call(owner, Op::REAPED, selection)
         .await
         .unwrap();
-    assert_eq!(reaped, json!({"reaped":true}));
-    assert!(reaped.get("acknowledged").is_none());
+    // Reaping is acknowledged with no payload: it is never readiness or acknowledgement.
+    assert_eq!(reaped, Value::Null);
     terminal_probe_stage("completion:readiness_continue");
-    let inspected = terminal_auth_call(owner, Op::AuthContinue, selection)
+    let inspected = terminal_auth_call(owner, Op::CONTINUE, selection)
         .await
         .unwrap();
     assert_eq!(
@@ -2517,30 +2557,30 @@ async fn finish_terminal_fixture_claim(
     );
     if !ready {
         assert!(
-            terminal_auth_call(owner, Op::AuthAcknowledge, selection)
+            terminal_auth_call(owner, Op::ACKNOWLEDGE, selection)
                 .await
                 .is_err()
         );
         // Explicitly reinspect changed fixture readiness; never relaunch the claimed child.
         std::fs::remove_file(native.join("auth-login-required")).unwrap();
-        let settled = terminal_auth_call(owner, Op::AuthContinue, selection)
+        let settled = terminal_auth_call(owner, Op::CONTINUE, selection)
             .await
             .unwrap();
         assert_eq!(settled["readiness"]["state"], "ready");
         assert_eq!(settled["phase"], "settled");
     }
     terminal_probe_stage("completion:acknowledge");
-    let acknowledged = terminal_auth_call(owner, Op::AuthAcknowledge, selection)
+    let acknowledged = terminal_auth_call(owner, Op::ACKNOWLEDGE, selection)
         .await
         .unwrap();
-    assert_eq!(acknowledged, json!({"acknowledged":true}));
+    assert_eq!(acknowledged, Value::Null);
     assert!(
-        terminal_auth_call(owner, Op::AuthReaped, selection)
+        terminal_auth_call(owner, Op::REAPED, selection)
             .await
             .is_err()
     );
     assert!(
-        terminal_auth_call(owner, Op::AuthContinue, selection)
+        terminal_auth_call(owner, Op::CONTINUE, selection)
             .await
             .is_err()
     );
@@ -2552,20 +2592,20 @@ async fn assert_terminal_claim_denials(
     foreign: &mut bcode_client::ClientConnection,
     selection: &Value,
 ) {
-    use bcode_ipc::harness::ManagedSessionOperation as Op;
+    use terminal_op as Op;
     assert!(
-        terminal_auth_call(owner, Op::AuthContinue, selection)
+        terminal_auth_call(owner, Op::CONTINUE, selection)
             .await
             .is_err()
     );
     assert!(
-        terminal_auth_call(foreign, Op::AuthReaped, selection)
+        terminal_auth_call(foreign, Op::REAPED, selection)
             .await
             .is_err()
     );
     let mut stale = selection.clone();
     stale["handle"]["daemon_epoch"] = json!("stale-offline-epoch");
-    for operation in [Op::AuthReaped, Op::AuthContinue, Op::AuthAcknowledge] {
+    for operation in [Op::REAPED, Op::CONTINUE, Op::ACKNOWLEDGE] {
         assert!(terminal_auth_call(owner, operation, &stale).await.is_err());
     }
 }

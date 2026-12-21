@@ -1,0 +1,425 @@
+/// Host-served managed-session application interface: how clients and the
+/// harness plugin's tool bridge drive a managed external session. It is
+/// distinct from `harness/v1`, which the host calls on a native plugin.
+/// Identity and correlation never convey authority: the host admits every
+/// caller against canonical ownership, generation and the retained target, and
+/// rejects a call whose harness request names another operation than the one
+/// it was sent to. Bounds and cross-field invariants are checked after decode
+/// by the generated types' `validate` methods in
+/// `bcode_plugin_sdk::managed_session`. Authentication operations carry
+/// sensitive material only in zeroizing, redacted fields and cross only the
+/// dedicated sensitive transport.
+plugin bcode.managed_session version 1;
+
+import harness = bcode.harness;
+import auth = bcode.provider_auth_managed;
+import model = bcode.model_provider;
+
+capability MANAGED_SESSION = bcode.managed_session;
+
+/// Every operation is a command: each is admitted against canonical ownership
+/// before any read or effect, and failures are the call's service error.
+@capability(MANAGED_SESSION)
+@interface-version(1)
+interface managed-session {
+    /// One shared harness operation plus non-authoritative association hints.
+    @strict
+    record managed-session-call {
+        /// Exact Bcode target for instance inspection, which has no native binding
+        /// yet. Other operations carry their session identity in the harness request.
+        session_id: uuid?,
+        /// Authoritative typed harness operation and retained mutation identity.
+        harness: harness.harness-request,
+        /// Immutable ordinary child association, admitted only at creation.
+        parent_session_id: string?,
+        /// Requested attention routing; never response or approval authority.
+        assistance_destination_session_id: string?,
+    }
+
+    /// Attachment-owned native ingestion intent. Cursor and retention are host-selected.
+    @strict
+    record managed-session-poll-request {
+        /// Canonical Bcode session, never a native process identity.
+        session_id: uuid,
+        /// Explicit retained configured instance.
+        instance_id: string,
+        /// Expected canonical ownership generation.
+        generation: u64,
+        /// Bounded native page size.
+        limit: u16,
+    }
+
+    /// Explicit existing-session recovery intent. The host selects the new owner
+    /// and generation; prior input is never replayed.
+    @strict
+    record managed-session-recovery-request {
+        session_id: uuid,
+        instance_id: string,
+        expected_generation: u64,
+        recovery_id: string,
+    }
+
+    /// One bounded page of indexed offline history.
+    @strict
+    record managed-session-history-request {
+        session_id: uuid,
+        /// Opaque canonical cursor from a previous page.
+        after: string?,
+        limit: u16,
+    }
+
+    /// Read the canonical routing target of one session.
+    @strict
+    record managed-session-binding-request {
+        session_id: uuid,
+    }
+
+    /// Canonical offline target, including a prepared session with no native
+    /// session id. Reading it grants no live transport, resume or mutation authority.
+    @strict
+    record managed-session-target-snapshot {
+        session_id: uuid,
+        instance: harness.harness-instance,
+        target: harness.harness-session-target,
+    }
+
+    /// Input held for a session until its native agent can take it.
+    @strict
+    record queued-native-input {
+        /// Submission identity the delivery will claim.
+        submission_id: string,
+        /// Attempt identity the delivery will claim.
+        attempt_id: string,
+        /// The message.
+        text: string,
+        /// When it was queued.
+        queued_at_ms: u64,
+    }
+
+    /// List the input held for a session.
+    @strict
+    record managed-queued-input-request {
+        session_id: uuid,
+    }
+
+    /// Withdraw one held input before it is sent.
+    @strict
+    record managed-withdraw-queued-input-request {
+        session_id: uuid,
+        submission_id: string,
+    }
+
+    /// Held input, oldest first, and whether a requested withdrawal took effect.
+    @strict
+    record managed-queued-input {
+        /// Input still held after the request.
+        queued: list<queued-native-input>,
+        /// The requested input was withdrawn; false when it was already being sent
+        /// or was gone, and always false for a listing.
+        withdrawn: bool,
+    }
+
+    /// Bounded installation discovery across enabled harness plugins. No native
+    /// launch inputs or implicit provider credentials are accepted.
+    @strict
+    record managed-candidates-request {
+        request_id: string,
+    }
+
+    /// Correlated per-plugin candidate results, including incomplete evidence.
+    @strict
+    record managed-candidates-response {
+        request_id: string,
+        plugins: list<harness.harness-candidates-response>,
+        /// False if enabled service fanout exceeded the bounded inspection budget.
+        complete: bool,
+    }
+
+    /// Reviewed native registration commit. The host re-prepares the exact
+    /// candidate before saving.
+    @strict
+    record managed-registration-commit-request {
+        prepare: harness.harness-prepare-candidate-request,
+        expected_revision: string,
+        expected_registration: harness.registration,
+    }
+
+    /// Execution backend identity. A harness identity is never a model-provider plugin.
+    @strict
+    @tag("kind")
+    variant execution-route {
+        /// Existing Bcode model-provider service.
+        model_provider { provider_plugin_id: string },
+        /// Configured external harness instance, not a provider service.
+        managed_harness { instance_id: string, plugin_id: string },
+    }
+
+    /// Billing route reported by the adapter; independent of credential custody.
+    enum execution-billing-route { unknown, provider_api, native_subscription, api }
+
+    /// Origin of model membership, distinct from native execution evidence.
+    enum execution-model-provenance { provider_catalog, harness_discovery, configuration }
+
+    /// Model-access evidence independent of route/auth readiness.
+    enum execution-model-access { unknown, confirmed, unavailable }
+
+    /// Adapter-reported readiness of one exact route/account/model combination.
+    @strict
+    @tag("state")
+    variant execution-model-readiness {
+        ready,
+        /// Route and authentication are ready; model access is separate evidence.
+        route_ready { model_access: execution-model-access },
+        unavailable,
+        unknown,
+    }
+
+    /// The shared resolver's attempt eligibility, never permission or a receipt.
+    enum execution-attempt-eligibility { eligible_to_attempt, model_access_confirmed }
+
+    /// Normalized model membership and routing evidence from a trusted adapter.
+    @strict
+    record execution-model {
+        model: model.model-info,
+        route: execution-route,
+        /// Nonsecret account reference, never a token or native auth payload.
+        account_reference: string?,
+        billing_route: execution-billing-route,
+        /// Requested backend selector, not confirmed identity.
+        native_model_id: string,
+        /// Identity confirmed by native evidence, never inferred from the selector.
+        confirmed_model_id: string?,
+        provenance: execution-model-provenance,
+        readiness: execution-model-readiness,
+    }
+
+    /// Exact selection over one execution catalog; no default or fallback is implied.
+    @strict
+    record execution-model-selection {
+        model_id: string,
+        route: execution-route?,
+        account_reference: string?,
+    }
+
+    /// Selected route retaining the request separately from native evidence.
+    @strict
+    record resolved-execution-model {
+        requested: execution-model-selection,
+        target: execution-model,
+        eligibility: execution-attempt-eligibility,
+    }
+
+    /// Bounded discovery inputs. Instances are references revalidated by their
+    /// owning plugin; omitting the provider excludes provider discovery.
+    @strict
+    record managed-execution-catalog-request {
+        request_id: string,
+        instances: list<harness.harness-instance>,
+        provider_plugin_id: string?,
+    }
+
+    /// Secret-safe discovery issue; a failed instance is not an empty catalog.
+    @strict
+    record managed-execution-catalog-issue {
+        instance_id: string?,
+        code: string,
+    }
+
+    /// One bounded execution inventory. Advertisement is not entitlement.
+    @strict
+    record managed-execution-catalog {
+        request_id: string,
+        models: list<execution-model>,
+        issues: list<managed-execution-catalog-issue>,
+    }
+
+    /// Immutable selected creation intent; never a native default fallback.
+    @strict
+    record managed-selected-start-request {
+        selection: execution-model-selection,
+        instance: harness.harness-instance,
+        open: harness.harness-open-request,
+        parent_session_id: uuid?,
+    }
+
+    /// Canonical selected creation and the exact native acknowledgment.
+    @strict
+    record managed-selected-start-response {
+        selection: resolved-execution-model,
+        response: harness.harness-models-response,
+    }
+
+    /// Readiness inspection or a fresh begin for one session's instance.
+    @strict
+    record managed-auth-request {
+        session_id: uuid,
+        instance_id: string,
+    }
+
+    /// One operation on a live auth flow. The handle is correlation, never authority.
+    @strict
+    record managed-auth-flow-request {
+        session_id: uuid,
+        instance_id: string,
+        handle: auth.managed-auth-handle,
+    }
+
+    /// Continue a live auth flow, optionally with hidden sensitive input.
+    @strict
+    record managed-auth-continue-request {
+        session_id: uuid,
+        instance_id: string,
+        handle: auth.managed-auth-handle,
+        /// Hidden callback, code or secret; zeroized on drop.
+        @secret input: auth.auth-sensitive-input?,
+    }
+
+    /// The pending sensitive interaction of a live flow at a flow revision.
+    @strict
+    record managed-auth-interaction {
+        /// Flow revision the interaction belongs to; clients reject older ones.
+        revision: u64,
+        /// Sensitive interaction for the dedicated auth surface; zeroized on drop.
+        @secret interaction: auth.sensitive-auth-interaction,
+    }
+
+    /// Outcome of cancelling a caller's waiter. Acknowledgment is not settlement.
+    @strict
+    @tag("outcome")
+    variant managed-auth-cancellation {
+        /// The flow was cancelled; this is its resulting state.
+        cancelled { snapshot: auth.managed-flow-snapshot },
+        /// The caller's waiter detached without a native cancellation.
+        detached,
+    }
+
+    /// Reserve a scoped client-terminal flow without launching native login.
+    @strict
+    record managed-terminal-prepare-request {
+        session_id: uuid,
+        instance_id: string,
+        /// Login extension interface of the owning enabled plugin; never generic
+        /// service authority.
+        interface_id: string,
+    }
+
+    /// One step of a client-terminal login flow.
+    @strict
+    record managed-terminal-request {
+        session_id: uuid,
+        instance_id: string,
+        handle: auth.managed-auth-handle,
+        /// Native handoff interaction; empty only for `terminal-interaction`.
+        interaction_id: string,
+        interface_id: string,
+    }
+
+    /// Request the retained routing target of one delegated child.
+    @strict
+    record managed-delegation-binding-request {
+        /// Canonical Bcode child session identity.
+        session_id: string,
+    }
+
+    /// Exact canonical routing evidence for one managed child session.
+    @strict
+    record managed-delegation-binding {
+        session_id: string,
+        /// Retained configured instance; never re-resolved from configuration.
+        instance: harness.harness-instance,
+        /// Retained prepared or confirmed target, with the ownership generation.
+        target: harness.harness-session-target,
+    }
+
+    /// Binding read result: no binding when no managed child with that identity exists.
+    @strict
+    record managed-delegation-binding-response {
+        binding: managed-delegation-binding?,
+    }
+
+    /// One bounded page of a delegated child's canonical observation history. The
+    /// host may first commit one bounded native page; that drain never replays.
+    @strict
+    record managed-delegation-history-request {
+        session_id: string,
+        after: string?,
+        limit: u16,
+    }
+
+    /// Open a managed session (`open`).
+    command start(call: managed-session-call) -> harness.harness-service-response;
+    /// Inspect, observe or reconcile without mutation.
+    command inspect(call: managed-session-call) -> harness.harness-service-response;
+    /// Submit or steer input (`submit`).
+    command followup(call: managed-session-call) -> harness.harness-service-response;
+    /// Answer a native interaction (`respond`).
+    command respond(call: managed-session-call) -> harness.harness-service-response;
+    /// Interrupt the running native turn.
+    command interrupt(call: managed-session-call) -> harness.harness-service-response;
+    /// Observe one native page.
+    command observe(call: managed-session-call) -> harness.harness-service-response;
+    /// Close the native session.
+    command close(call: managed-session-call) -> harness.harness-service-response;
+    /// Reconcile an uncertain mutation without replaying it.
+    command reconcile(call: managed-session-call) -> harness.harness-service-response;
+    /// Change a native setting mid-session; interactive clients only.
+    command configure(call: managed-session-call) -> harness.harness-service-response;
+    /// Commit one canonical native page for an attachment.
+    command poll(request: managed-session-poll-request) -> unit;
+    /// Drain once, then keep committing native pages while the attached client stays admitted.
+    command watch(request: managed-session-poll-request) -> unit;
+    /// Resume an existing session after its previous daemon owner was lost.
+    command recover(request: managed-session-recovery-request) -> harness.harness-service-response;
+    /// Read one page of canonical history, independent of native availability.
+    command history(request: managed-session-history-request) -> harness.harness-observation-page;
+    /// Read a session's canonical routing target; none when the session is not managed.
+    command binding(request: managed-session-binding-request) -> managed-session-target-snapshot?;
+    /// List held native input.
+    command queued-input(request: managed-queued-input-request) -> managed-queued-input;
+    /// Withdraw one held input.
+    command withdraw-queued-input(request: managed-withdraw-queued-input-request) -> managed-queued-input;
+    /// Opt-in execution inventory; selects no ambient provider.
+    command execution-catalog(request: managed-execution-catalog-request) -> managed-execution-catalog;
+    /// Exact model-selected creation, never a legacy open fallback.
+    command start-selected(request: managed-selected-start-request) -> managed-selected-start-response;
+    /// Bounded enabled-plugin installation discovery before instance configuration.
+    command discover-candidates(request: managed-candidates-request) -> managed-candidates-response;
+    /// Revalidate one selected installation without committing configuration.
+    command prepare-candidate(request: harness.harness-prepare-candidate-request) -> harness.harness-prepare-candidate-response;
+    /// Revalidate and commit a reviewed native registration to user state.
+    command commit-registration(request: managed-registration-commit-request) -> harness.registration-snapshot;
+    /// Read the bounded local registration snapshot.
+    command registration-snapshot() -> harness.registration-snapshot;
+    /// Resolve declarations and local registrations without execution.
+    command registration-resolution() -> harness.registration-resolution;
+    /// Inspect auth readiness without beginning, refreshing or resuming login.
+    command auth-status(request: managed-auth-request) -> auth.managed-auth-status;
+    /// Begin one supported auth flow under native custody.
+    command auth-begin(request: managed-auth-request) -> auth.managed-flow-snapshot;
+    /// Read secret-free live flow state.
+    command auth-flow-status(request: managed-auth-flow-request) -> auth.managed-flow-snapshot;
+    /// Read the flow's pending sensitive interaction, if any.
+    command auth-interaction(request: managed-auth-flow-request) -> managed-auth-interaction?;
+    /// Continue the flow, delivering optional sensitive input once.
+    command auth-continue(request: managed-auth-continue-request) -> auth.managed-flow-snapshot;
+    /// Cancel this caller's waiter.
+    command auth-cancel(request: managed-auth-flow-request) -> managed-auth-cancellation;
+    /// Acknowledge a settled flow; readiness is reinspected separately.
+    command auth-acknowledge(request: managed-auth-flow-request) -> unit;
+    /// Reserve a client-terminal login flow.
+    command terminal-prepare(request: managed-terminal-prepare-request) -> auth.managed-flow-snapshot;
+    /// Claim the plugin-owned login plan the client terminal runs.
+    command terminal-handoff(request: managed-terminal-request) -> harness.harness-login-plan;
+    /// Read the terminal flow's pending native handoff interaction.
+    command terminal-interaction(request: managed-terminal-request) -> managed-auth-interaction?;
+    /// Continue the terminal flow after the native child exited.
+    command terminal-continue(request: managed-terminal-request) -> auth.managed-flow-snapshot;
+    /// Report that the exact client child exited and was reaped; never readiness.
+    command terminal-reaped(request: managed-terminal-request) -> unit;
+    /// Acknowledge a settled terminal flow.
+    command terminal-acknowledge(request: managed-terminal-request) -> unit;
+    /// Invocation-scoped read of a delegated child's retained routing target.
+    command delegated-binding(request: managed-delegation-binding-request) -> managed-delegation-binding-response;
+    /// Invocation-scoped read of one page of a delegated child's canonical history.
+    command delegated-history(request: managed-delegation-history-request) -> harness.harness-observation-page;
+}

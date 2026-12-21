@@ -119,7 +119,7 @@ async fn configure_harness_session(
         )
         .await;
     let call = ManagedSessionCall {
-        session_id: Some(session.id),
+        session_id: Some(session.id.into()),
         parent_session_id: None,
         assistance_destination_session_id: None,
         harness: HarnessRequest {
@@ -388,7 +388,7 @@ impl crate::harness_dispatch::ManagedSessionBackend for LiveQueueStub {
     fn execute<'a>(
         &'a self,
         _caller: &'a crate::harness_dispatch::ManagedCaller,
-        _call: bcode_ipc::harness::ManagedSessionCall,
+        _call: bcode_plugin_sdk::managed_session::ManagedSessionCall,
     ) -> crate::harness_dispatch::ManagedSessionTask<'a, bcode_harness_models::HarnessServiceResponse>
     {
         Box::pin(async { Err(crate::harness::ManagedHarnessError::Unsupported) })

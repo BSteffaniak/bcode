@@ -211,24 +211,27 @@ async fn constrained_status_only_readiness_crosses_real_ipc_without_login_or_sub
         },
     ));
     let mut connection = client.connect("status-only-preflight").await.unwrap();
-    let input = bcode_ipc::harness::ManagedSessionAuthRequest {
-        session_id,
+    let input = bcode_plugin_sdk::managed_session::ManagedAuthRequest {
+        session_id: session_id.into(),
         instance_id: "primary".into(),
-        handle: None,
-        input: None,
-        sensitive_interaction: false,
     };
     let status_before = STATUS_CALLS.load(Ordering::SeqCst);
     let response = connection
-        .managed_session_auth(bcode_ipc::ManagedSessionRequest {
-            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-            operation: bcode_ipc::harness::ManagedSessionOperation::AuthStatus,
-            request_json: serde_json::to_string(&input).unwrap(),
-        })
+        .managed_session_auth(
+            bcode_ipc::ManagedSessionRequest::new::<
+                bcode_plugin_sdk::managed_session::contract::client::AuthStatusEndpoint,
+            >(
+                &bcode_plugin_sdk::managed_session::contract::client::AuthStatusRequest {
+                    request: input.clone(),
+                },
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
-    let status: bcode_provider_auth_models::managed::ManagedAuthStatus =
-        serde_json::from_str(&response.response_json).unwrap();
+    let status = response
+        .decode::<bcode_plugin_sdk::managed_session::contract::client::AuthStatusEndpoint>()
+        .unwrap();
     assert_eq!(
         status.readiness,
         bcode_provider_auth_models::managed::AuthReadiness::Ready
@@ -237,11 +240,16 @@ async fn constrained_status_only_readiness_crosses_real_ipc_without_login_or_sub
     assert_eq!(STATUS_CALLS.load(Ordering::SeqCst), status_before + 1);
     // A readable constrained capability does not manufacture method/inactivity proof.
     let denied = connection
-        .managed_session_auth(bcode_ipc::ManagedSessionRequest {
-            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-            operation: bcode_ipc::harness::ManagedSessionOperation::AuthBegin,
-            request_json: serde_json::to_string(&input).unwrap(),
-        })
+        .managed_session_auth(
+            bcode_ipc::ManagedSessionRequest::new::<
+                bcode_plugin_sdk::managed_session::contract::client::AuthBeginEndpoint,
+            >(
+                &bcode_plugin_sdk::managed_session::contract::client::AuthBeginRequest {
+                    request: input,
+                },
+            )
+            .unwrap(),
+        )
         .await;
     assert!(matches!(
         denied,

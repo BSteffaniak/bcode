@@ -122,22 +122,22 @@ fn shared_native_auth_waiters_do_not_duplicate_login_or_cancel_other_session() {
 
 #[test]
 fn managed_ipc_history_rejects_unbounded_and_forged_authority_without_echoing() {
-    use bcode_ipc::harness::{ManagedSessionOperation, ManagedSessionRequest};
-    let request = ManagedSessionRequest {
-        schema_version: 1,
-        operation: ManagedSessionOperation::History,
-        request_json: serde_json::json!({"session_id":"11111111-1111-4111-8111-111111111111",
-            "after":null,"limit":2,"ownership_fence":SECRET})
-        .to_string(),
-    };
-    assert!(request.decode_history().is_err());
+    use bcode_plugin_sdk::managed_session::{ManagedSessionHistoryRequest, contract::client};
+    let forged = serde_json::json!({"session_id":"11111111-1111-4111-8111-111111111111",
+        "after":null,"limit":2,"ownership_fence":SECRET});
+    let error = serde_json::from_value::<ManagedSessionHistoryRequest>(forged).unwrap_err();
+    assert!(!error.to_string().contains(SECRET));
+    let unbounded: ManagedSessionHistoryRequest = serde_json::from_value(serde_json::json!({
+        "session_id":"11111111-1111-4111-8111-111111111111", "after":null, "limit":129}))
+    .unwrap();
+    assert!(unbounded.validate().is_err());
+    let mut cursor = unbounded;
+    cursor.limit = 2;
+    cursor.after = Some(SECRET.into());
+    let request =
+        bcode_ipc::ManagedSessionRequest::new::<client::HistoryEndpoint>(&client::HistoryRequest {
+            request: cursor,
+        })
+        .unwrap();
     assert!(!format!("{request:?}").contains(SECRET));
-    let bounded = ManagedSessionRequest {
-        schema_version: 1,
-        operation: ManagedSessionOperation::History,
-        request_json: serde_json::json!({"session_id":"11111111-1111-4111-8111-111111111111",
-            "after":null,"limit":129})
-        .to_string(),
-    };
-    assert!(bounded.decode_history().is_err());
 }

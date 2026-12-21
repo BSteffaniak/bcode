@@ -76,15 +76,6 @@ pub enum CliError {
     StartupReportUnavailable,
     #[error("client error: {0}")]
     Client(#[from] ClientError),
-    /// Authentication operation context without raw native or server diagnostics.
-    #[error(
-        "managed authentication {operation:?} failed; inspect typed diagnostics without replay"
-    )]
-    ManagedAuth {
-        operation: bcode_ipc::harness::ManagedSessionOperation,
-        #[source]
-        source: ClientError,
-    },
     /// Child creation may have committed; retain this identity and retry the same request.
     #[error(
         "child creation failed (child_id={child_id}, parent_id={parent_id}); retry the identical request with --parent {parent_id} --child-id {child_id}: {source}"
@@ -259,8 +250,7 @@ impl CliError {
             Self::SessionSearchBackfillIncomplete => 1,
             Self::StartupReportUnavailable | Self::CategoryRankingInput(_) => 1,
             Self::Signal(_) => 1,
-            Self::ManagedAuth { .. }
-            | Self::DaemonLifecycle(_)
+            Self::DaemonLifecycle(_)
             | Self::DaemonStart(_)
             | Self::Config(_)
             | Self::Server(_)
@@ -19124,7 +19114,9 @@ async fn run_selected_tui(
 }
 
 /// The managed binding of an existing session; any failure means "open it ordinarily".
-async fn managed_binding(session_id: SessionId) -> Option<bcode_ipc::ManagedSessionTargetSnapshot> {
+async fn managed_binding(
+    session_id: SessionId,
+) -> Option<bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot> {
     if ensure_server_running().await.is_err() {
         return None;
     }

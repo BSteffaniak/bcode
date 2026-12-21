@@ -181,7 +181,7 @@ fn configured_fixture(with_open: bool) -> std::pin::Pin<Box<dyn Future<Output = 
             )
             .await;
         let call = ManagedSessionCall {
-            session_id: Some(session.id),
+            session_id: Some(session.id.into()),
             parent_session_id: None,
             assistance_destination_session_id: None,
             harness: HarnessRequest {
@@ -325,7 +325,7 @@ async fn unregistered_client_and_invocation_parentage_cannot_issue_grants() {
     for caller in [
         ManagedCaller::Client(ClientId::new()),
         ManagedCaller::Invocation {
-            session_id: call.session_id.unwrap(),
+            session_id: call.session_id.unwrap().into(),
             plugin_id: call.harness.instance.plugin_id.clone(),
             invocation_id: "native-says-so".into(),
         },
@@ -427,7 +427,7 @@ async fn session_agent_change_revokes_queue_and_postapproval_authority_before_cl
     let session = call.session_id.unwrap();
     state
         .sessions
-        .set_current_agent(session, "build".into())
+        .set_current_agent(session.into(), "build".into())
         .await
         .unwrap();
     let (grant, (retained, endpoint, serving)) = {
@@ -438,7 +438,7 @@ async fn session_agent_change_revokes_queue_and_postapproval_authority_before_cl
     };
     state
         .sessions
-        .set_current_agent(session, "plan".into())
+        .set_current_agent(session.into(), "plan".into())
         .await
         .unwrap();
     let outcome = Mutex::new(None);
@@ -497,7 +497,7 @@ async fn explicit_execution_profile_is_not_replaced_by_session_agent_changes() {
     let session = call.session_id.unwrap();
     state
         .sessions
-        .set_current_agent(session, "build".into())
+        .set_current_agent(session.into(), "build".into())
         .await
         .unwrap();
     let (_endpoint, bridge) = ManagedToolBridge::issue(
@@ -517,13 +517,13 @@ async fn explicit_execution_profile_is_not_replaced_by_session_agent_changes() {
     assert!(bridge.grant.check(&state).await.is_ok());
     state
         .sessions
-        .set_current_agent(session, "plan".into())
+        .set_current_agent(session.into(), "plan".into())
         .await
         .unwrap();
     assert!(bridge.grant.check(&state).await.is_ok());
     state
         .sessions
-        .set_current_agent(session, "build".into())
+        .set_current_agent(session.into(), "build".into())
         .await
         .unwrap();
     assert!(bridge.grant.check(&state).await.is_ok());
@@ -1054,7 +1054,7 @@ async fn covered_fixture_with_agents() -> Fixture {
         )
         .await;
     let call = ManagedSessionCall {
-        session_id: Some(session.id),
+        session_id: Some(session.id.into()),
         parent_session_id: None,
         assistance_destination_session_id: None,
         harness: HarnessRequest {
@@ -1093,6 +1093,15 @@ async fn catalog_tool_names(bridge: &mut ManagedToolBridge) -> BTreeSet<String> 
 
 fn clone_call(call: &ManagedSessionCall) -> ManagedSessionCall {
     serde_json::from_value(serde_json::to_value(call).unwrap()).unwrap()
+}
+
+/// Replace `session`'s configuration overlay.
+async fn set_session_config(
+    state: &ServerState,
+    session: SessionId,
+    cfg: bcode_config::BcodeConfig,
+) {
+    state.session_configs.lock().await.insert(session, cfg);
 }
 
 #[tokio::test]
@@ -1134,7 +1143,7 @@ async fn exposure_modes_covered_tools_and_agent_profile_filter_catalog_prepare_a
     let mut cfg = bcode_config::BcodeConfig::default();
     cfg.harness.tools.include.insert("filesystem.read".into());
     cfg.harness.tools.exclude.insert("filesystem.write".into());
-    state.session_configs.lock().await.insert(session, cfg);
+    set_session_config(&state, session.into(), cfg).await;
     let names = catalog_tool_names(&mut bridge).await;
     assert!(names.contains("filesystem.read"));
     assert!(!names.contains("filesystem.write"));
@@ -1148,7 +1157,7 @@ async fn exposure_modes_covered_tools_and_agent_profile_filter_catalog_prepare_a
             ..Default::default()
         },
     );
-    state.session_configs.lock().await.insert(session, cfg);
+    set_session_config(&state, session.into(), cfg).await;
     let names = catalog_tool_names(&mut bridge).await;
     assert!(names.contains("filesystem.read") && names.contains("filesystem.write"));
 
@@ -1162,7 +1171,7 @@ async fn exposure_modes_covered_tools_and_agent_profile_filter_catalog_prepare_a
             ..Default::default()
         },
     );
-    state.session_configs.lock().await.insert(session, cfg);
+    set_session_config(&state, session.into(), cfg).await;
     assert_eq!(catalog_tool_names(&mut bridge).await, BTreeSet::new());
     assert_eq!(
         build_bridged_tool_advertisements(&state, &caller, &call).await,
@@ -1179,7 +1188,7 @@ async fn exposure_modes_covered_tools_and_agent_profile_filter_catalog_prepare_a
     // Plan agent profile excludes mutating tools even in mode = All.
     let mut cfg = bcode_config::BcodeConfig::default();
     cfg.harness.tools.mode = bcode_config::ManagedToolExposureMode::All;
-    state.session_configs.lock().await.insert(session, cfg);
+    set_session_config(&state, session.into(), cfg).await;
     let (_plan_endpoint, mut plan_bridge) = ManagedToolBridge::issue(
         Arc::clone(&state),
         caller,
@@ -1256,7 +1265,11 @@ async fn session_scoped_bypass_allows_client_tool_calls_and_narrows_immediately(
     let cfg: bcode_config::BcodeConfig =
         toml::from_str("[agent.build.permission.tools]\n\"filesystem.write\" = \"deny\"\n")
             .unwrap();
-    state.session_configs.lock().await.insert(session, cfg);
+    state
+        .session_configs
+        .lock()
+        .await
+        .insert(session.into(), cfg);
 
     // AlwaysAsk is rejected for every caller.
     assert!(

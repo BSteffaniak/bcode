@@ -12,10 +12,9 @@ mod setup_tests;
 pub use attachment::{ManagedSessionCommandHandle, ManagedSessionConnection};
 
 use crate::{BcodeClient, ClientError, ClientRuntimeContext, PluginServiceResponse};
-use bcode_ipc::harness::{
-    MANAGED_SESSION_INTERFACE_ID, ManagedSessionOperation, ManagedSessionRequest,
+use bcode_plugin_sdk::managed_session::{
+    self as managed, CallOperation, contract::client as endpoint,
 };
-use serde::Deserialize;
 use std::path::PathBuf;
 
 const MAX_CONFIGURATION_REQUEST: usize = 4096;
@@ -85,7 +84,7 @@ impl ManagedSessionClient {
     pub async fn session_binding(
         &self,
         session_id: bcode_session_models::SessionId,
-    ) -> Result<Option<bcode_ipc::ManagedSessionTargetSnapshot>, ClientError> {
+    ) -> Result<Option<managed::ManagedSessionTargetSnapshot>, ClientError> {
         self.inner.managed_session_binding(session_id).await
     }
 
@@ -127,8 +126,12 @@ impl ManagedSessionClient {
         request
             .validate()
             .map_err(|_| ClientError::Protocol("invalid candidate preparation".into()))?;
-        let response: bcode_harness_models::HarnessPrepareCandidateResponse = self
-            .execution_request(ManagedSessionOperation::PrepareCandidate, &request)
+        let response = self
+            .execution_request::<endpoint::PrepareCandidateEndpoint>(
+                &endpoint::PrepareCandidateRequest {
+                    request: request.clone(),
+                },
+            )
             .await?;
         response
             .validate_for(&request, &request.candidate.plugin_id)
@@ -142,13 +145,17 @@ impl ManagedSessionClient {
     /// Rejects invalid correlation, excessive fanout and malformed plugin-owned candidates.
     pub async fn discover_candidates(
         &self,
-        request: bcode_ipc::harness::ManagedCandidatesRequest,
-    ) -> Result<bcode_ipc::harness::ManagedCandidatesResponse, ClientError> {
+        request: managed::ManagedCandidatesRequest,
+    ) -> Result<managed::ManagedCandidatesResponse, ClientError> {
         request
             .validate()
             .map_err(|message| ClientError::Protocol(message.into()))?;
-        let response: bcode_ipc::harness::ManagedCandidatesResponse = self
-            .execution_request(ManagedSessionOperation::DiscoverCandidates, &request)
+        let response = self
+            .execution_request::<endpoint::DiscoverCandidatesEndpoint>(
+                &endpoint::DiscoverCandidatesRequest {
+                    request: request.clone(),
+                },
+            )
             .await?;
         if response.request_id != request.request_id || response.plugins.len() > 16 {
             return Err(ClientError::Protocol(
@@ -178,11 +185,8 @@ impl ManagedSessionClient {
     pub async fn native_registration_snapshot(
         &self,
     ) -> Result<bcode_harness_models::RegistrationSnapshot, ClientError> {
-        self.execution_request(
-            ManagedSessionOperation::RegistrationSnapshot,
-            &serde_json::json!({}),
-        )
-        .await
+        self.execution_request::<endpoint::RegistrationSnapshotEndpoint>(&())
+            .await
     }
 
     /// Resolve declared and locally added registrations using the authenticated launch selection.
@@ -191,11 +195,8 @@ impl ManagedSessionClient {
     pub async fn native_registration_resolution(
         &self,
     ) -> Result<bcode_harness_models::RegistrationResolution, ClientError> {
-        self.execution_request(
-            ManagedSessionOperation::RegistrationResolution,
-            &serde_json::json!({}),
-        )
-        .await
+        self.execution_request::<endpoint::RegistrationResolutionEndpoint>(&())
+            .await
     }
 
     /// Revalidate and save one reviewed native installation without changing configuration.
@@ -203,10 +204,12 @@ impl ManagedSessionClient {
     /// Rejects changed candidates, stale revisions, policy conflicts and transport failures.
     pub async fn commit_native_registration(
         &self,
-        request: bcode_ipc::harness::ManagedRegistrationCommitRequest,
+        request: managed::ManagedRegistrationCommitRequest,
     ) -> Result<bcode_harness_models::RegistrationSnapshot, ClientError> {
-        self.execution_request(ManagedSessionOperation::CommitRegistration, &request)
-            .await
+        self.execution_request::<endpoint::CommitRegistrationEndpoint>(
+            &endpoint::CommitRegistrationRequest { request },
+        )
+        .await
     }
 
     /// List enabled provider identities for execution discovery without materializing model credentials.
@@ -229,13 +232,17 @@ impl ManagedSessionClient {
     /// Rejects invalid requests, mismatched responses, transport and application failures.
     pub async fn discover_execution_catalog(
         &self,
-        request: bcode_ipc::harness::ManagedExecutionCatalogRequest,
-    ) -> Result<bcode_ipc::harness::ManagedExecutionCatalog, ClientError> {
+        request: managed::ManagedExecutionCatalogRequest,
+    ) -> Result<managed::ManagedExecutionCatalog, ClientError> {
         request
             .validate()
             .map_err(|message| ClientError::Protocol(message.into()))?;
-        let response: bcode_ipc::harness::ManagedExecutionCatalog = self
-            .execution_request(ManagedSessionOperation::ExecutionCatalog, &request)
+        let response = self
+            .execution_request::<endpoint::ExecutionCatalogEndpoint>(
+                &endpoint::ExecutionCatalogRequest {
+                    request: request.clone(),
+                },
+            )
             .await?;
         if response.request_id != request.request_id
             || response.models.len() > 16 * bcode_harness_models::MAX_HARNESS_MODELS + 4096
@@ -255,13 +262,15 @@ impl ManagedSessionClient {
     /// invalid requests, unavailable readiness and uncorrelated responses.
     pub async fn start_selected_session(
         &self,
-        request: bcode_ipc::harness::ManagedSelectedStartRequest,
-    ) -> Result<bcode_ipc::harness::ManagedSelectedStartResponse, ClientError> {
+        request: managed::ManagedSelectedStartRequest,
+    ) -> Result<managed::ManagedSelectedStartResponse, ClientError> {
         request
             .validate()
             .map_err(|message| ClientError::Protocol(message.into()))?;
-        let response: bcode_ipc::harness::ManagedSelectedStartResponse = self
-            .execution_request(ManagedSessionOperation::StartSelected, &request)
+        let response = self
+            .execution_request::<endpoint::StartSelectedEndpoint>(&endpoint::StartSelectedRequest {
+                request: request.clone(),
+            })
             .await?;
         let native = bcode_harness_models::HarnessModelsRequest {
             schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
@@ -389,6 +398,37 @@ impl ManagedSessionClient {
             .await
     }
 
+    /// Perform one `managed-session/v1` authentication operation on a fresh dedicated,
+    /// authenticated connection, never the generic service route. The carriers keep their
+    /// redacted Debug and zeroize their frames; host-normalized failures are returned unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-authentication endpoints before connecting; returns connection, daemon
+    /// admission and undecodable response failures without retrying.
+    pub async fn authentication_call<E: bcode_plugin_sdk::TypedServiceEndpoint>(
+        &self,
+        request: &E::Request,
+    ) -> Result<E::Response, ClientError>
+    where
+        E::Request: serde::Serialize,
+        E::Response: serde::de::DeserializeOwned,
+    {
+        let request = bcode_ipc::ManagedSessionRequest::new::<E>(request)
+            .map_err(|_| ClientError::Protocol("invalid managed authentication request".into()))?;
+        if !request.is_auth() {
+            return Err(ClientError::Protocol(
+                "expected managed authentication operation".into(),
+            ));
+        }
+        let mut connection = self.inner.connect("bcode-managed-auth-request").await?;
+        connection
+            .managed_session_auth(request)
+            .await?
+            .decode::<E>()
+            .map_err(|_| ClientError::Protocol("invalid managed authentication response".into()))
+    }
+
     /// Call one `harness-configuration/v1` operation with its checked frames.
     async fn configuration_call<E: bmux_plugin_sdk::TypedServiceEndpoint>(
         &self,
@@ -408,24 +448,22 @@ impl ManagedSessionClient {
             .map_err(|_| ClientError::Protocol("invalid configuration response".into()))
     }
 
-    async fn execution_request<T: serde::Serialize + Sync, R: serde::de::DeserializeOwned>(
+    /// Call managed-session endpoint `E` with its checked frames through the validated route.
+    async fn execution_request<E: bcode_plugin_sdk::TypedServiceEndpoint>(
         &self,
-        operation: ManagedSessionOperation,
-        request: &T,
-    ) -> Result<R, ClientError> {
-        let envelope = ManagedSessionRequest {
-            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-            operation,
-            request_json: serde_json::to_string(request)
-                .map_err(|_| ClientError::Protocol("invalid execution request".into()))?,
-        };
-        let payload = serde_json::to_vec(&envelope)
-            .map_err(|_| ClientError::Protocol("invalid execution envelope".into()))?;
+        request: &E::Request,
+    ) -> Result<E::Response, ClientError>
+    where
+        E::Request: serde::Serialize,
+        E::Response: serde::de::DeserializeOwned,
+    {
+        let frame = managed::request_frame::<E>(request)
+            .map_err(|_| ClientError::Protocol("invalid execution request".into()))?;
         let response = self
             .call_plugin_service(
-                MANAGED_SESSION_INTERFACE_ID.into(),
-                operation.as_str().into(),
-                payload,
+                managed::INTERFACE_ID_STR.into(),
+                E::OPERATION.as_str().into(),
+                frame,
             )
             .await?;
         if response.error.is_some()
@@ -435,7 +473,7 @@ impl ManagedSessionClient {
                 "execution application request failed".into(),
             ));
         }
-        serde_json::from_slice(&response.payload)
+        managed::decode_response_frame::<E>(&response.payload)
             .map_err(|_| ClientError::Protocol("invalid execution application response".into()))
     }
 
@@ -501,11 +539,6 @@ fn configured_context(
         ..ClientRuntimeContext::default()
     })
 }
-
-/// The empty `request_json` of the registration snapshot and resolution operations.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EmptyRequest {}
 
 /// A native setup proposal must correlate a prepared native candidate and carry the native
 /// plugin's settings as a table.
@@ -580,31 +613,42 @@ fn validate_route(interface: &str, operation: &str, payload: &[u8]) -> Result<()
     if interface == bcode_harness_models::configuration_contract::INTERFACE_ID_STR {
         return validate_configuration_request(operation, payload);
     }
-    if interface != MANAGED_SESSION_INTERFACE_ID
+    if interface != managed::INTERFACE_ID_STR
         || payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES
     {
         return Err(invalid());
     }
-    let request: ManagedSessionRequest = serde_json::from_slice(payload).map_err(|_| invalid())?;
-    request.validate_envelope().map_err(|_| invalid())?;
-    if operation != request.operation.as_str() {
-        return Err(invalid());
+    validate_managed_request(operation, payload).map_err(|()| invalid())
+}
+
+/// Decode and validate one managed-session request frame before it leaves the client. Only the
+/// call, execution catalog, registration, history and recovery operations travel this route;
+/// authentication requires the dedicated sensitive connection.
+fn validate_managed_request(operation: &str, frame: &[u8]) -> Result<(), ()> {
+    use bcode_plugin_sdk::managed_session::{contract, decode_request_frame as decode};
+    if let Some(operation) = CallOperation::from_operation(operation) {
+        return operation.decode_frame(frame).map(drop).map_err(drop);
     }
-    if matches!(
-        request.operation,
-        ManagedSessionOperation::RegistrationSnapshot
-            | ManagedSessionOperation::RegistrationResolution
-    ) {
-        serde_json::from_str::<EmptyRequest>(&request.request_json).map_err(|_| invalid())?;
-    } else if request.operation == ManagedSessionOperation::CommitRegistration {
-        let query: bcode_ipc::harness::ManagedRegistrationCommitRequest =
-            serde_json::from_str(&request.request_json).map_err(|_| invalid())?;
-        query.prepare.validate().map_err(|_| invalid())?;
+    if operation == contract::OP_REGISTRATION_SNAPSHOT.as_str() {
+        return decode::<endpoint::RegistrationSnapshotEndpoint>(frame)
+            .map(drop)
+            .map_err(drop);
+    }
+    if operation == contract::OP_REGISTRATION_RESOLUTION.as_str() {
+        return decode::<endpoint::RegistrationResolutionEndpoint>(frame)
+            .map(drop)
+            .map_err(drop);
+    }
+    if operation == contract::OP_COMMIT_REGISTRATION.as_str() {
+        let query = decode::<endpoint::CommitRegistrationEndpoint>(frame)
+            .map_err(drop)?
+            .request;
+        query.prepare.validate().map_err(drop)?;
         query
             .expected_registration
             .instance
             .validate()
-            .map_err(|_| invalid())?;
+            .map_err(drop)?;
         if query.expected_revision.len() != 64
             || !query
                 .expected_revision
@@ -612,30 +656,47 @@ fn validate_route(interface: &str, operation: &str, payload: &[u8]) -> Result<()
                 .all(|byte| byte.is_ascii_hexdigit())
             || !query.expected_registration.adapter_settings.is_object()
         {
-            return Err(invalid());
+            return Err(());
         }
-    } else if request.operation == ManagedSessionOperation::PrepareCandidate {
-        request.decode_prepare_candidate().map_err(|_| invalid())?;
-    } else if request.operation == ManagedSessionOperation::DiscoverCandidates {
-        let query: bcode_ipc::harness::ManagedCandidatesRequest =
-            serde_json::from_str(&request.request_json).map_err(|_| invalid())?;
-        query.validate().map_err(|_| invalid())?;
-    } else if request.operation == ManagedSessionOperation::ExecutionCatalog {
-        request.decode_execution_catalog().map_err(|_| invalid())?;
-    } else if request.operation == ManagedSessionOperation::StartSelected {
-        request.decode_selected_start().map_err(|_| invalid())?;
-    } else if request.operation == ManagedSessionOperation::History {
-        request.decode_history().map_err(|_| invalid())?;
-    } else if request.operation == ManagedSessionOperation::Recover {
-        request.decode_recovery().map_err(|_| invalid())?;
-    } else if request.operation.is_auth() {
-        // Auth material is still admitted exclusively through the existing managed auth boundary.
-        let _: bcode_ipc::harness::ManagedSessionAuthRequest =
-            serde_json::from_str(&request.request_json).map_err(|_| invalid())?;
-    } else {
-        request.decode_call().map_err(|_| invalid())?;
+        return Ok(());
     }
-    Ok(())
+    if operation == contract::OP_PREPARE_CANDIDATE.as_str() {
+        let query = decode::<endpoint::PrepareCandidateEndpoint>(frame)
+            .map_err(drop)?
+            .request;
+        return query.validate().map_err(drop);
+    }
+    if operation == contract::OP_DISCOVER_CANDIDATES.as_str() {
+        let query = decode::<endpoint::DiscoverCandidatesEndpoint>(frame)
+            .map_err(drop)?
+            .request;
+        return query.validate().map_err(drop);
+    }
+    if operation == contract::OP_EXECUTION_CATALOG.as_str() {
+        let query = decode::<endpoint::ExecutionCatalogEndpoint>(frame)
+            .map_err(drop)?
+            .request;
+        return query.validate().map_err(drop);
+    }
+    if operation == contract::OP_START_SELECTED.as_str() {
+        let query = decode::<endpoint::StartSelectedEndpoint>(frame)
+            .map_err(drop)?
+            .request;
+        return query.validate().map_err(drop);
+    }
+    if operation == contract::OP_HISTORY.as_str() {
+        let query = decode::<endpoint::HistoryEndpoint>(frame)
+            .map_err(drop)?
+            .request;
+        return query.validate().map_err(drop);
+    }
+    if operation == contract::OP_RECOVER.as_str() {
+        let query = decode::<endpoint::RecoverEndpoint>(frame)
+            .map_err(drop)?
+            .request;
+        return query.validate().map_err(drop);
+    }
+    Err(())
 }
 
 #[cfg(test)]

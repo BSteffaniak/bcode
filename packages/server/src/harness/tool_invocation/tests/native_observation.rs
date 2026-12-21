@@ -9,17 +9,17 @@ pub(super) async fn observe_native_read(
     let session = call.session_id.unwrap();
     let snapshot = state
         .sessions
-        .session_external_harness_state(session)
+        .session_external_harness_state(session.into())
         .await
         .unwrap()
         .unwrap();
     let owner = snapshot.owner;
     let directory = state
         .sessions
-        .session_working_directory(session)
+        .session_working_directory(session.into())
         .await
         .unwrap();
-    let opening = opening_request(session, &call.harness.instance, &directory);
+    let opening = opening_request(session.into(), &call.harness.instance, &directory);
     complete(
         state,
         &owner,
@@ -107,17 +107,16 @@ async fn approve_and_observe(
     crate::harness_dispatch::dispatch(
         state,
         caller.clone(),
-        bcode_ipc::ManagedSessionRequest {
-            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-            operation: bcode_ipc::harness::ManagedSessionOperation::Respond,
-            request_json: serde_json::to_string(&ManagedSessionCall {
-                session_id: Some(session),
+        bcode_ipc::ManagedSessionRequest::call(
+            bcode_plugin_sdk::managed_session::CallOperation::Respond,
+            &ManagedSessionCall {
+                session_id: Some(session.into()),
                 harness: response,
                 parent_session_id: None,
                 assistance_destination_session_id: None,
-            })
-            .unwrap(),
-        },
+            },
+        )
+        .unwrap(),
     )
     .await
     .unwrap();

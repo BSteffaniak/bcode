@@ -161,8 +161,8 @@ HarnessRequestKind::control_mutation_id(&self) -> Option<&str>   // interrupt/cl
 * Capabilities: `HarnessCapabilities` gains `model_switch` and `permission_mode`
   (`HarnessCapability`, serde default `HarnessCapability::unsupported()`, skipped on
   serialization while equal to that default via `HarnessCapability::is_unsupported_default`).
-* IPC: `bcode_ipc::harness::ManagedSessionOperation::Configure` (`as_str() == "configure"`,
-  not an auth operation). `ManagedSessionRequest::decode_call` admits it only with
+* IPC: the `managed-session/v1` `configure` operation (`CallOperation::Configure`, not an
+  auth operation). `ManagedSessionCall::validate` admits it only with
   `HarnessRequestKind::Configure` and requires `harness.request_id == mutation_id`.
 * Persistence: `bcode_session_models::ExternalHarnessRequestKind::Configure(HarnessConfigureRequest)`;
   canonical mutation key `configure:{mutation_id}`; claims require the current target.
@@ -247,7 +247,7 @@ closed; the session store indexes it under the interaction locator so late respo
   `Opened` binding; `Failure` and other families are errors.
 * Lower level: `BcodeClient::managed_session_recover(ManagedSessionRecoveryRequest) ->
   Result<HarnessServiceResponse, ClientError>` (`packages/client/src/harness.rs`) wraps
-  `ManagedSessionOperation::Recover` and rejects an `Opened` binding for another session,
+  the `managed-session/v1` `recover` operation and rejects an `Opened` binding for another session,
   instance, or a non-newer generation.
 * An exact resume answers `Opened` with the host-verified binding at the new generation
   (`open.resume`), keeping its recorded native version; a later native init must name the same

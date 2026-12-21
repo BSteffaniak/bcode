@@ -34,11 +34,6 @@ impl CliDiagnosticError {
     #[must_use]
     pub fn from_error(error: &CliError) -> Self {
         match error {
-            CliError::ManagedAuth { operation, source } => {
-                let mut diagnostic = Self::from_client(source);
-                diagnostic.phase = operation.as_str();
-                diagnostic
-            }
             CliError::Client(error)
             | CliError::ChildSessionCreate { source: error, .. }
             | CliError::SessionListingInterrupted { source: error } => Self::from_client(error),
@@ -381,62 +376,6 @@ mod tests {
             serde_json::json!({"schema_version": 1, "code": "connection_timeout",
                 "phase": "connect", "message": "Verified daemon connection timed out."})
         );
-    }
-
-    #[test]
-    fn terminal_ack_categories_do_not_assert_readiness_or_expose_messages() {
-        for code in [
-            "managed_session_ack_invalid",
-            "managed_session_ack_not_found",
-            "managed_session_ack_stale",
-            "managed_session_ack_conflict",
-            "managed_session_ack_capacity",
-            "managed_session_ack_not_settled",
-            "managed_session_ack_terminal",
-        ] {
-            let error = CliError::ManagedAuth {
-                operation: bcode_ipc::harness::ManagedSessionOperation::AuthAcknowledge,
-                source: bcode_client::ClientError::Server {
-                    code: code.into(),
-                    message: "SECRET_FIXTURE_MARKER".into(),
-                },
-            };
-            let diagnostic = CliDiagnosticError::from_error(&error);
-            assert_eq!(diagnostic.code, code);
-            assert_eq!(diagnostic.phase, "auth_acknowledge");
-            assert!(
-                !serde_json::to_string(&diagnostic)
-                    .unwrap()
-                    .contains("SECRET_FIXTURE_MARKER")
-            );
-        }
-    }
-
-    #[test]
-    fn managed_auth_phase_preserves_code_without_sensitive_context() {
-        for operation in [
-            bcode_ipc::harness::ManagedSessionOperation::AuthPrepare,
-            bcode_ipc::harness::ManagedSessionOperation::AuthReaped,
-            bcode_ipc::harness::ManagedSessionOperation::AuthContinue,
-            bcode_ipc::harness::ManagedSessionOperation::AuthAcknowledge,
-        ] {
-            let error = CliError::ManagedAuth {
-                operation,
-                source: bcode_client::ClientError::Server {
-                    code: "managed_session_uncertain".into(),
-                    message: "SECRET_FIXTURE_MARKER".into(),
-                },
-            };
-            let diagnostic = CliDiagnosticError::from_error(&error);
-            assert_eq!(diagnostic.code, "managed_session_uncertain");
-            assert_eq!(diagnostic.phase, operation.as_str());
-            assert!(
-                !serde_json::to_string(&diagnostic)
-                    .unwrap()
-                    .contains("SECRET_FIXTURE_MARKER")
-            );
-            assert!(!error.to_string().contains("SECRET_FIXTURE_MARKER"));
-        }
     }
 
     #[test]

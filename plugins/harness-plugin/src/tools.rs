@@ -1,6 +1,6 @@
 //! Invocation-bound tools. A bridge request is never a direct native dispatch.
-use crate::protocol::bounded_response;
-use crate::{MANAGED_SESSION_INTERFACE_ID, MAX_REQUEST_BYTES, OPERATIONS, validated_payload};
+use crate::call::{MAX_REQUEST_BYTES, OPERATIONS, bounded_response, validated_payload};
+use bcode_plugin_sdk::managed_session::INTERFACE_ID_STR as MANAGED_SESSION_INTERFACE_ID;
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyOperation, ToolPolicyPreparation};
 use bcode_session_models::native_delegation_bpdl::native_delegation;
@@ -12,14 +12,14 @@ use serde_json::{Value, json};
 
 fn operation(name: &str) -> Result<&str, String> {
     name.strip_prefix("harness.")
-        .filter(|op| OPERATIONS.contains(op))
+        .filter(|op| crate::call::operation(op).is_some())
         .ok_or_else(|| "unknown harness tool".into())
 }
 
 const ADVANCED_DESCRIPTION: &str = "Supply a typed managed-session request as request_json; retain all mutation IDs after lost acknowledgements. Inspect/reconcile instead of replaying uncertain mutations. Parentage grants no response, approval, cancellation or execution authority beyond delegated control of the calling session's own managed children. Respond permits explicit parent assistance while a parent waits; the host checks current generation and independent response authority. Native tool observations never invoke Bcode tools. Interrupt acknowledgement is not settlement.";
 
 fn request_json_property() -> Value {
-    json!({"type":"string", "maxLength":MAX_REQUEST_BYTES, "description":"Advanced: ManagedSessionRequest: harness (versioned HarnessRequest), parent_session_id (creation only or null), assistance_destination_session_id (explicit host-admitted destination or null). Never include secrets/auth inputs."})
+    json!({"type":"string", "maxLength":MAX_REQUEST_BYTES, "description":"Advanced: ManagedSessionCall: harness (versioned HarnessRequest), parent_session_id (creation only or null), assistance_destination_session_id (explicit host-admitted destination or null). Never include secrets/auth inputs."})
 }
 
 fn advanced_definition(op: &str) -> ToolDefinition {
@@ -148,7 +148,7 @@ fn simple_definitions(
 fn definitions(config: &Value) -> Vec<ToolDefinition> {
     let mut definitions = OPERATIONS
         .into_iter()
-        .map(advanced_definition)
+        .map(|operation| advanced_definition(operation.as_str()))
         .collect::<Vec<_>>();
     let settings = crate::native::settings(config).unwrap_or_default();
     let native = crate::native::settings(config).is_ok_and(|settings| settings.enabled);
@@ -171,7 +171,7 @@ pub fn payload(op: &str, arguments: &Value) -> Result<Value, String> {
         .filter(|s| s.len() <= MAX_REQUEST_BYTES)
         .ok_or("expected bounded request_json")?;
     validated_payload(
-        op,
+        crate::call::operation(op).ok_or("unknown harness tool")?,
         serde_json::from_str(encoded).map_err(|_| "invalid request JSON")?,
     )
     .map_err(str::to_owned)
@@ -324,7 +324,7 @@ fn prepare_simple(
     }
     // External routes are required for external targets and optional for native-first
     // follow-ups, which fall back to them for external children.
-    let route_id = match route_for(request, invocation.required_operations()) {
+    let route_id = match route_for(request, &invocation.required_operations()) {
         Ok(route_id) => Some(route_id),
         Err(_) if native_target => None,
         Err(_) if native_route_id.is_some() && !matches!(invocation, S::Delegate(_)) => None,
@@ -909,7 +909,7 @@ mod tests {
                     "operations":operations}]),
             }],
         };
-        let needed = ["binding", "start", "followup"];
+        let needed = ["delegated-binding", "start", "followup"];
         assert_eq!(route_for(&routes(&needed), &needed).unwrap(), "host-route");
         assert!(route_for(&routes(&["start", "followup"]), &needed).is_err());
     }

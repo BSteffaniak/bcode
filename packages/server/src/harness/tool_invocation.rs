@@ -11,7 +11,7 @@ use bcode_harness_models::{
     MAX_MANAGED_TOOL_MESSAGE_BYTES, ManagedToolAdvertisement, ManagedToolNameMap,
     ManagedToolOperation, ManagedToolOutcome, ManagedToolRequest, ManagedToolResponse,
 };
-use bcode_ipc::harness::ManagedSessionCall;
+use bcode_plugin_sdk::managed_session::ManagedSessionCall;
 use bcode_session_models::{ExternalHarnessOwner, ManagedToolClaimOutcome, ManagedToolIdentity};
 use tokio::sync::oneshot;
 

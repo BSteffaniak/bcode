@@ -250,8 +250,8 @@ async fn attachment_poll_commits_empty_cursor_before_next_native_observe() {
         &runtime,
         owner.clone(),
     );
-    let query = bcode_ipc::harness::ManagedSessionPollRequest {
-        session_id: durable.session_id,
+    let query = bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
+        session_id: durable.session_id.into(),
         instance_id: opening.instance.instance_id,
         generation: 1,
         limit: 16,
@@ -284,12 +284,12 @@ async fn attachment_poll_commits_empty_cursor_before_next_native_observe() {
         Some("poll-3")
     );
     assert_attachment_poll_history(&sessions, durable.session_id).await;
-    let wrong = bcode_ipc::harness::ManagedSessionPollRequest {
+    let wrong = bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
         generation: 2,
         ..query.clone()
     };
     assert!(app.poll_observations(&wrong, 0).await.is_err());
-    let wrong = bcode_ipc::harness::ManagedSessionPollRequest {
+    let wrong = bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
         instance_id: "foreign".into(),
         ..query
     };
@@ -839,8 +839,8 @@ async fn idle_page_that_resets_cursor_commits_so_followup_observations_stay_in_s
         &runtime,
         owner.clone(),
     );
-    let query = bcode_ipc::harness::ManagedSessionPollRequest {
-        session_id: durable.session_id,
+    let query = bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
+        session_id: durable.session_id.into(),
         instance_id: opening.instance.instance_id,
         generation: 1,
         limit: 16,

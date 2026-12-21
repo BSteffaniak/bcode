@@ -131,20 +131,17 @@ fn native_setup_rejects_malformed_and_uncorrelated_proposals() {
 }
 
 #[test]
-fn candidate_preparation_decoder_requires_exact_operation_version_and_shape() {
+fn candidate_preparation_route_requires_its_exact_operation_and_frame() {
     let value = proposal();
-    let mut envelope = ManagedSessionRequest {
-        schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-        operation: ManagedSessionOperation::PrepareCandidate,
-        request_json: serde_json::to_string(&value.request).unwrap(),
-    };
-    assert!(envelope.decode_prepare_candidate().is_ok());
-    envelope.operation = ManagedSessionOperation::DiscoverCandidates;
-    assert!(envelope.decode_prepare_candidate().is_err());
-    envelope.operation = ManagedSessionOperation::PrepareCandidate;
-    envelope.schema_version = u16::MAX;
-    assert!(envelope.decode_prepare_candidate().is_err());
-    envelope.schema_version = bcode_ipc::harness::MANAGED_SESSION_VERSION;
-    envelope.request_json = json!({"request_id": "prepare", "unknown": true}).to_string();
-    assert!(envelope.decode_prepare_candidate().is_err());
+    let frame = managed::request_frame::<endpoint::PrepareCandidateEndpoint>(
+        &endpoint::PrepareCandidateRequest {
+            request: value.request,
+        },
+    )
+    .unwrap();
+    let interface = managed::INTERFACE_ID_STR;
+    assert!(validate_route(interface, "prepare-candidate", &frame).is_ok());
+    assert!(validate_route(interface, "discover-candidates", &frame).is_err());
+    assert!(validate_route(interface, "prepare-candidate", b"{}").is_err());
+    assert!(validate_route(interface, "prepare-candidate", &[]).is_err());
 }

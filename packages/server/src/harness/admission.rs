@@ -10,7 +10,7 @@ use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessAssistanceGrant, HarnessInstance, HarnessRequest,
     HarnessRequestKind, HarnessServiceResponse, HarnessServiceResponseKind, HarnessSupportLevel,
 };
-use bcode_ipc::harness::ManagedSessionCall;
+use bcode_plugin_sdk::managed_session::ManagedSessionCall;
 use bcode_session_models::SessionId;
 use std::{
     future::Future,
@@ -408,7 +408,7 @@ impl CanonicalManagedAdmission {
                 .ownership_guard(caller, session_id, instance_id)
                 .await?;
             let call = ManagedSessionCall {
-                session_id: Some(session_id),
+                session_id: Some(session_id.into()),
                 parent_session_id: None,
                 assistance_destination_session_id: None,
                 harness: HarnessRequest {
@@ -798,7 +798,7 @@ impl CanonicalManagedAdmission {
     async fn selected_workspace(
         &self,
         caller: &ManagedCaller,
-        request: &bcode_ipc::harness::ManagedSelectedStartRequest,
+        request: &bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest,
         creating: bool,
     ) -> Result<PathBuf, ManagedHarnessError> {
         let target = request
@@ -813,7 +813,7 @@ impl CanonicalManagedAdmission {
     pub(super) async fn authorize_selected_history(
         &self,
         caller: &ManagedCaller,
-        request: &bcode_ipc::harness::ManagedSelectedStartRequest,
+        request: &bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest,
     ) -> Result<(), ManagedHarnessError> {
         request
             .validate()
@@ -830,7 +830,7 @@ impl CanonicalManagedAdmission {
             .session_summary(session_id)
             .await
             .map_err(|_| ManagedHarnessError::Storage)?;
-        if summary.parent_id != request.parent_session_id
+        if summary.parent_id != request.parent_session_id.map(SessionId::from)
             || canonical_directory(&summary.working_directory).await? != cwd
             || canonical_directory(Path::new(&request.open.working_directory)).await? != cwd
         {
@@ -855,7 +855,7 @@ impl CanonicalManagedAdmission {
     pub(super) async fn selected_open_owner(
         &self,
         caller: &ManagedCaller,
-        request: &bcode_ipc::harness::ManagedSelectedStartRequest,
+        request: &bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest,
     ) -> Result<HarnessOwner, ManagedHarnessError> {
         request
             .validate()
@@ -877,12 +877,12 @@ impl CanonicalManagedAdmission {
             ManagedCaller::ParentDelegation { .. } => return Err(ManagedHarnessError::StaleOwner),
             ManagedCaller::Invocation {
                 session_id: source, ..
-            } if request.parent_session_id != Some(*source) => {
+            } if request.parent_session_id != Some((*source).into()) => {
                 return Err(ManagedHarnessError::StaleOwner);
             }
             ManagedCaller::Client(_) => {
                 if let Some(parent) = request.parent_session_id {
-                    self.authorize(caller, parent, false).await?;
+                    self.authorize(caller, parent.into(), false).await?;
                 }
             }
             ManagedCaller::Invocation { .. } => {}
@@ -1003,7 +1003,7 @@ impl CanonicalManagedAdmission {
 
     pub(super) async fn inspect_selected_creation(
         &self,
-        request: &bcode_ipc::harness::ManagedSelectedStartRequest,
+        request: &bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest,
     ) -> Result<bcode_harness_models::HarnessInspection, ManagedHarnessError> {
         let call = ManagedSessionCall {
             session_id: None,
@@ -1207,11 +1207,19 @@ pub(super) fn target(call: &ManagedSessionCall) -> Result<SessionId, ManagedHarn
         | HarnessRequestKind::Close { request: value } => value.target.session_id(),
         HarnessRequestKind::Configure { request: value } => value.target.session_id(),
         HarnessRequestKind::Reconcile { request: value } => &value.session_id,
-        HarnessRequestKind::Inspect => return call.session_id.ok_or(ManagedHarnessError::Invalid),
+        HarnessRequestKind::Inspect => {
+            return call
+                .session_id
+                .map(SessionId::from)
+                .ok_or(ManagedHarnessError::Invalid);
+        }
         _ => return Err(ManagedHarnessError::Unsupported),
     };
-    let id = identity.parse().map_err(|_| ManagedHarnessError::Invalid)?;
-    if call.session_id.is_some_and(|supplied| supplied != id) {
+    let id: SessionId = identity.parse().map_err(|_| ManagedHarnessError::Invalid)?;
+    if call
+        .session_id
+        .is_some_and(|supplied| SessionId::from(supplied) != id)
+    {
         return Err(ManagedHarnessError::Conflict);
     }
     Ok(id)
@@ -1460,7 +1468,7 @@ mod tests {
         let mut request = call();
         assert_eq!(target(&request), Err(ManagedHarnessError::Invalid));
         let id = SessionId::new();
-        request.session_id = Some(id);
+        request.session_id = Some(id.into());
         assert_eq!(target(&request), Ok(id));
         request.harness.kind = HarnessRequestKind::Open {
             request: HarnessOpenRequest {
@@ -1541,7 +1549,7 @@ mod credential_admission_tests {
             daemon_id: "fixture".into(),
         };
         let call = ManagedSessionCall {
-            session_id: Some(session_id),
+            session_id: Some(session_id.into()),
             parent_session_id: None,
             assistance_destination_session_id: None,
             harness: HarnessRequest {

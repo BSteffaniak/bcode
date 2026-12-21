@@ -592,7 +592,7 @@ async fn drive_service_bridge_owned<T>(
                     };
                     Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(result))
                 } else if let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) = &bridge_call.request
-                    && request.interface_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID
+                    && request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
                 {
                     match &command_owner {
                         Some((producer, invocation_id, command_id))

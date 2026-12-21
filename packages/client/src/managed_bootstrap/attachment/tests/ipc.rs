@@ -37,8 +37,8 @@ env = "BCODE_MANAGED_CATALOG_OPEN_UNSET_CREDENTIAL_714B"
     let context =
         super::super::super::configured_context(&config, directory.path().to_path_buf()).unwrap();
     let owner = SessionId::new();
-    let call = bcode_ipc::harness::ManagedSessionCall {
-        session_id: Some(owner),
+    let call = ManagedSessionCall {
+        session_id: Some(owner.into()),
         harness: HarnessRequest {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: "retained-open".into(),
@@ -59,11 +59,7 @@ env = "BCODE_MANAGED_CATALOG_OPEN_UNSET_CREDENTIAL_714B"
         parent_session_id: None,
         assistance_destination_session_id: None,
     };
-    let request = bcode_ipc::harness::ManagedSessionRequest {
-        schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-        operation: ManagedSessionOperation::Start,
-        request_json: serde_json::to_string(&call).unwrap(),
-    };
+    let start = CallOperation::Start.request_frame(&call).unwrap();
     let catalog = bcode_plugin_sdk::endpoint_request::<CatalogEndpoint>(&()).unwrap();
     let prepare = bcode_plugin_sdk::endpoint_request::<PrepareEndpoint>(&PrepareRequest {
         selection: bcode_harness_models::HarnessInstanceSelection::Instance {
@@ -75,9 +71,9 @@ env = "BCODE_MANAGED_CATALOG_OPEN_UNSET_CREDENTIAL_714B"
         (catalog.interface_id, catalog.operation, catalog.payload),
         (prepare.interface_id, prepare.operation, prepare.payload),
         (
-            bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID.to_owned(),
+            bcode_plugin_sdk::managed_session::INTERFACE_ID_STR.to_owned(),
             "start".to_owned(),
-            serde_json::to_vec(&request).unwrap(),
+            start,
         ),
     ];
     let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
@@ -374,17 +370,12 @@ async fn serve_connection(
             serve_attachment(&mut stream, envelope.request_id, owner, release_event).await;
         }
         Request::ManagedSession { request } => {
-            let submission = request.operation == ManagedSessionOperation::Followup;
-            let json = managed_response(owner, &request);
+            let submission = request.operation == CallOperation::Followup.as_str();
+            let response = managed_response(owner, &request);
             send(
                 &mut stream,
                 envelope.request_id,
-                ResponsePayload::ManagedSession {
-                    response: bcode_ipc::ManagedSessionResponse {
-                        schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                        response_json: json,
-                    },
-                },
+                ResponsePayload::ManagedSession { response },
             )
             .await;
             if submission {
@@ -435,52 +426,51 @@ async fn serve_attachment(
 
 fn managed_response(
     owner: SessionId,
-    request: &bcode_ipc::harness::ManagedSessionRequest,
-) -> String {
-    match request.operation {
-        ManagedSessionOperation::Binding => {
-            let value: serde_json::Value = serde_json::from_str(&request.request_json).unwrap();
-            assert_eq!(value["session_id"], serde_json::json!(owner));
-            serde_json::to_string(&Some(snapshot(owner))).unwrap()
-        }
-        operation @ (ManagedSessionOperation::Followup | ManagedSessionOperation::Interrupt) => {
-            let call = request.decode_call().unwrap();
-            assert_eq!(call.session_id, Some(owner));
-            assert_eq!(call.harness.instance.instance_id, "primary");
-            let kind = match &call.harness.kind {
-                HarnessRequestKind::Submit { submission, .. } => {
-                    assert_eq!(operation, ManagedSessionOperation::Followup);
-                    assert_eq!(submission.session_id, owner.to_string());
-                    assert_eq!(submission.text, "input while receive pending");
-                    bcode_harness_models::HarnessServiceResponseKind::Receipt {
-                        response: bcode_harness_models::HarnessReceipt {
-                            submission_id: submission.submission_id.clone(),
-                            attempt_id: submission.attempt_id.clone(),
-                            session_id: submission.session_id.clone(),
-                            generation: submission.generation,
-                            state: bcode_harness_models::HarnessDeliveryState::Accepted,
-                            native_request_id: None,
-                        },
-                    }
-                }
-                HarnessRequestKind::Interrupt { request: control } => {
-                    assert_eq!(operation, ManagedSessionOperation::Interrupt);
-                    bcode_harness_models::HarnessServiceResponseKind::Acknowledged {
-                        mutation_id: control.mutation_id.clone(),
-                    }
-                }
-                _ => panic!("not a managed input/control operation"),
-            };
-            serde_json::to_string(&HarnessServiceResponse {
-                schema_version: HARNESS_SCHEMA_VERSION,
-                request_id: call.harness.request_id,
-                operation: call.harness.kind.operation(),
-                kind,
-            })
-            .unwrap()
-        }
-        _ => panic!("unexpected operation; no model fallback is allowed"),
+    request: &bcode_ipc::ManagedSessionRequest,
+) -> bcode_ipc::ManagedSessionResponse {
+    if let Ok(binding) = request.decode::<endpoint::BindingEndpoint>() {
+        assert_eq!(binding.request.session_id, owner.into());
+        return bcode_ipc::ManagedSessionResponse::new::<endpoint::BindingEndpoint>(&Some(
+            snapshot(owner),
+        ))
+        .unwrap();
     }
+    let operation = CallOperation::from_operation(&request.operation)
+        .expect("unexpected operation; no model fallback is allowed");
+    let call = operation.decode_frame(&request.frame).unwrap();
+    assert_eq!(call.session_id, Some(owner.into()));
+    assert_eq!(call.harness.instance.instance_id, "primary");
+    let kind = match &call.harness.kind {
+        HarnessRequestKind::Submit { submission, .. } => {
+            assert_eq!(operation, CallOperation::Followup);
+            assert_eq!(submission.session_id, owner.to_string());
+            assert_eq!(submission.text, "input while receive pending");
+            bcode_harness_models::HarnessServiceResponseKind::Receipt {
+                response: bcode_harness_models::HarnessReceipt {
+                    submission_id: submission.submission_id.clone(),
+                    attempt_id: submission.attempt_id.clone(),
+                    session_id: submission.session_id.clone(),
+                    generation: submission.generation,
+                    state: bcode_harness_models::HarnessDeliveryState::Accepted,
+                    native_request_id: None,
+                },
+            }
+        }
+        HarnessRequestKind::Interrupt { request: control } => {
+            assert_eq!(operation, CallOperation::Interrupt);
+            bcode_harness_models::HarnessServiceResponseKind::Acknowledged {
+                mutation_id: control.mutation_id.clone(),
+            }
+        }
+        _ => panic!("not a managed input/control operation"),
+    };
+    bcode_ipc::ManagedSessionResponse::new::<endpoint::FollowupEndpoint>(&HarnessServiceResponse {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: call.harness.request_id,
+        operation: call.harness.kind.operation(),
+        kind,
+    })
+    .unwrap()
 }
 
 async fn send(stream: &mut bcode_ipc::LocalIpcStream, id: u64, payload: ResponsePayload) {

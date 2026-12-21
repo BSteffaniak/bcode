@@ -14,9 +14,10 @@ use bcode_harness_models::{
     HarnessResponseValue, HarnessServiceResponse, HarnessServiceResponseKind, HarnessSupportLevel,
     MAX_HARNESS_WIRE_BYTES,
 };
-use bcode_ipc::harness::{
-    MANAGED_SESSION_VERSION, ManagedSessionCall, ManagedSessionHistoryRequest,
-    ManagedSessionOperation, ManagedSessionRequest,
+use bcode_ipc::ManagedSessionRequest;
+use bcode_plugin_sdk::managed_session::{
+    CallOperation, ManagedSessionCall, ManagedSessionHistoryRequest, ManagedSessionTargetSnapshot,
+    contract::client as endpoint,
 };
 
 /// Explicit native steering is exact or rejected. Ordinary input must request next turn.
@@ -61,7 +62,7 @@ fn steering_refusal(capability: &bcode_harness_models::HarnessCapability) -> Opt
 /// The retained envelope submitting `text` to the bound native target with `placement`.
 fn managed_composer_request(
     session_id: SessionId,
-    snapshot: bcode_ipc::ManagedSessionTargetSnapshot,
+    snapshot: ManagedSessionTargetSnapshot,
     identities: (String, String),
     text: String,
     placement: bcode_harness_models::HarnessPlacement,
@@ -144,20 +145,15 @@ mod steering_tests {
     }
 }
 
-fn decode_target_snapshot(
-    json: &str,
+fn check_target_snapshot(
+    snapshot: Option<ManagedSessionTargetSnapshot>,
     session_id: SessionId,
-) -> Result<Option<bcode_ipc::ManagedSessionTargetSnapshot>, ClientError> {
-    if json.len() > MAX_HARNESS_WIRE_BYTES {
-        return Err(ClientError::Protocol("managed target exceeds bound".into()));
-    }
-    let snapshot: Option<bcode_ipc::ManagedSessionTargetSnapshot> = serde_json::from_str(json)
-        .map_err(|_| ClientError::Protocol("invalid managed target response".into()))?;
+) -> Result<Option<ManagedSessionTargetSnapshot>, ClientError> {
     if let Some(value) = &snapshot {
         value
             .validate()
             .map_err(|_| ClientError::Protocol("invalid managed target".into()))?;
-        if value.session_id != session_id {
+        if SessionId::from(value.session_id) != session_id {
             return Err(ClientError::Protocol(
                 "managed target owner mismatch".into(),
             ));
@@ -179,12 +175,12 @@ pub(crate) fn submission_call(
             "managed target instance mismatch".into(),
         ));
     }
-    let session_id = submission
+    let session_id: SessionId = submission
         .session_id
         .parse()
         .map_err(|_| ClientError::Protocol("invalid managed target session".into()))?;
     let call = ManagedSessionCall {
-        session_id: Some(session_id),
+        session_id: Some(session_id.into()),
         harness: HarnessRequest {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: submission.submission_id.clone(),
@@ -300,23 +296,25 @@ impl crate::ClientConnection {
     ///
     /// Keep this connection for the entire begin/status/handoff/reaped/continue flow. This method
     /// never reconnects or retries; unrelated events remain in the ordinary pending-event queue.
-    /// Request and response envelopes retain their redacted Debug and sensitive Drop behavior.
+    /// Request and response carriers keep their redacted Debug and zeroize their frames on drop.
     ///
     /// # Errors
-    /// Rejects non-auth operations, incompatible versions, oversized envelopes, transport failures,
-    /// and unexpected responses without logging payloads or returning raw native diagnostics.
+    /// Rejects non-auth operations, oversized frames, transport failures and unexpected
+    /// responses without logging payloads or returning raw native diagnostics.
     pub async fn managed_session_auth(
         &mut self,
         request: ManagedSessionRequest,
     ) -> Result<bcode_ipc::ManagedSessionResponse, ClientError> {
-        if !request.operation.is_auth() {
+        if !request.is_auth() {
             return Err(ClientError::Protocol(
                 "expected managed authentication operation".into(),
             ));
         }
-        request
-            .validate_envelope()
-            .map_err(|_| ClientError::Protocol("invalid managed authentication envelope".into()))?;
+        if request.frame.len() > MAX_HARNESS_WIRE_BYTES {
+            return Err(ClientError::Protocol(
+                "invalid managed authentication envelope".into(),
+            ));
+        }
         let payload = self
             .send_request(Request::ManagedSession {
                 request: Box::new(request),
@@ -325,9 +323,7 @@ impl crate::ClientConnection {
         let ResponsePayload::ManagedSession { response } = payload else {
             return Err(ClientError::UnexpectedResponse);
         };
-        if response.schema_version != MANAGED_SESSION_VERSION
-            || response.response_json.len() > MAX_HARNESS_WIRE_BYTES
-        {
+        if response.frame.len() > MAX_HARNESS_WIRE_BYTES {
             return Err(ClientError::Protocol(
                 "incompatible managed authentication response".into(),
             ));
@@ -337,31 +333,23 @@ impl crate::ClientConnection {
 }
 
 impl BcodeClient {
-    /// Perform one typed non-auth managed-session application operation, never a vendor service call.
+    /// Perform one typed managed-session call operation, never a vendor service call.
     /// Transport failures are returned without retrying mutations.
     /// # Errors
-    /// Rejects incompatible or oversized envelopes and daemon admission failures.
+    /// Rejects invalid calls, oversized frames and daemon admission failures.
     pub async fn managed_session_call(
         &self,
-        operation: ManagedSessionOperation,
+        operation: CallOperation,
         call: ManagedSessionCall,
     ) -> Result<HarnessServiceResponse, ClientError> {
-        if operation.is_auth() {
-            return Err(ClientError::Protocol(
-                "authentication requires the dedicated sensitive client flow".into(),
-            ));
-        }
-        let request = ManagedSessionRequest {
-            schema_version: MANAGED_SESSION_VERSION,
-            operation,
-            request_json: serde_json::to_string(&call)
-                .map_err(|_| ClientError::Protocol("invalid managed request".into()))?,
-        };
-        request
-            .decode_call()
+        call.validate(operation)
             .map_err(|e| ClientError::Protocol(e.into()))?;
-        let json = self.managed_session_request(request).await?;
-        let response: HarnessServiceResponse = serde_json::from_str(&json)
+        let request = ManagedSessionRequest::call(operation, &call)
+            .map_err(|_| ClientError::Protocol("invalid managed request".into()))?;
+        let response = self
+            .managed_session_request(request)
+            .await?
+            .decode::<endpoint::StartEndpoint>()
             .map_err(|_| ClientError::Protocol("invalid managed response".into()))?;
         response
             .validate_for(&call.harness)
@@ -369,16 +357,38 @@ impl BcodeClient {
         Ok(response)
     }
 
-    /// Send one already-bounded managed application envelope exactly once.
+    /// Send one managed-session request to endpoint `E` exactly once and decode its response.
+    /// Validate the request first.
+    /// # Errors
+    /// Returns encoding, transport, daemon rejection or undecodable response errors.
+    pub(crate) async fn managed_session_endpoint<E: bcode_plugin_sdk::TypedServiceEndpoint>(
+        &self,
+        request: &E::Request,
+    ) -> Result<E::Response, ClientError>
+    where
+        E::Request: serde::Serialize,
+        E::Response: serde::de::DeserializeOwned,
+    {
+        let request = ManagedSessionRequest::new::<E>(request)
+            .map_err(|_| ClientError::Protocol("invalid managed request".into()))?;
+        self.managed_session_request(request)
+            .await?
+            .decode::<E>()
+            .map_err(|_| ClientError::Protocol("invalid managed response".into()))
+    }
+
+    /// Send one already-bounded managed request exactly once.
     /// # Errors
     /// Returns transport, daemon rejection, or incompatible response errors without retry.
     pub(crate) async fn managed_session_request(
         &self,
         request: ManagedSessionRequest,
-    ) -> Result<String, ClientError> {
-        request
-            .validate_envelope()
-            .map_err(|e| ClientError::Protocol(e.into()))?;
+    ) -> Result<bcode_ipc::ManagedSessionResponse, ClientError> {
+        if request.frame.len() > MAX_HARNESS_WIRE_BYTES {
+            return Err(ClientError::Protocol(
+                "managed session request exceeds bound".into(),
+            ));
+        }
         let ResponsePayload::ManagedSession { response } = self
             .send_request(Request::ManagedSession {
                 request: Box::new(request),
@@ -387,43 +397,35 @@ impl BcodeClient {
         else {
             return Err(ClientError::UnexpectedResponse);
         };
-        if response.schema_version != MANAGED_SESSION_VERSION
-            || response.response_json.len() > MAX_HARNESS_WIRE_BYTES
-        {
+        if response.frame.len() > MAX_HARNESS_WIRE_BYTES {
             return Err(ClientError::Protocol(
                 "incompatible managed response".into(),
             ));
         }
-        Ok(response.response_json.clone())
+        Ok(response)
     }
 
     /// Recover an existing managed session after its previous daemon owner was lost.
     ///
-    /// Wraps `ManagedSessionOperation::Recover`: the daemon selects the next owner/generation,
-    /// resumes only the exact retained native binding, and never replays prior input. A dropped
-    /// acknowledgement is uncertain and must not be retried with a different recovery identity
-    /// without first re-reading the canonical binding.
+    /// The daemon selects the next owner/generation, resumes only the exact retained native
+    /// binding, and never replays prior input. A dropped acknowledgement is uncertain and must
+    /// not be retried with a different recovery identity without first re-reading the
+    /// canonical binding.
     /// # Errors
     /// Rejects invalid identities, daemon refusal (including unpublished recovery), malformed
     /// responses, and responses that do not belong to the requested session.
     pub async fn managed_session_recover(
         &self,
-        request: bcode_ipc::harness::ManagedSessionRecoveryRequest,
+        request: bcode_plugin_sdk::managed_session::ManagedSessionRecoveryRequest,
     ) -> Result<HarnessServiceResponse, ClientError> {
         request
             .validate()
             .map_err(|e| ClientError::Protocol(e.into()))?;
-        let envelope = ManagedSessionRequest {
-            schema_version: MANAGED_SESSION_VERSION,
-            operation: ManagedSessionOperation::Recover,
-            request_json: serde_json::to_string(&request)
-                .map_err(|_| ClientError::Protocol("invalid managed recovery request".into()))?,
-        };
-        envelope
-            .decode_recovery()
-            .map_err(|e| ClientError::Protocol(e.into()))?;
-        let json = self.managed_session_request(envelope).await?;
-        let response: HarnessServiceResponse = serde_json::from_str(&json)
+        let response = self
+            .managed_session_endpoint::<endpoint::RecoverEndpoint>(&endpoint::RecoverRequest {
+                request: request.clone(),
+            })
+            .await
             .map_err(|_| ClientError::Protocol("invalid managed recovery response".into()))?;
         response
             .validate()
@@ -446,15 +448,15 @@ impl BcodeClient {
     pub async fn managed_session_binding(
         &self,
         session_id: SessionId,
-    ) -> Result<Option<bcode_ipc::ManagedSessionTargetSnapshot>, ClientError> {
-        let json = self
-            .managed_session_request(ManagedSessionRequest {
-                schema_version: MANAGED_SESSION_VERSION,
-                operation: ManagedSessionOperation::Binding,
-                request_json: serde_json::json!({"session_id": session_id}).to_string(),
+    ) -> Result<Option<ManagedSessionTargetSnapshot>, ClientError> {
+        let snapshot = self
+            .managed_session_endpoint::<endpoint::BindingEndpoint>(&endpoint::BindingRequest {
+                request: bcode_plugin_sdk::managed_session::ManagedSessionBindingRequest {
+                    session_id: session_id.into(),
+                },
             })
             .await?;
-        decode_target_snapshot(&json, session_id)
+        check_target_snapshot(snapshot, session_id)
     }
 
     /// Native input held for a session until its native agent can take it, oldest first.
@@ -463,9 +465,15 @@ impl BcodeClient {
     pub async fn managed_queued_input(
         &self,
         session_id: SessionId,
-    ) -> Result<bcode_ipc::harness::ManagedQueuedInput, ClientError> {
-        self.queued_input_request(ManagedSessionOperation::QueuedInput, session_id, None)
-            .await
+    ) -> Result<bcode_plugin_sdk::managed_session::ManagedQueuedInput, ClientError> {
+        self.managed_session_endpoint::<endpoint::QueuedInputEndpoint>(
+            &endpoint::QueuedInputRequest {
+                request: bcode_plugin_sdk::managed_session::ManagedQueuedInputRequest {
+                    session_id: session_id.into(),
+                },
+            },
+        )
+        .await
     }
 
     /// Withdraw one held input before it is sent. The response says whether it was withdrawn;
@@ -476,35 +484,18 @@ impl BcodeClient {
         &self,
         session_id: SessionId,
         submission_id: String,
-    ) -> Result<bcode_ipc::harness::ManagedQueuedInput, ClientError> {
-        self.queued_input_request(
-            ManagedSessionOperation::WithdrawQueuedInput,
-            session_id,
-            Some(submission_id),
+    ) -> Result<bcode_plugin_sdk::managed_session::ManagedQueuedInput, ClientError> {
+        let request = bcode_plugin_sdk::managed_session::ManagedWithdrawQueuedInputRequest {
+            session_id: session_id.into(),
+            submission_id,
+        };
+        request
+            .validate()
+            .map_err(|e| ClientError::Protocol(e.into()))?;
+        self.managed_session_endpoint::<endpoint::WithdrawQueuedInputEndpoint>(
+            &endpoint::WithdrawQueuedInputRequest { request },
         )
         .await
-    }
-
-    async fn queued_input_request(
-        &self,
-        operation: ManagedSessionOperation,
-        session_id: SessionId,
-        withdraw: Option<String>,
-    ) -> Result<bcode_ipc::harness::ManagedQueuedInput, ClientError> {
-        let request = bcode_ipc::harness::ManagedQueuedInputRequest {
-            session_id,
-            withdraw,
-        };
-        let json = self
-            .managed_session_request(ManagedSessionRequest {
-                schema_version: MANAGED_SESSION_VERSION,
-                operation,
-                request_json: serde_json::to_string(&request)
-                    .map_err(|_| ClientError::Protocol("invalid queued input request".into()))?,
-            })
-            .await?;
-        serde_json::from_str(&json)
-            .map_err(|_| ClientError::Protocol("invalid queued input response".into()))
     }
 
     /// Read one bounded canonical observation page independently of native resume availability.
@@ -514,18 +505,15 @@ impl BcodeClient {
         &self,
         request: ManagedSessionHistoryRequest,
     ) -> Result<bcode_harness_models::HarnessObservationPage, ClientError> {
-        let envelope = ManagedSessionRequest {
-            schema_version: MANAGED_SESSION_VERSION,
-            operation: ManagedSessionOperation::History,
-            request_json: serde_json::to_string(&request)
-                .map_err(|_| ClientError::Protocol("invalid managed history request".into()))?,
-        };
-        envelope
-            .decode_history()
+        request
+            .validate()
             .map_err(|e| ClientError::Protocol(e.into()))?;
-        let page: bcode_harness_models::HarnessObservationPage =
-            serde_json::from_str(&self.managed_session_request(envelope).await?)
-                .map_err(|_| ClientError::Protocol("invalid managed history response".into()))?;
+        let page = self
+            .managed_session_endpoint::<endpoint::HistoryEndpoint>(&endpoint::HistoryRequest {
+                request: request.clone(),
+            })
+            .await
+            .map_err(|_| ClientError::Protocol("invalid managed history response".into()))?;
         if page.observations.len() > usize::from(request.limit)
             || page.observations.iter().any(|observation| {
                 observation.session_id != request.session_id.to_string()
@@ -557,7 +545,7 @@ impl BcodeClient {
                 "session has no managed external binding".into(),
             ));
         };
-        let bcode_ipc::ManagedSessionTargetSnapshot {
+        let ManagedSessionTargetSnapshot {
             instance, target, ..
         } = envelope;
         target
@@ -575,9 +563,9 @@ impl BcodeClient {
         };
         let inspection = self
             .managed_session_call(
-                ManagedSessionOperation::Inspect,
+                CallOperation::Inspect,
                 ManagedSessionCall {
-                    session_id: Some(session_id),
+                    session_id: Some(session_id.into()),
                     harness: inspect,
                     parent_session_id: None,
                     assistance_destination_session_id: None,
@@ -616,9 +604,9 @@ impl BcodeClient {
             value,
         };
         self.managed_session_call(
-            ManagedSessionOperation::Respond,
+            CallOperation::Respond,
             ManagedSessionCall {
-                session_id: Some(session_id),
+                session_id: Some(session_id.into()),
                 harness: HarnessRequest {
                     schema_version: HARNESS_SCHEMA_VERSION,
                     request_id: response_id,
@@ -715,7 +703,7 @@ impl BcodeClient {
     async fn managed_steering_refusal(
         &self,
         session_id: SessionId,
-        snapshot: &bcode_ipc::ManagedSessionTargetSnapshot,
+        snapshot: &ManagedSessionTargetSnapshot,
         request_id: &str,
         expected_native_turn_id: Option<&str>,
     ) -> Result<Option<String>, ClientError> {
@@ -727,9 +715,9 @@ impl BcodeClient {
         }
         let inspected = self
             .managed_session_call(
-                ManagedSessionOperation::Inspect,
+                CallOperation::Inspect,
                 ManagedSessionCall {
-                    session_id: Some(session_id),
+                    session_id: Some(session_id.into()),
                     harness: HarnessRequest {
                         schema_version: HARNESS_SCHEMA_VERSION,
                         request_id: request_id.to_owned(),
@@ -786,7 +774,7 @@ impl BcodeClient {
             ));
         }
         let response = self
-            .managed_session_call(ManagedSessionOperation::Followup, call)
+            .managed_session_call(CallOperation::Followup, call)
             .await?;
         bcode_session_models::ExternalHarnessResponse::from_response(&request, &response)
             .map_err(|_| ClientError::Protocol("Invalid managed composer receipt".into()))
@@ -832,7 +820,7 @@ impl BcodeClient {
         submission: bcode_harness_models::HarnessSubmission,
     ) -> Result<HarnessServiceResponse, ClientError> {
         let call = submission_call(instance, target, submission)?;
-        self.managed_session_call(ManagedSessionOperation::Followup, call)
+        self.managed_session_call(CallOperation::Followup, call)
             .await
     }
 
@@ -874,7 +862,7 @@ impl BcodeClient {
     ) -> Result<String, ClientError> {
         let page = self
             .managed_session_history(ManagedSessionHistoryRequest {
-                session_id,
+                session_id: session_id.into(),
                 after,
                 limit: 32,
             })
@@ -1137,11 +1125,11 @@ mod tests {
             bcode_ipc::IpcEndpoint::unix_socket(socket_dir.path().join("runtime/auth.sock"));
         let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
         let operations = [
-            ManagedSessionOperation::AuthBegin,
-            ManagedSessionOperation::AuthStatus,
-            ManagedSessionOperation::AuthHandoff,
-            ManagedSessionOperation::AuthReaped,
-            ManagedSessionOperation::AuthContinue,
+            "auth-begin",
+            "auth-flow-status",
+            "terminal-handoff",
+            "terminal-reaped",
+            "auth-continue",
         ];
         let server = tokio::spawn(async move {
             let mut stream = listener.accept().await.unwrap();
@@ -1164,8 +1152,7 @@ mod tests {
                     envelope.request_id,
                     &bcode_ipc::Response::Ok(ResponsePayload::ManagedSession {
                         response: bcode_ipc::ManagedSessionResponse {
-                            schema_version: MANAGED_SESSION_VERSION,
-                            response_json: "{}".into(),
+                            frame: b"reply".to_vec(),
                         },
                     }),
                 )
@@ -1192,9 +1179,8 @@ mod tests {
         };
         let denied = connection
             .managed_session_auth(ManagedSessionRequest {
-                schema_version: MANAGED_SESSION_VERSION,
-                operation: ManagedSessionOperation::Followup,
-                request_json: "{}".into(),
+                operation: CallOperation::Followup.as_str().into(),
+                frame: Vec::new(),
             })
             .await;
         assert!(matches!(denied, Err(ClientError::Protocol(_))));
@@ -1202,13 +1188,12 @@ mod tests {
         for operation in operations {
             let response = connection
                 .managed_session_auth(ManagedSessionRequest {
-                    schema_version: MANAGED_SESSION_VERSION,
-                    operation,
-                    request_json: "{}".into(),
+                    operation: operation.into(),
+                    frame: Vec::new(),
                 })
                 .await
                 .unwrap();
-            assert_eq!(response.response_json, "{}");
+            assert_eq!(response.frame, b"reply");
             assert_eq!(connection.client_id, Some(client_id));
         }
         for revision in 0..5 {
@@ -1237,14 +1222,14 @@ mod tests {
         .unwrap()
     }
 
-    fn prepared_snapshot() -> bcode_ipc::ManagedSessionTargetSnapshot {
+    fn prepared_snapshot() -> ManagedSessionTargetSnapshot {
         use bcode_harness_models::{
             HarnessAuthBinding, HarnessAuthCustody, HarnessInstance, HarnessPreparedSession,
             HarnessSessionTarget,
         };
         let session_id = SessionId::new();
-        bcode_ipc::ManagedSessionTargetSnapshot {
-            session_id,
+        ManagedSessionTargetSnapshot {
+            session_id: session_id.into(),
             instance: HarnessInstance {
                 instance_id: "instance".into(),
                 plugin_id: "plugin".into(),
@@ -1273,17 +1258,20 @@ mod tests {
     #[test]
     fn offline_snapshot_decode_preserves_preparation_and_rejects_foreign_owner() {
         let snapshot = prepared_snapshot();
-        let json = serde_json::to_string(&Some(snapshot.clone())).unwrap();
-        let decoded = decode_target_snapshot(&json, snapshot.session_id)
+        let owner = SessionId::from(snapshot.session_id);
+        let checked = check_target_snapshot(Some(snapshot.clone()), owner)
             .unwrap()
             .unwrap();
-        assert_eq!(decoded, snapshot);
+        assert_eq!(checked, snapshot);
         assert!(matches!(
-            decoded.target,
+            checked.target,
             bcode_harness_models::HarnessSessionTarget::Prepared { .. }
         ));
-        assert!(decode_target_snapshot(&json, SessionId::new()).is_err());
-        assert!(decode_target_snapshot("{\"record\":{}}", snapshot.session_id).is_err());
+        assert!(check_target_snapshot(Some(snapshot.clone()), SessionId::new()).is_err());
+        let mut foreign = snapshot;
+        foreign.instance.instance_id = "replacement".into();
+        assert!(check_target_snapshot(Some(foreign), owner).is_err());
+        assert_eq!(check_target_snapshot(None, owner).unwrap(), None);
     }
 
     #[test]
@@ -1370,40 +1358,6 @@ mod tests {
                     .is_err()
             );
         }
-    }
-
-    #[tokio::test]
-    async fn generic_managed_client_cannot_admit_auth_material() {
-        use bcode_harness_models::{HarnessAuthBinding, HarnessAuthCustody, HarnessInstance};
-        let client = BcodeClient::default_endpoint();
-        let result = client
-            .managed_session_call(
-                ManagedSessionOperation::AuthBegin,
-                ManagedSessionCall {
-                    session_id: Some(SessionId::new()),
-                    parent_session_id: None,
-                    assistance_destination_session_id: None,
-                    harness: HarnessRequest {
-                        schema_version: HARNESS_SCHEMA_VERSION,
-                        request_id: "inspect".into(),
-                        instance: HarnessInstance {
-                            instance_id: "instance".into(),
-                            plugin_id: "plugin".into(),
-                            executable: "/native".into(),
-                            config_namespace: "config".into(),
-                            auth: HarnessAuthBinding {
-                                provider_id: "auth".into(),
-                                profile: "work".into(),
-                                credential_namespace: "work".into(),
-                                custody: HarnessAuthCustody::NativeManaged,
-                            },
-                        },
-                        kind: HarnessRequestKind::Inspect,
-                    },
-                },
-            )
-            .await;
-        assert!(matches!(result, Err(ClientError::Protocol(_))));
     }
 
     #[test]

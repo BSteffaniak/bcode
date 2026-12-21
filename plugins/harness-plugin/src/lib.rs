@@ -5,20 +5,15 @@
 //! External-session entry points. This plugin owns no process, session store or scheduler.
 //! The invocation-scoped application bridge owns admission and canonical receipts.
 
+mod call;
 pub mod configuration;
 mod delegation;
 mod ledger;
 mod native;
 mod notifications;
-mod protocol;
 mod queue;
 mod tools;
 pub use delegation::{CONTINUE_TOOL, DELEGATE_TOOL, RESULT_TOOL, SIMPLE_TOOLS};
-
-pub use protocol::{
-    MANAGED_SESSION_INTERFACE_ID, MAX_REQUEST_BYTES, ManagedSessionRequest, OPERATIONS,
-    validated_payload,
-};
 
 use bcode_command::{
     CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
@@ -49,7 +44,8 @@ impl RustPlugin for HarnessPlugin {
 /// never hold up another session's or the same turn's other harness calls.
 impl ConcurrentRustPlugin for HarnessPlugin {
     fn register_commands_concurrent(&self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        for operation in OPERATIONS {
+        for operation in call::OPERATIONS {
+            let operation = operation.as_str();
             let id = format!("harness.{operation}");
             registrar.register(&CommandContribution {
                 id: id.clone(),
@@ -60,7 +56,7 @@ impl ConcurrentRustPlugin for HarnessPlugin {
                 slash: None,
                 arguments: vec![bcode_command::CommandArgumentContribution {
                     name: "request_json".into(), kind: bcode_command::CommandArgumentKind::Json,
-                    required: true, description: Some("Bounded ManagedSessionRequest; no sensitive auth material".into()),
+                    required: true, description: Some("Bounded ManagedSessionCall; no sensitive auth material".into()),
                 }],
                 session: bcode_command::CommandSessionRequirement::Optional,
                 execution: bcode_command::CommandExecution::Normal,
@@ -106,7 +102,7 @@ fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
     let Some(operation) = request
         .command_id
         .strip_prefix("harness.")
-        .filter(|op| OPERATIONS.contains(op))
+        .and_then(call::operation)
     else {
         return ServiceResponse::error("unknown_command", "unknown harness command");
     };
@@ -115,7 +111,7 @@ fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
     let Some(encoded) = request
         .args
         .get("request_json")
-        .filter(|text| text.len() <= MAX_REQUEST_BYTES)
+        .filter(|text| text.len() <= call::MAX_REQUEST_BYTES)
     else {
         return ServiceResponse::error(
             "invalid_request",
@@ -128,7 +124,7 @@ fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
     let Ok(value) = serde_json::from_str(encoded) else {
         return ServiceResponse::error("invalid_request", "invalid harness request JSON");
     };
-    let Ok(payload) = validated_payload(operation, value) else {
+    let Ok(payload) = call::validated_payload(operation, value) else {
         return ServiceResponse::error("invalid_request", "invalid managed harness request");
     };
     // Correlation is not authority; the command bridge must bind its active caller independently.
@@ -136,7 +132,7 @@ fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    match tools::bridge(context, invocation_id, None, operation, payload) {
+    match tools::bridge(context, invocation_id, None, operation.as_str(), payload) {
         Ok(payload) => command_service::respond(&InvokeCommandResponse {
             success: true,
             message: Some(

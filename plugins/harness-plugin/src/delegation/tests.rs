@@ -294,7 +294,7 @@ impl ManagedApplication for FakeApplication {
     fn call(&self, operation: &str, payload: Value) -> Result<Value, CallFailure> {
         self.calls.borrow_mut().push(operation.to_owned());
         match operation {
-            "binding" => {
+            "delegated-binding" => {
                 let request: ManagedDelegationBindingRequest =
                     serde_json::from_value(payload).unwrap();
                 let children = self.children.borrow();
@@ -307,7 +307,7 @@ impl ManagedApplication for FakeApplication {
                 });
                 Ok(json!({"binding": binding}))
             }
-            "history" => {
+            "delegated-history" => {
                 let request: ManagedDelegationHistoryRequest =
                     serde_json::from_value(payload).unwrap();
                 let children = self.children.borrow();
@@ -706,7 +706,7 @@ struct BatchedHistory {
 
 impl ManagedApplication for BatchedHistory {
     fn call(&self, operation: &str, payload: Value) -> Result<Value, CallFailure> {
-        assert_eq!(operation, "history");
+        assert_eq!(operation, "delegated-history");
         let request: ManagedDelegationHistoryRequest = serde_json::from_value(payload).unwrap();
         let index = request
             .after

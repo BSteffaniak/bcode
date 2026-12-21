@@ -5,15 +5,15 @@ use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessModelsRequest, HarnessModelsRequestKind,
     HarnessModelsResponseKind,
 };
-use bcode_ipc::harness::{
-    ManagedExecutionCatalog, ManagedExecutionCatalogIssue, ManagedExecutionCatalogRequest,
-    ManagedSelectedStartRequest, ManagedSelectedStartResponse,
-};
 use bcode_model::execution::{
     ExecutionBillingRoute, ExecutionModelProvenance, ExecutionModelReadiness,
 };
 use bcode_model_catalog::execution::{
     ManagedHarnessExecutionCatalog, ManagedHarnessModelObservation, ProviderExecutionCatalog,
+};
+use bcode_plugin_sdk::managed_session::{
+    ManagedExecutionCatalog, ManagedExecutionCatalogIssue, ManagedExecutionCatalogRequest,
+    ManagedSelectedStartRequest, ManagedSelectedStartResponse,
 };
 
 use super::{HarnessPluginTransport, ManagedHarnessError};
@@ -22,8 +22,8 @@ use crate::harness_dispatch::{ManagedCaller, ManagedSessionAdmission};
 pub async fn discover_candidates(
     state: &Arc<crate::ServerState>,
     caller: &ManagedCaller,
-    query: bcode_ipc::harness::ManagedCandidatesRequest,
-) -> Result<bcode_ipc::harness::ManagedCandidatesResponse, ManagedHarnessError> {
+    query: bcode_plugin_sdk::managed_session::ManagedCandidatesRequest,
+) -> Result<bcode_plugin_sdk::managed_session::ManagedCandidatesResponse, ManagedHarnessError> {
     query.validate().map_err(|_| ManagedHarnessError::Invalid)?;
     let ManagedCaller::Client(client_id) = caller else {
         return Err(ManagedHarnessError::Unsupported);
@@ -75,11 +75,13 @@ pub async fn discover_candidates(
         }))
         .await;
     drop(transport);
-    Ok(bcode_ipc::harness::ManagedCandidatesResponse {
-        request_id: query.request_id,
-        plugins,
-        complete,
-    })
+    Ok(
+        bcode_plugin_sdk::managed_session::ManagedCandidatesResponse {
+            request_id: query.request_id,
+            plugins,
+            complete,
+        },
+    )
 }
 
 async fn discover_provider_catalog(
@@ -172,7 +174,7 @@ pub async fn discover(
         .await;
     Ok(ManagedExecutionCatalog {
         request_id: request.request_id,
-        models,
+        models: models.into_iter().map(Into::into).collect(),
         issues,
     })
 }
@@ -228,7 +230,7 @@ async fn resolve_recorded_selection(
         .await;
     bcode_model_catalog::ModelCatalogResolver::resolve_execution_selection(
         &entries,
-        request.selection.clone(),
+        request.selection.clone().into(),
     )
     .map_err(|_| ManagedHarnessError::Conflict)
 }
@@ -380,7 +382,7 @@ async fn recorded_selected_start(
                     }
                     let selection = resolve_recorded_selection(state, request, &response).await?;
                     return Ok(Some(ManagedSelectedStartResponse {
-                        selection,
+                        selection: selection.into(),
                         response,
                     }));
                 }
@@ -458,7 +460,7 @@ pub async fn start_selected(
         .await;
     let selection = bcode_model_catalog::ModelCatalogResolver::resolve_execution_selection(
         &models,
-        request.selection.clone(),
+        request.selection.clone().into(),
     )
     .map_err(|_| ManagedHarnessError::Unavailable)?;
     backend.execute_selected(caller, request, selection).await
@@ -484,7 +486,7 @@ mod tests {
         let result = discover_candidates(
             &state,
             &ManagedCaller::Client(bcode_session_models::ClientId::new()),
-            bcode_ipc::harness::ManagedCandidatesRequest {
+            bcode_plugin_sdk::managed_session::ManagedCandidatesRequest {
                 request_id: "discover".into(),
             },
         )
@@ -516,11 +518,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(catalog.request_id, "explicit-empty");
-        assert_eq!(
-            catalog.models,
-            [] as [bcode_model::execution::ExecutionModel; 0]
-        );
-        assert!(catalog.issues.is_empty());
+        assert_eq!(catalog.models, []);
+        assert_eq!(catalog.issues, []);
         drop(state);
     }
 
@@ -556,12 +555,14 @@ mod tests {
             },
         };
         let request = ManagedSelectedStartRequest {
-            selection: bcode_model::execution::ExecutionModelSelection {
+            selection: bcode_plugin_sdk::managed_session::ExecutionModelSelection {
                 model_id: "advertised-key".into(),
-                route: Some(bcode_model::execution::ExecutionRoute::ManagedHarness {
-                    instance_id: instance.instance_id.clone(),
-                    plugin_id: instance.plugin_id.clone(),
-                }),
+                route: Some(
+                    bcode_plugin_sdk::managed_session::ExecutionRoute::ManagedHarness {
+                        instance_id: instance.instance_id.clone(),
+                        plugin_id: instance.plugin_id.clone(),
+                    },
+                ),
                 account_reference: None,
             },
             instance,

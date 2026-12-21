@@ -20,10 +20,13 @@ use bcode_harness_models::{
     HarnessObservationPage, HarnessOpenRequest, HarnessPlacement, HarnessRequest,
     HarnessRequestKind, HarnessResponse, HarnessResponseValue, HarnessServiceResponse,
     HarnessServiceResponseKind, HarnessSessionTarget, HarnessSubmission,
-    HarnessTerminalDisposition, MANAGED_DELEGATION_BINDING_OPERATION,
-    MANAGED_DELEGATION_HISTORY_OPERATION, MAX_HARNESS_ID_BYTES, MAX_HARNESS_OBSERVATIONS,
-    MAX_HARNESS_TEXT_BYTES, ManagedDelegationBinding, ManagedDelegationBindingRequest,
-    ManagedDelegationBindingResponse, ManagedDelegationHistoryRequest,
+    HarnessTerminalDisposition, MAX_HARNESS_ID_BYTES, MAX_HARNESS_OBSERVATIONS,
+    MAX_HARNESS_TEXT_BYTES,
+};
+use bcode_plugin_sdk::managed_session::{
+    CallOperation, DELEGATED_BINDING, DELEGATED_HISTORY, ManagedDelegationBinding,
+    ManagedDelegationBindingRequest, ManagedDelegationBindingResponse,
+    ManagedDelegationHistoryRequest,
 };
 use bcode_session_models::SessionId;
 use serde::{Deserialize, Serialize};
@@ -287,17 +290,19 @@ impl SimpleInvocation {
 
     /// Managed-session application operations this invocation may request.
     #[must_use]
-    pub const fn required_operations(&self) -> &'static [&'static str] {
+    pub fn required_operations(&self) -> Vec<&'static str> {
+        let binding = DELEGATED_BINDING.as_str();
+        let history = DELEGATED_HISTORY.as_str();
         match self {
-            Self::Delegate(_) => &[MANAGED_DELEGATION_BINDING_OPERATION, "start", "followup"],
-            Self::Continue(_) => &[
-                MANAGED_DELEGATION_BINDING_OPERATION,
-                MANAGED_DELEGATION_HISTORY_OPERATION,
-                "followup",
+            Self::Delegate(_) => vec![
+                binding,
+                CallOperation::Start.as_str(),
+                CallOperation::Followup.as_str(),
             ],
-            Self::Result(_) => &[MANAGED_DELEGATION_HISTORY_OPERATION],
-            Self::Respond(_) => &[MANAGED_DELEGATION_BINDING_OPERATION, "respond"],
-            Self::Interrupt(_) => &[MANAGED_DELEGATION_BINDING_OPERATION, "interrupt"],
+            Self::Continue(_) => vec![binding, history, CallOperation::Followup.as_str()],
+            Self::Result(_) => vec![history],
+            Self::Respond(_) => vec![binding, CallOperation::Respond.as_str()],
+            Self::Interrupt(_) => vec![binding, CallOperation::Interrupt.as_str()],
             // Native-only invocations need no external managed-session route.
             Self::Wait(_)
             | Self::Context(_)
@@ -305,7 +310,7 @@ impl SimpleInvocation {
             | Self::Queue(_)
             | Self::Dequeue(_)
             | Self::Dispatch(_)
-            | Self::Ledger(_) => &[],
+            | Self::Ledger(_) => Vec::new(),
         }
     }
 
@@ -618,14 +623,15 @@ fn managed_request(child: Option<&str>, parent: Option<&str>, request: &HarnessR
 
 fn harness_call(
     app: &dyn ManagedApplication,
-    operation: &str,
+    operation: CallOperation,
     payload: Value,
 ) -> Result<HarnessServiceResponse, CallFailure> {
     let request: HarnessRequest =
         serde_json::from_value(payload["harness"].clone()).map_err(|_| CallFailure::Invalid)?;
-    let payload = crate::validated_payload(operation, payload).map_err(|_| CallFailure::Invalid)?;
-    let response = app.call(operation, payload)?;
-    crate::protocol::bounded_response(&response).map_err(|_| CallFailure::Invalid)?;
+    let payload =
+        crate::call::validated_payload(operation, payload).map_err(|_| CallFailure::Invalid)?;
+    let response = app.call(operation.as_str(), payload)?;
+    crate::call::bounded_response(&response).map_err(|_| CallFailure::Invalid)?;
     let response: HarnessServiceResponse =
         serde_json::from_value(response).map_err(|_| CallFailure::Invalid)?;
     response
@@ -645,10 +651,10 @@ fn binding(
         session_id: session_id.to_owned(),
     };
     let value = app.call(
-        MANAGED_DELEGATION_BINDING_OPERATION,
+        DELEGATED_BINDING.as_str(),
         serde_json::to_value(&request).map_err(|_| CallFailure::Invalid)?,
     )?;
-    crate::protocol::bounded_response(&value).map_err(|_| CallFailure::Invalid)?;
+    crate::call::bounded_response(&value).map_err(|_| CallFailure::Invalid)?;
     let response: ManagedDelegationBindingResponse =
         serde_json::from_value(value).map_err(|_| CallFailure::Invalid)?;
     response
@@ -670,10 +676,10 @@ fn history(
     };
     request.validate().map_err(|_| CallFailure::Invalid)?;
     let value = app.call(
-        MANAGED_DELEGATION_HISTORY_OPERATION,
+        DELEGATED_HISTORY.as_str(),
         serde_json::to_value(&request).map_err(|_| CallFailure::Invalid)?,
     )?;
-    crate::protocol::bounded_response(&value).map_err(|_| CallFailure::Invalid)?;
+    crate::call::bounded_response(&value).map_err(|_| CallFailure::Invalid)?;
     let page: HarnessObservationPage =
         serde_json::from_value(value).map_err(|_| CallFailure::Invalid)?;
     request
@@ -791,7 +797,7 @@ fn delegate(
                 },
             };
             let payload = managed_request(Some(&child), Some(&scope.parent_session_id), &request);
-            match harness_call(app, "start", payload) {
+            match harness_call(app, CallOperation::Start, payload) {
                 Ok(HarnessServiceResponse {
                     kind: HarnessServiceResponseKind::Prepared { response: prepared },
                     ..
@@ -853,7 +859,7 @@ fn submit(
         },
     };
     let payload = managed_request(Some(child), None, &request);
-    match harness_call(app, "followup", payload)? {
+    match harness_call(app, CallOperation::Followup, payload)? {
         HarnessServiceResponse {
             kind: HarnessServiceResponseKind::Receipt { .. },
             ..
@@ -968,7 +974,11 @@ fn respond(
             },
         },
     };
-    let result = harness_call(app, "respond", managed_request(Some(child), None, &request));
+    let result = harness_call(
+        app,
+        CallOperation::Respond,
+        managed_request(Some(child), None, &request),
+    );
     match result {
         Ok(_) => Outcome::ok(json!({
             "session_id": child,
@@ -1019,7 +1029,7 @@ fn interrupt(
     };
     let result = harness_call(
         app,
-        "interrupt",
+        CallOperation::Interrupt,
         managed_request(Some(child), None, &request),
     );
     match result {

@@ -29,7 +29,7 @@ mod tests;
 use super::ManagedHarnessError;
 use crate::ServerState;
 use bcode_agent_runtime::CancellationToken;
-use bcode_ipc::harness::ManagedSessionPollRequest;
+use bcode_plugin_sdk::managed_session::ManagedSessionPollRequest;
 use bcode_session_models::{ClientId, SessionId};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -83,7 +83,7 @@ impl ObservationWatches {
         client: ClientId,
         query: ManagedSessionPollRequest,
     ) {
-        let key = query.session_id;
+        let key = SessionId::from(query.session_id);
         let watch = {
             let Ok(mut live) = self.live.lock() else {
                 return;
@@ -134,7 +134,7 @@ impl ObservationWatches {
         parent: SessionId,
         query: ManagedSessionPollRequest,
     ) {
-        let key = query.session_id;
+        let key = SessionId::from(query.session_id);
         let watch = {
             let Ok(mut live) = self.live.lock() else {
                 return;
@@ -274,14 +274,14 @@ async fn drive(
             return "backend_unavailable";
         };
         let admitted = live
-            .managed_ingestion_caller(query.session_id, client)
+            .managed_ingestion_caller(SessionId::from(query.session_id), client)
             .await;
         drop(live);
-        if admitted.is_none() && !backend.native_session_busy(query.session_id) {
+        if admitted.is_none() && !backend.native_session_busy(SessionId::from(query.session_id)) {
             // Nothing needs the native process any more: release it so it does not hold this
             // daemon (or the conversation) until the daemon stops. Reopening resumes it.
             return match backend
-                .release_idle_transport(query.session_id, query.generation)
+                .release_idle_transport(SessionId::from(query.session_id), query.generation)
                 .await
             {
                 Ok(true) => "released_idle",
@@ -318,7 +318,8 @@ async fn drive(
                 // Effects run only for an admitted client; the daemon's own observation has
                 // none to run them for.
                 if let Some(caller) = &caller
-                    && act_for_client(backend.as_ref(), caller, query.session_id).await
+                    && act_for_client(backend.as_ref(), caller, SessionId::from(query.session_id))
+                        .await
                 {
                     delay = Duration::ZERO;
                 }
@@ -326,7 +327,12 @@ async fn drive(
             // The admitting client may have disconnected during the page; pick another
             // attached client (or observe as the daemon) before concluding the owner changed.
             Err(ManagedHarnessError::StaleOwner)
-                if state_changed_caller_or_left(state, query.session_id, admitted).await =>
+                if state_changed_caller_or_left(
+                    state,
+                    SessionId::from(query.session_id),
+                    admitted,
+                )
+                .await =>
             {
                 delay = MIN_IDLE_BACKOFF;
             }
@@ -384,7 +390,7 @@ async fn drive_delegated(
         };
         drop(live);
         // The idle transport is kept: the parent continues the child through it.
-        if !first && !backend.native_session_busy(query.session_id) {
+        if !first && !backend.native_session_busy(SessionId::from(query.session_id)) {
             return "settled";
         }
         first = false;
@@ -404,7 +410,7 @@ async fn drive_delegated(
                     wait > 0 && started.elapsed() >= Duration::from_millis(u64::from(wait / 2));
                 delay = next_delay(progress, waited, delay);
                 if backend
-                    .apply_agent_policy(&caller, query.session_id)
+                    .apply_agent_policy(&caller, SessionId::from(query.session_id))
                     .await
                     .unwrap_or(false)
                 {

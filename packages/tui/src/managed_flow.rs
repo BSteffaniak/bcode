@@ -326,7 +326,10 @@ pub fn answer_open_question(
 pub fn apply_queue_result(
     chat: &mut ActiveChat,
     withdrawal: Option<(String, bool)>,
-    result: Result<bcode_ipc::harness::ManagedQueuedInput, bcode_client::ClientError>,
+    result: Result<
+        bcode_plugin_sdk::managed_session::ManagedQueuedInput,
+        bcode_client::ClientError,
+    >,
 ) {
     let label = chat
         .app
@@ -367,7 +370,9 @@ pub fn apply_queue_result(
         };
         chat.app.set_status(status);
     }
-    chat.app.sync_managed_queue(&queue.queued);
+    let held: Vec<bcode_session_models::external_harness::QueuedNativeInput> =
+        queue.queued.into_iter().map(Into::into).collect();
+    chat.app.sync_managed_queue(&held);
 }
 
 /// Withdraw the newest queued message, returning its text to the composer when `edit`.
@@ -797,18 +802,17 @@ mod tests {
     fn queued_rows_follow_the_daemon_and_withdrawing_returns_text_to_edit() {
         let owner = bcode_session_models::SessionId::new();
         let mut chat = chat(owner);
-        let held =
-            |id: &str, text: &str| bcode_session_models::external_harness::QueuedNativeInput {
-                submission_id: id.into(),
-                attempt_id: "attempt".into(),
-                text: text.into(),
-                queued_at_ms: 1,
-            };
+        let held = |id: &str, text: &str| bcode_plugin_sdk::managed_session::QueuedNativeInput {
+            submission_id: id.into(),
+            attempt_id: "attempt".into(),
+            text: text.into(),
+            queued_at_ms: 1,
+        };
         // After a restart, held input reappears as queued rows; a re-queued identity keeps its row.
         apply_queue_result(
             &mut chat,
             None,
-            Ok(bcode_ipc::harness::ManagedQueuedInput {
+            Ok(bcode_plugin_sdk::managed_session::ManagedQueuedInput {
                 queued: vec![held("first.retry", "first"), held("second", "second")],
                 withdrawn: false,
             }),
@@ -835,7 +839,7 @@ mod tests {
         apply_queue_result(
             &mut chat,
             Some(("second".into(), true)),
-            Ok(bcode_ipc::harness::ManagedQueuedInput {
+            Ok(bcode_plugin_sdk::managed_session::ManagedQueuedInput {
                 queued: vec![held("first.retry", "first")],
                 withdrawn: true,
             }),
@@ -846,7 +850,7 @@ mod tests {
         apply_queue_result(
             &mut chat,
             Some(("first.retry".into(), false)),
-            Ok(bcode_ipc::harness::ManagedQueuedInput {
+            Ok(bcode_plugin_sdk::managed_session::ManagedQueuedInput {
                 queued: Vec::new(),
                 withdrawn: false,
             }),

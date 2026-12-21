@@ -2125,7 +2125,7 @@ pub enum TuiEffectResult {
         /// Withdrawal this answers, with whether its text returns to the composer.
         withdrawal: Option<(String, bool)>,
         /// Held input and whether the withdrawal took effect.
-        result: Result<bcode_ipc::harness::ManagedQueuedInput, ClientError>,
+        result: Result<bcode_plugin_sdk::managed_session::ManagedQueuedInput, ClientError>,
     },
     /// Result for one managed native setting change.
     ManagedSessionConfigured {
@@ -2141,7 +2141,7 @@ pub enum TuiEffectResult {
         /// Session that was being opened.
         session_id: SessionId,
         /// Canonical managed binding evidence.
-        binding: Box<bcode_ipc::ManagedSessionTargetSnapshot>,
+        binding: Box<bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot>,
     },
 }
 
@@ -4618,11 +4618,11 @@ fn submission_attach_error(error: TuiError) -> ClientError {
 async fn managed_binding(
     client: &BcodeClient,
     session_id: bcode_session_models::SessionId,
-) -> Result<Option<bcode_ipc::ManagedSessionTargetSnapshot>, ClientError> {
+) -> Result<Option<bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot>, ClientError> {
     Ok(client
         .managed_session_binding(session_id)
         .await?
-        .filter(|binding| binding.validate().is_ok() && binding.session_id == session_id))
+        .filter(|binding| binding.validate().is_ok() && binding.session_id == session_id.into()))
 }
 
 async fn require_model_submission_target(

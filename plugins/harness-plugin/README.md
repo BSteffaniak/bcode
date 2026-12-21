@@ -2,7 +2,7 @@
 
 The disableable `bcode_harness_plugin` (`bcode.harness`) exports `plugin_definition()` and
 five advanced tools/palette commands: `harness.start`, `inspect`, `followup`, `respond`, `interrupt`.
-Each accepts `request_json`, a bounded `ManagedSessionRequest` containing the shared
+Each accepts `request_json`, a bounded `managed-session/v1` `ManagedSessionCall` containing the shared
 `HarnessRequest`, optional `session_id` (instance inspection), optional creation-only
 `parent_session_id`, and optional explicit `assistance_destination_session_id`.
 Parentage and destination hints never grant response/approval/control authority; only the
@@ -55,8 +55,8 @@ form only.
   status, submission_id}` without waiting for the native turn. Session titles are not part of
   the open contract.
 * `harness.continue { session_id, prompt }` reads the child's retained target through the
-  `binding` operation and submits the next turn.
-* `harness.result { session_id, after? }` reads bounded canonical history (`history`
+  `delegated-binding` operation and submits the next turn.
+* `harness.result { session_id, after? }` reads bounded canonical history (`delegated-history`
   operation, which first drains one bounded native page) and returns activity
   (`running`, `settled`, `needs_attention`, `interrupted`, `failed`, `idle`, `unknown`), the
   latest result text preview, pending interactions (request ID, kind, prompt, tool and input
@@ -91,9 +91,11 @@ alone is not execution completion.
 
 ## Application callback
 
-The plugin requests `bcode.managed-session/v1`, not the native `bcode.harness/v1` service.
+The plugin requests `managed-session/v1` (declared in
+`packages/plugin-sdk/bpdl/managed-session.bpdl`), not the native `harness/v1` service.
 Operations map to `Open`, `Inspect | Observe | Reconcile`, `Submit`, `Respond`, `Interrupt`.
-The callback payload is the managed request object, not the outer request_json wrapper.
+The callback payload is the JSON form of the contract's `ManagedSessionCall`, validated with
+the contract's own rules (`bcode_plugin_sdk::managed_session`) before it leaves the plugin.
 The response is `ToolInvocationServiceResolution::Responded { payload }` containing a
 serialized `HarnessServiceResponse`; the plugin checks the exact operation/correlation,
 family, binding and generation using `validate_for`, bounds and reserializes it before

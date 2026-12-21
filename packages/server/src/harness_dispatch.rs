@@ -8,11 +8,10 @@ use crate::harness::{
     ManagedHarnessStore,
 };
 use bcode_harness_models::{HarnessRequestKind, HarnessServiceResponse};
-use bcode_ipc::harness::{
-    MANAGED_SESSION_INTERFACE_ID, MANAGED_SESSION_VERSION, ManagedSessionCall,
-    ManagedSessionOperation,
-};
 use bcode_ipc::{ErrorResponse, ManagedSessionRequest, ManagedSessionResponse};
+use bcode_plugin_sdk::managed_session::{
+    self as managed, CallOperation, ManagedSessionCall, contract, contract::client,
+};
 use bcode_session_models::{ClientId, SessionId};
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -96,7 +95,7 @@ pub trait ManagedSessionAdmission: Send + Sync {
     fn create_selected<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        request: &'a bcode_ipc::harness::ManagedSelectedStartRequest,
+        request: &'a bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest,
     ) -> Task<'a, HarnessOwner> {
         let _ = (caller, request);
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
@@ -132,9 +131,9 @@ pub trait ManagedSessionBackend: Send + Sync {
     fn execute_selected<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        request: bcode_ipc::harness::ManagedSelectedStartRequest,
+        request: bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest,
         selection: bcode_model::execution::ResolvedExecutionModel,
-    ) -> Task<'a, bcode_ipc::harness::ManagedSelectedStartResponse> {
+    ) -> Task<'a, bcode_plugin_sdk::managed_session::ManagedSelectedStartResponse> {
         let _ = (caller, request, selection);
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
     }
@@ -208,8 +207,8 @@ pub trait ManagedSessionBackend: Send + Sync {
     fn delegated_binding<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        request: &'a bcode_harness_models::ManagedDelegationBindingRequest,
-    ) -> Task<'a, bcode_harness_models::ManagedDelegationBindingResponse> {
+        request: &'a bcode_plugin_sdk::managed_session::ManagedDelegationBindingRequest,
+    ) -> Task<'a, bcode_plugin_sdk::managed_session::ManagedDelegationBindingResponse> {
         let _ = (caller, request);
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
     }
@@ -218,7 +217,7 @@ pub trait ManagedSessionBackend: Send + Sync {
     fn delegated_history<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        request: &'a bcode_harness_models::ManagedDelegationHistoryRequest,
+        request: &'a bcode_plugin_sdk::managed_session::ManagedDelegationHistoryRequest,
     ) -> Task<'a, bcode_harness_models::HarnessObservationPage> {
         let _ = (caller, request);
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
@@ -229,7 +228,7 @@ pub trait ManagedSessionBackend: Send + Sync {
     fn poll_observations<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        query: &'a bcode_ipc::harness::ManagedSessionPollRequest,
+        query: &'a bcode_plugin_sdk::managed_session::ManagedSessionPollRequest,
         wait_millis: u32,
     ) -> Task<'a, usize> {
         let _ = (caller, query, wait_millis);
@@ -241,7 +240,7 @@ pub trait ManagedSessionBackend: Send + Sync {
     /// other effects (see `docs/daemon-dormancy.md`).
     fn poll_owned_observations<'a>(
         &'a self,
-        query: &'a bcode_ipc::harness::ManagedSessionPollRequest,
+        query: &'a bcode_plugin_sdk::managed_session::ManagedSessionPollRequest,
         wait_millis: u32,
     ) -> Task<'a, usize> {
         let _ = (query, wait_millis);
@@ -258,7 +257,7 @@ pub trait ManagedSessionBackend: Send + Sync {
     fn watch_observations<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        query: &'a bcode_ipc::harness::ManagedSessionPollRequest,
+        query: &'a bcode_plugin_sdk::managed_session::ManagedSessionPollRequest,
     ) -> Task<'a, ()> {
         let _ = (caller, query);
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
@@ -600,16 +599,18 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     fn execute_selected<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        request: bcode_ipc::harness::ManagedSelectedStartRequest,
+        request: bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest,
         selection: bcode_model::execution::ResolvedExecutionModel,
-    ) -> Task<'a, bcode_ipc::harness::ManagedSelectedStartResponse> {
+    ) -> Task<'a, bcode_plugin_sdk::managed_session::ManagedSelectedStartResponse> {
         Box::pin(async move {
             request
                 .validate()
                 .map_err(|_| ManagedHarnessError::Invalid)?;
+            let requested =
+                bcode_model::execution::ExecutionModelSelection::from(request.selection.clone());
             if selection.requested.model_id != request.selection.model_id
                 || selection.target.model.model_id != request.selection.model_id
-                || Some(&selection.target.route) != request.selection.route.as_ref()
+                || Some(&selection.target.route) != requested.route.as_ref()
                 || selection.target.native_model_id != request.selection.model_id
             {
                 return Err(ManagedHarnessError::Conflict);
@@ -619,8 +620,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 .account_reference
                 .as_ref()
                 .is_some_and(|account| selection.target.account_reference.as_ref() != Some(account))
-                || selection.requested.route != request.selection.route
-                || selection.requested.account_reference != request.selection.account_reference
+                || selection.requested.route != requested.route
+                || selection.requested.account_reference != requested.account_reference
             {
                 return Err(ManagedHarnessError::Conflict);
             }
@@ -683,10 +684,12 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                     .confirmed_model_id
                     .clone_from(&evidence.effective_model_id);
             }
-            Ok(bcode_ipc::harness::ManagedSelectedStartResponse {
-                selection,
-                response,
-            })
+            Ok(
+                bcode_plugin_sdk::managed_session::ManagedSelectedStartResponse {
+                    selection: selection.into(),
+                    response,
+                },
+            )
         })
     }
 
@@ -783,7 +786,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     fn watch_observations<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        query: &'a bcode_ipc::harness::ManagedSessionPollRequest,
+        query: &'a bcode_plugin_sdk::managed_session::ManagedSessionPollRequest,
     ) -> Task<'a, ()> {
         Box::pin(async move {
             let ManagedCaller::Client(client) = caller else {
@@ -800,7 +803,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     fn poll_observations<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        query: &'a bcode_ipc::harness::ManagedSessionPollRequest,
+        query: &'a bcode_plugin_sdk::managed_session::ManagedSessionPollRequest,
         wait_millis: u32,
     ) -> Task<'a, usize> {
         Box::pin(async move {
@@ -812,10 +815,10 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 .upgrade()
                 .ok_or(ManagedHarnessError::Unavailable)?;
             query.validate().map_err(|_| ManagedHarnessError::Invalid)?;
-            self.refuse_released(query.session_id, query.generation)?;
+            self.refuse_released(SessionId::from(query.session_id), query.generation)?;
             let snapshot = state
                 .sessions
-                .session_external_harness_state(query.session_id)
+                .session_external_harness_state(SessionId::from(query.session_id))
                 .await
                 .map_err(|_| ManagedHarnessError::Storage)?
                 .ok_or(ManagedHarnessError::Conflict)?;
@@ -871,8 +874,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     fn delegated_binding<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        request: &'a bcode_harness_models::ManagedDelegationBindingRequest,
-    ) -> Task<'a, bcode_harness_models::ManagedDelegationBindingResponse> {
+        request: &'a bcode_plugin_sdk::managed_session::ManagedDelegationBindingRequest,
+    ) -> Task<'a, bcode_plugin_sdk::managed_session::ManagedDelegationBindingResponse> {
         Box::pin(async move {
             request
                 .validate()
@@ -892,9 +895,11 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             // Absence reveals nothing about other sessions and grants no authority.
             match state.sessions.session_summary(child).await {
                 Err(bcode_session::SessionError::NotFound(_)) => {
-                    return Ok(bcode_harness_models::ManagedDelegationBindingResponse {
-                        binding: None,
-                    });
+                    return Ok(
+                        bcode_plugin_sdk::managed_session::ManagedDelegationBindingResponse {
+                            binding: None,
+                        },
+                    );
                 }
                 Err(_) => return Err(ManagedHarnessError::Storage),
                 Ok(_) => {}
@@ -911,15 +916,15 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 return Err(ManagedHarnessError::StaleOwner);
             }
             let generation = snapshot.owner.generation;
-            let binding =
-                snapshot
-                    .target
-                    .map(|target| bcode_harness_models::ManagedDelegationBinding {
-                        session_id: child.to_string(),
-                        instance: snapshot.instance,
-                        target,
-                    });
-            let response = bcode_harness_models::ManagedDelegationBindingResponse { binding };
+            let binding = snapshot.target.map(|target| {
+                bcode_plugin_sdk::managed_session::ManagedDelegationBinding {
+                    session_id: child.to_string(),
+                    instance: snapshot.instance,
+                    target,
+                }
+            });
+            let response =
+                bcode_plugin_sdk::managed_session::ManagedDelegationBindingResponse { binding };
             response
                 .validate_for(request)
                 .map_err(|_| ManagedHarnessError::Storage)?;
@@ -937,7 +942,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     fn delegated_history<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        request: &'a bcode_harness_models::ManagedDelegationHistoryRequest,
+        request: &'a bcode_plugin_sdk::managed_session::ManagedDelegationHistoryRequest,
     ) -> Task<'a, bcode_harness_models::HarnessObservationPage> {
         Box::pin(async move {
             request
@@ -1087,8 +1092,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                     HarnessRequestKind::Submit { .. },
                 ) if *parent != owner.session_id => Some((
                     *parent,
-                    bcode_ipc::harness::ManagedSessionPollRequest {
-                        session_id: owner.session_id,
+                    bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
+                        session_id: owner.session_id.into(),
                         instance_id: call.harness.instance.instance_id.clone(),
                         generation: owner.generation,
                         limit: DELEGATED_WATCH_PAGE_LIMIT,
@@ -1140,7 +1145,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     }
     fn poll_owned_observations<'a>(
         &'a self,
-        query: &'a bcode_ipc::harness::ManagedSessionPollRequest,
+        query: &'a bcode_plugin_sdk::managed_session::ManagedSessionPollRequest,
         wait_millis: u32,
     ) -> Task<'a, usize> {
         Box::pin(async move {
@@ -1149,10 +1154,10 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 .upgrade()
                 .ok_or(ManagedHarnessError::Unavailable)?;
             query.validate().map_err(|_| ManagedHarnessError::Invalid)?;
-            self.refuse_released(query.session_id, query.generation)?;
+            self.refuse_released(SessionId::from(query.session_id), query.generation)?;
             let snapshot = state
                 .sessions
-                .session_external_harness_state(query.session_id)
+                .session_external_harness_state(SessionId::from(query.session_id))
                 .await
                 .map_err(|_| ManagedHarnessError::Storage)?
                 .ok_or(ManagedHarnessError::Conflict)?;
@@ -1162,7 +1167,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 return Err(ManagedHarnessError::StaleOwner);
             }
             let owner = crate::harness::CanonicalHarnessStore::new(&state)
-                .current_owner(query.session_id)
+                .current_owner(SessionId::from(query.session_id))
                 .await?;
             let application = crate::harness::ManagedHarnessApplication::for_daemon_observation(
                 &state,
@@ -1419,7 +1424,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             placement: bcode_harness_models::HarnessPlacement::NextTurn,
         };
         let call = ManagedSessionCall {
-            session_id: Some(session_id),
+            session_id: Some(session_id.into()),
             parent_session_id: None,
             assistance_destination_session_id: None,
             harness: bcode_harness_models::HarnessRequest {
@@ -1467,7 +1472,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 uuid::Uuid::new_v4()
             );
             let call = ManagedSessionCall {
-                session_id: Some(session_id),
+                session_id: Some(session_id.into()),
                 parent_session_id: None,
                 assistance_destination_session_id: None,
                 harness: bcode_harness_models::HarnessRequest {
@@ -1585,7 +1590,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             .map_err(|_| ManagedHarnessError::Storage)?
             .ok_or(ManagedHarnessError::Conflict)?;
         let call = ManagedSessionCall {
-            session_id: Some(child),
+            session_id: Some(child.into()),
             harness: bcode_harness_models::HarnessRequest {
                 schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
                 request_id: format!("delegated-admission:{}", uuid::Uuid::new_v4()),
@@ -1934,98 +1939,108 @@ async fn after_observe(
     }
 }
 
-/// Read or withdraw input held for an interactive client's own session.
-async fn dispatch_queued_input(
-    state: &Arc<crate::ServerState>,
-    caller: ManagedCaller,
+/// The response frame carrying endpoint `E`'s `response`.
+fn respond<E: bcode_plugin_sdk::TypedServiceEndpoint>(
+    response: &E::Response,
+) -> Result<ManagedSessionResponse, ErrorResponse>
+where
+    E::Response: serde::Serialize,
+{
+    ManagedSessionResponse::new::<E>(response).map_err(|_| failure(ManagedHarnessError::Invalid))
+}
+
+/// Decode endpoint `E`'s request from `request`'s frame.
+fn decode<E: bcode_plugin_sdk::TypedServiceEndpoint>(
     request: &ManagedSessionRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
-    let query: bcode_ipc::harness::ManagedQueuedInputRequest =
-        serde_json::from_str(&request.request_json)
-            .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+) -> Result<E::Request, ErrorResponse>
+where
+    E::Request: serde::de::DeserializeOwned,
+{
+    request
+        .decode::<E>()
+        .map_err(|_| failure(ManagedHarnessError::Invalid))
+}
+
+/// Admit an interactive client to its own selected session.
+async fn admit_client_session(
+    state: &Arc<crate::ServerState>,
+    caller: &ManagedCaller,
+    session_id: SessionId,
+) -> Result<(), ErrorResponse> {
     let ManagedCaller::Client(client) = caller else {
         return Err(failure(ManagedHarnessError::Unsupported));
     };
-    crate::session_operations::require_selected_location(state, query.session_id)
+    crate::session_operations::require_selected_location(state, session_id)
         .await
         .map_err(|_| failure(ManagedHarnessError::StaleOwner))?;
     if state
-        .active_session_namespace_mismatch(query.session_id, client)
+        .active_session_namespace_mismatch(session_id, *client)
         .await
         .is_some()
     {
         return Err(failure(ManagedHarnessError::StaleOwner));
     }
-    let withdrawn = match (&query.withdraw, request.operation) {
-        (Some(submission_id), ManagedSessionOperation::WithdrawQueuedInput) => {
+    Ok(())
+}
+
+/// Read, or withdraw one of, the input held for an interactive client's own session.
+async fn dispatch_queued_input(
+    state: &Arc<crate::ServerState>,
+    caller: &ManagedCaller,
+    session_id: SessionId,
+    withdraw: Option<&str>,
+) -> Result<managed::ManagedQueuedInput, ErrorResponse> {
+    admit_client_session(state, caller, session_id).await?;
+    let withdrawn = match withdraw {
+        Some(submission_id) => {
             let backend = state
                 .managed_sessions
                 .get()
                 .ok_or_else(|| failure(ManagedHarnessError::Unavailable))?;
             backend
-                .withdraw_queued_input(query.session_id, submission_id)
+                .withdraw_queued_input(session_id, submission_id)
                 .await
                 .map_err(failure)?
         }
-        (None, ManagedSessionOperation::QueuedInput) => false,
-        _ => return Err(failure(ManagedHarnessError::Invalid)),
+        None => false,
     };
     let queued = state
         .sessions
-        .native_input_queue(
-            query.session_id,
-            bcode_session::NativeInputQueueChange::List,
-        )
+        .native_input_queue(session_id, bcode_session::NativeInputQueueChange::List)
         .await
         .map_err(|_| failure(ManagedHarnessError::Storage))?;
-    auth_response(&bcode_ipc::harness::ManagedQueuedInput { queued, withdrawn })
+    Ok(managed::ManagedQueuedInput {
+        queued: queued.into_iter().map(Into::into).collect(),
+        withdrawn,
+    })
 }
 
 async fn dispatch_binding(
     state: &Arc<crate::ServerState>,
-    caller: ManagedCaller,
-    request: &ManagedSessionRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Query {
-        session_id: SessionId,
-    }
-    let query: Query = serde_json::from_str(&request.request_json)
-        .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-    let ManagedCaller::Client(client) = caller else {
-        return Err(failure(ManagedHarnessError::Unsupported));
-    };
-    crate::session_operations::require_selected_location(state, query.session_id)
-        .await
-        .map_err(|_| failure(ManagedHarnessError::StaleOwner))?;
-    if state
-        .active_session_namespace_mismatch(query.session_id, client)
-        .await
-        .is_some()
-    {
-        return Err(failure(ManagedHarnessError::StaleOwner));
-    }
+    caller: &ManagedCaller,
+    session_id: SessionId,
+) -> Result<Option<managed::ManagedSessionTargetSnapshot>, ErrorResponse> {
+    admit_client_session(state, caller, session_id).await?;
     let canonical = state
         .sessions
-        .session_external_harness_state(query.session_id)
+        .session_external_harness_state(session_id)
         .await
         .map_err(|_| failure(ManagedHarnessError::Storage))?;
     if let Some(value) = &canonical {
-        if value.owner.session_id != query.session_id {
+        if value.owner.session_id != session_id {
             return Err(failure(ManagedHarnessError::StaleOwner));
         }
         if let Some(target) = &value.target {
             target
-                .validate_owner(&query.session_id.to_string(), value.owner.generation)
+                .validate_owner(&session_id.to_string(), value.owner.generation)
                 .map_err(|_| failure(ManagedHarnessError::Storage))?;
         }
     }
     let snapshot = canonical.and_then(|value| {
         value
             .target
-            .map(|target| bcode_ipc::harness::ManagedSessionTargetSnapshot {
-                session_id: value.owner.session_id,
+            .map(|target| managed::ManagedSessionTargetSnapshot {
+                session_id: value.owner.session_id.into(),
                 instance: value.instance,
                 target,
             })
@@ -2034,18 +2049,18 @@ async fn dispatch_binding(
         value
             .validate()
             .map_err(|_| failure(ManagedHarnessError::Storage))?;
-        if value.session_id != query.session_id {
+        if SessionId::from(value.session_id) != session_id {
             return Err(failure(ManagedHarnessError::StaleOwner));
         }
     }
-    auth_response(&snapshot)
+    Ok(snapshot)
 }
 
 async fn dispatch_attachment_poll(
     state: &Arc<crate::ServerState>,
     caller: &ManagedCaller,
-    query: &bcode_ipc::harness::ManagedSessionPollRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
+    query: &managed::ManagedSessionPollRequest,
+) -> Result<(), ErrorResponse> {
     query
         .validate()
         .map_err(|_| failure(ManagedHarnessError::Invalid))?;
@@ -2056,17 +2071,14 @@ async fn dispatch_attachment_poll(
         .poll_observations(caller, query, 0)
         .await
         .map_err(failure)?;
-    Ok(ManagedSessionResponse {
-        schema_version: MANAGED_SESSION_VERSION,
-        response_json: "{\"committed\":true}".into(),
-    })
+    Ok(())
 }
 
 async fn dispatch_attachment_watch(
     state: &Arc<crate::ServerState>,
     caller: &ManagedCaller,
-    query: &bcode_ipc::harness::ManagedSessionPollRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
+    query: &managed::ManagedSessionPollRequest,
+) -> Result<(), ErrorResponse> {
     query
         .validate()
         .map_err(|_| failure(ManagedHarnessError::Invalid))?;
@@ -2077,10 +2089,7 @@ async fn dispatch_attachment_watch(
         .watch_observations(caller, query)
         .await
         .map_err(failure)?;
-    Ok(ManagedSessionResponse {
-        schema_version: MANAGED_SESSION_VERSION,
-        response_json: "{\"committed\":true,\"watching\":true}".into(),
-    })
+    Ok(())
 }
 
 /// Reconstructed end evidence for a transport whose daemon ended without releasing it (for
@@ -2139,7 +2148,7 @@ async fn abandoned_transport(
 }
 
 fn recovery_intent(
-    query: &bcode_ipc::harness::ManagedSessionRecoveryRequest,
+    query: &bcode_plugin_sdk::managed_session::ManagedSessionRecoveryRequest,
     snapshot: bcode_session_models::external_harness::ExternalHarnessState,
     sequence: u64,
     release: bcode_session_models::external_harness::ExternalHarnessTransportRelease,
@@ -2213,11 +2222,12 @@ async fn preflight_recovery_resume(
 async fn dispatch_recovery(
     state: &Arc<crate::ServerState>,
     caller: &ManagedCaller,
-    query: bcode_ipc::harness::ManagedSessionRecoveryRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
+    query: bcode_plugin_sdk::managed_session::ManagedSessionRecoveryRequest,
+) -> Result<HarnessServiceResponse, ErrorResponse> {
     query
         .validate()
         .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+    let session_id = SessionId::from(query.session_id);
     if !crate::harness::recovery_published() {
         return Err(failure(ManagedHarnessError::Unsupported));
     }
@@ -2225,12 +2235,12 @@ async fn dispatch_recovery(
     let admission = crate::harness::CanonicalManagedAdmission::new(store.clone());
     // Caller authorization precedes release discovery and all plugin preflight/native effects.
     admission
-        .authorize_recovery_request(caller, query.session_id)
+        .authorize_recovery_request(caller, session_id)
         .await
         .map_err(failure)?;
     let snapshot = state
         .sessions
-        .session_external_harness_state(query.session_id)
+        .session_external_harness_state(session_id)
         .await
         .map_err(|_| failure(ManagedHarnessError::Storage))?
         .ok_or_else(|| failure(ManagedHarnessError::Conflict))?;
@@ -2250,7 +2260,7 @@ async fn dispatch_recovery(
         && snapshot.owner.daemon_id == state.daemon_status.instance_id
         && let Some(backend) = state.managed_sessions.get()
     {
-        if let Err(error) = backend.release_ended_transport(query.session_id).await {
+        if let Err(error) = backend.release_ended_transport(session_id).await {
             tracing::warn!(target: "bcode_server::harness", category = %error, "ended native transport could not be released for recovery");
             return Err(failure(error));
         }
@@ -2270,7 +2280,7 @@ async fn dispatch_recovery(
     };
     let summary = state
         .sessions
-        .session_summary(query.session_id)
+        .session_summary(session_id)
         .await
         .map_err(|_| failure(ManagedHarnessError::Storage))?;
     let (request, recovery) = recovery_intent(
@@ -2300,22 +2310,17 @@ async fn dispatch_recovery(
         .get()
         .ok_or_else(|| failure(ManagedHarnessError::Unavailable))?;
     let call = ManagedSessionCall {
-        session_id: Some(query.session_id),
+        session_id: Some(session_id.into()),
         harness: request,
         parent_session_id: None,
         assistance_destination_session_id: None,
     };
     // Canonical intent was CAS-published first. The retained claim authorizes one resume;
     // dropped acknowledgements remain uncertain and never trigger input/native replay.
-    let response = backend
+    backend
         .resume_recovery(caller, owner, call)
         .await
-        .map_err(failure)?;
-    Ok(ManagedSessionResponse {
-        schema_version: MANAGED_SESSION_VERSION,
-        response_json: serde_json::to_string(&response)
-            .map_err(|_| failure(ManagedHarnessError::Invalid))?,
-    })
+        .map_err(failure)
 }
 
 #[cfg(test)]
@@ -2480,13 +2485,13 @@ mod recovery_route_tests {
         let state = Arc::new(crate::tests::test_server_state(
             crate::SessionManager::default(),
         ));
-        let query = bcode_ipc::harness::ManagedSessionRecoveryRequest {
-            session_id: SessionId::new(),
+        let query = bcode_plugin_sdk::managed_session::ManagedSessionRecoveryRequest {
+            session_id: SessionId::new().into(),
             instance_id: "fixture".into(),
             expected_generation: 1,
             recovery_id: "explicit".into(),
         };
-        let session_id = query.session_id;
+        let session_id = SessionId::from(query.session_id);
         assert!(
             dispatch_recovery(
                 &state,
@@ -2509,46 +2514,41 @@ async fn dispatch_registration_request(
     let ManagedCaller::Client(client_id) = caller else {
         return Err(failure(ManagedHarnessError::Unsupported));
     };
-    let value = match request.operation {
-        ManagedSessionOperation::CommitRegistration => {
-            let query: bcode_ipc::harness::ManagedRegistrationCommitRequest =
-                serde_json::from_str(&request.request_json)
-                    .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-            serde_json::to_string(
+    match request.operation.as_str() {
+        operation if operation == contract::OP_COMMIT_REGISTRATION.as_str() => {
+            let query = decode::<client::CommitRegistrationEndpoint>(request)?.request;
+            respond::<client::CommitRegistrationEndpoint>(
                 &crate::harness::commit_registration(state, *client_id, query)
                     .await
                     .map_err(failure)?,
             )
         }
-        ManagedSessionOperation::RegistrationSnapshot => {
+        operation if operation == contract::OP_REGISTRATION_SNAPSHOT.as_str() => {
+            decode::<client::RegistrationSnapshotEndpoint>(request)?;
             let view =
                 crate::harness::configuration_views::declarative_for_client(state, *client_id)
                     .await
                     .map_err(failure)?;
-            serde_json::to_string(
+            respond::<client::RegistrationSnapshotEndpoint>(
                 &crate::harness::registration_snapshot(&view)
                     .await
                     .map_err(failure)?,
             )
         }
-        ManagedSessionOperation::RegistrationResolution => {
+        operation if operation == contract::OP_REGISTRATION_RESOLUTION.as_str() => {
+            decode::<client::RegistrationResolutionEndpoint>(request)?;
             let view =
                 crate::harness::configuration_views::declarative_for_client(state, *client_id)
                     .await
                     .map_err(failure)?;
-            serde_json::to_string(
+            respond::<client::RegistrationResolutionEndpoint>(
                 &crate::harness::registration_resolution(&view)
                     .await
                     .map_err(failure)?,
             )
         }
-        _ => return Err(failure(ManagedHarnessError::Invalid)),
+        _ => Err(failure(ManagedHarnessError::Invalid)),
     }
-    .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-    Ok(ManagedSessionResponse {
-        schema_version: MANAGED_SESSION_VERSION,
-        response_json: value,
-    })
 }
 
 async fn dispatch_execution_catalog_request(
@@ -2556,24 +2556,15 @@ async fn dispatch_execution_catalog_request(
     caller: &ManagedCaller,
     request: &ManagedSessionRequest,
 ) -> Result<ManagedSessionResponse, ErrorResponse> {
-    if matches!(
-        request.operation,
-        ManagedSessionOperation::CommitRegistration
-            | ManagedSessionOperation::RegistrationSnapshot
-            | ManagedSessionOperation::RegistrationResolution
-    ) {
-        return dispatch_registration_request(state, caller, request).await;
-    }
-    if request.operation == ManagedSessionOperation::PrepareCandidate {
+    let operation = request.operation.as_str();
+    if operation == contract::OP_PREPARE_CANDIDATE.as_str() {
         let ManagedCaller::Client(client_id) = caller else {
             return Err(failure(ManagedHarnessError::Unsupported));
         };
         if state.client_runtime_context(*client_id).await.is_none() {
             return Err(failure(ManagedHarnessError::StaleOwner));
         }
-        let query: bcode_harness_models::HarnessPrepareCandidateRequest =
-            serde_json::from_str(&request.request_json)
-                .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+        let query = decode::<client::PrepareCandidateEndpoint>(request)?.request;
         let response = HarnessPluginTransport::with_view(
             Arc::clone(state),
             crate::harness::configuration_views::for_client(state, *client_id)
@@ -2583,97 +2574,45 @@ async fn dispatch_execution_catalog_request(
         .prepare_candidate(&query)
         .await
         .map_err(failure)?;
-        let response_json =
-            serde_json::to_string(&response).map_err(|_| failure(ManagedHarnessError::Invalid))?;
-        if response_json.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
-            return Err(failure(ManagedHarnessError::Invalid));
-        }
-        return Ok(ManagedSessionResponse {
-            schema_version: MANAGED_SESSION_VERSION,
-            response_json,
-        });
+        return respond::<client::PrepareCandidateEndpoint>(&response);
     }
-    if request.operation == ManagedSessionOperation::DiscoverCandidates {
-        let query: bcode_ipc::harness::ManagedCandidatesRequest =
-            serde_json::from_str(&request.request_json)
-                .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+    if operation == contract::OP_DISCOVER_CANDIDATES.as_str() {
+        let query = decode::<client::DiscoverCandidatesEndpoint>(request)?.request;
         let response = crate::harness::execution_catalog::discover_candidates(state, caller, query)
             .await
             .map_err(failure)?;
-        let response_json =
-            serde_json::to_string(&response).map_err(|_| failure(ManagedHarnessError::Invalid))?;
-        if response_json.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
-            return Err(failure(ManagedHarnessError::Invalid));
-        }
-        return Ok(ManagedSessionResponse {
-            schema_version: MANAGED_SESSION_VERSION,
-            response_json,
-        });
+        return respond::<client::DiscoverCandidatesEndpoint>(&response);
     }
-    if matches!(
-        request.operation,
-        ManagedSessionOperation::ExecutionCatalog | ManagedSessionOperation::StartSelected
-    ) {
-        let json = if request.operation == ManagedSessionOperation::ExecutionCatalog {
-            let query = request.decode_execution_catalog()
-                .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-            let catalog = crate::harness::execution_catalog::discover(state, caller, query)
-                .await.map_err(failure)?;
-            serde_json::to_string(&catalog)
-        } else {
-            let query = request.decode_selected_start()
-                .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-            let response = crate::harness::execution_catalog::start_selected(state, caller, query)
-                .await.map_err(|error| {
-                    if error == ManagedHarnessError::Unsupported {
-                        ErrorResponse::new(
-                            "managed_selected_start_persistence_required",
-                            "selected start requires canonical model/open correlation; no native mutation was attempted",
-                        )
-                    } else {
-                        failure(error)
-                    }
-                })?;
-            serde_json::to_string(&response)
-        }.map_err(|_| failure(ManagedHarnessError::Invalid))?;
-        if json.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
-            return Err(failure(ManagedHarnessError::Invalid));
-        }
-        return Ok(ManagedSessionResponse {
-            schema_version: MANAGED_SESSION_VERSION,
-            response_json: json,
-        });
+    if operation == contract::OP_EXECUTION_CATALOG.as_str() {
+        let query = decode::<client::ExecutionCatalogEndpoint>(request)?.request;
+        query
+            .validate()
+            .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+        let catalog = crate::harness::execution_catalog::discover(state, caller, query)
+            .await
+            .map_err(failure)?;
+        return respond::<client::ExecutionCatalogEndpoint>(&catalog);
     }
-    Err(failure(ManagedHarnessError::Invalid))
-}
-
-async fn dispatch_auth_operation(
-    state: &Arc<crate::ServerState>,
-    caller: ManagedCaller,
-    request: ManagedSessionRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
-    if request.operation == ManagedSessionOperation::AuthPrepare {
-        return prepare_client_terminal(state, caller, request).await;
+    if operation == contract::OP_START_SELECTED.as_str() {
+        let query = decode::<client::StartSelectedEndpoint>(request)?.request;
+        query
+            .validate()
+            .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+        let response = crate::harness::execution_catalog::start_selected(state, caller, query)
+            .await
+            .map_err(|error| {
+                if error == ManagedHarnessError::Unsupported {
+                    ErrorResponse::new(
+                        "managed_selected_start_persistence_required",
+                        "selected start requires canonical model/open correlation; no native mutation was attempted",
+                    )
+                } else {
+                    failure(error)
+                }
+            })?;
+        return respond::<client::StartSelectedEndpoint>(&response);
     }
-    if matches!(
-        request.operation,
-        ManagedSessionOperation::AuthHandoff | ManagedSessionOperation::AuthReaped
-    ) {
-        return prepare_handoff(state, caller, request).await;
-    }
-    if matches!(
-        request.operation,
-        ManagedSessionOperation::AuthContinue
-            | ManagedSessionOperation::AuthStatus
-            | ManagedSessionOperation::AuthAcknowledge
-    ) && serde_json::from_str::<bcode_ipc::harness::ManagedSessionHandoffRequest>(
-        &request.request_json,
-    )
-    .is_ok()
-    {
-        return prepare_handoff(state, caller, request).await;
-    }
-    return Box::pin(dispatch_auth(state, caller, request)).await;
+    dispatch_registration_request(state, caller, request).await
 }
 
 pub(crate) async fn dispatch(
@@ -2681,140 +2620,176 @@ pub(crate) async fn dispatch(
     caller: ManagedCaller,
     request: ManagedSessionRequest,
 ) -> Result<ManagedSessionResponse, ErrorResponse> {
-    let operation = request.operation;
-    let result = Box::pin(dispatch_request(state, caller, request)).await;
+    let binding = request.operation == contract::OP_BINDING.as_str();
+    let result = Box::pin(dispatch_request(state, caller, &request)).await;
     if let Err(error) = &result {
-        if operation == ManagedSessionOperation::Binding {
+        let operation = request.operation.as_str();
+        if binding {
             // A refused binding lookup makes a client open a managed session as an ordinary
             // one, so it is worth a trace in an ordinary log.
-            tracing::info!(target: "bcode_server::harness", operation = operation.as_str(), code = %error.code, "managed session binding lookup refused");
+            tracing::info!(target: "bcode_server::harness", operation, code = %error.code, "managed session binding lookup refused");
         } else {
-            tracing::debug!(target: "bcode_server::harness", operation = operation.as_str(), code = %error.code, "managed session request refused");
+            tracing::debug!(target: "bcode_server::harness", operation, code = %error.code, "managed session request refused");
         }
     }
     result
 }
 
-const fn execution_catalog_operation(operation: ManagedSessionOperation) -> bool {
-    matches!(
-        operation,
-        ManagedSessionOperation::CommitRegistration
-            | ManagedSessionOperation::RegistrationSnapshot
-            | ManagedSessionOperation::RegistrationResolution
-            | ManagedSessionOperation::PrepareCandidate
-            | ManagedSessionOperation::DiscoverCandidates
-            | ManagedSessionOperation::ExecutionCatalog
-            | ManagedSessionOperation::StartSelected
-    )
+/// The operations served by the execution catalog and registration routes.
+fn execution_catalog_operation(operation: &str) -> bool {
+    [
+        contract::OP_COMMIT_REGISTRATION,
+        contract::OP_REGISTRATION_SNAPSHOT,
+        contract::OP_REGISTRATION_RESOLUTION,
+        contract::OP_PREPARE_CANDIDATE,
+        contract::OP_DISCOVER_CANDIDATES,
+        contract::OP_EXECUTION_CATALOG,
+        contract::OP_START_SELECTED,
+    ]
+    .iter()
+    .any(|candidate| candidate.as_str() == operation)
 }
 
 async fn dispatch_request(
     state: &Arc<crate::ServerState>,
     caller: ManagedCaller,
-    request: ManagedSessionRequest,
+    request: &ManagedSessionRequest,
 ) -> Result<ManagedSessionResponse, ErrorResponse> {
-    request
-        .validate_envelope()
-        .map_err(|message| ErrorResponse::new("managed_session_invalid", message))?;
+    if request.frame.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
+        return Err(ErrorResponse::new(
+            "managed_session_invalid",
+            "managed session request exceeds bound",
+        ));
+    }
     if state
         .shutdown_requested
         .load(std::sync::atomic::Ordering::SeqCst)
     {
         return Err(failure(ManagedHarnessError::Unavailable));
     }
-    if execution_catalog_operation(request.operation) {
-        return dispatch_execution_catalog_request(state, &caller, &request).await;
+    let operation = request.operation.as_str();
+    if let Some(operation) = CallOperation::from_operation(operation) {
+        return dispatch_call(state, &caller, operation, request).await;
     }
-    if request.operation == ManagedSessionOperation::Recover {
-        let query = request
-            .decode_recovery()
-            .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-        return dispatch_recovery(state, &caller, query).await;
+    if execution_catalog_operation(operation) {
+        return dispatch_execution_catalog_request(state, &caller, request).await;
     }
-    if request.operation.is_auth() {
+    if managed::is_auth_operation(operation) {
         return Box::pin(dispatch_auth_operation(state, caller, request)).await;
     }
-    if request.operation == ManagedSessionOperation::Observe
-        && let Ok(query) = serde_json::from_str::<bcode_ipc::harness::ManagedSessionPollRequest>(
-            &request.request_json,
-        )
-    {
-        return dispatch_attachment_poll(state, &caller, &query).await;
-    }
-    if request.operation == ManagedSessionOperation::Watch {
-        let query = serde_json::from_str::<bcode_ipc::harness::ManagedSessionPollRequest>(
-            &request.request_json,
-        )
-        .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-        return dispatch_attachment_watch(state, &caller, &query).await;
-    }
-    match request.operation {
-        ManagedSessionOperation::Binding => return dispatch_binding(state, caller, &request).await,
-        ManagedSessionOperation::QueuedInput | ManagedSessionOperation::WithdrawQueuedInput => {
-            return dispatch_queued_input(state, caller, &request).await;
+    match operation {
+        operation if operation == contract::OP_RECOVER.as_str() => {
+            let query = decode::<client::RecoverEndpoint>(request)?.request;
+            let response = dispatch_recovery(state, &caller, query).await?;
+            respond::<client::RecoverEndpoint>(&response)
         }
-        _ => {}
+        operation if operation == contract::OP_POLL.as_str() => {
+            let query = decode::<client::PollEndpoint>(request)?.request;
+            dispatch_attachment_poll(state, &caller, &query).await?;
+            respond::<client::PollEndpoint>(&())
+        }
+        operation if operation == contract::OP_WATCH.as_str() => {
+            let query = decode::<client::WatchEndpoint>(request)?.request;
+            dispatch_attachment_watch(state, &caller, &query).await?;
+            respond::<client::WatchEndpoint>(&())
+        }
+        operation if operation == contract::OP_BINDING.as_str() => {
+            let query = decode::<client::BindingEndpoint>(request)?.request;
+            let snapshot = dispatch_binding(state, &caller, query.session_id.into()).await?;
+            respond::<client::BindingEndpoint>(&snapshot)
+        }
+        operation if operation == contract::OP_QUEUED_INPUT.as_str() => {
+            let query = decode::<client::QueuedInputEndpoint>(request)?.request;
+            let queued =
+                dispatch_queued_input(state, &caller, query.session_id.into(), None).await?;
+            respond::<client::QueuedInputEndpoint>(&queued)
+        }
+        operation if operation == contract::OP_WITHDRAW_QUEUED_INPUT.as_str() => {
+            let query = decode::<client::WithdrawQueuedInputEndpoint>(request)?.request;
+            query
+                .validate()
+                .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+            let queued = dispatch_queued_input(
+                state,
+                &caller,
+                query.session_id.into(),
+                Some(&query.submission_id),
+            )
+            .await?;
+            respond::<client::WithdrawQueuedInputEndpoint>(&queued)
+        }
+        operation if operation == contract::OP_HISTORY.as_str() => {
+            let query = decode::<client::HistoryEndpoint>(request)?.request;
+            let page = dispatch_history(state, &caller, query).await?;
+            respond::<client::HistoryEndpoint>(&page)
+        }
+        _ => Err(failure(ManagedHarnessError::Invalid)),
     }
-    let json = if request.operation == ManagedSessionOperation::History {
-        let query = request
-            .decode_history()
-            .map_err(|message| ErrorResponse::new("managed_session_invalid", message))?;
-        match caller {
-            ManagedCaller::Client(client) => {
-                crate::session_operations::require_selected_location(state, query.session_id)
-                    .await
-                    .map_err(|_| failure(ManagedHarnessError::StaleOwner))?;
-                if state
-                    .active_session_namespace_mismatch(query.session_id, client)
-                    .await
-                    .is_some()
-                {
-                    return Err(failure(ManagedHarnessError::StaleOwner));
-                }
-            }
-            ManagedCaller::Invocation { session_id, .. } if session_id == query.session_id => {}
-            ManagedCaller::Invocation { .. } | ManagedCaller::ParentDelegation { .. } => {
+}
+
+async fn dispatch_history(
+    state: &Arc<crate::ServerState>,
+    caller: &ManagedCaller,
+    query: managed::ManagedSessionHistoryRequest,
+) -> Result<bcode_harness_models::HarnessObservationPage, ErrorResponse> {
+    query
+        .validate()
+        .map_err(|message| ErrorResponse::new("managed_session_invalid", message))?;
+    let session_id = SessionId::from(query.session_id);
+    match caller {
+        ManagedCaller::Client(client) => {
+            crate::session_operations::require_selected_location(state, session_id)
+                .await
+                .map_err(|_| failure(ManagedHarnessError::StaleOwner))?;
+            if state
+                .active_session_namespace_mismatch(session_id, *client)
+                .await
+                .is_some()
+            {
                 return Err(failure(ManagedHarnessError::StaleOwner));
             }
         }
-        let page =
-            crate::harness::canonical_history(state, query.session_id, query.after, query.limit)
-                .await
-                .map_err(failure)?;
-        serde_json::to_string(&page)
-    } else {
-        let call = request
-            .decode_call()
-            .map_err(|message| ErrorResponse::new("managed_session_invalid", message))?;
-        // Configuration is an interactive client control; others never reach a claim.
-        if matches!(call.harness.kind, HarnessRequestKind::Configure { .. })
-            && !matches!(caller, ManagedCaller::Client(_))
-        {
-            return Err(failure(ManagedHarnessError::Unsupported));
+        ManagedCaller::Invocation {
+            session_id: invocation,
+            ..
+        } if *invocation == session_id => {}
+        ManagedCaller::Invocation { .. } | ManagedCaller::ParentDelegation { .. } => {
+            return Err(failure(ManagedHarnessError::StaleOwner));
         }
-        let backend = state.managed_sessions.get().ok_or_else(|| {
-            ErrorResponse::new(
-                "managed_session_storage_unavailable",
-                "canonical managed-session admission/store bridge is not installed",
-            )
-        })?;
-        let observed_session = observed_session(&call);
-        let response = backend.execute(&caller, call).await.map_err(failure)?;
-        after_observe(backend.as_ref(), &caller, observed_session).await;
-        serde_json::to_string(&response)
     }
-    .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-    if json.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
-        return Err(failure(ManagedHarnessError::Invalid));
-    }
-    Ok(ManagedSessionResponse {
-        schema_version: MANAGED_SESSION_VERSION,
-        response_json: json,
-    })
+    crate::harness::canonical_history(state, session_id, query.after, query.limit)
+        .await
+        .map_err(failure)
 }
 
-/// Compatibility adapter for existing public service clients. This reserves the application
-/// interface in the host; it must never resolve a vendor plugin through service discovery.
+async fn dispatch_call(
+    state: &Arc<crate::ServerState>,
+    caller: &ManagedCaller,
+    operation: CallOperation,
+    request: &ManagedSessionRequest,
+) -> Result<ManagedSessionResponse, ErrorResponse> {
+    let call = operation
+        .decode_frame(&request.frame)
+        .map_err(|message| ErrorResponse::new("managed_session_invalid", message))?;
+    // Configuration is an interactive client control; others never reach a claim.
+    if operation == CallOperation::Configure && !matches!(caller, ManagedCaller::Client(_)) {
+        return Err(failure(ManagedHarnessError::Unsupported));
+    }
+    let backend = state.managed_sessions.get().ok_or_else(|| {
+        ErrorResponse::new(
+            "managed_session_storage_unavailable",
+            "canonical managed-session admission/store bridge is not installed",
+        )
+    })?;
+    let observed_session = observed_session(&call);
+    let response = backend.execute(caller, call).await.map_err(failure)?;
+    after_observe(backend.as_ref(), caller, observed_session).await;
+    respond::<client::StartEndpoint>(&response)
+}
+
+/// Public service clients reach the host-reserved managed-session interface with the same
+/// checked frames; it never resolves a vendor plugin through service discovery. Authentication
+/// requires the dedicated sensitive transport.
 pub(crate) async fn service(
     state: &Arc<crate::ServerState>,
     client_id: ClientId,
@@ -2824,50 +2799,31 @@ pub(crate) async fn service(
     if payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
         return Err(failure(ManagedHarnessError::Invalid));
     }
-    let request: ManagedSessionRequest =
-        serde_json::from_slice(&payload).map_err(|_| failure(ManagedHarnessError::Invalid))?;
-    if request.operation.as_str() != operation {
-        return Err(failure(ManagedHarnessError::Invalid));
-    }
-    if matches!(
-        request.operation,
-        ManagedSessionOperation::AuthPrepare
-            | ManagedSessionOperation::AuthHandoff
-            | ManagedSessionOperation::AuthReaped
-    ) {
+    if managed::is_auth_operation(&operation) {
         return Err(ErrorResponse::new(
             "managed_session_sensitive_transport_required",
-            "client terminal lifecycle requires typed managed-session IPC",
+            "managed authentication requires typed managed-session IPC",
         ));
     }
-    if request.operation == ManagedSessionOperation::AuthStatus {
-        let auth: bcode_ipc::harness::ManagedSessionAuthRequest =
-            serde_json::from_str(&request.request_json)
-                .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-        if auth.sensitive_interaction {
-            return Err(ErrorResponse::new(
-                "managed_session_sensitive_transport_required",
-                "sensitive auth interactions require typed managed-session IPC",
-            ));
-        }
-    }
+    let request = ManagedSessionRequest {
+        operation,
+        frame: payload,
+    };
     let mut response = dispatch(state, ManagedCaller::Client(client_id), request).await?;
     Ok(bcode_ipc::PluginServiceResponse {
-        payload: std::mem::take(&mut response.response_json).into_bytes(),
+        payload: std::mem::take(&mut response.frame),
         error: None,
     })
 }
 
-fn invocation_operation(operation: &str) -> Option<ManagedSessionOperation> {
-    Some(match operation {
-        "start" => ManagedSessionOperation::Start,
-        "inspect" => ManagedSessionOperation::Inspect,
-        "followup" => ManagedSessionOperation::Followup,
-        "respond" => ManagedSessionOperation::Respond,
-        "interrupt" => ManagedSessionOperation::Interrupt,
-        _ => return None,
-    })
-}
+/// The call operations a tool invocation may perform.
+const INVOCATION_OPERATIONS: [CallOperation; 5] = [
+    CallOperation::Start,
+    CallOperation::Inspect,
+    CallOperation::Followup,
+    CallOperation::Respond,
+    CallOperation::Interrupt,
+];
 
 pub(crate) async fn invocation(
     state: &crate::ServerState,
@@ -2875,7 +2831,7 @@ pub(crate) async fn invocation(
     request: bcode_tool::ToolInvocationServiceRequest,
 ) -> bcode_tool::ToolInvocationServiceResolution {
     use bcode_tool::ToolInvocationServiceResolution as R;
-    if request.interface_id != MANAGED_SESSION_INTERFACE_ID {
+    if request.interface_id != managed::INTERFACE_ID_STR {
         return R::Unsupported;
     }
     let (session_id, plugin_id, invocation_id) = match &caller {
@@ -2899,7 +2855,7 @@ pub(crate) async fn invocation(
         || request
             .route_id
             .as_deref()
-            .is_some_and(|route| route != MANAGED_SESSION_INTERFACE_ID)
+            .is_some_and(|route| route != managed::INTERFACE_ID_STR)
         || crate::session_operations::require_selected_location(state, *session_id)
             .await
             .is_err()
@@ -2910,27 +2866,23 @@ pub(crate) async fn invocation(
                 .into(),
         };
     }
-    if matches!(&caller, ManagedCaller::Invocation { .. })
-        && matches!(
-            request.operation.as_str(),
-            bcode_harness_models::MANAGED_DELEGATION_BINDING_OPERATION
-                | bcode_harness_models::MANAGED_DELEGATION_HISTORY_OPERATION
-        )
+    if request.operation == contract::OP_DELEGATED_BINDING.as_str()
+        || request.operation == contract::OP_DELEGATED_HISTORY.as_str()
     {
         return delegated_read_invocation(state, &caller, request).await;
     }
-    let Some(operation) = invocation_operation(&request.operation) else {
+    let Some(operation) = CallOperation::from_operation(&request.operation)
+        .filter(|operation| INVOCATION_OPERATIONS.contains(operation))
+    else {
         return R::Unsupported;
     };
-    let Ok(request_json) = serde_json::to_string(&request.payload) else {
-        return R::Unsupported;
-    };
-    let envelope = ManagedSessionRequest {
-        schema_version: MANAGED_SESSION_VERSION,
-        operation,
-        request_json,
-    };
-    let Ok(call) = envelope.decode_call() else {
+    let bounded = serde_json::to_vec(&request.payload)
+        .is_ok_and(|bytes| bytes.len() <= bcode_harness_models::MAX_HARNESS_WIRE_BYTES);
+    let call = bounded
+        .then(|| serde_json::from_value::<ManagedSessionCall>(request.payload).ok())
+        .flatten()
+        .filter(|call| call.validate(operation).is_ok());
+    let Some(call) = call else {
         return R::Failed {
             code: "managed_session_invalid".into(),
             message: "invalid managed session contract".into(),
@@ -2943,19 +2895,7 @@ pub(crate) async fn invocation(
         };
     };
     match backend.execute(&caller, call).await {
-        Ok(response) => match serde_json::to_value(response) {
-            Ok(payload)
-                if serde_json::to_vec(&payload).is_ok_and(|bytes| {
-                    bytes.len() <= bcode_harness_models::MAX_HARNESS_WIRE_BYTES
-                }) =>
-            {
-                R::Responded { payload }
-            }
-            _ => R::Failed {
-                code: "managed_session_invalid".into(),
-                message: "invalid managed session response".into(),
-            },
-        },
+        Ok(response) => bounded_payload(serde_json::to_value(response).ok()),
         Err(error) => {
             let error = failure(error);
             R::Failed {
@@ -2963,6 +2903,25 @@ pub(crate) async fn invocation(
                 message: error.message,
             }
         }
+    }
+}
+
+/// A bridged response payload within the wire bound.
+fn bounded_payload(
+    payload: Option<serde_json::Value>,
+) -> bcode_tool::ToolInvocationServiceResolution {
+    use bcode_tool::ToolInvocationServiceResolution as R;
+    match payload {
+        Some(payload)
+            if serde_json::to_vec(&payload)
+                .is_ok_and(|bytes| bytes.len() <= bcode_harness_models::MAX_HARNESS_WIRE_BYTES) =>
+        {
+            R::Responded { payload }
+        }
+        _ => R::Failed {
+            code: "managed_session_invalid".into(),
+            message: "invalid managed session response".into(),
+        },
     }
 }
 
@@ -2979,11 +2938,8 @@ async fn delegated_read_invocation(
             message: "canonical managed-session admission/store bridge is not installed".into(),
         };
     };
-    let result = if request.operation == bcode_harness_models::MANAGED_DELEGATION_BINDING_OPERATION
-    {
-        match serde_json::from_value::<bcode_harness_models::ManagedDelegationBindingRequest>(
-            request.payload,
-        ) {
+    let result = if request.operation == contract::OP_DELEGATED_BINDING.as_str() {
+        match serde_json::from_value::<managed::ManagedDelegationBindingRequest>(request.payload) {
             Ok(query) => backend
                 .delegated_binding(caller, &query)
                 .await
@@ -2993,9 +2949,7 @@ async fn delegated_read_invocation(
             Err(_) => Err(ManagedHarnessError::Invalid),
         }
     } else {
-        match serde_json::from_value::<bcode_harness_models::ManagedDelegationHistoryRequest>(
-            request.payload,
-        ) {
+        match serde_json::from_value::<managed::ManagedDelegationHistoryRequest>(request.payload) {
             Ok(query) => backend
                 .delegated_history(caller, &query)
                 .await
@@ -3006,16 +2960,7 @@ async fn delegated_read_invocation(
         }
     };
     match result {
-        Ok(payload)
-            if serde_json::to_vec(&payload)
-                .is_ok_and(|bytes| bytes.len() <= bcode_harness_models::MAX_HARNESS_WIRE_BYTES) =>
-        {
-            R::Responded { payload }
-        }
-        Ok(_) => R::Failed {
-            code: "managed_session_invalid".into(),
-            message: "invalid managed session response".into(),
-        },
+        Ok(payload) => bounded_payload(Some(payload)),
         Err(error) => {
             let error = failure(error);
             R::Failed {
@@ -3229,20 +3174,20 @@ async fn terminal_admission(
 
 async fn prepare_client_terminal(
     state: &Arc<crate::ServerState>,
-    caller: ManagedCaller,
-    request: ManagedSessionRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
-    use bcode_provider_auth::managed::ManagedAuthCoordinator;
-    let ManagedCaller::Client(client) = &caller else {
+    caller: &ManagedCaller,
+    input: &managed::ManagedTerminalPrepareRequest,
+) -> Result<bcode_provider_auth::managed::ManagedFlowSnapshot, ErrorResponse> {
+    let ManagedCaller::Client(client) = caller else {
         return Err(failure(ManagedHarnessError::Unsupported));
     };
-    let input: bcode_ipc::harness::ManagedSessionPrepareHandoffRequest =
-        serde_json::from_str(&request.request_json)
-            .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+    input
+        .validate()
+        .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+    let session_id = SessionId::from(input.session_id);
     let (admission, method, _plan) = terminal_admission(
         state,
-        &caller,
-        input.session_id,
+        caller,
+        session_id,
         &input.instance_id,
         &input.interface_id,
     )
@@ -3258,30 +3203,18 @@ async fn prepare_client_terminal(
         caller_id: client.to_string(),
         instance_id: input.instance_id.clone(),
     };
-    let auth = state
-        .managed_auth
-        .get_or_try_init(|| async {
-            ManagedAuthCoordinator::new(
-                state.daemon_status.instance_id.clone(),
-                64,
-                128,
-                std::time::Duration::from_secs(600),
-            )
-            .map(crate::harness_auth::HarnessAuthService::new)
-        })
-        .await
-        .map_err(|_| failure(ManagedHarnessError::Unavailable))?;
+    let auth = auth_coordinator(state).await?;
     let joined = auth
         .begin_client_terminal(
             &authority,
             &authority.caller_id,
-            &input.session_id.to_string(),
+            &session_id.to_string(),
             &input.instance_id,
         )
         .await
         .map_err(|_| failure(ManagedHarnessError::Uncertain))?;
     let Some(command) = joined.command else {
-        return auth_response(&joined.snapshot);
+        return Ok(joined.snapshot);
     };
     let ticket = command.ticket.clone();
     let (outgoing, invocation) =
@@ -3306,15 +3239,15 @@ async fn prepare_client_terminal(
         let _ = auth.delivery_uncertain(&command.ticket).await;
         return Err(failure(ManagedHarnessError::Uncertain));
     }
-    auth_response(&snapshot)
+    Ok(snapshot)
 }
 
 async fn acknowledge_terminal_reap(
     state: &crate::ServerState,
     auth: &crate::harness_auth::HarnessAuthService,
     authority: &AuthAuthority,
-    input: &bcode_ipc::harness::ManagedSessionHandoffRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
+    input: &managed::ManagedTerminalRequest,
+) -> Result<(), ErrorResponse> {
     auth.status(
         authority,
         &authority.caller_id,
@@ -3332,17 +3265,16 @@ async fn acknowledge_terminal_reap(
     auth.client_terminal_reaped(&authority.caller_id, &claim)
         .await
         .map_err(|_| failure(ManagedHarnessError::StaleOwner))?;
-    retire_terminal_fence(state, &authority.scope.namespace, &claim)?;
-    auth_response(&serde_json::json!({"reaped": true}))
+    retire_terminal_fence(state, &authority.scope.namespace, &claim)
 }
 
 async fn issue_terminal_plan(
     state: &crate::ServerState,
     auth: &crate::harness_auth::HarnessAuthService,
     authority: &AuthAuthority,
-    input: &bcode_ipc::harness::ManagedSessionHandoffRequest,
-    handoff: &bcode_harness_models::HarnessLoginPlan,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
+    input: &managed::ManagedTerminalRequest,
+    handoff: bcode_harness_models::HarnessLoginPlan,
+) -> Result<bcode_harness_models::HarnessLoginPlan, ErrorResponse> {
     let interaction = auth
         .sensitive_interaction(
             authority,
@@ -3374,16 +3306,16 @@ async fn issue_terminal_plan(
     issue_terminal_fence(state, &authority.scope.namespace, &claim)?;
     // The client's explicit action launches this exact plan. Result is not credential readiness;
     // client must continue the same live auth flow after native exit and let the plugin inspect.
-    auth_response(handoff)
+    Ok(handoff)
 }
 
 async fn continue_terminal_auth(
     state: &Arc<crate::ServerState>,
     auth: &crate::harness_auth::HarnessAuthService,
     authority: &AuthAuthority,
-    input: &bcode_ipc::harness::ManagedSessionHandoffRequest,
+    input: &managed::ManagedTerminalRequest,
     instance: bcode_harness_models::HarnessInstance,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
+) -> Result<bcode_provider_auth::managed::ManagedFlowSnapshot, ErrorResponse> {
     let command = auth
         .continue_flow(
             authority,
@@ -3400,13 +3332,12 @@ async fn continue_terminal_auth(
                 "The retained auth flow cannot issue this continuation; reconcile without replay.",
             )
         })?;
-    let snapshot = deliver_auth(state, input.session_id, auth, instance, command).await.map_err(|error| {
+    deliver_auth(state, input.session_id.into(), auth, instance, command).await.map_err(|error| {
         if error.code == "managed_session_uncertain" {
             ErrorResponse::new("managed_session_continue_delivery_uncertain",
                 "Auth continuation delivery or response acceptance is uncertain; do not replay.")
         } else { error }
-    })?;
-    auth_response(&snapshot)
+    })
 }
 
 fn terminal_ack_failure(cause: bcode_provider_auth::managed::CoordinationError) -> ErrorResponse {
@@ -3426,28 +3357,41 @@ fn terminal_ack_failure(cause: bcode_provider_auth::managed::CoordinationError) 
     )
 }
 
-async fn prepare_handoff(
+/// One step of a client-terminal login flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalStep {
+    Handoff,
+    Interaction,
+    Continue,
+    Reaped,
+    Acknowledge,
+}
+
+/// A terminal step's admitted authority, retaining the canonical ownership guard.
+struct TerminalAdmission {
+    authority: AuthAuthority,
+    instance: bcode_harness_models::HarnessInstance,
+    plan: bcode_harness_models::HarnessLoginPlan,
+    _ownership_hold: Box<dyn Send + Sync>,
+}
+
+async fn admit_terminal_step(
     state: &Arc<crate::ServerState>,
-    caller: ManagedCaller,
-    request: ManagedSessionRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
-    use bcode_ipc::harness::ManagedSessionHandoffRequest;
-    let ManagedCaller::Client(client) = &caller else {
+    caller: &ManagedCaller,
+    input: &managed::ManagedTerminalRequest,
+    step: TerminalStep,
+) -> Result<TerminalAdmission, ErrorResponse> {
+    let ManagedCaller::Client(client) = caller else {
         return Err(failure(ManagedHarnessError::Unsupported));
     };
-    let input: ManagedSessionHandoffRequest = serde_json::from_str(&request.request_json)
+    input
+        .validate(step == TerminalStep::Interaction)
         .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-    if (input.interaction_id.is_empty() && request.operation != ManagedSessionOperation::AuthStatus)
-        || input.interaction_id.len() > 256
-        || input.interface_id.is_empty()
-        || input.interface_id.len() > 256
-    {
-        return Err(failure(ManagedHarnessError::Invalid));
-    }
-    let (admission, _method, handoff) = terminal_admission(
+    let session_id = SessionId::from(input.session_id);
+    let (admission, _method, plan) = terminal_admission(
         state,
-        &caller,
-        input.session_id,
+        caller,
+        session_id,
         &input.instance_id,
         &input.interface_id,
     )
@@ -3455,59 +3399,36 @@ async fn prepare_handoff(
     let ManagedAuthAdmission {
         scope,
         instance,
-        ownership_hold: _hold,
+        ownership_hold,
         ..
     } = admission;
     if instance.instance_id != input.instance_id
-        || scope.waiter.session_id != input.session_id.to_string()
+        || scope.waiter.session_id != session_id.to_string()
         || scope.namespace.plugin_id != instance.plugin_id
         || scope.namespace.credential_namespace != instance.auth.credential_namespace
         || scope.custody != instance.auth.custody
     {
         return Err(failure(ManagedHarnessError::StaleOwner));
     }
-    let caller_id = client.to_string();
-    let authority = AuthAuthority {
-        scope,
-        caller_id: caller_id.clone(),
-        instance_id: input.instance_id.clone(),
-    };
-    let auth = state
+    Ok(TerminalAdmission {
+        authority: AuthAuthority {
+            scope,
+            caller_id: client.to_string(),
+            instance_id: input.instance_id.clone(),
+        },
+        instance,
+        plan,
+        _ownership_hold: ownership_hold,
+    })
+}
+
+fn live_auth(
+    state: &crate::ServerState,
+) -> Result<&crate::harness_auth::HarnessAuthService, ErrorResponse> {
+    state
         .managed_auth
         .get()
-        .ok_or_else(|| failure(ManagedHarnessError::StaleOwner))?;
-    if request.operation == ManagedSessionOperation::AuthStatus {
-        let interaction = auth
-            .sensitive_interaction(
-                &authority,
-                &authority.caller_id,
-                &input.session_id.to_string(),
-                &input.instance_id,
-                &input.handle,
-            )
-            .await
-            .map_err(|_| failure(ManagedHarnessError::StaleOwner))?;
-        return auth_response(&interaction);
-    }
-    if request.operation == ManagedSessionOperation::AuthReaped {
-        return acknowledge_terminal_reap(state, auth, &authority, &input).await;
-    }
-    if request.operation == ManagedSessionOperation::AuthAcknowledge {
-        auth.acknowledge_terminal(
-            &authority,
-            &authority.caller_id,
-            &input.session_id.to_string(),
-            &input.instance_id,
-            &input.handle,
-        )
-        .await
-        .map_err(terminal_ack_failure)?;
-        return auth_response(&serde_json::json!({"acknowledged": true}));
-    }
-    if request.operation == ManagedSessionOperation::AuthContinue {
-        return continue_terminal_auth(state, auth, &authority, &input, instance).await;
-    }
-    issue_terminal_plan(state, auth, &authority, &input, &handoff).await
+        .ok_or_else(|| failure(ManagedHarnessError::StaleOwner))
 }
 
 struct AuthAuthority {
@@ -3542,149 +3463,24 @@ impl crate::harness_auth::HarnessAuthAuthority for AuthAuthority {
     }
 }
 
-async fn dispatch_auth_status(
-    state: &Arc<crate::ServerState>,
-    auth: &crate::harness_auth::HarnessAuthService,
-    authority: &AuthAuthority,
-    caller_id: &str,
-    session: &str,
-    input: &bcode_ipc::harness::ManagedSessionAuthRequest,
-    instance: &bcode_harness_models::HarnessInstance,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
-    let rejected = |_| failure(ManagedHarnessError::Invalid);
-    if input.input.is_some() {
-        return Err(failure(ManagedHarnessError::Invalid));
+/// The pending sensitive interaction of a live flow, at the flow's revision.
+fn interaction_response(
+    (revision, interaction): (
+        u64,
+        bcode_provider_auth_models::managed::SensitiveAuthInteraction,
+    ),
+) -> managed::ManagedAuthInteraction {
+    managed::ManagedAuthInteraction {
+        revision,
+        interaction,
     }
-    if input.handle.is_none() {
-        if input.sensitive_interaction {
-            return Err(failure(ManagedHarnessError::Invalid));
-        }
-        let outgoing = bcode_harness_models::HarnessRequest {
-            schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
-            request_id: format!("auth-status:{}", uuid::Uuid::new_v4()),
-            instance: instance.clone(),
-            kind: HarnessRequestKind::AuthStatus { verify: false },
-        };
-        let response = invoke_sensitive_auth(state, input.session_id, &outgoing)
-            .await
-            .map_err(failure)?;
-        response
-            .validate_for(&outgoing)
-            .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-        let bcode_harness_models::HarnessServiceResponseKind::AuthStatus {
-            response: status, ..
-        } = response.kind
-        else {
-            return Err(failure(ManagedHarnessError::Invalid));
-        };
-        return auth_response(&status);
-    }
-    let handle = input
-        .handle
-        .as_ref()
-        .ok_or_else(|| failure(ManagedHarnessError::Invalid))?;
-    if input.sensitive_interaction {
-        let interaction = auth
-            .sensitive_interaction(authority, caller_id, session, &input.instance_id, handle)
-            .await
-            .map_err(rejected)?;
-        return auth_response(&interaction);
-    }
-    let snapshot = auth
-        .status(authority, caller_id, session, &input.instance_id, handle)
-        .await
-        .map_err(rejected)?;
-    auth_response(&snapshot)
-}
-
-async fn acknowledge_auth(
-    state: &Arc<crate::ServerState>,
-    auth: &crate::harness_auth::HarnessAuthService,
-    authority: &AuthAuthority,
-    caller_id: &str,
-    session: &str,
-    input: &bcode_ipc::harness::ManagedSessionAuthRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
-    let rejected = |_| failure(ManagedHarnessError::Invalid);
-    if input.input.is_some() {
-        return Err(failure(ManagedHarnessError::Invalid));
-    }
-    let handle = input
-        .handle
-        .as_ref()
-        .ok_or_else(|| failure(ManagedHarnessError::Invalid))?;
-    auth.acknowledge_terminal(authority, caller_id, session, &input.instance_id, handle)
-        .await
-        .map_err(rejected)?;
-    // Other waiters retain their terminal state. Retirement succeeds only when the
-    // domain confirms all terminal waiters acknowledged or expired.
-    let _ = auth.retire(handle).await;
-    state
-        .managed_auth_handoffs
-        .lock()
-        .await
-        .remove(&handle.flow_id);
-    auth_response(&serde_json::json!({"acknowledged":true}))
-}
-
-async fn begin_auth(
-    state: &Arc<crate::ServerState>,
-    auth: &crate::harness_auth::HarnessAuthService,
-    authority: &AuthAuthority,
-    input: &bcode_ipc::harness::ManagedSessionAuthRequest,
-    instance: bcode_harness_models::HarnessInstance,
-    fresh_begin_authorized: bool,
-) -> Result<bcode_provider_auth::managed::ManagedFlowSnapshot, ErrorResponse> {
-    let rejected = |_| failure(ManagedHarnessError::Invalid);
-    require_unissued_terminal(state, &authority.scope.namespace)?;
-    if !fresh_begin_authorized {
-        return Err(failure(ManagedHarnessError::Uncertain));
-    }
-    if input.handle.is_some() || input.input.is_some() || input.sensitive_interaction {
-        return Err(failure(ManagedHarnessError::Invalid));
-    }
-    let joined = auth
-        .begin(
-            authority,
-            &authority.caller_id,
-            &authority.scope.waiter.session_id,
-            &input.instance_id,
-        )
-        .await
-        .map_err(rejected)?;
-    if let Some(command) = joined.command {
-        deliver_auth(state, input.session_id, auth, instance, command).await
-    } else {
-        Ok(joined.snapshot)
-    }
-}
-
-fn decode_auth_input(
-    request: &ManagedSessionRequest,
-) -> Result<bcode_ipc::harness::ManagedSessionAuthRequest, ErrorResponse> {
-    let input: bcode_ipc::harness::ManagedSessionAuthRequest =
-        serde_json::from_str(&request.request_json)
-            .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-    if input.instance_id.is_empty()
-        || input.instance_id.len() > bcode_harness_models::MAX_HARNESS_ID_BYTES
-        || input.input.as_ref().is_some_and(|value| !value.is_valid())
-    {
-        return Err(failure(ManagedHarnessError::Invalid));
-    }
-    if input.sensitive_interaction && request.operation != ManagedSessionOperation::AuthStatus {
-        return Err(failure(ManagedHarnessError::Invalid));
-    }
-    Ok(input)
 }
 
 async fn dispatch_readonly_auth_status(
     state: &Arc<crate::ServerState>,
     caller: &ManagedCaller,
-    input: &bcode_ipc::harness::ManagedSessionAuthRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
-    if input.input.is_some() || input.sensitive_interaction {
-        return Err(failure(ManagedHarnessError::Invalid));
-    }
+    input: &managed::ManagedAuthRequest,
+) -> Result<bcode_provider_auth_models::managed::ManagedAuthStatus, ErrorResponse> {
     state
         .managed_sessions
         .get()
@@ -3692,13 +3488,16 @@ async fn dispatch_readonly_auth_status(
     let admission = crate::harness::CanonicalManagedAdmission::new(
         crate::harness::CanonicalHarnessStore::new(state),
     );
-    let inspected =
-        Box::pin(admission.authorize_auth_status(caller, input.session_id, &input.instance_id))
-            .await
-            .inspect_err(|error| reject_stage("readonly_auth_status", *error))
-            .map_err(failure)?;
+    let inspected = Box::pin(admission.authorize_auth_status(
+        caller,
+        input.session_id.into(),
+        &input.instance_id,
+    ))
+    .await
+    .inspect_err(|error| reject_stage("readonly_auth_status", *error))
+    .map_err(failure)?;
     drop(admission);
-    auth_response(&inspected.status)
+    Ok(inspected.status)
 }
 
 async fn auth_coordinator(
@@ -3720,13 +3519,41 @@ async fn auth_coordinator(
         .map_err(|_| failure(ManagedHarnessError::Unavailable))
 }
 
-fn validate_auth_admission(
-    scope: &crate::harness_auth::VerifiedHarnessAuthScope,
-    instance: &bcode_harness_models::HarnessInstance,
-    input: &bcode_ipc::harness::ManagedSessionAuthRequest,
-) -> Result<(), ErrorResponse> {
-    if instance.instance_id != input.instance_id
-        || scope.waiter.session_id != input.session_id.to_string()
+/// An auth operation's admitted authority, retaining the canonical ownership guard.
+struct AuthFlowAdmission<'a> {
+    auth: &'a crate::harness_auth::HarnessAuthService,
+    authority: AuthAuthority,
+    instance: bcode_harness_models::HarnessInstance,
+    session: String,
+    fresh_begin_authorized: bool,
+    _ownership_hold: Box<dyn Send + Sync>,
+}
+
+async fn admit_auth_flow<'a>(
+    state: &'a Arc<crate::ServerState>,
+    caller: &ManagedCaller,
+    session_id: SessionId,
+    instance_id: &str,
+) -> Result<AuthFlowAdmission<'a>, ErrorResponse> {
+    let ManagedCaller::Client(client_id) = caller else {
+        return Err(failure(ManagedHarnessError::Unsupported));
+    };
+    let backend = state
+        .managed_sessions
+        .get()
+        .ok_or_else(|| failure(ManagedHarnessError::Storage))?;
+    let ManagedAuthAdmission {
+        scope,
+        instance,
+        ownership_hold,
+        fresh_begin_authorized,
+    } = backend
+        .auth_scope(caller, session_id, instance_id)
+        .await
+        .inspect_err(|error| reject_stage("auth_scope", *error))
+        .map_err(failure)?;
+    if instance.instance_id != instance_id
+        || scope.waiter.session_id != session_id.to_string()
         || instance.plugin_id != scope.namespace.plugin_id
         || instance.auth.credential_namespace != scope.namespace.credential_namespace
         || instance.auth.custody != scope.custody
@@ -3735,118 +3562,264 @@ fn validate_auth_admission(
     {
         return Err(failure(ManagedHarnessError::StaleOwner));
     }
+    let auth = auth_coordinator(state).await?;
+    Ok(AuthFlowAdmission {
+        auth,
+        authority: AuthAuthority {
+            scope,
+            caller_id: client_id.to_string(),
+            instance_id: instance_id.to_owned(),
+        },
+        instance,
+        session: session_id.to_string(),
+        fresh_begin_authorized,
+        _ownership_hold: ownership_hold,
+    })
+}
+
+async fn begin_auth(
+    state: &Arc<crate::ServerState>,
+    flow: AuthFlowAdmission<'_>,
+    session_id: SessionId,
+) -> Result<bcode_provider_auth::managed::ManagedFlowSnapshot, ErrorResponse> {
+    require_unissued_terminal(state, &flow.authority.scope.namespace)?;
+    if !flow.fresh_begin_authorized {
+        return Err(failure(ManagedHarnessError::Uncertain));
+    }
+    let joined = flow
+        .auth
+        .begin(
+            &flow.authority,
+            &flow.authority.caller_id,
+            &flow.authority.scope.waiter.session_id,
+            &flow.authority.instance_id,
+        )
+        .await
+        .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+    if let Some(command) = joined.command {
+        deliver_auth(state, session_id, flow.auth, flow.instance, command).await
+    } else {
+        Ok(joined.snapshot)
+    }
+}
+
+async fn acknowledge_auth(
+    state: &Arc<crate::ServerState>,
+    flow: &AuthFlowAdmission<'_>,
+    handle: &bcode_provider_auth_models::managed::ManagedAuthHandle,
+) -> Result<(), ErrorResponse> {
+    flow.auth
+        .acknowledge_terminal(
+            &flow.authority,
+            &flow.authority.caller_id,
+            &flow.session,
+            &flow.authority.instance_id,
+            handle,
+        )
+        .await
+        .map_err(|_| failure(ManagedHarnessError::Invalid))?;
+    // Other waiters retain their terminal state. Retirement succeeds only when the
+    // domain confirms all terminal waiters acknowledged or expired.
+    let _ = flow.auth.retire(handle).await;
+    state
+        .managed_auth_handoffs
+        .lock()
+        .await
+        .remove(&handle.flow_id);
     Ok(())
 }
 
-async fn dispatch_auth(
+async fn cancel_auth(
     state: &Arc<crate::ServerState>,
-    caller: ManagedCaller,
-    request: ManagedSessionRequest,
-) -> Result<ManagedSessionResponse, ErrorResponse> {
-    use bcode_provider_auth::managed::ManagedFlowSnapshot;
-    let ManagedCaller::Client(client_id) = &caller else {
-        return Err(failure(ManagedHarnessError::Unsupported));
-    };
-    let caller_id = client_id.to_string();
-    let input = decode_auth_input(&request)?;
-    if request.operation == ManagedSessionOperation::AuthStatus && input.handle.is_none() {
-        return Box::pin(dispatch_readonly_auth_status(state, &caller, &input)).await;
-    }
-    let backend = state
-        .managed_sessions
-        .get()
-        .ok_or_else(|| failure(ManagedHarnessError::Storage))?;
-    let ManagedAuthAdmission {
-        scope,
-        instance,
-        ownership_hold: _ownership_hold,
-        fresh_begin_authorized,
-    } = backend
-        .auth_scope(&caller, input.session_id, &input.instance_id)
+    flow: AuthFlowAdmission<'_>,
+    session_id: SessionId,
+    handle: &bcode_provider_auth_models::managed::ManagedAuthHandle,
+) -> Result<managed::ManagedAuthCancellation, ErrorResponse> {
+    let command = flow
+        .auth
+        .cancel(
+            &flow.authority,
+            &flow.authority.caller_id,
+            &flow.session,
+            &flow.authority.instance_id,
+            handle,
+        )
         .await
-        .inspect_err(|error| reject_stage("auth_scope", *error))
-        .map_err(failure)?;
-    validate_auth_admission(&scope, &instance, &input)?;
-    let authority = AuthAuthority {
-        scope,
-        caller_id: caller_id.clone(),
-        instance_id: input.instance_id.clone(),
+        .map_err(|_| failure(ManagedHarnessError::StaleOwner))?;
+    let Some(command) = command else {
+        return Ok(managed::ManagedAuthCancellation::Detached);
     };
-    let auth = auth_coordinator(state).await?;
-    let session = input.session_id.to_string();
-    let rejected = |_| failure(ManagedHarnessError::StaleOwner);
-    let snapshot: ManagedFlowSnapshot = match request.operation {
-        ManagedSessionOperation::AuthAcknowledge => {
-            return acknowledge_auth(state, auth, &authority, &caller_id, &session, &input).await;
-        }
-        ManagedSessionOperation::AuthBegin => {
-            begin_auth(
-                state,
-                auth,
-                &authority,
-                &input,
-                instance,
-                fresh_begin_authorized,
-            )
-            .await?
-        }
-        ManagedSessionOperation::AuthStatus => {
-            return dispatch_auth_status(
-                state, auth, &authority, &caller_id, &session, &input, &instance,
-            )
-            .await;
-        }
-        ManagedSessionOperation::AuthContinue => {
-            let handle = input
-                .handle
-                .as_ref()
-                .ok_or_else(|| failure(ManagedHarnessError::Invalid))?;
-            let command = auth
-                .continue_flow(
-                    &authority,
-                    &caller_id,
-                    &session,
-                    &input.instance_id,
-                    handle,
-                    input.input,
-                )
-                .await
-                .map_err(rejected)?;
-            deliver_auth(state, input.session_id, auth, instance, command).await?
-        }
-        ManagedSessionOperation::AuthCancel => {
-            if input.input.is_some() {
-                return Err(failure(ManagedHarnessError::Invalid));
-            }
-            let handle = input
-                .handle
-                .as_ref()
-                .ok_or_else(|| failure(ManagedHarnessError::Invalid))?;
-            if let Some(command) = auth
-                .cancel(&authority, &caller_id, &session, &input.instance_id, handle)
-                .await
-                .map_err(rejected)?
-            {
-                deliver_auth(state, input.session_id, auth, instance, command).await?
-            } else {
-                return auth_response(&serde_json::json!({"detached": true}));
-            }
-        }
-        _ => return Err(failure(ManagedHarnessError::Invalid)),
-    };
-    auth_response(&snapshot)
+    let snapshot = deliver_auth(state, session_id, flow.auth, flow.instance, command).await?;
+    Ok(managed::ManagedAuthCancellation::Cancelled { snapshot })
 }
 
-fn auth_response(value: &impl serde::Serialize) -> Result<ManagedSessionResponse, ErrorResponse> {
-    let response_json =
-        serde_json::to_string(value).map_err(|_| failure(ManagedHarnessError::Invalid))?;
-    if response_json.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
-        return Err(failure(ManagedHarnessError::Invalid));
+/// Serve one authentication operation for an interactive client on the dedicated sensitive
+/// transport. Every request is admitted against the caller's current canonical lease.
+#[allow(clippy::too_many_lines)] // One arm per authentication operation of the contract.
+async fn dispatch_auth_operation(
+    state: &Arc<crate::ServerState>,
+    caller: ManagedCaller,
+    request: &ManagedSessionRequest,
+) -> Result<ManagedSessionResponse, ErrorResponse> {
+    if !matches!(caller, ManagedCaller::Client(_)) {
+        return Err(failure(ManagedHarnessError::Unsupported));
     }
-    Ok(ManagedSessionResponse {
-        schema_version: MANAGED_SESSION_VERSION,
-        response_json,
-    })
+    let invalid = |_: &str| failure(ManagedHarnessError::Invalid);
+    let rejected = |_| failure(ManagedHarnessError::Invalid);
+    let operation = request.operation.as_str();
+    if operation == contract::OP_TERMINAL_PREPARE.as_str() {
+        let input = decode::<client::TerminalPrepareEndpoint>(request)?.request;
+        let snapshot = prepare_client_terminal(state, &caller, &input).await?;
+        return respond::<client::TerminalPrepareEndpoint>(&snapshot);
+    }
+    if operation == contract::OP_TERMINAL_HANDOFF.as_str() {
+        let input = decode::<client::TerminalHandoffEndpoint>(request)?.request;
+        let admitted = admit_terminal_step(state, &caller, &input, TerminalStep::Handoff).await?;
+        let plan = issue_terminal_plan(
+            state,
+            live_auth(state)?,
+            &admitted.authority,
+            &input,
+            admitted.plan.clone(),
+        )
+        .await?;
+        return respond::<client::TerminalHandoffEndpoint>(&plan);
+    }
+    if operation == contract::OP_TERMINAL_INTERACTION.as_str() {
+        let input = decode::<client::TerminalInteractionEndpoint>(request)?.request;
+        let admitted =
+            admit_terminal_step(state, &caller, &input, TerminalStep::Interaction).await?;
+        let interaction = live_auth(state)?
+            .sensitive_interaction(
+                &admitted.authority,
+                &admitted.authority.caller_id,
+                &input.session_id.to_string(),
+                &input.instance_id,
+                &input.handle,
+            )
+            .await
+            .map_err(|_| failure(ManagedHarnessError::StaleOwner))?;
+        return respond::<client::TerminalInteractionEndpoint>(
+            &interaction.map(interaction_response),
+        );
+    }
+    if operation == contract::OP_TERMINAL_CONTINUE.as_str() {
+        let input = decode::<client::TerminalContinueEndpoint>(request)?.request;
+        let admitted = admit_terminal_step(state, &caller, &input, TerminalStep::Continue).await?;
+        let snapshot = continue_terminal_auth(
+            state,
+            live_auth(state)?,
+            &admitted.authority,
+            &input,
+            admitted.instance.clone(),
+        )
+        .await?;
+        return respond::<client::TerminalContinueEndpoint>(&snapshot);
+    }
+    if operation == contract::OP_TERMINAL_REAPED.as_str() {
+        let input = decode::<client::TerminalReapedEndpoint>(request)?.request;
+        let admitted = admit_terminal_step(state, &caller, &input, TerminalStep::Reaped).await?;
+        acknowledge_terminal_reap(state, live_auth(state)?, &admitted.authority, &input).await?;
+        return respond::<client::TerminalReapedEndpoint>(&());
+    }
+    if operation == contract::OP_TERMINAL_ACKNOWLEDGE.as_str() {
+        let input = decode::<client::TerminalAcknowledgeEndpoint>(request)?.request;
+        let admitted =
+            admit_terminal_step(state, &caller, &input, TerminalStep::Acknowledge).await?;
+        live_auth(state)?
+            .acknowledge_terminal(
+                &admitted.authority,
+                &admitted.authority.caller_id,
+                &input.session_id.to_string(),
+                &input.instance_id,
+                &input.handle,
+            )
+            .await
+            .map_err(terminal_ack_failure)?;
+        return respond::<client::TerminalAcknowledgeEndpoint>(&());
+    }
+    if operation == contract::OP_AUTH_STATUS.as_str() {
+        let input = decode::<client::AuthStatusEndpoint>(request)?.request;
+        input.validate().map_err(invalid)?;
+        let status = Box::pin(dispatch_readonly_auth_status(state, &caller, &input)).await?;
+        return respond::<client::AuthStatusEndpoint>(&status);
+    }
+    if operation == contract::OP_AUTH_BEGIN.as_str() {
+        let input = decode::<client::AuthBeginEndpoint>(request)?.request;
+        input.validate().map_err(invalid)?;
+        let session_id = SessionId::from(input.session_id);
+        let flow = admit_auth_flow(state, &caller, session_id, &input.instance_id).await?;
+        let snapshot = begin_auth(state, flow, session_id).await?;
+        return respond::<client::AuthBeginEndpoint>(&snapshot);
+    }
+    if operation == contract::OP_AUTH_CONTINUE.as_str() {
+        let input = decode::<client::AuthContinueEndpoint>(request)?.request;
+        input.validate().map_err(invalid)?;
+        let session_id = SessionId::from(input.session_id);
+        let flow = admit_auth_flow(state, &caller, session_id, &input.instance_id).await?;
+        let command = flow
+            .auth
+            .continue_flow(
+                &flow.authority,
+                &flow.authority.caller_id,
+                &flow.session,
+                &input.instance_id,
+                &input.handle,
+                input.input,
+            )
+            .await
+            .map_err(|_| failure(ManagedHarnessError::StaleOwner))?;
+        let snapshot = deliver_auth(state, session_id, flow.auth, flow.instance, command).await?;
+        return respond::<client::AuthContinueEndpoint>(&snapshot);
+    }
+    let endpoint_input = if operation == contract::OP_AUTH_FLOW_STATUS.as_str() {
+        decode::<client::AuthFlowStatusEndpoint>(request)?.request
+    } else if operation == contract::OP_AUTH_INTERACTION.as_str() {
+        decode::<client::AuthInteractionEndpoint>(request)?.request
+    } else if operation == contract::OP_AUTH_CANCEL.as_str() {
+        decode::<client::AuthCancelEndpoint>(request)?.request
+    } else if operation == contract::OP_AUTH_ACKNOWLEDGE.as_str() {
+        decode::<client::AuthAcknowledgeEndpoint>(request)?.request
+    } else {
+        return Err(failure(ManagedHarnessError::Invalid));
+    };
+    endpoint_input.validate().map_err(invalid)?;
+    let session_id = SessionId::from(endpoint_input.session_id);
+    let flow = admit_auth_flow(state, &caller, session_id, &endpoint_input.instance_id).await?;
+    let handle = &endpoint_input.handle;
+    if operation == contract::OP_AUTH_FLOW_STATUS.as_str() {
+        let snapshot = flow
+            .auth
+            .status(
+                &flow.authority,
+                &flow.authority.caller_id,
+                &flow.session,
+                &endpoint_input.instance_id,
+                handle,
+            )
+            .await
+            .map_err(rejected)?;
+        respond::<client::AuthFlowStatusEndpoint>(&snapshot)
+    } else if operation == contract::OP_AUTH_INTERACTION.as_str() {
+        let interaction = flow
+            .auth
+            .sensitive_interaction(
+                &flow.authority,
+                &flow.authority.caller_id,
+                &flow.session,
+                &endpoint_input.instance_id,
+                handle,
+            )
+            .await
+            .map_err(rejected)?;
+        respond::<client::AuthInteractionEndpoint>(&interaction.map(interaction_response))
+    } else if operation == contract::OP_AUTH_CANCEL.as_str() {
+        let cancellation = cancel_auth(state, flow, session_id, handle).await?;
+        respond::<client::AuthCancelEndpoint>(&cancellation)
+    } else {
+        acknowledge_auth(state, &flow, handle).await?;
+        respond::<client::AuthAcknowledgeEndpoint>(&())
+    }
 }
 
 /// Auth-only selected-plugin channel. Inputs are daemon-issued and ephemeral; no ordinary
@@ -3972,9 +3945,9 @@ mod tests {
         HarnessRequest,
     };
 
-    fn request(operation: ManagedSessionOperation) -> ManagedSessionRequest {
-        let call = ManagedSessionCall {
-            session_id: Some(SessionId::new()),
+    fn inspect_call() -> ManagedSessionCall {
+        ManagedSessionCall {
+            session_id: Some(SessionId::new().into()),
             harness: HarnessRequest {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: "inspection".into(),
@@ -3994,11 +3967,24 @@ mod tests {
             },
             parent_session_id: None,
             assistance_destination_session_id: None,
-        };
-        ManagedSessionRequest {
-            schema_version: MANAGED_SESSION_VERSION,
-            operation,
-            request_json: serde_json::to_string(&call).unwrap(),
+        }
+    }
+
+    /// The inspect call sent to `operation`, whether or not that operation carries it.
+    fn request(operation: CallOperation) -> ManagedSessionRequest {
+        ManagedSessionRequest::call(operation, &inspect_call()).unwrap()
+    }
+
+    fn auth_flow_request() -> client::AuthFlowStatusRequest {
+        client::AuthFlowStatusRequest {
+            request: managed::ManagedAuthFlowRequest {
+                session_id: SessionId::new().into(),
+                instance_id: "instance".into(),
+                handle: bcode_provider_auth_models::managed::ManagedAuthHandle {
+                    daemon_epoch: "credentials".into(),
+                    flow_id: 1,
+                },
+            },
         }
     }
 
@@ -4034,7 +4020,7 @@ mod tests {
         let result = dispatch(
             &state,
             ManagedCaller::Client(ClientId::new()),
-            request(ManagedSessionOperation::Inspect),
+            request(CallOperation::Inspect),
         )
         .await;
         assert_eq!(
@@ -4050,19 +4036,14 @@ mod tests {
         let state = Arc::new(crate::tests::test_server_state(
             bcode_session::SessionManager::default(),
         ));
-        let request = ManagedSessionRequest {
-            schema_version: MANAGED_SESSION_VERSION,
-            operation: ManagedSessionOperation::AuthStatus,
-            request_json:
-                serde_json::json!({"session_id":SessionId::new(), "instance_id":"instance",
-                "handle":null, "input":null, "sensitive_interaction":true})
-                .to_string(),
+        let request = client::AuthInteractionRequest {
+            request: auth_flow_request().request,
         };
         let error = service(
             &state,
             ClientId::new(),
-            "auth_status".into(),
-            serde_json::to_vec(&request).unwrap(),
+            contract::OP_AUTH_INTERACTION.as_str().into(),
+            managed::request_frame::<client::AuthInteractionEndpoint>(&request).unwrap(),
         )
         .await
         .unwrap_err();
@@ -4076,9 +4057,7 @@ mod tests {
         let state = Arc::new(crate::tests::test_server_state(
             bcode_session::SessionManager::default(),
         ));
-        let request = request(ManagedSessionOperation::Inspect)
-            .decode_call()
-            .unwrap();
+        let request = inspect_call();
         let error = invoke_sensitive_auth(&state, SessionId::new(), &request.harness)
             .await
             .unwrap_err();
@@ -4094,7 +4073,7 @@ mod tests {
         let result = dispatch(
             &state,
             ManagedCaller::Client(ClientId::new()),
-            request(ManagedSessionOperation::Respond),
+            request(CallOperation::Respond),
         )
         .await;
         assert_eq!(result.unwrap_err().code, "managed_session_invalid");
@@ -4114,7 +4093,13 @@ mod tests {
                 plugin_id: "native".into(),
                 invocation_id: "invocation".into(),
             },
-            request(ManagedSessionOperation::AuthBegin),
+            ManagedSessionRequest::new::<client::AuthBeginEndpoint>(&client::AuthBeginRequest {
+                request: managed::ManagedAuthRequest {
+                    session_id: SessionId::new().into(),
+                    instance_id: "instance".into(),
+                },
+            })
+            .unwrap(),
         )
         .await;
         assert_eq!(result.unwrap_err().code, "managed_session_unsupported");
@@ -4124,8 +4109,11 @@ mod tests {
 
     #[test]
     fn fresh_start_or_callback_material_is_not_ordinary_runtime_authority() {
-        let value = request(ManagedSessionOperation::AuthContinue);
-        assert!(value.decode_call().is_err());
+        let value =
+            ManagedSessionRequest::new::<client::AuthFlowStatusEndpoint>(&auth_flow_request())
+                .unwrap();
+        assert!(CallOperation::Inspect.decode_frame(&value.frame).is_err());
+        assert!(value.decode::<client::AuthBeginEndpoint>().is_err());
         assert!(!format!("{value:?}").contains("credentials"));
     }
 
@@ -4134,8 +4122,8 @@ mod tests {
         let state = Arc::new(crate::tests::test_server_state(
             bcode_session::SessionManager::default(),
         ));
-        let query = bcode_ipc::harness::ManagedSessionHistoryRequest {
-            session_id: SessionId::new(),
+        let query = bcode_plugin_sdk::managed_session::ManagedSessionHistoryRequest {
+            session_id: SessionId::new().into(),
             after: None,
             limit: 1,
         };
@@ -4146,11 +4134,10 @@ mod tests {
                 plugin_id: "native".into(),
                 invocation_id: "invocation".into(),
             },
-            ManagedSessionRequest {
-                schema_version: MANAGED_SESSION_VERSION,
-                operation: ManagedSessionOperation::History,
-                request_json: serde_json::to_string(&query).unwrap(),
-            },
+            ManagedSessionRequest::new::<client::HistoryEndpoint>(&client::HistoryRequest {
+                request: query,
+            })
+            .unwrap(),
         )
         .await;
         drop(state);

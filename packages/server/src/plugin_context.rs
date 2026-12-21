@@ -723,12 +723,12 @@ fn command_application_request_allowed(
     command_id.is_some_and(|command_id| {
         request.invocation_id == command_id
             || request.invocation_id == bound_id
-            || (request.interface_id != bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID
+            || (request.interface_id != bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
                 && bound_identity(&request.invocation_id, bound_id))
     }) && request.route_id.is_none()
         && (request.interface_id == bcode_plugin_sdk::SESSION_DERIVATION_INTERFACE_ID
             || request.interface_id == bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR
-            || request.interface_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID)
+            || request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR)
 }
 
 fn route<'a>(
@@ -1653,7 +1653,7 @@ library = "libtest_command_context.dylib"
             interface
         ));
         assert!(!allowed(0, "bound-invocation", None, "unrelated/v1"));
-        let managed = bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID;
+        let managed = bcode_plugin_sdk::managed_session::INTERFACE_ID_STR;
         assert!(allowed(0, "bound-invocation", None, managed));
         assert!(allowed(0, "registered.command", None, managed));
         assert!(!allowed(0, "", None, managed));

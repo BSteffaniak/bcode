@@ -88,7 +88,7 @@ pub async fn snapshot(
 pub async fn commit(
     state: &Arc<crate::ServerState>,
     client: bcode_session_models::ClientId,
-    query: bcode_ipc::harness::ManagedRegistrationCommitRequest,
+    query: bcode_plugin_sdk::managed_session::ManagedRegistrationCommitRequest,
 ) -> Result<RegistrationSnapshot, ManagedHarnessError> {
     let context = state
         .client_runtime_context(client)

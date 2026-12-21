@@ -5,9 +5,9 @@ mod terminal;
 mod tests;
 use super::attachment::ManagedSessionCommandHandle;
 use crate::{ClientConnection, ClientError};
-use bcode_ipc::harness::{
-    MANAGED_SESSION_VERSION, ManagedSessionAuthRequest, ManagedSessionOperation,
-    ManagedSessionRequest,
+use bcode_plugin_sdk::managed_session::{
+    ManagedAuthCancellation, ManagedAuthContinueRequest, ManagedAuthFlowRequest,
+    ManagedAuthRequest, contract::client as endpoint,
 };
 use bcode_provider_auth_models::managed::{
     AuthSensitiveInput, ManagedAuthHandle, ManagedAuthStatus, ManagedFlowSnapshot,
@@ -96,46 +96,52 @@ fn invalid() -> ClientError {
 }
 
 impl ManagedSessionAuthFlow {
-    async fn request<T: serde::de::DeserializeOwned>(
+    /// One generic (non-terminal) auth exchange; refused once terminal custody began.
+    async fn request<E: bcode_plugin_sdk::TypedServiceEndpoint>(
         &mut self,
-        operation: ManagedSessionOperation,
-        input: Option<AuthSensitiveInput>,
-        sensitive_interaction: bool,
-    ) -> Result<T, ClientError> {
+        request: &E::Request,
+    ) -> Result<E::Response, ClientError>
+    where
+        E::Request: serde::Serialize,
+        E::Response: serde::de::DeserializeOwned,
+    {
         if self.uncertain || self.terminal_attempted {
             return Err(invalid());
         }
-        let request = ManagedSessionAuthRequest {
-            session_id: self.session_id,
-            instance_id: self.instance_id.clone(),
-            handle: self.handle.clone(),
-            input,
-            sensitive_interaction,
-        };
-        let payload = serde_json::to_string(&request).map_err(|_| invalid())?;
-        self.exchange(operation, payload).await
+        self.exchange::<E>(request).await
     }
 
-    async fn exchange<T: serde::de::DeserializeOwned>(
+    fn auth_request(&self) -> ManagedAuthRequest {
+        ManagedAuthRequest {
+            session_id: self.session_id.into(),
+            instance_id: self.instance_id.clone(),
+        }
+    }
+
+    fn flow_request(&self) -> Result<ManagedAuthFlowRequest, ClientError> {
+        Ok(ManagedAuthFlowRequest {
+            session_id: self.session_id.into(),
+            instance_id: self.instance_id.clone(),
+            handle: self.handle.clone().ok_or_else(invalid)?,
+        })
+    }
+
+    async fn exchange<E: bcode_plugin_sdk::TypedServiceEndpoint>(
         &mut self,
-        operation: ManagedSessionOperation,
-        request_json: String,
-    ) -> Result<T, ClientError> {
+        request: &E::Request,
+    ) -> Result<E::Response, ClientError>
+    where
+        E::Request: serde::Serialize,
+        E::Response: serde::de::DeserializeOwned,
+    {
         if self.uncertain {
             return Err(invalid());
         }
+        let request = bcode_ipc::ManagedSessionRequest::new::<E>(request).map_err(|_| invalid())?;
         // Cancellation of a partial framed exchange leaves this dedicated channel unusable.
         // Clear only after a complete validated reply; never replay a cancelled auth mutation.
         self.uncertain = true;
-        let response = match self
-            .connection
-            .managed_session_auth(ManagedSessionRequest {
-                schema_version: MANAGED_SESSION_VERSION,
-                operation,
-                request_json,
-            })
-            .await
-        {
+        let response = match self.connection.managed_session_auth(request).await {
             Ok(response) => response,
             // Preserve only host-normalized error codes. Auth error messages can
             // carry sensitive provider/native details and must not escape this channel.
@@ -159,7 +165,7 @@ impl ManagedSessionAuthFlow {
             }
             Err(_) => return Err(invalid()),
         };
-        let Ok(value) = serde_json::from_str(&response.response_json) else {
+        let Ok(value) = response.decode::<E>() else {
             return Err(invalid());
         };
         self.uncertain = false;
@@ -194,7 +200,9 @@ impl ManagedSessionAuthFlow {
             return Err(invalid());
         }
         let status: ManagedAuthStatus = self
-            .request(ManagedSessionOperation::AuthStatus, None, false)
+            .request::<endpoint::AuthStatusEndpoint>(&endpoint::AuthStatusRequest {
+                request: self.auth_request(),
+            })
             .await?;
         if status.namespace != self.namespace || status.custody != self.custody {
             self.uncertain = true;
@@ -213,7 +221,9 @@ impl ManagedSessionAuthFlow {
         }
         self.begin_attempted = true;
         let snapshot = self
-            .request(ManagedSessionOperation::AuthBegin, None, false)
+            .request::<endpoint::AuthBeginEndpoint>(&endpoint::AuthBeginRequest {
+                request: self.auth_request(),
+            })
             .await?;
         self.accept(snapshot)
     }
@@ -225,8 +235,11 @@ impl ManagedSessionAuthFlow {
         if self.handle.is_none() {
             return Err(invalid());
         }
+        let request = self.flow_request()?;
         let snapshot = self
-            .request(ManagedSessionOperation::AuthStatus, None, false)
+            .request::<endpoint::AuthFlowStatusEndpoint>(&endpoint::AuthFlowStatusRequest {
+                request,
+            })
             .await?;
         self.accept(snapshot)
     }
@@ -243,14 +256,24 @@ impl ManagedSessionAuthFlow {
         if self.handle.is_none() {
             return Err(invalid());
         }
-        let interaction: Option<SensitiveAuthInteraction> = self
-            .request(ManagedSessionOperation::AuthStatus, None, true)
+        let request = self.flow_request()?;
+        let interaction = self
+            .request::<endpoint::AuthInteractionEndpoint>(&endpoint::AuthInteractionRequest {
+                request,
+            })
             .await?;
-        if interaction.as_ref().is_some_and(|value| !value.is_valid()) {
+        if interaction.as_ref().is_some_and(|value| {
+            !value.interaction.is_valid()
+                || self
+                    .revision
+                    .is_some_and(|previous| value.revision < previous)
+        }) {
             self.uncertain = true;
             return Err(invalid());
         }
-        render(interaction.as_ref());
+        let interaction: Option<&SensitiveAuthInteraction> =
+            interaction.as_ref().map(|value| &value.interaction);
+        render(interaction);
         Ok(())
     }
 
@@ -265,8 +288,15 @@ impl ManagedSessionAuthFlow {
         if self.handle.is_none() || !input.is_valid() {
             return Err(invalid());
         }
+        let flow = self.flow_request()?;
+        let request = ManagedAuthContinueRequest {
+            session_id: flow.session_id,
+            instance_id: flow.instance_id,
+            handle: flow.handle,
+            input: Some(input),
+        };
         let snapshot = self
-            .request(ManagedSessionOperation::AuthContinue, Some(input), false)
+            .request::<endpoint::AuthContinueEndpoint>(&endpoint::AuthContinueRequest { request })
             .await?;
         self.accept(snapshot)
     }
@@ -278,9 +308,15 @@ impl ManagedSessionAuthFlow {
         if self.handle.is_none() {
             return Err(invalid());
         }
-        let snapshot = self
-            .request(ManagedSessionOperation::AuthCancel, None, false)
+        let request = self.flow_request()?;
+        let cancellation = self
+            .request::<endpoint::AuthCancelEndpoint>(&endpoint::AuthCancelRequest { request })
             .await?;
+        // A detached waiter reports no flow state to accept; inspect readiness instead.
+        let ManagedAuthCancellation::Cancelled { snapshot } = cancellation else {
+            self.uncertain = true;
+            return Err(invalid());
+        };
         self.accept(snapshot)
     }
 }

@@ -23,6 +23,11 @@ use bmux_plugin_schema::codegen_rust::{ImportInfo, ImportMap};
 /// and the Rust path of the module its owning crate generates it into.
 pub const IMPORTABLE: &[(&str, &str, &str)] = &[
     (
+        "bcode.harness",
+        "packages/harness/models/bpdl/harness.bpdl",
+        "::bcode_harness_models::bpdl",
+    ),
+    (
         "bcode.judgement",
         "packages/model/bpdl/judgement.bpdl",
         "::bcode_model::judgement_bpdl",

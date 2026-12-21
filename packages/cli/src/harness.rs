@@ -2,9 +2,9 @@
 mod configured;
 
 use crate::CliError;
-use bcode_ipc::harness::{
-    MANAGED_SESSION_INTERFACE_ID, MANAGED_SESSION_VERSION, ManagedSessionOperation as Op,
-    ManagedSessionRequest,
+use bcode_plugin_sdk::TypedServiceEndpoint;
+use bcode_plugin_sdk::managed_session::{
+    self as managed, CallOperation, ManagedSessionCall, contract::client as endpoint,
 };
 use clap::Subcommand;
 use std::{fs::File, io::Read as _, path::PathBuf};
@@ -155,14 +155,14 @@ fn read_request(path: &PathBuf) -> Result<String, CliError> {
         .map_err(|_| CliError::InvalidArguments("managed request must be UTF-8 JSON".into()))
 }
 
-fn recovery_request_json(
+fn recovery_request(
     session_id: bcode_session_models::SessionId,
     instance_id: String,
     expected_generation: u64,
     recovery_id: String,
-) -> Result<String, CliError> {
-    let recovery = bcode_ipc::harness::ManagedSessionRecoveryRequest {
-        session_id,
+) -> Result<managed::ManagedSessionRecoveryRequest, CliError> {
+    let recovery = managed::ManagedSessionRecoveryRequest {
+        session_id: session_id.into(),
         instance_id,
         expected_generation,
         recovery_id,
@@ -170,124 +170,182 @@ fn recovery_request_json(
     recovery
         .validate()
         .map_err(|message| CliError::InvalidArguments(message.into()))?;
-    Ok(serde_json::to_string(&recovery)?)
+    Ok(recovery)
+}
+
+/// Decode a request file as the contract record `T`.
+fn read_record<T: serde::de::DeserializeOwned>(
+    path: &PathBuf,
+    what: &'static str,
+) -> Result<T, CliError> {
+    serde_json::from_str(&read_request(path)?)
+        .map_err(|_| CliError::InvalidArguments(format!("invalid managed {what} request")))
+}
+
+/// Decode a `ManagedSessionCall` file and validate it for `operation`.
+fn read_call(path: &PathBuf, operation: CallOperation) -> Result<ManagedSessionCall, CliError> {
+    let call: ManagedSessionCall = read_record(path, "session")?;
+    call.validate(operation)
+        .map_err(|message| CliError::InvalidArguments(message.into()))?;
+    Ok(call)
 }
 
 pub async fn execute(command: HarnessCommand) -> Result<(), CliError> {
-    if let HarnessCommand::Auth {
-        command:
-            HarnessAuthCommand::Handoff {
-                request,
-                execute: true,
-            },
-    } = &command
-    {
-        return execute_handoff(request).await;
-    }
-    let (operation, request_json) = match command {
-        HarnessCommand::List => return configured::list().await,
-        HarnessCommand::Open { options } => return configured::open(options).await,
+    let call = |operation, request: PathBuf| async move {
+        let call = read_call(&request, operation)?;
+        let frame = operation.request_frame(&call).map_err(|_| {
+            CliError::InvalidArguments("managed session request exceeds bound".into())
+        })?;
+        service_call::<endpoint::StartEndpoint>(operation.as_str(), frame).await
+    };
+    match command {
+        HarnessCommand::List => configured::list().await,
+        HarnessCommand::Open { options } => configured::open(options).await,
         HarnessCommand::Recover {
             session_id,
             instance,
             generation,
             recovery_id,
-        } => (
-            Op::Recover,
-            recovery_request_json(session_id, instance, generation, recovery_id)?,
-        ),
-        HarnessCommand::Models { request } => return execute_models(&request).await,
-        HarnessCommand::StartSelected { request } => return execute_selected_start(&request).await,
-        HarnessCommand::Start { request } => (Op::Start, read_request(&request)?),
-        HarnessCommand::Status { request } => (Op::Inspect, read_request(&request)?),
-        HarnessCommand::Send { request } => (Op::Followup, read_request(&request)?),
-        HarnessCommand::Respond { request } => (Op::Respond, read_request(&request)?),
-        HarnessCommand::Cancel { request } => (Op::Interrupt, read_request(&request)?),
-        HarnessCommand::Configure { request } => (Op::Configure, read_request(&request)?),
-        HarnessCommand::Observe { request } => (Op::Observe, read_request(&request)?),
-        HarnessCommand::Reconcile { request } => (Op::Reconcile, read_request(&request)?),
-        HarnessCommand::Close { request } => (Op::Close, read_request(&request)?),
+        } => {
+            let request = recovery_request(session_id, instance, generation, recovery_id)?;
+            typed_service_call::<endpoint::RecoverEndpoint>(&endpoint::RecoverRequest { request })
+                .await
+        }
+        HarnessCommand::Models { request } => execute_models(&request).await,
+        HarnessCommand::StartSelected { request } => execute_selected_start(&request).await,
+        HarnessCommand::Start { request } => call(CallOperation::Start, request).await,
+        HarnessCommand::Status { request } => call(CallOperation::Inspect, request).await,
+        HarnessCommand::Send { request } => call(CallOperation::Followup, request).await,
+        HarnessCommand::Respond { request } => call(CallOperation::Respond, request).await,
+        HarnessCommand::Cancel { request } => call(CallOperation::Interrupt, request).await,
+        HarnessCommand::Configure { request } => call(CallOperation::Configure, request).await,
+        HarnessCommand::Observe { request } => call(CallOperation::Observe, request).await,
+        HarnessCommand::Reconcile { request } => call(CallOperation::Reconcile, request).await,
+        HarnessCommand::Close { request } => call(CallOperation::Close, request).await,
         HarnessCommand::History {
             session_id,
             after,
             limit,
-        } => (
-            Op::History,
-            serde_json::to_string(&bcode_ipc::harness::ManagedSessionHistoryRequest {
-                session_id,
+        } => {
+            let request = managed::ManagedSessionHistoryRequest {
+                session_id: session_id.into(),
                 after,
                 limit,
-            })?,
-        ),
-        HarnessCommand::Auth { command } => match command {
-            HarnessAuthCommand::Handoff { .. } => {
-                return Err(CliError::InvalidArguments(
-                    "native login requires explicit --execute".into(),
-                ));
-            }
-            HarnessAuthCommand::Acknowledge { request } => {
-                (Op::AuthAcknowledge, read_request(&request)?)
-            }
-            HarnessAuthCommand::Begin { request } => (Op::AuthBegin, read_request(&request)?),
-            HarnessAuthCommand::Status { request } => (Op::AuthStatus, read_request(&request)?),
-            HarnessAuthCommand::Continue { request } => (Op::AuthContinue, read_request(&request)?),
-            HarnessAuthCommand::Cancel { request } => (Op::AuthCancel, read_request(&request)?),
-        },
-    };
-    let request = ManagedSessionRequest {
-        schema_version: MANAGED_SESSION_VERSION,
-        operation,
-        request_json,
-    };
-    if operation.is_auth() && operation != Op::AuthHandoff {
-        let auth: bcode_ipc::harness::ManagedSessionAuthRequest =
-            serde_json::from_str(&request.request_json)
-                .map_err(|_| CliError::InvalidArguments("invalid managed auth request".into()))?;
-        if auth.sensitive_interaction {
-            return Err(CliError::InvalidArguments("sensitive authentication interactions require the dedicated client auth surface, not JSON stdout".into()));
+            };
+            request
+                .validate()
+                .map_err(|message| CliError::InvalidArguments(message.into()))?;
+            typed_service_call::<endpoint::HistoryEndpoint>(&endpoint::HistoryRequest { request })
+                .await
         }
+        HarnessCommand::Auth { command } => execute_auth(command).await,
     }
-    request
-        .validate_envelope()
-        .map_err(|message| CliError::InvalidArguments(message.into()))?;
-    if operation == Op::History {
-        request
-            .decode_history()
-            .map_err(|message| CliError::InvalidArguments(message.into()))?;
-    } else if operation != Op::Recover && !operation.is_auth() {
-        request
-            .decode_call()
-            .map_err(|message| CliError::InvalidArguments(message.into()))?;
-    }
-    // This interface is reserved by the daemon dispatcher, not resolved by plugin discovery.
-    // Reuse the existing public client handshake/config/state-root routing, with no raw socket.
-    let response = bcode_client::ManagedSessionClient::default_endpoint()
-        .call_plugin_service(
-            MANAGED_SESSION_INTERFACE_ID.into(),
-            operation.as_str().into(),
-            serde_json::to_vec(&request)?,
-        )
-        .await?;
-    validate_and_print_managed_response(&response)
 }
 
-fn validate_and_print_managed_response(
-    response: &bcode_ipc::PluginServiceResponse,
-) -> Result<(), CliError> {
-    if response.error.is_some()
-        || response.payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES
-    {
+/// Authentication on the dedicated sensitive connection. Request files carry the contract's
+/// auth records; sensitive interactions are never printed to stdout and have no command.
+async fn execute_auth(command: HarnessAuthCommand) -> Result<(), CliError> {
+    let invalid = |message: &str| CliError::InvalidArguments(message.into());
+    match command {
+        HarnessAuthCommand::Handoff {
+            request,
+            execute: true,
+        } => execute_handoff(&request).await,
+        HarnessAuthCommand::Handoff { .. } => {
+            Err(invalid("native login requires explicit --execute"))
+        }
+        HarnessAuthCommand::Acknowledge { request } => {
+            let request: managed::ManagedAuthFlowRequest = read_record(&request, "auth")?;
+            request.validate().map_err(invalid)?;
+            auth_call::<endpoint::AuthAcknowledgeEndpoint>(&endpoint::AuthAcknowledgeRequest {
+                request,
+            })
+            .await
+        }
+        HarnessAuthCommand::Begin { request } => {
+            let request: managed::ManagedAuthRequest = read_record(&request, "auth")?;
+            request.validate().map_err(invalid)?;
+            auth_call::<endpoint::AuthBeginEndpoint>(&endpoint::AuthBeginRequest { request }).await
+        }
+        HarnessAuthCommand::Status { request } => {
+            let text = read_request(&request)?;
+            // A live flow's status names its handle; readiness inspection names none.
+            if let Ok(request) = serde_json::from_str::<managed::ManagedAuthFlowRequest>(&text) {
+                request.validate().map_err(invalid)?;
+                return auth_call::<endpoint::AuthFlowStatusEndpoint>(
+                    &endpoint::AuthFlowStatusRequest { request },
+                )
+                .await;
+            }
+            let request: managed::ManagedAuthRequest =
+                serde_json::from_str(&text).map_err(|_| invalid("invalid managed auth request"))?;
+            request.validate().map_err(invalid)?;
+            auth_call::<endpoint::AuthStatusEndpoint>(&endpoint::AuthStatusRequest { request })
+                .await
+        }
+        HarnessAuthCommand::Continue { request } => {
+            let request: managed::ManagedAuthContinueRequest = read_record(&request, "auth")?;
+            request.validate().map_err(invalid)?;
+            auth_call::<endpoint::AuthContinueEndpoint>(&endpoint::AuthContinueRequest { request })
+                .await
+        }
+        HarnessAuthCommand::Cancel { request } => {
+            let request: managed::ManagedAuthFlowRequest = read_record(&request, "auth")?;
+            request.validate().map_err(invalid)?;
+            auth_call::<endpoint::AuthCancelEndpoint>(&endpoint::AuthCancelRequest { request })
+                .await
+        }
+    }
+}
+
+/// Send `frame` to managed-session `operation` and print the decoded `E` response.
+///
+/// This interface is reserved by the daemon dispatcher, not resolved by plugin discovery.
+/// Reuse the existing public client handshake/config/state-root routing, with no raw socket.
+async fn service_call<E: TypedServiceEndpoint>(
+    operation: &str,
+    frame: Vec<u8>,
+) -> Result<(), CliError>
+where
+    E::Response: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let response = bcode_client::ManagedSessionClient::default_endpoint()
+        .call_plugin_service(managed::INTERFACE_ID_STR.into(), operation.into(), frame)
+        .await?;
+    if response.error.is_some() {
         return Err(CliError::InvalidArguments(
             "managed session response unavailable".into(),
         ));
     }
-    print_managed_response(&response.payload)
+    let response = managed::decode_response_frame::<E>(&response.payload)
+        .map_err(|_| CliError::InvalidArguments("invalid managed session response".into()))?;
+    print_execution_response(&response)
+}
+
+async fn typed_service_call<E: TypedServiceEndpoint>(request: &E::Request) -> Result<(), CliError>
+where
+    E::Request: serde::Serialize,
+    E::Response: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let frame = managed::request_frame::<E>(request)
+        .map_err(|_| CliError::InvalidArguments("managed session request exceeds bound".into()))?;
+    service_call::<E>(E::OPERATION.as_str(), frame).await
+}
+
+async fn auth_call<E: TypedServiceEndpoint>(request: &E::Request) -> Result<(), CliError>
+where
+    E::Request: serde::Serialize,
+    E::Response: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let response = bcode_client::ManagedSessionClient::default_endpoint()
+        .authentication_call::<E>(request)
+        .await?;
+    print_execution_response(&response)
 }
 
 async fn execute_models(path: &PathBuf) -> Result<(), CliError> {
-    let input: bcode_ipc::harness::ManagedExecutionCatalogRequest =
-        serde_json::from_str(&read_request(path)?)
-            .map_err(|_| CliError::InvalidArguments("invalid execution catalog request".into()))?;
+    let input: managed::ManagedExecutionCatalogRequest = serde_json::from_str(&read_request(path)?)
+        .map_err(|_| CliError::InvalidArguments("invalid execution catalog request".into()))?;
     input
         .validate()
         .map_err(|_| CliError::InvalidArguments("invalid execution catalog request".into()))?;
@@ -303,9 +361,8 @@ async fn execute_models(path: &PathBuf) -> Result<(), CliError> {
 }
 
 async fn execute_selected_start(path: &PathBuf) -> Result<(), CliError> {
-    let input: bcode_ipc::harness::ManagedSelectedStartRequest =
-        serde_json::from_str(&read_request(path)?)
-            .map_err(|_| CliError::InvalidArguments("invalid selected start request".into()))?;
+    let input: managed::ManagedSelectedStartRequest = serde_json::from_str(&read_request(path)?)
+        .map_err(|_| CliError::InvalidArguments("invalid selected start request".into()))?;
     input
         .validate()
         .map_err(|_| CliError::InvalidArguments("invalid selected start request".into()))?;
@@ -324,11 +381,7 @@ fn print_execution_response(response: &impl serde::Serialize) -> Result<(), CliE
                 .into(),
         ));
     }
-    print_managed_response(&payload)
-}
-
-fn print_managed_response(payload: &[u8]) -> Result<(), CliError> {
-    let value: serde_json::Value = serde_json::from_slice(payload)
+    let value: serde_json::Value = serde_json::from_slice(&payload)
         .map_err(|_| CliError::InvalidArguments("invalid managed session response".into()))?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
@@ -349,13 +402,12 @@ async fn execute_handoff(path: &PathBuf) -> Result<(), CliError> {
             "native login requires an interactive client terminal".into(),
         ));
     }
-    let input: bcode_ipc::harness::ManagedSessionPrepareHandoffRequest =
-        serde_json::from_str(&read_request(path)?)
-            .map_err(|_| CliError::InvalidArguments("invalid native handoff preparation".into()))?;
+    let input: managed::ManagedTerminalPrepareRequest = serde_json::from_str(&read_request(path)?)
+        .map_err(|_| CliError::InvalidArguments("invalid native handoff preparation".into()))?;
     // Reached only after the explicit --execute consent gate. Keep the caller sealed and
     // bound to canonical session/instance evidence; unrelated model auth is not materialized.
     let mut flow = bcode_client::ManagedSessionClient::default_endpoint()
-        .session_auth_flow(input.session_id, &input.instance_id)
+        .session_auth_flow(input.session_id.into(), &input.instance_id)
         .await?;
     let (exit_success, snapshot) = flow.terminal_handoff(input.interface_id).await?;
     println!("{}", serde_json::to_string_pretty(&snapshot)?);
@@ -379,21 +431,19 @@ mod tests {
     #[test]
     fn recovery_request_preserves_exact_identity_and_rejects_invalid_generation() {
         let session = bcode_session_models::SessionId::new();
-        let encoded = super::recovery_request_json(
+        let decoded = super::recovery_request(
             session,
             "selected-instance".into(),
             7,
             "retained-recovery".into(),
         )
         .unwrap();
-        let decoded: bcode_ipc::harness::ManagedSessionRecoveryRequest =
-            serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded.session_id, session);
+        assert_eq!(decoded.session_id, session.into());
         assert_eq!(decoded.instance_id, "selected-instance");
         assert_eq!(decoded.expected_generation, 7);
         assert_eq!(decoded.recovery_id, "retained-recovery");
         assert!(
-            super::recovery_request_json(
+            super::recovery_request(
                 session,
                 "selected-instance".into(),
                 0,

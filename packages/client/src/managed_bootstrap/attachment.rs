@@ -5,10 +5,11 @@ use bcode_harness_models::{
     HarnessRequestKind, HarnessResponseValue, HarnessServiceResponse, HarnessServiceResponseKind,
     HarnessSessionSetting,
 };
-use bcode_ipc::harness::{
-    ManagedSessionCall, ManagedSessionHistoryRequest, ManagedSessionOperation,
+use bcode_ipc::Event;
+use bcode_plugin_sdk::managed_session::{
+    CallOperation, ManagedSessionCall, ManagedSessionHistoryRequest, ManagedSessionTargetSnapshot,
+    contract::client as endpoint,
 };
-use bcode_ipc::{Event, ManagedSessionTargetSnapshot};
 use bcode_session_models::{
     ExternalHarnessRequest, ExternalHarnessResponse, ProjectionHistoryPage,
     ProjectionWindowRequest, SessionHistoryPage, SessionHistoryQuery, SessionId,
@@ -88,7 +89,7 @@ fn verify_binding(
     snapshot: &ManagedSessionTargetSnapshot,
 ) -> Result<(), ClientError> {
     snapshot.validate().map_err(|_| invalid())?;
-    if snapshot.session_id != session_id {
+    if SessionId::from(snapshot.session_id) != session_id {
         return Err(invalid());
     }
     Ok(())
@@ -99,7 +100,7 @@ fn verify_attachment_binding(
     expected: &ManagedSessionTargetSnapshot,
     actual: &ManagedSessionTargetSnapshot,
 ) -> Result<(), ClientError> {
-    verify_binding(expected.session_id, actual)?;
+    verify_binding(expected.session_id.into(), actual)?;
     if actual.instance != expected.instance || actual.target != expected.target {
         return Err(invalid());
     }
@@ -335,7 +336,7 @@ impl ManagedSessionCommandHandle {
     /// Returns authorization, storage or transport failures.
     pub async fn queued_input(
         &self,
-    ) -> Result<bcode_ipc::harness::ManagedQueuedInput, ClientError> {
+    ) -> Result<bcode_plugin_sdk::managed_session::ManagedQueuedInput, ClientError> {
         self.client
             .inner
             .managed_queued_input(self.session_id)
@@ -348,7 +349,7 @@ impl ManagedSessionCommandHandle {
     pub async fn withdraw_queued_input(
         &self,
         submission_id: String,
-    ) -> Result<bcode_ipc::harness::ManagedQueuedInput, ClientError> {
+    ) -> Result<bcode_plugin_sdk::managed_session::ManagedQueuedInput, ClientError> {
         self.client
             .inner
             .withdraw_managed_queued_input(self.session_id, submission_id)
@@ -430,8 +431,10 @@ impl ManagedSessionCommandHandle {
         instance_id: &str,
         generation: u64,
     ) -> Result<(), ClientError> {
-        self.attachment_ingest(ManagedSessionOperation::Observe, instance_id, generation)
-            .await
+        self.attachment_ingest::<endpoint::PollEndpoint>(instance_id, generation, |request| {
+            endpoint::PollRequest { request }
+        })
+        .await
     }
 
     /// Ask the daemon to ingest native observations for this attachment until this client
@@ -445,53 +448,46 @@ impl ManagedSessionCommandHandle {
         instance_id: &str,
         generation: u64,
     ) -> Result<(), ClientError> {
-        self.attachment_ingest(ManagedSessionOperation::Watch, instance_id, generation)
-            .await
+        self.attachment_ingest::<endpoint::WatchEndpoint>(instance_id, generation, |request| {
+            endpoint::WatchRequest { request }
+        })
+        .await
     }
 
-    async fn attachment_ingest(
+    async fn attachment_ingest<E>(
         &self,
-        operation: ManagedSessionOperation,
         instance_id: &str,
         generation: u64,
-    ) -> Result<(), ClientError> {
-        let request = bcode_ipc::harness::ManagedSessionPollRequest {
-            session_id: self.session_id,
+        wrap: impl FnOnce(bcode_plugin_sdk::managed_session::ManagedSessionPollRequest) -> E::Request,
+    ) -> Result<(), ClientError>
+    where
+        E: bcode_plugin_sdk::TypedServiceEndpoint<Response = ()>,
+        E::Request: serde::Serialize,
+    {
+        let request = bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
+            session_id: self.session_id.into(),
             instance_id: instance_id.to_owned(),
             generation,
             limit: 64,
         };
         request.validate().map_err(|_| invalid())?;
-        let envelope = bcode_ipc::harness::ManagedSessionRequest {
-            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-            operation,
-            request_json: serde_json::to_string(&request).map_err(|_| invalid())?,
-        };
+        let frame = bcode_plugin_sdk::managed_session::request_frame::<E>(&wrap(request))
+            .map_err(|_| invalid())?;
         // The sealed handle alone owns this route; no arbitrary native call is exposed.
         let response = self
             .client
             .inner
             .call_plugin_service(
-                bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID.to_owned(),
-                operation.as_str().to_owned(),
-                serde_json::to_vec(&envelope).map_err(|_| invalid())?,
+                bcode_plugin_sdk::managed_session::INTERFACE_ID_STR.to_owned(),
+                E::OPERATION.as_str().to_owned(),
+                frame,
             )
             .await?;
-        if response.error.is_some()
-            || response.payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES
-        {
+        if response.error.is_some() {
             return Err(invalid());
         }
-        let completed: serde_json::Value =
-            serde_json::from_slice(&response.payload).map_err(|_| invalid())?;
-        if completed
-            .get("committed")
-            .and_then(serde_json::Value::as_bool)
-            != Some(true)
-        {
-            return Err(invalid());
-        }
-        Ok(())
+        bcode_plugin_sdk::managed_session::decode_response_frame::<E>(&response.payload)
+            .map_err(|_| invalid())
     }
 
     /// Read bounded canonical native observations; not a native poll or resume.
@@ -505,7 +501,7 @@ impl ManagedSessionCommandHandle {
         self.client
             .inner
             .managed_session_history(ManagedSessionHistoryRequest {
-                session_id: self.session_id,
+                session_id: self.session_id.into(),
                 after,
                 limit,
             })
@@ -576,12 +572,10 @@ impl ManagedSessionCommandHandle {
             target.clone(),
             submission.clone(),
         )?;
-        let envelope = bcode_ipc::harness::ManagedSessionRequest {
-            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-            operation: ManagedSessionOperation::Followup,
-            request_json: serde_json::to_string(&call).map_err(|_| invalid())?,
-        };
-        envelope.decode_call().map_err(|_| invalid())?;
+        call.validate(CallOperation::Followup)
+            .map_err(|_| invalid())?;
+        let envelope = bcode_ipc::ManagedSessionRequest::call(CallOperation::Followup, &call)
+            .map_err(|_| invalid())?;
         // This connection is a live authenticated principal, not a per-request transport.
         // Never reconnect/replay an uncertain submission or transfer its grant to the event client.
         let mut channel = self.command_connection.lock().await;
@@ -611,13 +605,9 @@ impl ManagedSessionCommandHandle {
         let crate::ResponsePayload::ManagedSession { response } = payload else {
             return Err(ClientError::UnexpectedResponse);
         };
-        if response.schema_version != bcode_ipc::harness::MANAGED_SESSION_VERSION
-            || response.response_json.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES
-        {
-            return Err(invalid());
-        }
-        let response: HarnessServiceResponse =
-            serde_json::from_str(&response.response_json).map_err(|_| invalid())?;
+        let response = response
+            .decode::<endpoint::FollowupEndpoint>()
+            .map_err(|_| invalid())?;
         ExternalHarnessResponse::from_response(&request, &response).map_err(|_| invalid())
     }
 
@@ -670,9 +660,9 @@ impl ManagedSessionCommandHandle {
         self.client
             .inner
             .managed_session_call(
-                ManagedSessionOperation::Interrupt,
+                CallOperation::Interrupt,
                 ManagedSessionCall {
-                    session_id: Some(self.session_id),
+                    session_id: Some(self.session_id.into()),
                     harness: HarnessRequest {
                         schema_version: HARNESS_SCHEMA_VERSION,
                         request_id: mutation_id.clone(),
@@ -714,9 +704,9 @@ impl ManagedSessionCommandHandle {
         self.client
             .inner
             .managed_session_call(
-                ManagedSessionOperation::Configure,
+                CallOperation::Configure,
                 ManagedSessionCall {
-                    session_id: Some(self.session_id),
+                    session_id: Some(self.session_id.into()),
                     harness: HarnessRequest {
                         schema_version: HARNESS_SCHEMA_VERSION,
                         request_id: mutation_id.clone(),
@@ -752,12 +742,14 @@ impl ManagedSessionCommandHandle {
         let response = self
             .client
             .inner
-            .managed_session_recover(bcode_ipc::harness::ManagedSessionRecoveryRequest {
-                session_id: self.session_id,
-                instance_id: snapshot.instance.instance_id,
-                expected_generation,
-                recovery_id,
-            })
+            .managed_session_recover(
+                bcode_plugin_sdk::managed_session::ManagedSessionRecoveryRequest {
+                    session_id: self.session_id.into(),
+                    instance_id: snapshot.instance.instance_id,
+                    expected_generation,
+                    recovery_id,
+                },
+            )
             .await?;
         match response.kind {
             HarnessServiceResponseKind::Opened { response: binding } => Ok(binding.generation),

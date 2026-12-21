@@ -5,7 +5,7 @@
 //! Client/server IPC protocol for bcode.
 
 pub mod harness;
-pub use harness::{ManagedSessionRequest, ManagedSessionResponse, ManagedSessionTargetSnapshot};
+pub use harness::{ManagedSessionRequest, ManagedSessionResponse};
 
 use bcode_agent_profile::{AgentInfo, PolicyStatusResponse};
 use bcode_metrics::MetricsSnapshot;

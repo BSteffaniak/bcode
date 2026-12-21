@@ -1022,7 +1022,7 @@ async fn prepare_managed_reattachment(
     (
         bcode_client::ManagedSessionConnection,
         bcode_client::AttachedSessionHistory,
-        bcode_ipc::ManagedSessionTargetSnapshot,
+        bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot,
     ),
     TuiError,
 > {
@@ -1045,10 +1045,10 @@ fn validate_reattach_binding(
     instance_id: &str,
     generation: u64,
     attached_session: SessionId,
-    binding: &bcode_ipc::ManagedSessionTargetSnapshot,
+    binding: &bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot,
 ) -> Result<(), TuiError> {
     if binding.validate().is_err()
-        || binding.session_id != session_id
+        || binding.session_id != session_id.into()
         || attached_session != session_id
         || binding.instance.instance_id != instance_id
         || generation == 0
@@ -1098,7 +1098,7 @@ async fn run_managed_chat_bound<W: Write + Send>(
     attached: bcode_client::AttachedSessionHistory,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
-    expected_binding: Option<&bcode_ipc::ManagedSessionTargetSnapshot>,
+    expected_binding: Option<&bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot>,
     notes: ManagedEntryNotes,
 ) -> Result<ManagedChatExit, TuiError> {
     let ManagedEntryNotes {
@@ -1308,7 +1308,7 @@ async fn managed_open_request(
 ) -> Option<chat_loop::ManagedOpenRequest> {
     let session_id = session_id?;
     let binding = client.managed_session_binding(session_id).await.ok()??;
-    if binding.validate().is_err() || binding.session_id != session_id {
+    if binding.validate().is_err() || binding.session_id != session_id.into() {
         return None;
     }
     Some(chat_loop::ManagedOpenRequest {
@@ -1507,11 +1507,16 @@ mod managed_reattach_tests {
         }
     }
 
-    fn binding(owner: SessionId) -> bcode_ipc::ManagedSessionTargetSnapshot {
+    fn binding(
+        owner: SessionId,
+    ) -> bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot {
         binding_at(owner, 1)
     }
 
-    fn binding_at(owner: SessionId, generation: u64) -> bcode_ipc::ManagedSessionTargetSnapshot {
+    fn binding_at(
+        owner: SessionId,
+        generation: u64,
+    ) -> bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot {
         serde_json::from_value(serde_json::json!({
             "session_id": owner,
             "instance": {"instance_id":"primary","plugin_id":"example.native","executable":"/native",
@@ -1720,23 +1725,22 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
         let request = bcode_ipc::decode_request(&envelope.payload).unwrap();
         let attached_stream = matches!(&request, Request::AttachSessionProjectionWindow { .. });
         let response = match request {
-            Request::ManagedSession { request }
-                if request.operation == bcode_ipc::harness::ManagedSessionOperation::Binding =>
-            {
+            Request::ManagedSession { request } if request.operation == "binding" => {
                 let generation = probe.generation.load(std::sync::atomic::Ordering::SeqCst);
                 Response::Ok(ResponsePayload::ManagedSession {
-                    response: bcode_ipc::ManagedSessionResponse {
-                        schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                        response_json: serde_json::to_string(&Some(binding_at(owner, generation)))
-                            .unwrap(),
-                    },
+                    response: bcode_ipc::ManagedSessionResponse::new::<
+                        bcode_plugin_sdk::managed_session::contract::client::BindingEndpoint,
+                    >(&Some(binding_at(owner, generation)))
+                    .unwrap(),
                 })
             }
-            Request::ManagedSession { request }
-                if request.operation == bcode_ipc::harness::ManagedSessionOperation::Recover =>
-            {
-                let recovery = request.decode_recovery().unwrap();
-                assert_eq!(recovery.session_id, owner);
+            Request::ManagedSession { request } if request.operation == "recover" => {
+                let recovery = request
+                    .decode::<bcode_plugin_sdk::managed_session::contract::client::RecoverEndpoint>(
+                    )
+                    .unwrap()
+                    .request;
+                assert_eq!(recovery.session_id, owner.into());
                 assert_eq!(recovery.instance_id, "primary");
                 assert_eq!(recovery.expected_generation, 1);
                 probe
@@ -1761,10 +1765,10 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
                     },
                 };
                 Response::Ok(ResponsePayload::ManagedSession {
-                    response: bcode_ipc::ManagedSessionResponse {
-                        schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                        response_json: serde_json::to_string(&response).unwrap(),
-                    },
+                    response: bcode_ipc::ManagedSessionResponse::new::<
+                        bcode_plugin_sdk::managed_session::contract::client::RecoverEndpoint,
+                    >(&response)
+                    .unwrap(),
                 })
             }
             Request::CallPluginService { operation, .. } => {
@@ -1967,26 +1971,26 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
         let attached_stream = matches!(&request, Request::AttachSessionProjectionWindow { .. });
         let payload = match request {
             Request::ManagedSession { request } => ResponsePayload::ManagedSession {
-                response: bcode_ipc::ManagedSessionResponse {
-                    schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                    response_json: probe_managed_reply(owner, &request),
-                },
+                response: probe_managed_reply(owner, &request),
             },
             Request::CallPluginService {
                 interface_id,
                 operation,
                 payload,
             } => {
+                use bcode_plugin_sdk::managed_session::contract::client::WatchEndpoint;
                 assert_eq!(
                     interface_id,
-                    bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID
+                    bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
                 );
                 assert_eq!(operation, "watch");
-                let envelope: bcode_ipc::harness::ManagedSessionRequest =
-                    serde_json::from_slice(&payload).unwrap();
-                let query: bcode_ipc::harness::ManagedSessionPollRequest =
-                    serde_json::from_str(&envelope.request_json).unwrap();
-                assert_eq!(query.session_id, owner);
+                let query =
+                    bcode_plugin_sdk::managed_session::decode_request_frame::<WatchEndpoint>(
+                        &payload,
+                    )
+                    .unwrap()
+                    .request;
+                assert_eq!(query.session_id, owner.into());
                 assert_eq!(query.instance_id, "primary");
                 assert_eq!(query.generation, 1);
                 // One watch per attachment: the daemon ingests and pushes committed pages.
@@ -1999,7 +2003,9 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
                 probe.committed.notify_one();
                 ResponsePayload::PluginServiceResult {
                     response: bcode_ipc::PluginServiceResponse {
-                        payload: br#"{"committed":true}"#.to_vec(),
+                        payload:
+                            bcode_plugin_sdk::managed_session::response_frame::<WatchEndpoint>(&())
+                                .unwrap(),
                         error: None,
                     },
                 }
@@ -2085,16 +2091,22 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
     #[cfg(unix)]
     fn probe_managed_reply(
         owner: SessionId,
-        request: &bcode_ipc::harness::ManagedSessionRequest,
-    ) -> String {
+        request: &bcode_ipc::ManagedSessionRequest,
+    ) -> bcode_ipc::ManagedSessionResponse {
         use bcode_harness_models::{HarnessRequestKind, HarnessServiceResponseKind};
-        if request.operation == bcode_ipc::harness::ManagedSessionOperation::Binding {
-            let input: serde_json::Value = serde_json::from_str(&request.request_json).unwrap();
-            assert_eq!(input["session_id"], serde_json::json!(owner));
-            return serde_json::to_string(&Some(binding(owner))).unwrap();
+        use bcode_plugin_sdk::managed_session::{CallOperation, contract::client};
+        if let Ok(input) = request.decode::<client::BindingEndpoint>() {
+            assert_eq!(input.request.session_id, owner.into());
+            return bcode_ipc::ManagedSessionResponse::new::<client::BindingEndpoint>(&Some(
+                binding(owner),
+            ))
+            .unwrap();
         }
-        let call = request.decode_call().unwrap();
-        assert_eq!(call.session_id, Some(owner));
+        let call = CallOperation::from_operation(&request.operation)
+            .unwrap()
+            .decode_frame(&request.frame)
+            .unwrap();
+        assert_eq!(call.session_id, Some(owner.into()));
         let operation = call.harness.kind.operation();
         let kind = match call.harness.kind {
             HarnessRequestKind::Submit { submission, .. } => {
@@ -2117,12 +2129,14 @@ env = "BCODE_MANAGED_REATTACH_UNSET_KEY_71E9"
             }
             _ => panic!("only input/control during held poll"),
         };
-        serde_json::to_string(&bcode_harness_models::HarnessServiceResponse {
-            schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
-            request_id: call.harness.request_id,
-            operation,
-            kind,
-        })
+        bcode_ipc::ManagedSessionResponse::new::<client::FollowupEndpoint>(
+            &bcode_harness_models::HarnessServiceResponse {
+                schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+                request_id: call.harness.request_id,
+                operation,
+                kind,
+            },
+        )
         .unwrap()
     }
 

@@ -6,9 +6,8 @@ use bcode_harness_models::{
     HarnessInstanceSelection as Selection, HarnessOpenRequest, HarnessPreparedInstance,
     HarnessRequest, HarnessRequestKind,
 };
-use bcode_ipc::harness::{
-    MANAGED_SESSION_INTERFACE_ID, MANAGED_SESSION_VERSION, ManagedSessionCall,
-    ManagedSessionOperation, ManagedSessionRequest,
+use bcode_plugin_sdk::managed_session::{
+    self as managed, CallOperation, ManagedSessionCall, contract::client as endpoint,
 };
 use bcode_session_models::SessionId;
 use clap::Args;
@@ -88,7 +87,7 @@ impl OpenOptions {
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let call = ManagedSessionCall {
-            session_id: Some(session_id),
+            session_id: Some(session_id.into()),
             harness: HarnessRequest {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: open_id.clone(),
@@ -109,20 +108,18 @@ impl OpenOptions {
             parent_session_id: self.parent.map(|id| id.to_string()),
             assistance_destination_session_id: None,
         };
-        // Validate through the same typed envelope used by Start --request.
-        envelope(&call)?
-            .decode_call()
+        // Validate through the same contract rules used by Start --request.
+        call.validate(CallOperation::Start)
             .map_err(|_| invalid("invalid managed open request"))?;
         Ok(call)
     }
 }
 
-fn envelope(call: &ManagedSessionCall) -> Result<ManagedSessionRequest, CliError> {
-    Ok(ManagedSessionRequest {
-        schema_version: MANAGED_SESSION_VERSION,
-        operation: ManagedSessionOperation::Start,
-        request_json: serde_json::to_string(call)?,
-    })
+/// The checked `start` request frame carrying `call`.
+fn start_frame(call: &ManagedSessionCall) -> Result<Vec<u8>, CliError> {
+    CallOperation::Start
+        .request_frame(call)
+        .map_err(|_| invalid("invalid managed open envelope"))
 }
 
 /// The failure every configured-instance refusal reports; the plugin's reason is not detailed.
@@ -175,19 +172,16 @@ pub(super) async fn open(options: OpenOptions) -> Result<(), CliError> {
         .map_err(|_| unavailable())?;
     verify_prepared(&selection, &prepared)?;
     let call = options.build_call(prepared.instance)?;
-    let request = envelope(&call)?;
-    request
-        .validate_envelope()
-        .map_err(|_| invalid("invalid managed open envelope"))?;
+    let frame = start_frame(&call)?;
     // Publish exact retry input before any native mutation. If acknowledgement is lost, retain
     // this object for Start --request/reconciliation; never generate another session implicitly.
     eprintln!("Retain this exact managed Start request before retrying an uncertain open:");
     eprintln!("{}", serde_json::to_string(&call)?);
     let response = client
         .call_plugin_service(
-            MANAGED_SESSION_INTERFACE_ID.into(),
-            ManagedSessionOperation::Start.as_str().into(),
-            serde_json::to_vec(&request)?,
+            managed::INTERFACE_ID_STR.into(),
+            CallOperation::Start.as_str().into(),
+            frame,
         )
         .await?;
     if response.error.is_some() || response.payload.len() > MAX_RESPONSE_BYTES {
@@ -195,7 +189,7 @@ pub(super) async fn open(options: OpenOptions) -> Result<(), CliError> {
             "managed open outcome unavailable; retain the emitted request and reconcile before retrying",
         ));
     }
-    let evidence: serde_json::Value = serde_json::from_slice(&response.payload)
+    let evidence = managed::decode_response_frame::<endpoint::StartEndpoint>(&response.payload)
         .map_err(|_| invalid("invalid managed open response; retain request and reconcile"))?;
     // Preserve the entire response, including prepared/confirmed distinctions and failures.
     println!(

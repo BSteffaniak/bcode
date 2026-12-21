@@ -50,7 +50,7 @@ mod drive {
         ManagedAuthAdmission, ManagedCaller, ManagedSessionBackend, ManagedSessionTask,
     };
     use bcode_harness_models::HarnessServiceResponse;
-    use bcode_ipc::harness::{ManagedSessionCall, ManagedSessionPollRequest};
+    use bcode_plugin_sdk::managed_session::{ManagedSessionCall, ManagedSessionPollRequest};
     use bcode_session_models::{ClientId, SessionId};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -166,7 +166,7 @@ mod drive {
         let installed: Arc<dyn ManagedSessionBackend> = backend.clone();
         assert!(state.managed_sessions.set(installed).is_ok());
         let query = ManagedSessionPollRequest {
-            session_id: SessionId::new(),
+            session_id: SessionId::new().into(),
             instance_id: "instance".into(),
             generation: 1,
             limit: 16,
@@ -271,8 +271,8 @@ mod drive {
         let watches = ObservationWatches::default();
         let requester = ClientId::new();
         let attached = ClientId::new();
-        let query_session = query.session_id;
-        connect(&state, attached, Some(query.session_id)).await;
+        let query_session = SessionId::from(query.session_id);
+        connect(&state, attached, Some(query.session_id.into())).await;
         // The request's connection closes as soon as it is answered.
         watches.start(Arc::downgrade(&state), requester, query);
         until(|| backend.waits.lock().unwrap().len() >= 4).await;
@@ -296,7 +296,7 @@ mod drive {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let watches = ObservationWatches::default();
         let attached = ClientId::new();
-        connect(&state, attached, Some(query.session_id)).await;
+        connect(&state, attached, Some(query.session_id.into())).await;
         watches.start(Arc::downgrade(&state), attached, query);
         until(|| backend.effects.load(std::sync::atomic::Ordering::SeqCst) >= 1).await;
         // The client leaves mid-work: the daemon keeps observing on its own.
@@ -369,7 +369,7 @@ mod drive {
         watches.start_delegated(Arc::downgrade(&state), parent, query.clone());
         until(|| live(&watches) == 1).await;
         let client = ClientId::new();
-        connect(&state, client, Some(query.session_id)).await;
+        connect(&state, client, Some(query.session_id.into())).await;
         backend.script.lock().unwrap().push_back(Ok(1));
         watches.start(Arc::downgrade(&state), client, query);
         until(|| backend.effects.load(std::sync::atomic::Ordering::SeqCst) >= 1).await;

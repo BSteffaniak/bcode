@@ -169,7 +169,7 @@ async fn report_native(
         }
     }
     let inventory = bounded(context.managed.discover_execution_catalog(
-        bcode_ipc::harness::ManagedExecutionCatalogRequest {
+        bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest {
             request_id: uuid::Uuid::new_v4().to_string(),
             instances: instances.values().cloned().collect(),
             provider_plugin_id: None,
@@ -179,8 +179,8 @@ async fn report_native(
     let failed = inventory
         .as_ref()
         .is_none_or(|inventory| !inventory.issues.is_empty());
-    let models = inventory
-        .map(|inventory| inventory.models)
+    let models: Vec<ExecutionModel> = inventory
+        .map(|inventory| inventory.models.into_iter().map(Into::into).collect())
         .unwrap_or_default();
     for instance in instances.values() {
         let models: Vec<_> = models
@@ -220,7 +220,7 @@ async fn report_providers(
 ) -> Option<Vec<ExecutionModel>> {
     let requests = providers.iter().map(|(plugin_id, name)| async move {
         let inventory = bounded(context.managed.discover_execution_catalog(
-            bcode_ipc::harness::ManagedExecutionCatalogRequest {
+            bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 instances: Vec::new(),
                 provider_plugin_id: Some(plugin_id.clone()),
@@ -229,9 +229,10 @@ async fn report_providers(
         .await;
         let (state, models) = match inventory {
             Some(inventory) => {
-                let models: Vec<_> = inventory
+                let models: Vec<ExecutionModel> = inventory
                     .models
                     .into_iter()
+                    .map(ExecutionModel::from)
                     .filter(|model| {
                         matches!(&model.route, ExecutionRoute::ModelProvider { provider_plugin_id }
                             if provider_plugin_id == plugin_id)
@@ -432,7 +433,7 @@ async fn native_setup_offers(
 ) -> BTreeMap<String, String> {
     let mut setup = BTreeMap::new();
     let Some(found) = bounded(managed.discover_candidates(
-        bcode_ipc::harness::ManagedCandidatesRequest {
+        bcode_plugin_sdk::managed_session::ManagedCandidatesRequest {
             request_id: uuid::Uuid::new_v4().to_string(),
         },
     ))

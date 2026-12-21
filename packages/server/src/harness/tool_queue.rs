@@ -9,7 +9,7 @@ use bcode_harness_models::{
     MAX_MANAGED_TOOL_QUEUE, ManagedToolOperation, ManagedToolOutcome, ManagedToolQueueRequest,
     ManagedToolQueueResponse, ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
 };
-use bcode_ipc::harness::ManagedSessionCall;
+use bcode_plugin_sdk::managed_session::ManagedSessionCall;
 use bcode_session_models::{SessionId, TurnExecutionOptions, TurnPermissionMode};
 use std::{
     collections::BTreeMap,

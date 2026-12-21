@@ -6124,7 +6124,7 @@ fn managed_plugin_interface(request: &AgentSkillPluginRequest) -> bool {
         AgentSkillPluginRequest::CallPluginService { interface_id, .. }
         | AgentSkillPluginRequest::InvokePluginService { interface_id, .. }
         | AgentSkillPluginRequest::InvokePluginServiceContextual { interface_id, .. } => {
-            interface_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID
+            interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
                 || interface_id == bcode_harness_models::contract::INTERFACE_ID_STR
                 || interface_id == bcode_harness_models::models_contract::INTERFACE_ID_STR
                 || interface_id == bcode_harness_models::candidates_contract::INTERFACE_ID_STR
@@ -6142,7 +6142,7 @@ async fn handle_managed_routed_request(
 ) -> Result<(), ServerError> {
     match request {
         RoutedRequest::ManagedSession(request) => {
-            let sensitive = request.operation.is_auth();
+            let sensitive = request.is_auth();
             let response = harness_dispatch::dispatch(
                 state,
                 harness_dispatch::ManagedCaller::Client(client_id),
@@ -6162,7 +6162,7 @@ async fn handle_managed_routed_request(
             interface_id,
             operation,
             payload,
-        }) if interface_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID => {
+        }) if interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR => {
             let response = harness_dispatch::service(state, client_id, operation, payload)
                 .await
                 .map_or_else(Response::Err, |response| {
@@ -6173,7 +6173,7 @@ async fn handle_managed_routed_request(
         RoutedRequest::AgentSkillPlugin(AgentSkillPluginRequest::InvokePluginService {
             interface_id,
             ..
-        }) if interface_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID => {
+        }) if interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR => {
             send_response(
                 writer,
                 request_id,
@@ -6646,7 +6646,7 @@ async fn handle_request(
     };
     // Typed auth transport deliberately bypasses ordinary request metrics/context creation.
     // Correlations and callback payload sizes are not session telemetry.
-    if matches!(&request, Request::ManagedSession { request } if request.operation.is_auth()) {
+    if matches!(&request, Request::ManagedSession { request } if request.is_auth()) {
         return dispatch_routed_request(
             RoutedRequest::from_request(request),
             request_id,
@@ -28533,20 +28533,23 @@ fn invocation_service_routes_for(
     // Host-owned application route: no plugin discovery or provider fallback.
     routes.push(ServerInvocationServiceRoute {
         advertised: bcode_tool::ToolInvocationServiceRoute {
-            route_id: bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID.to_owned(),
-            interface_id: bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID.to_owned(),
-            operations: [
-                "start",
-                "inspect",
-                "followup",
-                "respond",
-                "interrupt",
-                bcode_harness_models::MANAGED_DELEGATION_BINDING_OPERATION,
-                bcode_harness_models::MANAGED_DELEGATION_HISTORY_OPERATION,
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+            route_id: bcode_plugin_sdk::managed_session::INTERFACE_ID_STR.to_owned(),
+            interface_id: bcode_plugin_sdk::managed_session::INTERFACE_ID_STR.to_owned(),
+            operations: {
+                use bcode_plugin_sdk::managed_session::{CallOperation, contract};
+                [
+                    CallOperation::Start.as_str(),
+                    CallOperation::Inspect.as_str(),
+                    CallOperation::Followup.as_str(),
+                    CallOperation::Respond.as_str(),
+                    CallOperation::Interrupt.as_str(),
+                    contract::OP_DELEGATED_BINDING.as_str(),
+                    contract::OP_DELEGATED_HISTORY.as_str(),
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+            },
         },
         target_plugin_id: None,
         payload_overlay: serde_json::Value::Null,
@@ -31729,7 +31732,7 @@ async fn optional_judgement_payload_resolution(
 }
 
 fn managed_callback_route_refusal(route_id: &str) -> Option<ToolInvocationServiceResolution> {
-    (route_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID
+    (route_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
         || route_id == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR)
         .then(|| ToolInvocationServiceResolution::Failed {
             code: "managed_session_invocation_context_required".into(),
@@ -32341,7 +32344,7 @@ async fn resolve_server_plugin_bridge_request(
             })
         }
         ServiceBridgeRequest::InvokeService(request)
-            if request.interface_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID =>
+            if request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR =>
         {
             let resolution = if request.invocation_id == call.id && !cancel_state.is_cancelled() {
                 harness_dispatch::invocation(
@@ -36255,7 +36258,7 @@ async fn resolve_authenticated_command_plugin_bridge_request(
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
 ) -> Result<ServiceBridgeResponse, String> {
     if let ServiceBridgeRequest::InvokeService(call) = &request
-        && call.interface_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID
+        && call.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
     {
         if cancellation.is_cancelled() {
             return Ok(ServiceBridgeResponse::Service(
@@ -36325,7 +36328,7 @@ async fn resolve_session_plugin_application_request(
             "command invocation bridge supports nested application services only".to_owned(),
         );
     };
-    if request.interface_id == bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID {
+    if request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR {
         return Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
             code: "managed_session_authenticated_caller_required".into(),
             message: "managed command callbacks must retain their authenticated plugin and invocation identity".into(),

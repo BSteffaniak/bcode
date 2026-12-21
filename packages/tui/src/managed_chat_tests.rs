@@ -187,35 +187,40 @@ async fn peer(mut stream: bcode_ipc::LocalIpcStream, owner: bcode_session_models
             }).await;
         }
         Request::ManagedSession { request } => {
-            use bcode_ipc::harness::ManagedSessionOperation;
-            let json = match request.operation {
-                ManagedSessionOperation::Binding => {
-                    serde_json::to_string(&Some(binding(owner))).unwrap()
-                }
-                ManagedSessionOperation::Followup => {
-                    let call = request.decode_call().unwrap();
-                    assert_eq!(call.session_id, Some(owner));
+            use bcode_plugin_sdk::managed_session::{CallOperation, contract::client};
+            let response = match request.operation.as_str() {
+                "binding" => bcode_ipc::ManagedSessionResponse::new::<client::BindingEndpoint>(
+                    &Some(binding(owner)),
+                )
+                .unwrap(),
+                "followup" => {
+                    let call = CallOperation::Followup
+                        .decode_frame(&request.frame)
+                        .unwrap();
+                    assert_eq!(call.session_id, Some(owner.into()));
                     let bcode_harness_models::HarnessRequestKind::Submit { submission, .. } =
                         &call.harness.kind
                     else {
                         panic!("managed submission required")
                     };
                     assert_eq!(submission.text, "managed composer");
-                    serde_json::to_string(&bcode_harness_models::HarnessServiceResponse {
-                        schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
-                        request_id: call.harness.request_id.clone(),
-                        operation: bcode_harness_models::HarnessOperation::Submit,
-                        kind: bcode_harness_models::HarnessServiceResponseKind::Receipt {
-                            response: bcode_harness_models::HarnessReceipt {
-                                submission_id: submission.submission_id.clone(),
-                                attempt_id: submission.attempt_id.clone(),
-                                session_id: owner.to_string(),
-                                generation: 1,
-                                state: bcode_harness_models::HarnessDeliveryState::Accepted,
-                                native_request_id: None,
+                    bcode_ipc::ManagedSessionResponse::new::<client::FollowupEndpoint>(
+                        &bcode_harness_models::HarnessServiceResponse {
+                            schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+                            request_id: call.harness.request_id.clone(),
+                            operation: bcode_harness_models::HarnessOperation::Submit,
+                            kind: bcode_harness_models::HarnessServiceResponseKind::Receipt {
+                                response: bcode_harness_models::HarnessReceipt {
+                                    submission_id: submission.submission_id.clone(),
+                                    attempt_id: submission.attempt_id.clone(),
+                                    session_id: owner.to_string(),
+                                    generation: 1,
+                                    state: bcode_harness_models::HarnessDeliveryState::Accepted,
+                                    native_request_id: None,
+                                },
                             },
                         },
-                    })
+                    )
                     .unwrap()
                 }
                 _ => panic!("unexpected operation: no model or credential fallback permitted"),
@@ -223,12 +228,7 @@ async fn peer(mut stream: bcode_ipc::LocalIpcStream, owner: bcode_session_models
             send(
                 &mut stream,
                 envelope.request_id,
-                ResponsePayload::ManagedSession {
-                    response: bcode_ipc::ManagedSessionResponse {
-                        schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                        response_json: json,
-                    },
-                },
+                ResponsePayload::ManagedSession { response },
             )
             .await;
         }
@@ -236,7 +236,9 @@ async fn peer(mut stream: bcode_ipc::LocalIpcStream, owner: bcode_session_models
     }
 }
 
-fn binding(owner: bcode_session_models::SessionId) -> bcode_ipc::ManagedSessionTargetSnapshot {
+fn binding(
+    owner: bcode_session_models::SessionId,
+) -> bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot {
     serde_json::from_value(serde_json::json!({
         "session_id":owner,
         "instance":{"instance_id":"primary","plugin_id":"example.native","executable":"/native","config_namespace":"/native/config",

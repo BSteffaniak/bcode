@@ -285,7 +285,7 @@ async fn route_backend_selection(
         config.resolved_model_selection().provider_plugin_id
     };
     let client = bcode_client::ManagedSessionClient::default_endpoint();
-    let request = bcode_ipc::harness::ManagedExecutionCatalogRequest {
+    let request = bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest {
         request_id: uuid::Uuid::new_v4().to_string(),
         instances: catalog.instances.values().cloned().collect(),
         provider_plugin_id: provider,
@@ -302,7 +302,9 @@ async fn route_backend_selection(
                 client.discover_execution_catalog(selected_request).await.map_err(bcode_tui::TuiError::from)
             })).await?;
             if let Some(inventory) = inventory {
-                Box::pin(launch_execution_choice(host, shell, &catalog, &inventory.models, selection, false, launch)).await?;
+                let models: Vec<bcode_model::execution::ExecutionModel> =
+                    inventory.models.into_iter().map(Into::into).collect();
+                Box::pin(launch_execution_choice(host, shell, &catalog, &models, selection, false, launch)).await?;
             }
             return Ok(true);
         }
@@ -453,7 +455,7 @@ fn managed_start_call(
     session_id: bcode_session_models::SessionId,
     open_id: String,
     working_directory: &std::path::Path,
-) -> Result<bcode_ipc::harness::ManagedSessionCall, CliError> {
+) -> Result<bcode_plugin_sdk::managed_session::ManagedSessionCall, CliError> {
     let working_directory = working_directory
         .to_str()
         .filter(|_| working_directory.is_absolute())
@@ -462,8 +464,8 @@ fn managed_start_call(
                 "Managed startup requires an absolute UTF-8 working directory".into(),
             )
         })?;
-    let call = bcode_ipc::harness::ManagedSessionCall {
-        session_id: Some(session_id),
+    let call = bcode_plugin_sdk::managed_session::ManagedSessionCall {
+        session_id: Some(session_id.into()),
         parent_session_id: None,
         assistance_destination_session_id: None,
         harness: bcode_harness_models::HarnessRequest {
@@ -554,12 +556,14 @@ async fn launch_selected_managed(
     };
     let response = Box::pin(shell.wait("Starting the selected model", async {
         bcode_client::ManagedSessionClient::default_endpoint()
-            .start_selected_session(bcode_ipc::harness::ManagedSelectedStartRequest {
-                selection,
-                instance: call.harness.instance,
-                open,
-                parent_session_id: None,
-            })
+            .start_selected_session(
+                bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest {
+                    selection: selection.into(),
+                    instance: call.harness.instance,
+                    open,
+                    parent_session_id: None,
+                },
+            )
             .await
             .map_err(bcode_tui::TuiError::from)
     }))
@@ -1658,7 +1662,7 @@ mod tests {
             std::path::Path::new("/isolated/work"),
         )
         .unwrap();
-        assert_eq!(call.session_id, Some(session));
+        assert_eq!(call.session_id, Some(session.into()));
         assert!(call.parent_session_id.is_none());
         let bcode_harness_models::HarnessRequestKind::Open { request: open } = &call.harness.kind
         else {

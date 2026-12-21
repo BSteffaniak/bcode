@@ -229,7 +229,7 @@ fn start_queue_state(sessions: bcode_session::SessionManager) -> ServerState {
 
 fn fresh_open_call(session: SessionId, directory: &std::path::Path) -> ManagedSessionCall {
     ManagedSessionCall {
-        session_id: Some(session),
+        session_id: Some(session.into()),
         parent_session_id: None,
         assistance_destination_session_id: None,
         harness: HarnessRequest {
@@ -295,19 +295,20 @@ fn fresh_start_journey() -> std::pin::Pin<Box<dyn std::future::Future<Output = (
             &ManagedCaller::Client(client),
             &call
         ));
-        let encoded = serde_json::to_string(&call).unwrap();
         let first = crate::harness_dispatch::dispatch(
             &state,
             ManagedCaller::Client(client),
-            bcode_ipc::ManagedSessionRequest {
-                schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                operation: bcode_ipc::harness::ManagedSessionOperation::Start,
-                request_json: encoded.clone(),
-            },
+            bcode_ipc::ManagedSessionRequest::call(
+                bcode_plugin_sdk::managed_session::CallOperation::Start,
+                &call,
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
-        let response: HarnessServiceResponse = serde_json::from_str(&first.response_json).unwrap();
+        let response = first
+            .decode::<bcode_plugin_sdk::managed_session::contract::client::StartEndpoint>()
+            .unwrap();
         assert!(matches!(
             response.kind,
             HarnessServiceResponseKind::Prepared { .. }
@@ -325,15 +326,15 @@ fn fresh_start_journey() -> std::pin::Pin<Box<dyn std::future::Future<Output = (
         let retry = crate::harness_dispatch::dispatch(
             &state,
             ManagedCaller::Client(client),
-            bcode_ipc::ManagedSessionRequest {
-                schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                operation: bcode_ipc::harness::ManagedSessionOperation::Start,
-                request_json: encoded,
-            },
+            bcode_ipc::ManagedSessionRequest::call(
+                bcode_plugin_sdk::managed_session::CallOperation::Start,
+                &call,
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
-        assert_eq!(first.response_json, retry.response_json);
+        assert_eq!(first.frame, retry.frame);
         assert_eq!(OPENS.load(Ordering::SeqCst), 1);
         assert_eq!(
             QUEUES.load(Ordering::SeqCst),
@@ -373,11 +374,11 @@ fn submit_journey(
         let denied = crate::harness_dispatch::dispatch(
             state,
             caller.clone(),
-            bcode_ipc::ManagedSessionRequest {
-                schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                operation: bcode_ipc::harness::ManagedSessionOperation::Followup,
-                request_json: serde_json::to_string(&submit).unwrap(),
-            },
+            bcode_ipc::ManagedSessionRequest::call(
+                bcode_plugin_sdk::managed_session::CallOperation::Followup,
+                &submit,
+            )
+            .unwrap(),
         )
         .await;
         assert!(denied.is_err());
@@ -561,7 +562,7 @@ async fn confirmed_grant_journey(
     let session = submit.session_id.unwrap();
     let selected = state
         .sessions
-        .session_external_harness_state(session)
+        .session_external_harness_state(session.into())
         .await
         .unwrap()
         .unwrap();
@@ -569,7 +570,7 @@ async fn confirmed_grant_journey(
     let Some(HarnessSessionTarget::Prepared { session: prepared }) = selected.target else {
         panic!("fresh Open must still be prepared");
     };
-    let page = confirmation_and_tool_page(session, prepared, selected.owner.generation);
+    let page = confirmation_and_tool_page(session.into(), prepared, selected.owner.generation);
     state
         .sessions
         .commit_external_harness_page(
@@ -582,7 +583,7 @@ async fn confirmed_grant_journey(
         .unwrap();
     let after_confirmation = state
         .sessions
-        .session_external_harness_state(session)
+        .session_external_harness_state(session.into())
         .await
         .unwrap()
         .unwrap();
@@ -616,7 +617,7 @@ async fn confirmed_grant_journey(
     ));
     assert_eq!(
         super::super::CanonicalHarnessStore::new(state)
-            .current_owner(session)
+            .current_owner(session.into())
             .await
             .unwrap()
             .generation,
@@ -645,7 +646,7 @@ async fn failed_queue_journey(
     caller: &ManagedCaller,
     submit: &ManagedSessionCall,
 ) {
-    let session = submit.session_id.unwrap();
+    let session = SessionId::from(submit.session_id.unwrap());
     let failed_scope = host.install(state, caller, submit).await.unwrap().unwrap();
     let failed = host.live.lock().await.get(&session).unwrap().clone();
     assert_eq!(failed.scope, failed_scope);
@@ -689,15 +690,14 @@ fn production_submit_journey(
     submit: ManagedSessionCall,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
-        let request_json = serde_json::to_string(&submit).unwrap();
         let first = crate::harness_dispatch::dispatch(
             &state,
             caller.clone(),
-            bcode_ipc::ManagedSessionRequest {
-                schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                operation: bcode_ipc::harness::ManagedSessionOperation::Followup,
-                request_json: request_json.clone(),
-            },
+            bcode_ipc::ManagedSessionRequest::call(
+                bcode_plugin_sdk::managed_session::CallOperation::Followup,
+                &submit,
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -709,11 +709,11 @@ fn production_submit_journey(
         let failed = crate::harness_dispatch::dispatch(
             &state,
             caller.clone(),
-            bcode_ipc::ManagedSessionRequest {
-                schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                operation: bcode_ipc::harness::ManagedSessionOperation::Inspect,
-                request_json: serde_json::to_string(&inspection).unwrap(),
-            },
+            bcode_ipc::ManagedSessionRequest::call(
+                bcode_plugin_sdk::managed_session::CallOperation::Inspect,
+                &inspection,
+            )
+            .unwrap(),
         )
         .await;
         assert!(failed.is_err());
@@ -730,15 +730,15 @@ fn production_submit_journey(
         let retry = crate::harness_dispatch::dispatch(
             &state,
             caller,
-            bcode_ipc::ManagedSessionRequest {
-                schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                operation: bcode_ipc::harness::ManagedSessionOperation::Followup,
-                request_json,
-            },
+            bcode_ipc::ManagedSessionRequest::call(
+                bcode_plugin_sdk::managed_session::CallOperation::Followup,
+                &submit,
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
-        assert_eq!(first.response_json, retry.response_json);
+        assert_eq!(first.frame, retry.frame);
         assert_eq!(SUBMITS.load(Ordering::SeqCst), 1);
         assert_eq!(
             BINDS.load(Ordering::SeqCst),
@@ -998,7 +998,7 @@ async fn bypass_queue_fixture() -> (
         },
     };
     let open_call = ManagedSessionCall {
-        session_id: Some(session),
+        session_id: Some(session.into()),
         parent_session_id: None,
         assistance_destination_session_id: None,
         harness: HarnessRequest {
@@ -1023,11 +1023,11 @@ async fn bypass_queue_fixture() -> (
     crate::harness_dispatch::dispatch(
         &state,
         ManagedCaller::Client(client),
-        bcode_ipc::ManagedSessionRequest {
-            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-            operation: bcode_ipc::harness::ManagedSessionOperation::Start,
-            request_json: serde_json::to_string(&open_call).unwrap(),
-        },
+        bcode_ipc::ManagedSessionRequest::call(
+            bcode_plugin_sdk::managed_session::CallOperation::Start,
+            &open_call,
+        )
+        .unwrap(),
     )
     .await
     .unwrap();
@@ -1047,7 +1047,7 @@ async fn bypass_queue_fixture() -> (
 async fn queue_bypass_widens_only_at_next_submit_and_narrows_immediately_on_step_out() {
     let (_root, state, client, session, instance, target) = Box::pin(bypass_queue_fixture()).await;
     let submit_call = |id: &str| ManagedSessionCall {
-        session_id: Some(session),
+        session_id: Some(session.into()),
         parent_session_id: None,
         assistance_destination_session_id: None,
         harness: HarnessRequest {
@@ -1189,7 +1189,7 @@ async fn delegated_queue_fixture() -> (
         },
     };
     let open_call = ManagedSessionCall {
-        session_id: Some(child),
+        session_id: Some(child.into()),
         parent_session_id: Some(parent.to_string()),
         assistance_destination_session_id: None,
         harness: HarnessRequest {
@@ -1213,11 +1213,11 @@ async fn delegated_queue_fixture() -> (
     crate::harness_dispatch::dispatch(
         &state,
         ManagedCaller::Client(client),
-        bcode_ipc::ManagedSessionRequest {
-            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-            operation: bcode_ipc::harness::ManagedSessionOperation::Start,
-            request_json: serde_json::to_string(&open_call).unwrap(),
-        },
+        bcode_ipc::ManagedSessionRequest::call(
+            bcode_plugin_sdk::managed_session::CallOperation::Start,
+            &open_call,
+        )
+        .unwrap(),
     )
     .await
     .unwrap();
@@ -1271,7 +1271,7 @@ async fn install_parent_turn(state: &ServerState, session: SessionId, mode: Turn
 async fn parent_tool_calls_give_children_inherited_tool_grants_that_outlive_the_call() {
     let (root, state, parent, child, instance, target) = Box::pin(delegated_queue_fixture()).await;
     let submit_call = |id: &str| ManagedSessionCall {
-        session_id: Some(child),
+        session_id: Some(child.into()),
         parent_session_id: None,
         assistance_destination_session_id: None,
         harness: HarnessRequest {
@@ -1375,7 +1375,7 @@ async fn parent_tool_calls_opening_children_advertise_bridged_tools() {
         invocation_id: "delegate-call".into(),
     };
     let resume = ManagedSessionCall {
-        session_id: Some(child),
+        session_id: Some(child.into()),
         parent_session_id: None,
         assistance_destination_session_id: None,
         harness: HarnessRequest {
@@ -1429,7 +1429,7 @@ async fn a_parent_tool_call_submitting_to_its_child_installs_the_childs_tool_gra
     )
     .unwrap();
     let submit = ManagedSessionCall {
-        session_id: Some(child),
+        session_id: Some(child.into()),
         parent_session_id: None,
         assistance_destination_session_id: None,
         harness: HarnessRequest {
@@ -1460,7 +1460,7 @@ async fn a_parent_tool_call_submitting_to_its_child_installs_the_childs_tool_gra
             request_id: "delegated-first-turn".into(),
             invocation_id: "delegate-call".into(),
             route_id: None,
-            interface_id: bcode_ipc::harness::MANAGED_SESSION_INTERFACE_ID.into(),
+            interface_id: bcode_plugin_sdk::managed_session::INTERFACE_ID_STR.into(),
             operation: "followup".into(),
             payload: serde_json::to_value(&submit).unwrap(),
         },

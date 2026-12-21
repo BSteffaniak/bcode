@@ -2,49 +2,27 @@ use super::*;
 
 #[test]
 fn managed_recovery_route_validates_distinct_intent_before_transport() {
-    let intent = serde_json::json!({
-        "session_id": bcode_session_models::SessionId::new(),
-        "instance_id": "selected", "expected_generation": 1, "recovery_id": "exact-recovery"
-    });
-    let envelope = |intent: &serde_json::Value, operation| {
-        serde_json::to_vec(&ManagedSessionRequest {
-            schema_version: 1,
-            operation,
-            request_json: serde_json::to_string(intent).unwrap(),
+    let intent = managed::ManagedSessionRecoveryRequest {
+        session_id: bcode_session_models::SessionId::new().into(),
+        instance_id: "selected".into(),
+        expected_generation: 1,
+        recovery_id: "exact-recovery".into(),
+    };
+    let frame = |intent: &managed::ManagedSessionRecoveryRequest| {
+        managed::request_frame::<endpoint::RecoverEndpoint>(&endpoint::RecoverRequest {
+            request: intent.clone(),
         })
         .unwrap()
     };
-    let payload = envelope(&intent, ManagedSessionOperation::Recover);
-    assert!(validate_route(MANAGED_SESSION_INTERFACE_ID, "recover", &payload).is_ok());
-    assert!(validate_route(MANAGED_SESSION_INTERFACE_ID, "start", &payload).is_err());
+    let interface = managed::INTERFACE_ID_STR;
+    assert!(validate_route(interface, "recover", &frame(&intent)).is_ok());
+    assert!(validate_route(interface, "start", &frame(&intent)).is_err());
     let mut invalid = intent.clone();
-    invalid["expected_generation"] = serde_json::json!(0);
-    assert!(
-        validate_route(
-            MANAGED_SESSION_INTERFACE_ID,
-            "recover",
-            &envelope(&invalid, ManagedSessionOperation::Recover)
-        )
-        .is_err()
-    );
-    invalid = intent.clone();
-    invalid["replay_submission"] = serde_json::json!("forbidden");
-    assert!(
-        validate_route(
-            MANAGED_SESSION_INTERFACE_ID,
-            "recover",
-            &envelope(&invalid, ManagedSessionOperation::Recover)
-        )
-        .is_err()
-    );
-    assert!(
-        validate_route(
-            MANAGED_SESSION_INTERFACE_ID,
-            "start",
-            &envelope(&intent, ManagedSessionOperation::Start)
-        )
-        .is_err()
-    );
+    invalid.expected_generation = 0;
+    assert!(validate_route(interface, "recover", &frame(&invalid)).is_err());
+    invalid = intent;
+    invalid.recovery_id = " padded".into();
+    assert!(validate_route(interface, "recover", &frame(&invalid)).is_err());
 }
 
 fn config() -> bcode_config::BcodeConfig {
@@ -156,7 +134,7 @@ fn managed_route_surface_rejects_models_and_arbitrary_services() {
             br#"{"unexpected":true}"#.as_slice(),
         ),
         (configuration, "prepare", catalog.as_slice()),
-        (MANAGED_SESSION_INTERFACE_ID, "start", b"{}".as_slice()),
+        (managed::INTERFACE_ID_STR, "start", b"{}".as_slice()),
     ] {
         assert!(validate_route(interface, operation, payload).is_err());
     }

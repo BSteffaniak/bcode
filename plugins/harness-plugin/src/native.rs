@@ -315,7 +315,7 @@ where
 {
     let (operation, payload) = bridge_call::<E>(asked.clone()).map_err(|_| CallFailure::Invalid)?;
     let value = app.call(&operation, payload)?;
-    crate::protocol::bounded_response(&value).map_err(|_| CallFailure::Invalid)?;
+    crate::call::bounded_response(&value).map_err(|_| CallFailure::Invalid)?;
     serde_json::from_value::<E::Response>(value)
         .map(E::answer)
         .map_err(|_| CallFailure::Invalid)

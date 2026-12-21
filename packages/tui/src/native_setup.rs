@@ -76,9 +76,11 @@ fn unavailable(reason: &'static str) -> CliError {
 /// Discover native-owned installation/account observations, not provider credentials.
 async fn candidates() -> Result<(Vec<HarnessInstallationCandidate>, bool), CliError> {
     let observed = bcode_client::ManagedSessionClient::default_endpoint()
-        .discover_candidates(bcode_ipc::harness::ManagedCandidatesRequest {
-            request_id: uuid::Uuid::new_v4().to_string(),
-        })
+        .discover_candidates(
+            bcode_plugin_sdk::managed_session::ManagedCandidatesRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+            },
+        )
         .await?;
     let mut candidates = Vec::new();
     let mut complete = true;
@@ -460,11 +462,13 @@ async fn configure(
         return Err(unavailable("installation changed"));
     }
     client
-        .commit_native_registration(bcode_ipc::harness::ManagedRegistrationCommitRequest {
-            prepare: request,
-            expected_revision: snapshot.revision,
-            expected_registration: registration,
-        })
+        .commit_native_registration(
+            bcode_plugin_sdk::managed_session::ManagedRegistrationCommitRequest {
+                prepare: request,
+                expected_revision: snapshot.revision,
+                expected_registration: registration,
+            },
+        )
         .await?;
     let instance = prepared.native.instance;
     // Already signed in: go straight to choosing a model.
@@ -491,10 +495,7 @@ async fn sign_in(
     shell: &mut crate::TerminalShell,
     instance: bcode_harness_models::HarnessInstance,
 ) -> Result<(), CliError> {
-    use bcode_ipc::harness::{
-        MANAGED_SESSION_INTERFACE_ID, MANAGED_SESSION_VERSION, ManagedSessionOperation,
-        ManagedSessionRequest,
-    };
+    use bcode_plugin_sdk::managed_session::{self as managed, CallOperation, contract::client};
     let session_id = bcode_session_models::SessionId::new();
     let call = crate::execution_flow::managed_start_call(
         instance.clone(),
@@ -502,25 +503,22 @@ async fn sign_in(
         uuid::Uuid::new_v4().to_string(),
         &std::env::current_dir()?,
     )?;
-    let request = ManagedSessionRequest {
-        schema_version: MANAGED_SESSION_VERSION,
-        operation: ManagedSessionOperation::Start,
-        request_json: serde_json::to_string(&call).map_err(|_| unavailable("request encoding"))?,
-    };
+    let frame = CallOperation::Start
+        .request_frame(&call)
+        .map_err(|_| unavailable("request encoding"))?;
     let client = bcode_client::ManagedSessionClient::default_endpoint();
     let response = client
         .call_plugin_service(
-            MANAGED_SESSION_INTERFACE_ID.into(),
-            "start".into(),
-            serde_json::to_vec(&request).map_err(|_| unavailable("request encoding"))?,
+            managed::INTERFACE_ID_STR.into(),
+            CallOperation::Start.as_str().into(),
+            frame,
         )
         .await?;
     if response.error.is_some() {
         return Err(unavailable("session start refused"));
     }
-    let response: bcode_harness_models::HarnessServiceResponse =
-        serde_json::from_slice(&response.payload)
-            .map_err(|_| unavailable("session start unreadable"))?;
+    let response = managed::decode_response_frame::<client::StartEndpoint>(&response.payload)
+        .map_err(|_| unavailable("session start unreadable"))?;
     crate::execution_flow::managed_started_session(
         &response,
         session_id,

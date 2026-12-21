@@ -45,14 +45,14 @@ pub fn managed_start_call(
     session_id: SessionId,
     open_id: String,
     cwd: &std::path::Path,
-) -> Result<bcode_ipc::harness::ManagedSessionCall, TuiError> {
+) -> Result<bcode_plugin_sdk::managed_session::ManagedSessionCall, TuiError> {
     let cwd = std::fs::canonicalize(cwd)?;
     let working_directory = cwd
         .to_str()
         .ok_or_else(|| unavailable("Workspace must be UTF-8"))?
         .into();
-    Ok(bcode_ipc::harness::ManagedSessionCall {
-        session_id: Some(session_id),
+    Ok(bcode_plugin_sdk::managed_session::ManagedSessionCall {
+        session_id: Some(session_id.into()),
         parent_session_id: None,
         assistance_destination_session_id: None,
         harness: bcode_harness_models::HarnessRequest {
@@ -336,12 +336,14 @@ async fn start_managed(
         unreachable!()
     };
     let response = client
-        .start_selected_session(bcode_ipc::harness::ManagedSelectedStartRequest {
-            selection,
-            instance,
-            open,
-            parent_session_id: None,
-        })
+        .start_selected_session(
+            bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest {
+                selection: selection.into(),
+                instance,
+                open,
+                parent_session_id: None,
+            },
+        )
         .await?;
     let bcode_harness_models::HarnessModelsResponseKind::Selected { target, .. } =
         response.response.kind

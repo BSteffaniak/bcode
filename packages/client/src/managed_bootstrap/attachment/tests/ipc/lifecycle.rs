@@ -25,7 +25,7 @@ fn changed_binding(owner: SessionId, change: BindingChange) -> ManagedSessionTar
         BindingChange::Target => target.open_id = "replacement-open".into(),
         BindingChange::Owner => {
             let replacement = SessionId::new();
-            binding.session_id = replacement;
+            binding.session_id = replacement.into();
             target.session_id = replacement.to_string();
         }
         BindingChange::Confirmed => {
@@ -196,9 +196,8 @@ async fn serve_binding_race(
         let envelope = bcode_ipc::recv_envelope(&mut stream).await.unwrap();
         match bcode_ipc::decode_request(&envelope.payload).unwrap() {
             Request::ManagedSession { request } => {
-                assert_eq!(request.operation, ManagedSessionOperation::Binding);
-                let value: serde_json::Value = serde_json::from_str(&request.request_json).unwrap();
-                assert_eq!(value["session_id"], serde_json::json!(owner));
+                let read = request.decode::<endpoint::BindingEndpoint>().unwrap();
+                assert_eq!(read.request.session_id, owner.into());
                 binding_reads += 1;
                 let binding = if binding_reads == bindings {
                     changed_binding(owner, change)
@@ -209,10 +208,11 @@ async fn serve_binding_race(
                     &mut stream,
                     envelope.request_id,
                     ResponsePayload::ManagedSession {
-                        response: bcode_ipc::ManagedSessionResponse {
-                            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
-                            response_json: serde_json::to_string(&Some(binding)).unwrap(),
-                        },
+                        response:
+                            bcode_ipc::ManagedSessionResponse::new::<endpoint::BindingEndpoint>(
+                                &Some(binding),
+                            )
+                            .unwrap(),
                     },
                 )
                 .await;

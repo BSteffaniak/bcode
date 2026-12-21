@@ -6,7 +6,7 @@ use super::auth_inspection::AdmissionEvidenceChecks as _;
 use bcode_harness_models::{HarnessRequest, HarnessServiceResponse};
 
 tokio::task_local! {
-    static CREDENTIAL_CALLER: (crate::harness_dispatch::ManagedCaller, super::HarnessOwner, Arc<bcode_ipc::harness::ManagedSessionCall>);
+    static CREDENTIAL_CALLER: (crate::harness_dispatch::ManagedCaller, super::HarnessOwner, Arc<bcode_plugin_sdk::managed_session::ManagedSessionCall>);
     /// The owner whose pinned configuration a call uses when no caller was admitted for
     /// credentials (the daemon's own observation). Grants no credentials.
     static CONFIGURATION_OWNER: super::HarnessOwner;
@@ -25,7 +25,7 @@ pub async fn with_owner_configuration<T>(
 pub async fn with_credential_admission<T>(
     caller: crate::harness_dispatch::ManagedCaller,
     owner: super::HarnessOwner,
-    call: bcode_ipc::harness::ManagedSessionCall,
+    call: bcode_plugin_sdk::managed_session::ManagedSessionCall,
     operation: impl std::future::Future<Output = T>,
 ) -> T {
     CREDENTIAL_CALLER
@@ -148,7 +148,7 @@ impl HarnessPluginTransport {
         instance: &bcode_harness_models::HarnessInstance,
         admitted: Option<&(
             crate::harness_dispatch::ManagedCaller,
-            Arc<bcode_ipc::harness::ManagedSessionCall>,
+            Arc<bcode_plugin_sdk::managed_session::ManagedSessionCall>,
         )>,
     ) -> Vec<bcode_harness_models::HarnessOpenRequest> {
         let mut plain = admitted_open.clone();

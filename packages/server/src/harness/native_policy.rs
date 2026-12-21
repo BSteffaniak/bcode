@@ -554,7 +554,7 @@ library = "unused-bridge-approval-fixture"
         fn execute<'a>(
             &'a self,
             _caller: &'a crate::harness_dispatch::ManagedCaller,
-            _call: bcode_ipc::harness::ManagedSessionCall,
+            _call: bcode_plugin_sdk::managed_session::ManagedSessionCall,
         ) -> crate::harness_dispatch::ManagedSessionTask<
             'a,
             bcode_harness_models::HarnessServiceResponse,

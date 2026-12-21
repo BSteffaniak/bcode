@@ -9,7 +9,7 @@ fn open_intent_preserves_workspace_identity_and_never_inherits_history() {
     let cwd = tempfile::tempdir().unwrap();
     let call =
         managed_start_call(instance.clone(), session_id, "open-1".into(), cwd.path()).unwrap();
-    assert_eq!(call.session_id, Some(session_id));
+    assert_eq!(call.session_id, Some(session_id.into()));
     assert_eq!(call.parent_session_id, None);
     assert_eq!(call.assistance_destination_session_id, None);
     assert_eq!(call.harness.instance, instance);

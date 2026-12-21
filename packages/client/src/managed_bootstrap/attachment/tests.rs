@@ -13,7 +13,7 @@ fn snapshot(session_id: SessionId) -> ManagedSessionTargetSnapshot {
         "auth": {"provider_id": "example", "profile": "native", "credential_namespace": "/native/config", "custody": "native_managed"}
     })).unwrap();
     ManagedSessionTargetSnapshot {
-        session_id,
+        session_id: session_id.into(),
         instance,
         target: HarnessSessionTarget::Prepared {
             session: HarnessPreparedSession {

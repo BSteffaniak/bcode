@@ -51,9 +51,8 @@ impl ManagedSessionAdmission for CanonicalManagedAdmission {
             let supplied = match &call.harness.kind {
                 HarnessRequestKind::Submit { target, .. }
                 | HarnessRequestKind::Respond { target, .. } => target,
-                HarnessRequestKind::Interrupt { request: control } | HarnessRequestKind::Close { request: control } => {
-                    &control.target
-                }
+                HarnessRequestKind::Interrupt { request: control }
+                | HarnessRequestKind::Close { request: control } => &control.target,
                 HarnessRequestKind::Configure { request: configure } => &configure.target,
                 _ => return Err(ManagedHarnessError::Invalid),
             };
@@ -111,7 +110,7 @@ impl ManagedSessionAdmission for CanonicalManagedAdmission {
     fn create_selected<'a>(
         &'a self,
         caller: &'a ManagedCaller,
-        request: &'a bcode_ipc::harness::ManagedSelectedStartRequest,
+        request: &'a bcode_plugin_sdk::managed_session::ManagedSelectedStartRequest,
     ) -> Task<'a, HarnessOwner> {
         Box::pin(async move {
             let owner = self.selected_open_owner(caller, request).await?;
@@ -128,14 +127,23 @@ impl ManagedSessionAdmission for CanonicalManagedAdmission {
             };
             if self
                 .store
-                .prepared_selected_open(&owner, &native, request.parent_session_id)
+                .prepared_selected_open(
+                    &owner,
+                    &native,
+                    request.parent_session_id.map(SessionId::from),
+                )
                 .await?
             {
                 return Ok(owner);
             }
             let inspection = self.inspect_selected_creation(request).await?;
             self.store
-                .prepare_selected_open(&owner, &native, &inspection, request.parent_session_id)
+                .prepare_selected_open(
+                    &owner,
+                    &native,
+                    &inspection,
+                    request.parent_session_id.map(SessionId::from),
+                )
                 .await?;
             Ok(owner)
         })
@@ -204,9 +212,8 @@ impl CanonicalManagedAdmission {
                 HarnessRequestKind::Submit { submission, .. } => submission.generation,
                 HarnessRequestKind::Respond { response, .. } => response.generation,
                 HarnessRequestKind::Observe { request: value } => value.target.generation(),
-                HarnessRequestKind::Interrupt { request: value } | HarnessRequestKind::Close { request: value } => {
-                    value.target.generation()
-                }
+                HarnessRequestKind::Interrupt { request: value }
+                | HarnessRequestKind::Close { request: value } => value.target.generation(),
                 HarnessRequestKind::Configure { request: value } => value.target.generation(),
                 HarnessRequestKind::Reconcile { request: value } => value.generation,
                 HarnessRequestKind::Inspect => {
@@ -224,9 +231,8 @@ impl CanonicalManagedAdmission {
                 HarnessRequestKind::Submit { target, .. }
                 | HarnessRequestKind::Respond { target, .. } => Some(target),
                 HarnessRequestKind::Observe { request: value } => Some(&value.target),
-                HarnessRequestKind::Interrupt { request: value } | HarnessRequestKind::Close { request: value } => {
-                    Some(&value.target)
-                }
+                HarnessRequestKind::Interrupt { request: value }
+                | HarnessRequestKind::Close { request: value } => Some(&value.target),
                 HarnessRequestKind::Configure { request: value } => Some(&value.target),
                 _ => None,
             };

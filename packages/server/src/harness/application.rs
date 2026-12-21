@@ -185,17 +185,17 @@ impl<'a, S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessAppli
     /// Rejects stale caller/instance/generation, unavailable state and failed canonical commits.
     pub async fn poll_observations(
         &self,
-        query: &bcode_ipc::harness::ManagedSessionPollRequest,
+        query: &bcode_plugin_sdk::managed_session::ManagedSessionPollRequest,
         wait_millis: u32,
     ) -> Result<usize, ManagedHarnessError> {
         query.validate().map_err(|_| ManagedHarnessError::Invalid)?;
-        let initial = self.owner(query.session_id).await?;
+        let initial = self.owner(query.session_id.into()).await?;
         if initial.generation != query.generation {
             return Err(ManagedHarnessError::StaleOwner);
         }
         let guard = observation_guard(&initial)?;
         let observer = guard.lock().await;
-        let owner = self.owner(query.session_id).await?;
+        let owner = self.owner(query.session_id.into()).await?;
         if owner != initial {
             return Err(ManagedHarnessError::StaleOwner);
         }

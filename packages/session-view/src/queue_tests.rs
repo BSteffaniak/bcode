@@ -164,14 +164,14 @@ async fn queue_hydration_and_targeted_actions_use_only_bounded_application_opera
 
 fn managed_composer_target(
     session_id: SessionId,
-) -> bcode_ipc::harness::ManagedSessionTargetSnapshot {
+) -> bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot {
     use bcode_harness_models::{
         HarnessAuthBinding, HarnessAuthCustody, HarnessInstance, HarnessPreparedSession,
         HarnessSessionTarget,
     };
-    use bcode_ipc::harness::ManagedSessionTargetSnapshot;
+    use bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot;
     ManagedSessionTargetSnapshot {
-        session_id,
+        session_id: session_id.into(),
         instance: HarnessInstance {
             instance_id: "native".into(),
             plugin_id: "native.plugin".into(),
@@ -198,19 +198,21 @@ fn managed_composer_target(
 }
 
 fn managed_composer_delivery_response(
-    request: &bcode_ipc::harness::ManagedSessionRequest,
-    expected: &bcode_ipc::harness::ManagedSessionTargetSnapshot,
-    exact: &mut Option<String>,
+    request: &bcode_ipc::ManagedSessionRequest,
+    expected: &bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot,
+    exact: &mut Option<Vec<u8>>,
     wrong_generation: bool,
-) -> String {
+) -> bcode_ipc::ManagedSessionResponse {
     use bcode_harness_models::{
         HarnessDeliveryState, HarnessReceipt, HarnessRequestKind, HarnessServiceResponse,
         HarnessServiceResponseKind,
     };
-    use bcode_ipc::harness::ManagedSessionOperation;
+    use bcode_plugin_sdk::managed_session::{CallOperation, contract::client};
     let session_id = expected.session_id;
-    assert_eq!(request.operation, ManagedSessionOperation::Followup);
-    let call = request.decode_call().unwrap();
+    assert_eq!(request.operation, CallOperation::Followup.as_str());
+    let call = CallOperation::Followup
+        .decode_frame(&request.frame)
+        .unwrap();
     assert_eq!(call.session_id, Some(session_id));
     assert!(call.parent_session_id.is_none());
     let HarnessRequestKind::Submit { target, submission } = &call.harness.kind else {
@@ -226,11 +228,11 @@ fn managed_composer_delivery_response(
         bcode_harness_models::HarnessPlacement::NextTurn
     );
     if let Some(exact) = exact.as_ref() {
-        assert_eq!(&request.request_json, exact);
+        assert_eq!(&request.frame, exact);
     } else {
-        *exact = Some(request.request_json.clone());
+        *exact = Some(request.frame.clone());
     }
-    serde_json::to_string(&HarnessServiceResponse {
+    bcode_ipc::ManagedSessionResponse::new::<client::FollowupEndpoint>(&HarnessServiceResponse {
         schema_version: 1,
         request_id: call.harness.request_id.clone(),
         operation: bcode_harness_models::HarnessOperation::Submit,
@@ -250,9 +252,10 @@ fn managed_composer_delivery_response(
 
 async fn serve_managed_composer_scenario(
     listener: bcode_ipc::LocalIpcListener,
-    expected: bcode_ipc::harness::ManagedSessionTargetSnapshot,
+    expected: bcode_plugin_sdk::managed_session::ManagedSessionTargetSnapshot,
 ) {
-    use bcode_ipc::harness::{ManagedSessionOperation, ManagedSessionResponse};
+    use bcode_ipc::ManagedSessionResponse;
+    use bcode_plugin_sdk::managed_session::contract::client;
     let session_id = expected.session_id;
     let mut stage = 0;
     let mut exact = None;
@@ -265,13 +268,14 @@ async fn serve_managed_composer_scenario(
             let payload = match bcode_ipc::decode_request(&envelope.payload).unwrap() {
                 Request::Hello { .. } => recovery_test_hello(),
                 Request::ManagedSession { request } => {
-                    let response_json = match stage {
+                    let response = match stage {
                         0..=2 => {
-                            assert_eq!(request.operation, ManagedSessionOperation::Binding);
-                            let query: serde_json::Value =
-                                serde_json::from_str(&request.request_json).unwrap();
-                            assert_eq!(query["session_id"], session_id.to_string());
-                            serde_json::to_string(&Some(&expected)).unwrap()
+                            let query = request.decode::<client::BindingEndpoint>().unwrap();
+                            assert_eq!(query.request.session_id, session_id);
+                            ManagedSessionResponse::new::<client::BindingEndpoint>(&Some(
+                                expected.clone(),
+                            ))
+                            .unwrap()
                         }
                         3..=5 => managed_composer_delivery_response(
                             &request,
@@ -282,12 +286,7 @@ async fn serve_managed_composer_scenario(
                         _ => unreachable!(),
                     };
                     stage += 1;
-                    ResponsePayload::ManagedSession {
-                        response: ManagedSessionResponse {
-                            schema_version: 1,
-                            response_json,
-                        },
-                    }
+                    ResponsePayload::ManagedSession { response }
                 }
                 other => panic!(
                     "managed composer must not change model selections or dispatch model work: {other:?}"
