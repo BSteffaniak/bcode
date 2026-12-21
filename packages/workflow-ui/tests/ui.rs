@@ -947,32 +947,82 @@ async fn a_step_blocked_on_a_person_is_marked_and_its_permission_decided_from_th
     assert!(!screen.contains("⚠1"), "{screen}");
 }
 
+/// The title row of pane `pane` (`List`, `Plane` or `Inspector`), if it is drawn.
+fn title(hits: &HitMap, pane: &str) -> Option<Rect> {
+    let id = format!("workflows.panels.{pane}.title");
+    hits.regions()
+        .iter()
+        .find(|region| region.id.as_str() == id)
+        .map(|region| region.area)
+}
+
+fn title_point(hits: &HitMap, pane: &str) -> Point {
+    let area = title(hits, pane).unwrap_or_else(|| panic!("{pane} title"));
+    Point::new(area.x + 1, area.y)
+}
+
 #[tokio::test]
 async fn pressing_a_pane_focuses_it_in_every_panel_layout() {
     let (_host, mut ui) = running_release(json!([1])).await;
-    for (size, group, panes) in [
-        (
-            WIDE,
-            "workflows.panels.wide",
-            vec![(0, Pane::List), (2, Pane::Inspector), (0, Pane::List)],
-        ),
-        (
-            MEDIUM,
-            "workflows.panels.side",
-            vec![(1, Pane::Inspector), (0, Pane::List), (1, Pane::Inspector)],
-        ),
-    ] {
-        for (index, pane) in panes {
+    for size in [WIDE, MEDIUM] {
+        for (name, pane) in [
+            ("List", Pane::List),
+            ("Inspector", Pane::Inspector),
+            ("Plane", Pane::Plane),
+        ] {
             let (_, hits) = render(&mut ui, size);
-            let region = hits
-                .regions()
-                .iter()
-                .find(|region| region.id.as_str() == format!("{group}.panel.{index}"))
-                .map(|region| region.area)
-                .unwrap_or_else(|| panic!("{group}.panel.{index}"));
-            // The pane's title row: nothing under it takes the press for itself.
-            click(&mut ui, Point::new(region.x + 2, region.y));
-            assert_eq!(ui.focus(), pane, "{group} {index}");
+            click(&mut ui, title_point(&hits, name));
+            assert_eq!(ui.focus(), pane, "{size:?} {name}");
         }
     }
+}
+
+#[tokio::test]
+async fn panes_move_stack_and_close() {
+    let (_host, mut ui) = running_release(json!([1])).await;
+    // `ctrl+w H` moves the focused inspector left of the plane.
+    let (_, hits) = render(&mut ui, WIDE);
+    click(&mut ui, title_point(&hits, "Inspector"));
+    key(&mut ui, "ctrl+w");
+    key(&mut ui, "shift+h");
+    let (_, hits) = render(&mut ui, WIDE);
+    assert!(title_point(&hits, "Inspector").x < title_point(&hits, "Plane").x);
+
+    // Dragging the list's title onto the inspector's stacks them behind tabs.
+    let from = title_point(&hits, "List");
+    let to = title_point(&hits, "Inspector");
+    mouse(&mut ui, MouseEventKind::Down(MouseButton::Left), from);
+    mouse(
+        &mut ui,
+        MouseEventKind::Drag(MouseButton::Left),
+        Point::new(from.x + 3, from.y),
+    );
+    mouse(&mut ui, MouseEventKind::Drag(MouseButton::Left), to);
+    mouse(&mut ui, MouseEventKind::Up(MouseButton::Left), to);
+    let (buffer, hits) = render(&mut ui, WIDE);
+    let screen = text(&buffer);
+    let titles = screen.lines().nth(1).unwrap_or_default();
+    assert!(
+        titles.contains("Inspector") && titles.contains("Runs"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Overview"), "one tab shows: {screen}");
+    assert_eq!(ui.focus(), Pane::List);
+
+    // Closing the list leaves the inspector, and focus cycles over the open panes only.
+    let close = hits
+        .regions()
+        .iter()
+        .find(|region| region.id.as_str() == "workflows.panels.List.action.close")
+        .map(|region| region.area)
+        .expect("close control");
+    click(&mut ui, Point::new(close.x, close.y));
+    let (buffer, hits) = render(&mut ui, WIDE);
+    assert!(title(&hits, "List").is_none(), "{}", text(&buffer));
+    assert!(text(&buffer).contains("Overview"), "{}", text(&buffer));
+    assert_eq!(ui.focus(), Pane::Plane);
+    key(&mut ui, "tab");
+    assert_eq!(ui.focus(), Pane::Inspector);
+    key(&mut ui, "tab");
+    assert_eq!(ui.focus(), Pane::Plane);
 }

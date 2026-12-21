@@ -11,12 +11,11 @@ mod slots;
 
 use bmux_tui::component::Element;
 use bmux_tui::composition::{Column, Flex, Row as BoxRow, SizeBox, Surface, TextBlock};
-use bmux_tui::style::Modifier;
 use bmux_tui::text::{Line, Span, Text, TextWrap};
 use bmux_tui_components::empty_state::EmptyStateComponent;
 use bmux_tui_components::key_hint_bar::{KeyHintBarComponent, KeyHintBarPolicy};
-use bmux_tui_components::panel_group::{
-    PanelGroup, PanelGroupAxis, PanelGroupComponent, PanelGroupPolicy,
+use bmux_tui_components::panel_layout::{
+    PanelChrome, PanelContent, PanelFeatures, PanelKeymap, PanelLayoutComponent,
 };
 use bmux_tui_components::selectable_list::{
     SelectableListComponent, SelectableListHighlightPolicy, SelectableListPolicy,
@@ -59,36 +58,22 @@ fn line_block<'a>(line: Line) -> Element<'a> {
     Element::new(SizeBox::new(TextBlock::new(Text::from_lines(vec![line]))).height(1))
 }
 
-/// A pane: a one-row title over its body.
-fn pane<'a>(ui: &WorkflowUi, which: Pane, title: &str, body: Element<'a>) -> Element<'a> {
-    let focused = ui.focus == which;
-    let styles = &ui.styles;
-    let marker = if focused { "▌" } else { " " };
-    let title_style = if focused {
-        styles.title().add_modifier(Modifier::BOLD)
-    } else {
-        styles.muted()
-    };
-    let title = Line::from_spans(vec![
-        Span::styled(marker, styles.accent()),
-        Span::styled(title.to_owned(), title_style),
-    ]);
-    Element::new(
-        Column::new()
-            .id(pane_id(which))
-            .child_element(line_block(title))
-            .flex(Flex::from_element(1, body)),
+/// Layout id of the panel layout; panes are `workflows.panels.<pane>` (for example
+/// `workflows.panels.Inspector`).
+pub const PANELS: &str = "workflows.panels";
+
+/// A pane: its title and body, which the panel layout frames.
+fn pane<'a>(which: Pane, title: &str, body: Element<'a>) -> (Pane, PanelContent<'a>) {
+    (
+        which,
+        PanelContent::new(Line::from(format!(" {title} ")), body),
     )
 }
 
-/// The layout id of a pane's column.
+/// The layout id of a pane.
 #[must_use]
-pub const fn pane_id(pane: Pane) -> &'static str {
-    match pane {
-        Pane::List => "workflows.pane.list",
-        Pane::Plane => "workflows.pane.plane",
-        Pane::Inspector => "workflows.pane.inspector",
-    }
+pub fn pane_id(pane: Pane) -> String {
+    format!("{PANELS}.{pane:?}")
 }
 
 fn list<'a>(ui: &'a WorkflowUi, frame: &'a Frame, cursor: &'a ListCursor) -> Element<'a> {
@@ -99,7 +84,7 @@ fn list<'a>(ui: &'a WorkflowUi, frame: &'a Frame, cursor: &'a ListCursor) -> Ele
     Element::new(Revealed(component, reveal))
 }
 
-fn list_pane<'a>(ui: &'a WorkflowUi, frame: &'a Frame) -> Element<'a> {
+fn list_pane<'a>(ui: &'a WorkflowUi, frame: &'a Frame) -> (Pane, PanelContent<'a>) {
     let mut column = Column::new();
     if ui.area == Area::Discover && (ui.catalog.searching || !frame.query.is_empty()) {
         column = column.child(
@@ -130,10 +115,10 @@ fn list_pane<'a>(ui: &'a WorkflowUi, frame: &'a Frame) -> Element<'a> {
         list(ui, frame, cursor)
     };
     column = column.flex(Flex::from_element(1, body));
-    pane(ui, Pane::List, &frame.list_title, Element::new(column))
+    pane(Pane::List, &frame.list_title, Element::new(column))
 }
 
-fn plane_pane<'a>(ui: &'a WorkflowUi, frame: &'a Frame) -> Element<'a> {
+fn plane_pane<'a>(ui: &'a WorkflowUi, frame: &'a Frame) -> (Pane, PanelContent<'a>) {
     let body: Element<'a> = match &frame.plane_empty {
         Some((title, body)) => Element::new(
             EmptyStateComponent::new(format!("{PLANE_SLOT}.empty"), title)
@@ -142,7 +127,7 @@ fn plane_pane<'a>(ui: &'a WorkflowUi, frame: &'a Frame) -> Element<'a> {
         ),
         None => Element::new(Slot(PLANE_SLOT)),
     };
-    pane(ui, Pane::Plane, &frame.plane_title, body)
+    pane(Pane::Plane, &frame.plane_title, body)
 }
 
 fn form_view<'a>(ui: &'a WorkflowUi, frame: &'a Frame, form: &'a FormModel) -> Element<'a> {
@@ -180,10 +165,10 @@ fn form_view<'a>(ui: &'a WorkflowUi, frame: &'a Frame, form: &'a FormModel) -> E
     Element::new(column)
 }
 
-fn inspector_pane<'a>(ui: &'a WorkflowUi, frame: &'a Frame) -> Element<'a> {
+fn inspector_pane<'a>(ui: &'a WorkflowUi, frame: &'a Frame) -> (Pane, PanelContent<'a>) {
     if let Some(modal) = &ui.modal {
         let form = modal.form();
-        return pane(ui, Pane::Inspector, &form.title, form_view(ui, frame, form));
+        return pane(Pane::Inspector, &form.title, form_view(ui, frame, form));
     }
     let tabs = TabBarComponent::new(INSPECTOR_TABS, &frame.inspector_tabs, &ui.inspector.tab_bar)
         .policy(TabBarPolicy::interactive())
@@ -196,62 +181,39 @@ fn inspector_pane<'a>(ui: &'a WorkflowUi, frame: &'a Frame) -> Element<'a> {
     let body = Column::new()
         .child(SizeBox::new(tabs).height(1))
         .flex(Flex::new(1, Revealed(rows, reveal)));
-    pane(ui, Pane::Inspector, "Inspector", Element::new(body))
+    pane(Pane::Inspector, "Inspector", Element::new(body))
 }
 
-const fn panel_group(axis: PanelGroupAxis, ui: &WorkflowUi) -> PanelGroup {
-    PanelGroup::new(axis)
-        // Pressing a panel focuses it (and still reaches what is under the pointer).
-        .policy(PanelGroupPolicy::interactive())
-        .styles(ui.styles.dividers)
-}
-
+/// The list, plane and inspector in the panel layout ([`crate::app::Panels`]): the user moves,
+/// stacks, resizes, minimizes, maximizes and closes them, and its rules arrange them for
+/// narrower terminals. Narrow terminals show the focused pane alone, under page tabs.
 fn body<'a>(ui: &'a WorkflowUi, frame: &'a Frame) -> Element<'a> {
-    match frame.class {
-        SizeClass::Wide => Element::new(
-            PanelGroupComponent::new(
-                "workflows.panels.wide",
-                panel_group(PanelGroupAxis::Horizontal, ui),
-                &ui.panels.wide,
-            )
-            .child(list_pane(ui, frame))
-            .child(plane_pane(ui, frame))
-            .child(inspector_pane(ui, frame)),
-        ),
-        SizeClass::Medium => Element::new(
-            PanelGroupComponent::new(
-                "workflows.panels.medium",
-                panel_group(PanelGroupAxis::Horizontal, ui),
-                &ui.panels.medium,
-            )
-            .child(
-                PanelGroupComponent::new(
-                    "workflows.panels.side",
-                    panel_group(PanelGroupAxis::Vertical, ui),
-                    &ui.panels.side,
-                )
-                .child(list_pane(ui, frame))
-                .child(inspector_pane(ui, frame)),
-            )
-            .child(plane_pane(ui, frame)),
-        ),
-        SizeClass::Narrow => {
-            let page: Element<'a> = match ui.focus {
-                Pane::List => list_pane(ui, frame),
-                Pane::Plane => plane_pane(ui, frame),
-                Pane::Inspector => inspector_pane(ui, frame),
-            };
-            let pages = TabBarComponent::new(PAGE_TABS, &frame.page_tabs, &ui.page_tabs)
-                .policy(TabBarPolicy::interactive())
-                .styles(ui.styles.tabs);
-            Element::new(
-                Column::new()
-                    .child(SizeBox::new(pages).height(1))
-                    .flex(Flex::from_element(1, page)),
-            )
-        }
-        SizeClass::Tiny => Element::new(TextBlock::new(Text::raw("")).wrap(TextWrap::Word)),
+    if frame.class == SizeClass::Tiny {
+        return Element::new(TextBlock::new(Text::raw("")).wrap(TextWrap::Word));
     }
+    let mut panels = PanelLayoutComponent::new(PANELS, &ui.panels.layout)
+        .features(PanelFeatures::all())
+        .chrome(PanelChrome::from(ui.styles.theme))
+        // The application runs the panel keys ([`WorkflowUi::panel_key`]), around its own.
+        .keymap(PanelKeymap::empty());
+    for (which, content) in [
+        list_pane(ui, frame),
+        plane_pane(ui, frame),
+        inspector_pane(ui, frame),
+    ] {
+        panels = panels.panel(which, content);
+    }
+    if frame.class != SizeClass::Narrow {
+        return Element::new(panels);
+    }
+    let pages = TabBarComponent::new(PAGE_TABS, &frame.page_tabs, &ui.page_tabs)
+        .policy(TabBarPolicy::interactive())
+        .styles(ui.styles.tabs);
+    Element::new(
+        Column::new()
+            .child(SizeBox::new(pages).height(1))
+            .flex(Flex::new(1, panels)),
+    )
 }
 
 /// The whole frame's tree.

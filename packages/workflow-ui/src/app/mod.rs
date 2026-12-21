@@ -26,8 +26,9 @@ use bmux_tui::component::{Constraints, EventCx, LayoutCx, LayoutId, LayoutNode};
 use bmux_tui::event::Event;
 use bmux_tui::geometry::{Rect, Size};
 use bmux_tui::paint::PaintCx;
-use bmux_tui_components::panel_group::{
-    PanelGroupConstraints, PanelGroupOutcome, PanelGroupState, PanelSize,
+use bmux_tui_components::panel_layout::{
+    Direction, PanelEvent, PanelKeymap, PanelLayout, PanelLayoutOptions, PanelSpec, Size as Cells,
+    Target, panel, row,
 };
 use bmux_tui_components::tab_bar::TabBarState;
 
@@ -99,67 +100,59 @@ pub struct Toast {
     pub error: bool,
 }
 
-/// The panel groups' sizes, kept across frames so dragged dividers stay.
+/// The panel layout of the list, plane and inspector, kept across frames so the user's
+/// arrangement stays: dragged dividers, moved, stacked, minimized, maximized and closed
+/// panes.
+///
+/// Its rules give the narrower arrangements: below [`SizeClass::WIDE_MIN`] columns the
+/// inspector moves under the list (beside the plane), and below [`SizeClass::MEDIUM_MIN`] only
+/// the focused pane shows, switched with the page tabs.
+///
+/// [`SizeClass::WIDE_MIN`]: crate::view::SizeClass::WIDE_MIN
+/// [`SizeClass::MEDIUM_MIN`]: crate::view::SizeClass::MEDIUM_MIN
 #[derive(Debug)]
 pub struct Panels {
-    pub(crate) wide: RefCell<PanelGroupState>,
-    pub(crate) medium: RefCell<PanelGroupState>,
-    pub(crate) side: RefCell<PanelGroupState>,
+    pub(crate) layout: RefCell<PanelLayout<Pane>>,
+    /// Keys of a panel command sequence (`ctrl+w` …) typed so far.
+    pending: Vec<KeyStroke>,
 }
 
 impl Default for Panels {
     fn default() -> Self {
-        let state = |sizes: Vec<PanelSize>, min: u16| {
-            let mut state = PanelGroupState::new(sizes.clone());
-            state.set_constraints(vec![PanelGroupConstraints::new(min, None); sizes.len()]);
-            RefCell::new(state)
-        };
+        let side = PanelSpec::new().min(16, 4);
+        let layout = PanelLayout::new(row([
+            panel(Pane::List).size(Cells::cells(34)),
+            panel(Pane::Plane).fill(),
+            panel(Pane::Inspector).size(Cells::cells(44)),
+        ]))
+        .with_options(PanelLayoutOptions {
+            focus_only_below: Some(view::SizeClass::MEDIUM_MIN),
+            // The page tabs name the pane shown alone.
+            bare_when_alone: true,
+            ..PanelLayoutOptions::default()
+        })
+        .with_spec(&Pane::List, side.clone())
+        .with_spec(&Pane::Inspector, side)
+        .with_spec(&Pane::Plane, PanelSpec::new().min(20, 4).closable(false))
+        .relocate_below(
+            &Pane::Inspector,
+            view::SizeClass::WIDE_MIN,
+            Target::Edge {
+                of: Pane::List,
+                side: Direction::Down,
+            },
+        );
         Self {
-            wide: state(
-                vec![
-                    PanelSize::fixed(34),
-                    PanelSize::flex(1),
-                    PanelSize::fixed(44),
-                ],
-                16,
-            ),
-            medium: state(vec![PanelSize::fixed(36), PanelSize::flex(1)], 20),
-            side: state(vec![PanelSize::flex(1), PanelSize::flex(1)], 4),
+            layout: RefCell::new(layout),
+            pending: Vec::new(),
         }
     }
 }
 
 impl Panels {
-    /// Forget which panel each group focused, so the next press on a panel reports it.
-    fn forget_focus(&self) {
-        for group in [&self.wide, &self.medium, &self.side] {
-            group.borrow_mut().set_focused_panel(None);
-        }
-    }
-
-    /// The pane a press focused, from the groups' outcomes since the last call.
-    fn pressed_pane(&self) -> Option<Pane> {
-        // Children in the order `crate::view` adds them (the medium group's first child is
-        // the side group, which reports its own panes).
-        let groups: [(&RefCell<PanelGroupState>, &[Option<Pane>]); 3] = [
-            (
-                &self.wide,
-                &[Some(Pane::List), Some(Pane::Plane), Some(Pane::Inspector)],
-            ),
-            (&self.medium, &[None, Some(Pane::Plane)]),
-            (&self.side, &[Some(Pane::List), Some(Pane::Inspector)]),
-        ];
-        let mut pressed = None;
-        for (group, panes) in groups {
-            for outcome in group.borrow_mut().drain_outcomes() {
-                if let PanelGroupOutcome::Focused { panel } = outcome
-                    && let Some(Some(pane)) = panes.get(panel)
-                {
-                    pressed = Some(*pane);
-                }
-            }
-        }
-        pressed
+    /// Whether `pane` is shown (not closed).
+    pub(crate) fn is_open(&self, pane: Pane) -> bool {
+        !self.layout.borrow().is_closed(&pane)
     }
 }
 
@@ -518,6 +511,7 @@ impl WorkflowUi {
         let area = cx.area();
         let size = Size::new(area.width, area.height);
         self.sync_tabs();
+        self.sync_panels();
         let (layout, plane, fields, rows) = {
             let frame = Frame::new(self, size.width, size.height);
             let root = view::tree(self, &frame);
@@ -588,6 +582,74 @@ impl WorkflowUi {
             self.exit = true;
         }
         response
+    }
+
+    /// Bring the panel layout's focus in line with [`Self::focus`]; focusing a closed pane
+    /// opens it again.
+    pub(crate) fn sync_panels(&self) {
+        let mut layout = self.panels.layout.borrow_mut();
+        if layout.focused() != Some(&self.focus) && layout.focus(&self.focus).is_err() {
+            let _ = layout.reveal(&self.focus);
+        }
+        // The application's own changes are not reported back to it.
+        let _ = layout.drain_events();
+    }
+
+    /// React to what the panel layout did: a focused pane takes the focus, and closing the
+    /// focused pane focuses the plane. Returns whether anything happened.
+    pub(crate) fn panel_events(&mut self) -> bool {
+        let (events, refusal) = {
+            let mut layout = self.panels.layout.borrow_mut();
+            (layout.drain_events(), layout.take_refusal())
+        };
+        if let Some(refusal) = refusal {
+            self.say(refusal.message(), true);
+        }
+        let changed = !events.is_empty() || refusal.is_some();
+        for event in events {
+            match event {
+                PanelEvent::Focused(Some(pane)) => self.focus = pane,
+                PanelEvent::Closed(pane) if pane == self.focus => self.focus = Pane::Plane,
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    /// Run a panel command (`ctrl+w` …) for `stroke`, if it is one.
+    pub(crate) fn panel_key(&mut self, stroke: KeyStroke) -> Option<Response> {
+        let restorable = {
+            let layout = self.panels.layout.borrow();
+            layout.maximized().is_some()
+                || layout.mode() == bmux_tui_components::panel_layout::PanelMode::Zoom
+        };
+        // `esc` restores a maximized pane, and is the application's otherwise.
+        if stroke.key == bmux_keyboard::KeyCode::Escape
+            && self.panels.pending.is_empty()
+            && !restorable
+        {
+            return None;
+        }
+        let pending = !self.panels.pending.is_empty();
+        let mut keys = std::mem::take(&mut self.panels.pending);
+        let outcome = PanelKeymap::default().feed(&mut keys, stroke);
+        self.panels.pending = keys;
+        match outcome {
+            bmux_tui_components::panel_layout::KeymapOutcome::Pending => Some(Response::HANDLED),
+            bmux_tui_components::panel_layout::KeymapOutcome::Command(command) => {
+                self.sync_panels();
+                let result = self.panels.layout.borrow_mut().command(command);
+                if let Err(refusal) = result {
+                    self.say(refusal.message(), true);
+                }
+                self.panel_events();
+                Some(Response::REDRAW)
+            }
+            // An unknown key after the prefix ends the sequence.
+            bmux_tui_components::panel_layout::KeymapOutcome::Ignored => {
+                pending.then_some(Response::HANDLED)
+            }
+        }
     }
 
     pub(crate) fn say(&mut self, text: impl Into<String>, error: bool) {

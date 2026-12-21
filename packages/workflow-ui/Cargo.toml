@@ -23,7 +23,7 @@ bmux_tui_components = { workspace = true, features = [
     "empty-state",
     "form",
     "key-hint-bar",
-    "panel-group",
+    "panel-layout",
     "plane",
     "plane-arrange",
     "scroll-view",

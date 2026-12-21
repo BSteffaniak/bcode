@@ -35,6 +35,11 @@ impl WorkflowUi {
         if self.catalog.searching {
             return self.search_key(stroke, now);
         }
+        if self.pending.is_empty()
+            && let Some(response) = self.panel_key(stroke)
+        {
+            return response;
+        }
         self.pending.push(stroke);
         match self.keymap.resolve(&self.scopes(), &self.pending) {
             Resolution::Pending => Response::HANDLED,
@@ -184,10 +189,21 @@ impl WorkflowUi {
         }
     }
 
+    /// Focus the next (or previous) open pane.
     fn cycle_focus(&mut self, forward: bool) {
-        let index = Pane::ALL.iter().position(|p| *p == self.focus).unwrap_or(0);
-        let next = (if forward { index + 1 } else { index + 2 }) % Pane::ALL.len();
-        self.focus = Pane::ALL[next];
+        let count = Pane::ALL.len();
+        let mut index = Pane::ALL.iter().position(|p| *p == self.focus).unwrap_or(0);
+        for _ in 0..count {
+            index = (if forward {
+                index + 1
+            } else {
+                index + count - 1
+            }) % count;
+            if self.panels.is_open(Pane::ALL[index]) {
+                break;
+            }
+        }
+        self.focus = Pane::ALL[index];
     }
 
     fn cycle_area(&mut self, forward: bool, now: Instant) {

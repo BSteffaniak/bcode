@@ -10,7 +10,6 @@ use bcode_workflow_ui_models::FeedState;
 use bmux_tui::style::{Color, Modifier, Style};
 use bmux_tui_components::empty_state::EmptyStateStyles;
 use bmux_tui_components::key_hint_bar::KeyHintBarStyles;
-use bmux_tui_components::panel_group::PanelGroupStyles;
 use bmux_tui_components::plane::{ClusterStyle, PlaneEditorStyles, PlaneStyles, blend};
 use bmux_tui_components::selectable_list::SelectableListStyles;
 use bmux_tui_components::tab_bar::TabBarStyles;
@@ -38,8 +37,6 @@ pub struct Styles {
     pub empty: EmptyStateStyles,
     /// Text fields.
     pub input: TextInputBoxStyles,
-    /// Panel dividers.
-    pub dividers: PanelGroupStyles,
 }
 
 impl Styles {
@@ -56,7 +53,6 @@ impl Styles {
             hints: theme.key_hint_bar_styles(),
             empty: theme.empty_state_styles(),
             input: theme.text_input_box_styles(),
-            dividers: theme.panel_group_styles(),
             theme,
         }
     }

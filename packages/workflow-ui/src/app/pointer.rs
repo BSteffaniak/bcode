@@ -46,11 +46,17 @@ impl WorkflowUi {
 
     pub(super) fn mouse(&mut self, mouse: MouseEvent, event: &Event, now: Instant) -> Response {
         let pressed = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
-        let over_plane = self
-            .retained
-            .plane
-            .is_some_and(|rect| rect.contains(mouse.position));
-        // A press on the plane may never reach the panel groups (the plane takes it first).
+        // While a pane's title or a divider is dragged, the panel layout has the pointer.
+        let gesture = {
+            let layout = self.panels.layout.borrow();
+            layout.dragging().is_some() || layout.divider_dragging().is_some()
+        };
+        let over_plane = !gesture
+            && self
+                .retained
+                .plane
+                .is_some_and(|rect| rect.contains(mouse.position));
+        // A press on the plane may never reach the panel layout (the plane takes it first).
         if pressed && over_plane {
             self.focus = Pane::Plane;
         }
@@ -124,8 +130,7 @@ impl WorkflowUi {
             return Response::IGNORED;
         };
         let before = self.selections();
-        // Every press on a panel reports which one it focused, whatever the keys focused since.
-        self.panels.forget_focus();
+        self.sync_panels();
         let size = self.retained.size;
         let outcome = {
             let frame = Frame::new(self, size.width, size.height);
@@ -133,9 +138,7 @@ impl WorkflowUi {
             root.event(event, &layout, &mut EventCx::new(&layout))
         };
         self.retained.layout = Some(layout);
-        if let Some(pane) = self.panels.pressed_pane() {
-            self.focus = pane;
-        }
+        let panels_changed = self.panel_events();
         let after = self.selections();
         if after.area != before.area
             && let Some(area) = after.area.and_then(|i| Area::ALL.get(i))
@@ -170,7 +173,7 @@ impl WorkflowUi {
         {
             self.activate_row(now);
         }
-        let changed = after != before;
+        let changed = after != before || panels_changed;
         Response {
             handled: changed || outcome.is_handled(),
             redraw: changed || outcome == bmux_tui::event::EventOutcome::Redraw,
