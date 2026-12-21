@@ -127,13 +127,13 @@ tempfile                = { workspace = true }
 [features]
 default          = []
 fail-on-warnings = []
-# Lay agent-authored HTML pages out in the terminal (Blitz engine, SVG and image islands) and
-# run their scripts (QuickJS, canvases drawn with vello).
+# Lay agent-authored HTML pages out in the terminal (the owned native engine, SVG and image
+# islands) and run their scripts (QuickJS, canvases drawn with bmux_canvas).
 html-pages = [
     "bcode_page_engine/html-pages",
-    "bmux_html/blitz",
-    "bmux_html/resvg",
-    "bmux_html/vello",
+    "bmux_html/native",
+    "bmux_html/svg-raster",
+    "bmux_html/canvas",
 ]
 static-bundled-code-review-plugin = [
     "bcode_bundled_plugins/static-bundled-code-review-plugin",

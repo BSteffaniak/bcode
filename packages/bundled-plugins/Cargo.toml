@@ -103,9 +103,9 @@ bundled-ocr-tesseract-v5-5-2 = [
     "static-bundled-ocr-plugin",
     "bcode_ocr_plugin/bundled-tesseract-v5-5-2",
 ]
-# Lay HTML guide sections out with the Blitz engine in the bundled review app.
+# Lay HTML guide sections out with the native engine in the bundled review app.
 code-review-html-pages = ["bcode_code_review_plugin?/html-pages"]
-# Lay pages out with the Blitz engine in `bcode open`.
+# Lay pages out with the native engine in `bcode open`.
 open-html-pages = ["bcode_open_plugin?/html-pages"]
 default = []
 fail-on-warnings = []

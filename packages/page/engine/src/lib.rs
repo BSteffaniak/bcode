@@ -119,8 +119,8 @@ fn install_panic_hook() {
 }
 
 impl PageLayoutWorker {
-    /// The built-in engine (Blitz, with scripts and canvases), when this build includes it
-    /// (the `html-pages` feature).
+    /// The built-in engine (the owned native engine, with scripts and canvases), when this build
+    /// includes it (the `html-pages` feature).
     #[must_use]
     #[cfg_attr(
         not(feature = "html-pages"),
@@ -132,7 +132,7 @@ impl PageLayoutWorker {
     pub fn builtin() -> Option<Self> {
         #[cfg(feature = "html-pages")]
         {
-            Some(Self::with_engine(bmux_html::HtmlEngine::blitz()))
+            Some(Self::with_engine(bmux_html::HtmlEngine::native()))
         }
         #[cfg(not(feature = "html-pages"))]
         {
@@ -396,7 +396,7 @@ impl PageLayoutWorker {
     /// The renderer of diagram blocks, shared with this worker.
     ///
     /// A shared handle rather than a borrow: `bmux_html` built with no backend feature
-    /// (`blitz` or `simulator`, which this crate leaves to its dependents) has an uninhabited
+    /// (`native` or `simulator`, which this crate leaves to its dependents) has an uninhabited
     /// `HtmlEngine`, so a function returning `&DiagramRenderer` there returns a reference to an
     /// uninhabited type (`clippy::uninhabited_references`).
     #[must_use]

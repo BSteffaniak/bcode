@@ -166,7 +166,7 @@ fn stack_map_layers_link_to_their_guides() {
 /// The built-in engine lays `html` out `width` cells wide (with graphics) in `palette`.
 #[cfg(feature = "html-pages")]
 fn styled(html: &str, width: u16, palette: &bcode_page::style::PagePalette) -> PageRendering {
-    let guide = GuideHtml::with(Some(bmux_html::HtmlEngine::blitz()));
+    let guide = GuideHtml::with(Some(bmux_html::HtmlEngine::native()));
     let body = HtmlBody::new("s1", html, &|_: &str| None, None, palette);
     match guide.shown(&body, width, palette.dark, &|task| task()) {
         Shown::Ready(rendering) => rendering,

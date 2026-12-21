@@ -69,7 +69,7 @@ impl EngineSettings {
 pub fn builtin_engine() -> Option<bmux_html::HtmlEngine> {
     #[cfg(feature = "html-pages")]
     {
-        Some(bmux_html::HtmlEngine::blitz())
+        Some(bmux_html::HtmlEngine::native())
     }
     #[cfg(not(feature = "html-pages"))]
     {

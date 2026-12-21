@@ -417,7 +417,7 @@ fn keys_reach_focused_live_pages_and_esc_returns() {
     assert!(!host.page_focused());
 }
 
-/// Typing into a form field (focus targets beyond links need the Blitz engine).
+/// Typing into a form field (focus targets beyond links need the native engine).
 #[cfg(feature = "html-pages")]
 #[test]
 fn keys_type_into_focused_page_fields_and_o_does_not_steal_them() {
@@ -505,14 +505,14 @@ fn page_scripts_run_only_when_configuration_allows_them() {
 
 #[cfg(feature = "html-pages")]
 #[test]
-fn scripted_canvases_rasterize_as_islands_with_the_blitz_engine() {
+fn scripted_canvases_rasterize_as_islands_with_the_native_engine() {
     let page = bcode_page::fence_page_ref(
         &bcode_page::fence::page_fences(
             "```page\n<h1>Chart</h1><canvas id=c width=80 height=40></canvas><script>var g = document.getElementById('c').getContext('2d'); g.fillStyle = '#3a6'; g.fillRect(0, 0, 80, 40);</script>\n```\n",
         )[0],
         &bcode_page_models::PagePolicy::default(),
     );
-    let worker = PageLayoutWorker::with_engine(bmux_html::HtmlEngine::blitz());
+    let worker = PageLayoutWorker::with_engine(bmux_html::HtmlEngine::native());
     let rendering = worker
         .layout(&page, 60, true, true, &PageCancellation::default())
         .expect("layout");
@@ -536,7 +536,7 @@ fn scripted_canvases_rasterize_as_islands_with_the_blitz_engine() {
 }
 
 /// Keyboard activation of a focused button, repeatedly (focus targets beyond links need the
-/// Blitz engine).
+/// native engine).
 #[cfg(feature = "html-pages")]
 #[test]
 fn enter_activates_the_focused_button_every_time() {

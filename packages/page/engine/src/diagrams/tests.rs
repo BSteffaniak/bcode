@@ -108,7 +108,7 @@ fn diagram_blocks_are_drawn_natively_offline() {
 #[cfg(feature = "html-pages")]
 #[test]
 fn diagrams_rasterize_in_the_builtin_engine() {
-    scenario(bmux_html::HtmlEngine::blitz(), true);
+    scenario(bmux_html::HtmlEngine::native(), true);
 }
 
 /// A ```` ```mermaid ```` fence of a markdown page is drawn by the renderer alone: there is
