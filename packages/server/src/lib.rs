@@ -66959,27 +66959,42 @@ library = "libbcode_shell_plugin.dylib"
         }
         #[derive(Default)]
         struct CleanupProfile(bcode_prompt_profile_plugin::PromptProfilePlugin);
-        impl bcode_plugin_sdk::RustPlugin for CleanupProfile {
-            fn deactivate(&mut self) -> Result<(), bcode_plugin_sdk::PluginError> {
-                if fail_deactivation(std::ptr::null()) == 0 {
+        impl bmux_plugin_sdk::author::Plugin for CleanupProfile {
+            fn declare(d: &mut bmux_plugin_sdk::author::Declarations<Self>) {
+                d.provide::<dyn bcode_prompt_profile::contract::v1::PromptProfile>();
+            }
+            fn deactivate(
+                &self,
+                _cx: &mut bmux_plugin_sdk::author::Deactivation,
+            ) -> impl std::future::Future<Output = bmux_plugin_sdk::author::Result<()>> + Send
+            {
+                std::future::ready(if fail_deactivation(std::ptr::null()) == 0 {
                     Ok(())
                 } else {
-                    Err(bcode_plugin_sdk::PluginError::failed(
+                    Err(bmux_plugin_sdk::author::Error::failed(
                         "injected cleanup failure",
                     ))
-                }
+                })
             }
-            fn invoke_service(
-                &mut self,
-                context: bcode_plugin_sdk::NativeServiceContext,
-            ) -> bcode_plugin_sdk::ServiceResponse {
-                bcode_plugin_sdk::RustPlugin::invoke_service(&mut self.0, context)
+        }
+        impl bcode_prompt_profile::contract::v1::PromptProfile for CleanupProfile {
+            async fn resolve_prompt_profile(
+                &self,
+                cx: &bmux_plugin_sdk::author::Call,
+                request: bcode_prompt_profile::ResolvePromptProfileRequest,
+            ) -> bmux_plugin_sdk::author::Result<bcode_prompt_profile::PromptProfileResponse>
+            {
+                <bcode_prompt_profile_plugin::PromptProfilePlugin as bcode_prompt_profile::contract::v1::PromptProfile>::resolve_prompt_profile(&self.0, cx, request).await
             }
         }
         fn definition() -> bcode_plugin_sdk::definition::PluginDefinition {
-            bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<CleanupProfile>(
+            static SERVICES: &[bmux_plugin_sdk::ServiceInterfaceDescriptor] =
+                &[bcode_prompt_profile::contract::SERVICE_DESCRIPTOR];
+            static PACKAGES: &[&str] = &[bcode_prompt_profile::bpdl::SERVICE_PACKAGES];
+            bcode_plugin_sdk::definition::declared_plugin_definition::<CleanupProfile>(
                 include_str!("../../../plugins/prompt-profile-plugin/bcode-plugin.toml"),
-                bcode_plugin_sdk::definition::ProductRegistrations::default(),
+                SERVICES,
+                PACKAGES,
             )
             .expect("cleanup profile definition")
         }
@@ -67124,27 +67139,42 @@ library = "libbcode_shell_plugin.dylib"
         }
         #[derive(Default)]
         struct CleanupProfile(bcode_prompt_profile_plugin::PromptProfilePlugin);
-        impl bcode_plugin_sdk::RustPlugin for CleanupProfile {
-            fn deactivate(&mut self) -> Result<(), bcode_plugin_sdk::PluginError> {
-                if deactivate(std::ptr::null()) == 0 {
+        impl bmux_plugin_sdk::author::Plugin for CleanupProfile {
+            fn declare(d: &mut bmux_plugin_sdk::author::Declarations<Self>) {
+                d.provide::<dyn bcode_prompt_profile::contract::v1::PromptProfile>();
+            }
+            fn deactivate(
+                &self,
+                _cx: &mut bmux_plugin_sdk::author::Deactivation,
+            ) -> impl std::future::Future<Output = bmux_plugin_sdk::author::Result<()>> + Send
+            {
+                std::future::ready(if deactivate(std::ptr::null()) == 0 {
                     Ok(())
                 } else {
-                    Err(bcode_plugin_sdk::PluginError::failed(
+                    Err(bmux_plugin_sdk::author::Error::failed(
                         "injected cleanup failure",
                     ))
-                }
+                })
             }
-            fn invoke_service(
-                &mut self,
-                context: bcode_plugin_sdk::NativeServiceContext,
-            ) -> bcode_plugin_sdk::ServiceResponse {
-                bcode_plugin_sdk::RustPlugin::invoke_service(&mut self.0, context)
+        }
+        impl bcode_prompt_profile::contract::v1::PromptProfile for CleanupProfile {
+            async fn resolve_prompt_profile(
+                &self,
+                cx: &bmux_plugin_sdk::author::Call,
+                request: bcode_prompt_profile::ResolvePromptProfileRequest,
+            ) -> bmux_plugin_sdk::author::Result<bcode_prompt_profile::PromptProfileResponse>
+            {
+                <bcode_prompt_profile_plugin::PromptProfilePlugin as bcode_prompt_profile::contract::v1::PromptProfile>::resolve_prompt_profile(&self.0, cx, request).await
             }
         }
         fn definition() -> bcode_plugin_sdk::definition::PluginDefinition {
-            bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<CleanupProfile>(
+            static SERVICES: &[bmux_plugin_sdk::ServiceInterfaceDescriptor] =
+                &[bcode_prompt_profile::contract::SERVICE_DESCRIPTOR];
+            static PACKAGES: &[&str] = &[bcode_prompt_profile::bpdl::SERVICE_PACKAGES];
+            bcode_plugin_sdk::definition::declared_plugin_definition::<CleanupProfile>(
                 include_str!("../../../plugins/prompt-profile-plugin/bcode-plugin.toml"),
-                bcode_plugin_sdk::definition::ProductRegistrations::default(),
+                SERVICES,
+                PACKAGES,
             )
             .expect("cleanup profile definition")
         }

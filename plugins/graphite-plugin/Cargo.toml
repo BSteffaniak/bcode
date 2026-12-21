@@ -18,6 +18,10 @@ bcode_code_review_graphite = { workspace = true }
 bcode_code_review_models   = { workspace = true }
 bcode_code_review_provider = { workspace = true }
 bcode_plugin_sdk           = { workspace = true }
+bmux_plugin_sdk            = { workspace = true }
+
+[dev-dependencies]
+futures = { workspace = true, features = ["executor"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one

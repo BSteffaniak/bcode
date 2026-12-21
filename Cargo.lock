@@ -1501,11 +1501,13 @@ dependencies = [
  "bcode_bundled_plugins",
  "bcode_cli",
  "bcode_client",
+ "bcode_code_review_models",
  "bcode_command",
  "bcode_config",
  "bcode_daemon_lifecycle",
  "bcode_eval",
  "bcode_fake_provider_plugin",
+ "bcode_graphite_plugin",
  "bcode_harness_models",
  "bcode_hello_plugin",
  "bcode_ipc",
@@ -2752,6 +2754,8 @@ dependencies = [
  "bcode_code_review_models",
  "bcode_code_review_provider",
  "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "futures 0.3.34",
 ]
 
 [[package]]
@@ -3487,6 +3491,7 @@ dependencies = [
  "bcode_prompt_profile",
  "bcode_session_models",
  "bcode_tool",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
  "toml 1.2.2+spec-1.1.0",

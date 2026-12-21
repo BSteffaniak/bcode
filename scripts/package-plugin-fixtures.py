@@ -47,6 +47,7 @@ FIXTURES = [
     ("fake-provider-backend", "plugins/fake-provider-plugin", "backend", [], "BCODE_FAKE_PROVIDER_BACKEND_ARTIFACT"),
     ("worktree-backend", "plugins/worktree-plugin", "backend", [], "BCODE_WORKTREE_BACKEND_ARTIFACT"),
     ("metrics-backend", "plugins/metrics-plugin", "backend", [], "BCODE_METRICS_BACKEND_ARTIFACT"),
+    ("graphite-backend", "plugins/graphite-plugin", "backend", [], "BCODE_GRAPHITE_BACKEND_ARTIFACT"),
 ]
 
 

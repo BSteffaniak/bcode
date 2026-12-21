@@ -969,6 +969,59 @@ impl TurnEventObservability for ContributionObserver {
 }
 
 #[cfg(unix)]
+fn static_graphite_runtime() -> bcode_plugin::PluginRuntimeHost {
+    let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
+        include_str!("../../../plugins/graphite-plugin/bcode-plugin.toml"),
+        bcode_graphite_plugin::plugin_definition,
+    )];
+    bcode_plugin::PluginRuntimeHost::from(
+        bcode_plugin::PluginHost::load_discovered_with_static_bundled_and_config(
+            &bcode_plugin::PluginSelection::all_enabled(),
+            Vec::new(),
+            &bundled,
+            std::collections::BTreeMap::from([(
+                "bcode.graphite".into(),
+                shared_config("bcode.graphite"),
+            )]),
+        )
+        .expect("graphite declared plugin should activate statically"),
+    )
+}
+
+/// A plugin declared on the shared author API serves its generated provider bundled and as
+/// a dynamic library alike, through the host's ordinary service routing.
+#[tokio::test]
+async fn static_and_dynamic_declared_plugins_serve_generated_providers() {
+    use bcode_code_review_models::review_discovery_contract::client::ManifestEndpoint;
+    for plugins in [
+        static_graphite_runtime(),
+        dynamic_plugin_runtime("graphite", "bcode.graphite"),
+    ] {
+        let request =
+            bcode_plugin_sdk::endpoint_request::<ManifestEndpoint>(&()).expect("manifest request");
+        let response = plugins
+            .invoke_service(
+                "bcode.graphite",
+                request.interface_id,
+                request.operation,
+                request.payload,
+            )
+            .await
+            .expect("review discovery invocation");
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let manifest = bcode_plugin_sdk::decode_endpoint_response::<ManifestEndpoint>(&response)
+            .expect("manifest response");
+        assert_eq!(manifest.label, "Graphite");
+        let unsupported = plugins
+            .invoke_service("bcode.graphite", "bcode.other/v1", "manifest", Vec::new())
+            .await;
+        assert!(
+            unsupported.is_err() || unsupported.is_ok_and(|response| response.error.is_some()),
+            "an interface the plugin does not provide is refused"
+        );
+    }
+}
+
 #[tokio::test]
 async fn static_and_dynamic_shell_contributions_are_observable_headlessly() {
     let workspace = tempfile::tempdir().expect("shell workspace");

@@ -87,27 +87,29 @@ tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
-bcode_build_info           = { workspace = true }
-bcode_command              = { workspace = true }
-bcode_config               = { workspace = true }
-bcode_daemon_lifecycle     = { workspace = true }
-bcode_harness_models       = { workspace = true }
-bcode_hello_plugin         = { workspace = true }
-bcode_ipc                  = { workspace = true }
-bcode_plugin               = { workspace = true }
-bcode_provider_auth        = { workspace = true }
-bcode_question_plugin      = { workspace = true, features = ["tui"] }
-bcode_server               = { workspace = true }
-bcode_shell_plugin         = { workspace = true, features = ["tui"] }
-bmux_plugin_runtime        = { workspace = true }
-bmux_plugin_sdk            = { workspace = true }
-hex                        = { workspace = true }
-sshenv_vault               = { workspace = true }
-tempfile                   = { workspace = true }
-tokio                      = { workspace = true, features = ["macros", "rt", "test-util"] }
-tracing-subscriber         = { workspace = true }
-trybuild                   = { workspace = true }
-zeroize                    = { workspace = true }
+bcode_build_info         = { workspace = true }
+bcode_code_review_models = { workspace = true }
+bcode_command            = { workspace = true }
+bcode_config             = { workspace = true }
+bcode_daemon_lifecycle   = { workspace = true }
+bcode_graphite_plugin    = { workspace = true }
+bcode_harness_models     = { workspace = true }
+bcode_hello_plugin       = { workspace = true }
+bcode_ipc                = { workspace = true }
+bcode_plugin             = { workspace = true }
+bcode_provider_auth      = { workspace = true }
+bcode_question_plugin    = { workspace = true, features = ["tui"] }
+bcode_server             = { workspace = true }
+bcode_shell_plugin       = { workspace = true, features = ["tui"] }
+bmux_plugin_runtime      = { workspace = true }
+bmux_plugin_sdk          = { workspace = true }
+hex                      = { workspace = true }
+sshenv_vault             = { workspace = true }
+tempfile                 = { workspace = true }
+tokio                    = { workspace = true, features = ["macros", "rt", "test-util"] }
+tracing-subscriber       = { workspace = true }
+trybuild                 = { workspace = true }
+zeroize                  = { workspace = true }
 
 [build-dependencies]
 bcode_build_info = { workspace = true }
@@ -289,6 +291,12 @@ static-bundled-ocr-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-ocr-plugin",
 ]
+static-bundled-open-plugin = [
+    "bundled-plugins",
+    "cli",
+    "bcode_bundled_plugins/static-bundled-open-plugin",
+    "bcode_cli/static-bundled-open-plugin",
+]
 static-bundled-openai-compatible-provider-plugin = [
     "bundled-plugins",
     "openai-compatible-provider",
@@ -319,21 +327,11 @@ static-bundled-plugins = [
     "static-bundled-vox-plugin",
     "bcode_cli/static-bundled-plugins",
 ]
-static-bundled-workflow-plugin = [
-    "bundled-plugins",
-    "bcode_bundled_plugins/static-bundled-workflow-plugin",
-]
 static-bundled-question-plugin = [
     "bundled-plugins",
     "cli",
     "bcode_bundled_plugins/static-bundled-question-plugin",
     "bcode_cli/static-bundled-question-plugin",
-]
-static-bundled-open-plugin = [
-    "bundled-plugins",
-    "cli",
-    "bcode_bundled_plugins/static-bundled-open-plugin",
-    "bcode_cli/static-bundled-open-plugin",
 ]
 static-bundled-read-plugin = [
     "bundled-plugins",
@@ -381,6 +379,10 @@ static-bundled-workflow-js-plugin = [
 static-bundled-workflow-lua-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-workflow-lua-plugin",
+]
+static-bundled-workflow-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-workflow-plugin",
 ]
 static-bundled-worktree-plugin = [
     "bundled-plugins",

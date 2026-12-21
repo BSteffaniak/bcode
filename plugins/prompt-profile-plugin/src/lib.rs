@@ -7,13 +7,11 @@
 use std::collections::BTreeSet;
 
 use bcode_config::{PromptProfileLayerConfig, PromptProfileTextMode};
-use bcode_plugin_sdk::prelude::*;
-use bcode_prompt_profile::contract::client::{
-    ResolvePromptProfileEndpoint, ResolvePromptProfileRequest as ResolveCall,
-};
+use bcode_prompt_profile::contract;
 use bcode_prompt_profile::{
     PromptProfileResponse, ResolvePromptProfileRequest, TextOverrideMode, ToolDescriptionOverride,
 };
+use bmux_plugin_sdk::author::{Call, Declarations, Plugin, Result};
 
 mod bundled_profiles;
 
@@ -23,16 +21,19 @@ const MAX_PROFILE_TEXT_CHARS: usize = 16_384;
 #[derive(Default)]
 pub struct PromptProfilePlugin;
 
-impl RustPlugin for PromptProfilePlugin {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        match bcode_plugin_sdk::decode_endpoint_request::<ResolvePromptProfileEndpoint>(
-            &context.request,
-        ) {
-            Ok(ResolveCall { request }) => bcode_plugin_sdk::endpoint_response::<
-                ResolvePromptProfileEndpoint,
-            >(&resolve_profile(&request)),
-            Err(response) => response,
-        }
+impl Plugin for PromptProfilePlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::PromptProfile>();
+    }
+}
+
+impl contract::v1::PromptProfile for PromptProfilePlugin {
+    fn resolve_prompt_profile(
+        &self,
+        _cx: &Call,
+        request: ResolvePromptProfileRequest,
+    ) -> impl Future<Output = Result<PromptProfileResponse>> + Send {
+        std::future::ready(Ok(resolve_profile(&request)))
     }
 }
 
@@ -144,26 +145,13 @@ const fn mode(mode: PromptProfileTextMode) -> TextOverrideMode {
     }
 }
 
-bcode_plugin_sdk::define_plugin!(
+bcode_plugin_sdk::declared_plugin!(
     PromptProfilePlugin,
-    metadata = bcode_plugin_sdk::definition::PluginMetadata {
-        plugin_id: "bcode.prompt-profile".into(),
-        version: "0.0.1".into(),
-        roles: vec![bcode_plugin_sdk::definition::ComponentRole::Backend],
-        required_capabilities: Vec::new(),
-        contracts: vec![bcode_plugin_sdk::definition::ContractDescriptor {
-            interface_id: bcode_plugin_sdk::definition::PRODUCT_SERVICE_INTERFACE.into(),
-            major: 1,
-            minor: 0,
-        }],
-        manifest_toml: Some(include_str!("../bcode-plugin.toml").into()),
-    },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            bcode_prompt_profile::contract::INTERFACE_ID,
-            bcode_prompt_profile::contract::SERVICE_CONTRACT,
-            bcode_prompt_profile::bpdl::SERVICE_PACKAGES,
-        )),
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        contract::SERVICE_DESCRIPTOR,
+        bcode_prompt_profile::bpdl::SERVICE_PACKAGES
+    )],
 );
 
 #[cfg(test)]
