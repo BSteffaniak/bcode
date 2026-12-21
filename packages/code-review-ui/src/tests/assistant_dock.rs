@@ -1,15 +1,13 @@
-//! The assistant panel's dock: pointer input reaches the panel only while it is painted, and
-//! the docked panel is a member of a panel group with the screen whose divider drags like the
-//! review's and keeps the dragged proportion when the terminal resizes. The panel grows until
+//! The assistant panel outside a review: pointer input reaches the panel only while it is
+//! painted, and the panel is a panel of the app's layout with the screen, whose divider drags
+//! like the review's and keeps the dragged proportion when the terminal resizes. The panel grows until
 //! the screen keeps its minimum, starts at its configured size, and keeps a dragged size across
 //! runs (saved once per drag) until it is reset.
 
 use super::app::settled;
 use super::assistant::{Setup, setup, setup_with};
 use crate::app::ReviewApp;
-use crate::assistant::panel::{
-    DOCK_ID, Dock, MIN_HEIGHT, MIN_WIDTH, SCREEN_MIN_HEIGHT, SCREEN_MIN_WIDTH,
-};
+use crate::assistant::panel::{Dock, MIN_HEIGHT, MIN_WIDTH, SCREEN_MIN_HEIGHT, SCREEN_MIN_WIDTH};
 use crate::assistant::profile::{AssistantConfig, DockLength};
 use crate::config::ReviewViewConfig;
 use crate::entry::Entry;
@@ -23,19 +21,21 @@ use bcode_code_review_models::{
 use bmux_tui::event::{MouseButton, MouseEventKind};
 use bmux_tui::geometry::Rect;
 
-/// The panel's cells and dock at the scenario's size, as the app splits it.
+/// The panel's cells and dock as the last frame laid it out (at `width` x `height`).
 fn panel(setup: &Setup, width: u16, height: u16) -> Option<(Rect, Dock)> {
+    let size = setup.scenario.size();
+    assert_eq!((size.width, size.height), (width, height));
     setup
         .app()
         .assistant()
-        .split(Rect::new(0, 0, width, height))
-        .panel
+        .placement()
+        .map(|placement| (placement.rect, placement.dock))
 }
 
 /// The painted handle of the divider on the panel's edge: the app dock's, or in a review
 /// the review body's divider before the panel (the panel is the body's last member).
 fn divider(screen: &Screen) -> Option<Rect> {
-    let id = format!("{DOCK_ID}.divider.0");
+    let id = format!("{}.divider.0", crate::app_panels::LAYOUT_ID);
     let hits = screen.hits();
     hits.iter()
         .find(|hit| hit.id.as_str() == id)

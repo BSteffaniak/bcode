@@ -39,6 +39,7 @@
 pub mod action;
 pub mod agent;
 pub mod app;
+pub mod app_panels;
 pub mod appearance;
 pub mod assistant;
 pub mod bypass;

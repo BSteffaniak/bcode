@@ -11,13 +11,11 @@ use bmux_tui::geometry::Rect;
 
 /// Where the assistant was painted in the last frame.
 fn panel(setup: &Setup) -> Option<Rect> {
-    let size = setup.scenario.size();
     setup
         .app()
         .assistant()
-        .split(Rect::new(0, 0, size.width, size.height))
-        .panel
-        .map(|(rect, _)| rect)
+        .placement()
+        .map(|placement| placement.rect)
 }
 
 fn configured(toml: &str, width: u16, height: u16) -> Setup {
@@ -73,10 +71,14 @@ fn the_assistant_is_a_panel_of_the_review_body_inside_its_header_and_footer() {
         .and_then(|review| review.body_area(crate::surface::REVIEW_PANE_ID))
         .expect("the document");
     assert_eq!(review.y, rect.y, "{review:?} {rect:?}");
-    // Nothing of the review takes pointer input on the panel, except the divider on its edge.
+    // Nothing of the review takes pointer input on the panel, except the layout's own chrome
+    // of it (its title row, controls and buttons) and the divider on its edge.
     for hit in screen.hits() {
         let id = hit.id.as_str();
-        if !id.starts_with("review.") || id.starts_with("review.panels.divider.") {
+        if !id.starts_with("review.")
+            || id.starts_with("review.panels.divider.")
+            || id.starts_with("review.panels.Assistant")
+        {
             continue;
         }
         assert!(

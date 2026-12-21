@@ -1,20 +1,18 @@
 //! The assistant panel: one conversation the app keeps open across home, the wizard and every
 //! review.
 //!
-//! * **Placement.** The app splits its whole area between the screen and the panel
-//!   ([`Assistant::split`]): docked on the right from [`RIGHT_DOCK_WIDTH`] columns (the screen
-//!   keeps [`SCREEN_MIN_WIDTH`]), docked at the bottom from [`BOTTOM_DOCK_HEIGHT`] rows (the
-//!   screen keeps [`SCREEN_MIN_HEIGHT`]), and otherwise zoomed over the whole area while it is
-//!   focused (hidden but open while it is not). Docked, the screen and the panel are a BMUX
-//!   panel group ([`dock_group`]): the panel's inner edge is the divider, styled
-//!   and dragged like the review's, and a dragged size is kept as a share of the area, so the
-//!   panel keeps its proportion when the terminal is resized. The panel grows until the screen
-//!   keeps its minimum, and the minimums still win when the area shrinks. While the panel is
-//!   not painted it takes no pointer input.
-//! * **Size.** Until a divider is dragged, the panel takes `assistant.width` or
-//!   `assistant.height` from configuration ([`DockLength`], 40% by default). A dragged share is
-//!   saved app-wide in the review store when the drag ends (once per drag) and restored on the
-//!   next run, overriding the configured size; `assistant_reset_size` forgets it.
+//! * **Placement.** The panel is a panel of a BMUX panel layout, which draws its chrome (its
+//!   title row with the conversation's title, status and buttons, its window controls and
+//!   border) and sizes, minimizes, maximizes, moves and stacks it like any other panel: the
+//!   review body's layout on a review ([`crate::panels`]), the app's layout of the screen and
+//!   the panel elsewhere ([`crate::app_panels`]). The panel paints its content inside
+//!   ([`Assistant::paint`]); the host tells it where it is ([`Assistant::set_placement`]) and
+//!   runs the window commands its keys ask for ([`Outcome::PanelCommand`]).
+//! * **Size.** Until resized, the panel takes `assistant.width` or `assistant.height` from
+//!   configuration ([`DockLength`], 40% by default). A resized share is the app's (saved
+//!   app-wide in the review store once a drag ends, and restored on the next run), and every
+//!   host lays the panel out at it; with `assistant.size_scope = "review"` a review keeps the
+//!   panel's size with its own layout instead. `assistant_reset_size` forgets it.
 //! * **Conversation.** The first message of a new conversation creates a Bcode session with the
 //!   review app's origin, tagged with the review and stack layer on screen (or none on home and
 //!   in the wizard), and sends the message. The panel follows the active session like an AI card
@@ -46,12 +44,11 @@ use super::chips::{Chip, ChipId, ChipPlan, ChipRow};
 use super::history::Tag;
 use super::models::{ModelState, Target};
 use super::picker::{Picker, RowState};
-use super::profile::{Category, DockLength};
+use super::profile::Category;
 use super::{ASSISTANT_SCOPE, HISTORY_SCOPE, Place, PlaceKey, Screen};
 use crate::agent::{AgentPhase, AgentStreams, FeedKeys};
 use crate::context::UiContext;
 use crate::host::{ContextBlock, TurnRequest};
-use crate::panels::{cells_of, share_of};
 use crate::rows::{ActionCells, AgentAction, Folds, ItemAction};
 use crate::services::ReviewServices;
 use crate::theme::ReviewTheme;
@@ -69,11 +66,8 @@ use bmux_tui::event::{Event, MouseButton, MouseEventKind};
 use bmux_tui::geometry::{Point, Rect, Size};
 use bmux_tui::paint::{LocalRect, PaintCx};
 use bmux_tui::text::{Line, Span, Text, TextWrap};
-use bmux_tui_components::pane::{Pane, PaneComponent, PaneState, PaneStyles, PaneTitleAction};
-use bmux_tui_components::panel_group::{
-    PanelGroupAxis, PanelGroupComponent, PanelGroupConstraints, PanelGroupOutcome, PanelGroupState,
-    PanelGroupStyles, PanelSize,
-};
+use bmux_tui_components::pane::PaneTitleAction;
+use bmux_tui_components::panel_layout::PanelContent;
 use bmux_tui_components::text_input::{
     EdgePolicy, TextInputComponent, TextInputControl, TextInputOutcome, TextInputPolicy,
     TextInputState,
@@ -92,21 +86,19 @@ pub const FEED_ID: &str = "app.assistant.feed";
 pub const INPUT_ID: &str = "app.assistant.input";
 /// Layout id of the history rows.
 pub const HISTORY_ID: &str = "app.assistant.history";
-/// Layout id of the group of the screen and the docked panel.
-pub const DOCK_ID: &str = "app.assistant.dock";
 /// Layout id of the guide's place on the Guide tab.
 pub const GUIDE_TAB_ID: &str = "app.assistant.guide";
-/// Width from which the panel docks on the right.
+/// Width from which the panel sits at the right by default (narrower, under the screen).
 pub const RIGHT_DOCK_WIDTH: u16 = 100;
-/// Height from which the panel docks at the bottom (below [`RIGHT_DOCK_WIDTH`]).
+/// Height from which the panel shows beside the screen below [`RIGHT_DOCK_WIDTH`] columns.
 pub const BOTTOM_DOCK_HEIGHT: u16 = 16;
-/// Columns the screen keeps beside a right dock.
+/// Columns the screen keeps beside the panel outside a review.
 pub const SCREEN_MIN_WIDTH: u16 = 60;
-/// Rows the screen keeps above a bottom dock.
+/// Rows the screen keeps above the panel outside a review.
 pub const SCREEN_MIN_HEIGHT: u16 = 8;
-/// Narrowest right dock.
+/// Narrowest panel.
 pub const MIN_WIDTH: u16 = 36;
-/// Lowest bottom dock.
+/// Lowest panel.
 pub const MIN_HEIGHT: u16 = 8;
 /// Below this width or [`COMPACT_HEIGHT`] rows the panel shows its title row and input only.
 pub const COMPACT_WIDTH: u16 = 24;
@@ -124,8 +116,8 @@ const WHEEL_ROWS: usize = 3;
 const MODEL_LABEL_CELLS: usize = 24;
 /// Cells the title keeps when it is cut to leave room for the usage.
 const MIN_TITLE_CELLS: u16 = 12;
-/// Cells of the title row's title the buttons leave it at least.
-const ASSISTANT_TITLE_CELLS: u16 = 28;
+/// Cells of the window controls the hosting layout draws on the title row, with their joint.
+const WINDOW_CONTROL_CELLS: u16 = 10;
 /// Cells of a history row's `✕` (a space and the glyph).
 const DELETE_CELLS: usize = 2;
 /// Bytes of a message the panel sends at most.
@@ -148,19 +140,6 @@ enum Shown {
     Focused,
 }
 
-/// Whether the panel was maximized (zoomed over the whole area while focused) or minimized
-/// by hand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Zoom {
-    /// Placed by the area's size.
-    Docked,
-    /// Over the whole area.
-    Zoomed,
-    /// Collapsed to its title row (bottom dock) or a strip (right dock); hidden without room
-    /// to dock.
-    Minimized,
-}
-
 /// Where the panel is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dock {
@@ -168,28 +147,63 @@ pub enum Dock {
     Right,
     /// Under the screen.
     Bottom,
-    /// Over the whole area.
+    /// Over the whole area (maximized, or the only panel shown).
     Zoomed,
 }
 
-/// Who lays the panel out.
+/// Which layout hosts the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Placement {
-    /// The app docks it beside or under the screen (home, the wizard).
+pub enum Host {
+    /// The app's layout of the screen and the panel (home, the wizard).
     #[default]
-    Dock,
-    /// A review keeps a place for it in its body: this one in the last frame (beside the
-    /// document as [`Dock::Right`], under it as [`Dock::Bottom`]), or none.
-    Review(Option<(Rect, Dock)>),
+    App,
+    /// A review's body.
+    Review,
 }
 
-/// The app's area split between the screen and the panel.
+/// Where the hosting layout placed the panel in the last frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Split {
-    /// Where the screen renders; `None` while the zoomed panel covers it.
-    pub screen: Option<Rect>,
-    /// Where the panel renders and how it is docked, while shown.
-    pub panel: Option<(Rect, Dock)>,
+pub struct Placement {
+    /// The whole panel, chrome included.
+    pub rect: Rect,
+    /// Where it is.
+    pub dock: Dock,
+    /// How it is shown.
+    pub shape: crate::panel_controls::Shape,
+    /// Whether it is the layout's maximized panel (not only shown alone for want of room).
+    pub maximized: bool,
+}
+
+/// The chrome the hosting layout draws around the panel: its title row and footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssistantChrome {
+    /// The title: the conversation's title and tag.
+    pub title: Line,
+    /// The status at the right of the title row.
+    pub right_title: Option<Line>,
+    /// The key hints on the bottom border, while focused.
+    pub footer: Option<Line>,
+    /// The panel's own title-row buttons.
+    pub actions: Vec<PaneTitleAction>,
+}
+
+impl AssistantChrome {
+    /// The panel's content for a panel layout: this chrome around `body` (the place the panel
+    /// paints its content in).
+    #[must_use]
+    pub fn content<'a>(&self, body: impl Component + 'a) -> PanelContent<'a> {
+        let mut content = PanelContent::new(self.title.clone(), body);
+        if let Some(right) = &self.right_title {
+            content = content.right_title(right.clone());
+        }
+        if let Some(footer) = &self.footer {
+            content = content.footer(footer.clone());
+        }
+        for action in &self.actions {
+            content = content.action(action.clone());
+        }
+        content
+    }
 }
 
 /// What an input did, for the app.
@@ -211,6 +225,8 @@ pub enum Outcome {
     GuideKey(KeyStroke),
     /// A pointer event over the guide on the Guide tab.
     GuideMouse,
+    /// A window command for the layout that hosts the panel.
+    PanelCommand(crate::panel_controls::Command, Option<u32>),
 }
 
 /// Background work of the panel that finished.
@@ -325,18 +341,14 @@ enum Mode {
 /// What the last frame painted, for pointer input.
 #[derive(Debug, Clone, Default)]
 struct Painted {
-    /// The panel's cells and dock; `None` while the panel is not on screen.
-    panel: Option<(Rect, Dock)>,
-    area: Rect,
+    /// The content's cells; `None` while the panel's content is not on screen.
+    panel: Option<Rect>,
     feed: Option<Rect>,
     history: Option<Rect>,
-    actions: Vec<(String, Rect)>,
     /// Each chip's cells.
     chips: Vec<(ChipId, Rect)>,
     /// The `✕` of a history row: its cells and session.
     history_delete: Option<(Rect, String)>,
-    /// The title row.
-    title: Option<Rect>,
     /// The guide's place on the Guide tab.
     guide: Option<Rect>,
 }
@@ -384,21 +396,20 @@ pub struct Assistant {
     services: ReviewServices,
     repo: PathBuf,
     visibility: Shown,
-    /// The right dock's width chosen by dragging, as a share of the area's width.
+    /// The app's width for the panel at the right once resized, as a share of the area.
     right_share: Option<u16>,
-    /// The bottom dock's height chosen by dragging, as a share of the area's height.
+    /// The app's height for the panel under the screen once resized, as a share of the area.
     bottom_share: Option<u16>,
     /// Where the saved panel size stands.
     size: SizeSync,
-    /// The screen and the docked panel as a panel group, and the area and dock it was built
-    /// for.
-    dock: RefCell<PanelGroupState>,
-    /// The area, dock and minimized state the dock group was built for.
-    dock_key: Cell<Option<(Rect, Dock, bool)>>,
-    /// Whether the app docks the panel or a review lays it out in its body.
-    placement: Cell<Placement>,
-    /// A size command for the review that lays the panel out (its divider is the review's).
-    review_command: Option<(crate::panel_controls::Command, Option<u32>)>,
+    /// Which layout hosts the panel.
+    host: Cell<Host>,
+    /// Where the hosting layout placed the panel in the last frame.
+    placement: Cell<Option<Placement>>,
+    /// Whether the content was too small for more than its input in the last frame.
+    compact: Cell<bool>,
+    /// The panel was opened or focused from the keyboard: the host restores it if minimized.
+    reveal: bool,
     session: Option<String>,
     /// Title of the active conversation, once known.
     title: Option<String>,
@@ -467,7 +478,6 @@ pub struct Assistant {
     mode: Mode,
     notice: Option<(String, bool)>,
     inbox: Arc<Mutex<Vec<Done>>>,
-    pane: Cell<PaneState>,
     painted: RefCell<Painted>,
     action_keys: BTreeMap<String, String>,
     feed_wake: Option<Instant>,
@@ -486,14 +496,8 @@ pub struct Assistant {
     chip_plan: RefCell<ChipPlan>,
     /// The history row under the pointer.
     hover: Option<usize>,
-    /// Where the pointer is over the panel (its window controls show), if it is.
-    pointer: Option<PointerOver>,
     /// The `✕` painted on a history row: its row, column and session.
     history_delete: Cell<Option<(usize, u16)>>,
-    /// Double clicks on the title row (they toggle maximize).
-    title_clicks: bmux_text_edit::pointer::ClickTracker,
-    /// Whether the panel is maximized or minimized.
-    zoom: Zoom,
     /// The theme of the last frame (overlays are built with it).
     theme: Cell<ReviewTheme>,
     /// The review's guide: its card and the tabs.
@@ -527,10 +531,10 @@ impl Assistant {
             right_share: None,
             bottom_share: None,
             size: SizeSync::default(),
-            dock: RefCell::new(PanelGroupState::new(Vec::new())),
-            dock_key: Cell::new(None),
-            placement: Cell::new(Placement::Dock),
-            review_command: None,
+            host: Cell::new(Host::App),
+            placement: Cell::new(None),
+            compact: Cell::new(false),
+            reveal: false,
             session: None,
             title: None,
             tag: None,
@@ -568,7 +572,6 @@ impl Assistant {
             mode: Mode::Chat,
             notice: None,
             inbox: Arc::default(),
-            pane: Cell::new(PaneState::new(Rect::default())),
             painted: RefCell::default(),
             action_keys: BTreeMap::new(),
             feed_wake: None,
@@ -580,10 +583,7 @@ impl Assistant {
             failure: None,
             chip_plan: RefCell::default(),
             hover: None,
-            pointer: None,
             history_delete: Cell::new(None),
-            title_clicks: bmux_text_edit::pointer::ClickTracker::new(),
-            zoom: Zoom::Docked,
             theme: Cell::new(ReviewTheme::derive(
                 None,
                 crate::theme::IconStyle::default(),
@@ -768,17 +768,17 @@ impl Assistant {
             .map(|(_, overlay)| overlay.shown_labels())
     }
 
-    /// Whether the focused panel covers the whole area.
+    /// Whether the panel is maximized in the layout hosting it, as last laid out.
     #[must_use]
-    pub const fn zoomed(&self) -> bool {
-        matches!(self.zoom, Zoom::Zoomed)
+    pub fn zoomed(&self) -> bool {
+        self.placement()
+            .is_some_and(|placement| placement.maximized)
     }
 
-    /// Whether the panel is minimized (shown as its title row, or a strip on the right, while
-    /// docked; hidden while the screen has no room to dock it).
+    /// Whether the panel is minimized in the layout hosting it, as last laid out.
     #[must_use]
-    pub const fn minimized(&self) -> bool {
-        matches!(self.zoom, Zoom::Minimized)
+    pub fn minimized(&self) -> bool {
+        self.shape().minimized()
     }
 
     /// The model and effort label a question or card shows: `model · effort`, for `session`
@@ -839,33 +839,27 @@ impl Assistant {
             .filter(|permission| !self.agents.is_answering(&permission.permission_id))
     }
 
-    /// Whether the panel was painted over `point` in the last frame.
+    /// Whether the panel's content was painted over `point` in the last frame.
     #[must_use]
     pub fn contains(&self, point: Point) -> bool {
-        self.on_screen()
-            .is_some_and(|(rect, _)| rect.contains(point))
+        self.painted
+            .borrow()
+            .panel
+            .is_some_and(|rect| rect.contains(point))
     }
 
-    /// Where the last frame painted the panel, while it is still placed there: not once it was
-    /// closed, hidden or moved to another dock since.
-    fn on_screen(&self) -> Option<(Rect, Dock)> {
-        let painted = self.painted.borrow();
-        let (rect, dock) = painted.panel?;
-        let placed = self.split(painted.area).panel.map(|(_, placed)| placed);
-        (placed == Some(dock)).then_some((rect, dock))
+    /// Whether the last frame painted the panel's content.
+    #[must_use]
+    pub fn painted(&self) -> bool {
+        self.painted.borrow().panel.is_some()
     }
 
-    /// The frame did not paint the panel: forget its cells, hover and divider drag, so nothing
+    /// The frame did not paint the panel's content: forget its cells and hover, so nothing
     /// under them reaches the panel.
     pub fn not_painted(&mut self) {
         *self.painted.borrow_mut() = Painted::default();
         self.hover = None;
         self.history_delete.set(None);
-        self.title_clicks.reset();
-        self.dock_key.set(None);
-        *self.dock.borrow_mut() = PanelGroupState::new(Vec::new());
-        // A drag cut short keeps the size it reached.
-        self.end_drag();
     }
 
     /// The badge the Ask AI button shows: only while the panel is not on screen.
@@ -901,188 +895,77 @@ impl Assistant {
     // Placement
     // ----------------------------------------------------------------------------------------
 
-    /// Split `area` between the screen and the panel.
+    /// Lay the panel out in the layout `host` from this frame on.
+    pub fn set_host(&self, host: Host) {
+        self.host.set(host);
+    }
+
+    /// Whether a review's body hosts the panel.
     #[must_use]
-    pub fn split(&self, area: Rect) -> Split {
-        if !self.is_open() || area.width == 0 || area.height == 0 {
-            return Split {
-                screen: Some(area),
-                panel: None,
-            };
-        }
-        if let Placement::Review(slot) = self.placement.get() {
-            // The review lays the panel out; without a place for it, the focused panel takes
-            // the whole area.
-            return match slot {
-                Some(slot) => Split {
-                    screen: Some(area),
-                    panel: Some(slot),
-                },
-                None if self.is_focused() && !self.minimized() => Split {
-                    screen: None,
-                    panel: Some((area, Dock::Zoomed)),
-                },
-                None => Split {
-                    screen: Some(area),
-                    panel: None,
-                },
-            };
-        }
-        if self.zoomed() && self.is_focused() {
-            return Split {
-                screen: None,
-                panel: Some((area, Dock::Zoomed)),
-            };
-        }
-        let dock = if area.width >= RIGHT_DOCK_WIDTH {
-            Some(Dock::Right)
-        } else if area.height >= BOTTOM_DOCK_HEIGHT {
-            Some(Dock::Bottom)
-        } else {
-            None
-        };
-        if let Some(dock) = dock {
-            let (screen, panel) = self.docked(area, dock);
-            return Split {
-                screen: Some(screen),
-                panel: Some((panel, dock)),
-            };
-        }
-        if self.is_focused() && !self.minimized() {
-            Split {
-                screen: None,
-                panel: Some((area, Dock::Zoomed)),
-            }
-        } else {
-            Split {
-                screen: Some(area),
-                panel: None,
-            }
-        }
+    pub fn in_review(&self) -> bool {
+        self.host.get() == Host::Review
     }
 
-    /// The screen's and the panel's cells docked in `area`, laid out by the dock group.
-    fn docked(&self, area: Rect, dock: Dock) -> (Rect, Rect) {
-        self.sync_dock(area, dock);
-        let layout = dock_group(dock_axis(dock), PanelGroupStyles::default())
-            .layout(area, &self.dock.borrow());
-        match layout.panels.as_slice() {
-            [screen, panel] => (*screen, *panel),
-            _ => (area, Rect::new(area.right(), area.y, 0, area.height)),
-        }
+    /// Where the hosting layout placed the panel in this frame (`None`: not shown).
+    pub fn set_placement(&self, placement: Option<Placement>) {
+        self.placement.set(placement);
     }
 
-    /// Build the dock group for `area` and `dock` when either changed: the panel takes its
-    /// dragged share of the area, else its configured size, within its limits; the screen
-    /// takes the rest.
-    ///
-    /// * Right: at least [`MIN_WIDTH`] columns, and at most what leaves the screen
-    ///   [`SCREEN_MIN_WIDTH`].
-    /// * Bottom: at least [`MIN_HEIGHT`] rows, and at most what leaves the screen
-    ///   [`SCREEN_MIN_HEIGHT`].
-    ///
-    /// The dock thresholds leave room for both minimums; should an area not, the panel's
-    /// minimum wins over the screen's, and neither exceeds the area.
-    fn sync_dock(&self, area: Rect, dock: Dock) {
-        let key = (area, dock, self.minimized());
-        if self.dock_key.get() == Some(key) {
-            return;
-        }
+    /// Where the hosting layout placed the panel in the last frame, while it shows.
+    #[must_use]
+    pub fn placement(&self) -> Option<Placement> {
+        self.placement.get().filter(|_| self.is_open())
+    }
+
+    /// The app's size for the panel: its width at the right and its height under the screen
+    /// once resized (shares of the area), its configured sizes, and whether a review keeps
+    /// its own size instead.
+    #[must_use]
+    pub fn sizing(&self) -> crate::panels::AssistantMember {
         let config = self.services.assistant_config();
-        let (length, share, default, screen_min, min) = match dock {
-            Dock::Right => (
-                area.width,
-                self.right_share,
-                config.width,
-                SCREEN_MIN_WIDTH,
-                MIN_WIDTH,
-            ),
-            Dock::Bottom | Dock::Zoomed => (
-                area.height,
-                self.bottom_share,
-                config.height,
-                SCREEN_MIN_HEIGHT,
-                MIN_HEIGHT,
-            ),
-        };
-        let max = length.saturating_sub(screen_min).max(min.min(length));
-        let panel = share
-            .map_or_else(
-                || DockLength::cells_of(default, length),
-                |share| cells_of(share, length),
-            )
-            .clamp(min.min(max), max)
-            .min(length);
-        // Minimized, the panel collapses to its title row (bottom) or a strip (right), and the
-        // screen takes the rest.
-        let collapsed = self.minimized().then(|| match dock {
-            Dock::Right => crate::panel_controls::strip_width(&self.theme.get()).min(length),
-            Dock::Bottom | Dock::Zoomed => 1.min(length),
-        });
-        let screen = length - collapsed.unwrap_or(panel);
-        let mut state = PanelGroupState::new([
-            PanelSize::flex(screen.max(1)),
-            PanelSize::flex(panel.max(1)),
-        ]);
-        state.set_constraints([
-            PanelGroupConstraints::new(screen_min.min(length), None),
-            PanelGroupConstraints::new(min.min(length), Some(max)),
-        ]);
-        if let Some(cells) = collapsed {
-            state.collapse(1, cells);
+        crate::panels::AssistantMember {
+            right_share: self.right_share,
+            bottom_share: self.bottom_share,
+            width: config.width,
+            height: config.height,
+            per_review: config.size_per_review,
         }
-        *self.dock.borrow_mut() = state;
-        self.dock_key.set(Some(key));
     }
 
-    /// Hand a pointer event to the dock group (a divider press, drag or hover), keeping a
-    /// resized panel's size as a share of `area`. Returns what the group did.
-    fn dock_event(&mut self, event: &Event, area: Rect, dock: Dock) -> PanelGroupOutcome {
-        if dock == Dock::Zoomed || self.in_review() {
-            return PanelGroupOutcome::Ignored;
-        }
-        self.sync_dock(area, dock);
-        let group = dock_group(dock_axis(dock), PanelGroupStyles::default());
-        let outcome = group.handle_event(area, &mut self.dock.borrow_mut(), event);
-        match outcome {
-            PanelGroupOutcome::Resized { .. } => {
-                let layout = group.layout(area, &self.dock.borrow());
-                if let Some(panel) = layout.panels.get(1) {
-                    match dock {
-                        Dock::Right => self.right_share = Some(share_of(panel.width, area.width)),
-                        Dock::Bottom => {
-                            self.bottom_share = Some(share_of(panel.height, area.height));
-                        }
-                        Dock::Zoomed => {}
-                    }
-                    self.size.chosen = true;
-                    self.size.pending = SizeSave::Dragging;
-                }
+    /// Keep `size`, which the panel took in its hosting layout, as the app's size (saved once
+    /// the drag under way, if any, ends).
+    pub fn keep_size(&mut self, size: crate::panels::AssistantSize, dragging: bool) {
+        match size {
+            crate::panels::AssistantSize::Right(share) => self.right_share = Some(share),
+            crate::panels::AssistantSize::Bottom(share) => self.bottom_share = Some(share),
+            crate::panels::AssistantSize::Reset => {
+                self.reset_size();
+                return;
             }
-            PanelGroupOutcome::DividerDragEnded { .. } => self.end_drag(),
-            _ => {}
         }
-        if outcome != PanelGroupOutcome::Ignored {
-            self.touch();
-        }
-        outcome
+        self.size.chosen = true;
+        self.size.pending = if dragging {
+            SizeSave::Dragging
+        } else {
+            SizeSave::Due
+        };
+        self.touch();
     }
 
-    /// A divider drag ended: the size it reached is saved on the next poll, once.
-    fn end_drag(&mut self) {
+    /// A drag of the hosting layout ended: the size it reached is saved on the next poll, once.
+    pub fn end_drag(&mut self) {
         if self.size.pending == SizeSave::Dragging {
             self.size.pending = SizeSave::Due;
         }
     }
 
-    /// Forget the dragged sizes: the panel takes its configured size again, and the saved
+    /// Forget the resized sizes: the panel takes its configured size again, and the saved
     /// size is cleared.
     pub fn reset_size(&mut self) {
         self.right_share = None;
         self.bottom_share = None;
         self.size.chosen = true;
         self.size.pending = SizeSave::Due;
-        self.dock_key.set(None);
         self.notice = Some(("panel size reset to the default".to_owned(), false));
         self.touch();
     }
@@ -1136,7 +1019,6 @@ impl Assistant {
         let valid = |share: Option<u16>| share.filter(|share| *share <= PANEL_SHARE_SCALE);
         self.right_share = valid(size.right_share);
         self.bottom_share = valid(size.bottom_share);
-        self.dock_key.set(None);
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1145,24 +1027,36 @@ impl Assistant {
 
     /// `ctrl+k`, the Ask AI button and the palette entry: open and focus the panel, focus it
     /// when it is open, and close it when it is focused.
-    pub fn toggle(&mut self) {
+    pub const fn toggle(&mut self) {
         self.visibility = match self.visibility {
             Shown::Closed | Shown::Open => Shown::Focused,
             Shown::Focused => Shown::Closed,
         };
         // Opened or focused this way, a minimized panel is restored.
-        self.set_minimized(false);
+        self.reveal = true;
         // A listing that failed (Bcode starting, a provider signed out) is tried again.
         self.models.relist = true;
         self.touch();
     }
 
     /// Open the panel and give it keyboard focus.
-    pub fn focus(&mut self) {
+    pub const fn focus(&mut self) {
         self.visibility = Shown::Focused;
-        self.set_minimized(false);
+        self.reveal = true;
         self.models.relist = true;
         self.touch();
+    }
+
+    /// Close the panel.
+    pub const fn close(&mut self) {
+        self.visibility = Shown::Closed;
+        self.touch();
+    }
+
+    /// Whether the panel was opened or focused from the keyboard since the last call (the
+    /// host restores it if it is minimized).
+    pub const fn take_reveal(&mut self) -> bool {
+        std::mem::replace(&mut self.reveal, false)
     }
 
     /// Show `text` on the notice line (as an error when `error`).
@@ -2686,46 +2580,16 @@ impl Assistant {
         let Event::Mouse(mouse) = event else {
             return None;
         };
-        let Some((panel, dock)) = self.on_screen() else {
+        // Closed since the last frame: nothing of what it painted takes input.
+        let Some(panel) = self.painted.borrow().panel.filter(|_| self.is_open()) else {
             self.not_painted();
             return None;
         };
         let painted = self.painted.borrow().clone();
-        // A divider drag follows the pointer wherever it goes, until the button is released.
-        let dragging = self.dock.borrow().active_divider().is_some();
-        if dragging
-            && matches!(
-                mouse.kind,
-                MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
-            )
-        {
-            self.dock_event(event, painted.area, dock);
-            return Some(Outcome::Redraw);
-        }
-        if mouse.kind == MouseEventKind::Move
-            && self.dock_event(event, painted.area, dock) != PanelGroupOutcome::Ignored
-        {
-            ui.request_redraw();
-        }
-        // The window controls show while the pointer is over the panel, the one under it
-        // hovered, as hit tested on the painted title row.
-        let pointer = panel.contains(mouse.position).then(|| PointerOver {
-            control: painted
-                .actions
-                .iter()
-                .find(|(_, area)| area.contains(mouse.position))
-                .and_then(|(id, _)| crate::panel_controls::Control::from_id(id)),
-        });
-        let pointer_moved = pointer != self.pointer;
-        if pointer_moved {
-            self.pointer = pointer;
-            self.touch();
-        }
         if !panel.contains(mouse.position) {
             // The pointer left: the history row's `✕` goes back to the selected row. The move
-            // stays the review's, so the panel asks for its own redraw.
-            if (mouse.kind == MouseEventKind::Move && self.hover.take().is_some()) || pointer_moved
-            {
+            // stays the host's, so the panel asks for its own redraw.
+            if mouse.kind == MouseEventKind::Move && self.hover.take().is_some() {
                 self.touch();
                 ui.request_redraw();
             }
@@ -2749,7 +2613,7 @@ impl Assistant {
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                Some(self.mouse_down(event, mouse.position, dock, &painted, place, ui))
+                Some(self.mouse_down(mouse.position, &painted, place, ui))
             }
             MouseEventKind::Move => {
                 let hover = painted
@@ -2761,11 +2625,7 @@ impl Assistant {
                         (index < picker.matching().len()).then_some(index)
                     });
                 if hover == self.hover {
-                    return Some(if pointer_moved {
-                        Outcome::Redraw
-                    } else {
-                        Outcome::Ignored
-                    });
+                    return Some(Outcome::Ignored);
                 }
                 self.hover = hover;
                 self.touch();
@@ -2788,9 +2648,7 @@ impl Assistant {
     /// A left press inside the panel at `position`.
     fn mouse_down(
         &mut self,
-        event: &Event,
         position: Point,
-        dock: Dock,
         painted: &Painted,
         place: &Place,
         ui: &UiContext,
@@ -2800,19 +2658,6 @@ impl Assistant {
         self.touch();
         if let Some(outcome) = self.press_button(position, painted, place, ui) {
             return outcome;
-        }
-        // The divider is the panel's inner edge; on the bottom dock that is the title row,
-        // which still zooms on a double press.
-        let dragging = matches!(
-            self.dock_event(event, painted.area, dock),
-            PanelGroupOutcome::DividerDragStarted { .. }
-        );
-        if self.press_title(position, painted) {
-            self.dock_key.set(None);
-            return Outcome::Redraw;
-        }
-        if dragging {
-            return Outcome::Redraw;
         }
         if let Some(area) = painted.history.filter(|area| area.contains(position)) {
             let Some(picker) = self.picker.as_mut() else {
@@ -2902,246 +2747,36 @@ impl Assistant {
         {
             return Some(self.chip_clicked(*chip, place, ui));
         }
-        if let Some((id, _)) = painted
-            .actions
-            .iter()
-            .find(|(_, area)| area.contains(position))
-        {
-            if let Some(control) = crate::panel_controls::Control::from_id(id) {
-                self.title_clicks.reset();
-                return Some(self.panel_command(crate::panel_controls::Command::of(control), None));
-            }
-            return Some(match id.as_str() {
-                "new" => {
-                    self.new_conversation();
-                    Outcome::Redraw
-                }
-                "history" => {
-                    if self.picker.is_some() {
-                        self.picker = None;
-                    } else {
-                        self.open_history(ui);
-                    }
-                    Outcome::Redraw
-                }
-                "open" => self.open_in_bcode(),
-                "chat" => {
-                    self.show_chat_tab();
-                    Outcome::Redraw
-                }
-                "guide" => {
-                    self.show_guide_tab();
-                    Outcome::Redraw
-                }
-                _ => Outcome::Redraw,
-            });
-        }
         None
     }
 
-    /// A press on the title row: the second of two quick presses zooms (or docks) the panel.
-    /// Returns whether it did.
-    fn press_title(&mut self, position: Point, painted: &Painted) -> bool {
-        if !painted.title.is_some_and(|title| title.contains(position)) {
-            return false;
-        }
-        // Two presses anywhere on the title row within a double click's time.
-        let policy = bmux_text_edit::pointer::ClickPolicy {
-            window: crate::panel_controls::DOUBLE_CLICK,
-            distance: u16::MAX,
-            ..bmux_text_edit::pointer::ClickPolicy::with_max_count(2)
-        };
-        let double =
-            self.title_clicks
-                .register(position.x, position.y, std::time::Instant::now(), &policy)
-                >= 2;
-        if double {
-            self.title_clicks.reset();
-            self.panel_command(crate::panel_controls::Command::Maximize, None);
-        }
-        double
-    }
-
-    /// Minimize or restore the panel. The state lasts for the run: the panel always opens
-    /// focused, and focusing it from the keyboard restores it.
-    fn set_minimized(&mut self, minimized: bool) {
-        if self.minimized() != minimized {
-            self.zoom = if minimized {
-                Zoom::Minimized
-            } else {
-                Zoom::Docked
-            };
-            self.dock_key.set(None);
-            self.touch();
-        }
-    }
-
-    /// How the panel is shown, for its controls.
+    /// How the panel is shown in its hosting layout, as last laid out.
     #[must_use]
     pub fn shape(&self) -> crate::panel_controls::Shape {
-        self.on_screen().map_or_else(
-            || {
-                if self.zoomed() {
-                    crate::panel_controls::Shape::Maximized
-                } else {
-                    crate::panel_controls::Shape::Normal
-                }
-            },
-            |(_, dock)| self.shape_in(dock),
-        )
+        self.placement()
+            .map_or(crate::panel_controls::Shape::Normal, |placement| {
+                placement.shape
+            })
     }
 
-    /// How the panel is shown docked as `dock`.
-    const fn shape_in(&self, dock: Dock) -> crate::panel_controls::Shape {
-        use crate::panel_controls::Shape;
-        match dock {
-            Dock::Zoomed => Shape::Maximized,
-            // In a review, maximized is the only panel the review's body lays out.
-            Dock::Right | Dock::Bottom
-                if self.in_review() && self.zoomed() && self.is_focused() =>
-            {
-                Shape::Maximized
-            }
-            Dock::Right if self.minimized() => Shape::Strip,
-            Dock::Bottom if self.minimized() => Shape::Row,
-            Dock::Right | Dock::Bottom => Shape::Normal,
-        }
-    }
-
-    /// Run a panel command on the panel (a control, a key or a screen's palette).
+    /// Run a panel command on the panel (a control, a key or a screen's palette): closing is
+    /// the panel's; the others are the hosting layout's.
     pub fn panel_command(
         &mut self,
         command: crate::panel_controls::Command,
         count: Option<u32>,
     ) -> Outcome {
-        use crate::panel_controls::Command;
         self.touch();
-        match command {
-            Command::Maximize => {
-                self.zoom = match self.zoom {
-                    Zoom::Docked | Zoom::Minimized => Zoom::Zoomed,
-                    Zoom::Zoomed => Zoom::Docked,
-                };
-                if self.zoomed() {
-                    self.visibility = Shown::Focused;
-                }
-                self.dock_key.set(None);
-            }
-            Command::Minimize => {
-                let minimize = !self.minimized();
-                self.set_minimized(minimize);
-                // Without room to dock, a minimized panel is hidden: the screen has the keys.
-                if minimize && self.split(self.painted.borrow().area).panel.is_none() {
-                    self.unfocus();
-                }
-            }
-            Command::Close => {
-                self.visibility = Shown::Closed;
-                self.zoom = Zoom::Docked;
-                self.dock_key.set(None);
-            }
-            // In a review, the review sizes the panel with its other panels.
-            Command::Grow | Command::Shrink | Command::ResetSize if self.in_review() => {
-                self.review_command = Some((command, count));
-            }
-            Command::Grow | Command::Shrink => {
-                self.resize_by(command.delta(count, crate::panel_controls::RESIZE_STEP));
-            }
-            Command::ResetSize => self.reset_size(),
+        // A command from the keyboard after opening it wins over restoring it.
+        self.reveal = false;
+        if command == crate::panel_controls::Command::Close {
+            self.visibility = Shown::Closed;
+            return Outcome::Redraw;
         }
-        Outcome::Redraw
-    }
-
-    /// From this frame on a review lays the panel out, at `slot` (its rectangle and whether
-    /// beside the document, else under it), or nowhere while the review has no place for it.
-    pub fn place_in_review(&self, slot: Option<(Rect, bool)>) {
-        let slot = slot.map(|(rect, right)| (rect, if right { Dock::Right } else { Dock::Bottom }));
-        if !self.in_review() {
-            // The app's dock group is not used meanwhile.
-            self.dock_key.set(None);
-            *self.dock.borrow_mut() = PanelGroupState::new(Vec::new());
+        if command == crate::panel_controls::Command::Maximize && !self.zoomed() {
+            self.visibility = Shown::Focused;
         }
-        self.placement.set(Placement::Review(slot));
-    }
-
-    /// From this frame on the app docks the panel beside or under the screen.
-    pub fn place_in_dock(&self) {
-        if self.in_review() {
-            self.dock_key.set(None);
-        }
-        self.placement.set(Placement::Dock);
-    }
-
-    /// Whether a review lays the panel out.
-    #[must_use]
-    pub const fn in_review(&self) -> bool {
-        matches!(self.placement.get(), Placement::Review(_))
-    }
-
-    /// The panel as a review's body lays it out: its window state and size.
-    #[must_use]
-    pub fn review_member(&self) -> crate::panels::AssistantMember {
-        let config = self.services.assistant_config();
-        crate::panels::AssistantMember {
-            minimized: self.minimized(),
-            // Maximized only while it has the keyboard, as when docked.
-            maximized: self.zoomed() && self.is_focused(),
-            right_share: self.right_share,
-            bottom_share: self.bottom_share,
-            width: config.width,
-            height: config.height,
-            per_review: config.size_per_review,
-        }
-    }
-
-    /// The size command for the review that lays the panel out, since the last call.
-    pub const fn take_review_command(
-        &mut self,
-    ) -> Option<(crate::panel_controls::Command, Option<u32>)> {
-        self.review_command.take()
-    }
-
-    /// Keep `size`, which the panel took in a review's body, as the app's size (saved).
-    pub fn keep_review_size(&mut self, size: crate::panels::AssistantSize) {
-        match size {
-            crate::panels::AssistantSize::Right(share) => self.right_share = Some(share),
-            crate::panels::AssistantSize::Bottom(share) => self.bottom_share = Some(share),
-            crate::panels::AssistantSize::Reset => {
-                self.reset_size();
-                return;
-            }
-        }
-        self.size.chosen = true;
-        self.size.pending = SizeSave::Due;
-        self.touch();
-    }
-
-    /// Grow (positive) or shrink the docked panel by `delta` cells, within the limits of
-    /// dragging its edge. Minimized and maximized, it keeps its size.
-    fn resize_by(&mut self, delta: i32) {
-        let Some((_, dock)) = self.on_screen() else {
-            return;
-        };
-        if dock == Dock::Zoomed || self.minimized() {
-            return;
-        }
-        let area = self.painted.borrow().area;
-        self.sync_dock(area, dock);
-        let group = dock_group(dock_axis(dock), PanelGroupStyles::default());
-        // The panel is after the screen: it grows as the divider moves toward the screen.
-        let outcome = group.resize_divider(area, &mut self.dock.borrow_mut(), 0, -delta);
-        if matches!(outcome, PanelGroupOutcome::Resized { .. }) {
-            let layout = group.layout(area, &self.dock.borrow());
-            if let Some(panel) = layout.panels.get(1) {
-                match dock {
-                    Dock::Right => self.right_share = Some(share_of(panel.width, area.width)),
-                    Dock::Bottom => self.bottom_share = Some(share_of(panel.height, area.height)),
-                    Dock::Zoomed => {}
-                }
-                self.size.chosen = true;
-                self.size.pending = SizeSave::Due;
-            }
-        }
+        Outcome::PanelCommand(command, count)
     }
 
     fn feed_action(&mut self, action: AgentAction, ui: &UiContext) -> Outcome {
@@ -3908,8 +3543,7 @@ impl Assistant {
             "assistant_close" => self.visibility = Shown::Closed,
             // Back out of a maximized panel first.
             "assistant_back" if self.zoomed() => {
-                self.zoom = Zoom::Docked;
-                self.dock_key.set(None);
+                return Outcome::PanelCommand(crate::panel_controls::Command::Maximize, None);
             }
             "assistant_back" => self.visibility = Shown::Open,
             // In a review the panel is the last of the review's panels: `tab` goes back to them.
@@ -3935,7 +3569,7 @@ impl Assistant {
             "assistant_tools" => self.open_tools(),
             "assistant_permission_bypass" => self.toggle_bypass(ui),
             "assistant_reset_size" => {
-                self.panel_command(crate::panel_controls::Command::ResetSize, None);
+                return self.panel_command(crate::panel_controls::Command::ResetSize, None);
             }
             "assistant_guide_tab" => {
                 if !self.guide.available {
@@ -4171,11 +3805,120 @@ impl Assistant {
         parts.join(" · ")
     }
 
-    /// Paint the panel into its rectangle, docked as given, within the app's `area`.
+    /// The title row and footer the panel's chrome shows, drawn by the layout that hosts it
+    /// around its content: the conversation's title, its status at the right, the panel's own
+    /// buttons and, while focused, its key hints.
+    #[must_use]
+    pub fn chrome(&self, theme: &ReviewTheme) -> AssistantChrome {
+        let focused = self.is_focused();
+        let compact = self.compact.get();
+        let mut chrome = AssistantChrome {
+            title: theme.pane_title(&self.title_text(theme), focused),
+            right_title: None,
+            footer: None,
+            actions: Vec::new(),
+        };
+        if compact {
+            return chrome;
+        }
+        let status = self.status_text();
+        if !status.is_empty() {
+            chrome.right_title = Some(theme.pane_status(&status));
+        }
+        let status_width = chrome.right_title.as_ref().map_or(0, |status| {
+            u16::try_from(status.width()).unwrap_or(u16::MAX)
+        });
+        if focused {
+            let hints = self
+                .hints()
+                .into_iter()
+                .map(|(key, label)| format!("{key} {label}"))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            chrome.footer = Some(Line::from_spans(vec![Span::styled(
+                format!(" {hints} "),
+                theme.muted,
+            )]));
+        }
+        let shown = self.guide_tab_shown();
+        for id in self.title_actions() {
+            let (label, style) = match id {
+                "chat" => {
+                    let dot = if shown && self.chat_needs_look() {
+                        " •"
+                    } else {
+                        ""
+                    };
+                    let style = if shown { theme.muted } else { theme.pill };
+                    (format!("Chat{dot}"), style)
+                }
+                "guide" => {
+                    let style = if shown { theme.pill } else { theme.muted };
+                    ("Guide".to_owned(), style)
+                }
+                "new" => ("+ new".to_owned(), theme.accent),
+                "history" => ("⟲".to_owned(), theme.accent),
+                _ => (theme.icons.external.to_owned(), theme.accent),
+            };
+            chrome.actions.push(PaneTitleAction::new(
+                id,
+                Line::from_spans(vec![Span::styled(format!(" {label} "), style)]),
+            ));
+        }
+        // The title is cut where it would leave the status no room on the title row: the
+        // corners, the buttons with their joints, the window controls and the status with a
+        // cell on each side.
+        if let Some(placement) = self.placement().filter(|_| status_width > 0) {
+            let actions: u16 = chrome
+                .actions
+                .iter()
+                .map(|action| u16::try_from(action.label.width()).unwrap_or(u16::MAX) + 1)
+                .sum();
+            let room = placement
+                .rect
+                .width
+                .saturating_sub(4 + actions + WINDOW_CONTROL_CELLS + status_width + 2);
+            if usize::from(room) < chrome.title.width() && room >= MIN_TITLE_CELLS {
+                chrome.title = chrome.title.clone().truncate(usize::from(room));
+            }
+        }
+        chrome
+    }
+
+    /// Run one of the title row's own buttons (`id`), clicked on the hosting layout's chrome.
+    pub fn title_action(&mut self, id: &str, ui: &UiContext) -> Outcome {
+        self.touch();
+        self.visibility = Shown::Focused;
+        match id {
+            "new" => {
+                self.new_conversation();
+                Outcome::Redraw
+            }
+            "history" => {
+                if self.picker.is_some() {
+                    self.picker = None;
+                } else {
+                    self.open_history(ui);
+                }
+                Outcome::Redraw
+            }
+            "open" => self.open_in_bcode(),
+            "chat" => {
+                self.show_chat_tab();
+                Outcome::Redraw
+            }
+            "guide" => {
+                self.show_guide_tab();
+                Outcome::Redraw
+            }
+            _ => Outcome::Ignored,
+        }
+    }
+
+    /// Paint the panel's content into `rect` (inside the chrome its hosting layout draws).
     pub fn paint(
         &self,
-        area: Rect,
-        (rect, dock): (Rect, Dock),
+        rect: Rect,
         place: &Place,
         now_ms: u64,
         theme: &ReviewTheme,
@@ -4183,67 +3926,25 @@ impl Assistant {
     ) {
         self.theme.set(*theme);
         let mut painted = Painted {
-            panel: Some((rect, dock)),
-            area,
+            panel: Some(rect),
             ..Painted::default()
         };
+        // The chrome's border and title row are around the content.
+        let compact = rect.width + 2 < COMPACT_WIDTH || rect.height + 2 < COMPACT_HEIGHT;
+        self.compact.set(compact);
         cx.fill(
             LocalRect::new(rect.x.into(), rect.y.into(), rect.width, rect.height),
             " ",
             theme.canvas,
         );
-        if rect.width == 0 || rect.height == 0 {
+        if rect.width + 2 < TITLE_ONLY_WIDTH || rect.height == 0 {
             *self.painted.borrow_mut() = painted;
             return;
         }
         let focused = self.is_focused();
-        let title = self.title_text(theme);
-        let shape = self.shape_in(dock);
-        if shape.minimized() {
-            self.paint_minimized(rect, shape, &title, focused, theme, &mut painted, cx);
-            *self.painted.borrow_mut() = painted;
-            self.paint_divider(area, dock, theme, cx);
-            return;
-        }
-        if rect.width < TITLE_ONLY_WIDTH || rect.height < 3 {
-            let style = if focused {
-                theme.pane_title_focused
-            } else {
-                theme.pane_title
-            };
-            let line = Line::from_spans(vec![Span::styled(title, style)])
-                .truncate(usize::from(rect.width));
-            cx.write_line(
-                LocalRect::new(rect.x.into(), rect.y.into(), rect.width, 1),
-                &line,
-            );
-            *self.painted.borrow_mut() = painted;
-            return;
-        }
-        let compact = rect.width < COMPACT_WIDTH || rect.height < COMPACT_HEIGHT;
-        let pane_rect = Rect::new(0, 0, rect.width, rect.height);
-        let chrome = self.chrome_with_usage(theme, &title, (focused, compact), pane_rect, dock);
-        painted.title = Some(Rect::new(rect.x, rect.y, rect.width, 1));
-        let ids = self.action_ids(compact, dock);
-        for (index, action_area) in chrome.title_layout(pane_rect).actions {
-            let id = ids.get(index).copied().unwrap_or("");
-            painted.actions.push((
-                id.to_owned(),
-                Rect::new(
-                    rect.x + action_area.x,
-                    rect.y + action_area.y,
-                    action_area.width,
-                    action_area.height,
-                ),
-            ));
-        }
-        let mut state = self.pane.get();
-        state.interaction.focused = focused;
-        self.pane.set(state);
         let content = self.content(place, now_ms, theme, compact, focused);
-        let component = PaneComponent::new(PANEL_ID, chrome, &self.pane, content);
         // Lay out once to learn the conversation's width, prepare its rows, then paint.
-        let layout = component.layout(Constraints::tight(rect.size()), &mut LayoutCx::new());
+        let layout = content.layout(Constraints::tight(rect.size()), &mut LayoutCx::new());
         if let Some(node) = layout.find(&LayoutId::new(FEED_ID)) {
             self.prepare_rows(
                 u16::try_from(node.size.width).unwrap_or(u16::MAX),
@@ -4251,7 +3952,7 @@ impl Assistant {
                 theme,
             );
         }
-        cx.paint_component(&component, rect);
+        cx.paint_component(&content, rect);
         let absolute = |id: &'static str| {
             layout.find_rect(&LayoutId::new(id)).map(|found| {
                 Rect::new(
@@ -4272,121 +3973,6 @@ impl Assistant {
             .history
             .and_then(|area| self.history_delete_region(area));
         *self.painted.borrow_mut() = painted;
-        self.paint_divider(area, dock, theme, cx);
-    }
-
-    /// Paint the minimized panel into `rect`: its title row with the panel controls, or a strip
-    /// with its restore control and its name down the strip.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_minimized(
-        &self,
-        rect: Rect,
-        shape: crate::panel_controls::Shape,
-        title: &str,
-        focused: bool,
-        theme: &ReviewTheme,
-        painted: &mut Painted,
-        cx: &mut PaintCx<'_, '_>,
-    ) {
-        let controls = crate::panel_controls::controls(
-            crate::panel_controls::PanelKind::Assistant,
-            shape,
-            theme,
-        )
-        .hovered(self.pointer.and_then(|pointer| pointer.control));
-        let chrome = controls.apply(
-            Pane::new()
-                .title(theme.pane_title(title, focused))
-                .styles(PaneStyles {
-                    background: None,
-                    border: theme.border,
-                    focused_border: theme.border_focused,
-                    title: theme.pane_title,
-                    focused_title: theme.pane_title_focused,
-                })
-                .chrome(theme.component.chrome),
-        );
-        let pane_rect = Rect::new(0, 0, rect.width, rect.height);
-        painted.title = Some(Rect::new(rect.x, rect.y, rect.width, 1));
-        let ids = controls.painted();
-        for (index, action_area) in chrome.title_layout(pane_rect).actions {
-            if let Some(control) = ids.get(index) {
-                painted.actions.push((
-                    control.id().to_owned(),
-                    Rect::new(
-                        rect.x + action_area.x,
-                        rect.y + action_area.y,
-                        action_area.width,
-                        action_area.height,
-                    ),
-                ));
-            }
-        }
-        let mut state = self.pane.get();
-        state.interaction.focused = focused;
-        self.pane.set(state);
-        let content = crate::panel_controls::minimized(
-            crate::panel_controls::PanelKind::Assistant,
-            shape,
-            theme,
-        )
-        .unwrap_or_default();
-        cx.paint_component(
-            &PaneComponent::new(PANEL_ID, chrome, &self.pane, content),
-            rect,
-        );
-    }
-
-    /// The ids of the title row's actions, in order: its own (none while compact), then the
-    /// panel controls.
-    fn action_ids(&self, compact: bool, dock: Dock) -> Vec<&'static str> {
-        let mut ids = if compact {
-            Vec::new()
-        } else {
-            self.title_actions()
-        };
-        ids.extend(
-            self.controls(dock, &self.theme.get())
-                .painted()
-                .into_iter()
-                .map(crate::panel_controls::Control::id),
-        );
-        ids
-    }
-
-    /// The panel controls docked as `dock`: shown while the panel is focused or under the
-    /// pointer, the control under the pointer hovered.
-    const fn controls(
-        &self,
-        dock: Dock,
-        theme: &ReviewTheme,
-    ) -> bmux_tui_components::panel_chrome::WindowControls {
-        crate::panel_controls::controls(
-            crate::panel_controls::PanelKind::Assistant,
-            self.shape_in(dock),
-            theme,
-        )
-        .shown(self.is_focused() || self.pointer.is_some())
-        .hovered(match self.pointer {
-            Some(pointer) => pointer.control,
-            None => None,
-        })
-    }
-
-    /// Paint the dock group over the screen and the painted panel: it highlights the divider
-    /// while hovered or dragged and registers its handle, at the cells the split laid out.
-    fn paint_divider(&self, area: Rect, dock: Dock, theme: &ReviewTheme, cx: &mut PaintCx<'_, '_>) {
-        if dock == Dock::Zoomed || self.dock_key.get() != Some((area, dock, self.minimized())) {
-            return;
-        }
-        let group = PanelGroupComponent::new(
-            DOCK_ID,
-            dock_group(dock_axis(dock), theme.panels),
-            &self.dock,
-        )
-        .child(Placed)
-        .child(Placed);
-        cx.paint_component(&group, area);
     }
 
     /// Each painted chip's cells, from the plan the chips row was laid out with at `chips`.
@@ -4419,36 +4005,6 @@ impl Assistant {
         })
     }
 
-    /// The chrome, with the title cut when it would leave the usage no room on the title row.
-    fn chrome_with_usage(
-        &self,
-        theme: &ReviewTheme,
-        title: &str,
-        (focused, compact): (bool, bool),
-        pane_rect: Rect,
-        dock: Dock,
-    ) -> Pane<'static> {
-        let chrome = self.chrome(theme, title, (focused, compact), dock);
-        let status = self.status_text();
-        let layout = chrome.title_layout(pane_rect);
-        if compact || status.is_empty() || layout.right_title.is_some() {
-            return chrome;
-        }
-        let actions_start = layout
-            .actions
-            .first()
-            .map_or_else(|| pane_rect.width.saturating_sub(1), |(_, area)| area.x);
-        let status_width = u16::try_from(theme.pane_status(&status).width()).unwrap_or(u16::MAX);
-        // The corner, the title's own padding, and a cell on each side of the status.
-        let room = actions_start.saturating_sub(status_width.saturating_add(5));
-        if room < MIN_TITLE_CELLS {
-            return chrome;
-        }
-        let cut = Line::from_spans(vec![Span::raw(title.to_owned())]).truncate(usize::from(room));
-        let cut: String = cut.spans.iter().map(|span| span.content.as_str()).collect();
-        self.chrome(theme, &cut, (focused, compact), dock)
-    }
-
     /// The title row's own buttons, in order: the `Chat` and `Guide` tabs (with a guide),
     /// `+ new`, `⟲` and `↗` (only with a session). The panel controls follow them.
     fn title_actions(&self) -> Vec<&'static str> {
@@ -4462,70 +4018,6 @@ impl Assistant {
             ids.push("open");
         }
         ids
-    }
-
-    fn chrome(
-        &self,
-        theme: &ReviewTheme,
-        title: &str,
-        (focused, compact): (bool, bool),
-        dock: Dock,
-    ) -> Pane<'static> {
-        let mut chrome = Pane::new()
-            .title(theme.pane_title(title, focused))
-            .styles(PaneStyles {
-                background: None,
-                border: theme.border,
-                focused_border: theme.border_focused,
-                title: theme.pane_title,
-                focused_title: theme.pane_title_focused,
-            })
-            .chrome(theme.component.chrome);
-        if focused && !compact {
-            let hints = self
-                .hints()
-                .into_iter()
-                .map(|(key, label)| format!("{key} {label}"))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            chrome = chrome.footer(Line::from_spans(vec![Span::styled(
-                format!(" {hints} "),
-                theme.muted,
-            )]));
-        }
-        if !compact {
-            chrome = chrome.right_title(theme.pane_status(&self.status_text()));
-            for id in self.title_actions() {
-                let shown = self.guide_tab_shown();
-                let (label, style) = match id {
-                    "chat" => {
-                        let dot = if shown && self.chat_needs_look() {
-                            " •"
-                        } else {
-                            ""
-                        };
-                        let style = if shown { theme.muted } else { theme.pill };
-                        (format!("Chat{dot}"), style)
-                    }
-                    "guide" => {
-                        let style = if shown { theme.pill } else { theme.muted };
-                        ("Guide".to_owned(), style)
-                    }
-                    "new" => ("+ new".to_owned(), theme.accent),
-                    "history" => ("⟲".to_owned(), theme.accent),
-                    _ => (theme.icons.external.to_owned(), theme.accent),
-                };
-                chrome = chrome.action(PaneTitleAction::new(
-                    id,
-                    Line::from_spans(vec![Span::styled(format!(" {label} "), style)]),
-                ));
-            }
-        }
-        // The conversation's title keeps more room than other panels' titles: its own buttons
-        // drop first.
-        self.controls(dock, theme)
-            .apply(chrome)
-            .min_title_width(ASSISTANT_TITLE_CELLS)
     }
 
     fn content<'a>(
@@ -5304,14 +4796,6 @@ impl Component for HistoryRows<'_> {
     }
 }
 
-/// The axis of the dock group for `dock`.
-const fn dock_axis(dock: Dock) -> PanelGroupAxis {
-    match dock {
-        Dock::Right => PanelGroupAxis::Horizontal,
-        Dock::Bottom | Dock::Zoomed => PanelGroupAxis::Vertical,
-    }
-}
-
 /// The guide's place on the Guide tab: it takes the cells it is given and paints nothing; the
 /// app paints the review's guide there.
 struct GuideSlot;
@@ -5320,24 +4804,6 @@ impl Component for GuideSlot {
     fn layout(&self, constraints: Constraints, _cx: &mut LayoutCx) -> LayoutNode {
         LayoutNode::leaf(
             LayoutId::new(GUIDE_TAB_ID),
-            LogicalSize::new(
-                constraints.max_width(),
-                constraints.max_height().unwrap_or(0),
-            ),
-        )
-    }
-
-    fn paint(&self, _layout: &LayoutNode, _cx: &mut PaintCx<'_, '_>) {}
-}
-
-/// A member of the dock group painted on its own (the screen by the app, the panel by
-/// [`Assistant::paint`]): it takes the cells the group gives it and paints nothing.
-struct Placed;
-
-impl Component for Placed {
-    fn layout(&self, constraints: Constraints, _cx: &mut LayoutCx) -> LayoutNode {
-        LayoutNode::leaf(
-            LayoutId::new("app.assistant.dock.member"),
             LogicalSize::new(
                 constraints.max_width(),
                 constraints.max_height().unwrap_or(0),
@@ -5395,33 +4861,4 @@ struct Guided {
     ticket: Option<u64>,
     /// The message is a held one being sent now.
     releasing: bool,
-}
-
-/// The pointer over the assistant panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PointerOver {
-    /// The window control under it, as last painted.
-    control: Option<crate::panel_controls::Control>,
-}
-
-/// The group of the app's screen and the docked panel after it (to the right or below): the
-/// handle covers the panel's own edge border, the screen having no border of its own there.
-/// Live resizing keeps the panel flexible, so a dragged size is kept as a proportion.
-const fn dock_group(
-    axis: PanelGroupAxis,
-    styles: PanelGroupStyles,
-) -> bmux_tui_components::panel_group::PanelGroup {
-    use bmux_tui_components::panel_group::{
-        PanelDividerMode, PanelGroup, PanelGroupPolicy, PanelGroupResizePolicy,
-    };
-    PanelGroup::new(axis)
-        .policy(PanelGroupPolicy {
-            resize: PanelGroupResizePolicy::live().preserving_flex(true),
-            ..PanelGroupPolicy::resize_only()
-        })
-        .divider_mode(PanelDividerMode::Overlay {
-            before: 0,
-            after: 1,
-        })
-        .styles(styles)
 }

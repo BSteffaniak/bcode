@@ -4,7 +4,6 @@
 //! one table of panels.
 
 use super::assistant::{Setup, setup};
-use crate::assistant::panel::PANEL_ID;
 use crate::panel_controls::{Control, DOUBLE_CLICK, PanelKind, Shape};
 use crate::panels::PanelId;
 use crate::surface::{FILES_PANE_ID, GUIDE_PANE_ID, REVIEW_PANE_ID, THREADS_PANE_ID};
@@ -20,7 +19,10 @@ const HEIGHT: u16 = 50;
 /// The pane ids `kind` can have (its control hit regions are `<pane id>.action.<control>`).
 fn pane_ids(kind: PanelKind) -> Vec<String> {
     if kind == PanelKind::Assistant {
-        return vec![PANEL_ID.to_owned()];
+        return vec![
+            PanelId::Assistant.pane_id(),
+            format!("{}.Assistant", crate::app_panels::LAYOUT_ID),
+        ];
     }
     PanelId::ALL
         .into_iter()
@@ -54,7 +56,7 @@ const fn pane_id(kind: PanelKind) -> &'static str {
         PanelKind::Review => REVIEW_PANE_ID,
         PanelKind::Threads => THREADS_PANE_ID,
         PanelKind::Guide => GUIDE_PANE_ID,
-        PanelKind::Assistant => PANEL_ID,
+        PanelKind::Assistant => "review.panels.Assistant",
     }
 }
 
@@ -109,12 +111,11 @@ fn all_open_in(mut setup: Setup) -> Setup {
 /// How `kind` is shown, or `None` while it is not.
 fn shape(setup: &Setup, kind: PanelKind) -> Option<Shape> {
     if kind == PanelKind::Assistant {
-        let (width, height) = size(setup);
-        let assistant = setup.app().assistant();
-        return assistant
-            .split(Rect::new(0, 0, width, height))
-            .panel
-            .map(|_| assistant.shape());
+        return setup
+            .app()
+            .assistant()
+            .placement()
+            .map(|placement| placement.shape);
     }
     setup.app().review()?.panel_shape(kind)
 }
@@ -127,13 +128,11 @@ fn size(setup: &Setup) -> (u16, u16) {
 /// The painted cells of `kind`'s pane.
 fn area(setup: &Setup, kind: PanelKind) -> Option<Rect> {
     if kind == PanelKind::Assistant {
-        let (width, height) = size(setup);
         return setup
             .app()
             .assistant()
-            .split(Rect::new(0, 0, width, height))
-            .panel
-            .map(|(rect, _)| rect);
+            .placement()
+            .map(|placement| placement.rect);
     }
     setup.app().review()?.body_area(pane_id(kind))
 }

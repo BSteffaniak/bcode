@@ -206,17 +206,18 @@ from it, is in [code review assistant](code-review-assistant.md).
   shortens to `✦ AI` and then `✦` as the header narrows, is a filled pill while the panel is
   open, and shows a spinner or `?` while the panel is closed and the conversation works or needs
   you.
-* **Placement.** From 100 columns the panel docks on the right (at least 36 columns, as wide
-  as it is set or dragged while the screen keeps 60); narrower, it docks at the bottom (at
-  least 8 rows, as tall as it is set or dragged while the screen keeps 8); when neither fits,
-  the focused panel takes the whole screen and `esc` returns to it. Its starting size is
-  `assistant.width` / `assistant.height` in configuration (columns or rows, or a percentage
-  such as `"40%"`; 40% by default). Drag the panel's inner edge to resize it; the size is kept
-  as a share of the screen, so the panel keeps its proportion when the terminal is resized (the
-  limits above still win), and it is remembered app-wide for the next run, over the
-  configured size. The palette's "Assistant: Reset the panel size to the configured default"
-  forgets it. Below 24
-  columns or 6 rows it shows its title row and input only, below 12 columns its title row only.
+* **Placement.** The panel is a panel of the screen's panel layout, with the same chrome and
+  controls as every panel: from 100 columns it sits on the right (at least 36 columns, as wide
+  as it is set or dragged while the screen keeps 60); narrower, under the screen (at least 8
+  rows); in a review, it is one of the review body's panels and can be dragged, docked or
+  stacked anywhere among them. When it has no room, the focused panel takes the whole screen (or
+  review body) and `esc` returns to it. Its starting size is `assistant.width` /
+  `assistant.height` in configuration (columns or rows, or a percentage such as `"40%"`; 40% by
+  default). Drag the panel's edge to resize it; the size is kept as a share of the screen, so
+  the panel keeps its proportion when the terminal is resized (the size is the app's, or each
+  review's with `assistant.size_scope = "review"`). The palette's "Assistant: Reset the panel
+  size to the configured default" forgets it. Below 24 columns or 6 rows it shows its title row
+  and input only, below 12 columns its title row only.
 * **What it knows.** Every message carries a stored `review app view` block naming the screen,
   the repository and the review. With what is on screen attached (`ctrl+x`, or
   `assistant.attach_context = true` in configuration; off by default), that block also
@@ -272,11 +273,10 @@ from it, is in [code review assistant](code-review-assistant.md).
   unbinds each session, and reports the ones Bcode kept.
 * **Title row.** `↗` (and `ctrl+o`) opens the conversation in `bcode tui` once it has a session
   (before that, `ctrl+o` says to start or open one). The panel controls follow, as on every
-  panel ([Panel controls](#panel-controls)): `▾` minimizes it to its title row (bottom dock) or a
-  strip (right dock), `⤢` maximizes it over the whole screen (as does a double click on the
-  title), `×` closes it, and `alt+c`, `alt+z`, `alt+w`, `alt+=`, `alt+-` and `alt+0` do the same
-  from the keyboard. Without room to dock, a minimized panel is hidden and the screen keeps the
-  keyboard; `ctrl+k` restores it. The screens'
+  panel ([Panel controls](#panel-controls)): `▾` minimizes it to its title row or a strip, `⤢`
+  maximizes it over its layout (as does a double click on the title), `×` closes it, and
+  `alt+c`, `alt+z`, `alt+w`, `alt+=`, `alt+-` and `alt+0` do the same from the keyboard;
+  `ctrl+k` restores a minimized panel. The screens'
   palettes list the assistant's actions ("Assistant: …").
 * **Turns** show like an AI card: `▍you` and the message in full, reasoning, tool lines with their output
   and the answers in full (as on an AI card), with a spinner while the session works; the title row shows `needs you`,

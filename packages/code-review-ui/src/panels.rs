@@ -29,12 +29,14 @@
 //! it where it is, and opening it again brings it back there with its size. Minimized panels
 //! are kept with the presentation state; the maximized panel is not.
 //!
-//! **The assistant.** While the app's review assistant is open on a review, its panel is
-//! present ([`Panels::set_assistant`]). The body keeps its place (a bare panel): the app
-//! paints the assistant there, and the assistant keeps its own window state (minimized,
-//! maximized, focus), which the body mirrors. Its size is the app's (handed back after a
-//! resize, [`Panels::take_assistant_size`]) unless it is kept per review
-//! ([`AssistantMember::per_review`]), saved with the review's panels.
+//! **The assistant.** While the app's review assistant is open on a review, it is a panel of
+//! the body like the others ([`Panels::set_assistant`]): the layout draws its chrome (the
+//! assistant's title row, buttons and hints) and sizes, minimizes, maximizes, moves and stacks
+//! it; the app paints its content inside. Its own title-row buttons and closing it are the
+//! app's ([`LayoutChanges::assistant_actions`], [`LayoutChanges::assistant_close`]). While it
+//! has the keyboard, a body too small for more than one panel shows it alone. Its size is the
+//! app's (handed back after a resize, [`Panels::take_assistant_size`]) unless it is kept per
+//! review ([`AssistantMember::per_review`]), saved with the review's panels.
 //!
 //! **Saved state.** Schema 3 is the layout's [`PanelSave`] (`panel_save`). Schema 2 (a
 //! snapshot of a layout with one panel per possible place) and schema 1 (shares per place
@@ -47,8 +49,8 @@ use bmux_tui::geometry::Rect;
 use bmux_tui_components::panel_group::PanelGroupAxis;
 use bmux_tui_components::panel_layout::{
     Arrangement, CloseBehavior, Direction, Member, Node, PanelEvent, PanelLayout,
-    PanelLayoutOptions, PanelRefusal, PanelSave, PanelSnapshot, PanelSpec, Relocation, Size,
-    Target, column, panel, row,
+    PanelLayoutOptions, PanelMode, PanelRefusal, PanelSave, PanelSnapshot, PanelSpec, Relocation,
+    Size, Target, column, panel, row,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -110,7 +112,7 @@ pub enum PanelId {
     Files,
     /// Review document.
     Review,
-    /// The app's review assistant (its place only; the app paints it).
+    /// The app's review assistant (the app paints its content).
     Assistant,
     /// Threads list.
     Threads,
@@ -145,11 +147,10 @@ impl PanelId {
                 .primary(true),
             Self::Threads => spec.min(FILES_MIN_WIDTH, THREADS_MIN_HEIGHT).priority(2),
             Self::Guide => spec.min(GUIDE_MIN_WIDTH, GUIDE_MIN_HEIGHT).priority(3),
-            // The app paints the assistant over its place and runs its window controls.
+            // Closing the assistant is the app's.
             Self::Assistant => spec
                 .min(ASSISTANT_MIN_WIDTH, ASSISTANT_MIN_HEIGHT)
                 .priority(4)
-                .movable(false)
                 .on_close(CloseBehavior::Request),
         }
     }
@@ -197,14 +198,9 @@ pub struct PanelPlan {
     pub assistant: SidePlacement,
 }
 
-/// The app's review assistant as the body lays it out: open on the review, with its window
-/// state and the size it should take.
+/// The size the app's review assistant takes in the body while it is open on the review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssistantMember {
-    /// Minimized: a strip at the right, or its title row under the document.
-    pub minimized: bool,
-    /// Maximized: the only panel the body lays out.
-    pub maximized: bool,
     /// The app's width share for it beside the document, when dragged.
     pub right_share: Option<u16>,
     /// The app's height share for it under the document, when dragged.
@@ -256,6 +252,10 @@ pub struct LayoutChanges {
     pub closed: Vec<PanelId>,
     /// Why a control did nothing.
     pub refusal: Option<PanelRefusal>,
+    /// The assistant's own title-row buttons clicked (their ids).
+    pub assistant_actions: Vec<String>,
+    /// Closing the assistant was asked for (its control).
+    pub assistant_close: bool,
     /// Whether the saved panel state changed.
     pub persist: bool,
     /// Whether anything changed.
@@ -767,7 +767,7 @@ impl Panels {
     }
 
     /// Lay the assistant out as `member` from the next layout on (`None`: it is not shown on
-    /// this review). Its minimized and maximized state follows the assistant's.
+    /// this review).
     pub fn set_assistant(&mut self, member: Option<AssistantMember>) {
         if self.assistant.member == member {
             return;
@@ -783,15 +783,6 @@ impl Panels {
             let _ = layout.drain_events();
             return;
         };
-        if layout.is_minimized(&PanelId::Assistant) != member.minimized {
-            let _ = layout.set_minimized(&PanelId::Assistant, member.minimized);
-        }
-        let maximized = layout.maximized() == Some(&PanelId::Assistant);
-        if member.maximized && !maximized {
-            let _ = layout.set_maximized(Some(&PanelId::Assistant));
-        } else if !member.maximized && maximized {
-            let _ = layout.set_maximized(None);
-        }
         // Kept per review, it starts at its configured size until the user sizes it.
         if member.per_review && first {
             if member_size(layout.root(), PanelId::Assistant)
@@ -958,13 +949,28 @@ impl Panels {
         let _ = layout.drain_events();
     }
 
+    /// Show the assistant, restored, wherever it is (it was opened or focused from the
+    /// keyboard).
+    pub fn reveal_assistant(&mut self) {
+        self.reveal(PanelId::Assistant);
+    }
+
     /// Lay the body out for a `width` x `height` body.
     pub fn sync(&mut self, width: u16, height: u16) -> PanelPlan {
         self.body = (width, height);
+        // Shown alone in a tiny body: the assistant while it has the keyboard, else the
+        // document.
+        let primary = !self.assistant.focused;
+        let layout = self.layout.get_mut();
+        if layout.spec(&PanelId::Review).primary != primary {
+            let spec = layout.spec(&PanelId::Review).clone().primary(primary);
+            layout.set_spec(&PanelId::Review, spec);
+        }
         self.convert_cells(width, height);
         let area = Rect::new(0, 0, width, height);
         self.layout.get_mut().arrange_in(area);
         self.apply_assistant_size();
+        self.zoom_for_room(area);
         self.layout.get_mut().arrange_in(area);
         self.current().unwrap_or(PanelPlan {
             bordered: false,
@@ -973,6 +979,28 @@ impl Panels {
             guide: SidePlacement::Hidden,
             assistant: SidePlacement::Hidden,
         })
+    }
+
+    /// While the assistant has the keyboard but no room in the body, show it zoomed over the
+    /// body (a transient mode, not saved); otherwise show the layout as it is.
+    fn zoom_for_room(&mut self, area: Rect) {
+        let layout = self.layout.get_mut();
+        let zoom = self.assistant.focused
+            && layout.focused() == Some(&PanelId::Assistant)
+            && layout.maximized().is_none()
+            && {
+                let mut probe = layout.clone();
+                probe.set_mode(PanelMode::Normal);
+                probe.arrange(area).pushed_out.contains(&PanelId::Assistant)
+            };
+        let mode = if zoom {
+            PanelMode::Zoom
+        } else {
+            PanelMode::Normal
+        };
+        if layout.mode() != mode {
+            layout.set_mode(mode);
+        }
     }
 
     /// Keep a size the assistant took, for the app, when its size is the app's.
@@ -1029,6 +1057,10 @@ impl Panels {
             match event {
                 PanelEvent::Focused(_) => focused = true,
                 PanelEvent::Closed(id) => changes.closed.push(*id),
+                PanelEvent::Action(PanelId::Assistant, id) => {
+                    changes.assistant_actions.push(id.clone());
+                }
+                PanelEvent::CloseRequested(PanelId::Assistant) => changes.assistant_close = true,
                 PanelEvent::Resized => resized = true,
                 _ => {}
             }
@@ -1053,7 +1085,7 @@ impl Panels {
     pub fn focus(&mut self, id: PanelId) {
         self.synced_focus = Some(id);
         let layout = self.layout.get_mut();
-        if layout.focused() != Some(&id) && layout.is_shown(&id) {
+        if layout.focused() != Some(&id) && layout.is_open(&id) {
             let _ = layout.focus(&id);
         }
     }
@@ -1520,8 +1552,6 @@ mod tests {
 
     fn assistant(per_review: bool) -> AssistantMember {
         AssistantMember {
-            minimized: false,
-            maximized: false,
             right_share: None,
             bottom_share: None,
             width: DockLength::Cells(50),
@@ -1578,21 +1608,41 @@ mod tests {
     }
 
     #[test]
-    fn the_assistant_window_state_follows_the_app() {
+    fn the_assistant_is_a_panel_like_the_others() {
         let mut panels = Panels::default();
-        panels.set_assistant(Some(AssistantMember {
-            maximized: true,
-            ..assistant(false)
-        }));
+        panels.set_assistant(Some(assistant(false)));
         panels.sync(200, 40);
-        assert_eq!(panels.maximized(), Some(PanelId::Assistant));
-        panels.set_assistant(Some(AssistantMember {
-            minimized: true,
-            ..assistant(false)
-        }));
-        panels.sync(200, 40);
-        assert_eq!(panels.maximized(), None);
+        // Minimized, maximized, stacked and closed through the layout.
+        let (outcome, _) = panels.command(PanelId::Assistant, Command::Minimize, None);
+        assert_eq!(outcome, CommandOutcome::Minimized(true));
         assert_eq!(panels.shape(PanelId::Assistant), Shape::Strip);
+        let (outcome, _) = panels.command(PanelId::Assistant, Command::Maximize, None);
+        assert_eq!(outcome, CommandOutcome::Maximized(true));
+        assert_eq!(panels.maximized(), Some(PanelId::Assistant));
+        assert!(panels.restore_maximized());
+        panels
+            .layout
+            .get_mut()
+            .move_panel(&PanelId::Assistant, &Target::Stack(PanelId::Files))
+            .unwrap();
+        panels.sync(200, 40);
+        assert_eq!(
+            panels.layout.borrow().stack_of(&PanelId::Files),
+            [PanelId::Files, PanelId::Assistant]
+        );
+        panels.layout.get_mut().close(&PanelId::Assistant).unwrap();
+        let changes = panels.take_changes();
+        assert!(changes.assistant_close, "closing it is the app's");
+        assert!(panels.shown(PanelId::Assistant));
+        // With the keyboard, it is the panel a tiny body shows.
+        panels.set_assistant_focused(true);
+        panels.focus(PanelId::Assistant);
+        panels.sync(MIN_BORDERED_WIDTH - 1, 30);
+        assert!(panels.shown(PanelId::Assistant) && !panels.shown(PanelId::Review));
+        panels.set_assistant_focused(false);
+        panels.focus(PanelId::Review);
+        panels.sync(MIN_BORDERED_WIDTH - 1, 30);
+        assert!(panels.shown(PanelId::Review) && !panels.shown(PanelId::Assistant));
     }
 
     #[test]

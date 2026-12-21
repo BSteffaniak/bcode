@@ -128,6 +128,12 @@ pub struct ReviewApp {
     leaving: Option<Leaving>,
     /// Whether the last frame showed the screen (the zoomed assistant covers it otherwise).
     screen_shown: bool,
+    /// The layout of the screen and the assistant outside a review.
+    panels: crate::app_panels::AppPanels,
+    /// The assistant's chrome as the last frame drew it (pointer input is routed with it).
+    assistant_chrome: Option<crate::assistant::panel::AssistantChrome>,
+    /// Where the last frame drew the screen outside a review.
+    screen_area: Option<Rect>,
 }
 
 /// An assistant tool's work finished on a task.
@@ -225,6 +231,9 @@ impl ReviewApp {
             awaiting_guide: None,
             leaving: None,
             screen_shown: true,
+            panels: crate::app_panels::AppPanels::default(),
+            assistant_chrome: None,
+            screen_area: None,
         };
         match entry {
             Entry::Home => app.show_home(false),
@@ -442,39 +451,102 @@ impl ReviewApp {
         }
     }
 
-    /// Carry what a review and the assistant it lays out asked of each other: `tab` moving
-    /// the keyboard to the panel, a size the panel took among the review's panels, and a size
-    /// command from the panel for the review. Returns whether anything changed.
-    fn sync_review_assistant(&mut self) -> bool {
+    /// Carry what a review's body asked of the assistant it lays out: `tab` or a press moving
+    /// the keyboard to it, its own title-row buttons, closing it, and a size it took. Returns
+    /// whether anything changed.
+    fn sync_review_assistant(&mut self, host: &UiContext) -> bool {
         let Route::Review(review) = &mut self.route else {
             return false;
         };
-        let mut changed = review.take_assistant_focus();
-        if changed {
+        let (actions, close, focus) = review.take_assistant_panel_requests();
+        let size = review.take_assistant_size();
+        let dragging = review.dragging_divider();
+        let focused = focus && self.assistant.is_open();
+        if focused {
             self.assistant.focus();
         }
-        if let Some((command, count)) = self.assistant.take_review_command() {
-            review.assistant_panel_command(command, count);
+        let mut changed = focused;
+        for id in actions {
+            self.assistant.title_action(&id, host);
             changed = true;
         }
-        if let Some(size) = review.take_assistant_size() {
-            self.assistant.keep_review_size(size);
+        if close {
+            self.assistant.close();
             changed = true;
+        }
+        if let Some(size) = size {
+            self.assistant.keep_size(size, dragging);
+            changed = true;
+        }
+        if !dragging {
+            self.assistant.end_drag();
         }
         changed
     }
 
+    /// Follow what the app's layout (outside a review) did with input: a press focusing the
+    /// screen or the assistant, the assistant's own buttons, closing it, and a size it took.
+    fn follow_app_panels(&mut self, host: &UiContext) {
+        let changes = self.panels.take_changes();
+        match changes.focused {
+            Some(crate::app_panels::AppPanel::Assistant) if self.assistant.is_open() => {
+                self.assistant.focus();
+            }
+            Some(crate::app_panels::AppPanel::Screen) => self.assistant.unfocus(),
+            _ => {}
+        }
+        for id in changes.actions {
+            self.assistant.title_action(&id, host);
+        }
+        if changes.close {
+            self.assistant.close();
+        }
+        let dragging = self.panels.dragging();
+        if let Some(size) = changes.size {
+            self.assistant.keep_size(size, dragging);
+        }
+        if !dragging {
+            self.assistant.end_drag();
+        }
+    }
+
+    /// Run a window command the assistant asked for on the layout that hosts it.
+    fn assistant_panel_command(
+        &mut self,
+        command: crate::panel_controls::Command,
+        count: Option<u32>,
+    ) {
+        if let Route::Review(review) = &mut self.route {
+            review.assistant_panel_command(command, count);
+            return;
+        }
+        let (refusal, size) = self.panels.command(command, count);
+        if let Some(refusal) = refusal {
+            self.assistant
+                .set_notice(refusal.message().to_owned(), false);
+        }
+        if let Some(size) = size {
+            self.assistant.keep_size(size, false);
+        }
+    }
+
     /// Route an event to the assistant panel when it takes it.
     fn assistant_event(&mut self, event: &Event, host: &UiContext) -> Option<Action> {
-        if let Event::Mouse(mouse) = event
+        if matches!(event, Event::Mouse(_))
             && let Route::Review(review) = &self.route
-            && (review.dragging_divider()
-                || review
-                    .assistant_divider()
-                    .is_some_and(|(divider, _)| divider.contains(mouse.position)))
+            && review.dragging_divider()
         {
-            // The divider on the panel's border, and any drag, are the review's.
+            // A drag in the review's body is the review's, wherever the pointer goes.
             return None;
+        }
+        if let Event::Mouse(_) = event
+            && !matches!(self.route, Route::Review(_))
+            && self.panels.dragging()
+        {
+            self.panels
+                .event(event, self.assistant_chrome.as_ref(), &self.theme);
+            self.follow_app_panels(host);
+            return Some(Action::Redraw);
         }
         if let Event::Mouse(mouse) = event {
             if matches!(
@@ -499,9 +571,27 @@ impl ReviewApp {
                 }
                 return Some(self.assistant_outcome(outcome, host));
             }
-            // A click on the screen gives it the keyboard back.
-            if down && self.assistant.is_focused() {
+            // A click on the screen gives it the keyboard back (a press on the panel's chrome
+            // is the layout's: it focuses the panel).
+            let on_panel = self
+                .assistant
+                .placement()
+                .is_some_and(|placement| placement.rect.contains(mouse.position));
+            if down && !on_panel && self.assistant.is_focused() {
                 self.assistant.unfocus();
+            }
+            // Outside a review, the layout's chrome (the divider, the assistant's title row and
+            // controls) takes what the screen does not.
+            if !matches!(self.route, Route::Review(_))
+                && !self
+                    .screen_area
+                    .is_some_and(|area| area.contains(mouse.position))
+                && self
+                    .panels
+                    .event(event, self.assistant_chrome.as_ref(), &self.theme)
+            {
+                self.follow_app_panels(host);
+                return Some(Action::Redraw);
             }
             return None;
         }
@@ -1654,6 +1744,10 @@ impl ReviewApp {
                 Action::Redraw
             }
             crate::assistant::Outcome::Redraw => Action::Redraw,
+            crate::assistant::Outcome::PanelCommand(command, count) => {
+                self.assistant_panel_command(command, count);
+                Action::Redraw
+            }
             crate::assistant::Outcome::OpenSession(session_id) => {
                 Action::OpenSession { session_id }
             }
@@ -1917,74 +2011,92 @@ impl View for ReviewApp {
         // Every cell inherits the canvas, so text without a background of its own sits on the
         // theme's canvas rather than the terminal's default background.
         frame.with_style(self.theme.canvas, |frame| {
-            let split = if matches!(self.route, Route::Review(_)) {
-                // A review lays the panel out with its own panels, then the panel is painted in
-                // the place it kept.
-                let shown = self.assistant.split(area).panel.is_some();
-                let member = self
-                    .assistant
-                    .is_open()
-                    .then(|| self.assistant.review_member());
-                let focused = self.assistant.is_focused();
+            let open = self.assistant.is_open();
+            let focused = self.assistant.is_focused();
+            let chrome = open.then(|| self.assistant.chrome(&self.theme));
+            let reveal = self.assistant.take_reveal();
+            if !open {
+                // Closed mid-drag: the size the drag reached is saved.
+                self.assistant.end_drag();
+            }
+            let panel_shown = self.assistant.painted();
+            let content = if matches!(self.route, Route::Review(_)) {
+                // A review lays the assistant out with its own panels; the assistant paints its
+                // content where the review's body put it.
+                self.assistant
+                    .set_host(crate::assistant::panel::Host::Review);
+                self.panels.not_painted();
+                self.screen_area = None;
+                let member = open.then(|| self.assistant.sizing());
                 if let Route::Review(review) = &mut self.route {
-                    review.set_assistant_member(member, focused);
+                    review.set_assistant_member(member, focused, chrome.clone());
+                    if reveal && open {
+                        review.reveal_assistant();
+                    }
                 }
-                self.render_screen(area, shown, frame, styles, host);
-                let slot = match &self.route {
-                    Route::Review(review) => review.assistant_slot(),
+                self.render_screen(area, panel_shown, frame, styles, host);
+                let placed = match &self.route {
+                    Route::Review(review) => review.assistant_frame(),
                     _ => None,
                 };
-                self.assistant.place_in_review(slot);
-                let split = self.assistant.split(area);
-                if split.screen.is_none() {
-                    self.button = None;
-                }
-                split
+                self.assistant
+                    .set_placement(placed.map(|(placement, _)| placement));
+                self.screen_shown = placed.is_none_or(|(placement, _)| {
+                    placement.dock != crate::assistant::panel::Dock::Zoomed
+                });
+                placed.and_then(|(_, content)| content)
             } else {
-                self.assistant.place_in_dock();
-                let split = self.assistant.split(area);
-                match split.screen {
+                // Elsewhere the app lays the screen and the assistant out side by side.
+                self.assistant.set_host(crate::assistant::panel::Host::App);
+                let sizing = self.assistant.sizing();
+                let sizing = open.then_some(crate::app_panels::AssistantSizing {
+                    right_share: sizing.right_share,
+                    bottom_share: sizing.bottom_share,
+                    width: sizing.width,
+                    height: sizing.height,
+                });
+                if reveal && open {
+                    let _ = self
+                        .panels
+                        .layout
+                        .get_mut()
+                        .reveal(&crate::app_panels::AppPanel::Assistant);
+                }
+                self.panels.sync(area, sizing, focused);
+                let (screen, content) =
+                    self.panels.paint(area, chrome.as_ref(), &self.theme, frame);
+                self.screen_area = screen;
+                match screen {
                     Some(screen) => {
-                        self.render_screen(screen, split.panel.is_some(), frame, styles, host);
+                        self.render_screen(screen, content.is_some(), frame, styles, host);
                     }
                     None => self.button = None,
                 }
-                split
+                self.assistant
+                    .set_placement(self.panels.assistant_placement());
+                self.screen_shown = screen.is_some();
+                content
             };
-            self.screen_shown = split.screen.is_some();
+            self.assistant_chrome = chrome;
             self.share_guide(self.screen_shown);
-            if let Some((rect, dock)) = split.panel {
+            if let Some(rect) = content {
                 let place = self.place(false);
                 self.assistant.paint(
-                    area,
-                    (rect, dock),
+                    rect,
                     &place,
                     crate::assistant::panel::now_ms(),
                     &self.theme,
                     frame,
                 );
                 if let Route::Review(review) = &mut self.route {
-                    // The divider on the panel's border is the review's: keep its highlight.
-                    if dock != crate::assistant::panel::Dock::Zoomed
-                        && let Some((divider, Some(style))) = review.assistant_divider()
-                    {
-                        frame.restyle(
-                            bmux_tui::paint::LocalRect::new(
-                                divider.x.into(),
-                                divider.y.into(),
-                                divider.width,
-                                divider.height,
-                            ),
-                            style,
-                        );
-                    }
                     match self.assistant.guide_area() {
                         Some(guide) => review.paint_guide_tab(guide, frame),
                         None => review.guide_tab_hidden(),
                     }
                 }
             } else {
-                // Closed, or open but hidden: nothing of the panel takes pointer input.
+                // Closed, minimized, or open but hidden: nothing of its content takes pointer
+                // input.
                 self.assistant.not_painted();
             }
             self.assistant.paint_overlay(area, &self.theme, frame);
@@ -2002,7 +2114,7 @@ impl View for ReviewApp {
             return EventResult::from_action(self.assistant_outcome(outcome, host));
         }
         if let Some(action) = self.assistant_event(event, host) {
-            let action = if self.sync_review_assistant() && action == Action::None {
+            let action = if self.sync_review_assistant(host) && action == Action::None {
                 Action::Redraw
             } else {
                 action
@@ -2011,7 +2123,7 @@ impl View for ReviewApp {
             return EventResult::from_action(action);
         }
         let mut result = self.route_event(event, host);
-        if self.sync_review_assistant() && result.action == Action::None {
+        if self.sync_review_assistant(host) && result.action == Action::None {
             result = EventResult::from_action(Action::Redraw);
         }
         if self.take_assistant_request() {
@@ -2035,7 +2147,7 @@ impl View for ReviewApp {
 
     fn poll(&mut self, host: &UiContext) -> Action {
         let mut action = self.poll_route(host);
-        if self.sync_review_assistant() && action == Action::None {
+        if self.sync_review_assistant(host) && action == Action::None {
             action = Action::Redraw;
         }
         if self.take_assistant_request() {

@@ -1,8 +1,8 @@
-//! The app-wide review assistant: one docked conversation with a Bcode session, available on
-//! the reviews home, in the new-review wizard and in every review.
+//! The app-wide review assistant: one conversation with a Bcode session, a panel of the layout
+//! on screen, available on the reviews home, in the new-review wizard and in every review.
 //!
-//! * [`panel`] is the panel the app owns: placement beside or under the screen, the
-//!   conversation, the permission prompt, renaming and deleting, and the attachment of the
+//! * [`panel`] is the panel the app owns: its content inside the chrome its hosting panel
+//!   layout draws, the conversation, the permission prompt, renaming and deleting, and the attachment of the
 //!   session to the review on screen.
 //! * [`button`] is the Ask AI header button.
 //! * [`history`] merges the review app's sessions and the review store's bindings into the
@@ -22,7 +22,7 @@ pub mod panel;
 pub mod picker;
 pub mod profile;
 
-pub use panel::{Assistant, Dock, Outcome, Split};
+pub use panel::{Assistant, Dock, Outcome};
 
 use bcode_code_review_models::{ReviewAssistantBinding, ReviewAssistantTag};
 

@@ -70,7 +70,7 @@ use bmux_tui::text::{Line, Span, Text};
 use bmux_tui_components::diff_viewer::{DiffGutterShape, DiffRowGutter, DiffRowOverflow};
 use bmux_tui_components::empty_state::{EmptyStateComponent, EmptyStatePolicy};
 use bmux_tui_components::panel_layout::{
-    PanelContent, PanelFeatures, PanelKeymap, PanelLayoutComponent, PanelRefusal, Target,
+    PanelContent, PanelFeatures, PanelKeymap, PanelLayoutComponent, PanelRefusal,
 };
 use bmux_tui_components::scroll_view::{ScrollViewComponent, ScrollViewState};
 use bmux_tui_components::spinner::Spinner;
@@ -747,6 +747,11 @@ pub struct ReviewSurface {
     generation: u64,
     focus: Focus,
     panels: Panels,
+    /// The app's assistant's chrome, while it is open on this review.
+    assistant_chrome: Option<crate::assistant::panel::AssistantChrome>,
+    /// The assistant's own title-row buttons clicked and whether closing it was asked for,
+    /// for the app.
+    assistant_requests: (Vec<String>, bool),
     tree_scroll: Cell<ScrollViewState>,
     /// How many rows the comparison legend may take over the file tree: `None` lets every
     /// row wrap; `Some(rows)` keeps that many rows, one line each (the panel is too short).
@@ -921,6 +926,8 @@ impl ReviewSurface {
             reflection: review_tools::Reflection::default(),
             link: crate::assistant::ScreenLink::default(),
             panels: Panels::default(),
+            assistant_chrome: None,
+            assistant_requests: (Vec::new(), false),
             tree_scroll: Cell::new(ScrollViewState::new()),
             legend_rows: Cell::new(None),
             legend_actions: RefCell::new(Vec::new()),
@@ -1144,88 +1151,79 @@ impl ReviewSurface {
             .map(|frame| frame.list_area)
     }
 
-    /// Lay the app's assistant out in the body as `member` (`None`: not shown on this review);
-    /// `focused` while it has the keyboard.
+    /// Lay the app's assistant out in the body as `member` (`None`: not shown on this review),
+    /// with `chrome` around its content; `focused` while it has the keyboard.
     pub fn set_assistant_member(
         &mut self,
         member: Option<super::panels::AssistantMember>,
         focused: bool,
+        chrome: Option<crate::assistant::panel::AssistantChrome>,
     ) {
         self.panels.set_assistant(member);
         self.panels.set_assistant_focused(focused);
+        self.assistant_chrome = chrome.filter(|_| member.is_some());
     }
 
-    /// Where the last frame kept the assistant's place in the body, and whether beside the
-    /// document (else under it); `None` while the body has no place for it.
+    /// Show the assistant, restored, wherever it is in the body.
+    pub fn reveal_assistant(&mut self) {
+        self.panels.reveal_assistant();
+    }
+
+    /// Where the last frame placed the assistant in the body, and where its content goes
+    /// (inside its chrome, while it shows at a size); `None` while it is not shown.
     #[must_use]
-    pub fn assistant_slot(&self) -> Option<(Rect, bool)> {
-        let body = self.review.as_ref()?.frame.as_ref()?.body;
+    pub fn assistant_frame(&self) -> Option<(crate::assistant::panel::Placement, Option<Rect>)> {
+        use crate::assistant::panel::{Dock, Placement};
+        let frame = self.review.as_ref()?.frame.as_ref()?;
+        let body = frame.body;
         let arrangement = self.panels.layout.borrow().arrangement()?;
         if !arrangement.shows(&PanelId::Assistant) {
             return None;
         }
-        // Its place as laid out (minimized too: the assistant paints its own strip or row).
         let placed = arrangement.panel(&PanelId::Assistant)?;
-        let right = match placed.shape {
-            crate::panel_controls::Shape::Strip => true,
-            crate::panel_controls::Shape::Row => false,
-            _ => placed.axis != Some(bmux_tui_components::panel_group::PanelGroupAxis::Vertical),
+        let dock = if arrangement.maximized.is_some() || arrangement.focus_only {
+            Dock::Zoomed
+        } else if self.panels.placement(PanelId::Assistant) == super::panels::SidePlacement::Bottom
+        {
+            Dock::Bottom
+        } else {
+            Dock::Right
         };
-        let placed = placed.rect;
+        let rect = Rect::new(
+            body.x + placed.rect.x,
+            body.y + placed.rect.y,
+            placed.rect.width,
+            placed.rect.height,
+        );
+        let content = (!placed.shape.minimized())
+            .then(|| frame.layout.find_rect(&LayoutId::new(ASSISTANT_SLOT_ID)))
+            .flatten()
+            .filter(|found| !found.is_empty())
+            .map(|found| {
+                Rect::new(
+                    body.x + found.x,
+                    body.y + found.y,
+                    found.width,
+                    found.height,
+                )
+            });
         Some((
-            Rect::new(
-                body.x + placed.x,
-                body.y + placed.y,
-                placed.width,
-                placed.height,
-            ),
-            right,
+            Placement {
+                rect,
+                dock,
+                shape: placed.shape,
+                maximized: self.panels.layout.borrow().maximized() == Some(&PanelId::Assistant),
+            },
+            content,
         ))
     }
 
-    /// The divider before the assistant's place as the last frame laid it out (on the
-    /// assistant's own border beside the document), with the style it is highlighted in while
-    /// hovered or dragged.
-    #[must_use]
-    pub fn assistant_divider(&self) -> Option<(Rect, Option<Style>)> {
-        let (slot, right) = self.assistant_slot()?;
-        let frame = self.review.as_ref()?.frame.as_ref()?;
-        let arrangement = self.panels.layout.borrow().arrangement()?;
-        // Side by side, the divider covers the assistant's left border; stacked, the bottom
-        // border of the panel over it.
-        let (x, y) = (slot.x - frame.body.x, slot.y - frame.body.y);
-        let (index, rect) =
-            arrangement
-                .dividers
-                .iter()
-                .enumerate()
-                .find_map(|(index, divider)| {
-                    let rect = divider.rect;
-                    let before = if right {
-                        rect.x == x && rect.height > 1
-                    } else {
-                        rect.y + 1 == y && rect.width > 1
-                    };
-                    before.then_some((index, rect))
-                })?;
-        // The assistant paints over the handle: keep the layout's highlight on it.
-        let layout = self.panels.layout.borrow();
-        let style = if layout.divider_dragging() == Some(index) {
-            Some(self.theme.panels.active_divider)
-        } else if layout.hovered_divider() == Some(index) {
-            Some(self.theme.panels.hovered_divider)
-        } else {
-            None
-        };
-        Some((
-            Rect::new(
-                frame.body.x + rect.x,
-                frame.body.y + rect.y,
-                rect.width,
-                rect.height,
-            ),
-            style,
-        ))
+    /// What the body's layout asked of the assistant since the last call: its own title-row
+    /// buttons clicked, whether closing it was asked for, and whether a press focused it.
+    pub fn take_assistant_panel_requests(&mut self) -> (Vec<String>, bool, bool) {
+        let requests = std::mem::take(&mut self.assistant_requests);
+        let focus = self.panels.take_assistant_focus();
+        (requests.0, requests.1, focus)
     }
 
     /// Whether a divider of the body is being dragged (the drag follows the pointer over the
@@ -1233,11 +1231,6 @@ impl ReviewSurface {
     #[must_use]
     pub fn dragging_divider(&self) -> bool {
         self.panels.dragging()
-    }
-
-    /// Whether `tab` moved the keyboard on to the assistant since the last call.
-    pub const fn take_assistant_focus(&mut self) -> bool {
-        self.panels.take_assistant_focus()
     }
 
     /// The size the assistant took in the body by resizing since the last call, for the app
@@ -4360,8 +4353,7 @@ impl ReviewSurface {
                 PanelId::Review => self.focus = Focus::Review,
                 PanelId::Threads => self.focus = Focus::Threads,
                 PanelId::Guide => self.focus = Focus::Guide,
-                // The app routes presses on the assistant itself.
-                PanelId::Assistant => {}
+                PanelId::Assistant => self.panels.request_assistant_focus(),
             }
         }
         for id in &changes.closed {
@@ -4369,6 +4361,10 @@ impl ReviewSurface {
                 self.focus = Focus::Review;
             }
         }
+        self.assistant_requests
+            .0
+            .extend(changes.assistant_actions.iter().cloned());
+        self.assistant_requests.1 |= changes.assistant_close;
         if let Some(refusal) = changes.refusal {
             self.panel_refused(refusal);
         }
@@ -4405,7 +4401,7 @@ impl ReviewSurface {
             PanelKind::Review => PanelId::Review,
             PanelKind::Threads => PanelId::Threads,
             PanelKind::Guide => PanelId::Guide,
-            PanelKind::Assistant => return None,
+            PanelKind::Assistant => PanelId::Assistant,
         };
         self.panels.shown(id).then(|| self.panels.shape(id))
     }
@@ -5016,7 +5012,12 @@ impl ReviewSurface {
         if self.panels.take_converted() {
             self.persist_panels();
         }
-        self.panels.focus(self.focused_panel());
+        let focused = if self.panels.assistant_focused() {
+            PanelId::Assistant
+        } else {
+            self.focused_panel()
+        };
+        self.panels.focus(focused);
         self.keep_focus_shown(plan);
         // Apply rebuilt file headers to the tree.
         if let Some(review) = &mut self.review {
@@ -5348,20 +5349,7 @@ impl ReviewSurface {
                 .features(PanelFeatures::all())
                 .chrome(crate::panel_controls::chrome(theme))
                 // The review's keymap runs the panel commands; keys never reach the layout.
-                .keymap(PanelKeymap::empty())
-                // The app paints the assistant over its place: it neither moves nor takes
-                // panels.
-                .can_drop(|key, target| {
-                    *key != PanelId::Assistant
-                        && !matches!(
-                            target,
-                            Target::Edge {
-                                of: PanelId::Assistant,
-                                ..
-                            } | Target::Swap(PanelId::Assistant)
-                                | Target::Stack(PanelId::Assistant)
-                        )
-                });
+                .keymap(PanelKeymap::empty());
         for id in open {
             let content = match id {
                 PanelId::Files => self.files_content(review),
@@ -5371,11 +5359,15 @@ impl ReviewSurface {
                 },
                 PanelId::Guide => self.guide_content(plan.guide),
                 PanelId::Threads => self.threads_content(review),
-                // The place kept for the app's assistant: the canvas, which the app paints the
-                // assistant over.
-                PanelId::Assistant => PanelContent::bare(
-                    Fill::new(self.theme.canvas, Column::new()).id(ASSISTANT_SLOT_ID),
-                ),
+                // The app's assistant: its chrome around the canvas, which the app paints its
+                // content over.
+                PanelId::Assistant => {
+                    let place = Fill::new(self.theme.canvas, Column::new()).id(ASSISTANT_SLOT_ID);
+                    match &self.assistant_chrome {
+                        Some(chrome) => chrome.content(place),
+                        None => PanelContent::new("Assistant", place),
+                    }
+                }
             };
             component = component.panel(id, content);
         }

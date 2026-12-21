@@ -93,50 +93,38 @@ series view is not a change of comparison baseline.
 
 ### Placement
 
-**In a review** the panel is a member of the review body's panels (`panels.rs`,
-`PanelId::Assistant`): its own column at the far right, beside the threads and guide panels,
-from the review's header row to its footer, while the body is at least 100 columns; under the
-document (below the guide and threads panels) while the body has at least 16 rows; otherwise
-not in the body, and the focused panel takes the whole area as below (step 3). The other
-panels are planned for the columns (or rows) it leaves at its narrowest, so as the screen
-narrows the file panel narrows and hides first, then the threads and guide panels move under
-the document, and only then does the assistant. The body keeps the panel's place (a canvas
-fill, `review.assistant`) and the app paints the panel there; the panel keeps its own window
-state, which the body mirrors each frame. The divider before it is the review group's: it
-highlights and drags like the review's other dividers, its handle on the panel's left border.
-The review's `tab` cycle (document, file panel, guide, threads) ends at the panel when it is
-shown and not minimized; `tab` in the panel (`assistant_focus_next`) and `esc` give the keyboard
-back to the review (to its document after a `tab` round, else to the panel it had).
+The panel is a panel of a BMUX panel layout, like every other review app panel: the layout
+draws its chrome (the title row with the conversation's title, its usage and its own buttons,
+the window controls, the border and, while focused, the key hints) and sizes, minimizes,
+maximizes, moves and stacks it; the panel paints its content inside (`Assistant::paint`). The
+host tells the panel where it is (`Assistant::set_placement`) and runs the window commands its
+keys ask for (`Outcome::PanelCommand`); clicks on its own title-row buttons and its close
+control are reported to the app.
 
-**On home and in the wizard** the app splits its whole area between the route and the panel;
-each route renders unchanged in the rectangle it is given (its own header, body and footer).
-The decision is made per frame from the app's area, in this order:
+**In a review** the panel is a panel of the review body's layout (`panels.rs`,
+`PanelId::Assistant`): by default its own column at the far right, beside the threads and
+guide panels, from the review's header row to its footer. Below 100 columns of body it moves
+under the document (a relocation rule, with its own height there). The user can drag it
+anywhere else, dock it beside another panel or stack it behind another panel's tab like any
+panel, and the arrangement is saved with the review's panels. When the panels do not fit their
+minimums, the file panel gives way first, then the threads panel, the guide and the assistant
+last. While the panel has the keyboard but no room, it is shown zoomed over the body (a
+transient mode, not saved), and in a body too small for more than one panel it is the panel
+shown. The review's `tab` cycle (document, file panel, guide, threads) ends at the panel when
+it is shown and not minimized; `tab` in the panel (`assistant_focus_next`) and `esc` give the
+keyboard back to the review (to its document after a `tab` round, else to the panel it had). A
+press on its chrome focuses it.
 
-1. **Right dock.** At least 100 columns: the panel takes the right column from the top row to
-   the bottom row. Its width is the dragged share of the area's width, else `assistant.width`
-   (default 40%), at least 36 columns and at most what leaves the route 60 columns; there is no
-   other maximum, so on a wide terminal the panel can be dragged as wide as that allows. The
-   divider on its left edge drags.
-2. **Bottom dock.** Fewer columns and at least 16 rows: the panel takes the bottom rows across
-   the whole width. Its height is the dragged share of the area's height, else
-   `assistant.height` (default 40%), at least 8 rows and at most what leaves the route 8 rows.
-   The divider on its top edge (the title row, where a double press still maximizes) drags.
-3. **Zoomed.** Smaller than both: the focused panel takes the whole area; an unfocused open
-   panel is hidden (it stays open, and the Ask AI button shows that it is). `esc` returns to the
-   route.
-
-Docked, the route and the panel are the two members of a BMUX panel group (`app.assistant.dock`,
-horizontal on the right, vertical at the bottom) with the review panels' resize policy: the
-divider is highlighted while hovered or dragged and its handle is the hit region the group
-registers at the cells it lays out. A drag keeps the panel's size as a share of the area, so
-the panel keeps its proportion when the terminal is resized; the limits above win when the area
-shrinks, and the share applies again once it grows. The dock thresholds leave room for
-both minimums (100 columns hold the route's 60 and the panel's 36; 16 rows hold 8 and 8), so
-a docked panel never drops below its minimum; smaller areas zoom (step 3). Width and height hold the same constraints
-for the layout, the divider's hit region and the painted divider, all taken from the one
-panel group. A frame that does not paint the panel
-(closed, or hidden while zoomed and unfocused) clears its painted regions, hover and any divider
-drag, so the cells it covered take pointer input for the route again.
+**On home and in the wizard** the app lays the route and the panel out with a panel layout of
+its own (`app_panels.rs`, `app.panels`): the route has no chrome and renders unchanged in the
+rectangle it is given (its own header, body and footer); the panel sits at the right from 100
+columns and under the route below that (a relocation rule). The route keeps 60 columns and 8
+rows, the panel 36 columns and 8 rows. Narrower than 100 columns and shorter than 16 rows, one
+panel shows alone: the panel while it has the keyboard, else the route (an unfocused open panel
+is hidden; it stays open, and the Ask AI button shows that it is). The divider covers the
+panel's border, beside or above it, and drags; the panel's chrome has the same controls as in a
+review. A frame that does not paint the panel's content (closed, minimized, or hidden) clears
+its painted regions and hover, so the cells it covered take pointer input again.
 
 #### Size
 
@@ -162,36 +150,33 @@ drag, so the cells it covered take pointer input for the route again.
 * **Reset.** The palette entry "Assistant: Reset the panel size to the configured default"
   (`assistant_reset_size`, unbound by default) forgets both shares, saves the cleared record
   and lays the panel out at the configured size again.
-* **In a review.** The panel's width beside the document and its height under it are the same
-  app-wide shares (of the review body's width or height): a drag of its divider, or grow and
-  shrink, among the review's panels saves them as above. With `assistant.size_scope =
-  "review"` the size is kept with each review instead (saved with its panels as
-  `assistant_right_share` / `assistant_bottom_share`); a review without a size of its own
-  takes the app's. Any other value is reported and `"app"` applies.
+* **In a review.** The panel's width where it sits and its height under the document are the
+  same app-wide shares: a drag of its divider, or grow and shrink, among the review's panels
+  saves them as above, and every review lays the panel out at them. With
+  `assistant.size_scope = "review"` the size is kept with each review's layout instead (saved
+  with its panels); a review without a size of its own starts at the configured size. Any other
+  value is reported and `"app"` applies.
 
 #### Panel controls
 
 The panel has the window controls every review app panel shares (see "Panel controls" in
 [code-review-app.md](code-review-app.md#panel-controls)), after its own `+ new`, `⟲` and `↗`:
 
-* **Minimize** (`▁`, `alt+c`) collapses the docked panel in the dock group (BMUX
-  `PanelGroupState::collapse`): to its title row at the bottom, to a strip on the right holding
-  its restore control (`❐`) and its name. The route takes the rest, and the divider does not
-  drag meanwhile. Without room to dock, a minimized panel is hidden and the route keeps the
-  keyboard. Opening or focusing the panel (`ctrl+k`, Ask AI) and closing it restore it, so the
-  state lasts for the run and is not saved with the size.
-* **Maximize** (`□`, `alt+z`, or a double click on the title row) zooms the focused panel over
-  the whole area, and in a review over the review's body (its header and footer stay); `❐`,
-  the same key, another double click or `esc` restores it, keeping the focus in the panel.
+* **Minimize** (`▁`, `alt+c`) collapses the panel in its layout: to its title row when it is
+  stacked with panels above or below it, to a strip holding its restore control (`❐`) and its
+  name beside others. The others take the room. Opening or focusing the panel from the keyboard
+  (`ctrl+k`, Ask AI) restores it; the state is the layout's (in a review, saved with its panels).
+* **Maximize** (`□`, `alt+z`, or a double click on the title row) shows the panel alone over its
+  layout's area (in a review the review's body; its header and footer stay); `❐`, the same key,
+  another double click or `esc` restores it, keeping the focus in the panel.
 * **Close** (`✕`, `alt+w`, or `ctrl+k` while focused) closes it.
-* **Grow and shrink** (`alt+=`, `alt+-`) move the docked panel's inner edge by four cells within
-  the dock limits, and **reset** (`alt+0`, or the palette's reset entry) forgets the dragged
-  shares; both are saved like a drag.
+* **Grow and shrink** (`alt+=`, `alt+-`) move the panel's edge by four cells within the layout's
+  limits, and **reset** (`alt+0`, or the palette's reset entry) forgets the resized shares; both
+  are saved like a drag.
+* **Move** (drag the title row) swaps it with another panel, docks it beside a panel or the
+  layout's edge, or stacks it behind a panel's tab; a tab drags back out.
 
-In a review, minimize collapses the panel within the review's group the same way (a strip at
-the right, its title row under the document), and the document takes the room.
-
-Right dock on home (at least 100 columns):
+At the right on home (at least 100 columns):
 
 ```
 ┌ Code reviews · bcode ──── 3 needs attention  [✦ Ask AI] ┐┌ ✦ Assistant · Retry backoff #103 ┐
@@ -204,7 +189,7 @@ Right dock on home (at least 100 columns):
 └─────────────────────────────────────────────────────────┘└──────────────────────────────────┘
 ```
 
-Bottom dock (fewer than 100 columns):
+Under the route (fewer than 100 columns):
 
 ```
 ┌ Retry backoff  +120 −40   [✦ AI] ┐
