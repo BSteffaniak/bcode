@@ -376,7 +376,7 @@ fn sidebar_reserves_chat_before_measuring_chrome_and_docks() {
         app.monitor_toggle_pin();
     }
     app.release_child_panel_focus();
-    for (width, reserved) in [(89, 0), (90, 26), (100, 32), (144, 36), (200, 38), (80, 0)] {
+    for (width, reserved) in [(89, 0), (90, 26), (100, 36), (144, 36), (200, 36), (80, 0)] {
         let area = Rect::new(2, 3, width, 30);
         let layout = prepare_frame(&mut app, area).unwrap();
         let chat = Rect::new(2, 3, width - reserved, 30);
@@ -398,11 +398,15 @@ fn sidebar_reserves_chat_before_measuring_chrome_and_docks() {
 #[test]
 fn sidebar_preference_and_centered_overlays_respect_chat_bounds() {
     let area = Rect::new(2, 3, 160, 40);
-    assert_eq!(split_sidebar(area, false, 48).first, area);
-    assert_eq!(split_sidebar(area, true, u16::MAX).first.width, 64);
-    let columns = split_sidebar(area, true, 48);
-    assert_eq!(columns.second.width, 48);
-    let body = columns.first;
+    let panels = crate::main_panels::MainPanels::new();
+    assert_eq!(panels.split(area).chat, area);
+    panels.set_pinned(true);
+    panels.set_requested_width(u16::MAX);
+    assert_eq!(panels.split(area).chat.width, 64);
+    panels.set_requested_width(48);
+    let columns = panels.split(area);
+    assert_eq!(columns.sidebar.width, 48);
+    let body = columns.chat;
     assert_eq!(monitor_overlay(body, false), Rect::new(26, 16, 64, 14));
     assert_eq!(monitor_overlay(body, true), Rect::new(4, 4, 108, 38));
     for width in 0..=5 {

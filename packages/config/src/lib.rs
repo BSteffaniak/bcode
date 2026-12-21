@@ -7995,12 +7995,16 @@ fn load_tui_state_from(path: &Path) -> Result<TuiState, ConfigError> {
 }
 
 /// Interactive sidebar preference, independent of temporary focus and viewport size.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedTuiSidebar {
     /// Keep the sidebar visible while typing.
     pub visible: bool,
     /// Requested columns; zero selects automatic sizing.
     pub width: u16,
+    /// The main screen's saved panel layout, opaque to configuration (the interactive TUI
+    /// owns its format). Absent in state written before panel layouts, which `visible` and
+    /// `width` then describe.
+    pub layout: Option<String>,
 }
 
 /// Read sidebar choices without making malformed optional fields invalidate other state.
@@ -8022,6 +8026,10 @@ pub fn load_tui_sidebar_from(path: &Path) -> Result<Option<SavedTuiSidebar>, Con
             .and_then(toml::Value::as_integer)
             .and_then(|value| u16::try_from(value).ok())
             .unwrap_or_default(),
+        layout: table
+            .get("layout")
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned),
     }))
 }
 
@@ -8029,7 +8037,7 @@ pub fn load_tui_sidebar_from(path: &Path) -> Result<Option<SavedTuiSidebar>, Con
 ///
 /// # Errors
 /// Returns an error if the existing state cannot be read, parsed or atomically updated.
-pub fn set_tui_sidebar_at(path: &Path, sidebar: SavedTuiSidebar) -> Result<PathBuf, ConfigError> {
+pub fn set_tui_sidebar_at(path: &Path, sidebar: &SavedTuiSidebar) -> Result<PathBuf, ConfigError> {
     update_tui_state(path, |state| {
         let mut table = match state.extra.remove("sidebar") {
             Some(toml::Value::Table(table)) => table,
@@ -8040,6 +8048,14 @@ pub fn set_tui_sidebar_at(path: &Path, sidebar: SavedTuiSidebar) -> Result<PathB
             "width".to_owned(),
             toml::Value::Integer(i64::from(sidebar.width)),
         );
+        match &sidebar.layout {
+            Some(layout) => {
+                table.insert("layout".to_owned(), toml::Value::String(layout.clone()));
+            }
+            None => {
+                table.remove("layout");
+            }
+        }
         state
             .extra
             .insert("sidebar".to_owned(), toml::Value::Table(table));
@@ -12040,17 +12056,23 @@ enabled = false
             SavedTuiSidebar {
                 visible: true,
                 width: 42,
+                layout: None,
+            },
+            SavedTuiSidebar {
+                visible: true,
+                width: 30,
+                layout: Some("{\"root\":{\"Panel\":\"Chat\"}}".to_owned()),
             },
             SavedTuiSidebar::default(),
         ] {
-            set_tui_sidebar_at(&path, sidebar).unwrap();
+            set_tui_sidebar_at(&path, &sidebar).unwrap();
             assert_eq!(load_tui_sidebar_from(&path).unwrap(), Some(sidebar));
             let state = load_tui_state_from(&path).unwrap();
             assert_eq!(state.theme.name.as_deref(), Some("nord"));
             assert_eq!(state.extra["sidebar"]["future"].as_integer(), Some(42));
         }
         std::fs::write(&path, "[broken").unwrap();
-        assert!(set_tui_sidebar_at(&path, SavedTuiSidebar::default()).is_err());
+        assert!(set_tui_sidebar_at(&path, &SavedTuiSidebar::default()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[broken");
     }
 

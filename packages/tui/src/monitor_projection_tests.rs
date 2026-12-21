@@ -69,7 +69,7 @@ fn switcher_search_reaches_collapsed_settled_sessions() {
 #[test]
 fn sidebar_preference_outlives_switcher_and_management_focus() {
     let (mut app, _) = fixture(&[vec![Running]]);
-    assert_eq!(app.sidebar_width(), 0);
+    assert_eq!(app.sidebar_width(), 36);
     app.restore_sidebar(true, 36);
     assert!(app.child_panel_open() && !app.child_panel_focused());
     app.focus_sidebar();
@@ -97,7 +97,7 @@ fn sidebar_preference_outlives_switcher_and_management_focus() {
     app.monitor_toggle_pin();
     assert!(app.monitor_pinned() && !app.child_panel_focused());
     app.set_sidebar_width(0);
-    assert_eq!(app.sidebar_width(), 0);
+    assert_eq!(app.sidebar_width(), 36);
 }
 
 #[test]

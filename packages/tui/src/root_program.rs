@@ -290,8 +290,8 @@ pub struct BcodeRuntimeModel {
     pub committed_hits: bmux_tui::hit::HitMap,
     /// Consume the matching drag/release even if dismissal has reflowed the shell.
     monitor_press: Option<bmux_tui::event::MouseButton>,
-    /// Right boundary of the committed sidebar at divider press, even after reflow.
-    monitor_resize_right: Option<u16>,
+    /// The panel chrome's hover feedback changed; repaint when the event's route finishes.
+    panel_hover_redraw: bool,
     monitor_click: Option<(
         bcode_session_models::SessionId,
         bmux_text_edit::pointer::ClickTracker,
@@ -1319,7 +1319,7 @@ impl BcodeRuntimeModel {
             presentation_damage: bmux_tui::damage::Damage::Full,
             committed_hits: bmux_tui::hit::HitMap::default(),
             monitor_press: None,
-            monitor_resize_right: None,
+            panel_hover_redraw: false,
             monitor_click: None,
             committed_selection: bmux_tui::selection::SelectionScene::new(),
             committed_visual_targets: Vec::new(),
@@ -1592,6 +1592,11 @@ impl BcodeRuntimeModel {
         &mut self,
         damage: super::invalidation::UiInvalidation,
     ) -> super::invalidation::UiInvalidation {
+        let damage = if std::mem::take(&mut self.panel_hover_redraw) {
+            damage.merge(super::invalidation::UiInvalidation::Structural)
+        } else {
+            damage
+        };
         damage.merge(self.synchronize_screen())
     }
 
@@ -1972,6 +1977,64 @@ impl BcodeRuntimeModel {
         }
     }
 
+    /// Give the main panel layout's chrome (the sidebar's title row and window controls,
+    /// its border and the divider) the pointer: presses on it, the drags and releases of a
+    /// gesture it took, and pointer moves for its hover feedback.
+    fn route_panel_mouse(
+        &mut self,
+        mouse: bmux_tui::event::MouseEvent,
+    ) -> Option<super::invalidation::UiInvalidation> {
+        use super::invalidation::UiInvalidation;
+        use super::monitor_presentation::MonitorAction;
+        use bmux_tui::event::MouseEventKind;
+        if self.loop_state.modal_foreground() {
+            self.chat.app.main_panels().cancel_gesture();
+            return None;
+        }
+        let layout = self.committed_layout?;
+        let hit = self.committed_hits.hit_mouse(mouse);
+        let key = hit.as_ref().map(|hit| hit.id().as_str());
+        let on_chrome = matches!(mouse.kind, MouseEventKind::Down(_))
+            && (key.is_some_and(|key| {
+                key.strip_prefix(super::main_panels::LAYOUT_ID)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            }) || (layout.sidebar().contains(mouse.position)
+                && key != Some("child-monitor-panel")
+                && key.and_then(MonitorAction::from_key).is_none()));
+        let sidebar_chrome = super::render::sidebar_chrome(&self.chat.app, layout.sidebar().width);
+        let pinned = self.chat.app.monitor_pinned();
+        let mut hover_changed = false;
+        let routed = self.chat.app.main_panels().mouse(
+            mouse,
+            self.committed_area,
+            &sidebar_chrome,
+            on_chrome,
+            &mut hover_changed,
+        );
+        // Hover feedback repaints when the event's route finishes, whoever handles it.
+        self.panel_hover_redraw |= hover_changed;
+        let changed = routed?;
+        let panels = self.chat.app.main_panels();
+        if (pinned && !panels.pinned())
+            || (panels.sidebar_minimized() && self.chat.app.sidebar_focused())
+        {
+            // Closed or minimized from its title row: input returns to the chat (a focused
+            // monitor with no pane would open the switcher).
+            self.chat.app.release_child_panel_focus();
+        } else if matches!(mouse.kind, MouseEventKind::Down(_))
+            && panels.focused_sidebar()
+            && !self.chat.app.child_panel_focused()
+        {
+            self.take_monitor_focus();
+            self.chat.app.focus_sidebar();
+        }
+        Some(if changed {
+            UiInvalidation::Structural
+        } else {
+            UiInvalidation::None
+        })
+    }
+
     fn monitor_capture(
         &mut self,
         mouse: bmux_tui::event::MouseEvent,
@@ -1981,26 +2044,13 @@ impl BcodeRuntimeModel {
         match mouse.kind {
             MouseEventKind::Down(_) => {
                 self.monitor_press = None;
-                self.monitor_resize_right = None;
             }
             MouseEventKind::Up(button) if self.monitor_press == Some(button) => {
                 self.monitor_press = None;
-                self.monitor_resize_right = None;
                 return Some(UiInvalidation::None);
             }
             MouseEventKind::Drag(button) if self.monitor_press == Some(button) => {
                 self.monitor_click = None;
-                if let Some(right) = self.monitor_resize_right
-                    && !self.loop_state.modal_foreground()
-                    && self.chat.app.monitor_pinned()
-                    && !self.chat.app.monitor_overlay()
-                {
-                    let width = right.saturating_sub(mouse.position.x).max(1);
-                    if self.chat.app.sidebar_width() != width {
-                        self.chat.app.set_sidebar_width(width);
-                        return Some(UiInvalidation::Structural);
-                    }
-                }
                 return Some(UiInvalidation::None);
             }
             _ => {}
@@ -2036,7 +2086,9 @@ impl BcodeRuntimeModel {
             StripAction::Attention if self.chat.app.select_next_attention() => {
                 self.review_workspace_request();
             }
-            StripAction::Sidebar if super::render::sidebar_fits(self.committed_area) => {
+            StripAction::Sidebar
+                if super::render::sidebar_fits(&self.chat.app, self.committed_area) =>
+            {
                 self.chat.app.toggle_sidebar();
             }
             StripAction::Sidebar | StripAction::Attention => {
@@ -2073,6 +2125,9 @@ impl BcodeRuntimeModel {
         use super::monitor_presentation::MonitorAction;
         use bmux_tui::event::{MouseButton, MouseEventKind};
 
+        if let Some(damage) = self.route_panel_mouse(mouse) {
+            return Some(damage);
+        }
         if let Some(damage) = self.monitor_capture(mouse) {
             return Some(damage);
         }
@@ -2106,12 +2161,6 @@ impl BcodeRuntimeModel {
             return None;
         }
         let action = key.and_then(MonitorAction::from_key);
-        let panel = self
-            .committed_hits
-            .regions()
-            .iter()
-            .find(|hit| hit.id.as_str() == "child-monitor-panel")
-            .map(|hit| hit.area);
         let overlay = self.chat.app.monitor_overlay()
             || self
                 .committed_layout
@@ -2150,13 +2199,6 @@ impl BcodeRuntimeModel {
                         self.chat.app.toggle_sidebar();
                     }
                     return Some(UiInvalidation::Structural);
-                }
-                if !overlay
-                    && let Some(area) = panel
-                    && mouse.position.x == area.x
-                {
-                    self.monitor_resize_right = Some(area.right());
-                    return Some(UiInvalidation::None);
                 }
                 self.take_monitor_focus();
                 if !overlay {
@@ -9770,14 +9812,16 @@ mod tests {
         use bmux_tui::hit::HitRegion;
         let mut model = root_test_model();
         model.chat.app.restore_sidebar(true, 32);
-        model.committed_hits.push(HitRegion::new(
-            "child-monitor-panel",
-            Rect::new(88, 0, 32, 24),
-        ));
+        let mut bytes = Vec::new();
+        let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 120, 24));
+        paint_focused_owner_for_root_test(&mut model, &mut terminal);
+        let sidebar = model.committed_layout.unwrap().sidebar();
+        assert_eq!(sidebar, Rect::new(88, 0, 32, 24));
         model
             .committed_hits
             .push(HitRegion::new("composer", Rect::new(0, 19, 88, 4)));
         let press = MouseEventKind::Down(MouseButton::Left);
+        // The layout's divider handle is the sidebar's left border.
         for (kind, x) in [
             (press, 88),
             (MouseEventKind::Drag(MouseButton::Left), 76),
@@ -9810,6 +9854,47 @@ mod tests {
         assert!(model.route_monitor_mouse(close).is_some());
         assert!(!model.chat.app.monitor_pinned());
         drop(model);
+    }
+
+    #[tokio::test]
+    async fn sidebar_title_click_focuses_and_double_click_maximizes() {
+        use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
+        use bmux_tui::geometry::{Point, Rect};
+        let mut model = root_test_model();
+        model.chat.app.restore_sidebar(true, 32);
+        let mut bytes = Vec::new();
+        let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, Rect::new(0, 0, 120, 24));
+        let title = Point::new(100, 0);
+        let click = |model: &mut super::BcodeRuntimeModel| {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                let event = bmux_tui::event::Event::Mouse(MouseEvent::new(kind, title));
+                let _ = model.route_terminal_event(event);
+            }
+        };
+        paint_focused_owner_for_root_test(&mut model, &mut terminal);
+        click(&mut model);
+        paint_focused_owner_for_root_test(&mut model, &mut terminal);
+        assert!(model.chat.app.child_panel_focused());
+        // A second click right away is a double click: the sidebar fills the screen and
+        // keeps input.
+        click(&mut model);
+        paint_focused_owner_for_root_test(&mut model, &mut terminal);
+        assert!(model.chat.app.child_panel_focused());
+        assert_eq!(
+            model.committed_layout.unwrap().sidebar(),
+            Rect::new(0, 0, 120, 24)
+        );
+        // Input back in the chat brings the chat back.
+        model.chat.app.release_child_panel_focus();
+        paint_focused_owner_for_root_test(&mut model, &mut terminal);
+        assert_eq!(
+            model.committed_layout.unwrap().sidebar(),
+            Rect::new(88, 0, 32, 24)
+        );
+        drop(terminal);
     }
 
     #[tokio::test]

@@ -47,10 +47,17 @@ previous session when available, which need not be the current session's parent.
 For a **passive sidebar**, press `Ctrl+Shift+G` in chat or `p` in the monitor.
 Both toggle pinning; `p` also returns focus to chat. Wheel over the sidebar to move
 the selection without taking keyboard focus or opening a session. Press `Alt+G` to
-focus the pinned sidebar. `Esc` releases focus without unpinning it. The TUI remembers
-visibility and requested width in interactive state. Where a resize handle is available,
-drag the divider between chat and the sidebar to adjust the width. The sidebar yields
-space to chat and hides below 90 columns without changing the pin preference.
+focus the pinned sidebar. `Esc` releases focus without unpinning it.
+
+The sidebar is a panel beside the chat. Drag its border next to the chat to resize it.
+Its title row has minimize, maximize and close controls (shown while it is focused or
+under the pointer); double-click the title to maximize or restore it, and `Esc` (input
+back in the chat) restores it too. Drag the title to dock the sidebar on the other side
+of the chat, or above or below it. The TUI
+remembers this arrangement, with visibility and size, in interactive state. The sidebar
+yields space to the chat (which keeps at least 64 columns beside it), hides below 90
+columns or when the terminal is too short, and the chat shows alone below 10 rows.
+Giving way never changes the pin preference; closing it from its title row unpins it.
 
 Press `e` with monitor focus to open the **expanded manager** for more detail;
 press `e` again to return to the quick switcher. Neither changes the pin preference.

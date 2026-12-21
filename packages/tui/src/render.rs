@@ -162,7 +162,7 @@ use bmux_tui::composition::TextBlock;
 use bmux_tui::frame::Frame;
 use bmux_tui::geometry::Rect;
 use bmux_tui::hit::{HitRegion, HitRole};
-use bmux_tui::layout::{Direction, Split, centered, split_trailing};
+use bmux_tui::layout::centered;
 use bmux_tui::paint::{LocalRect, PaintCx};
 use bmux_tui::prelude::{Line, Span, Style};
 #[cfg(test)]
@@ -353,10 +353,16 @@ impl TuiTheme {
 /// Prepared geometry for one TUI frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameLayout {
+    /// The whole frame the main panels share.
+    full: Rect,
+    /// The chat column.
     area: Rect,
     header: Rect,
     pub(crate) body: Rect,
+    /// Where the monitor paints: the sidebar body's pane, or an overlay over the body.
     monitor: Rect,
+    /// The sidebar pane, chrome included; empty while it is not shown.
+    sidebar: Rect,
     monitor_focused: bool,
     activity: Rect,
     status: Rect,
@@ -404,31 +410,18 @@ pub fn transcript_area_for_frame(app: &BmuxApp, area: Rect) -> Rect {
     if area.is_empty() {
         return area;
     }
-    screen_rows(app, chat_columns(app, area).first).body
+    screen_rows(app, chat_columns(app, area).chat).body
 }
 
-fn chat_columns(app: &BmuxApp, area: Rect) -> Split {
-    split_sidebar(area, app.monitor_pinned(), app.sidebar_width())
+fn chat_columns(app: &BmuxApp, area: Rect) -> crate::main_panels::MainSplit {
+    app.main_panels().split(area)
 }
 
-/// A narrower frame uses the switcher instead of a pinned column.
+/// Whether a pinned sidebar would show in `area`; where it would not, the switcher stands
+/// in for it.
 #[must_use]
-pub const fn sidebar_fits(area: Rect) -> bool {
-    area.width >= 90
-}
-
-fn split_sidebar(area: Rect, pinned: bool, requested: u16) -> Split {
-    let width = if !pinned || !sidebar_fits(area) {
-        0
-    } else {
-        let preferred = if requested == 0 {
-            (area.width / 4).clamp(32, 38)
-        } else {
-            requested
-        };
-        preferred.min(area.width.saturating_sub(64))
-    };
-    split_trailing(area, Direction::Horizontal, width)
+pub fn sidebar_fits(app: &BmuxApp, area: Rect) -> bool {
+    app.main_panels().sidebar_fits(area)
 }
 
 /// The rows of the chat column, measured after reserving the sidebar.
@@ -517,6 +510,7 @@ pub fn prepare_chrome_with_bottom_dock(
     if area.is_empty() {
         app.queue_recovery.settings_visible = false;
     }
+    app.main_panels().sync_focus(app.sidebar_focused());
     let layout = frame_layout(app, area)?;
     app.set_composer_content_area(layout.composer_content);
     let (layout, dock) = layout.with_bottom_dock(dock_height);
@@ -531,6 +525,7 @@ pub fn prepare_chrome_with_takeover_dock(
     area: Rect,
     dock_height: u16,
 ) -> Option<(FrameLayout, Rect)> {
+    app.main_panels().sync_focus(app.sidebar_focused());
     let layout = frame_layout(app, area)?;
     app.set_composer_content_area(layout.composer_content);
     Some(layout.with_takeover_dock(dock_height))
@@ -547,22 +542,9 @@ pub fn render(app: &mut BmuxApp, frame: &mut PaintCx<'_, '_>) {
     }
 }
 
-/// Paint child monitor using the public terminal acceptance interface.
-fn paint_child_monitor(
-    app: &BmuxApp,
-    frame: &mut PaintCx<'_, '_>,
-    layout: FrameLayout,
-    intersects: impl Fn(Rect) -> bool,
-) {
-    use super::monitor_presentation::{MonitorAction, MonitorStyles};
-    let area = layout.monitor;
-    if area.is_empty() || !intersects(area) {
-        return;
-    }
-    // Clear covered transcript hits, images and selection before painting the shell.
-    frame.occlude(LocalRect::terminal(area));
-    let theme = TuiTheme::for_app(app);
-    let styles = MonitorStyles {
+/// The monitor's styles from the theme.
+fn monitor_styles(app: &BmuxApp, theme: &TuiTheme) -> super::monitor_presentation::MonitorStyles {
+    super::monitor_presentation::MonitorStyles {
         text: theme.text,
         muted: theme.muted,
         border: theme.border,
@@ -576,7 +558,76 @@ fn paint_child_monitor(
         info: theme.info,
         warning: theme.warning,
         error: theme.error,
+    }
+}
+
+/// The sidebar pane's title row and chrome: the monitor's raised surface framed by the
+/// theme's border, focused like the monitor's own overlay frame.
+pub fn sidebar_chrome(app: &BmuxApp, width: u16) -> crate::main_panels::SidebarChrome {
+    let theme = TuiTheme::for_app(app);
+    let styles = monitor_styles(app, &theme);
+    let mut chrome = bmux_tui_components::panel_layout::PanelChrome::from(
+        app.presented_theme().component_theme(),
+    );
+    let surface = Style {
+        bg: styles.raised.bg,
+        ..Style::new()
     };
+    chrome.pane.background = Some(styles.raised);
+    chrome.pane.border = surface.patch(theme.border);
+    chrome.pane.focused_border = surface.patch(theme.focused);
+    chrome.pane.title = theme.text.add_modifier(Modifier::BOLD);
+    chrome.pane.focused_title = theme.focused.add_modifier(Modifier::BOLD);
+    chrome.control = surface.patch(theme.muted);
+    chrome.control_hover = surface.patch(theme.text).add_modifier(Modifier::BOLD);
+    chrome.close_hover = surface.patch(theme.error).add_modifier(Modifier::BOLD);
+    chrome.divider_hover = surface.patch(theme.focused);
+    chrome.divider_active = surface.patch(theme.focused).add_modifier(Modifier::BOLD);
+    chrome.drop = theme.selection;
+    crate::main_panels::SidebarChrome {
+        title: super::monitor_presentation::pane_title(&app.monitor_context(), width, styles),
+        chrome,
+    }
+}
+
+/// Paint the sidebar pane and the child monitor (in the pane, or as an overlay over the
+/// body) using the public terminal acceptance interface.
+fn paint_child_monitor(
+    app: &BmuxApp,
+    frame: &mut PaintCx<'_, '_>,
+    layout: FrameLayout,
+    intersects: impl Fn(Rect) -> bool,
+) {
+    use super::monitor_presentation::MonitorAction;
+    let overlay = layout.monitor != layout.sidebar;
+    let pane_body = if !layout.sidebar.is_empty() && intersects(layout.sidebar) {
+        // Clear covered transcript hits, images and selection before painting the pane.
+        frame.occlude(LocalRect::terminal(layout.sidebar));
+        app.main_panels().paint(
+            layout.full,
+            &sidebar_chrome(app, layout.sidebar.width),
+            frame,
+        )
+    } else {
+        None
+    };
+    let area = if overlay {
+        layout.monitor
+    } else {
+        match pane_body {
+            Some(body) if !layout.monitor.is_empty() => body,
+            _ => return,
+        }
+    };
+    if area.is_empty() || !intersects(area) {
+        return;
+    }
+    if overlay {
+        // Clear covered transcript hits, images and selection before painting the shell.
+        frame.occlude(LocalRect::terminal(area));
+    }
+    let theme = TuiTheme::for_app(app);
+    let styles = monitor_styles(app, &theme);
     // Borders, empty rows and footer belong to the panel too, below its actions.
     frame.push_hit(
         HitRegion::new("child-monitor-panel", area)
@@ -603,7 +654,12 @@ fn paint_child_monitor(
             |cx| component.paint(&node, cx),
         );
     }
-    for hit in super::monitor_presentation::paint_with_context(
+    let paint = if overlay {
+        super::monitor_presentation::paint_with_context
+    } else {
+        super::monitor_presentation::paint_in_pane
+    };
+    for hit in paint(
         &presentation,
         &context,
         area,
@@ -666,7 +722,7 @@ pub fn render_prepared_damage_with(
     chrome: FrameChrome,
     intersects: impl Fn(Rect) -> bool,
 ) {
-    if layout.area.is_empty() {
+    if layout.full.is_empty() {
         app.queue_recovery.settings_visible = false;
         return;
     }
@@ -674,6 +730,11 @@ pub fn render_prepared_damage_with(
     set_focus_phase(app.focus_phase());
     let theme = TuiTheme::for_app(app);
     paint_child_monitor(app, frame, layout, &intersects);
+    if layout.area.is_empty() {
+        // The sidebar is maximized over the chat column.
+        app.queue_recovery.settings_visible = false;
+        return;
+    }
     if intersects(layout.header) {
         render_header_damage(app, layout.header, frame, &theme);
     }
@@ -751,6 +812,10 @@ pub fn render_prepared_damage_with(
             |cx| component.paint(&measured, cx),
         );
     }
+    // A panel drag previews where it goes over everything the chat painted.
+    if let Some(preview) = app.main_panels().drop_preview(layout.full) {
+        frame.restyle(LocalRect::terminal(preview), theme.selection);
+    }
     let enabled = !app.composer().text().trim().is_empty();
     super::composer_submit::paint_menu(
         &mut app.composer_submit,
@@ -813,6 +878,12 @@ impl FrameLayout {
         self
     }
 
+    /// The sidebar pane, chrome included; empty while it is not shown.
+    #[must_use]
+    pub const fn sidebar(self) -> Rect {
+        self.sidebar
+    }
+
     /// A stationary popover must not scroll with the transcript behind it.
     #[must_use]
     pub(crate) const fn monitor_overlays_body(self) -> bool {
@@ -846,10 +917,12 @@ fn frame_layout(app: &BmuxApp, area: Rect) -> Option<FrameLayout> {
         return None;
     }
 
-    let Split {
-        first: area,
-        second: monitor,
-    } = chat_columns(app, area);
+    let full = area;
+    let crate::main_panels::MainSplit {
+        chat: area,
+        sidebar,
+        sidebar_open,
+    } = chat_columns(app, full);
     let ScreenRows {
         header,
         body,
@@ -859,10 +932,16 @@ fn frame_layout(app: &BmuxApp, area: Rect) -> Option<FrameLayout> {
         composer,
     } = screen_rows(app, area);
     Some(FrameLayout {
+        full,
         area,
         header,
         body,
-        monitor,
+        monitor: if sidebar_open {
+            sidebar
+        } else {
+            Rect::new(sidebar.x, sidebar.y, 0, sidebar.height)
+        },
+        sidebar,
         monitor_focused: false,
         activity,
         status,

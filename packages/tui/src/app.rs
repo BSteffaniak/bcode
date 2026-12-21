@@ -317,6 +317,8 @@ pub struct BmuxApp {
     child_activity: Option<bcode_session_models::SessionActivityPage>,
     child_activity_error: Option<String>,
     child_panel: ChildPanelPresentation,
+    /// The chat column and the sidebar, with the sidebar's visibility and size.
+    main_panels: crate::main_panels::MainPanels,
     /// A transcript page holds keyboard focus, so the composer presents as unfocused.
     page_keyboard_focus: bool,
     child_panel_selected: usize,
@@ -535,6 +537,7 @@ impl BmuxApp {
             child_activity: None,
             child_activity_error: None,
             child_panel: ChildPanelPresentation::default(),
+            main_panels: crate::main_panels::MainPanels::new(),
             page_keyboard_focus: false,
             child_panel_selected: 0,
             monitor: monitor::MonitorState::default(),
@@ -651,7 +654,7 @@ impl BmuxApp {
                 .clone_from(&source.managed_composer.placement);
         }
         self.apply_tui_config(source.tui_config().clone());
-        self.restore_sidebar(source.monitor_pinned(), source.sidebar_width());
+        self.restore_main_panels(&source.main_panels);
         // Dispatch keeps the runtime registry across app reconstruction, including plugin bindings.
         self.set_effective_keymap(source.shared_effective_keymap());
         self.launch_permission_mode = source.launch_permission_mode;
@@ -1579,8 +1582,20 @@ impl BmuxApp {
 
     /// Persistent sidebar preference, independent of available space and focus.
     #[must_use]
-    pub const fn monitor_pinned(&self) -> bool {
-        self.child_panel.pinned
+    pub fn monitor_pinned(&self) -> bool {
+        self.main_panels.pinned()
+    }
+
+    /// The main screen's panel layout: the chat column and the sidebar.
+    #[must_use]
+    pub(crate) const fn main_panels(&self) -> &crate::main_panels::MainPanels {
+        &self.main_panels
+    }
+
+    /// Whether the pinned sidebar owns input.
+    #[must_use]
+    pub(crate) const fn sidebar_focused(&self) -> bool {
+        matches!(self.child_panel.focus, MonitorFocus::Sidebar)
     }
 
     #[must_use]
@@ -1607,7 +1622,7 @@ impl BmuxApp {
     }
 
     pub(crate) fn toggle_sidebar(&mut self) {
-        self.child_panel.pinned = !self.monitor_pinned();
+        self.main_panels.set_pinned(!self.monitor_pinned());
         if self.monitor_pinned() && !self.monitor_overlay() {
             self.request_monitor_refresh();
         } else if !self.monitor_pinned() && !self.monitor_overlay() {
@@ -1623,16 +1638,36 @@ impl BmuxApp {
         }
     }
 
-    pub(crate) const fn set_sidebar_width(&mut self, width: u16) {
-        self.child_panel.width = width;
+    /// Request `width` sidebar columns; zero returns to the default size.
+    #[cfg(test)]
+    pub(crate) fn set_sidebar_width(&self, width: u16) {
+        self.main_panels.set_requested_width(width);
     }
 
-    /// Preferred columns before layout constraints; zero requests automatic sizing.
+    /// Requested sidebar columns before layout constraints (the default until the user sizes it).
     #[must_use]
-    pub(crate) const fn sidebar_width(&self) -> u16 {
-        self.child_panel.width
+    pub(crate) fn sidebar_width(&self) -> u16 {
+        self.main_panels.requested_width()
     }
 
+    /// Take over another app's panel layout, refreshing a pinned sidebar.
+    pub(crate) fn restore_main_panels(&mut self, panels: &crate::main_panels::MainPanels) {
+        self.main_panels.clone_from(panels);
+        self.main_panels.cancel_gesture();
+        if self.monitor_pinned() && !self.monitor_overlay() {
+            self.request_monitor_refresh();
+        }
+    }
+
+    /// Restore the saved sidebar: its saved layout, or the visibility and width saved
+    /// before panel layouts.
+    pub(crate) fn load_sidebar(&mut self, sidebar: &bcode_config::SavedTuiSidebar) {
+        let panels = crate::main_panels::MainPanels::new();
+        panels.load(sidebar);
+        self.restore_main_panels(&panels);
+    }
+
+    #[cfg(test)]
     pub(crate) fn restore_sidebar(&mut self, pinned: bool, width: u16) {
         self.set_sidebar_width(width);
         if pinned != self.monitor_pinned() {
@@ -1682,7 +1717,7 @@ impl BmuxApp {
 
     /// Whether the monitor is visible, including a pinned overview.
     #[must_use]
-    pub const fn child_panel_open(&self) -> bool {
+    pub fn child_panel_open(&self) -> bool {
         self.monitor_pinned() || self.monitor_overlay()
     }
 
@@ -7595,8 +7630,6 @@ mod tests {
 /// Sidebar preferences outlive transient monitor input ownership.
 #[derive(Debug, Clone, Default)]
 struct ChildPanelPresentation {
-    pinned: bool,
-    width: u16,
     focus: MonitorFocus,
     searching: bool,
 }

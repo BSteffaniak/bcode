@@ -1,5 +1,7 @@
-//! Remember the requested sidebar, not its transient focus or rendered size.
+//! Remember the requested sidebar and the main screen's panel layout, not transient focus
+//! or rendered size.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -8,10 +10,12 @@ use tokio::sync::watch;
 
 use crate::app::BmuxApp;
 
-const fn snapshot(app: &BmuxApp) -> SavedTuiSidebar {
+/// The saved layout, plus the visibility and width older versions read.
+fn snapshot(app: &BmuxApp) -> SavedTuiSidebar {
     SavedTuiSidebar {
         visible: app.monitor_pinned(),
         width: app.sidebar_width(),
+        layout: Some(app.main_panels().save_text()),
     }
 }
 
@@ -19,6 +23,8 @@ const fn snapshot(app: &BmuxApp) -> SavedTuiSidebar {
 pub struct SidebarWriter {
     latest: watch::Sender<SavedTuiSidebar>,
     worker: tokio::task::JoinHandle<()>,
+    /// The layout generation last observed, so unchanged layouts are not serialized again.
+    observed: Cell<Option<u64>>,
 }
 
 impl SidebarWriter {
@@ -28,7 +34,7 @@ impl SidebarWriter {
     }
 
     fn start_at(path: PathBuf, initial: SavedTuiSidebar) -> Self {
-        let (latest, mut changes) = watch::channel(initial);
+        let (latest, mut changes) = watch::channel(initial.clone());
         let worker = tokio::spawn(async move {
             let mut saved = initial;
             while changes.changed().await.is_ok() {
@@ -38,13 +44,14 @@ impl SidebarWriter {
                     tokio::time::timeout(Duration::from_millis(350), changes.changed()).await,
                     Ok(Ok(()))
                 ) {}
-                let sidebar = *changes.borrow_and_update();
+                let sidebar = changes.borrow_and_update().clone();
                 if sidebar == saved {
                     continue;
                 }
                 let target = path.clone();
+                let written = sidebar.clone();
                 let write = tokio::task::spawn_blocking(move || {
-                    bcode_config::set_tui_sidebar_at(&target, sidebar)
+                    bcode_config::set_tui_sidebar_at(&target, &written)
                 });
                 if matches!(write.await, Ok(Ok(_))) {
                     saved = sidebar;
@@ -53,10 +60,18 @@ impl SidebarWriter {
                 }
             }
         });
-        Self { latest, worker }
+        Self {
+            latest,
+            worker,
+            observed: Cell::new(None),
+        }
     }
 
     pub(crate) fn observe(&self, app: &BmuxApp) {
+        let generation = app.main_panels().generation();
+        if self.observed.replace(Some(generation)) == Some(generation) {
+            return;
+        }
         let next = snapshot(app);
         if next != *self.latest.borrow() {
             self.latest.send_replace(next);
@@ -81,11 +96,12 @@ mod tests {
         let path = temp.path().join("tui.toml");
         let mut app = BmuxApp::new_with_history(None, &[], &[]);
         let initial = snapshot(&app);
-        let writer = SidebarWriter::start_at(path.clone(), initial);
+        let writer = SidebarWriter::start_at(path.clone(), initial.clone());
         writer.observe(&app);
         app.restore_sidebar(!initial.visible, 48);
         writer.observe(&app);
         app.restore_sidebar(initial.visible, initial.width);
+        assert_eq!(snapshot(&app), initial);
         writer.observe(&app);
         drop(app);
         writer.finish().await;
@@ -107,12 +123,12 @@ mod tests {
         writer.observe(&app);
         drop(app);
         writer.finish().await;
-        assert_eq!(
-            bcode_config::load_tui_sidebar_from(&path).unwrap(),
-            Some(SavedTuiSidebar {
-                visible: true,
-                width: 48
-            })
-        );
+        let saved = bcode_config::load_tui_sidebar_from(&path).unwrap().unwrap();
+        assert!(saved.visible);
+        assert_eq!(saved.width, 48);
+        let restored = crate::main_panels::MainPanels::new();
+        restored.load(&saved);
+        assert!(restored.pinned());
+        assert_eq!(restored.requested_width(), 48);
     }
 }

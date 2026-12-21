@@ -226,8 +226,9 @@ separate operations.
 | `Alt+O` | Switch to the previous session, if available | `tui.session.previous` |
 
 The activity strip doesn't take keyboard focus. With the sidebar passive, the wheel
-over it moves the selection while typing still goes to chat. Where available, drag
-the sidebar divider to resize it. See the [session monitor](child-sessions.md#session-monitor)
+over it moves the selection while typing still goes to chat. Drag the sidebar's border
+to resize it, or its title to dock it elsewhere; its title row has window controls.
+See the [session monitor](child-sessions.md#session-monitor)
 for preview limits, unread counts and child permissions.
 
 | Monitor default | Action with list focus (`monitor` scope) |

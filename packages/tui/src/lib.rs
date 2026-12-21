@@ -51,6 +51,7 @@ pub(crate) mod inspector_render;
 pub(crate) mod interactive_surface;
 pub(crate) mod invalidation;
 pub(crate) mod keymap;
+mod main_panels;
 pub(crate) mod markdown_activation;
 pub(crate) mod markdown_image;
 pub(crate) mod markdown_mermaid;

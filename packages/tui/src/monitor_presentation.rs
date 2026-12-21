@@ -347,6 +347,48 @@ pub fn paint_with_context(
     theme: MonitorStyles,
     frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
 ) -> Vec<MonitorHit> {
+    paint_monitor(presentation, context, area, focused, theme, true, frame)
+}
+
+/// Paint the sidebar's lists into the body of a pane whose title row already names it and
+/// carries its window controls: no header row and no close action of its own.
+#[must_use]
+pub fn paint_in_pane(
+    presentation: &MonitorPresentation,
+    context: &MonitorContext,
+    area: bmux_tui::geometry::Rect,
+    focused: bool,
+    theme: MonitorStyles,
+    frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
+) -> Vec<MonitorHit> {
+    paint_monitor(presentation, context, area, focused, theme, false, frame)
+}
+
+/// The sidebar pane's title: what the monitor's own header row says.
+#[must_use]
+pub fn pane_title(
+    context: &MonitorContext,
+    width: u16,
+    theme: MonitorStyles,
+) -> bmux_tui::prelude::Line {
+    use bmux_tui::prelude::{Line, Span};
+    let mut spans = vec![Span::raw(" Sessions")];
+    if context.tree && width >= 30 {
+        spans.push(Span::styled(" · Tree", theme.muted));
+    }
+    spans.push(Span::raw(" "));
+    Line::from_spans(spans)
+}
+
+fn paint_monitor(
+    presentation: &MonitorPresentation,
+    context: &MonitorContext,
+    area: bmux_tui::geometry::Rect,
+    focused: bool,
+    theme: MonitorStyles,
+    header: bool,
+    frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
+) -> Vec<MonitorHit> {
     use bmux_tui::composition::{Surface, TextBlock};
     use bmux_tui::geometry::Rect;
     use bmux_tui::paint::LocalRect;
@@ -394,7 +436,7 @@ pub fn paint_with_context(
         return Vec::new();
     }
     let mut hits = Vec::new();
-    let body = if inner.height > 1 {
+    let body = if header && inner.height > 1 {
         let header = Rect::new(inner.x, inner.y, inner.width, 1);
         if let Some(close) = paint_header(header, context, focused, theme, frame) {
             hits.push(close);

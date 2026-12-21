@@ -526,7 +526,7 @@ fn apply_initial_config(
     Option<bcode_config::StreamingPresentationOverride>,
 ) {
     if let Some(sidebar) = appearance.sidebar {
-        chat.app.restore_sidebar(sidebar.visible, sidebar.width);
+        chat.app.load_sidebar(&sidebar);
     }
     let Ok(config) = config else {
         chat.start_effect(TuiEffect::LoadConfig);
@@ -2213,15 +2213,20 @@ mod saved_appearance_tests {
 
     #[tokio::test]
     async fn startup_restores_sidebar_visibility_and_requested_width() {
-        for (visible, width) in [(true, 48), (false, 42), (true, 0)] {
+        // Zero, the automatic width older versions saved, is the default width.
+        for (visible, width, requested) in [(true, 48, 48), (false, 42, 42), (true, 0, 36)] {
             let chat = start(SavedAppearance {
-                sidebar: Some(bcode_config::SavedTuiSidebar { visible, width }),
+                sidebar: Some(bcode_config::SavedTuiSidebar {
+                    visible,
+                    width,
+                    layout: None,
+                }),
                 theme: Ok(None),
                 profile: Ok(None),
                 contrast: Ok(std::collections::BTreeMap::new()),
             });
             assert_eq!(chat.app.monitor_pinned(), visible);
-            assert_eq!(chat.app.sidebar_width(), width);
+            assert_eq!(chat.app.sidebar_width(), requested);
         }
     }
 
