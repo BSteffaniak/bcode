@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 bcode_plugin_sdk      = { workspace = true }
 bcode_workflow        = { workspace = true }
 bcode_workflow_models = { workspace = true }
+bmux_plugin_sdk       = { workspace = true }
 # Lua 5.4, built from vendored sources.
 mlua       = { workspace = true, features = ["lua54", "serde", "vendored"] }
 serde      = { workspace = true, features = ["derive", "std"] }

@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 bcode_plugin_sdk      = { workspace = true }
 bcode_workflow        = { workspace = true }
 bcode_workflow_models = { workspace = true }
+bmux_plugin_sdk       = { workspace = true }
 rquickjs              = { workspace = true, features = ["allocator"] }
 serde                 = { workspace = true, features = ["derive", "std"] }
 serde_json            = { workspace = true, features = ["std"] }
@@ -27,6 +28,7 @@ swc_ts_fast_strip     = { workspace = true }
 async-trait               = { workspace = true }
 bcode_workflow            = { workspace = true, features = ["testing"] }
 bcode_workflow_lua_plugin = { workspace = true }
+futures                   = { workspace = true, features = ["executor"] }
 tempfile                  = { workspace = true }
 tokio                     = { workspace = true, features = ["macros", "rt"] }
 toml                      = { workspace = true, features = ["parse", "serde"] }

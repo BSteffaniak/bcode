@@ -5,10 +5,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bcode_plugin_sdk::{
-    ConcurrentRustPlugin, NativeServiceContext, PluginConfigContext, ServiceBridge,
-    ServiceCancellation, ServiceEventEmitter, ServiceRequest, TransientProgressLimits,
-};
 use bcode_workflow::catalog::{DiscoveryRequest, discover};
 use bcode_workflow::models::contract::{RuntimeDescription, runtime};
 
@@ -78,31 +74,21 @@ impl PluginServices for Runtimes {
             return Err(PluginCallError::Unavailable(call.plugin_id));
         }
         bcode_workflow::testing::bridge_contract_call(&call, |payload| {
-            let context = NativeServiceContext {
-                plugin_id: call.plugin_id.clone(),
-                request: ServiceRequest {
-                    interface_id: call.interface_id.clone(),
-                    operation: call.operation.clone(),
-                    payload,
-                },
-                config: PluginConfigContext::default(),
-                events: ServiceEventEmitter::default(),
-                cancellation: ServiceCancellation::default(),
-                bridge: ServiceBridge::default(),
-                transient_progress_limits: TransientProgressLimits::default(),
-            };
-            let response = if call.plugin_id == bcode_workflow_js_plugin::PLUGIN_ID {
-                JsRuntimePlugin.invoke_service_concurrent(context)
+            use bmux_plugin_sdk::author::Call;
+            type Runtime = dyn runtime::v1::WorkflowRuntime;
+            let provider = if call.plugin_id == bcode_workflow_js_plugin::PLUGIN_ID {
+                <Runtime as bmux_plugin_sdk::author::Provides<JsRuntimePlugin>>::portable(
+                    Arc::new(JsRuntimePlugin),
+                    Call::detached(),
+                )
             } else {
-                LuaRuntimePlugin.invoke_service_concurrent(context)
+                <Runtime as bmux_plugin_sdk::author::Provides<LuaRuntimePlugin>>::portable(
+                    Arc::new(LuaRuntimePlugin),
+                    Call::detached(),
+                )
             };
-            match response.error {
-                None => Ok(response.payload),
-                Some(error) => Err(PluginCallError::Service {
-                    code: error.code,
-                    message: error.message,
-                }),
-            }
+            futures::executor::block_on(provider.dispatch_checked(&call.operation, &payload, None))
+                .map_err(|error| PluginCallError::Transport(error.to_string()))
         })
     }
 }

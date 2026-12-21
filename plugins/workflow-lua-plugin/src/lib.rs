@@ -228,4 +228,11 @@ impl ScriptRuntime for LuaRuntime {
 
 pub use self::plugin::{LuaRuntimePlugin, PLUGIN_ID, linked_runtime};
 
-bcode_plugin_sdk::define_plugin!(concurrent LuaRuntimePlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::declared_plugin!(
+    LuaRuntimePlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        bcode_workflow_models::contract::runtime::SERVICE_DESCRIPTOR,
+        bcode_workflow_models::bpdl::SERVICE_PACKAGES
+    )],
+);

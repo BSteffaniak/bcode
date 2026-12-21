@@ -1,8 +1,8 @@
 //! The plugin face of the runtime: its `workflow-runtime/v1` service.
 
-use bcode_plugin_sdk::prelude::*;
 use bcode_workflow::plugin::{LinkedRuntime, runtime_description};
-use bcode_workflow_models::contract::runtime::{self as contract, client::DescribeEndpoint};
+use bcode_workflow_models::contract::runtime::{self as contract, RuntimeDescription};
+use bmux_plugin_sdk::author::{Call, Declarations, Plugin, Result};
 
 use crate::{LuaRuntime, runtime};
 
@@ -14,49 +14,18 @@ pub const PLUGIN_ID: &str = "bcode.workflow-lua";
 #[derive(Debug, Default)]
 pub struct LuaRuntimePlugin;
 
-fn respond(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.interface_id != contract::INTERFACE_ID.as_str() {
-        return ServiceResponse::error(
-            "unsupported_interface",
-            format!(
-                "{PLUGIN_ID} does not support {}",
-                context.request.interface_id
-            ),
-        );
+impl Plugin for LuaRuntimePlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::WorkflowRuntime>();
     }
-    match bcode_plugin_sdk::decode_endpoint_request::<DescribeEndpoint>(&context.request) {
-        Ok(()) => bcode_plugin_sdk::endpoint_response::<DescribeEndpoint>(&runtime_description(
+}
+
+impl contract::v1::WorkflowRuntime for LuaRuntimePlugin {
+    fn describe(&self, _cx: &Call) -> impl Future<Output = Result<RuntimeDescription>> + Send {
+        std::future::ready(Ok(runtime_description(
             &LuaRuntime,
             Some(env!("CARGO_PKG_VERSION").to_owned()),
-        )),
-        Err(refused) => refused,
-    }
-}
-
-/// The plugin's registrations: the `workflow-runtime/v1` contract it serves.
-fn registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    bcode_plugin_sdk::definition::ProductRegistrations::default().with_service_contract(
-        bcode_plugin_sdk::definition::ProductServiceContract::new(
-            contract::INTERFACE_ID,
-            contract::SERVICE_CONTRACT,
-            bcode_workflow_models::bpdl::SERVICE_PACKAGES,
-        ),
-    )
-}
-
-impl RustPlugin for LuaRuntimePlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        registrations()
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        respond(&context)
-    }
-}
-
-impl ConcurrentRustPlugin for LuaRuntimePlugin {
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        respond(&context)
+        )))
     }
 }
 
