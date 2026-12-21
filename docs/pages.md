@@ -269,10 +269,10 @@ In the terminal the QuickJS engine runs DOM, events, timers, `requestAnimationFr
 
 ## What renders in the terminal
 
-The terminal lays pages out on the cell grid (`bmux_html` with Blitz: html5ever, Stylo, Taffy),
-so every font is one row tall and every character one or two cells wide. A browser (`o`) shows a
-page exactly; in the terminal each feature works, works degraded, or does not work, as listed
-here. The entries are covered by behaviour tests in `bmux_html` (`tests/blitz_layout.rs`,
+The terminal lays pages out on the cell grid (`bmux_html` with its owned `native` engine), so
+every font is one row tall and every character one or two cells wide. A browser (`o`) shows a page
+exactly; in the terminal each feature works, works degraded, or does not work, as listed
+here. The entries are covered by behaviour tests in `bmux_html` (`tests/layout_policy.rs`,
 `tests/conformance.rs`, `tests/scripts.rs`, `tests/libraries.rs`) and `bmux_html_view`.
 
 **Works**
@@ -497,4 +497,4 @@ Inline `page` fences are Markdown content and keep rendering unless `[page] inli
   panel live in `bcode_tui::transcript_v2_host::pages`, its live state in the `live` module, and
   page surfaces in `bcode_tui::plugin_page_surface`. Guide sections run in
   `bcode_code_review_ui::guide::html_body`; `bcode web` frames in `bcode_tui_web::pages`. Tests run against the `bmux_html` simulator backend with
-  QuickJS; the `html-pages` feature enables the Blitz engine and canvases (`vello`).
+  QuickJS; the `html-pages` feature enables the native engine and canvases (`bmux_canvas`).
