@@ -11,14 +11,13 @@
 //! only read, never changed. Tool calls become inert history.
 
 use bcode_model::{ContentBlock, MessageRole, ModelMessage};
-use bcode_plugin_sdk::prelude::*;
 use bcode_session_import::{
     DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse, ImportFailure,
     ImportSourceInfo, ImportWarning, ImportableSession, ImportableSessionEvent,
     ImportableSessionEventKind, ImportableSessionStatus, ImportableSessionSummary,
-    ListImportSourcesResponse, LoadImportableSessionRequest, SessionImportProviderAdapter,
-    SessionImportService,
+    ListImportSourcesResponse, LoadImportableSessionRequest, SessionImportService,
 };
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::Deserialize;
 use std::io::Read as _;
 use std::path::Path;
@@ -36,16 +35,31 @@ const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 #[derive(Default)]
 pub struct SdkSessionImportPlugin;
 
-impl RustPlugin for SdkSessionImportPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
+impl Plugin for SdkSessionImportPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_session_import::contract::v1::SessionImport>();
+    }
+}
+
+impl bcode_session_import::contract::v1::SessionImport for SdkSessionImportPlugin {
+    async fn list_sources(&self, _cx: &Call) -> author::Result<ListImportSourcesResponse> {
+        Ok(SessionImportService::list_sources(&SdkJsonSource).await)
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        serve_generated(
-            &SessionImportProviderAdapter::new(std::sync::Arc::new(SdkJsonSource)),
-            &context.request,
-        )
+    async fn discover_sessions(
+        &self,
+        _cx: &Call,
+        request: DiscoverImportableSessionsRequest,
+    ) -> author::Result<Result<DiscoverImportableSessionsResponse, ImportFailure>> {
+        Ok(SessionImportService::discover_sessions(&SdkJsonSource, request).await)
+    }
+
+    async fn load_session(
+        &self,
+        _cx: &Call,
+        request: LoadImportableSessionRequest,
+    ) -> author::Result<Result<ImportableSession, ImportFailure>> {
+        Ok(SessionImportService::load_session(&SdkJsonSource, request).await)
     }
 }
 
@@ -339,23 +353,13 @@ fn truncate_title(text: &str) -> String {
     title
 }
 
-/// Component capabilities retained by the same shared plugin instance. Import is a
-/// backend service only; the plugin contributes no frontend or CLI registrations.
-#[must_use]
-pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    bcode_plugin_sdk::definition::ProductRegistrations::default().with_service_contract(
-        bcode_plugin_sdk::definition::ProductServiceContract::new(
-            bcode_session_import::contract::INTERFACE_ID,
-            bcode_session_import::contract::SERVICE_CONTRACT,
-            bcode_session_import::bpdl::SERVICE_PACKAGES,
-        ),
-    )
-}
-
-// One declaration serves bundled and native packaging; implementations export no ABI symbols.
-bcode_plugin_sdk::define_plugin!(
-    serial SdkSessionImportPlugin, MANIFEST,
-    registrations = product_registrations(),
+bcode_plugin_sdk::declared_plugin!(
+    SdkSessionImportPlugin,
+    manifest = MANIFEST,
+    provides = [(
+        bcode_session_import::contract::SERVICE_DESCRIPTOR,
+        bcode_session_import::bpdl::SERVICE_PACKAGES
+    )],
 );
 
 #[cfg(test)]

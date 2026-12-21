@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 bcode_config                = { workspace = true }
 bcode_plugin_sdk            = { workspace = true }
 bcode_session_import        = { workspace = true }
+bmux_plugin_sdk             = { workspace = true }
 futures                     = { workspace = true, features = ["executor"] }
 serde_json                  = { workspace = true }
 switchy_database            = { workspace = true }

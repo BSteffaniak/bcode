@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 bcode_model          = { workspace = true }
 bcode_plugin_sdk     = { workspace = true }
 bcode_session_import = { workspace = true }
+bmux_plugin_sdk      = { workspace = true }
 serde                = { workspace = true, features = ["derive", "std"] }
 serde_json           = { workspace = true }
 

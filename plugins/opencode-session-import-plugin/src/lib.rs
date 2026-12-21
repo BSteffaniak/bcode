@@ -6,14 +6,13 @@
 
 use bcode_config::SessionImportPathMode;
 use bcode_plugin_sdk::path::display_from_current_dir;
-use bcode_plugin_sdk::prelude::*;
 use bcode_session_import::{
     DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse, ImportFailure,
     ImportSourceInfo, ImportWarning, ImportableSession, ImportableSessionEvent,
     ImportableSessionEventKind, ImportableSessionStatus, ImportableSessionSummary,
-    ListImportSourcesResponse, LoadImportableSessionRequest, SessionImportProviderAdapter,
-    SessionImportService,
+    ListImportSourcesResponse, LoadImportableSessionRequest, SessionImportService,
 };
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use futures::executor::block_on;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -33,12 +32,31 @@ const TITLE_MAX_CHARS: usize = 120;
 #[derive(Default)]
 pub struct OpenCodeSessionImportPlugin;
 
-impl RustPlugin for OpenCodeSessionImportPlugin {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        serve_generated(
-            &SessionImportProviderAdapter::new(std::sync::Arc::new(OpenCodeSource)),
-            &context.request,
-        )
+impl Plugin for OpenCodeSessionImportPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_session_import::contract::v1::SessionImport>();
+    }
+}
+
+impl bcode_session_import::contract::v1::SessionImport for OpenCodeSessionImportPlugin {
+    async fn list_sources(&self, _cx: &Call) -> author::Result<ListImportSourcesResponse> {
+        Ok(SessionImportService::list_sources(&OpenCodeSource).await)
+    }
+
+    async fn discover_sessions(
+        &self,
+        _cx: &Call,
+        request: DiscoverImportableSessionsRequest,
+    ) -> author::Result<Result<DiscoverImportableSessionsResponse, ImportFailure>> {
+        Ok(SessionImportService::discover_sessions(&OpenCodeSource, request).await)
+    }
+
+    async fn load_session(
+        &self,
+        _cx: &Call,
+        request: LoadImportableSessionRequest,
+    ) -> author::Result<Result<ImportableSession, ImportFailure>> {
+        Ok(SessionImportService::load_session(&OpenCodeSource, request).await)
     }
 }
 
@@ -744,24 +762,11 @@ fn u64_to_u32(value: Option<u64>) -> Option<u32> {
 #[cfg(test)]
 mod tests;
 
-bcode_plugin_sdk::define_plugin!(
+bcode_plugin_sdk::declared_plugin!(
     OpenCodeSessionImportPlugin,
-    metadata = bcode_plugin_sdk::definition::PluginMetadata {
-        plugin_id: "bcode.opencode-session-import".into(),
-        version: "0.0.1".into(),
-        roles: vec![bcode_plugin_sdk::definition::ComponentRole::Backend],
-        required_capabilities: Vec::new(),
-        contracts: vec![bcode_plugin_sdk::definition::ContractDescriptor {
-            interface_id: bcode_plugin_sdk::definition::PRODUCT_SERVICE_INTERFACE.into(),
-            major: 1,
-            minor: 0,
-        }],
-        manifest_toml: Some(MANIFEST.into()),
-    },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            bcode_session_import::contract::INTERFACE_ID,
-            bcode_session_import::contract::SERVICE_CONTRACT,
-            bcode_session_import::bpdl::SERVICE_PACKAGES,
-        ),),
+    manifest = MANIFEST,
+    provides = [(
+        bcode_session_import::contract::SERVICE_DESCRIPTOR,
+        bcode_session_import::bpdl::SERVICE_PACKAGES
+    )],
 );
