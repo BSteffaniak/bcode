@@ -13,6 +13,13 @@ use std::{
 #[test]
 fn acquisition_failure_exports_safe_report_from_actual_binary() {
     use std::os::unix::fs::PermissionsExt as _;
+    // Stands in for ffmpeg/ffprobe: any executable that succeeds. Resolved on
+    // PATH (NixOS, for one, has no /usr/bin/true).
+    let Some(succeed) = executable_on_path("true") else {
+        eprintln!("skipped: no `true` executable on PATH");
+        return;
+    };
+    let succeed = succeed.to_str().unwrap();
     let root = tempfile::tempdir().unwrap();
     let tool = root.path().join("yt-dlp");
     std::fs::write(&tool, "#!/bin/sh\ncase \"$*\" in\n*--version*) echo 2026.06.09;;\n*--dump-single-json*) echo '{\"id\":\"fJwhaC_Fn-8\",\"duration\":827}';;\n*) echo 'ERROR: unable to download video data: HTTP Error 403: Forbidden PRIVATE_TOKEN https://signed.invalid/?token=SECRET' >&2; exit 1;;\nesac\n").unwrap();
@@ -28,9 +35,9 @@ fn acquisition_failure_exports_safe_report_from_actual_binary() {
             "--yt-dlp",
             tool.to_str().unwrap(),
             "--ffmpeg",
-            "/usr/bin/true",
+            succeed,
             "--ffprobe",
-            "/usr/bin/true",
+            succeed,
         ],
         root.path(),
     );
@@ -69,6 +76,19 @@ fn acquisition_failure_exports_safe_report_from_actual_binary() {
         std::fs::read(&report).unwrap(),
         "reports must never clobber existing evidence"
     );
+}
+
+/// The executable `name` on this test's `PATH`, if there is one.
+#[cfg(unix)]
+fn executable_on_path(name: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|directory| directory.join(name))
+        .find(|candidate| {
+            std::fs::metadata(candidate).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
 }
 
 fn run(arguments: &[&str]) -> Output {

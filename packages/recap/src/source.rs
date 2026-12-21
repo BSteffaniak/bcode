@@ -874,9 +874,9 @@ mod tests {
 case "$*" in
 *--dump-single-json*) printf '%s' '{"id":"lXUZvyajciY","duration":8768,"is_live":false}';;
 *)
-  /usr/bin/head -c 5000000 /dev/zero
-  /usr/bin/head -c 5000000 /dev/zero >&2
-  /bin/dd if=/dev/zero of=source.mp4 bs=1 count=1 seek=300000000 2>/dev/null
+  head -c 5000000 /dev/zero
+  head -c 5000000 /dev/zero >&2
+  dd if=/dev/zero of=source.mp4 bs=1 count=1 seek=300000000 2>/dev/null
   ;;
 esac
 "#,

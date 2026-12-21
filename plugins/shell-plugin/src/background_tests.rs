@@ -645,8 +645,18 @@ fn a_refused_registration_starts_nothing() {
 
 #[test]
 fn an_executable_that_cannot_supervise_is_reported() {
+    // Any executable that exits at once without supervising; resolved on PATH
+    // (NixOS, for one, has no /usr/bin/true).
+    let Some(succeed) = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|directory| directory.join("true"))
+            .find(|candidate| candidate.is_file())
+    }) else {
+        eprintln!("skipped: no `true` executable on PATH");
+        return;
+    };
     let mut fixture = Fixture::new();
-    fixture.supervisor = PathBuf::from("/usr/bin/true");
+    fixture.supervisor = succeed;
     let (value, is_error) = fixture.start_in("session-a", "echo hi", LIMITS, &never);
     assert!(is_error);
     assert!(

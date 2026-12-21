@@ -26,6 +26,9 @@ impl TempRepo {
         git(dir.path(), &["config", "user.name", "Test"]);
         git(dir.path(), &["config", "commit.gpgsign", "false"]);
         git(dir.path(), &["config", "core.autocrlf", "false"]);
+        // The fixtures write `#` comments; a user's global `core.commentChar`
+        // (`;`, say) must not change what counts as one.
+        git(dir.path(), &["config", "core.commentChar", "#"]);
         let repo = Repository::discover(dir.path(), CommandLog::default()).unwrap();
         Self { dir, repo }
     }

@@ -352,11 +352,23 @@ mod tests {
         );
     }
 
+    /// The executable `name` on `PATH` (NixOS, for one, has no `/usr/bin/yes`).
+    #[cfg(unix)]
+    fn tool(name: &str) -> Option<std::path::PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|directory| directory.join(name))
+            .find(|candidate| candidate.is_file())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn no_deadline_process_remains_cancellable() {
+        let Some(yes) = tool("yes") else {
+            eprintln!("skipped: no `yes` executable on PATH");
+            return;
+        };
         let request = ProcessRequest {
-            program: "/usr/bin/yes".into(),
+            program: yes,
             args: vec![],
             cwd: None,
             timeout: Duration::ZERO,
@@ -376,8 +388,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn limits_and_deadline_are_enforced() {
+        let (Some(yes), Some(sleep)) = (tool("yes"), tool("sleep")) else {
+            eprintln!("skipped: no `yes` or `sleep` executable on PATH");
+            return;
+        };
         let mut request = ProcessRequest {
-            program: "/usr/bin/yes".into(),
+            program: yes,
             args: vec![],
             cwd: None,
             timeout: Duration::from_secs(1),
@@ -388,7 +404,7 @@ mod tests {
             run(&request, &Cancellation::default()).await,
             Err(ProcessError::OutputLimit)
         ));
-        request.program = "/bin/sleep".into();
+        request.program = sleep;
         request.args = vec!["2".into()];
         request.timeout = Duration::from_millis(20);
         assert!(matches!(
