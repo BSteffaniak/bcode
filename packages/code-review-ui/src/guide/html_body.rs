@@ -271,7 +271,7 @@ pub fn anchor_row(snapshot: &LayoutSnapshot, anchor: &str) -> Option<u32> {
     snapshot
         .anchors
         .iter()
-        .find(|found| found.name == anchor)
+        .find(|found| &*found.name == anchor)
         .map(|found| found.rect.row)
 }
 
