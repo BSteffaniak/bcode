@@ -5,14 +5,18 @@
 
 use super::{PRODUCT_EVENT_KIND, PluginMetadata};
 
+/// `extensions` are the extension points the plugin contributes to, each with its
+/// contribution's encoded data; they are listed as the manifest's `[[extensions]]`, the
+/// declaration hosts read and the shared author API checks `extend` calls against.
 pub(super) fn shared_metadata(
     mut metadata: PluginMetadata,
     contracts: &[super::ProductServiceContract],
+    extensions: &[(String, Vec<u8>)],
 ) -> (PluginMetadata, Option<String>) {
     let Some(manifest) = metadata.manifest_toml.as_deref() else {
         return (metadata, None);
     };
-    match project(manifest, contracts) {
+    match project(manifest, contracts, extensions) {
         Ok(manifest) => {
             metadata.manifest_toml = Some(manifest);
             (metadata, None)
@@ -24,9 +28,49 @@ pub(super) fn shared_metadata(
     }
 }
 
-fn project(manifest: &str, contracts: &[super::ProductServiceContract]) -> Result<String, ()> {
+fn project(
+    manifest: &str,
+    contracts: &[super::ProductServiceContract],
+    extensions: &[(String, Vec<u8>)],
+) -> Result<String, ()> {
     let mut value: toml::Value = toml::from_str(manifest).map_err(|_| ())?;
     let table = value.as_table_mut().ok_or(())?;
+    let declared = if extensions.is_empty() {
+        None
+    } else {
+        Some(toml::Value::Array(
+            extensions
+                .iter()
+                .map(|(point, payload)| {
+                    let mut entry = toml::map::Map::new();
+                    entry.insert(
+                        "extension_point".to_owned(),
+                        toml::Value::String(point.clone()),
+                    );
+                    entry.insert(
+                        "payload".to_owned(),
+                        toml::Value::Array(
+                            payload
+                                .iter()
+                                .map(|byte| toml::Value::Integer(i64::from(*byte)))
+                                .collect(),
+                        ),
+                    );
+                    toml::Value::Table(entry)
+                })
+                .collect(),
+        ))
+    };
+    // Contributions come from the plugin's declarations, never hand-written data; projecting
+    // an already projected declaration again finds exactly the same entries.
+    if table.get("extensions") != declared.as_ref() {
+        if table.contains_key("extensions") {
+            return Err(());
+        }
+        if let Some(declared) = declared {
+            table.insert("extensions".to_owned(), declared);
+        }
+    }
     let mut modeled = Vec::new();
     let mut served = Vec::new();
     if let Some(services) = table.get_mut("services") {
@@ -180,6 +224,7 @@ type = "native"
 library = "example.dylib"
 "#,
             &[],
+            &[],
         )
         .unwrap();
         let declarations: bmux_plugin_sdk::definition::PluginDeclarations =
@@ -205,9 +250,39 @@ library = "example.dylib"
     }
 
     #[test]
+    fn contributions_come_from_declarations_never_from_the_product_manifest() {
+        let projected = project(
+            "id = 'bcode.example'\nname = 'Example'\nversion = '1.0.0'\n",
+            &[],
+            &[("bcode.example.point/v1".to_owned(), vec![1, 2])],
+        )
+        .unwrap();
+        let product: toml::Value = toml::from_str(&projected).unwrap();
+        assert_eq!(
+            product["extensions"][0]["extension_point"].as_str(),
+            Some("bcode.example.point/v1")
+        );
+        assert_eq!(
+            product["extensions"][0]["payload"],
+            toml::Value::Array(vec![toml::Value::Integer(1), toml::Value::Integer(2)])
+        );
+        assert!(
+            project(
+                "id = 'bcode.example'\n[[extensions]]\nextension_point = 'x/v1'\npayload = []\n",
+                &[],
+                &[],
+            )
+            .is_err()
+        );
+        // Projecting the projected declaration again is the identity.
+        let extensions = [("bcode.example.point/v1".to_owned(), vec![1, 2])];
+        assert_eq!(project(&projected, &[], &extensions).unwrap(), projected);
+    }
+
+    #[test]
     fn malformed_product_declarations_are_not_replaced_with_empty_metadata() {
-        assert!(project("services = [1]", &[]).is_err());
-        assert!(project("[[services]]\nname = 'missing interface'", &[]).is_err());
+        assert!(project("services = [1]", &[], &[]).is_err());
+        assert!(project("[[services]]\nname = 'missing interface'", &[], &[]).is_err());
     }
 
     #[test]
@@ -243,7 +318,7 @@ library = "example.dylib"
             .unwrap();
         }
         manifest.push_str("[runtime]\ntype = 'native'\nlibrary = 'example.dylib'\n");
-        let projected = project(&manifest, &contracts).unwrap();
+        let projected = project(&manifest, &contracts, &[]).unwrap();
         for contract in &contracts {
             let service = bmux_plugin_schema::json_bridge::manifest_service(
                 &projected,
@@ -279,6 +354,7 @@ library = "example.dylib"
                 &CONTRACT,
                 "[]",
             )],
+            &[],
         )
         .unwrap();
         let declarations: bmux_plugin_sdk::definition::PluginDeclarations =

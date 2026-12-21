@@ -66,6 +66,8 @@ pub struct SharedInstance {
     product_adapter: bool,
     // A declared component's streaming operations.
     streaming: std::collections::BTreeSet<(String, String)>,
+    // Whether the declaration contributes to the activation-contributions extension point.
+    contributes: bool,
 }
 impl std::fmt::Debug for SharedInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -180,6 +182,7 @@ impl SharedInstance {
             retained: Mutex::new(None),
             retirements: std::sync::Condvar::new(),
             streaming: super::shared_native::streaming_operations(&declaration),
+            contributes: super::shared_native::contributes_activation(&declaration),
             declaration,
             product_adapter,
         });
@@ -720,16 +723,24 @@ impl SharedInstance {
         }
         // Only the product adapter serves product registries and activation contributions;
         // a component declared on the shared author API serves its contracts alone.
-        let (product, snapshot) = if self.product_adapter {
-            let product = product
-                .ok_or_else(|| error(id, "product_provider_missing"))?
-                .map_err(|error| self.failure(id, "product_provider_type", error.to_string()))?;
-            (
-                Some(product),
-                self.product_contributions(id, &activation, &implementation)?,
+        // Only the product adapter publishes product registries.
+        let product = if self.product_adapter {
+            Some(
+                product
+                    .ok_or_else(|| error(id, "product_provider_missing"))?
+                    .map_err(|error| {
+                        self.failure(id, "product_provider_type", error.to_string())
+                    })?,
             )
         } else {
-            (None, Snapshot::default())
+            None
+        };
+        // A plugin contributes commands and authentication providers only through the
+        // activation-contributions extension point its declaration lists.
+        let snapshot = if self.contributes {
+            self.activation_contributions(id, &activation, &implementation)?
+        } else {
+            Snapshot::default()
         };
         let mut state = self.state.lock().map_err(|_| error(id, "state_poisoned"))?;
         activation
@@ -741,40 +752,35 @@ impl SharedInstance {
         drop(admission);
         Ok(())
     }
-    /// The product adapter's activation contributions, read once during activation.
-    fn product_contributions(
+    /// The plugin's activation contributions, read once during activation.
+    fn activation_contributions(
         &self,
         id: &str,
         activation: &ActivationScope,
         implementation: &Arc<dyn PluginInstance>,
     ) -> Result<Snapshot, PluginLoadError> {
+        let request = bcode_plugin_models::activation::contributions_request()
+            .map_err(|_| error(id, "activation_contributions_request"))?;
         let bytes = self.with_lifecycle(
             activation,
             bmux_plugin_runtime::LifecycleInvocationKind::Activation,
             |context| {
                 self.host
-                    .drive(
-                        implementation.extension(
-                            PluginCallContext {
-                                callback_execution: context.callback_execution,
-                                invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
-                                cancellation: bmux_plugin_sdk::ServiceCancellation::new(),
-                                host_services: Some(self.bound_host_services()),
-                            },
-                            bcode_plugin_sdk::definition::ACTIVATION_CONTRIBUTIONS_EXTENSION
-                                .to_string(),
-                            Vec::new(),
-                        ),
-                    )
+                    .drive(implementation.extension(
+                        PluginCallContext {
+                            callback_execution: context.callback_execution,
+                            invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
+                            cancellation: bmux_plugin_sdk::ServiceCancellation::new(),
+                            host_services: Some(self.bound_host_services()),
+                        },
+                        bcode_plugin_models::activation::EXTENSION_POINT.to_string(),
+                        request,
+                    ))
                     .map_err(|error| self.failure(id, "contribution_extension", error.message))
             },
         )?;
-        let snapshot: Snapshot =
-            serde_json::from_slice(&bytes).map_err(PluginLoadError::ServiceDecode)?;
-        if snapshot.version != bcode_plugin_models::activation::ACTIVATION_CONTRIBUTIONS_VERSION {
-            return Err(error(id, "activation_contributions_version"));
-        }
-        Ok(snapshot)
+        bcode_plugin_models::activation::decode_contributions(&bytes)
+            .map_err(|_| error(id, "activation_contributions_decode"))
     }
     fn scope_error(
         &self,

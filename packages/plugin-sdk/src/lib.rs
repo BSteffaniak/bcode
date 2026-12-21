@@ -5,6 +5,7 @@
 
 //! Plugin author SDK for Bcode native plugins.
 
+pub mod activation;
 pub mod advisory_selection;
 pub mod application;
 pub mod artifact_resources;

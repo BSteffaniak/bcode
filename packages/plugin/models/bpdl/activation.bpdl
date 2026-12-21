@@ -1,0 +1,27 @@
+/// What a plugin contributes to its host once activated: the commands it offers and the
+/// authentication providers it serves. A host declares this extension point and reads each
+/// contribution once, after the plugin activates, and publishes it only then; a plugin that
+/// does not extend it contributes nothing.
+plugin bcode.activation version 1;
+
+/// The contribution records.
+interface activation-types {
+    /// One plugin's activation contributions. Each entry keeps its owning contract's
+    /// representation: a `CommandContribution` or an `AuthProviderContribution`, as JSON.
+    @strict
+    record activation-contributions {
+        /// The commands the plugin offers.
+        @default commands: list<json>,
+        /// The authentication providers the plugin serves.
+        @default auth_providers: list<json>,
+    }
+}
+
+/// The commands and authentication providers a plugin contributes when activated.
+extension-point activation-contributions version 1 {
+    data {}
+    interface {
+        /// The plugin's contributions, read once after it activates.
+        query contributions() -> activation-types.activation-contributions;
+    }
+}

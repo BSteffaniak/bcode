@@ -175,6 +175,8 @@ pub struct SharedNative {
     product_adapter: bool,
     // A declared component's streaming operations.
     streaming: std::collections::BTreeSet<(String, String)>,
+    // Whether the declaration contributes to the activation-contributions extension point.
+    contributes: bool,
 }
 impl std::fmt::Debug for SharedNative {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -366,6 +368,7 @@ impl SharedNative {
             )),
             unused_invocations: Mutex::new(Vec::new()),
             streaming: streaming_operations(&declaration),
+            contributes: contributes_activation(&declaration),
             declaration,
             product_adapter,
         })
@@ -703,8 +706,9 @@ impl SharedNative {
         if !matches!(self.finish_step(plugin_id)?, NativeOutcome::Unit) {
             return Err(error(plugin_id, "activate_outcome"));
         }
-        // Only the product adapter serves activation contributions.
-        let snapshot = if self.product_adapter {
+        // A plugin contributes commands and authentication providers only through the
+        // activation-contributions extension point its declaration lists.
+        let snapshot = if self.contributes {
             self.contributions(plugin_id)?
         } else {
             Snapshot::default()
@@ -727,21 +731,17 @@ impl SharedNative {
             .execution
             .begin(NativeOperation::Extension {
                 invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
-                contract: bcode_plugin_sdk::definition::ACTIVATION_CONTRIBUTIONS_EXTENSION
-                    .to_string(),
-                payload: Vec::new(),
+                contract: bcode_plugin_models::activation::EXTENSION_POINT.to_string(),
+                payload: bcode_plugin_models::activation::contributions_request()
+                    .map_err(|_| error(plugin_id, "contributions_request"))?,
             })
             .map_err(|_| error(plugin_id, "contributions"))?;
         self.start_step(plugin_id, id, StepKind::Contributions)?;
         let NativeOutcome::Bytes(bytes) = self.finish_step(plugin_id)? else {
             return Err(error(plugin_id, "contributions_outcome"));
         };
-        let snapshot: Snapshot =
-            serde_json::from_slice(&bytes).map_err(PluginLoadError::ServiceDecode)?;
-        if snapshot.version != bcode_plugin_models::activation::ACTIVATION_CONTRIBUTIONS_VERSION {
-            return Err(error(plugin_id, "contributions_version"));
-        }
-        Ok(snapshot)
+        bcode_plugin_models::activation::decode_contributions(&bytes)
+            .map_err(|_| error(plugin_id, "contributions_decode"))
     }
 
     fn admit_active<T>(
@@ -1360,6 +1360,25 @@ pub fn service_context(
         host_kernel_bridge: native.host_kernel_bridge.clone(),
         host_service_port: None,
     }
+}
+
+/// Whether `declaration` lists a contribution to the activation-contributions extension point.
+pub fn contributes_activation(declaration: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Extension {
+        extension_point: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Declaration {
+        #[serde(default)]
+        extensions: Vec<Extension>,
+    }
+    toml::from_str::<Declaration>(declaration).is_ok_and(|parsed| {
+        parsed
+            .extensions
+            .iter()
+            .any(|entry| entry.extension_point == bcode_plugin_models::activation::EXTENSION_POINT)
+    })
 }
 
 /// The operations of a declared component that stream events (BPDL `emits`), as

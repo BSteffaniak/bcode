@@ -4,34 +4,54 @@
 //! snapshot with its actual loaded instance/activation and publishes it only
 //! after activation succeeds. Unknown versions must be rejected, never reset.
 
-use serde::{Deserialize, Serialize};
-
-/// Compatibility version of the product activation contribution snapshot.
-pub const ACTIVATION_CONTRIBUTIONS_VERSION: u16 = 1;
-
-/// Product-owned contribution payloads collected from existing author traits.
-///
-/// Payload bytes retain the owning command/auth contract's representation.
-/// No CLI parser, renderer, callback or implementation layout crosses this boundary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ActivationContributions {
-    /// Independently evolving product extension schema version.
-    pub version: u16,
-    /// Serialized `bcode_command::CommandContribution` values.
-    pub commands: Vec<Vec<u8>>,
-    /// Serialized authentication-provider contributions.
-    pub auth_providers: Vec<Vec<u8>>,
+/// The contract generated from `bpdl/activation.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/activation.rs"));
 }
 
-impl Default for ActivationContributions {
-    fn default() -> Self {
-        Self {
-            version: ACTIVATION_CONTRIBUTIONS_VERSION,
-            commands: Vec::new(),
-            auth_providers: Vec::new(),
-        }
-    }
+/// One plugin's activation contributions.
+pub use bpdl::activation_types::ActivationContributions;
+#[cfg(not(target_arch = "wasm32"))]
+/// The `bcode.activation.activation-contributions/v1` extension point.
+pub use bpdl::extension_points::activation_contributions_v1 as point;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The extension point's id, as a plugin manifest lists it.
+pub const EXTENSION_POINT: &str = <point::Point as bmux_plugin_sdk::author::ExtensionPoint>::ID;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The request frame of a `contributions` read.
+///
+/// # Errors
+/// Returns an error when the frame cannot be encoded.
+pub fn contributions_request() -> bmux_plugin_sdk::Result<Vec<u8>> {
+    bmux_plugin_sdk::encode_service_message(&point::Request::Contributions {})
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Read a `contributions` response frame.
+///
+/// # Errors
+/// Returns an error when `payload` is not an encoded [`ActivationContributions`].
+pub fn decode_contributions(payload: &[u8]) -> bmux_plugin_sdk::Result<ActivationContributions> {
+    bmux_plugin_sdk::decode_service_message(payload)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The data a contribution to the extension point supplies: none.
+///
+/// # Errors
+/// Returns an error when the data cannot be encoded.
+pub fn contribution_data() -> bmux_plugin_sdk::Result<Vec<u8>> {
+    bmux_plugin_sdk::encode_service_message(&point::Data {})
 }
 
 #[cfg(test)]
@@ -39,26 +59,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn contribution_bytes_preserve_owning_contract() {
+    fn contributions_cross_the_extension_point_with_their_owning_representation() {
         let snapshot = ActivationContributions {
-            commands: vec![vec![0, 255, 128]],
+            commands: vec![serde_json::json!({"id": "example.open"})],
             ..ActivationContributions::default()
         };
-        let encoded = serde_json::to_vec(&snapshot).unwrap();
+        let encoded = bmux_plugin_sdk::encode_service_message(&snapshot).unwrap();
+        assert_eq!(decode_contributions(&encoded).unwrap(), snapshot);
+        let request: point::Request =
+            bmux_plugin_sdk::decode_service_message(&contributions_request().unwrap()).unwrap();
+        assert_eq!(request, point::Request::Contributions {});
         assert_eq!(
-            serde_json::from_slice::<ActivationContributions>(&encoded).unwrap(),
-            snapshot
+            EXTENSION_POINT,
+            "bcode.activation.activation-contributions/v1"
         );
-    }
-
-    #[test]
-    fn future_versions_remain_observable() {
-        let snapshot = ActivationContributions {
-            version: 999,
-            ..ActivationContributions::default()
-        };
-        let encoded = serde_json::to_vec(&snapshot).unwrap();
-        let decoded: ActivationContributions = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded.version, 999);
     }
 }

@@ -88,6 +88,18 @@ pub fn declares_product_adapter(metadata: &PluginMetadata) -> bool {
         .any(|contract| contract.interface_id == PRODUCT_SERVICE_INTERFACE)
 }
 
+/// The extension points the product adapter contributes to: activation contributions.
+fn product_adapter_extensions() -> Vec<(String, Vec<u8>)> {
+    bcode_plugin_models::activation::contribution_data()
+        .map(|data| {
+            vec![(
+                bcode_plugin_models::activation::EXTENSION_POINT.to_owned(),
+                data,
+            )]
+        })
+        .unwrap_or_default()
+}
+
 /// `metadata` declaring the product adapter contract, which every adapted definition serves.
 fn with_product_adapter_contract(mut metadata: PluginMetadata) -> PluginMetadata {
     if !declares_product_adapter(&metadata) {
@@ -106,9 +118,6 @@ fn with_product_adapter_contract(mut metadata: PluginMetadata) -> PluginMetadata
 /// non-JSON events without guessing an encoding from the topic.
 pub const PRODUCT_EVENT_KIND: &str = "bcode.product-event/v1";
 
-/// Read-only activation snapshot extension. Empty request; repeated reads do not
-/// rerun registration hooks. The shared host owns publication/revocation.
-pub const ACTIVATION_CONTRIBUTIONS_EXTENSION: &str = "bcode.activation-contributions/v1";
 /// Host-authorized product capabilities for one shared invocation. This value
 /// is Rust-native and cannot be reconstructed from a caller's service payload.
 pub struct ProductInvocationContext {
@@ -437,13 +446,15 @@ impl<P: ConcurrentRustPlugin> ProductImplementation for Concurrent<P> {
 
 type AuthCollection = Arc<Mutex<Vec<bcode_provider_auth_models::AuthProviderContribution>>>;
 
-fn encode_collected<T: Serialize>(values: &Mutex<Vec<T>>) -> Result<Vec<Vec<u8>>, PluginError> {
+fn encode_collected<T: Serialize>(
+    values: &Mutex<Vec<T>>,
+) -> Result<Vec<serde_json::Value>, PluginError> {
     values
         .lock()
         .map_err(|_| PluginError::failed("contribution collection unavailable"))?
         .iter()
         .map(|value| {
-            serde_json::to_vec(value)
+            serde_json::to_value(value)
                 .map_err(|_| PluginError::failed("contribution encoding failed"))
         })
         .collect()
@@ -716,7 +727,7 @@ impl ProductRegistrations {
             || contract.len() > 256
             || contract.chars().any(char::is_control)
             || crate::cli_extension::is_cli_contract(&contract)
-            || contract == ACTIVATION_CONTRIBUTIONS_EXTENSION
+            || contract == bcode_plugin_models::activation::EXTENSION_POINT
             || contract == resources::INTERACTION_RESOURCE_CONTRACT
             || contract == composer::COMPOSER_ACTIVATE_CONTRACT
             || contract == extensions::PRODUCT_EXTENSIONS_CONTRACT
@@ -1156,11 +1167,15 @@ impl<P: ProductImplementation> PluginInstance for ProductInstance<P> {
                     .invoke_scoped(self.scope.clone(), call, payload)
                     .await;
             }
-            if contract != ACTIVATION_CONTRIBUTIONS_EXTENSION || !payload.is_empty() {
+            if contract != bcode_plugin_models::activation::EXTENSION_POINT {
                 return Err(PluginCommandError::invalid_arguments(
                     "unsupported product extension",
                 ));
             }
+            let bcode_plugin_models::activation::point::Request::Contributions {} =
+                bmux_plugin_sdk::decode_service_message(&payload).map_err(|_| {
+                    PluginCommandError::invalid_arguments("invalid contributions request")
+                })?;
             let guard = self
                 .contributions
                 .lock()
@@ -1168,7 +1183,7 @@ impl<P: ProductImplementation> PluginInstance for ProductInstance<P> {
             let snapshot = guard
                 .as_ref()
                 .ok_or_else(|| PluginCommandError::unavailable("plugin activation not ready"))?;
-            let result = serde_json::to_vec(snapshot)
+            let result = bmux_plugin_sdk::encode_service_message(snapshot)
                 .map_err(|_| PluginCommandError::unavailable("contribution encoding failed"));
             drop(guard);
             result
@@ -1176,7 +1191,7 @@ impl<P: ProductImplementation> PluginInstance for ProductInstance<P> {
     }
     fn registration_contracts(&self) -> PluginResult<Vec<bmux_plugin_sdk::RegistrationContract>> {
         let mut interfaces = vec![
-            ACTIVATION_CONTRIBUTIONS_EXTENSION.to_owned(),
+            bcode_plugin_models::activation::EXTENSION_POINT.to_owned(),
             extensions::PRODUCT_EXTENSIONS_CONTRACT.to_owned(),
         ];
         if self.role == ComponentRole::Frontend {
@@ -1284,6 +1299,7 @@ pub fn rust_plugin_definition_with_registrations<P: RustPlugin>(
     let (metadata, declaration_error) = manifest::shared_metadata(
         with_product_adapter_contract(metadata),
         &registrations.served_contracts(),
+        &product_adapter_extensions(),
     );
     let plugin_id = metadata.plugin_id.clone();
     PluginDefinition::new(metadata, move |scope: PluginCreateContext| {
@@ -1339,6 +1355,7 @@ pub fn concurrent_plugin_definition_with_registrations<P: ConcurrentRustPlugin>(
     let (metadata, declaration_error) = manifest::shared_metadata(
         with_product_adapter_contract(metadata),
         &registrations.served_contracts(),
+        &product_adapter_extensions(),
     );
     let plugin_id = metadata.plugin_id.clone();
     PluginDefinition::new(metadata, move |scope: PluginCreateContext| {
@@ -1538,7 +1555,20 @@ where
             )
         })
         .collect::<Vec<_>>();
-    let (metadata, declaration_error) = manifest::shared_metadata(metadata, &contracts);
+    // Every extension point the plugin's declarations extend is listed in its manifest. Bcode
+    // product manifests carry no contribution data, so its extension points declare none.
+    let extensions = {
+        let mut declarations = bmux_plugin_sdk::author::Declarations::<P>::default();
+        P::declare(&mut declarations);
+        let data = bcode_plugin_models::activation::contribution_data()
+            .map_err(|_| PluginCommandError::failed("contribution data encoding failed"))?;
+        declarations
+            .contributions()
+            .map(|(point, _)| (point.to_owned(), data.clone()))
+            .collect::<Vec<_>>()
+    };
+    let (metadata, declaration_error) =
+        manifest::shared_metadata(metadata, &contracts, &extensions);
     if let Some(error) = declaration_error {
         return Err(PluginCommandError::failed(error));
     }

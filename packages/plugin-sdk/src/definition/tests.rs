@@ -594,7 +594,10 @@ fn contribution_collectors_accept_empty_snapshot() {
     let registrar = crate::CommandRegistrar::collect(collected.clone());
     assert!(registrar.is_available());
     // Empty collection is a real successful snapshot, not a missing callback.
-    assert_eq!(encode_collected(&collected).unwrap(), Vec::<Vec<u8>>::new());
+    assert_eq!(
+        encode_collected(&collected).unwrap(),
+        Vec::<serde_json::Value>::new()
+    );
 }
 
 #[test]

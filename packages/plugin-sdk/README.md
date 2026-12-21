@@ -94,11 +94,13 @@ do not advance their authority on rejected events.
 
 ## Activation and events
 
-After activation the adapter collects existing command and auth-provider hooks
-once. `extension("bcode.activation-contributions/v1", [])` returns the cached
-`bcode_plugin_models::activation::ActivationContributions`. Repeated reads do not
-rerun hooks. The host validates version 1, decodes each owning product contribution,
-and publishes it only for the actual successful activation. On partial failure,
+Commands and authentication providers are contributed through the BPDL extension
+point `bcode.activation.activation-contributions/v1` (`bcode_plugin_models::activation`).
+A plugin on the shared author API extends it (`d.extend::<activation::point::Point>()`
+and `activation::point::Behavior`); the legacy adapter collects its command and
+auth-provider hooks once after activation and answers the same point. The host reads
+the contributions once for each plugin whose declaration lists the point, decodes each
+owning product contribution, and publishes it only for the actual successful activation. On partial failure,
 shared host cleanup must deactivate the instance; adapter errors do not authorize
 unloading. Successful deactivation clears the snapshot; failed cleanup retains it.
 

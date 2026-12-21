@@ -1485,7 +1485,7 @@ impl LoadedPlugin {
         };
         for contribution in commands {
             registry.register(
-                serde_json::from_slice(&contribution).map_err(PluginLoadError::ServiceDecode)?,
+                serde_json::from_value(contribution).map_err(PluginLoadError::ServiceDecode)?,
             );
         }
         Ok(())
@@ -1515,7 +1515,7 @@ impl LoadedPlugin {
         };
         for contribution in auth_providers {
             let contribution =
-                serde_json::from_slice(&contribution).map_err(PluginLoadError::ServiceDecode)?;
+                serde_json::from_value(contribution).map_err(PluginLoadError::ServiceDecode)?;
             registry
                 .register(&self.manifest.id, contribution)
                 .map_err(|source| PluginLoadError::AuthRegistration {
