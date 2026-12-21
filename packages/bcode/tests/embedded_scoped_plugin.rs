@@ -1022,6 +1022,39 @@ async fn static_and_dynamic_declared_plugins_serve_generated_providers() {
     }
 }
 
+fn static_xray_runtime() -> bcode_plugin::PluginRuntimeHost {
+    let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
+        include_str!("../../../plugins/xray-plugin/bcode-plugin.toml"),
+        bcode_xray_plugin::plugin_definition,
+    )];
+    bcode_plugin::PluginRuntimeHost::from(
+        bcode_plugin::PluginHost::load_discovered_with_static_bundled_and_config(
+            &bcode_plugin::PluginSelection::all_enabled(),
+            Vec::new(),
+            &bundled,
+            std::collections::BTreeMap::from([("bcode.xray".into(), shared_config("bcode.xray"))]),
+        )
+        .expect("xray declared plugin should activate statically"),
+    )
+}
+
+/// A declared plugin's activation contributions (the extension point it extends) reach the
+/// host's command registry, bundled and as a dynamic library alike.
+#[tokio::test]
+async fn static_and_dynamic_declared_plugins_contribute_commands_at_activation() {
+    for plugins in [
+        static_xray_runtime(),
+        dynamic_plugin_runtime("xray", "bcode.xray"),
+    ] {
+        let commands =
+            plugins.registered_command_contributions(&bcode_command::CommandSurface::Palette);
+        assert!(
+            commands.iter().any(|command| command.id == "xray.open"),
+            "xray.open should be registered: {commands:?}"
+        );
+    }
+}
+
 /// A declared plugin whose contract declares an operation that emits events (BPDL `emits`).
 #[derive(Default)]
 struct NotifyingPlugin;

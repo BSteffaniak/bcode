@@ -7,10 +7,11 @@
 use std::collections::BTreeSet;
 
 use bcode_command::{
-    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
+    CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
     InvokeCommandRequest, InvokeCommandResponse, SlashCommandContribution,
 };
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::activation::{self, ActivationContributions};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 
 const PLUGIN_ID: &str = "bcode.xray";
 const OPEN: &str = "xray.open";
@@ -19,18 +20,37 @@ const OPEN: &str = "xray.open";
 #[derive(Default)]
 pub struct XrayPlugin;
 
-impl RustPlugin for XrayPlugin {
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        registrar
-            .register(&open_command())
-            .map_err(|error| PluginError::failed(error.to_string()))
+impl Plugin for XrayPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_command::contract::v1::Commands>()
+            .extend::<activation::point::Point>();
+    }
+}
+
+impl activation::point::Behavior for XrayPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&[open_command()], &[]))
+    }
+}
+
+/// X-ray's command contract: its command is contributed, not listed.
+impl bcode_command::contract::v1::Commands for XrayPlugin {
+    fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "X-ray contributes its command instead of listing it",
+        )))
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if !command_service::is_command_request(&context.request) {
-            return ServiceResponse::error("unsupported_interface", "unsupported X-ray interface");
-        }
-        command_service::serve(&context.request, |request| Ok(invoke(&request)))
+    fn invoke(
+        &self,
+        _cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
+        std::future::ready(Ok(invoke(&request)))
     }
 }
 
@@ -93,36 +113,14 @@ fn invoke(request: &InvokeCommandRequest) -> InvokeCommandResponse {
     }
 }
 
-/// Component capabilities retained by the same shared plugin instance.
-///
-/// X-ray contributes only a command service, so it has no CLI or frontend
-/// registrations beyond the manifest-declared backend contract.
-#[must_use]
-pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    bcode_plugin_sdk::definition::ProductRegistrations::default()
-}
-
-bcode_plugin_sdk::define_plugin!(
-    serial XrayPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = product_registrations(),
+bcode_plugin_sdk::declared_plugin!(
+    XrayPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        bcode_command::contract::SERVICE_DESCRIPTOR,
+        bcode_command::bpdl::SERVICE_PACKAGES
+    )],
 );
-
-/// Bind host-authorized invocation capabilities to the shared definition.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_registrations::<XrayPlugin>(
-        plugin_definition().metadata,
-        product_registrations(),
-        host,
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -183,30 +181,28 @@ mod tests {
     }
 
     #[test]
-    fn native_service_returns_the_typed_effect() {
+    fn the_command_provider_returns_the_typed_effect() {
+        use bcode_command::contract::v1::Commands as _;
         let request = request();
-        let mut plugin = XrayPlugin;
-        let response = plugin.invoke_service(NativeServiceContext {
-            plugin_id: PLUGIN_ID.to_owned(),
-            request: ServiceRequest {
-                interface_id: bcode_command::contract::INTERFACE_ID_STR.to_owned(),
-                operation: bcode_command::contract::OP_INVOKE.as_str().to_owned(),
-                payload: command_service::invoke_payload(request.clone()).unwrap(),
-            },
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: ServiceBridge::new(
-                None,
-                std::ptr::null_mut(),
-                bcode_plugin_sdk::ServiceCancellation::default(),
-            ),
-            transient_progress_limits: TransientProgressLimits::default(),
-        });
-        assert!(response.error.is_none());
-        let decoded: InvokeCommandResponse =
-            command_service::decode_response(&response.payload).unwrap();
-        assert_eq!(decoded, invoke(&request));
+        let response =
+            futures::executor::block_on(XrayPlugin.invoke(&Call::detached(), request.clone()))
+                .unwrap();
+        assert_eq!(response, invoke(&request));
+    }
+
+    #[test]
+    fn the_command_is_contributed_at_activation() {
+        use activation::point::Behavior as _;
+        let contributions =
+            futures::executor::block_on(XrayPlugin.contributions(&Call::detached())).unwrap();
+        assert_eq!(
+            contributions.commands,
+            [serde_json::to_value(open_command()).unwrap()]
+        );
+        assert_eq!(contributions.auth_providers, [] as [serde_json::Value; 0]);
+        let definition = plugin_definition();
+        let declaration = definition.metadata.manifest_toml.unwrap();
+        assert!(declaration.contains(bcode_plugin_models::activation::EXTENSION_POINT));
     }
 
     #[test]

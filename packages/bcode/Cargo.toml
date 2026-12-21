@@ -102,6 +102,7 @@ bcode_provider_auth      = { workspace = true }
 bcode_question_plugin    = { workspace = true, features = ["tui"] }
 bcode_server             = { workspace = true }
 bcode_shell_plugin       = { workspace = true, features = ["tui"] }
+bcode_xray_plugin        = { workspace = true }
 bmux_plugin_runtime      = { workspace = true }
 bmux_plugin_sdk          = { workspace = true }
 hex                      = { workspace = true }
