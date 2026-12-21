@@ -9,13 +9,13 @@ use bcode_agent_policy::{
     AgentConfig, AgentPermissionConfig, BUILD_AGENT, PLAN_AGENT, active_tools_for, agent_config,
     default_config as policy_default_config,
 };
-use bcode_agent_profile::contract::{self, client};
+use bcode_agent_profile::contract;
 use bcode_agent_profile::{
     AgentContextRequest, AgentContextResponse, AgentDecision, AgentInfo, AgentList,
     AgentListRequest, EvaluateToolCallRequest, EvaluateToolCallResponse, PolicyStatusResponse,
     ResolveAgentPolicyProfileIdentityRequest,
 };
-use bcode_plugin_sdk::prelude::*;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,75 +143,80 @@ fn set_default_tools(agent: &mut AgentConfig, tool_ids: &[String], enabled: bool
 #[derive(Default)]
 pub struct DefaultAgentsPlugin;
 
-impl RustPlugin for DefaultAgentsPlugin {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        dispatch(&context.request)
+impl Plugin for DefaultAgentsPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::AgentProfile>();
     }
 }
 
-/// Answer one `agent-profile/v1` call.
-fn dispatch(request: &ServiceRequest) -> ServiceResponse {
-    if request.interface_id != contract::INTERFACE_ID_STR {
-        return ServiceResponse::error(
-            "unsupported_interface",
-            "unsupported agent profile service interface",
-        );
+/// `agent-profile/v1`. Every operation is local computation over the caller's effective
+/// configuration and the policy state file.
+impl contract::v1::AgentProfile for DefaultAgentsPlugin {
+    fn list_agents(
+        &self,
+        _cx: &Call,
+        request: AgentListRequest,
+    ) -> impl Future<Output = author::Result<AgentList>> + Send {
+        std::future::ready(Ok(list_agents(&request)))
     }
-    let operation = request.operation.as_str();
-    match operation {
-        _ if operation == contract::OP_LIST_AGENTS.as_str() => {
-            answer::<client::ListAgentsEndpoint>(request, |call| Ok(list_agents(&call.request)))
-        }
-        _ if operation == contract::OP_AGENT_CONTEXT.as_str() => {
-            answer::<client::AgentContextEndpoint>(request, |call| Ok(agent_context(&call.request)))
-        }
-        _ if operation == contract::OP_EVALUATE_TOOL_CALL.as_str() => {
-            answer::<client::EvaluateToolCallEndpoint>(request, |call| {
-                Ok(evaluate_tool(&call.request.into()).into())
-            })
-        }
-        _ if operation == contract::OP_POLICY_STATUS.as_str() => {
-            answer::<client::PolicyStatusEndpoint>(request, |()| Ok(policy_status()))
-        }
-        _ if operation == contract::OP_PREVIEW_COMMAND.as_str() => {
-            answer::<client::PreviewCommandEndpoint>(request, |call| {
-                preview_command_request(&call.request)
-                    .map_err(|message| ServiceResponse::error("invalid_preview", message))
-            })
-        }
-        _ if operation == contract::OP_PREVIEW_TOOL_APPROVALS.as_str() => {
-            answer::<client::PreviewToolApprovalsEndpoint>(request, |call| {
-                preview_tool_approvals(&call.request)
-                    .map_err(|message| ServiceResponse::error("invalid_preview", message))
-            })
-        }
-        _ if operation == contract::OP_RESOLVE_POLICY_PROFILE_IDENTITY.as_str() => {
-            answer::<client::ResolvePolicyProfileIdentityEndpoint>(request, |call| {
-                resolve_policy_profile_identity(&call.request)
-                    .map_err(|error| ServiceResponse::error("encode_failed", error))
-            })
-        }
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported agent profile operation",
-        ),
-    }
-}
 
-/// Answer one operation with the generated client's checked frames: decode `request` as `E`'s
-/// request frame and encode what `respond` answers, or the error response either returns.
-fn answer<E>(
-    request: &ServiceRequest,
-    respond: impl FnOnce(E::Request) -> Result<E::Response, ServiceResponse>,
-) -> ServiceResponse
-where
-    E: bcode_agent_profile::TypedServiceEndpoint,
-    E::Request: serde::de::DeserializeOwned,
-    E::Response: serde::Serialize,
-{
-    match bcode_plugin_sdk::decode_endpoint_request::<E>(request).and_then(respond) {
-        Ok(response) => bcode_plugin_sdk::endpoint_response::<E>(&response),
-        Err(error) => error,
+    fn agent_context(
+        &self,
+        _cx: &Call,
+        request: AgentContextRequest,
+    ) -> impl Future<Output = author::Result<AgentContextResponse>> + Send {
+        std::future::ready(Ok(agent_context(&request)))
+    }
+
+    fn evaluate_tool_call(
+        &self,
+        _cx: &Call,
+        request: contract::EvaluateToolCallRequest,
+    ) -> impl Future<Output = author::Result<contract::EvaluateToolCallResponse>> + Send {
+        std::future::ready(Ok(evaluate_tool(&request.into()).into()))
+    }
+
+    fn preview_command(
+        &self,
+        _cx: &Call,
+        request: bcode_agent_profile::PreviewCommandRequest,
+    ) -> impl Future<Output = author::Result<bcode_agent_profile::PreviewCommandResponse>> + Send
+    {
+        std::future::ready(
+            preview_command_request(&request)
+                .map_err(|message| author::Error::service("invalid_preview", message)),
+        )
+    }
+
+    fn preview_tool_approvals(
+        &self,
+        _cx: &Call,
+        request: bcode_agent_profile::PreviewToolApprovalsRequest,
+    ) -> impl Future<Output = author::Result<bcode_agent_profile::PreviewToolApprovalsResponse>> + Send
+    {
+        std::future::ready(
+            preview_tool_approvals(&request)
+                .map_err(|message| author::Error::service("invalid_preview", message)),
+        )
+    }
+
+    fn policy_status(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<PolicyStatusResponse>> + Send {
+        std::future::ready(Ok(policy_status()))
+    }
+
+    fn resolve_policy_profile_identity(
+        &self,
+        _cx: &Call,
+        request: ResolveAgentPolicyProfileIdentityRequest,
+    ) -> impl Future<Output = author::Result<bcode_agent_profile::AgentPolicyProfileIdentity>> + Send
+    {
+        std::future::ready(
+            resolve_policy_profile_identity(&request)
+                .map_err(|error| author::Error::service("encode_failed", error)),
+        )
     }
 }
 
@@ -901,26 +906,13 @@ fn agent_only_config_value(value: &Value) -> Value {
     Value::Table(root)
 }
 
-bcode_plugin_sdk::define_plugin!(
+bcode_plugin_sdk::declared_plugin!(
     DefaultAgentsPlugin,
-    metadata = bcode_plugin_sdk::definition::PluginMetadata {
-        plugin_id: "bcode.default-agents".into(),
-        version: "0.0.1".into(),
-        roles: vec![bcode_plugin_sdk::definition::ComponentRole::Backend],
-        required_capabilities: Vec::new(),
-        contracts: vec![bcode_plugin_sdk::definition::ContractDescriptor {
-            interface_id: bcode_plugin_sdk::definition::PRODUCT_SERVICE_INTERFACE.into(),
-            major: 1,
-            minor: 0,
-        }],
-        manifest_toml: Some(MANIFEST.into()),
-    },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            contract::INTERFACE_ID,
-            contract::SERVICE_CONTRACT,
-            bcode_agent_profile::bpdl::SERVICE_PACKAGES,
-        )),
+    manifest = MANIFEST,
+    provides = [(
+        contract::SERVICE_DESCRIPTOR,
+        bcode_agent_profile::bpdl::SERVICE_PACKAGES
+    )],
 );
 
 #[cfg(test)]
@@ -1761,15 +1753,13 @@ tools = { "filesystem.read" = true }
         assert!(tools.contains(&"filesystem.grep".to_string()));
     }
 
-    /// Ask the plugin for a tool approval preview through the contract's checked frames.
+    /// Ask the plugin for a tool approval preview through its generated provider.
     fn approval_preview_response(
         request: bcode_agent_profile::PreviewToolApprovalsRequest,
-    ) -> ServiceResponse {
-        dispatch(
-            &bcode_plugin_sdk::endpoint_request::<client::PreviewToolApprovalsEndpoint>(
-                &client::PreviewToolApprovalsRequest { request },
-            )
-            .unwrap(),
+    ) -> author::Result<bcode_agent_profile::PreviewToolApprovalsResponse> {
+        use contract::v1::AgentProfile as _;
+        futures::executor::block_on(
+            DefaultAgentsPlugin.preview_tool_approvals(&Call::detached(), request),
         )
     }
 
@@ -1786,12 +1776,8 @@ tools = { "filesystem.read" = true }
                     .map(|tools| tools.iter().map(|tool| (*tool).to_owned()).collect()),
                 effective_config_toml: Some(config.to_owned()),
             };
-            let response = approval_preview_response(request);
-            let response = bcode_plugin_sdk::decode_endpoint_response::<
-                client::PreviewToolApprovalsEndpoint,
-            >(&response)
-            .expect("preview");
-            response
+            approval_preview_response(request)
+                .expect("preview")
                 .tools
                 .into_iter()
                 .map(|tool| (tool.tool, tool.likelihood))
@@ -1860,13 +1846,13 @@ tools = { "filesystem.read" = true }
         );
 
         // An unknown agent is refused rather than guessed.
-        let response =
-            approval_preview_response(bcode_agent_profile::PreviewToolApprovalsRequest {
-                agent_id: Some("nobody".to_owned()),
-                tool_allowlist: None,
-                effective_config_toml: None,
-            });
-        assert!(response.error.is_some());
+        let refused = approval_preview_response(bcode_agent_profile::PreviewToolApprovalsRequest {
+            agent_id: Some("nobody".to_owned()),
+            tool_allowlist: None,
+            effective_config_toml: None,
+        })
+        .expect_err("an unknown agent is refused");
+        assert_eq!(refused.service_code(), Some("invalid_preview"));
     }
 
     #[test]
