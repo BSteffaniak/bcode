@@ -298,6 +298,8 @@ impl bmux_html::AssetResolver for PageLibraries {
         if request.network {
             return None;
         }
+        // `relative_path` is relative to the document's directory, which is the base itself:
+        // every document base ends with `/` (`live::document_base`, streaming bases).
         let path = request.relative_path.as_deref()?;
         let base = request.url.strip_suffix(path)?;
         lock(&self.registered)
