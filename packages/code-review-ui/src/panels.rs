@@ -1,53 +1,44 @@
-//! Panel layout of the review body and its narrow-width degradation.
+//! Panel layout of the review body and its narrow-width rules.
 //!
-//! The body is a BMUX [`PanelLayout`]: the file panel, the review document, and the optional
-//! threads, guide and assistant panels, each a bordered pane whose border shows focus, drawn and
-//! driven by BMUX's `PanelLayoutComponent` (dividers on the panes' shared borders, the title-row
-//! window controls, double clicks on a title row). Sizes and visibility are kept in
-//! [`ReviewPanelState`] (the workspace's presentation state).
+//! The body is one BMUX [`PanelLayout`] keyed by panel ([`PanelId`]): the file panel, the
+//! review document, the threads and guide panels and the app's review assistant. BMUX's
+//! `PanelLayoutComponent` draws and drives it: dividers on the panes' shared borders, the
+//! title-row window controls, double clicks on a title row, and dragging a title to swap, dock
+//! or stack panels (and a tab back out). The user's arrangement is the layout's tree; it and
+//! the window state are kept in [`ReviewPanelState`] (the workspace's presentation state) as a
+//! [`PanelSave`].
 //!
-//! **Degradation.** Decided per frame from the body size, in this order:
+//! **Narrow bodies.** The library's rules adapt the user's arrangement when room runs out,
+//! without changing it:
 //!
-//! 1. Below [`MIN_BORDERED_WIDTH`] columns or [`MIN_BORDERED_HEIGHT`] rows the review document
-//!    takes the whole body without pane chrome, and no side panel is shown.
-//! 2. The file panel shows when the user opened it (at least [`FILES_MIN_BODY`] columns), or
-//!    when nobody chose and the body is at least [`FILES_AUTO_BODY`] columns. Its width is the
-//!    user's width (default a quarter of the body, [`FILES_MIN_WIDTH`]..=[`FILES_DEFAULT_MAX`]
-//!    columns); side panels give way so the document keeps [`REVIEW_MIN_WIDTH`] columns.
-//! 3. The threads panel shows when the user opened it: to the right when the body is at least
-//!    [`THREADS_RIGHT_BODY`] columns, under the document when the body has at least
-//!    [`THREADS_BOTTOM_BODY_HEIGHT`] rows, otherwise not at all.
-//! 4. The guide panel shows when the user opened it: to the right when the body is at least
-//!    [`GUIDE_RIGHT_BODY`] columns (at least [`GUIDE_MIN_WIDTH`] wide; the file panel is left
-//!    out when both would leave the document too little), under the document when the body has
-//!    at least [`GUIDE_BOTTOM_BODY_HEIGHT`] rows (at least [`GUIDE_MIN_HEIGHT`] tall),
-//!    otherwise not at all. When the threads panel is to the right too, the two share the right
-//!    column, the guide on top.
+//! * Below [`MIN_BORDERED_WIDTH`] columns or [`MIN_BORDERED_HEIGHT`] rows the review document
+//!   is shown alone, without pane chrome (`focus_only_below`, `bare_when_alone`, the document
+//!   is the primary panel).
+//! * The file panel shows from [`FILES_AUTO_BODY`] columns unless the user closed it, from
+//!   [`FILES_MIN_BODY`] columns once the user opened it, and never below that
+//!   (`auto_hide_below`, `hide_below`; opening is `reveal`, closing `close`).
+//! * The threads panel moves under the document below [`THREADS_RIGHT_BODY`] columns, the
+//!   guide below [`GUIDE_RIGHT_BODY`], the assistant below [`ASSISTANT_RIGHT_BODY`]
+//!   (relocation rules: each keeps its own size there).
+//! * When the panels do not fit their minimum sizes (the document keeps [`REVIEW_MIN_WIDTH`]
+//!   columns), the file panel gives way first, then the threads panel, the guide and the
+//!   assistant (priorities).
 //!
-//! **Places.** Each place a panel can take is a panel of the layout ([`Slot`]): the threads
-//! panel beside the document, under the guide, or under the document are three panels, of which
-//! the plan makes one present. So every place keeps its own size, and the layout's snapshot holds
-//! them all (with the minimized panels) for saving: the presentation state's `layout`. State
-//! saved before (`schema_version` 1: shares per place, minimized flags) is read into the same
-//! layout.
+//! **Window controls.** Every panel has the controls of [`crate::panel_controls`]; the
+//! document never closes. The threads and guide panels start closed; closing any panel hides
+//! it where it is, and opening it again brings it back there with its size. Minimized panels
+//! are kept with the presentation state; the maximized panel is not.
 //!
-//! **Window controls.** Every panel has the controls of [`crate::panel_controls`]: a minimized
-//! panel collapses along its group's axis (to its title row when stacked, to a strip when side
-//! by side); the review document fills each group it is in and is the panel each group keeps
-//! expanded, so it minimizes only while an expanded panel shares its group. A maximized panel
-//! is the only one the body lays out; the sizes stay as they were. Minimized panels are kept
-//! with the presentation state; the maximized panel is not. Closing a panel is the review's
-//! choice ([`Panels::close`]): the layout only asks.
+//! **The assistant.** While the app's review assistant is open on a review, its panel is
+//! present ([`Panels::set_assistant`]). The body keeps its place (a bare panel): the app
+//! paints the assistant there, and the assistant keeps its own window state (minimized,
+//! maximized, focus), which the body mirrors. Its size is the app's (handed back after a
+//! resize, [`Panels::take_assistant_size`]) unless it is kept per review
+//! ([`AssistantMember::per_review`]), saved with the review's panels.
 //!
-//! **The assistant.** While the app's review assistant is open on a review, it is a member of
-//! the body too ([`Panels::set_assistant`]): its own column at the far right while the body is
-//! at least [`ASSISTANT_RIGHT_BODY`] columns, else under the document while the body is at least
-//! [`ASSISTANT_BOTTOM_BODY_HEIGHT`] rows, else not in the body (the app zooms it while it has the
-//! keyboard). Beside it, the other panels are planned for the columns it leaves at its narrowest.
-//! The body only reserves its place (a bare panel): the app paints the assistant there, and the
-//! assistant keeps its own window state (minimized, maximized, focus), which the body mirrors.
-//! Its size is the app's (handed back after a resize, [`Panels::take_assistant_size`]) unless it
-//! is kept per review ([`AssistantMember::per_review`]), saved with the review's panels.
+//! **Saved state.** Schema 3 is the layout's [`PanelSave`] (`panel_save`). Schema 2 (a
+//! snapshot of a layout with one panel per possible place) and schema 1 (shares per place
+//! and minimized flags) are read into the same layout.
 
 use crate::assistant::profile::DockLength;
 use crate::panel_controls::{Command, Shape};
@@ -55,12 +46,13 @@ use bcode_code_review_models::{PANEL_SHARE_SCALE, ReviewPanelState};
 use bmux_tui::geometry::Rect;
 use bmux_tui_components::panel_group::PanelGroupAxis;
 use bmux_tui_components::panel_layout::{
-    Arrangement, CloseBehavior, Member, Node, PanelEvent, PanelLayout, PanelLayoutOptions,
-    PanelRefusal, PanelSnapshot, PanelSpec, Size, column, panel, row,
+    Arrangement, CloseBehavior, Direction, Member, Node, PanelEvent, PanelLayout,
+    PanelLayoutOptions, PanelRefusal, PanelSave, PanelSnapshot, PanelSpec, Relocation, Size,
+    Target, column, panel, row,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Narrowest body that gets pane chrome and side panels.
 pub const MIN_BORDERED_WIDTH: u16 = 24;
@@ -72,75 +64,128 @@ pub const FILES_AUTO_BODY: u16 = 100;
 pub const FILES_MIN_BODY: u16 = 60;
 /// Narrowest file panel.
 pub const FILES_MIN_WIDTH: u16 = 18;
-/// Widest default file panel.
-pub const FILES_DEFAULT_MAX: u16 = 44;
 /// Columns the document keeps beside side panels.
 pub const REVIEW_MIN_WIDTH: u16 = 40;
-/// Body width from which the threads panel sits to the right.
+/// Rows the document keeps over panels under it.
+pub const REVIEW_MIN_HEIGHT: u16 = 6;
+/// Body width from which the threads panel sits where the user put it (by default to the
+/// right); narrower, it moves under the document.
 pub const THREADS_RIGHT_BODY: u16 = 150;
-/// Body height from which the threads panel can sit under the document.
-pub const THREADS_BOTTOM_BODY_HEIGHT: u16 = 20;
-/// Default threads panel width (right) or height (bottom).
-const THREADS_DEFAULT_WIDTH: u16 = 44;
-const THREADS_DEFAULT_HEIGHT: u16 = 10;
-/// Smallest threads panel height under the document.
+/// Smallest threads panel height.
 const THREADS_MIN_HEIGHT: u16 = 4;
 /// Smallest bordered panel height.
 const MIN_PANE_ROWS: u16 = 3;
-/// Body width from which the guide panel sits to the right.
+/// Body width from which the guide panel sits where the user put it (by default to the
+/// right); narrower, it moves under the document.
 pub const GUIDE_RIGHT_BODY: u16 = 100;
-/// Body height from which the guide panel can sit under the document.
-pub const GUIDE_BOTTOM_BODY_HEIGHT: u16 = 16;
-/// Narrowest guide panel beside the document.
+/// Narrowest guide panel.
 pub const GUIDE_MIN_WIDTH: u16 = 36;
-/// Shortest guide panel under the document.
+/// Shortest guide panel.
 pub const GUIDE_MIN_HEIGHT: u16 = 8;
-/// Default guide panel width (right) or height (bottom).
-const GUIDE_DEFAULT_WIDTH: u16 = 48;
-const GUIDE_DEFAULT_HEIGHT: u16 = 10;
+/// Default file panel width, in percent of the body: shares keep their proportions as the
+/// terminal is resized (and so do sizes dragged from them).
+const FILES_PERCENT: u16 = 25;
+/// Default width of the right column holding the guide and the threads, in percent.
+const SIDE_PERCENT: u16 = 30;
 /// Share of the right column the guide takes over the threads panel, in percent.
 const GUIDE_SIDE_PERCENT: u16 = 60;
-/// Body width from which the assistant has its own column at the right.
+/// Default height of the threads panel moved under the document, in percent of its place.
+const THREADS_UNDER_PERCENT: u16 = 25;
+/// Default height of the guide moved under the document, in percent of its place.
+const GUIDE_UNDER_PERCENT: u16 = 30;
+/// Default assistant width and height, in percent (the assistant's configured default).
+const ASSISTANT_PERCENT: u16 = 40;
+/// Body width from which the assistant sits where the user put it (by default its own column
+/// at the far right); narrower, it moves under the document.
 pub const ASSISTANT_RIGHT_BODY: u16 = crate::assistant::panel::RIGHT_DOCK_WIDTH;
-/// Body height from which the assistant can sit under the document.
-pub const ASSISTANT_BOTTOM_BODY_HEIGHT: u16 = crate::assistant::panel::BOTTOM_DOCK_HEIGHT;
-/// Narrowest assistant column.
+/// Narrowest assistant.
 pub const ASSISTANT_MIN_WIDTH: u16 = crate::assistant::panel::MIN_WIDTH;
-/// Shortest assistant under the document.
+/// Shortest assistant.
 pub const ASSISTANT_MIN_HEIGHT: u16 = crate::assistant::panel::MIN_HEIGHT;
 
-/// A panel of the body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A panel of the body: the key of its panel in the layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PanelId {
     /// File tree.
     Files,
     /// Review document.
     Review,
+    /// The app's review assistant (its place only; the app paints it).
+    Assistant,
     /// Threads list.
     Threads,
     /// The guide.
     Guide,
-    /// The right column holding the guide over the threads panel.
-    Side,
-    /// The app's review assistant (its place only; the app paints it).
-    Assistant,
 }
 
-/// Where a side panel (threads) is.
+impl PanelId {
+    /// Every panel. (Relocation rules apply in this order, each panel moved under the
+    /// document going right under it: the guide ends up first, then the threads and the
+    /// assistant.)
+    pub const ALL: [Self; 5] = [
+        Self::Files,
+        Self::Review,
+        Self::Assistant,
+        Self::Threads,
+        Self::Guide,
+    ];
+
+    /// What the panel allows and needs.
+    fn spec(self) -> PanelSpec {
+        let spec = PanelSpec::new().min(MIN_PANE_ROWS, MIN_PANE_ROWS);
+        match self {
+            Self::Files => spec
+                .min_width(FILES_MIN_WIDTH)
+                .auto_hide_below(FILES_AUTO_BODY)
+                .hide_below(FILES_MIN_BODY)
+                .priority(1),
+            Self::Review => spec
+                .closable(false)
+                .min(REVIEW_MIN_WIDTH, REVIEW_MIN_HEIGHT)
+                .primary(true),
+            Self::Threads => spec.min(FILES_MIN_WIDTH, THREADS_MIN_HEIGHT).priority(2),
+            Self::Guide => spec.min(GUIDE_MIN_WIDTH, GUIDE_MIN_HEIGHT).priority(3),
+            // The app paints the assistant over its place and runs its window controls.
+            Self::Assistant => spec
+                .min(ASSISTANT_MIN_WIDTH, ASSISTANT_MIN_HEIGHT)
+                .priority(4)
+                .movable(false)
+                .on_close(CloseBehavior::Request),
+        }
+    }
+
+    /// The body width below which the panel moves under the document, and its height there.
+    const fn relocation(self) -> Option<(u16, u16)> {
+        match self {
+            Self::Threads => Some((THREADS_RIGHT_BODY, THREADS_UNDER_PERCENT)),
+            Self::Guide => Some((GUIDE_RIGHT_BODY, GUIDE_UNDER_PERCENT)),
+            Self::Assistant => Some((ASSISTANT_RIGHT_BODY, ASSISTANT_PERCENT)),
+            Self::Files | Self::Review => None,
+        }
+    }
+
+    /// The layout id of the panel's pane.
+    #[must_use]
+    pub fn pane_id(self) -> String {
+        format!("{LAYOUT_ID}.{self:?}")
+    }
+}
+
+/// Where a side panel shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidePlacement {
     /// Not shown.
     Hidden,
-    /// To the right of the document.
+    /// In a tall place, such as to the right of the document.
     Right,
-    /// Under the document.
+    /// In a wide place, such as under the document.
     Bottom,
 }
 
-/// Panels shown for one body size.
+/// Panels shown in the body as last laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelPlan {
-    /// Whether panes have borders (and side panels can show).
+    /// Whether panes have chrome (else the document shows alone without it).
     pub bordered: bool,
     /// Whether the file panel shows.
     pub files: bool,
@@ -160,11 +205,11 @@ pub struct AssistantMember {
     pub minimized: bool,
     /// Maximized: the only panel the body lays out.
     pub maximized: bool,
-    /// The app's width share for it beside the document, of the body width, when dragged.
+    /// The app's width share for it beside the document, when dragged.
     pub right_share: Option<u16>,
-    /// The app's height share for it under the document, of the body height, when dragged.
+    /// The app's height share for it under the document, when dragged.
     pub bottom_share: Option<u16>,
-    /// Its configured width and height until dragged.
+    /// Its configured width until dragged.
     pub width: DockLength,
     /// Its configured height until dragged.
     pub height: DockLength,
@@ -175,104 +220,17 @@ pub struct AssistantMember {
 /// A size the assistant took in the body by resizing, for the app to keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssistantSize {
-    /// Its width beside the document, of the body width.
+    /// Its width where the user put it.
     Right(u16),
-    /// Its height under the document, of the body height.
+    /// Its height under the document.
     Bottom(u16),
     /// Its size was reset to the configured default.
     Reset,
 }
 
-/// Layout id of the body's panel layout. Its panes are `review.panels.<slot>`, for example
+/// Layout id of the body's panel layout. Its panes are `review.panels.<panel>`, for example
 /// `review.panels.Files`.
 pub const LAYOUT_ID: &str = "review.panels";
-
-/// A place a panel takes in the body's layout. The plan makes at most one place of each panel
-/// present; each keeps its own size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum Slot {
-    /// The file panel, at the left.
-    Files,
-    /// The review document.
-    Review,
-    /// The guide beside the document (on top of the right column).
-    GuideRight,
-    /// The threads panel under the guide in the right column.
-    ThreadsUnderGuide,
-    /// The threads panel beside the document.
-    ThreadsRight,
-    /// The assistant's column at the far right.
-    AssistantRight,
-    /// The guide under the document.
-    GuideBottom,
-    /// The threads panel under the document.
-    ThreadsBottom,
-    /// The assistant under the document.
-    AssistantBottom,
-}
-
-impl Slot {
-    /// Every place.
-    pub const ALL: [Self; 9] = [
-        Self::Files,
-        Self::Review,
-        Self::GuideRight,
-        Self::ThreadsUnderGuide,
-        Self::ThreadsRight,
-        Self::AssistantRight,
-        Self::GuideBottom,
-        Self::ThreadsBottom,
-        Self::AssistantBottom,
-    ];
-
-    /// The panel in this place.
-    #[must_use]
-    pub const fn panel(self) -> PanelId {
-        match self {
-            Self::Files => PanelId::Files,
-            Self::Review => PanelId::Review,
-            Self::GuideRight | Self::GuideBottom => PanelId::Guide,
-            Self::ThreadsUnderGuide | Self::ThreadsRight | Self::ThreadsBottom => PanelId::Threads,
-            Self::AssistantRight | Self::AssistantBottom => PanelId::Assistant,
-        }
-    }
-
-    /// The layout id of this place's pane.
-    #[must_use]
-    pub fn pane_id(self) -> String {
-        format!("{LAYOUT_ID}.{self:?}")
-    }
-
-    /// What the place allows and needs: every panel but the document closes (which the review
-    /// decides), and each keeps its smallest size. Places under the document are left out
-    /// when there is no room, the threads before the guide.
-    fn spec(self) -> PanelSpec {
-        let spec = PanelSpec::new()
-            .on_close(CloseBehavior::Request)
-            .movable(false)
-            .min(MIN_PANE_ROWS, MIN_PANE_ROWS);
-        match self {
-            Self::Files | Self::ThreadsRight => spec.min_width(FILES_MIN_WIDTH),
-            Self::Review => spec.closable(false).min_width(REVIEW_MIN_WIDTH),
-            Self::GuideRight => spec.min_width(GUIDE_MIN_WIDTH),
-            Self::ThreadsUnderGuide => spec,
-            Self::AssistantRight => spec.min_width(ASSISTANT_MIN_WIDTH),
-            // Under the document, a panel is as wide as the document's column, which keeps the
-            // document's width while the document is minimized.
-            Self::GuideBottom => spec.min(REVIEW_MIN_WIDTH, GUIDE_MIN_HEIGHT).priority(2),
-            Self::ThreadsBottom => spec.min(REVIEW_MIN_WIDTH, THREADS_MIN_HEIGHT).priority(1),
-            Self::AssistantBottom => spec.min(REVIEW_MIN_WIDTH, ASSISTANT_MIN_HEIGHT),
-        }
-    }
-
-    /// Whether the place is beside the document (its size is a width), else under it.
-    const fn beside(self) -> bool {
-        matches!(
-            self,
-            Self::Files | Self::GuideRight | Self::ThreadsRight | Self::AssistantRight
-        )
-    }
-}
 
 /// What a window command did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +239,7 @@ pub enum CommandOutcome {
     Maximized(bool),
     /// The panel was minimized (`true`) or restored (`false`).
     Minimized(bool),
-    /// The panel closed (or, the assistant, was asked to).
+    /// The panel closed.
     Closed,
     /// The panel's size changed (or was reset).
     Resized,
@@ -304,33 +262,24 @@ pub struct LayoutChanges {
     pub changed: bool,
 }
 
-/// Panel visibility, sizes and window state, and the BMUX layout they are laid out with.
+/// The body's panel layout, with the review's own state around it.
 #[derive(Debug)]
 pub struct Panels {
     /// The body's layout.
-    pub layout: RefCell<PanelLayout<Slot>>,
-    /// The user's file panel choice; `None` follows the width.
-    pub files_choice: Option<bool>,
-    /// Whether the user opened the threads panel.
-    pub threads_open: bool,
-    /// Whether the user opened the guide panel.
-    pub guide_open: bool,
-    /// Sizes chosen by resizing, as shares of the body.
-    shares: Shares,
+    pub layout: RefCell<PanelLayout<PanelId>>,
+    /// The guide's outline height, of the rows it shares with the current section.
+    guide_outline: Option<u16>,
     /// Cell sizes from state saved before sizes were proportional, until converted.
     legacy: Legacy,
     /// Whether the last [`Self::sync`] converted a saved cell size into a share.
     converted: bool,
-    plan: Option<PanelPlan>,
     body: (u16, u16),
-    /// Minimized panels.
-    minimized: BTreeSet<PanelId>,
-    /// The maximized panel.
-    maximized: Option<PanelId>,
     /// Columns of a minimized strip.
     strip_width: Option<u16>,
     /// The app's assistant as the body lays it out.
     assistant: AssistantState,
+    /// The panel the review's focus last put the layout's focus on.
+    synced_focus: Option<PanelId>,
 }
 
 /// The app's assistant as the body lays it out.
@@ -340,31 +289,10 @@ struct AssistantState {
     member: Option<AssistantMember>,
     /// The size it took by resizing, for the app (its size is the app's).
     size: Option<AssistantSize>,
-    /// Whether it has the keyboard (no other panel stays maximized meanwhile).
+    /// Whether it has the keyboard.
     focused: bool,
     /// The keyboard moved on to it (`tab`): the app gives it the keyboard.
     focus_requested: bool,
-}
-
-/// Sizes chosen by resizing, in parts of [`PANEL_SHARE_SCALE`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Shares {
-    /// File panel width, of the body width.
-    files: Option<u16>,
-    /// Threads panel width beside the document, of the body width.
-    threads_right: Option<u16>,
-    /// Threads panel height under the document, of the body height.
-    threads_bottom: Option<u16>,
-    /// Guide panel width beside the document, of the body width.
-    guide_right: Option<u16>,
-    /// Guide panel height under the document, of the body height.
-    guide_bottom: Option<u16>,
-    /// The guide's outline height, of the rows it shares with the current section.
-    guide_outline: Option<u16>,
-    /// Assistant width beside the document, of the body width (kept per review).
-    assistant_right: Option<u16>,
-    /// Assistant height under the document, of the body height (kept per review).
-    assistant_bottom: Option<u16>,
 }
 
 /// Cell sizes saved before sizes were proportional.
@@ -374,40 +302,63 @@ struct Legacy {
     threads: Option<u16>,
 }
 
-impl Default for Panels {
-    fn default() -> Self {
-        let mut layout = PanelLayout::new(tree(&Shares::default(), None, (0, 0), true, false));
-        for slot in Slot::ALL {
-            layout = layout.with_spec(&slot, slot.spec());
-        }
-        layout.set_options(options(None));
-        Self {
-            layout: RefCell::new(layout),
-            files_choice: None,
-            threads_open: false,
-            guide_open: false,
-            shares: Shares::default(),
-            legacy: Legacy::default(),
-            converted: false,
-            plan: None,
-            body: (0, 0),
-            minimized: BTreeSet::new(),
-            maximized: None,
-            strip_width: None,
-            assistant: AssistantState::default(),
-        }
-    }
+/// The body's default tree: the file panel, the document, the guide over the threads in a
+/// right column, and the assistant's column at the far right.
+fn tree(files: Size, side: Size, assistant: Size) -> Member<PanelId> {
+    row([
+        panel(PanelId::Files).size(files),
+        panel(PanelId::Review).fill(),
+        column([
+            panel(PanelId::Guide).size(Size::percent(GUIDE_SIDE_PERCENT)),
+            panel(PanelId::Threads).fill(),
+        ])
+        .size(side),
+        panel(PanelId::Assistant).size(assistant),
+    ])
+    .keep_one_expanded()
 }
 
 /// The layout's options: side by side, a divider covers the right pane's left border (the left
-/// pane's right border holds its scrollbar); stacked, the upper pane's bottom border (the lower
-/// pane's top border holds its title).
+/// pane's right border holds its scrollbar); a tiny body shows the document alone, bare.
 fn options(strip_width: Option<u16>) -> PanelLayoutOptions {
     let defaults = PanelLayoutOptions::default();
     PanelLayoutOptions {
         side_by_side_overlay: Some((0, 1)),
         strip_width: strip_width.unwrap_or(defaults.strip_width),
+        focus_only_below: Some(MIN_BORDERED_WIDTH),
+        focus_only_below_height: Some(MIN_BORDERED_HEIGHT),
+        bare_when_alone: true,
         ..defaults
+    }
+}
+
+/// A fresh layout of `root` with the panels' specs, relocation rules and options, the threads
+/// and guide panels closed and the assistant absent until the app shows it.
+fn layout(root: Member<PanelId>) -> PanelLayout<PanelId> {
+    let mut layout = PanelLayout::new(root);
+    for id in PanelId::ALL {
+        layout.set_spec(&id, id.spec());
+        if let Some((below, percent)) = id.relocation() {
+            layout.set_relocation(
+                &id,
+                Some(Relocation::new(below, under_document()).size(Size::percent(percent))),
+            );
+        }
+    }
+    layout.set_options(options(None));
+    let _ = layout.close(&PanelId::Threads);
+    let _ = layout.close(&PanelId::Guide);
+    layout.set_present(&PanelId::Assistant, false);
+    let _ = layout.focus(&PanelId::Review);
+    let _ = layout.drain_events();
+    layout
+}
+
+/// Under the review document.
+const fn under_document() -> Target<PanelId> {
+    Target::Edge {
+        of: PanelId::Review,
+        side: Direction::Down,
     }
 }
 
@@ -432,102 +383,117 @@ pub fn cells_of(share: u16, total: u16) -> u16 {
     u16::try_from(cells).unwrap_or(total)
 }
 
-/// `Some(true)` for a set flag, else `None` (left out of the saved state).
-const fn flag(set: bool) -> Option<bool> {
-    if set { Some(true) } else { None }
-}
-
-/// A share as a layout size, or `default` cells without one. Laid out (`total` is the cells
-/// it is a share of), it is the cells the share is, rounded to the nearest; saved, the share.
-fn sized(share: Option<u16>, default: u16, total: Option<u16>) -> Size {
-    match (share, total) {
-        (Some(share), Some(total)) => Size::cells(cells_of(share, total)),
-        (Some(share), None) => Size::share(share),
-        (None, _) => Size::cells(default),
+/// A configured assistant length as a layout size.
+const fn dock_size(length: DockLength) -> Size {
+    match length {
+        DockLength::Cells(cells) => Size::cells(cells),
+        DockLength::Percent(percent) => Size::percent(percent),
     }
 }
 
-/// The body's tree: every place, sized by `shares` (else its default for a body `width` x
-/// `height`), with the assistant at `assistant` (its length beside or under the document).
-///
-/// ```text
-/// row: Files | column: Review, GuideBottom, ThreadsBottom, AssistantBottom
-///            | column: GuideRight, ThreadsUnderGuide | ThreadsRight | AssistantRight
-/// ```
-///
-/// Laid out (`laid_out`), shares are the cells they are of the body; else (to save) shares.
-fn tree(
-    shares: &Shares,
-    assistant: Option<(Size, Size)>,
-    (width, height): (u16, u16),
-    laid_out: bool,
-    under: bool,
-) -> Member<Slot> {
-    let files_default = (width / 4).clamp(FILES_MIN_WIDTH, FILES_DEFAULT_MAX);
-    let across = laid_out.then_some(width);
-    let down = laid_out.then_some(height);
-    let sized_across = |share, default| sized(share, default, across);
-    let sized_down = |share, default| sized(share, default, down);
-    // The document keeps one panel of its column expanded while panels sit under it; alone
-    // there, it minimizes in the body's row like the panels beside it.
-    let document_column = |members: [Member<Slot>; 4]| {
-        let group = column(members);
-        if under {
-            group.keep_one_expanded()
-        } else {
-            group
-        }
+/// Where `id` shows in `arrangement`: moved under the document by its relocation rule, or in
+/// a wide place (at least three times as many columns as rows, and room for two guide
+/// columns), it is [`SidePlacement::Bottom`], else [`SidePlacement::Right`]; a minimized panel
+/// by its shape.
+fn placement(arrangement: &Arrangement<PanelId>, id: PanelId) -> SidePlacement {
+    if !arrangement.shows(&id) {
+        return SidePlacement::Hidden;
+    }
+    let Some(placed) = arrangement.panel(&id) else {
+        return SidePlacement::Hidden;
     };
-    let (assistant_right, assistant_bottom) = assistant.unwrap_or((
-        Size::cells(ASSISTANT_MIN_WIDTH),
-        Size::cells(ASSISTANT_MIN_HEIGHT),
-    ));
-    row([
-        panel(Slot::Files).size(sized_across(shares.files, files_default)),
-        document_column([
-            panel(Slot::Review).fill(),
-            panel(Slot::GuideBottom).size(sized_down(shares.guide_bottom, GUIDE_DEFAULT_HEIGHT)),
-            panel(Slot::ThreadsBottom)
-                .size(sized_down(shares.threads_bottom, THREADS_DEFAULT_HEIGHT)),
-            panel(Slot::AssistantBottom).size(assistant_bottom),
-        ])
-        .fill(),
-        column([
-            panel(Slot::GuideRight).size(Size::percent(GUIDE_SIDE_PERCENT)),
-            panel(Slot::ThreadsUnderGuide).fill(),
-        ])
-        .size(sized_across(shares.guide_right, GUIDE_DEFAULT_WIDTH)),
-        panel(Slot::ThreadsRight).size(sized_across(shares.threads_right, THREADS_DEFAULT_WIDTH)),
-        panel(Slot::AssistantRight).size(assistant_right),
-    ])
-    .keep_one_expanded()
+    match placed.shape {
+        Shape::Strip => return SidePlacement::Right,
+        Shape::Row => return SidePlacement::Bottom,
+        Shape::Normal | Shape::Maximized => {}
+    }
+    let rect = placed.rect;
+    let wide = arrangement.relocated.contains(&id)
+        || rect.width >= rect.height.saturating_mul(3).max(GUIDE_MIN_WIDTH * 2);
+    if wide {
+        SidePlacement::Bottom
+    } else {
+        SidePlacement::Right
+    }
 }
 
-/// The divider before `slot`'s member in the group it sits in beside the document (the body's
-/// row) or under it (the document's column), in `arrangement`.
-fn edge_before(arrangement: &Arrangement<Slot>, slot: Slot) -> Option<usize> {
-    let placed = arrangement.panel(&slot)?;
-    let depth = usize::from(!slot.beside());
-    let group_path = placed.path.get(..depth)?;
-    let member = *placed.path.get(depth)?;
-    let group = arrangement
-        .groups
+/// The size of the group member holding exactly `id` in `node`, if any.
+fn member_size(node: &Node<PanelId>, id: PanelId) -> Option<Size> {
+    let Node::Group(group) = node else {
+        return None;
+    };
+    group
+        .members()
         .iter()
-        .position(|group| group.path.as_slice() == group_path)?;
-    let position = arrangement.groups[group]
-        .members
+        .find_map(|member| match member.node() {
+            Node::Panel(key) if *key == id => Some(member.requested()),
+            node => member_size(node, id),
+        })
+}
+
+/// The panels that are members of the group `id` is a member of (`id` included), if any.
+fn siblings(node: &Node<PanelId>, id: PanelId) -> Option<Vec<PanelId>> {
+    let Node::Group(group) = node else {
+        return None;
+    };
+    let direct = |member: &Member<PanelId>| match member.node() {
+        Node::Panel(key) => Some(*key),
+        _ => None,
+    };
+    if group
+        .members()
         .iter()
-        .position(|placed| placed.index == member)?;
-    let before = position.checked_sub(1)?;
-    arrangement
-        .dividers
+        .any(|member| direct(member) == Some(id))
+    {
+        return Some(group.members().iter().filter_map(direct).collect());
+    }
+    group
+        .members()
         .iter()
-        .position(|divider| divider.group == group && divider.before == before)
+        .find_map(|member| siblings(member.node(), id))
+}
+
+/// The saved state of schema 2: a snapshot of a layout with one panel per possible place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+enum LegacySlot {
+    Files,
+    Review,
+    GuideRight,
+    ThreadsUnderGuide,
+    ThreadsRight,
+    AssistantRight,
+    GuideBottom,
+    ThreadsBottom,
+    AssistantBottom,
+}
+
+impl LegacySlot {
+    const fn panel(self) -> PanelId {
+        match self {
+            Self::Files => PanelId::Files,
+            Self::Review => PanelId::Review,
+            Self::GuideRight | Self::GuideBottom => PanelId::Guide,
+            Self::ThreadsUnderGuide | Self::ThreadsRight | Self::ThreadsBottom => PanelId::Threads,
+            Self::AssistantRight | Self::AssistantBottom => PanelId::Assistant,
+        }
+    }
+}
+
+/// Shares per place saved by schemas 1 and 2.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LegacyShares {
+    files: Option<u16>,
+    threads_right: Option<u16>,
+    threads_bottom: Option<u16>,
+    guide_right: Option<u16>,
+    guide_bottom: Option<u16>,
+    assistant_right: Option<u16>,
+    assistant_bottom: Option<u16>,
 }
 
 /// The size of every member under `node`, named by the places under it.
-fn sizes_of(node: &Node<Slot>) -> BTreeMap<Vec<Slot>, Size> {
-    fn places(node: &Node<Slot>) -> Vec<Slot> {
+fn legacy_sizes(node: &Node<LegacySlot>) -> BTreeMap<Vec<LegacySlot>, Size> {
+    fn places(node: &Node<LegacySlot>) -> Vec<LegacySlot> {
         match node {
             Node::Panel(slot) => vec![*slot],
             Node::Stack(stack) => stack.tabs().to_vec(),
@@ -542,134 +508,262 @@ fn sizes_of(node: &Node<Slot>) -> BTreeMap<Vec<Slot>, Size> {
     if let Node::Group(group) = node {
         for member in group.members() {
             sizes.insert(places(member.node()), member.requested());
-            sizes.extend(sizes_of(member.node()));
+            sizes.extend(legacy_sizes(member.node()));
         }
     }
     sizes
 }
 
+/// State saved by schema 1 or 2 as the layout's save: the same panels open, minimized and
+/// sized (shares of the body become shares of the panels' places).
+fn convert_legacy(state: &ReviewPanelState) -> PanelSave<PanelId> {
+    let snapshot = state
+        .layout
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<PanelSnapshot<LegacySlot>>(value.clone()).ok());
+    let (shares, minimized): (LegacyShares, Vec<PanelId>) = if let Some(snapshot) = snapshot {
+        let sizes = legacy_sizes(&snapshot.root);
+        let share = |places: &[LegacySlot]| match sizes.get(places) {
+            Some(Size::Share(parts)) => Some(*parts),
+            _ => None,
+        };
+        let shares = LegacyShares {
+            files: share(&[LegacySlot::Files]),
+            threads_right: share(&[LegacySlot::ThreadsRight]),
+            threads_bottom: share(&[LegacySlot::ThreadsBottom]),
+            guide_right: share(&[LegacySlot::GuideRight, LegacySlot::ThreadsUnderGuide]),
+            guide_bottom: share(&[LegacySlot::GuideBottom]),
+            assistant_right: share(&[LegacySlot::AssistantRight]),
+            assistant_bottom: share(&[LegacySlot::AssistantBottom]),
+        };
+        let mut minimized: Vec<PanelId> =
+            snapshot.minimized.iter().map(|slot| slot.panel()).collect();
+        minimized.sort_unstable();
+        minimized.dedup();
+        (shares, minimized)
+    } else {
+        let shares = LegacyShares {
+            files: state.file_panel_share,
+            threads_right: state.threads_right_share,
+            threads_bottom: state.threads_bottom_share,
+            guide_right: state.guide_right_share,
+            guide_bottom: state.guide_bottom_share,
+            assistant_right: state.assistant_right_share,
+            assistant_bottom: state.assistant_bottom_share,
+        };
+        let minimized = [
+            (PanelId::Files, state.file_panel_minimized),
+            (PanelId::Review, state.review_panel_minimized),
+            (PanelId::Threads, state.threads_panel_minimized),
+            (PanelId::Guide, state.guide_panel_minimized),
+        ]
+        .into_iter()
+        .filter_map(|(id, minimized)| minimized.unwrap_or(false).then_some(id))
+        .collect();
+        (shares, minimized)
+    };
+    let guide_open = state.guide_panel_visible.unwrap_or(false);
+    let threads_open = state.threads_panel_visible.unwrap_or(false);
+    // The right column is as wide as the panel the user sized there.
+    let side = if guide_open {
+        shares.guide_right.or(shares.threads_right)
+    } else {
+        shares.threads_right.or(shares.guide_right)
+    };
+    let root = tree(
+        shares
+            .files
+            .map_or(Size::percent(FILES_PERCENT), Size::share),
+        side.map_or(Size::percent(SIDE_PERCENT), Size::share),
+        shares
+            .assistant_right
+            .map_or(Size::percent(ASSISTANT_PERCENT), Size::share),
+    );
+    let mut closed = Vec::new();
+    if state.file_panel_visible == Some(false) {
+        closed.push(PanelId::Files);
+    }
+    if !threads_open {
+        closed.push(PanelId::Threads);
+    }
+    if !guide_open {
+        closed.push(PanelId::Guide);
+    }
+    PanelSave {
+        snapshot: PanelSnapshot {
+            root: root.node().clone(),
+            minimized: minimized
+                .into_iter()
+                .filter(|id| *id != PanelId::Assistant)
+                .collect(),
+            closed,
+            maximized: None,
+            focus: Some(PanelId::Review),
+        },
+        spot_sizes: [
+            (PanelId::Threads, shares.threads_bottom),
+            (PanelId::Guide, shares.guide_bottom),
+            (PanelId::Assistant, shares.assistant_bottom),
+        ]
+        .into_iter()
+        .filter_map(|(id, share)| Some((id, Size::share(share?))))
+        .collect(),
+        kept_shown: if state.file_panel_visible == Some(true) {
+            vec![PanelId::Files]
+        } else {
+            Vec::new()
+        },
+        relocation_suspended: Vec::new(),
+    }
+}
+
+/// The stacks under `node`: their tabs and the shown one.
+fn stacks_of(node: &Node<PanelId>) -> Vec<(Vec<PanelId>, usize)> {
+    match node {
+        Node::Panel(_) => Vec::new(),
+        Node::Stack(stack) => vec![(stack.tabs().to_vec(), stack.active())],
+        Node::Group(group) => group
+            .members()
+            .iter()
+            .flat_map(|member| stacks_of(member.node()))
+            .collect(),
+    }
+}
+
+/// Stack the panels of each of `stacks` again where loading the save split them up.
+///
+/// BMUX's `PanelLayout::load` drops the shown tab of a saved stack (its duplicate check sees
+/// that tab twice), so the stack comes back as separate panels; each is stacked again behind
+/// the first tab, and the shown tab is shown again.
+fn restore_stacks(layout: &mut PanelLayout<PanelId>, stacks: &[(Vec<PanelId>, usize)]) {
+    for (tabs, active) in stacks {
+        let Some(first) = tabs.first() else {
+            continue;
+        };
+        if layout.stack_of(first) == *tabs {
+            continue;
+        }
+        for tab in &tabs[1..] {
+            if !layout.stack_of(first).contains(tab) {
+                let _ = layout.move_panel(tab, &Target::Stack(*first));
+            }
+        }
+        if let Some(shown) = tabs.get(*active) {
+            layout.activate_tab(shown);
+        }
+    }
+}
+
+impl Default for Panels {
+    fn default() -> Self {
+        Self {
+            layout: RefCell::new(layout(tree(
+                Size::percent(FILES_PERCENT),
+                Size::percent(SIDE_PERCENT),
+                Size::percent(ASSISTANT_PERCENT),
+            ))),
+            guide_outline: None,
+            legacy: Legacy::default(),
+            converted: false,
+            body: (0, 0),
+            strip_width: None,
+            assistant: AssistantState::default(),
+            synced_focus: None,
+        }
+    }
+}
+
 impl Panels {
-    /// Panels restored from presentation state: its `layout` snapshot, or (state saved before
-    /// it) its shares per place and minimized flags.
+    /// Panels restored from presentation state: its layout save (schema 3), else the state
+    /// saved before it (schemas 2 and 1).
     #[must_use]
     pub fn restore(state: &ReviewPanelState) -> Self {
         let mut panels = Self {
-            files_choice: state.file_panel_visible,
-            threads_open: state.threads_panel_visible.unwrap_or(false),
-            guide_open: state.guide_panel_visible.unwrap_or(false),
+            guide_outline: state.guide_outline_share,
             ..Self::default()
         };
-        panels.shares.guide_outline = state.guide_outline_share;
-        let snapshot = state
-            .layout
+        let save = state
+            .panel_save
             .as_ref()
-            .and_then(|value| serde_json::from_value::<PanelSnapshot<Slot>>(value.clone()).ok());
-        if let Some(snapshot) = snapshot {
-            let sizes = sizes_of(&snapshot.root);
-            let share = |places: &[Slot]| match sizes.get(places) {
-                Some(Size::Share(parts)) => Some(*parts),
-                _ => None,
-            };
-            panels.shares = Shares {
-                files: share(&[Slot::Files]),
-                threads_right: share(&[Slot::ThreadsRight]),
-                threads_bottom: share(&[Slot::ThreadsBottom]),
-                guide_right: share(&[Slot::GuideRight, Slot::ThreadsUnderGuide]),
-                guide_bottom: share(&[Slot::GuideBottom]),
-                guide_outline: state.guide_outline_share,
-                assistant_right: share(&[Slot::AssistantRight]),
-                assistant_bottom: share(&[Slot::AssistantBottom]),
-            };
-            panels.minimized = snapshot.minimized.iter().map(|slot| slot.panel()).collect();
-        } else {
-            // Schema 1: shares per place and minimized flags.
-            panels.shares = Shares {
-                files: state.file_panel_share,
-                threads_right: state.threads_right_share,
-                threads_bottom: state.threads_bottom_share,
-                guide_right: state.guide_right_share,
-                guide_bottom: state.guide_bottom_share,
-                guide_outline: state.guide_outline_share,
-                assistant_right: state.assistant_right_share,
-                assistant_bottom: state.assistant_bottom_share,
-            };
-            panels.minimized = [
-                (PanelId::Files, state.file_panel_minimized),
-                (PanelId::Review, state.review_panel_minimized),
-                (PanelId::Threads, state.threads_panel_minimized),
-                (PanelId::Guide, state.guide_panel_minimized),
-            ]
-            .into_iter()
-            .filter_map(|(id, minimized)| minimized.unwrap_or(false).then_some(id))
-            .collect();
+            .and_then(|value| serde_json::from_value::<PanelSave<PanelId>>(value.clone()).ok());
+        let legacy_state = save.is_none();
+        let save = save.unwrap_or_else(|| convert_legacy(state));
+        {
+            let layout = panels.layout.get_mut();
+            let stacks = stacks_of(&save.snapshot.root);
+            layout.load(save);
+            restore_stacks(layout, &stacks);
+            // The assistant is the app's: absent until it shows it.
+            layout.set_present(&PanelId::Assistant, false);
+            let _ = layout.drain_events();
         }
-        let shares = panels.shares;
-        panels.legacy = Legacy {
-            files: state.file_panel_width.filter(|_| shares.files.is_none()),
-            threads: state
-                .threads_panel_size
-                .filter(|_| shares.threads_right.is_none() && shares.threads_bottom.is_none()),
-        };
+        if legacy_state {
+            panels.legacy = Legacy {
+                files: state
+                    .file_panel_width
+                    .filter(|_| state.file_panel_share.is_none()),
+                threads: state.threads_panel_size.filter(|_| {
+                    state.threads_right_share.is_none() && state.threads_bottom_share.is_none()
+                }),
+            };
+        }
         panels
     }
 
-    /// Presentation state of the panels: the layout's snapshot with every place at its share
-    /// (or default size) and the minimized panels.
+    /// Presentation state of the panels: the layout's save (without the maximized and the
+    /// focused panel, which are the session's).
     #[must_use]
     pub fn state(&self) -> ReviewPanelState {
-        let minimized = Slot::ALL
-            .into_iter()
-            .filter(|slot| {
-                self.minimized.contains(&slot.panel()) && slot.panel() != PanelId::Assistant
-            })
-            .collect();
-        let assistant = (
-            sized(self.shares.assistant_right, ASSISTANT_MIN_WIDTH, None),
-            sized(self.shares.assistant_bottom, ASSISTANT_MIN_HEIGHT, None),
-        );
-        let snapshot = PanelSnapshot {
-            root: tree(&self.shares, Some(assistant), self.body, false, false)
-                .node()
-                .clone(),
-            minimized,
-            closed: Vec::new(),
-            maximized: None,
-            focus: None,
+        let saved = |layout: &PanelLayout<PanelId>| {
+            let mut save = layout.save();
+            save.snapshot.maximized = None;
+            save.snapshot.focus = None;
+            save
         };
-        // Nothing sized or minimized: nothing to keep.
-        let sized = Shares {
-            guide_outline: None,
-            ..self.shares
-        } != Shares::default();
-        let layout = (sized || !snapshot.minimized.is_empty())
-            .then(|| serde_json::to_value(snapshot).ok())
-            .flatten();
+        let save = saved(&self.layout.borrow());
+        // The default layout as it is: nothing to keep.
+        let untouched = save == saved(&Self::default().layout.borrow());
         ReviewPanelState {
-            file_panel_visible: self.files_choice,
             file_panel_width: self.legacy.files,
-            threads_panel_visible: flag(self.threads_open),
             threads_panel_size: self.legacy.threads,
-            guide_panel_visible: flag(self.guide_open),
-            guide_outline_share: self.shares.guide_outline,
-            layout,
+            guide_outline_share: self.guide_outline,
+            panel_save: (!untouched)
+                .then(|| serde_json::to_value(save).ok())
+                .flatten(),
             ..ReviewPanelState::default()
         }
     }
 
-    /// The share kept for panel `id` beside (`right`) or under the document, if the user sized
-    /// it.
+    /// The share panel `id` is sized to where the user put it (`right`) or where its
+    /// relocation rule puts it, if it is a share.
     #[must_use]
-    pub const fn share(&self, id: PanelId, right: bool) -> Option<u16> {
-        match (id, right) {
-            (PanelId::Files, _) => self.shares.files,
-            (PanelId::Threads, true) => self.shares.threads_right,
-            (PanelId::Threads, false) => self.shares.threads_bottom,
-            (PanelId::Guide | PanelId::Side, true) => self.shares.guide_right,
-            (PanelId::Guide | PanelId::Side, false) => self.shares.guide_bottom,
-            (PanelId::Assistant, true) => self.shares.assistant_right,
-            (PanelId::Assistant, false) => self.shares.assistant_bottom,
-            (PanelId::Review, _) => None,
+    pub fn share(&self, id: PanelId, right: bool) -> Option<u16> {
+        let layout = self.layout.borrow();
+        let size = if right {
+            member_size(layout.root(), id)
+        } else {
+            layout
+                .save()
+                .spot_sizes
+                .into_iter()
+                .find_map(|(key, size)| (key == id).then_some(size))
+        };
+        match size {
+            Some(Size::Share(parts)) => Some(parts),
+            _ => None,
         }
+    }
+
+    /// Whether the user wants the threads panel open.
+    #[must_use]
+    pub fn threads_open(&self) -> bool {
+        !self.layout.borrow().is_closed(&PanelId::Threads)
+    }
+
+    /// Whether the user wants the guide panel open.
+    #[must_use]
+    pub fn guide_open(&self) -> bool {
+        !self.layout.borrow().is_closed(&PanelId::Guide)
     }
 
     /// Lay the assistant out as `member` from the next layout on (`None`: it is not shown on
@@ -678,39 +772,73 @@ impl Panels {
         if self.assistant.member == member {
             return;
         }
-        // The size a drag hands back to the app comes back while the drag goes on: the layout
-        // already has it, and laying it out again would end the drag.
-        let size_only = |a: AssistantMember, b: AssistantMember| {
-            AssistantMember {
-                right_share: None,
-                bottom_share: None,
-                ..a
-            } == AssistantMember {
-                right_share: None,
-                bottom_share: None,
-                ..b
+        let first = self.assistant.member.is_none();
+        self.assistant.member = member;
+        let layout = self.layout.get_mut();
+        layout.set_present(&PanelId::Assistant, member.is_some());
+        let Some(member) = member else {
+            if layout.maximized() == Some(&PanelId::Assistant) {
+                let _ = layout.set_maximized(None);
             }
+            let _ = layout.drain_events();
+            return;
         };
-        if let (Some(old), Some(new)) = (self.assistant.member, member)
-            && size_only(old, new)
-            && self.dragging()
-        {
-            self.assistant.member = member;
+        if layout.is_minimized(&PanelId::Assistant) != member.minimized {
+            let _ = layout.set_minimized(&PanelId::Assistant, member.minimized);
+        }
+        let maximized = layout.maximized() == Some(&PanelId::Assistant);
+        if member.maximized && !maximized {
+            let _ = layout.set_maximized(Some(&PanelId::Assistant));
+        } else if !member.maximized && maximized {
+            let _ = layout.set_maximized(None);
+        }
+        // Kept per review, it starts at its configured size until the user sizes it.
+        if member.per_review && first {
+            if member_size(layout.root(), PanelId::Assistant)
+                == Some(Size::percent(ASSISTANT_PERCENT))
+            {
+                let _ = layout.set_size(&PanelId::Assistant, dock_size(member.width));
+            }
+            layout.set_relocation(
+                &PanelId::Assistant,
+                Some(
+                    Relocation::new(ASSISTANT_RIGHT_BODY, under_document())
+                        .size(dock_size(member.height)),
+                ),
+            );
+        }
+        let _ = layout.drain_events();
+    }
+
+    /// Give the assistant the app's size where it is now, when its size is the app's.
+    fn apply_assistant_size(&mut self) {
+        let Some(member) = self.assistant.member.filter(|member| !member.per_review) else {
+            return;
+        };
+        if self.dragging() {
             return;
         }
-        self.assistant.member = member;
-        if member.is_some_and(|member| member.minimized) {
-            self.minimized.insert(PanelId::Assistant);
+        let relocated = self.relocated(PanelId::Assistant);
+        let size = if relocated {
+            member
+                .bottom_share
+                .map_or_else(|| dock_size(member.height), Size::share)
         } else {
-            self.minimized.remove(&PanelId::Assistant);
-        }
-        let maximized = member.is_some_and(|member| member.maximized);
-        if maximized {
-            self.maximized = Some(PanelId::Assistant);
-        } else if self.maximized == Some(PanelId::Assistant) {
-            self.maximized = None;
-        }
-        self.plan = None;
+            member
+                .right_share
+                .map_or_else(|| dock_size(member.width), Size::share)
+        };
+        let layout = self.layout.get_mut();
+        let _ = layout.set_size(&PanelId::Assistant, size);
+        let _ = layout.drain_events();
+    }
+
+    /// Whether panel `id`'s relocation rule puts it under the document in the last layout.
+    fn relocated(&self, id: PanelId) -> bool {
+        self.layout
+            .borrow()
+            .arrangement()
+            .is_some_and(|arrangement| arrangement.relocated.contains(&id))
     }
 
     /// Whether a panel or a divider of the body is being dragged.
@@ -757,14 +885,14 @@ impl Panels {
     /// (parts of [`PANEL_SHARE_SCALE`]).
     #[must_use]
     pub const fn guide_outline_share(&self) -> Option<u16> {
-        self.shares.guide_outline
+        self.guide_outline
     }
 
     /// Keep the guide's outline height as dragged. Returns whether it changed.
     pub fn set_guide_outline_share(&mut self, share: u16) -> bool {
         let share = Some(share.min(PANEL_SHARE_SCALE));
-        let changed = self.shares.guide_outline != share;
-        self.shares.guide_outline = share;
+        let changed = self.guide_outline != share;
+        self.guide_outline = share;
         changed
     }
 
@@ -774,321 +902,120 @@ impl Panels {
         std::mem::replace(&mut self.converted, false)
     }
 
-    /// Panels for a body of `width` x `height` cells.
+    /// The panels shown in the body as last laid out, once it was.
     #[must_use]
-    pub const fn plan(&self, width: u16, height: u16) -> PanelPlan {
-        self.plan_for(width, height, self.guide_open)
+    pub fn current(&self) -> Option<PanelPlan> {
+        let arrangement = self.layout.borrow().arrangement()?;
+        Some(PanelPlan {
+            bordered: !arrangement.bare,
+            files: arrangement.shows(&PanelId::Files),
+            threads: placement(&arrangement, PanelId::Threads),
+            guide: placement(&arrangement, PanelId::Guide),
+            assistant: placement(&arrangement, PanelId::Assistant),
+        })
     }
 
-    /// Panels for a body of `width` x `height` cells, with the guide panel open or not.
-    const fn plan_for(&self, width: u16, height: u16, guide_open: bool) -> PanelPlan {
-        let bordered = width >= MIN_BORDERED_WIDTH && height >= MIN_BORDERED_HEIGHT;
-        let assistant = if !bordered || self.assistant.member.is_none() {
-            SidePlacement::Hidden
-        } else if width >= ASSISTANT_RIGHT_BODY {
-            SidePlacement::Right
-        } else if height >= ASSISTANT_BOTTOM_BODY_HEIGHT {
-            SidePlacement::Bottom
-        } else {
-            SidePlacement::Hidden
-        };
-        // The other panels are planned for what the assistant leaves at its narrowest.
-        let (width, height) = match assistant {
-            SidePlacement::Right => (width - ASSISTANT_MIN_WIDTH, height),
-            SidePlacement::Bottom => (width, height - ASSISTANT_MIN_HEIGHT),
-            SidePlacement::Hidden => (width, height),
-        };
-        let threads = if !bordered || !self.threads_open {
-            SidePlacement::Hidden
-        } else if width >= THREADS_RIGHT_BODY {
-            SidePlacement::Right
-        } else if height >= THREADS_BOTTOM_BODY_HEIGHT {
-            SidePlacement::Bottom
-        } else {
-            SidePlacement::Hidden
-        };
-        let guide = if !bordered || !guide_open {
-            SidePlacement::Hidden
-        } else if width >= GUIDE_RIGHT_BODY {
-            SidePlacement::Right
-        } else if height >= GUIDE_BOTTOM_BODY_HEIGHT {
-            SidePlacement::Bottom
-        } else {
-            SidePlacement::Hidden
-        };
-        let mut files = bordered
-            && width >= FILES_MIN_BODY
-            && match self.files_choice {
-                Some(open) => open,
-                None => width >= FILES_AUTO_BODY,
-            };
-        // Beside the guide, the file panel is left out when both at their narrowest would leave
-        // the document too little.
-        if files
-            && matches!(guide, SidePlacement::Right)
-            && width.saturating_sub(REVIEW_MIN_WIDTH) < FILES_MIN_WIDTH + GUIDE_MIN_WIDTH
-        {
-            files = false;
-        }
-        PanelPlan {
-            bordered,
-            files,
-            threads,
-            guide,
-            assistant,
-        }
-    }
-
-    /// The plan of the last [`Self::sync`].
+    /// Where panel `id` shows in the body as last laid out.
     #[must_use]
-    pub const fn current(&self) -> Option<PanelPlan> {
-        self.plan
+    pub fn placement(&self, id: PanelId) -> SidePlacement {
+        self.layout
+            .borrow()
+            .arrangement()
+            .map_or(SidePlacement::Hidden, |arrangement| {
+                placement(&arrangement, id)
+            })
     }
 
-    /// The place panel `id` takes under `plan`, if any.
-    #[must_use]
-    pub const fn slot_in(plan: PanelPlan, id: PanelId) -> Option<Slot> {
-        if !plan.bordered {
-            return None;
+    /// Convert cell sizes saved before sizes were proportional into shares of this body.
+    fn convert_cells(&mut self, width: u16, height: u16) {
+        if self.legacy == Legacy::default() {
+            return;
         }
-        let guide_right = matches!(plan.guide, SidePlacement::Right);
-        match id {
-            PanelId::Files if plan.files => Some(Slot::Files),
-            PanelId::Files => None,
-            PanelId::Review => Some(Slot::Review),
-            PanelId::Guide | PanelId::Side => match plan.guide {
-                SidePlacement::Right => Some(Slot::GuideRight),
-                SidePlacement::Bottom if matches!(id, PanelId::Guide) => Some(Slot::GuideBottom),
-                SidePlacement::Bottom | SidePlacement::Hidden => None,
-            },
-            PanelId::Threads => match plan.threads {
-                SidePlacement::Right if guide_right => Some(Slot::ThreadsUnderGuide),
-                SidePlacement::Right => Some(Slot::ThreadsRight),
-                SidePlacement::Bottom => Some(Slot::ThreadsBottom),
-                SidePlacement::Hidden => None,
-            },
-            PanelId::Assistant => match plan.assistant {
-                SidePlacement::Right => Some(Slot::AssistantRight),
-                SidePlacement::Bottom => Some(Slot::AssistantBottom),
-                SidePlacement::Hidden => None,
-            },
-        }
-    }
-
-    /// The place panel `id` takes in the body as last laid out.
-    #[must_use]
-    pub fn slot(&self, id: PanelId) -> Option<Slot> {
-        self.plan.and_then(|plan| Self::slot_in(plan, id))
-    }
-
-    /// Convert cell sizes saved before sizes were proportional into shares of this body, as
-    /// clamped to the panels' limits here.
-    fn convert_legacy(&mut self, plan: PanelPlan, width: u16, height: u16) {
+        let layout = self.layout.get_mut();
+        let arrangement = layout.arrange_in(Rect::new(0, 0, width, height)).clone();
         let side_max = width.saturating_sub(REVIEW_MIN_WIDTH).max(FILES_MIN_WIDTH);
-        if plan.files
+        if arrangement.shows(&PanelId::Files)
             && let Some(cells) = self.legacy.files.take()
         {
             let cells = cells.clamp(FILES_MIN_WIDTH, side_max);
-            self.shares.files = Some(share_of(cells, width));
+            let _ = layout.set_size(&PanelId::Files, Size::share(share_of(cells, width)));
             self.converted = true;
         }
-        let bottom_max = height.saturating_sub(MIN_PANE_ROWS).max(THREADS_MIN_HEIGHT);
-        let threads = match plan.threads {
-            SidePlacement::Right => Some((
-                &mut self.shares.threads_right,
-                width,
-                (FILES_MIN_WIDTH, side_max),
-            )),
-            SidePlacement::Bottom => Some((
-                &mut self.shares.threads_bottom,
-                height,
-                (THREADS_MIN_HEIGHT, bottom_max),
-            )),
-            SidePlacement::Hidden => None,
-        };
-        if let Some((share, total, (min, max))) = threads
+        if arrangement.shows(&PanelId::Threads)
             && let Some(cells) = self.legacy.threads.take()
         {
-            *share = Some(share_of(cells.clamp(min, max), total));
+            let size = if arrangement.relocated.contains(&PanelId::Threads) {
+                let max = height
+                    .saturating_sub(REVIEW_MIN_HEIGHT)
+                    .max(THREADS_MIN_HEIGHT);
+                share_of(cells.clamp(THREADS_MIN_HEIGHT, max), height)
+            } else {
+                share_of(cells.clamp(FILES_MIN_WIDTH, side_max), width)
+            };
+            let _ = layout.set_size(&PanelId::Threads, Size::share(size));
             self.converted = true;
         }
-    }
-
-    /// Lay the body out for a `width` x `height` body: the places the plan shows, at their
-    /// shares (or default sizes), with the window state.
-    pub fn sync(&mut self, width: u16, height: u16) -> PanelPlan {
-        let plan = self.plan(width, height);
-        if self.plan == Some(plan) && self.body == (width, height) {
-            return plan;
-        }
-        self.convert_legacy(plan, width, height);
-        self.plan = Some(plan);
-        self.body = (width, height);
-        self.rebuild();
-        plan
-    }
-
-    /// Put the tree, presence and window state in the layout for the current plan and body.
-    fn rebuild(&mut self) {
-        let Some(plan) = self.plan else {
-            return;
-        };
-        let (width, height) = self.body;
-        let assistant = self.assistant.member.map(|_| {
-            (
-                Size::cells(self.assistant_length(width, true)),
-                Size::cells(self.assistant_length(height, false)),
-            )
-        });
-        let shown: BTreeSet<Slot> = [
-            PanelId::Files,
-            PanelId::Review,
-            PanelId::Guide,
-            PanelId::Threads,
-            PanelId::Assistant,
-        ]
-        .into_iter()
-        .filter_map(|id| Self::slot_in(plan, id))
-        .collect();
-        let maximized = self
-            .maximized
-            .and_then(|id| Self::slot_in(plan, id))
-            .filter(|slot| shown.contains(slot));
-        if self.maximized.is_some() && maximized.is_none() {
-            self.maximized = None;
-        }
-        let under = [
-            Slot::GuideBottom,
-            Slot::ThreadsBottom,
-            Slot::AssistantBottom,
-        ]
-        .iter()
-        .any(|slot| shown.contains(slot));
-        let mut layout = self.layout.borrow_mut();
-        let focus = layout.snapshot().focus;
-        layout.restore(PanelSnapshot {
-            root: tree(&self.shares, assistant, self.body, true, under)
-                .node()
-                .clone(),
-            minimized: Slot::ALL
-                .into_iter()
-                .filter(|slot| self.minimized.contains(&slot.panel()))
-                .collect(),
-            closed: Vec::new(),
-            maximized,
-            focus,
-        });
-        for slot in Slot::ALL {
-            layout.set_present(&slot, shown.contains(&slot));
-        }
-        layout.set_options(options(self.strip_width));
-        layout.arrange_in(Rect::new(0, 0, width, height));
         let _ = layout.drain_events();
     }
 
-    /// The assistant's preferred length along a body of `length` cells, beside the document
-    /// (`right`) or under it: the size kept with this review when its size is per review, else
-    /// (or before one was) the app's, else the configured one.
-    fn assistant_length(&self, length: u16, right: bool) -> u16 {
-        let Some(member) = self.assistant.member else {
-            return 0;
-        };
-        let (own, app, configured) = if right {
-            (
-                self.shares.assistant_right,
-                member.right_share,
-                member.width,
-            )
-        } else {
-            (
-                self.shares.assistant_bottom,
-                member.bottom_share,
-                member.height,
-            )
-        };
-        own.filter(|_| member.per_review).or(app).map_or_else(
-            || configured.cells_of(length),
-            |share| cells_of(share, length),
-        )
+    /// Lay the body out for a `width` x `height` body.
+    pub fn sync(&mut self, width: u16, height: u16) -> PanelPlan {
+        self.body = (width, height);
+        self.convert_cells(width, height);
+        let area = Rect::new(0, 0, width, height);
+        self.layout.get_mut().arrange_in(area);
+        self.apply_assistant_size();
+        self.layout.get_mut().arrange_in(area);
+        self.current().unwrap_or(PanelPlan {
+            bordered: false,
+            files: false,
+            threads: SidePlacement::Hidden,
+            guide: SidePlacement::Hidden,
+            assistant: SidePlacement::Hidden,
+        })
     }
 
-    /// Record the sizes the body's panels have now (after a divider drag or a size key), as
-    /// shares of the body. Returns whether a persisted size changed. Minimized panels keep
-    /// their sizes, and nothing is recorded while the document is minimized or a panel is
-    /// maximized (other panels hold its cells meanwhile).
-    pub fn note_resize(&mut self) -> bool {
-        let before = self.shares;
+    /// Keep a size the assistant took, for the app, when its size is the app's.
+    fn note_assistant_size(&mut self) {
+        let Some(member) = self.assistant.member.filter(|member| !member.per_review) else {
+            return;
+        };
+        let relocated = self.relocated(PanelId::Assistant);
+        // Its share where it is, or (sized in cells) the share of the body its cells are.
+        let rect = self
+            .layout
+            .borrow()
+            .arrangement()
+            .and_then(|arrangement| arrangement.panel(&PanelId::Assistant).map(|p| p.rect));
         let (width, height) = self.body;
-        let Some(arrangement) = self.layout.borrow().arrangement() else {
-            return false;
+        let share = self.share(PanelId::Assistant, !relocated).or_else(|| {
+            rect.map(|rect| {
+                if relocated {
+                    share_of(rect.height, height)
+                } else {
+                    share_of(rect.width, width)
+                }
+            })
+        });
+        let size = if relocated {
+            share
+                .filter(|share| member.bottom_share != Some(*share))
+                .map(AssistantSize::Bottom)
+        } else {
+            share
+                .filter(|share| member.right_share != Some(*share))
+                .map(AssistantSize::Right)
         };
-        if arrangement.maximized.is_some() || self.minimized.contains(&PanelId::Review) {
-            return false;
-        }
-        for placed in &arrangement.panels {
-            if placed.shape.minimized() {
-                continue;
-            }
-            let share = if placed.key.beside() {
-                share_of(placed.rect.width, width)
-            } else {
-                share_of(placed.rect.height, height)
-            };
-            match placed.key {
-                Slot::Files => self.shares.files = Some(share),
-                Slot::ThreadsRight => self.shares.threads_right = Some(share),
-                Slot::GuideRight => self.shares.guide_right = Some(share),
-                Slot::GuideBottom => self.shares.guide_bottom = Some(share),
-                Slot::ThreadsBottom => self.shares.threads_bottom = Some(share),
-                Slot::AssistantRight => self.note_assistant(AssistantSize::Right(share)),
-                Slot::AssistantBottom => self.note_assistant(AssistantSize::Bottom(share)),
-                Slot::Review | Slot::ThreadsUnderGuide => {}
-            }
-        }
-        before != self.shares
-    }
-
-    /// Keep a size the assistant took: with this review when its size is per review (then the
-    /// review's state changes), else for the app, when it differs from the app's.
-    fn note_assistant(&mut self, size: AssistantSize) {
-        let Some(member) = self.assistant.member else {
-            return;
-        };
-        let length = |share| match size {
-            AssistantSize::Right(_) => cells_of(share, self.body.0),
-            AssistantSize::Bottom(_) | AssistantSize::Reset => cells_of(share, self.body.1),
-        };
-        // Unchanged from what the body gave it: nothing was resized.
-        let given = match size {
-            AssistantSize::Right(share) => {
-                self.assistant_length(self.body.0, true) == length(share)
-            }
-            AssistantSize::Bottom(share) => {
-                self.assistant_length(self.body.1, false) == length(share)
-            }
-            AssistantSize::Reset => true,
-        };
-        if given {
-            return;
-        }
-        match (size, member.per_review) {
-            (AssistantSize::Right(share), true) => self.shares.assistant_right = Some(share),
-            (AssistantSize::Bottom(share), true) => self.shares.assistant_bottom = Some(share),
-            (AssistantSize::Right(share), false) if member.right_share != Some(share) => {
-                self.assistant.size = Some(size);
-            }
-            (AssistantSize::Bottom(share), false) if member.bottom_share != Some(share) => {
-                self.assistant.size = Some(size);
-            }
-            _ => {}
+        if size.is_some() {
+            self.assistant.size = size;
         }
     }
 
-    /// Follow what the layout did with pointer input: the controls' minimize, maximize and
-    /// close (closing is the review's), divider drags, and the panel a press focused.
+    /// Follow what the layout did with pointer input: the panel a press focused, closed
+    /// panels, and any change worth saving.
     pub fn take_changes(&mut self) -> LayoutChanges {
         let (events, refusal) = {
-            let mut layout = self.layout.borrow_mut();
+            let layout = self.layout.get_mut();
             (layout.drain_events(), layout.take_refusal())
         };
         let mut changes = LayoutChanges {
@@ -1096,175 +1023,159 @@ impl Panels {
             changed: refusal.is_some() || !events.is_empty(),
             ..LayoutChanges::default()
         };
-        let mut relayout = false;
-        for event in events {
+        let mut resized = false;
+        let mut focused = false;
+        for event in &events {
             match event {
-                PanelEvent::Focused(Some(slot)) => changes.focused = Some(slot.panel()),
-                PanelEvent::Minimized(slot, minimized) => {
-                    let id = slot.panel();
-                    if minimized {
-                        self.minimized.insert(id);
-                    } else {
-                        self.minimized.remove(&id);
-                    }
-                    changes.persist = true;
-                }
-                PanelEvent::Maximized(slot) => {
-                    self.maximized = slot.map(Slot::panel);
-                }
-                PanelEvent::CloseRequested(slot) => {
-                    let id = slot.panel();
-                    if self.close(id) {
-                        changes.closed.push(id);
-                        changes.persist = true;
-                        relayout = true;
-                    }
-                }
-                PanelEvent::Resized => changes.persist |= self.note_resize(),
+                PanelEvent::Focused(_) => focused = true,
+                PanelEvent::Closed(id) => changes.closed.push(*id),
+                PanelEvent::Resized => resized = true,
                 _ => {}
             }
+            // The maximized panel is not kept.
+            if event.changes_layout() && !matches!(event, PanelEvent::Maximized(_)) {
+                changes.persist = true;
+            }
         }
-        if relayout {
-            self.relayout();
+        if resized {
+            self.note_assistant_size();
+        }
+        // Focus the review did not put there (a press on a panel).
+        let now = self.layout.get_mut().focused().copied();
+        if focused && now != self.synced_focus {
+            changes.focused = now;
+            self.synced_focus = now;
         }
         changes
     }
 
     /// Show panel `id` focused (its border and title), as the review's focus is.
     pub fn focus(&mut self, id: PanelId) {
-        let Some(slot) = self.slot(id) else {
-            return;
-        };
-        let mut layout = self.layout.borrow_mut();
-        if layout.snapshot().focus != Some(slot) {
-            let _ = layout.focus(&slot);
-            let _ = layout.drain_events();
+        self.synced_focus = Some(id);
+        let layout = self.layout.get_mut();
+        if layout.focused() != Some(&id) && layout.is_shown(&id) {
+            let _ = layout.focus(&id);
         }
     }
 
-    /// Toggle the file panel at the current body width; returns whether it is now shown.
+    /// Toggle the file panel; returns whether it is now shown.
     pub fn toggle_files(&mut self) -> bool {
-        let (width, height) = self.body;
-        let shown = self.plan(width, height).files;
-        self.files_choice = Some(!shown);
-        self.opened_or_closed(PanelId::Files);
-        self.plan(width, height).files
+        let layout = self.layout.get_mut();
+        if layout.is_shown(&PanelId::Files) {
+            let _ = layout.close(&PanelId::Files);
+        } else {
+            let _ = layout.reveal(&PanelId::Files);
+        }
+        let _ = layout.drain_events();
+        layout.is_shown(&PanelId::Files)
     }
 
     /// Show the file panel (when the body is wide enough for it at all).
     pub fn show_files(&mut self) {
-        self.files_choice = Some(true);
-        self.opened_or_closed(PanelId::Files);
+        self.reveal(PanelId::Files);
+    }
+
+    /// Show panel `id` wherever it is, restored.
+    fn reveal(&mut self, id: PanelId) {
+        let layout = self.layout.get_mut();
+        let _ = layout.reveal(&id);
+        let _ = layout.drain_events();
     }
 
     /// Toggle the threads panel; returns whether the user wants it open.
     pub fn toggle_threads(&mut self) -> bool {
-        self.threads_open = !self.threads_open;
-        self.opened_or_closed(PanelId::Threads);
-        self.threads_open
+        if self.threads_open() {
+            self.close(PanelId::Threads);
+        } else {
+            self.reveal(PanelId::Threads);
+        }
+        self.threads_open()
     }
 
     /// Toggle the guide panel; returns whether the user wants it open.
     pub fn toggle_guide(&mut self) -> bool {
-        self.guide_open = !self.guide_open;
-        self.opened_or_closed(PanelId::Guide);
-        self.guide_open
+        if self.guide_open() {
+            self.close(PanelId::Guide);
+        } else {
+            self.show_guide();
+        }
+        self.guide_open()
     }
 
-    /// Whether the guide panel has room in the body as last laid out (beside or under the
-    /// document), opened or not.
+    /// Whether the guide panel has room in the body as last laid out, opened or not.
     #[must_use]
-    pub const fn guide_fits(&self) -> bool {
+    pub fn guide_fits(&self) -> bool {
         let (width, height) = self.body;
-        !matches!(
-            self.plan_for(width, height, true).guide,
-            SidePlacement::Hidden
-        )
+        let mut probe = self.layout.borrow().clone();
+        let _ = probe.reveal(&PanelId::Guide);
+        probe
+            .arrange(Rect::new(0, 0, width, height))
+            .shows(&PanelId::Guide)
     }
 
     /// Open the guide panel (restored, when it was minimized).
     pub fn show_guide(&mut self) {
-        self.guide_open = true;
-        self.opened_or_closed(PanelId::Guide);
+        self.reveal(PanelId::Guide);
     }
 
-    /// A panel was opened (it shows at its size, not minimized) or closed (it is no longer
-    /// maximized, and opens at its size next time).
-    fn opened_or_closed(&mut self, id: PanelId) {
-        self.minimized.remove(&id);
-        if self.maximized == Some(id) {
-            self.maximized = None;
-        }
-        self.plan = None;
-    }
-
-    /// Lay the body out again at its size now (the window state changed).
-    fn relayout(&mut self) {
-        self.plan = None;
-        let (width, height) = self.body;
-        self.sync(width, height);
-    }
-
-    /// Close panel `id`; returns whether it closed. The review document never closes.
+    /// Close panel `id`; returns whether it closed. The review document never closes, and the
+    /// assistant closes itself (it is the app's).
     pub fn close(&mut self, id: PanelId) -> bool {
-        match id {
-            PanelId::Files => self.files_choice = Some(false),
-            PanelId::Threads => self.threads_open = false,
-            PanelId::Guide => self.guide_open = false,
-            // The assistant closes itself (it is the app's).
-            PanelId::Review | PanelId::Side | PanelId::Assistant => return false,
+        if matches!(id, PanelId::Review | PanelId::Assistant) {
+            return false;
         }
-        self.opened_or_closed(id);
-        true
+        let layout = self.layout.get_mut();
+        let closed = layout.close(&id).is_ok();
+        let _ = layout.drain_events();
+        closed
     }
 
     /// Set the width of a minimized strip.
     pub fn set_strip_width(&mut self, cells: u16) {
         if self.strip_width != Some(cells) {
             self.strip_width = Some(cells);
-            self.layout.borrow_mut().set_options(options(Some(cells)));
+            self.layout.get_mut().set_options(options(Some(cells)));
         }
     }
 
-    /// Whether panel `id` shows in the body as last laid out (nothing until the next layout
-    /// once a panel opened or closed).
+    /// Whether panel `id` shows in the body as last laid out (a stack's shown tab only).
     #[must_use]
     pub fn shown(&self, id: PanelId) -> bool {
-        let Some(slot) = self.slot(id) else {
-            return false;
-        };
-        let layout = self.layout.borrow();
-        match id {
-            PanelId::Side => self.slot(PanelId::Threads) == Some(Slot::ThreadsUnderGuide),
-            _ => layout.is_shown(&slot),
-        }
+        self.layout
+            .borrow()
+            .arrangement()
+            .is_some_and(|arrangement| arrangement.shows(&id))
+    }
+
+    /// The layout id of panel `id`'s pane, while it shows.
+    #[must_use]
+    pub fn pane_id(&self, id: PanelId) -> Option<String> {
+        self.shown(id).then(|| id.pane_id())
     }
 
     /// The maximized panel, while it shows: the only panel the body lays out.
     #[must_use]
     pub fn maximized(&self) -> Option<PanelId> {
-        self.maximized.filter(|id| self.shown(*id))
+        let maximized = self.layout.borrow().maximized().copied();
+        maximized.filter(|id| self.shown(*id))
     }
 
     /// How panel `id` is shown in the body as last laid out.
     #[must_use]
     pub fn shape(&self, id: PanelId) -> Shape {
-        let Some(slot) = self.slot(id) else {
-            return Shape::Normal;
-        };
         self.layout
             .borrow()
             .arrangement()
-            .and_then(|arrangement: Arrangement<Slot>| arrangement.panel(&slot).map(|p| p.shape))
+            .filter(|arrangement| arrangement.shows(&id))
+            .and_then(|arrangement| arrangement.panel(&id).map(|placed| placed.shape))
             .unwrap_or(Shape::Normal)
     }
 
     /// Restore a maximized panel; returns whether one was.
     pub fn restore_maximized(&mut self) -> bool {
-        let restored = self.maximized.take().is_some();
-        if restored {
-            self.relayout();
-        }
+        let layout = self.layout.get_mut();
+        let restored = layout.restore_maximized();
+        let _ = layout.drain_events();
         restored
     }
 
@@ -1277,48 +1188,27 @@ impl Panels {
         count: Option<u32>,
     ) -> (CommandOutcome, bool) {
         let refused = |refusal| (CommandOutcome::Refused(refusal), false);
-        // Until the next layout after a panel opened or closed, no panel shows.
-        if self.plan.is_none() {
-            match command {
-                Command::Maximize | Command::Minimize => return refused(PanelRefusal::Hidden),
-                Command::Grow | Command::Shrink => return refused(PanelRefusal::NotResizable),
-                Command::Close | Command::ResetSize => {}
-            }
-        }
         match command {
             Command::Maximize => {
-                if self.maximized == Some(id) {
-                    self.restore_maximized();
-                    return (CommandOutcome::Maximized(false), false);
+                let layout = self.layout.get_mut();
+                let result = layout.toggle_maximize(&id);
+                let _ = layout.drain_events();
+                match result {
+                    Ok(maximized) => (CommandOutcome::Maximized(maximized), false),
+                    Err(refusal) => refused(refusal),
                 }
+            }
+            Command::Minimize => {
                 if !self.shown(id) {
                     return refused(PanelRefusal::Hidden);
                 }
-                self.maximized = Some(id);
-                self.relayout();
-                (CommandOutcome::Maximized(true), false)
-            }
-            Command::Minimize => {
-                let Some(slot) = self.slot(id).filter(|_| self.shown(id)) else {
-                    return refused(PanelRefusal::Hidden);
-                };
-                let minimize = !self.minimized.contains(&id);
-                // The layout checks a group keeps one panel expanded.
-                let result = self.layout.borrow_mut().set_minimized(&slot, minimize);
-                let _ = self.layout.borrow_mut().drain_events();
-                if let Err(refusal) = result {
-                    return refused(refusal);
+                let layout = self.layout.get_mut();
+                let result = layout.toggle_minimize(&id);
+                let _ = layout.drain_events();
+                match result {
+                    Ok(minimized) => (CommandOutcome::Minimized(minimized), true),
+                    Err(refusal) => refused(refusal),
                 }
-                if minimize {
-                    self.minimized.insert(id);
-                } else {
-                    self.minimized.remove(&id);
-                }
-                if self.maximized == Some(id) {
-                    self.maximized = None;
-                }
-                self.relayout();
-                (CommandOutcome::Minimized(minimize), true)
             }
             Command::Close => {
                 if id == PanelId::Review {
@@ -1342,35 +1232,33 @@ impl Panels {
         }
     }
 
-    /// Grow (positive) or shrink panel `id` by `delta` cells, moving its edge (beside the
-    /// document, along the width; under it, along the height), within the same limits as
-    /// dragging it. Returns whether a size changed. Minimized and maximized panels keep their
-    /// size.
+    /// Grow (positive) or shrink panel `id` by `delta` cells along its width in a tall place
+    /// (beside the document) or its height in a wide place (under it), within the same
+    /// limits as dragging. Returns whether a size changed. Minimized and maximized panels
+    /// keep their size.
     pub fn resize(&mut self, id: PanelId, delta: i32) -> bool {
-        let Some(slot) = self.slot(id).filter(|_| self.shown(id)) else {
-            return false;
+        let axis = match (id, self.placement(id)) {
+            (PanelId::Review, _) => None,
+            (PanelId::Files, _) | (_, SidePlacement::Right) => Some(PanelGroupAxis::Horizontal),
+            (_, SidePlacement::Bottom) => Some(PanelGroupAxis::Vertical),
+            (_, SidePlacement::Hidden) => return false,
         };
-        if self.maximized().is_some() || self.minimized.contains(&id) {
+        if !self.shown(id) {
             return false;
         }
         let resized = {
-            let mut layout = self.layout.borrow_mut();
-            let resized = match slot {
-                // Its edge toward the document, after it.
-                Slot::Files => layout
-                    .resize(&slot, Some(PanelGroupAxis::Horizontal), delta)
-                    .is_ok(),
-                Slot::Review => layout.resize(&slot, None, delta).is_ok(),
-                // The other panels come after the document: their edge before them.
-                slot => layout
-                    .arrangement()
-                    .and_then(|arrangement| edge_before(&arrangement, slot))
-                    .is_some_and(|divider| layout.resize_divider(divider, -delta).is_ok()),
-            };
+            let layout = self.layout.get_mut();
+            let resized = layout
+                .resize(&id, axis, delta)
+                .or_else(|_| layout.resize(&id, None, delta))
+                .is_ok();
             let _ = layout.drain_events();
             resized
         };
-        resized && self.note_resize()
+        if resized && id == PanelId::Assistant {
+            self.note_assistant_size();
+        }
+        resized
     }
 
     /// Grow (positive) or shrink the file panel by `delta` columns, within the same limits as
@@ -1379,318 +1267,255 @@ impl Panels {
         self.resize(PanelId::Files, delta)
     }
 
-    /// Forget the sizes chosen for panel `id` by resizing (for the document, every panel's),
-    /// so it takes its default size again. Returns whether a saved size changed.
+    /// Forget the size chosen for panel `id` (for the document, every panel's), so it takes
+    /// its default size again. Returns whether a saved size changed.
     pub fn reset_size(&mut self, id: PanelId) -> bool {
-        let before = (self.shares, self.legacy);
-        let files = |panels: &mut Self| {
-            panels.shares.files = None;
-            panels.legacy.files = None;
+        // A size is relative to the panel's neighbours in its group: they get theirs back too.
+        let ids: Vec<PanelId> = if id == PanelId::Review {
+            PanelId::ALL.to_vec()
+        } else {
+            siblings(self.layout.borrow().root(), id).unwrap_or_else(|| vec![id])
         };
-        let threads = |panels: &mut Self| {
-            panels.shares.threads_right = None;
-            panels.shares.threads_bottom = None;
-            panels.legacy.threads = None;
-        };
-        let guide = |panels: &mut Self| {
-            panels.shares.guide_right = None;
-            panels.shares.guide_bottom = None;
-        };
-        let panels_column = |panels: &mut Self| panels.shares.guide_right = None;
-        match id {
-            PanelId::Files => files(self),
-            // Sharing the right column with the guide, its width is the column's.
-            PanelId::Threads if self.slot(PanelId::Threads) == Some(Slot::ThreadsUnderGuide) => {
-                threads(self);
-                panels_column(self);
+        let ids = ids.as_slice();
+        let mut changed = false;
+        {
+            let layout = self.layout.get_mut();
+            for id in ids {
+                changed |= layout.reset_size(id).is_ok();
             }
-            PanelId::Threads => threads(self),
-            PanelId::Guide => guide(self),
-            PanelId::Side => {
-                threads(self);
-                guide(self);
-            }
-            PanelId::Review => {
-                files(self);
-                threads(self);
-                guide(self);
-            }
-            PanelId::Assistant => {
-                self.shares.assistant_right = None;
-                self.shares.assistant_bottom = None;
-                if !self
-                    .assistant
-                    .member
-                    .is_some_and(|member| member.per_review)
-                {
-                    self.assistant.size = Some(AssistantSize::Reset);
-                }
-            }
+            let _ = layout.drain_events();
         }
-        self.plan = None;
-        before != (self.shares, self.legacy)
+        if ids.contains(&PanelId::Assistant)
+            && self
+                .assistant
+                .member
+                .is_some_and(|member| !member.per_review)
+        {
+            self.assistant.size = Some(AssistantSize::Reset);
+        }
+        let had_legacy = self.legacy != Legacy::default();
+        if ids.contains(&PanelId::Files) {
+            self.legacy.files = None;
+        }
+        if ids.contains(&PanelId::Threads) {
+            self.legacy.threads = None;
+        }
+        changed || (had_legacy && self.legacy == Legacy::default())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn file_panel_follows_width_until_the_user_chooses() {
-        let mut panels = Panels::default();
-        assert!(panels.plan(FILES_AUTO_BODY, 30).files);
-        assert!(!panels.plan(FILES_AUTO_BODY - 1, 30).files);
-        panels.sync(FILES_AUTO_BODY - 1, 30);
-        assert!(panels.toggle_files());
-        assert!(panels.plan(FILES_MIN_BODY, 30).files);
-        // Below the minimum body width it never shows, whatever the choice.
-        assert!(!panels.plan(FILES_MIN_BODY - 1, 30).files);
-        panels.sync(200, 30);
-        assert!(!panels.toggle_files());
-        assert!(!panels.plan(200, 30).files);
-        // Tiny bodies drop all chrome.
-        let plan = Panels::default().plan(MIN_BORDERED_WIDTH - 1, 30);
-        assert!(!plan.bordered && !plan.files);
-        let plan = Panels::default().plan(200, MIN_BORDERED_HEIGHT - 1);
-        assert!(!plan.bordered && !plan.files);
+    fn arrangement(panels: &Panels) -> Arrangement<PanelId> {
+        panels.layout.borrow().arrangement().unwrap()
     }
 
-    #[test]
-    fn threads_panel_moves_below_the_document_when_narrow() {
-        let mut panels = Panels::default();
-        assert_eq!(panels.plan(200, 40).threads, SidePlacement::Hidden);
-        panels.toggle_threads();
-        assert_eq!(panels.plan(200, 40).threads, SidePlacement::Right);
-        assert_eq!(panels.plan(120, 40).threads, SidePlacement::Bottom);
-        assert_eq!(panels.plan(120, 10).threads, SidePlacement::Hidden);
-    }
-
-    /// The panels laid out along the top of the body, left to right, with their widths (the
-    /// guide sharing the right column with the threads reads as `Side`).
+    /// The panels laid out along the top of the body, left to right, with their widths.
     fn root(panels: &Panels) -> Vec<(PanelId, u16)> {
-        let arrangement = panels.layout.borrow().arrangement().unwrap();
-        let shared = arrangement.shows(&Slot::ThreadsUnderGuide);
-        let mut top: Vec<_> = arrangement
+        let mut top: Vec<_> = arrangement(panels)
             .panels
             .iter()
             .filter(|placed| placed.rect.y == 0)
             .map(|placed| (placed.rect.x, placed.key, placed.rect.width))
             .collect();
         top.sort_unstable();
-        top.into_iter()
-            .map(|(_, slot, width)| match slot {
-                Slot::GuideRight if shared => (PanelId::Side, width),
-                slot => (slot.panel(), width),
-            })
-            .collect()
+        top.into_iter().map(|(_, id, width)| (id, width)).collect()
     }
 
     fn root_members(panels: &Panels) -> Vec<PanelId> {
         root(panels).into_iter().map(|(id, _)| id).collect()
     }
 
-    /// The panels laid out under one another in the document's column, top to bottom, with
-    /// their heights.
-    fn column(panels: &Panels) -> Vec<(PanelId, u16)> {
-        let arrangement = panels.layout.borrow().arrangement().unwrap();
-        let review = arrangement.panel(&Slot::Review).unwrap().rect;
+    /// The panels under one another in the document's column, top to bottom.
+    fn column_members(panels: &Panels) -> Vec<PanelId> {
+        let arrangement = arrangement(panels);
+        let review = arrangement.panel(&PanelId::Review).unwrap().rect;
         let mut column: Vec<_> = arrangement
             .panels
             .iter()
             .filter(|placed| placed.rect.x == review.x && placed.rect.width == review.width)
-            .map(|placed| (placed.rect.y, placed.key.panel(), placed.rect.height))
+            .map(|placed| (placed.rect.y, placed.key))
             .collect();
         column.sort_unstable();
-        column
-            .into_iter()
-            .map(|(_, id, height)| (id, height))
-            .collect()
-    }
-
-    fn column_members(panels: &Panels) -> Vec<PanelId> {
-        column(panels).into_iter().map(|(id, _)| id).collect()
-    }
-
-    /// Lengths of the panels along the top of the body at `width` x `height`.
-    fn root_widths(panels: &mut Panels, width: u16, height: u16) -> Vec<u16> {
-        panels.sync(width, height);
-        root(panels).into_iter().map(|(_, width)| width).collect()
+        column.into_iter().map(|(_, id)| id).collect()
     }
 
     #[test]
-    fn saved_cell_widths_convert_to_shares_at_the_first_layout() {
-        let mut panels = Panels::restore(&ReviewPanelState {
-            file_panel_visible: Some(true),
-            file_panel_width: Some(500),
-            ..ReviewPanelState::default()
-        });
-        // Clamped so the document keeps its minimum, then kept as that share of the body.
-        assert_eq!(root_widths(&mut panels, 120, 30)[0], 120 - REVIEW_MIN_WIDTH);
-        assert!(panels.take_converted());
-        assert!(!panels.take_converted(), "reported once");
-        let state = panels.state();
-        assert_eq!(state.file_panel_width, None);
-        assert_eq!(
-            Panels::restore(&state).share(PanelId::Files, true),
-            Some(share_of(80, 120))
-        );
-        assert_eq!(root_widths(&mut panels, 240, 30)[0], 160);
-        assert_eq!(Panels::restore(&state).state(), state);
-
-        // A cell size that fits converts as is; the threads size converts for where it shows.
-        let mut panels = Panels::restore(&ReviewPanelState {
-            file_panel_visible: Some(true),
-            file_panel_width: Some(30),
-            threads_panel_visible: Some(true),
-            threads_panel_size: Some(12),
-            ..ReviewPanelState::default()
-        });
-        panels.sync(120, 40);
-        assert!(panels.take_converted());
-        let state = panels.state();
-        assert_eq!(
-            Panels::restore(&state).share(PanelId::Files, true),
-            Some(share_of(30, 120))
-        );
-        assert_eq!(
-            Panels::restore(&state).share(PanelId::Threads, false),
-            Some(share_of(12, 40))
-        );
-        assert_eq!(state.threads_panel_size, None);
-        assert_eq!(Panels::restore(&state).share(PanelId::Threads, true), None);
-    }
-
-    #[test]
-    fn keyboard_resizing_keeps_the_document_minimum_and_scales_with_the_body() {
-        let mut panels = Panels::restore(&ReviewPanelState {
-            file_panel_visible: Some(true),
-            ..ReviewPanelState::default()
-        });
-        assert_eq!(root_widths(&mut panels, 120, 30), [30, 90]);
-        assert!(panels.resize_files(10));
-        assert_eq!(root_widths(&mut panels, 120, 30), [40, 80]);
-        assert!(panels.resize_files(100));
-        assert_eq!(root_widths(&mut panels, 120, 30), [80, 40]);
-        assert!(!panels.resize_files(1), "the document keeps its minimum");
-        assert!(panels.resize_files(-40));
-        // A third of the body, at any width.
-        assert_eq!(root_widths(&mut panels, 240, 30), [80, 160]);
-        assert_eq!(root_widths(&mut panels, 90, 30), [30, 60]);
-        assert!(panels.resize_files(-100));
-        assert_eq!(root_widths(&mut panels, 90, 30), [FILES_MIN_WIDTH, 72]);
-        assert!(!panels.resize_files(-1), "the file panel keeps its minimum");
-    }
-
-    #[test]
-    fn side_panels_give_way_to_the_document_threads_first() {
-        let mut panels = Panels::restore(&ReviewPanelState {
-            file_panel_visible: Some(true),
-            threads_panel_visible: Some(true),
-            file_panel_share: Some(5_000),
-            threads_right_share: Some(5_000),
-            ..ReviewPanelState::default()
-        });
-        // Half and half would leave the document nothing: the threads panel gives way.
-        assert_eq!(
-            root_widths(&mut panels, 200, 40),
-            [100, REVIEW_MIN_WIDTH, 60]
-        );
-        // Past its minimum, the file panel gives way too.
-        panels.shares.files = Some(8_000);
-        panels.plan = None;
-        assert_eq!(
-            root_widths(&mut panels, 200, 40),
-            [
-                200 - REVIEW_MIN_WIDTH - FILES_MIN_WIDTH,
-                REVIEW_MIN_WIDTH,
-                FILES_MIN_WIDTH
-            ]
-        );
-        // At the narrowest body that puts threads on the right, everything still fits.
-        let widths = root_widths(&mut panels, THREADS_RIGHT_BODY, 40);
-        assert_eq!(widths.iter().sum::<u16>(), THREADS_RIGHT_BODY);
-        assert!(widths[1] >= REVIEW_MIN_WIDTH, "{widths:?}");
-    }
-
-    #[test]
-    fn guide_panel_sits_beside_the_document_or_under_it() {
+    fn file_panel_follows_width_until_the_user_chooses() {
         let mut panels = Panels::default();
-        assert_eq!(panels.plan(200, 40).guide, SidePlacement::Hidden);
-        assert!(panels.toggle_guide());
-        assert_eq!(
-            panels.plan(GUIDE_RIGHT_BODY, 40).guide,
-            SidePlacement::Right
-        );
-        assert_eq!(
-            panels
-                .plan(GUIDE_RIGHT_BODY - 1, GUIDE_BOTTOM_BODY_HEIGHT)
-                .guide,
-            SidePlacement::Bottom
-        );
-        assert_eq!(
-            panels
-                .plan(GUIDE_RIGHT_BODY - 1, GUIDE_BOTTOM_BODY_HEIGHT - 1)
-                .guide,
-            SidePlacement::Hidden
-        );
-        assert_eq!(
-            panels.plan(MIN_BORDERED_WIDTH - 1, 40).guide,
-            SidePlacement::Hidden
-        );
-        let state = panels.state();
-        assert_eq!(state.guide_panel_visible, Some(true));
-        assert_eq!(Panels::restore(&state).state(), state);
+        assert!(panels.sync(FILES_AUTO_BODY, 30).files);
+        assert!(!panels.sync(FILES_AUTO_BODY - 1, 30).files);
+        // Opened by the user, it shows down to its minimum body width.
+        assert!(panels.toggle_files());
+        assert!(panels.sync(FILES_MIN_BODY, 30).files);
+        assert!(!panels.sync(FILES_MIN_BODY - 1, 30).files);
+        // Closed, it stays closed when wide.
+        panels.sync(200, 30);
+        assert!(!panels.toggle_files());
+        assert!(!panels.sync(200, 30).files);
+        // Tiny bodies show the document alone without chrome.
+        let plan = Panels::default().sync(MIN_BORDERED_WIDTH - 1, 30);
+        assert!(!plan.bordered && !plan.files);
+        let plan = Panels::default().sync(200, MIN_BORDERED_HEIGHT - 1);
+        assert!(!plan.bordered && !plan.files);
     }
 
     #[test]
-    fn beside_the_guide_the_file_panel_gives_way_first() {
-        let mut panels = Panels::restore(&ReviewPanelState {
-            file_panel_visible: Some(true),
-            guide_panel_visible: Some(true),
-            ..ReviewPanelState::default()
-        });
-        for width in [GUIDE_RIGHT_BODY, 120, 150, 200, 333] {
-            let widths = root_widths(&mut panels, width, 40);
-            assert_eq!(widths.iter().sum::<u16>(), width, "{width}: {widths:?}");
-            let members = root_members(&panels);
-            let review = members.iter().position(|member| *member == PanelId::Review);
-            let guide = members.iter().position(|member| *member == PanelId::Guide);
-            let (Some(review), Some(guide)) = (review, guide) else {
-                panic!("{width}: {members:?}");
-            };
-            assert!(widths[review] >= REVIEW_MIN_WIDTH, "{width}: {widths:?}");
-            assert!(widths[guide] >= GUIDE_MIN_WIDTH, "{width}: {widths:?}");
-        }
-        // From the narrowest body with the guide beside it, both fit at their narrowest.
-        assert!(panels.plan(GUIDE_RIGHT_BODY, 40).files);
-    }
-
-    #[test]
-    fn guide_and_threads_share_the_right_column_or_stack_under_the_document() {
-        let mut panels = Panels::restore(&ReviewPanelState {
-            threads_panel_visible: Some(true),
-            guide_panel_visible: Some(true),
-            ..ReviewPanelState::default()
-        });
-        panels.sync(200, 40);
-        assert_eq!(root_members(&panels).last(), Some(&PanelId::Side));
-        panels.sync(90, 40);
+    fn side_panels_move_under_the_document_when_narrow() {
+        let mut panels = Panels::default();
+        assert_eq!(panels.sync(200, 40).threads, SidePlacement::Hidden);
+        panels.toggle_threads();
+        assert_eq!(panels.sync(200, 40).threads, SidePlacement::Right);
+        assert_eq!(
+            root_members(&panels),
+            [PanelId::Files, PanelId::Review, PanelId::Threads]
+        );
+        assert_eq!(panels.sync(120, 40).threads, SidePlacement::Bottom);
+        assert_eq!(column_members(&panels), [PanelId::Review, PanelId::Threads]);
+        panels.toggle_guide();
+        // The guide stays to the right down to its own width.
+        let plan = panels.sync(120, 40);
+        assert_eq!(plan.guide, SidePlacement::Right);
+        assert_eq!(plan.threads, SidePlacement::Bottom);
+        let plan = panels.sync(90, 40);
+        assert_eq!(plan.guide, SidePlacement::Bottom);
         assert_eq!(
             column_members(&panels),
             [PanelId::Review, PanelId::Guide, PanelId::Threads]
         );
-        let heights: Vec<u16> = column(&panels)
-            .into_iter()
-            .map(|(_, height)| height)
-            .collect();
-        assert_eq!(heights.iter().sum::<u16>(), 40);
-        assert!(
-            heights[0] >= MIN_PANE_ROWS && heights[1] >= GUIDE_MIN_HEIGHT,
-            "{heights:?}"
+        // The user's arrangement is unchanged: wide again, both are back to the right.
+        let plan = panels.sync(200, 40);
+        assert_eq!(
+            (plan.guide, plan.threads),
+            (SidePlacement::Right, SidePlacement::Right)
         );
-        // Short: no room for both under the document; the threads panel is left out.
-        panels.sync(90, GUIDE_BOTTOM_BODY_HEIGHT);
-        assert_eq!(column_members(&panels), [PanelId::Review, PanelId::Guide]);
+    }
+
+    #[test]
+    fn beside_the_guide_the_file_panel_gives_way_first() {
+        let mut panels = Panels::default();
+        panels.toggle_guide();
+        let plan = panels.sync(110, 40);
+        assert!(plan.files && plan.guide == SidePlacement::Right);
+        // Too narrow for the file panel, the document and the guide at their minimums: the
+        // file panel goes first.
+        let width = FILES_MIN_WIDTH + REVIEW_MIN_WIDTH + GUIDE_MIN_WIDTH - 1;
+        panels.toggle_files();
+        let plan = panels.sync(width.max(FILES_MIN_BODY), 40);
+        assert!(!plan.files, "{plan:?}");
+        assert_eq!(plan.guide, SidePlacement::Bottom);
+    }
+
+    #[test]
+    fn panels_are_rearranged_and_the_arrangement_is_saved() {
+        let mut panels = Panels::default();
+        panels.toggle_threads();
+        panels.toggle_guide();
+        panels.sync(200, 40);
+        // Stack the threads behind the guide's tab, and dock the file panel at the right.
+        let layout = panels.layout.get_mut();
+        layout
+            .move_panel(&PanelId::Threads, &Target::Stack(PanelId::Guide))
+            .unwrap();
+        layout
+            .move_panel(&PanelId::Files, &Target::Root(Direction::Right))
+            .unwrap();
+        panels.sync(200, 40);
+        let members = root_members(&panels);
+        assert_eq!(members.first(), Some(&PanelId::Review));
+        assert_eq!(members.last(), Some(&PanelId::Files));
+        let state = panels.state();
+        let mut restored = Panels::restore(&state);
+        restored.sync(200, 40);
+        assert_eq!(root_members(&restored), members);
+        assert_eq!(restored.layout.borrow().stack_of(&PanelId::Guide).len(), 2);
+        assert_eq!(restored.state(), state);
+    }
+
+    #[test]
+    fn a_moved_panel_still_moves_under_the_document_when_narrow() {
+        let mut panels = Panels::default();
+        panels.toggle_threads();
+        panels.toggle_guide();
+        panels.sync(180, 42);
+        let layout = panels.layout.get_mut();
+        layout
+            .move_panel(&PanelId::Threads, &Target::Stack(PanelId::Files))
+            .unwrap();
+        layout
+            .move_panel(
+                &PanelId::Threads,
+                &Target::Edge {
+                    of: PanelId::Guide,
+                    side: Direction::Down,
+                },
+            )
+            .unwrap();
+        panels.sync(180, 42);
+        assert_eq!(panels.placement(PanelId::Threads), SidePlacement::Right);
+        let plan = panels.sync(140, 42);
+        assert_eq!(
+            plan.threads,
+            SidePlacement::Bottom,
+            "{:?}",
+            arrangement(&panels)
+        );
+    }
+
+    #[test]
+    fn keyboard_resizing_keeps_the_document_minimum() {
+        let mut panels = Panels::default();
+        panels.sync(120, 30);
+        let before = root(&panels)[0].1;
+        assert!(panels.resize_files(10));
+        panels.sync(120, 30);
+        assert_eq!(root(&panels)[0].1, before + 10);
+        assert!(panels.resize_files(200));
+        panels.sync(120, 30);
+        assert_eq!(root(&panels)[1], (PanelId::Review, REVIEW_MIN_WIDTH));
+        assert!(!panels.resize_files(1), "the document keeps its minimum");
+        assert!(panels.resize_files(-200));
+        panels.sync(120, 30);
+        assert_eq!(root(&panels)[0], (PanelId::Files, FILES_MIN_WIDTH));
+        assert!(panels.reset_size(PanelId::Files));
+    }
+
+    #[test]
+    fn window_commands_run_on_the_layout() {
+        let mut panels = Panels::default();
+        panels.toggle_threads();
+        panels.sync(200, 40);
+        let (outcome, persist) = panels.command(PanelId::Threads, Command::Minimize, None);
+        assert_eq!(outcome, CommandOutcome::Minimized(true));
+        assert!(persist);
+        assert_eq!(panels.shape(PanelId::Threads), Shape::Strip);
+        let (outcome, _) = panels.command(PanelId::Threads, Command::Maximize, None);
+        assert_eq!(outcome, CommandOutcome::Maximized(true));
+        assert_eq!(panels.maximized(), Some(PanelId::Threads));
+        assert!(panels.restore_maximized());
+        let (outcome, _) = panels.command(PanelId::Review, Command::Close, None);
+        assert_eq!(outcome, CommandOutcome::Refused(PanelRefusal::NotClosable));
+        let (outcome, persist) = panels.command(PanelId::Threads, Command::Close, None);
+        assert_eq!(outcome, CommandOutcome::Closed);
+        assert!(persist && !panels.threads_open());
+        // Opened again, it comes back where it was.
+        panels.toggle_threads();
+        panels.sync(200, 40);
+        assert_eq!(panels.placement(PanelId::Threads), SidePlacement::Right);
+    }
+
+    #[test]
+    fn the_guide_fits_where_the_body_has_room_for_it() {
+        let mut panels = Panels::default();
+        panels.sync(200, 40);
+        assert!(panels.guide_fits());
+        assert!(!panels.guide_open(), "probing does not open it");
+        panels.sync(30, 10);
+        assert!(!panels.guide_fits());
+        panels.sync(90, 40);
+        assert!(panels.guide_fits());
     }
 
     fn assistant(per_review: bool) -> AssistantMember {
@@ -1699,173 +1524,84 @@ mod tests {
             maximized: false,
             right_share: None,
             bottom_share: None,
-            width: DockLength::Percent(40),
+            width: DockLength::Cells(50),
             height: DockLength::Percent(40),
             per_review,
         }
     }
 
     #[test]
-    fn the_assistant_has_the_far_right_column_and_the_others_plan_for_what_it_leaves() {
-        let mut panels = Panels::restore(&ReviewPanelState {
-            threads_panel_visible: Some(true),
-            guide_panel_visible: Some(true),
-            ..ReviewPanelState::default()
-        });
-        panels.set_assistant(Some(assistant(false)));
-        for width in [ASSISTANT_RIGHT_BODY, 120, 170, 200, 260] {
-            let widths = root_widths(&mut panels, width, 40);
-            assert_eq!(widths.iter().sum::<u16>(), width, "{width}: {widths:?}");
-            let members = root_members(&panels);
-            assert_eq!(
-                members.last(),
-                Some(&PanelId::Assistant),
-                "{width}: {members:?}"
-            );
-            let review = members.iter().position(|member| *member == PanelId::Review);
-            assert!(
-                widths[review.unwrap()] >= REVIEW_MIN_WIDTH,
-                "{width}: {widths:?}"
-            );
-            assert!(
-                *widths.last().unwrap() >= ASSISTANT_MIN_WIDTH,
-                "{width}: {widths:?}"
-            );
-        }
-        // The threads and guide panels move under the document before the assistant does.
-        let plan = panels.plan(ASSISTANT_RIGHT_BODY, 40);
-        assert_eq!(plan.assistant, SidePlacement::Right);
-        assert_eq!(plan.threads, SidePlacement::Bottom);
-        assert_eq!(plan.guide, SidePlacement::Bottom);
-        // Narrower, the assistant moves under the document too; then out of the body.
-        let plan = panels.plan(ASSISTANT_RIGHT_BODY - 1, 40);
-        assert_eq!(plan.assistant, SidePlacement::Bottom);
-        panels.sync(ASSISTANT_RIGHT_BODY - 1, 40);
-        assert_eq!(column_members(&panels).last(), Some(&PanelId::Assistant));
-        let heights: Vec<u16> = column(&panels)
-            .into_iter()
-            .map(|(_, height)| height)
-            .collect();
-        assert_eq!(heights.iter().sum::<u16>(), 40, "{heights:?}");
-        assert!(
-            *heights.last().unwrap() >= ASSISTANT_MIN_HEIGHT,
-            "{heights:?}"
-        );
-        assert_eq!(
-            panels
-                .plan(ASSISTANT_RIGHT_BODY - 1, ASSISTANT_BOTTOM_BODY_HEIGHT - 1)
-                .assistant,
-            SidePlacement::Hidden
-        );
-        assert_eq!(
-            panels.plan(MIN_BORDERED_WIDTH - 1, 40).assistant,
-            SidePlacement::Hidden
-        );
-        // Not shown on the review: nothing of it is laid out.
-        panels.set_assistant(None);
-        panels.sync(200, 40);
-        assert!(!root_members(&panels).contains(&PanelId::Assistant));
-        assert_eq!(panels.plan(200, 40).assistant, SidePlacement::Hidden);
-    }
-
-    #[test]
-    fn the_guide_fits_where_the_plan_beside_the_assistant_has_room_for_it() {
+    fn the_assistant_has_its_column_or_moves_under_the_document() {
         let mut panels = Panels::default();
         panels.set_assistant(Some(assistant(false)));
-        // Under the document with the assistant: the guide needs its rows on top of its own.
-        panels.sync(80, ASSISTANT_MIN_HEIGHT + GUIDE_BOTTOM_BODY_HEIGHT);
-        assert!(panels.guide_fits());
-        panels.sync(80, ASSISTANT_MIN_HEIGHT + GUIDE_BOTTOM_BODY_HEIGHT - 1);
-        assert!(!panels.guide_fits());
+        let plan = panels.sync(200, 40);
+        assert_eq!(plan.assistant, SidePlacement::Right);
+        assert_eq!(root(&panels).last(), Some(&(PanelId::Assistant, 50)));
+        let plan = panels.sync(ASSISTANT_RIGHT_BODY - 1, 40);
+        assert_eq!(plan.assistant, SidePlacement::Bottom);
         panels.set_assistant(None);
-        panels.sync(80, ASSISTANT_MIN_HEIGHT + GUIDE_BOTTOM_BODY_HEIGHT - 1);
-        assert!(panels.guide_fits());
+        assert_eq!(panels.sync(200, 40).assistant, SidePlacement::Hidden);
     }
 
     #[test]
     fn the_assistant_takes_the_apps_size_or_keeps_its_own_with_the_review() {
-        // The app's size: a resize is handed back, and nothing is saved with the review.
-        let mut panels = Panels::default();
-        let member = AssistantMember {
-            right_share: Some(share_of(50, 200)),
-            ..assistant(false)
-        };
-        panels.set_assistant(Some(member));
-        assert_eq!(*root_widths(&mut panels, 200, 40).last().unwrap(), 50);
-        assert!(panels.resize(PanelId::Assistant, 10));
-        assert_eq!(
-            panels.take_assistant_size(),
-            Some(AssistantSize::Right(share_of(60, 200)))
-        );
-        assert_eq!(panels.take_assistant_size(), None, "taken once");
-        assert_eq!(
-            Panels::restore(&panels.state()).share(PanelId::Assistant, true),
-            None
-        );
-        assert!(!panels.reset_size(PanelId::Assistant));
-        assert_eq!(panels.take_assistant_size(), Some(AssistantSize::Reset));
-
-        // Kept with the review: saved, restored, and preferred over the app's size.
         let mut panels = Panels::default();
         panels.set_assistant(Some(AssistantMember {
-            per_review: true,
-            ..member
+            width: DockLength::Percent(30),
+            ..assistant(false)
         }));
-        root_widths(&mut panels, 200, 40);
+        panels.sync(200, 40);
         assert!(panels.resize(PanelId::Assistant, 10));
-        assert_eq!(panels.take_assistant_size(), None);
-        let state = panels.state();
-        assert_eq!(
-            Panels::restore(&state).share(PanelId::Assistant, true),
-            Some(share_of(60, 200))
-        );
-        let mut restored = Panels::restore(&state);
-        restored.set_assistant(Some(AssistantMember {
-            per_review: true,
-            ..member
+        let Some(AssistantSize::Right(share)) = panels.take_assistant_size() else {
+            panic!("the app keeps the size");
+        };
+        panels.set_assistant(Some(AssistantMember {
+            right_share: Some(share),
+            width: DockLength::Percent(30),
+            ..assistant(false)
         }));
-        assert_eq!(*root_widths(&mut restored, 200, 40).last().unwrap(), 60);
-        assert!(restored.reset_size(PanelId::Assistant));
-        assert_eq!(restored.take_assistant_size(), None);
-        // Without a size of its own, the review takes the app's.
-        assert_eq!(*root_widths(&mut restored, 200, 40).last().unwrap(), 50);
+        panels.sync(200, 40);
+        assert_eq!(panels.take_assistant_size(), None);
+
+        let mut panels = Panels::default();
+        panels.set_assistant(Some(AssistantMember {
+            width: DockLength::Percent(30),
+            ..assistant(true)
+        }));
+        panels.sync(200, 40);
+        assert!(panels.resize(PanelId::Assistant, 10));
+        assert_eq!(panels.take_assistant_size(), None, "kept with the review");
+        let share = panels.share(PanelId::Assistant, true);
+        assert!(share.is_some());
+        let restored = Panels::restore(&panels.state());
+        assert_eq!(restored.share(PanelId::Assistant, true), share);
     }
 
     #[test]
     fn the_assistant_window_state_follows_the_app() {
         let mut panels = Panels::default();
         panels.set_assistant(Some(AssistantMember {
-            minimized: true,
-            ..assistant(false)
-        }));
-        panels.sync(200, 40);
-        assert_eq!(panels.shape(PanelId::Assistant), Shape::Strip);
-        panels.set_assistant(Some(AssistantMember {
             maximized: true,
             ..assistant(false)
         }));
         panels.sync(200, 40);
         assert_eq!(panels.maximized(), Some(PanelId::Assistant));
-        assert_eq!(panels.shape(PanelId::Assistant), Shape::Maximized);
-        panels.set_assistant(Some(assistant(false)));
+        panels.set_assistant(Some(AssistantMember {
+            minimized: true,
+            ..assistant(false)
+        }));
         panels.sync(200, 40);
         assert_eq!(panels.maximized(), None);
-        assert_eq!(panels.shape(PanelId::Assistant), Shape::Normal);
+        assert_eq!(panels.shape(PanelId::Assistant), Shape::Strip);
     }
 
     #[test]
     fn shares_round_trip_cells_at_every_terminal_width() {
-        for total in [1_u16, 7, 80, 333, 1_000, 4_999] {
-            for cells in 0..=total.min(400) {
-                assert_eq!(
-                    cells_of(share_of(cells, total), total),
-                    cells,
-                    "{cells}/{total}"
-                );
+        for total in 1..=400 {
+            for cells in 0..=total {
+                assert_eq!(cells_of(share_of(cells, total), total), cells);
             }
         }
-        assert_eq!(share_of(5, 0), 0);
-        assert_eq!(cells_of(PANEL_SHARE_SCALE, 0), 0);
     }
 }
 
@@ -1873,8 +1609,20 @@ mod tests {
 mod schema_tests {
     use super::*;
 
+    fn width_of(panels: &Panels, id: PanelId) -> u16 {
+        panels
+            .layout
+            .borrow()
+            .arrangement()
+            .unwrap()
+            .panel(&id)
+            .unwrap()
+            .rect
+            .width
+    }
+
     #[test]
-    fn schema_1_shares_and_minimized_flags_load_into_the_layout_and_save_as_a_snapshot() {
+    fn schema_1_shares_and_minimized_flags_load_into_the_layout() {
         let v1 = ReviewPanelState {
             file_panel_visible: Some(true),
             threads_panel_visible: Some(true),
@@ -1887,26 +1635,74 @@ mod schema_tests {
         };
         let panels = Panels::restore(&v1);
         assert_eq!(panels.share(PanelId::Files, true), Some(2_500));
-        assert_eq!(panels.share(PanelId::Threads, true), Some(1_000));
         assert_eq!(panels.share(PanelId::Threads, false), Some(3_000));
-        assert_eq!(panels.share(PanelId::Guide, true), Some(4_000));
-        // Saved again: a layout snapshot, with every place's share as a share of the body.
-        let v2 = panels.state();
-        assert_eq!(v2.file_panel_share, None);
-        assert_eq!(v2.file_panel_minimized, None);
-        let snapshot: PanelSnapshot<Slot> =
-            serde_json::from_value(v2.layout.clone().expect("a snapshot")).unwrap();
-        let sizes = sizes_of(&snapshot.root);
-        assert_eq!(sizes.get(&vec![Slot::Files]), Some(&Size::Share(2_500)));
-        assert_eq!(
-            sizes.get(&vec![Slot::ThreadsBottom]),
-            Some(&Size::Share(3_000))
+        assert!(panels.threads_open() && !panels.guide_open());
+        assert!(panels.layout.borrow().is_minimized(&PanelId::Files));
+        assert!(panels.layout.borrow().is_kept_shown(&PanelId::Files));
+        // Saved again: schema 3, the layout's save.
+        let v3 = panels.state();
+        assert_eq!(v3.file_panel_share, None);
+        assert_eq!(v3.file_panel_minimized, None);
+        assert_eq!(v3.layout, None);
+        let save: PanelSave<PanelId> =
+            serde_json::from_value(v3.panel_save.clone().expect("a save")).unwrap();
+        assert_eq!(save.snapshot.minimized, [PanelId::Files]);
+        assert_eq!(save.snapshot.closed, [PanelId::Guide]);
+        let mut restored = Panels::restore(&v3);
+        assert_eq!(restored.state(), v3);
+        // Only the threads are open on the right: the right column is as wide as they were.
+        restored.sync(200, 40);
+        assert!(
+            (cells_of(1_000, 200) - 1..=cells_of(1_000, 200) + 1)
+                .contains(&width_of(&restored, PanelId::Threads))
         );
-        assert_eq!(snapshot.minimized, [Slot::Files]);
-        // And read back the same.
-        let restored = Panels::restore(&v2);
-        assert_eq!(restored.state(), v2);
-        assert_eq!(restored.share(PanelId::Threads, true), Some(1_000));
-        assert!(restored.minimized.contains(&PanelId::Files));
+    }
+
+    #[test]
+    fn schema_2_snapshots_of_places_load_into_the_layout() {
+        let snapshot = PanelSnapshot {
+            root: row([
+                panel("Files").size(Size::share(3_000)),
+                column([
+                    panel("Review").fill(),
+                    panel("GuideBottom").size(Size::share(2_500)),
+                ])
+                .fill(),
+                column([
+                    panel("GuideRight").size(Size::percent(60)),
+                    panel("ThreadsUnderGuide").fill(),
+                ])
+                .size(Size::share(3_500)),
+            ])
+            .node()
+            .clone(),
+            minimized: vec!["GuideRight", "GuideBottom"],
+            closed: Vec::new(),
+            maximized: None,
+            focus: None,
+        };
+        let v2 = ReviewPanelState {
+            file_panel_visible: Some(false),
+            guide_panel_visible: Some(true),
+            layout: serde_json::to_value(snapshot).ok(),
+            ..ReviewPanelState::default()
+        };
+        let panels = Panels::restore(&v2);
+        assert!(panels.guide_open());
+        assert!(panels.layout.borrow().is_closed(&PanelId::Files));
+        assert_eq!(panels.share(PanelId::Files, true), Some(3_000));
+        assert_eq!(panels.share(PanelId::Guide, false), Some(2_500));
+        assert!(panels.layout.borrow().is_minimized(&PanelId::Guide));
+    }
+
+    #[test]
+    fn an_unreadable_save_falls_back_to_the_default_layout() {
+        let state = ReviewPanelState {
+            panel_save: Some(serde_json::json!({"nonsense": true})),
+            ..ReviewPanelState::default()
+        };
+        let mut panels = Panels::restore(&state);
+        let plan = panels.sync(200, 40);
+        assert!(plan.files && plan.threads == SidePlacement::Hidden);
     }
 }

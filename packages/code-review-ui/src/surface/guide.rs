@@ -562,7 +562,7 @@ impl ReviewSurface {
     /// in the body and the assistant's Guide tab does not show it either.
     pub(super) fn guide_chip(&self) -> Option<String> {
         let active = self.guide.state.active.as_ref()?;
-        if !self.panels.guide_open
+        if !self.panels.guide_open()
             || self.panels.guide_fits()
             || self.guide.tab_area.get().is_some()
         {
@@ -1497,7 +1497,7 @@ impl ReviewSurface {
         self.guide.state.engaged = true;
         self.guide.state.bump();
         self.lift_citation();
-        if !self.panels.guide_open {
+        if !self.panels.guide_open() {
             self.panels.show_guide();
             self.persist_panels();
         }
@@ -1545,7 +1545,7 @@ impl ReviewSurface {
 
     /// `guide_toggle`: open and focus the panel, focus it when open elsewhere, or close it.
     fn guide_toggle(&mut self) -> Action {
-        if !self.panels.guide_open {
+        if !self.panels.guide_open() {
             self.panels.show_guide();
             self.focus = Focus::Guide;
             self.guide.state.engaged = true;

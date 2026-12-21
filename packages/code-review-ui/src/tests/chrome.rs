@@ -659,26 +659,27 @@ fn panel_sizes_persist_to_presentation_state() {
     stable(&mut scenario);
     let widened = area_of(&scenario, FILES_PANE_ID).unwrap();
     assert_eq!(widened.width, files.width + 4);
-    let body = area_of(&scenario, REVIEW_PANE_ID).unwrap().right() - widened.x;
     let panels = scenario.surface().presentation().panels;
+    assert!(panels.panel_save.is_some(), "the dragged size is kept");
     assert_eq!(
-        crate::panels::Panels::restore(&panels).share(crate::panels::PanelId::Files, true),
-        Some(share_of(widened.width, body))
+        panels.file_panel_width, None,
+        "sizes persist with the layout"
     );
-    assert_eq!(panels.file_panel_width, None, "sizes persist as shares");
-    // Keyboard resizing and hiding persist too.
+    // Keyboard resizing and hiding persist too (the reopened review below shows the size).
     scenario.key(">");
     stable(&mut scenario);
     assert_eq!(
-        crate::panels::Panels::restore(&scenario.surface().presentation().panels)
-            .share(crate::panels::PanelId::Files, true),
-        Some(share_of(widened.width + 4, body))
+        area_of(&scenario, FILES_PANE_ID).unwrap().width,
+        widened.width + 4
     );
     scenario.key("t");
     stable(&mut scenario);
-    assert_eq!(
-        scenario.surface().presentation().panels.file_panel_visible,
-        Some(false)
+    assert!(
+        crate::panels::Panels::restore(&scenario.surface().presentation().panels)
+            .layout
+            .borrow()
+            .is_closed(&crate::panels::PanelId::Files),
+        "closing the file panel is kept"
     );
     // The in-process backend persists to the real workspace store: the save succeeds.
     stable(&mut scenario);

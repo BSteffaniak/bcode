@@ -185,13 +185,7 @@ fn dragging_its_edge_sizes_the_assistant_for_the_app_by_default() {
     let after = panel(&setup).expect("shown");
     assert_eq!(after.width, before.width + 10, "{before:?} -> {after:?}");
     assert_eq!(after.right(), 200);
-    // The app keeps it: the review saves no size for it, and home docks it as wide.
-    let state = setup.app().review().expect("review").presentation();
-    assert_eq!(
-        crate::panels::Panels::restore(&state.panels)
-            .share(crate::panels::PanelId::Assistant, true),
-        None
-    );
+    // The app keeps it: home docks it as wide.
     setup.scenario.key("esc");
     setup.scenario.key("q");
     let screen = setup.settle();

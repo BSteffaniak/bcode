@@ -6,7 +6,7 @@
 use super::assistant::{Setup, setup};
 use crate::assistant::panel::PANEL_ID;
 use crate::panel_controls::{Control, DOUBLE_CLICK, PanelKind, Shape};
-use crate::panels::Slot;
+use crate::panels::PanelId;
 use crate::surface::{FILES_PANE_ID, GUIDE_PANE_ID, REVIEW_PANE_ID, THREADS_PANE_ID};
 use crate::testing::harness::Screen;
 use bmux_tui::event::MouseEventKind;
@@ -17,27 +17,25 @@ const WIDTH: u16 = 200;
 type Step = fn(&mut Setup);
 const HEIGHT: u16 = 50;
 
-/// The pane ids `kind` can have, one per place it can take (its control hit regions are
-/// `<pane id>.action.<control>`).
+/// The pane ids `kind` can have (its control hit regions are `<pane id>.action.<control>`).
 fn pane_ids(kind: PanelKind) -> Vec<String> {
     if kind == PanelKind::Assistant {
         return vec![PANEL_ID.to_owned()];
     }
-    Slot::ALL
+    PanelId::ALL
         .into_iter()
-        .filter(|slot| panel_kind(slot.panel()) == Some(kind))
-        .map(Slot::pane_id)
+        .filter(|id| panel_kind(*id) == Some(kind))
+        .map(PanelId::pane_id)
         .collect()
 }
 
-const fn panel_kind(id: crate::panels::PanelId) -> Option<PanelKind> {
-    use crate::panels::PanelId;
+const fn panel_kind(id: PanelId) -> Option<PanelKind> {
     match id {
         PanelId::Files => Some(PanelKind::Files),
         PanelId::Review => Some(PanelKind::Review),
         PanelId::Threads => Some(PanelKind::Threads),
         PanelId::Guide => Some(PanelKind::Guide),
-        PanelId::Side | PanelId::Assistant => None,
+        PanelId::Assistant => None,
     }
 }
 
@@ -382,7 +380,7 @@ fn every_panel_but_the_document_closes_by_click_and_by_key() {
 #[test]
 fn every_panel_grows_shrinks_and_resets_by_key() {
     // Wide enough that the document has columns to give beside every panel and the assistant.
-    let mut setup = all_open(240, HEIGHT);
+    let mut setup = all_open_with_assistant(320, HEIGHT, 60);
     for kind in PanelKind::ALL {
         focus(&mut setup, kind);
         let before = area(&setup, kind).unwrap();
@@ -403,6 +401,15 @@ fn every_panel_grows_shrinks_and_resets_by_key() {
         setup.settle();
         setup.scenario.key("alt+0");
         setup.settle();
+        if kind == PanelKind::Review {
+            // The document resizes against the right column; resetting resets every panel's
+            // own size, which the column holding the guide and the threads has not.
+            assert!(
+                area(&setup, kind).unwrap().width >= before.width - 8,
+                "{kind:?} reset"
+            );
+            continue;
+        }
         assert_eq!(area(&setup, kind).unwrap(), before, "{kind:?} reset");
     }
     // The old keys still resize the file panel from anywhere.
@@ -460,14 +467,19 @@ fn minimized_panels_persist_across_restarts_and_maximize_does_not() {
 
 #[test]
 fn the_document_minimizes_only_with_an_expanded_panel_to_take_its_room() {
-    // Narrow enough beside the assistant that the threads panel sits under the document.
-    let mut setup = all_open(170, HEIGHT);
+    // Narrow enough that the threads panel sits under the document.
+    let mut setup = all_open(140, HEIGHT);
     // Under it, the threads panel takes its rows.
     click_control(&mut setup, PanelKind::Review, Control::Minimize);
     assert_eq!(shape(&setup, PanelKind::Review), Some(Shape::Row));
     click_control(&mut setup, PanelKind::Review, Control::Minimize);
-    // With the threads panel minimized too, nothing under it takes its rows.
-    click_control(&mut setup, PanelKind::Threads, Control::Minimize);
+    // With every other panel minimized (and the assistant closed), nothing takes its room.
+    setup.scenario.key("ctrl+k");
+    setup.scenario.key("ctrl+k");
+    setup.settle();
+    for kind in [PanelKind::Threads, PanelKind::Files, PanelKind::Guide] {
+        click_control(&mut setup, kind, Control::Minimize);
+    }
     focus(&mut setup, PanelKind::Review);
     setup.scenario.key("alt+c");
     let screen = setup.settle();
@@ -638,9 +650,9 @@ fn controls_show_on_the_focused_and_hovered_panels_and_follow_the_pointer() {
 
 #[test]
 fn minimized_panels_always_show_their_restore_control() {
-    // Narrow enough beside the assistant that the threads panel sits under the document, with
-    // the file panel wide enough for its controls.
-    let mut setup = all_open_with_assistant(185, HEIGHT, 40);
+    // Narrow enough that the threads panel sits under the document, with the file panel wide
+    // enough for its controls.
+    let mut setup = all_open_with_assistant(145, HEIGHT, 40);
     for kind in [PanelKind::Files, PanelKind::Threads, PanelKind::Guide] {
         click_control(&mut setup, kind, Control::Minimize);
     }

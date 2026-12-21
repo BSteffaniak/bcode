@@ -496,7 +496,7 @@ impl ReviewSurface {
                 self.guide.view = None;
                 self.guide.prefer = Some(Prefer::Guide(guide_id.clone()));
                 self.guide.state.engaged = true;
-                if self.panels.guide_fits() && !self.panels.guide_open {
+                if self.panels.guide_fits() && !self.panels.guide_open() {
                     self.panels.show_guide();
                     self.persist_panels();
                 }

@@ -504,7 +504,7 @@ impl ReviewSurface {
                     self.guide.fan_out.reset_driving();
                     self.guide.fan_out.run = Some(*run);
                     self.reload_guide();
-                    if self.panels.guide_fits() && !self.panels.guide_open {
+                    if self.panels.guide_fits() && !self.panels.guide_open() {
                         self.panels.show_guide();
                         self.persist_panels();
                     }
@@ -588,7 +588,7 @@ impl ReviewSurface {
                 "the user is asked to confirm the fan-out ({text}); it starts once they do"
             )));
             self.guide.fan_out.confirm = Some(prepared);
-            if !self.panels.guide_open && self.panels.guide_fits() {
+            if !self.panels.guide_open() && self.panels.guide_fits() {
                 self.panels.show_guide();
                 self.persist_panels();
             }

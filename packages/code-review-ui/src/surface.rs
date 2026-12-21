@@ -70,7 +70,7 @@ use bmux_tui::text::{Line, Span, Text};
 use bmux_tui_components::diff_viewer::{DiffGutterShape, DiffRowGutter, DiffRowOverflow};
 use bmux_tui_components::empty_state::{EmptyStateComponent, EmptyStatePolicy};
 use bmux_tui_components::panel_layout::{
-    PanelContent, PanelFeatures, PanelKeymap, PanelLayoutComponent, PanelRefusal,
+    PanelContent, PanelFeatures, PanelKeymap, PanelLayoutComponent, PanelRefusal, Target,
 };
 use bmux_tui_components::scroll_view::{ScrollViewComponent, ScrollViewState};
 use bmux_tui_components::spinner::Spinner;
@@ -1159,25 +1159,19 @@ impl ReviewSurface {
     /// document (else under it); `None` while the body has no place for it.
     #[must_use]
     pub fn assistant_slot(&self) -> Option<(Rect, bool)> {
-        let plan = self.panels.current()?;
-        let right = match plan.assistant {
-            super::panels::SidePlacement::Right => true,
-            super::panels::SidePlacement::Bottom => false,
-            super::panels::SidePlacement::Hidden => return None,
-        };
-        if !self.panels.shown(PanelId::Assistant) {
+        let body = self.review.as_ref()?.frame.as_ref()?.body;
+        let arrangement = self.panels.layout.borrow().arrangement()?;
+        if !arrangement.shows(&PanelId::Assistant) {
             return None;
         }
         // Its place as laid out (minimized too: the assistant paints its own strip or row).
-        let slot = self.panels.slot(PanelId::Assistant)?;
-        let body = self.review.as_ref()?.frame.as_ref()?.body;
-        let placed = self
-            .panels
-            .layout
-            .borrow()
-            .arrangement()?
-            .panel(&slot)?
-            .rect;
+        let placed = arrangement.panel(&PanelId::Assistant)?;
+        let right = match placed.shape {
+            crate::panel_controls::Shape::Strip => true,
+            crate::panel_controls::Shape::Row => false,
+            _ => placed.axis != Some(bmux_tui_components::panel_group::PanelGroupAxis::Vertical),
+        };
+        let placed = placed.rect;
         Some((
             Rect::new(
                 body.x + placed.x,
@@ -1286,7 +1280,7 @@ impl ReviewSurface {
             GUIDE_PANE_ID => PanelId::Guide,
             _ => return Some(id.to_owned()),
         };
-        Some(self.panels.slot(panel)?.pane_id())
+        self.panels.pane_id(panel)
     }
 
     /// The file tree, once the review is open.
@@ -4356,6 +4350,20 @@ impl ReviewSurface {
     /// maximized or closed a panel, or a divider moved. Returns whether anything changed.
     fn layout_changes(&mut self) -> bool {
         let changes = self.panels.take_changes();
+        // A press on a panel's chrome (its title, a tab) focuses it; inside a panel the
+        // review's own focus (the filter, the composer) is kept.
+        if let Some(id) = changes.focused
+            && id != self.focused_panel()
+        {
+            match id {
+                PanelId::Files => self.focus = Focus::Files,
+                PanelId::Review => self.focus = Focus::Review,
+                PanelId::Threads => self.focus = Focus::Threads,
+                PanelId::Guide => self.focus = Focus::Guide,
+                // The app routes presses on the assistant itself.
+                PanelId::Assistant => {}
+            }
+        }
         for id in &changes.closed {
             if self.focused_panel() == *id {
                 self.focus = Focus::Review;
@@ -5326,34 +5334,35 @@ impl ReviewSurface {
         let Some(plan) = self.panels.current() else {
             return list;
         };
-        if !plan.bordered {
-            return list;
-        }
         let (title, status) = self.review_titles(review);
         let mut document = Some(PanelContent::new(title, list).right_title(status));
+        let open: Vec<PanelId> = {
+            let layout = self.panels.layout.borrow();
+            PanelId::ALL
+                .into_iter()
+                .filter(|id| layout.is_open(id))
+                .collect()
+        };
         let mut component =
             PanelLayoutComponent::new(super::panels::LAYOUT_ID, &self.panels.layout)
-                .features(
-                    PanelFeatures::all()
-                        .reorder(false)
-                        .dock(false)
-                        .stack(false)
-                        // Focus follows the review's own focus (set before each frame).
-                        .click_to_focus(false),
-                )
+                .features(PanelFeatures::all())
                 .chrome(crate::panel_controls::chrome(theme))
-                // The review's keymap runs the panel commands.
-                .keymap(PanelKeymap::empty());
-        for id in [
-            PanelId::Files,
-            PanelId::Review,
-            PanelId::Guide,
-            PanelId::Threads,
-            PanelId::Assistant,
-        ] {
-            let Some(slot) = self.panels.slot(id) else {
-                continue;
-            };
+                // The review's keymap runs the panel commands; keys never reach the layout.
+                .keymap(PanelKeymap::empty())
+                // The app paints the assistant over its place: it neither moves nor takes
+                // panels.
+                .can_drop(|key, target| {
+                    *key != PanelId::Assistant
+                        && !matches!(
+                            target,
+                            Target::Edge {
+                                of: PanelId::Assistant,
+                                ..
+                            } | Target::Swap(PanelId::Assistant)
+                                | Target::Stack(PanelId::Assistant)
+                        )
+                });
+        for id in open {
             let content = match id {
                 PanelId::Files => self.files_content(review),
                 PanelId::Review => match document.take() {
@@ -5364,11 +5373,11 @@ impl ReviewSurface {
                 PanelId::Threads => self.threads_content(review),
                 // The place kept for the app's assistant: the canvas, which the app paints the
                 // assistant over.
-                PanelId::Assistant | PanelId::Side => PanelContent::bare(
+                PanelId::Assistant => PanelContent::bare(
                     Fill::new(self.theme.canvas, Column::new()).id(ASSISTANT_SLOT_ID),
                 ),
             };
-            component = component.panel(slot, content);
+            component = component.panel(id, content);
         }
         Element::new(component)
     }
@@ -5392,8 +5401,7 @@ impl ReviewSurface {
             guide::GUIDE_VIEW_ID,
             &self.guide.model,
             theme,
-            placement != super::panels::SidePlacement::Bottom
-                || self.panels.maximized() == Some(PanelId::Guide),
+            placement != super::panels::SidePlacement::Bottom,
             &self.guide.scroll,
             &self.guide.clicks,
             &self.guide.split,
@@ -5502,7 +5510,7 @@ const fn panel_kind(id: PanelId) -> PanelKind {
         PanelId::Files => PanelKind::Files,
         PanelId::Threads => PanelKind::Threads,
         PanelId::Guide => PanelKind::Guide,
-        PanelId::Review | PanelId::Side => PanelKind::Review,
+        PanelId::Review => PanelKind::Review,
         PanelId::Assistant => PanelKind::Assistant,
     }
 }

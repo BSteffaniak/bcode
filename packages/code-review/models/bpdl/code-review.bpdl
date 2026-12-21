@@ -681,10 +681,11 @@ interface review-model {
     /// Panel visibility and sizes.
     ///
     /// Sizes chosen by resizing are shares of the review body (parts of [`PANEL_SHARE_SCALE`]), so
-    /// panels keep their proportions when the terminal is resized. Since schema version 2 they and
-    /// the minimized panels are kept in `layout`, a snapshot of the review body's panel
-    /// layout; the per-place `*_share` fields and `*_minimized` flags are schema 1's, read when
-    /// there is no snapshot. State saved before sizes were proportional carries cell counts instead
+    /// panels keep their proportions when the terminal is resized. Since schema version 3 the
+    /// panels' arrangement, sizes and window state are kept in `panel_save`; schema 2 kept them
+    /// in `layout`, a snapshot of a layout with one panel per possible place, and schema 1 in the
+    /// per-place `*_share` fields and `*_minimized` flags, which are read when there is no newer
+    /// form. State saved before sizes were proportional carries cell counts instead
     /// (`file_panel_width`, `threads_panel_size`); the review converts them to shares at the body
     /// size it first lays them out at.
     record review-panel-state {
@@ -727,9 +728,13 @@ interface review-model {
         /// [`PANEL_SHARE_SCALE`]), when its size is kept per review.
         @default assistant_bottom_share: u16?,
         /// The review body's panel layout (schema 2): every place a panel can take with its size
-        /// (a share of the body once the user sized it), and the minimized panels. Its shape is the
-        /// review UI's; other readers keep it as it is.
+        /// (a share of the body once the user sized it), and the minimized panels. Read when there
+        /// is no `panel_save`. Its shape is the review UI's; other readers keep it as it is.
         @default layout: json?,
+        /// The review body's panel layout (schema 3): the user's arrangement of the panels (one
+        /// per panel, moved, docked or stacked), their sizes and window state, and the adaptive
+        /// rules' user state. Its shape is the review UI's; other readers keep it as it is.
+        @default panel_save: json?,
     }
 
     /// Saved choice for a series. No entry means the source's initial view applies.

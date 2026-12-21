@@ -124,7 +124,7 @@ impl ReviewSurface {
         if started {
             self.guide.state.engaged = true;
             self.guide.state.bump();
-            if self.panels.guide_fits() && !self.panels.guide_open {
+            if self.panels.guide_fits() && !self.panels.guide_open() {
                 self.panels.show_guide();
                 self.persist_panels();
             }
@@ -177,7 +177,7 @@ impl ReviewSurface {
 
     /// Whether the body as last laid out has room for the guide panel.
     #[must_use]
-    pub const fn guide_docks(&self) -> bool {
+    pub fn guide_docks(&self) -> bool {
         self.panels.guide_fits()
     }
 
@@ -194,7 +194,7 @@ impl ReviewSurface {
 
     /// Open the guide panel and give it the keyboard (a guide card's Open, when it docks).
     pub fn open_guide_panel(&mut self) {
-        if !self.panels.guide_open {
+        if !self.panels.guide_open() {
             self.panels.show_guide();
             self.persist_panels();
         }
@@ -212,7 +212,7 @@ impl ReviewSurface {
                 .is_some_and(|entry| !entry.citations.is_empty())
                 .then_some(0)
         });
-        if !self.panels.guide_open && self.panels.guide_fits() {
+        if !self.panels.guide_open() && self.panels.guide_fits() {
             self.panels.show_guide();
             self.persist_panels();
         }
@@ -374,7 +374,7 @@ impl ReviewSurface {
                 "unknown step {step:?}; use next, previous or next_unreviewed"
             ));
         }
-        if !self.panels.guide_open {
+        if !self.panels.guide_open() {
             self.panels.show_guide();
             self.persist_panels();
         }
@@ -439,7 +439,7 @@ impl ReviewSurface {
         let active = self.guide.state.active.as_ref()?;
         let counts = active.counts();
         let placement = self.panels.current().map(|plan| plan.guide);
-        let panel = match (self.panels.guide_open, placement) {
+        let panel = match (self.panels.guide_open(), placement) {
             (false, _) => "closed",
             (true, Some(SidePlacement::Right)) => "beside",
             (true, Some(SidePlacement::Bottom)) => "under",

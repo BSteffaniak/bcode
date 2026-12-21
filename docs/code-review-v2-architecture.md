@@ -768,20 +768,25 @@ them in when the same target opens again; saving the review moves them.
 
 **Implementation (phases 3b and 4).** `packages/code-review-ui/src/` (`chrome.rs`, `panels.rs`, `files.rs`):
 
-* **Body.** A BMUX `panel_group` of bordered BMUX `pane`s: the file panel, the review document,
-  and the threads panel. Dividers lie on the panes' shared borders and can be dragged; the focused
-  pane's border uses the focused-border role. Each frame lays the body out twice, first with a
-  probe in the document's place (to learn its exact size), then for real after the document list
-  is prepared at that size; painting, hit regions, and event routing all use the second layout.
-* **Narrow-width degradation** (`panels.rs`), decided per frame from the body size:
-  1. Below 24 columns or 5 rows the document takes the whole body without pane chrome and no
-     side panel shows.
-  2. The file panel shows when the user opened it (from 60 columns of body), or when nobody chose
-     and the body has at least 100 columns. Its width is the user's (default a quarter of the
-     body, 18 to 44 columns), clamped so the document keeps 40 columns.
-  3. The threads panel shows when opened: to the right from 150 columns, under the document from
-     20 rows, otherwise not at all.
-  4. Focus never stays on a hidden pane; it returns to the document.
+* **Body.** One BMUX `panel_layout` keyed by panel: the file panel, the review document, the
+  threads and guide panels, and the review assistant. Every default behaviour is on: dividers on
+  the panes' shared borders, title-row window controls, double-click to maximize, and dragging a
+  title to swap, dock beside a panel or a layout edge, or stack panels into tabs (and a tab back
+  out). The review's own keymap runs the panel commands, so the layout's `ctrl+w` keymap is
+  empty. Each frame lays the body out twice, first with a probe in the document's place (to
+  learn its exact size), then for real after the document list is prepared at that size;
+  painting, hit regions, and event routing all use the second layout.
+* **Narrow bodies** (`panels.rs`): the library's rules adapt the user's arrangement without
+  changing it.
+  1. Below 24 columns or 5 rows the document is shown alone without pane chrome
+     (`focus_only_below`, `bare_when_alone`, the document is the primary panel).
+  2. The file panel shows from 100 columns unless the user closed it, from 60 once the user
+     opened it, and never below 60 (`auto_hide_below`, `hide_below`).
+  3. The threads panel moves under the document below 150 columns, the guide and the assistant
+     below 100 (relocation rules; each keeps its own size there).
+  4. When panels do not fit their minimums (the document keeps 40 columns and 6 rows), the file
+     panel gives way first, then the threads panel, the guide and the assistant (priorities).
+  5. Focus never stays on a hidden pane; it returns to the document.
 * **File panel.** A BMUX `text_input` filter row over a BMUX `tree_view` in a `scroll_view` (the
   pane border carries its scrollbar). One group per source (or part) when there is more than one;
   directories in path order with single-directory chains compacted (`packages/code-review-ui/src/`); files in
@@ -819,15 +824,16 @@ them in when the same target opens again; saving the review moves them.
   placeholder. Information expires after 4 s, errors after 10 s; at most three show.
 * **Threads panel.** Lists threads and AI answers from the document (selecting one moves the
   cursor to it); until annotations load (phase 3c) it shows a BMUX `empty_state`.
-* **Persistence.** File panel visibility and width, and threads panel visibility and size, are
-  kept in the workspace's `presentation_v2.panels` (`ReviewPanelState`) and restored when the
-  surface opens a workspace. Sizes are shares of the body (`file_panel_share`,
-  `threads_right_share`, `threads_bottom_share`, in parts of 10,000), kept by BMUX flex
-  preservation while dragging, so panels keep their proportions when the terminal resizes;
-  minimums (the document's 40 columns first, then the threads and file panels' own) win when the
-  body shrinks. State saved in cells (`file_panel_width`, `threads_panel_size`) is converted to a
-  share at the body size it is first laid out at, and saved again. Durable workspaces are saved with `workspace-update` (changes
-  during a save are saved after it); transient workspaces keep the state in memory.
+* **Persistence.** The body's layout (the user's arrangement, sizes, closed and minimized panels,
+  and the adaptive rules' user state) is kept in the workspace's `presentation_v2.panels`
+  (`ReviewPanelState::panel_save`, presentation schema 3) and restored when the surface opens a
+  workspace. Default widths are weights, so panels keep their proportions as others open and
+  close and as the terminal resizes. Schema 2 (`layout`, a snapshot with one panel per possible
+  place) and schema 1 (shares per place and minimized flags) are read into the same layout;
+  state saved in cells (`file_panel_width`, `threads_panel_size`) is converted to a share at the
+  body size it is first laid out at, and saved again. Durable workspaces are saved with
+  `workspace-update` (changes during a save are saved after it); transient workspaces keep the
+  state in memory.
 * **Keys** (scope `code-review`; `code-review-v2` before phase 7): `tab` next pane, `t`
   show/hide the file panel, `f` filter, `>`/`<` widen/narrow the file panel, `T` threads panel.
   In the tree: `j`/`k`/arrows, pages, `g`/`G`, `enter` open, `space` fold, `left` collapse or go

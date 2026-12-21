@@ -188,10 +188,11 @@ impl ReviewedRevision {
 
 /// Current schema version of [`ReviewPresentationState`].
 ///
-/// Version 2 keeps the review body's panel sizes and minimized panels as a panel layout
-/// snapshot ([`ReviewPanelState::layout`]); version 1 kept shares per place and minimized
+/// Version 3 keeps the review body's panels as the user arranged them, a panel layout save
+/// ([`ReviewPanelState::panel_save`]); version 2 kept a layout snapshot with one panel per
+/// possible place ([`ReviewPanelState::layout`]) and version 1 shares per place and minimized
 /// flags, which are still read.
-pub const REVIEW_PRESENTATION_SCHEMA_VERSION: u16 = 2;
+pub const REVIEW_PRESENTATION_SCHEMA_VERSION: u16 = 3;
 
 /// Parts of the whole a panel share is counted in: a share of `2_500` is a quarter.
 pub const PANEL_SHARE_SCALE: u16 = 10_000;
@@ -1978,6 +1979,36 @@ mod workspace_compat_tests {
             serde_json::from_str::<ReviewPanelState>(&json).unwrap(),
             proportional
         );
+    }
+
+    #[test]
+    fn panel_state_of_every_schema_reads() {
+        // Schema 1: shares per place and minimized flags.
+        let v1: ReviewPanelState = serde_json::from_str(
+            r#"{"file_panel_share":2500,"threads_bottom_share":3000,"file_panel_minimized":true}"#,
+        )
+        .unwrap();
+        assert_eq!(v1.file_panel_share, Some(2_500));
+        assert_eq!(v1.file_panel_minimized, Some(true));
+        assert_eq!((v1.layout.as_ref(), v1.panel_save.as_ref()), (None, None));
+        // Schema 2: a layout snapshot of places.
+        let v2: ReviewPanelState =
+            serde_json::from_str(r#"{"layout":{"root":{"Panel":"Review"},"minimized":[]}}"#)
+                .unwrap();
+        assert!(v2.layout.is_some() && v2.panel_save.is_none());
+        // Schema 3: a layout save, kept as it is.
+        let v3 = ReviewPanelState {
+            panel_save: Some(serde_json::json!({"root": {"Panel": "Review"}, "kept_shown": []})),
+            ..ReviewPanelState::default()
+        };
+        let json = serde_json::to_string(&v3).unwrap();
+        assert_eq!(serde_json::from_str::<ReviewPanelState>(&json).unwrap(), v3);
+        // A presentation state of schema 2 still reads.
+        let presentation: ReviewPresentationState =
+            serde_json::from_str(r#"{"schema_version":2,"panels":{"file_panel_visible":true}}"#)
+                .unwrap();
+        assert!(presentation.schema_version <= REVIEW_PRESENTATION_SCHEMA_VERSION);
+        assert_eq!(presentation.panels.file_panel_visible, Some(true));
     }
 
     #[test]

@@ -375,7 +375,7 @@ fn the_guide_is_a_tab_of_the_assistant_where_the_screen_has_no_room_for_its_pane
     let mut setup = super::assistant::setup_with(
         crate::testing::backend::TestBackend::default().with_assistant_config(config),
         80,
-        26,
+        24,
         true,
     );
     setup.scenario.key("ctrl+k");
