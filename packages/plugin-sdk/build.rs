@@ -13,7 +13,11 @@ fn main() {
     bcode_bpdl_build::generate("bpdl/session-status.bpdl", "session_status.rs");
     bcode_bpdl_build::generate("bpdl/tui-host.bpdl", "tui_host.rs");
     bcode_bpdl_build::generate("bpdl/product-host-session.bpdl", "product_host_session.rs");
-    bcode_bpdl_build::generate("bpdl/tui-frontend.bpdl", "tui_frontend.rs");
+    // The frontend contract imports BMUX terminal input, whose schema `bmux_tui` (a `tui`
+    // dependency) publishes to this build script.
+    if std::env::var_os("CARGO_FEATURE_TUI").is_some() {
+        bcode_bpdl_build::generate("bpdl/tui-frontend.bpdl", "tui_frontend.rs");
+    }
     bcode_bpdl_build::generate(
         "bpdl/tui-frontend-settlement.bpdl",
         "tui_frontend_settlement.rs",

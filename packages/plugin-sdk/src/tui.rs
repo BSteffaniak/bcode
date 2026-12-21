@@ -1749,10 +1749,32 @@ pub struct PluginTuiWorkShape {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginTuiEventResult {
     /// Whether routing stops, and whether terminal presentation needs redraw.
-    #[serde(with = "portable::wire::EventOutcome")]
+    #[serde(with = "event_outcome")]
     pub outcome: EventOutcome,
     /// Plugin-owned effect; `None` does not imply that input was ignored.
     pub action: PluginTuiAction,
+}
+
+/// [`EventOutcome`]'s serde form: its type in BMUX's terminal input contract.
+mod event_outcome {
+    use bmux_tui::event::EventOutcome;
+    use bmux_tui::input_contract::bpdl::tui_input as contract;
+    use serde::{Deserialize, Serialize};
+
+    // Serde's `with` passes the field by reference.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn serialize<S: serde::Serializer>(
+        value: &EventOutcome,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        contract::EventOutcome::from(*value).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<EventOutcome, D::Error> {
+        contract::EventOutcome::deserialize(deserializer).map(Into::into)
+    }
 }
 
 impl PluginTuiEventResult {

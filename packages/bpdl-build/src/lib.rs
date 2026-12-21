@@ -5,9 +5,10 @@
 //! Build-script generation of Bcode's BPDL service contracts.
 //!
 //! A contract crate's `build.rs` calls [`generate`] with its schema and the file to write
-//! into `OUT_DIR`. Imports resolve through [`IMPORTABLE`], transitively: each imported
-//! schema is compiled against its own imports, and the generated module's
-//! `SERVICE_PACKAGES` carries every package the contract reaches.
+//! into `OUT_DIR`. Imports resolve through [`IMPORTABLE`] (Bcode's own packages) and
+//! [`BMUX_IMPORTABLE`] (packages BMUX crates own), transitively: each imported schema is
+//! compiled against its own imports, and the generated module's `SERVICE_PACKAGES` carries
+//! every package the contract reaches.
 //!
 //! Panics are the error channel: a build script fails the build by panicking.
 
@@ -83,6 +84,19 @@ pub const IMPORTABLE: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// BPDL packages BMUX crates own that contracts import.
+///
+/// Each is its package id, the build-script variable naming the schema's path, and the Rust
+/// path of the module the owning crate generates it into. The owning crate's build script
+/// publishes the path as `links` metadata, which Cargo passes to the build scripts of its
+/// direct dependents only: a contract crate importing one depends on the owning crate (as
+/// it must anyway, to name the generated types), and this crate does not.
+pub const BMUX_IMPORTABLE: &[(&str, &str, &str)] = &[(
+    "bmux.tui_input",
+    "DEP_BMUX_TUI_TUI_INPUT_BPDL",
+    "::bmux_tui::input_contract::bpdl",
+)];
+
 /// Generate the contract at `schema_path` (relative to the calling crate) into
 /// `OUT_DIR/<output>`.
 ///
@@ -94,8 +108,8 @@ pub const IMPORTABLE: &[(&str, &str, &str)] = &[
 ///
 /// # Panics
 ///
-/// When a schema cannot be read or does not compile, an import is not in [`IMPORTABLE`],
-/// or the output cannot be written.
+/// When a schema cannot be read or does not compile, an import is in neither
+/// [`IMPORTABLE`] nor [`BMUX_IMPORTABLE`], or the output cannot be written.
 pub fn generate(schema_path: &str, output: &str) {
     let mut resolver = Resolver::default();
     let (schema, imports) = resolver.load(Path::new(schema_path));
@@ -121,6 +135,14 @@ pub fn generate(schema_path: &str, output: &str) {
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Where an importable schema's source comes from.
+enum Source {
+    /// A Bcode schema: its path from the workspace root.
+    Workspace(&'static str),
+    /// A BMUX schema: the build-script variable naming the path its owning crate publishes.
+    Dependency(&'static str),
 }
 
 /// Compiles schemas with their imports, remembering every imported package once, in the
@@ -158,16 +180,36 @@ impl Resolver {
     }
 
     fn import(&mut self, package: &str) -> (Schema, &'static str) {
-        let Some((_, path, crate_path)) = IMPORTABLE.iter().find(|(id, _, _)| *id == package)
-        else {
+        let bcode = IMPORTABLE
+            .iter()
+            .find(|(id, _, _)| *id == package)
+            .map(|(_, path, crate_path)| (Source::Workspace(path), *crate_path));
+        let bmux = BMUX_IMPORTABLE
+            .iter()
+            .find(|(id, _, _)| *id == package)
+            .map(|(_, variable, crate_path)| (Source::Dependency(variable), *crate_path));
+        let Some((source, crate_path)) = bcode.or(bmux) else {
             panic!(
-                "BPDL package {package} is not importable; add it to bcode_bpdl_build::IMPORTABLE"
+                "BPDL package {package} is not importable; add it to \
+                 bcode_bpdl_build::IMPORTABLE (or BMUX_IMPORTABLE for a BMUX crate's)"
             )
         };
         if let Some((_, schema)) = self.reached.iter().find(|(id, _)| id == package) {
             return (schema.clone(), crate_path);
         }
-        let (schema, _) = self.load(&workspace_root().join(path));
+        let (schema, _) = match source {
+            Source::Workspace(path) => self.load(&workspace_root().join(path)),
+            Source::Dependency(variable) => {
+                println!("cargo:rerun-if-env-changed={variable}");
+                let path = std::env::var_os(variable).unwrap_or_else(|| {
+                    panic!(
+                        "BPDL package {package}: {variable} is not set; the importing crate \
+                         must depend on the crate that owns it"
+                    )
+                });
+                self.load(Path::new(&path))
+            }
+        };
         self.reached.push((package.to_owned(), schema.clone()));
         (schema, crate_path)
     }

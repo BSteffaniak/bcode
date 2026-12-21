@@ -1,7 +1,7 @@
 //! Crossing settlement [`Request`] and [`Response`] as `tui-frontend-settlement/v1`
 //! operations.
 //!
-//! An execution carries the exact `tui-frontend/v5` call it runs, and a result the exact
+//! An execution carries the exact `tui-frontend/v6` call it runs, and a result the exact
 //! frontend response frame, as base64 strings.
 
 use super::contract::{self, client};

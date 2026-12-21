@@ -89,6 +89,87 @@ fn requests_roundtrip_as_their_operation_calls() {
 }
 
 #[test]
+fn terminal_input_and_bindings_roundtrip_as_the_bmux_input_contract() {
+    use bmux_keyboard::{KeyCode, KeyStroke, Modifiers};
+    use bmux_text_edit::{TextDelete, TextEditCommand, TextMotion};
+    use bmux_tui::event::{
+        Event, EventOutcome, FocusEvent, MouseButton, MouseEvent, MouseEventKind, MouseModifiers,
+    };
+    use bmux_tui::geometry::{Point, Size};
+
+    let stroke = KeyStroke::with_modifiers(
+        KeyCode::Char('J'),
+        Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        },
+    );
+    let events = [
+        Event::Key(stroke),
+        Event::Mouse(
+            MouseEvent::new(
+                MouseEventKind::Drag(MouseButton::Other(4)),
+                Point::new(2, 1),
+            )
+            .with_modifiers(MouseModifiers {
+                shift: true,
+                alt: false,
+                ctrl: true,
+            }),
+        ),
+        Event::Resize(Size::new(3, 2)),
+        Event::Paste("界e\u{301}".to_owned()),
+        Event::Focus(FocusEvent::Lost),
+        Event::Tick,
+        Event::User("local".to_owned()),
+    ];
+    let edits = [
+        TextEditCommand::Insert('界'),
+        TextEditCommand::InsertString("e\u{301}".to_owned()),
+        TextEditCommand::Paste("text".to_owned()),
+        TextEditCommand::Move(TextMotion::Absolute(13)),
+        TextEditCommand::Delete(TextDelete::WordBackward),
+        TextEditCommand::Clear,
+    ];
+    let resource = uuid::Uuid::new_v4();
+    for (event, edit) in events.into_iter().zip(edits.into_iter().cycle()) {
+        let request = Request::Input {
+            resource,
+            expected_revision: 4,
+            event,
+            bindings: Bindings {
+                labels: vec![("composer".into(), "submit".into(), vec!["enter".into()])],
+                actions: vec![Binding {
+                    scope: "composer".into(),
+                    stroke,
+                    action: Some("submit".into()),
+                    overridden: true,
+                }],
+                edit: Some(edit),
+                selection: Some(TextMotion::VisualDown),
+                submits: true,
+            },
+            focused: false,
+        };
+        let decoded = Request::decode_call(&request.call().unwrap()).unwrap();
+        assert_eq!(format!("{decoded:?}"), format!("{request:?}"));
+    }
+    for outcome in [
+        EventOutcome::Ignored,
+        EventOutcome::Handled,
+        EventOutcome::Redraw,
+    ] {
+        let response = Response::Event(PluginTuiEventResult {
+            outcome,
+            action: PluginTuiAction::Redraw,
+        });
+        let frame = response.frame(contract::OP_INPUT.as_str()).unwrap();
+        let decoded = Response::decode(contract::OP_INPUT.as_str(), &frame).unwrap();
+        assert_eq!(format!("{decoded:?}"), format!("{response:?}"));
+    }
+}
+
+#[test]
 fn author_codec_opens_async_factory_without_caller_tokio_runtime() {
     struct AsyncFactory;
     impl PluginTuiSurfaceFactory for AsyncFactory {

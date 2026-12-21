@@ -458,7 +458,7 @@ when it is written follow `[page.sources]` and the tool approval.
 ## Pages in plugin surfaces
 
 A plugin surface can mount a page in its region (a panel, dock, overlay or full-screen surface)
-by returning it from `PluginTuiSurface::page_surface` (`tui-frontend/v5` carries it on the
+by returning it from `PluginTuiSurface::page_surface` (`tui-frontend/v6` carries it on the
 projection for dynamic plugins). The host lays the page out at the region's width, paints it
 with `bmux_html_view`, routes pointer presses, drags, releases and wheel notches, keys and
 paste to it (`esc` still reaches the surface), and

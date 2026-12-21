@@ -1,5 +1,5 @@
 /// Optional correlated response settlement of one selected frontend instance,
-/// independently advertised beside `tui-frontend/v5`. A correlated execution reserves its
+/// independently advertised beside `tui-frontend/v6`. A correlated execution reserves its
 /// identity and capacity before running one unchanged frontend call; its result is retained
 /// until the consumer commits it and bounded settlement retires it. Delivery is never
 /// commitment, and a retired identity never authorizes repeating its mutation.
@@ -100,7 +100,7 @@ interface tui-frontend-settlement {
     record execute-request {
         /// The identity to reserve.
         id: response-id,
-        /// The `tui-frontend/v5` call, base64.
+        /// The `tui-frontend/v6` call, base64.
         request: string,
     }
 

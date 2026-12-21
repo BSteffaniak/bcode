@@ -1,18 +1,19 @@
-//! Crossing [`Request`] and [`Response`] as `tui-frontend/v5` operations.
+//! Crossing [`Request`] and [`Response`] as `tui-frontend/v6` operations.
 //!
 //! A request is sent as the generated client's invocation of the operation it is (an
-//! extension call); its answer is that operation's response frame. Payloads other models
-//! own cross as their JSON: BMUX terminal input through the [`super::wire`] adapters, and
-//! the resolved [`Bindings`] through their own serde form.
+//! extension call); its answer is that operation's response frame. BMUX terminal input
+//! crosses as BMUX's terminal input contract (`bmux.tui_input`, converted by
+//! `bmux_tui::input_contract`), the resolved [`Bindings`] as the contract's `bindings`, and
+//! payloads other models own as their JSON.
 
 use super::contract::{self, client};
-use super::{Bindings, Descriptor, Projection, Request, Response, Viewport};
+use super::{Binding, Bindings, Descriptor, Projection, Request, Response, Viewport};
 use crate::definition::PluginResult;
 use crate::definition::extensions::{endpoint_extension_call, endpoint_extension_response};
 use bmux_plugin_sdk::PluginCommandError;
 use bmux_plugin_sdk::TypedServiceEndpoint;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 fn invalid() -> PluginCommandError {
     PluginCommandError::invalid_arguments("invalid frontend operation")
@@ -25,10 +26,6 @@ fn json<T: Serialize>(value: &T) -> PluginResult<serde_json::Value> {
 fn value<T: DeserializeOwned>(value: serde_json::Value) -> Option<T> {
     serde_json::from_value(value).ok()
 }
-
-/// BMUX terminal input as its JSON.
-#[derive(Serialize, Deserialize)]
-struct Input(#[serde(with = "super::wire::input")] bmux_tui::event::Event);
 
 fn decoded<E: TypedServiceEndpoint>(payload: &[u8]) -> Option<E::Request>
 where
@@ -44,6 +41,44 @@ fn read<T: DeserializeOwned>(json: serde_json::Value) -> PluginResult<T> {
 fn answer<E: TypedServiceEndpoint>(payload: &[u8]) -> PluginResult<E::Response> {
     crate::decode_endpoint_response_payload::<E>(payload)
         .map_err(|_| PluginCommandError::failed("invalid selected frontend response"))
+}
+
+fn bindings(bindings: &Bindings) -> contract::Bindings {
+    contract::Bindings {
+        labels: bindings.labels.clone(),
+        actions: bindings
+            .actions
+            .iter()
+            .map(|binding| contract::Binding {
+                scope: binding.scope.clone(),
+                stroke: binding.stroke.into(),
+                action: binding.action.clone(),
+                overridden: binding.overridden,
+            })
+            .collect(),
+        edit: bindings.edit.clone().map(Into::into),
+        selection: bindings.selection.map(Into::into),
+        submits: bindings.submits,
+    }
+}
+
+fn from_bindings(bindings: contract::Bindings) -> Bindings {
+    Bindings {
+        labels: bindings.labels,
+        actions: bindings
+            .actions
+            .into_iter()
+            .map(|binding| Binding {
+                scope: binding.scope,
+                stroke: binding.stroke.into(),
+                action: binding.action,
+                overridden: binding.overridden,
+            })
+            .collect(),
+        edit: bindings.edit.map(Into::into),
+        selection: bindings.selection.map(Into::into),
+        submits: bindings.submits,
+    }
 }
 
 fn viewport(viewport: &Viewport) -> PluginResult<contract::Viewport> {
@@ -68,7 +103,7 @@ fn from_viewport(viewport: contract::Viewport) -> Option<Viewport> {
 }
 
 impl Request {
-    /// The `tui-frontend/v5` operation this request is sent as.
+    /// The `tui-frontend/v6` operation this request is sent as.
     #[must_use]
     pub const fn operation(&self) -> bmux_plugin_sdk::OperationId {
         match self {
@@ -115,7 +150,7 @@ impl Request {
                 request: contract::PrepareRequest {
                     resource: (*resource).into(),
                     viewport: viewport(view)?,
-                    bindings: json(bindings)?,
+                    bindings: self::bindings(bindings),
                 },
             }),
             Self::Input {
@@ -128,8 +163,8 @@ impl Request {
                 request: contract::InputRequest {
                     resource: (*resource).into(),
                     expected_revision: *expected_revision,
-                    event: json(&Input(event.clone()))?,
-                    bindings: json(bindings)?,
+                    event: event.clone().into(),
+                    bindings: self::bindings(bindings),
                     focused: *focused,
                 },
             }),
@@ -229,15 +264,15 @@ impl Request {
             Some(Self::Prepare {
                 resource: call.resource.into_inner(),
                 viewport: Box::new(from_viewport(call.viewport)?),
-                bindings: value::<Bindings>(call.bindings)?,
+                bindings: from_bindings(call.bindings),
             })
         } else if is(contract::OP_INPUT) {
             let call = decoded::<client::InputEndpoint>(frame)?.request;
             Some(Self::Input {
                 resource: call.resource.into_inner(),
                 expected_revision: call.expected_revision,
-                event: value::<Input>(call.event)?.0,
-                bindings: value(call.bindings)?,
+                event: call.event.into(),
+                bindings: from_bindings(call.bindings),
                 focused: call.focused,
             })
         } else if is(contract::OP_UPDATE) {
@@ -376,7 +411,10 @@ impl Response {
             }
             Self::Event(result) if is(contract::OP_INPUT) => {
                 endpoint_extension_response::<client::InputEndpoint>(
-                    &contract::InputOutcome::Event(json(result)?),
+                    &contract::InputOutcome::Event(contract::EventResult {
+                        outcome: result.outcome.into(),
+                        action: json(&result.action)?,
+                    }),
                 )
             }
             Self::Stale { revision } if is(contract::OP_INPUT) => {
@@ -444,7 +482,12 @@ impl Response {
             })
         } else if is(contract::OP_INPUT) {
             Ok(match answer::<client::InputEndpoint>(frame)? {
-                contract::InputOutcome::Event(result) => Self::Event(read(result)?),
+                contract::InputOutcome::Event(result) => {
+                    Self::Event(crate::tui::PluginTuiEventResult {
+                        outcome: result.outcome.into(),
+                        action: read(result.action)?,
+                    })
+                }
                 contract::InputOutcome::Stale(revision) => Self::Stale { revision },
             })
         } else if is(contract::OP_EDIT) {

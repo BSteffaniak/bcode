@@ -43,17 +43,13 @@
 use serde::{Deserialize, Serialize};
 
 /// The notification contract generated from `bpdl/plugin-notification.bpdl`.
-///
-/// `unused_variables`: the generated plain dispatcher decodes a request body that an
-/// interface whose only operation streams never reads.
 #[allow(
     clippy::all,
     clippy::pedantic,
     clippy::nursery,
     clippy::cargo,
     missing_docs,
-    unreachable_pub,
-    unused_variables
+    unreachable_pub
 )]
 pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/plugin_notification.rs"));

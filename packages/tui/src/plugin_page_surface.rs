@@ -1,5 +1,5 @@
 //! Page surfaces: plugin surfaces that mount an HTML page in their region
-//! ([`PluginTuiSurface::page_surface`], `tui-frontend/v5`).
+//! ([`PluginTuiSurface::page_surface`], `tui-frontend/v6`).
 //!
 //! Every plugin surface the host opens is wrapped in a [`PageSurfaceView`]. While the surface
 //! mounts no page (or this build has no page rendering, or the page carries no renderable

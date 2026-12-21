@@ -208,12 +208,13 @@ merely supplying an empty adapter is not rich frontend support.
 `with_frontend(factory)` automatically installs exactly one B3 portable adapter
 per selected frontend instance using that same factory and `PluginCreateContext`.
 Both serial and concurrent definitions take this path; backend components do not
-install or advertise it. The current contract is **`tui-frontend/v5`, version 5**,
+install or advertise it. The current contract is **`tui-frontend/v6`, version 6**,
 declared in `bpdl/tui-frontend.bpdl` and generated into `tui::portable::contract`. A
 component extension call carries the generated client's invocation of one operation
 (`Request::call`); the answer is that operation's response frame (`Response::frame`).
-BMUX terminal input, the resolved `Bindings` (BMUX key strokes and text edit commands) and
-each projected `EmbeddedSurface` cross as their JSON. There is no fallback or
+BMUX terminal input and the resolved `Bindings` (BMUX key strokes and text edit commands)
+cross as declared types, BMUX's terminal input contract (`bmux.tui_input`) imported into the
+schema; each projected `EmbeddedSurface` crosses as its JSON. There is no fallback or
 reinterpretation as an earlier version. Registration and both shared invocation paths use
 B3's `TUI_FRONTEND_CONTRACT` / `TUI_FRONTEND_VERSION` constants. The optional correlated
 settlement contract, `tui-frontend-settlement/v1` (`bpdl/tui-frontend-settlement.bpdl`),
@@ -243,6 +244,10 @@ Version 5 adds page surfaces: a projection may carry the page its surface mounts
 (`PluginTuiSurface::page_surface`), which the host renders natively with the projected
 scene as the renderer-neutral fallback, and `Request::PageMessage` delivers what the page
 sends (`PluginTuiSurface::page_message`). Every version 4 operation keeps its meaning.
+
+Version 6 carries terminal input, the resolved bindings and an input's event outcome as
+BMUX's terminal input contract types instead of JSON. Every version 5 operation keeps its
+meaning; version 5 peers are not accepted.
 
 ## Retained product host sessions (source-stage contract)
 

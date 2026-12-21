@@ -4,21 +4,24 @@
 /// Resource handles are activation-local, never credentials. It is a component extension:
 /// a call carries the generated client's invocation of one operation.
 ///
-/// Payloads other models own cross as their JSON: BMUX terminal input (an `Event`), the
-/// resolved host bindings (`Bindings`, which carry BMUX key strokes and text edit commands),
-/// surface open requests, updates, edits and their results, actions, themes,
+/// BMUX terminal input (events, key strokes, text edit commands and event outcomes) crosses
+/// as BMUX's own terminal input contract, `bmux.tui_input`. Payloads other models own cross
+/// as their JSON: surface open requests, updates, edits and their results, actions, themes,
 /// configuration, page surfaces and messages, keymap actions, and each projected scene (a
 /// BMUX `EmbeddedSurface`, `bmux.surface.embedded.v1`, validated against its own limits).
 ///
 /// Version 5 projections may carry the page their surface mounts; the projected scene stays
-/// its renderer-neutral fallback.
+/// its renderer-neutral fallback. Version 6 carries terminal input, the resolved host
+/// bindings and an input's event outcome as declared types instead of JSON.
 plugin bcode.tui_frontend version 1;
+
+import tui_input = bmux.tui_input;
 
 capability TUI_FRONTEND = bcode.tui.frontend;
 
 /// Terminal surface operations. Every operation is a command.
 @capability(TUI_FRONTEND)
-@interface-version(5)
+@interface-version(6)
 interface tui-frontend {
     /// The author registry's declaration. No executable pointers or native layout cross.
     record descriptor {
@@ -62,6 +65,32 @@ interface tui-frontend {
         theme: json?,
     }
 
+    /// One configured keymap lookup, including an explicit unbound override.
+    record binding {
+        /// The keymap scope.
+        scope: string,
+        /// The key stroke looked up.
+        stroke: tui_input.key-stroke,
+        /// The action it is bound to; absent when unbound.
+        action: string?,
+        /// Whether the configuration overrides the default binding.
+        overridden: bool,
+    }
+
+    /// Renderer-local host intent resolved before delivery, never inferred by the producer.
+    record bindings {
+        /// Key labels of actions: scope, action id and the keys bound to it.
+        labels: list<tuple<string, string, list<string>>>,
+        /// Keymap lookups.
+        actions: list<binding>,
+        /// The text edit command the key resolves to, if any.
+        edit: tui_input.text-edit-command?,
+        /// The selection motion the key resolves to, if any.
+        selection: tui_input.text-motion?,
+        /// Whether the key submits the focused text field.
+        submits: bool,
+    }
+
     /// Prepare a surface's projection for a viewport.
     @strict
     record prepare-request {
@@ -69,8 +98,8 @@ interface tui-frontend {
         resource: uuid,
         /// The viewport to prepare.
         viewport: viewport,
-        /// Host intent resolved before delivery (a `Bindings`).
-        bindings: json,
+        /// Host intent resolved before delivery.
+        bindings: bindings,
     }
 
     /// Rows of the focused region.
@@ -117,18 +146,27 @@ interface tui-frontend {
         resource: uuid,
         /// The revision the input was decided against.
         expected_revision: u64,
-        /// BMUX terminal input (an `Event`).
-        event: json,
-        /// Host intent resolved before delivery (a `Bindings`).
-        bindings: json,
+        /// BMUX terminal input.
+        event: tui_input.event,
+        /// Host intent resolved before delivery.
+        bindings: bindings,
         /// Whether the surface's focused text field receives the input first.
         focused: bool,
     }
 
+    /// Delivered input's result: terminal consumption, independent of the plugin's effect.
+    record event-result {
+        /// Whether routing stops, and whether terminal presentation needs redraw.
+        outcome: tui_input.event-outcome,
+        /// The plugin-owned effect (a `PluginTuiAction`); `none` does not imply that the
+        /// input was ignored.
+        action: json,
+    }
+
     /// What plain input did.
     variant input-outcome {
-        /// The input was delivered (a `PluginTuiEventResult`).
-        event(json),
+        /// The input was delivered.
+        event(event-result),
         /// The input named a superseded revision and was not applied; the surface's
         /// current revision, which the host may name when re-delivering it.
         stale(u64),

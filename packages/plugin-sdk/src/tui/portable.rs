@@ -25,8 +25,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::mpsc;
 
-pub(crate) mod wire;
-
 mod codec;
 
 /// Optional correlated response settlement; does not alter frontend-v2 encoding.
@@ -49,10 +47,10 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/tui_frontend.rs"));
 }
 
-/// Interface identity, operations and endpoints of `tui-frontend/v5`.
+/// Interface identity, operations and endpoints of `tui-frontend/v6`.
 pub use bpdl::tui_frontend as contract;
 
-/// Independently negotiated terminal surface operation contract, `tui-frontend/v5`
+/// Independently negotiated terminal surface operation contract, `tui-frontend/v6`
 /// ([`contract`]).
 ///
 /// A component extension call carries the generated client's invocation of one operation
@@ -77,9 +75,14 @@ pub use bpdl::tui_frontend as contract;
 /// sends. Every version 4 operation keeps its meaning; a projection without a page is a
 /// version 4 projection. Producers and consumers share this codec, so version 4 peers are
 /// not accepted (the contract identity names the version).
+///
+/// Version 6 carries BMUX terminal input, the resolved [`Bindings`] and an input's event
+/// outcome as declared types (BMUX's terminal input contract, `bmux.tui_input`, imported
+/// into the schema) instead of JSON. Every version 5 operation keeps its meaning; version 5
+/// peers are not accepted.
 pub const TUI_FRONTEND_CONTRACT: &str = contract::INTERFACE_ID_STR;
 /// Registered version of the terminal surface operation contract.
-pub const TUI_FRONTEND_VERSION: u32 = 5;
+pub const TUI_FRONTEND_VERSION: u32 = 6;
 /// Owner named by the plugin surfaces a frontend projects. Hosts scope every
 /// identity to the activation they trust, never to this producer-supplied name.
 const FRONTEND_SURFACE_OWNER: &str = "bcode.frontend";
@@ -87,7 +90,7 @@ const MAX_SURFACES: usize = 128;
 const MAX_BYTES: usize = crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES;
 
 /// One configured keymap lookup, including an explicit unbound override.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     pub scope: String,
     pub stroke: KeyStroke,
@@ -96,13 +99,11 @@ pub struct Binding {
 }
 
 /// Renderer-local host intent resolved before delivery, never inferred by the producer.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bindings {
     pub labels: Vec<(String, String, Vec<String>)>,
     pub actions: Vec<Binding>,
-    #[serde(with = "wire::optional_command")]
     pub edit: Option<TextEditCommand>,
-    #[serde(with = "wire::optional_motion")]
     pub selection: Option<TextMotion>,
     pub submits: bool,
 }
@@ -152,7 +153,7 @@ pub struct Viewport {
     pub theme: Option<PluginTuiTheme>,
 }
 
-/// Exact surface operations, each sent as its `tui-frontend/v5` operation. Resource handles
+/// Exact surface operations, each sent as its `tui-frontend/v6` operation. Resource handles
 /// are activation-local, never credentials.
 #[derive(Debug, Clone)]
 pub enum Request {
