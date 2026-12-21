@@ -7,14 +7,18 @@
 pub mod policy;
 
 use bcode_command::{
-    CommandAction, CommandContribution, CommandEffect, CommandExecution, CommandOwner,
-    CommandSessionRequirement, CommandSurface, CommandTextFormat, InvokeCommandResponse,
-    SlashCommandContribution,
+    CommandAction, CommandContribution, CommandEffect, CommandExecution, CommandList, CommandOwner,
+    CommandSessionRequirement, CommandSurface, CommandTextFormat, InvokeCommandRequest,
+    InvokeCommandResponse, SlashCommandContribution,
 };
-use bcode_plugin_sdk::milestones::{self, MilestonesHostRequest, MilestonesHostResponse};
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::activation::{self, ActivationContributions};
+use bcode_plugin_sdk::milestones::{
+    self, MilestonesHostRequest, MilestonesHostResponse, policy_contract,
+};
+use bcode_plugin_sdk::settled_turn::contract as observer_contract;
 use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::collections::BTreeSet;
 
 const PLUGIN_ID: &str = "bcode.session-milestones";
@@ -24,33 +28,110 @@ const COMMAND_ID: &str = "session-milestones.milestones";
 #[derive(Default)]
 pub struct SessionMilestonesPlugin;
 
-impl RustPlugin for SessionMilestonesPlugin {
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        registrar
-            .register(&command())
-            .map_err(|error| PluginError::failed(error.to_string()))
+impl Plugin for SessionMilestonesPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_command::contract::v1::Commands>()
+            .provide::<dyn observer_contract::v1::SettledTurnObserver>()
+            .provide::<dyn policy_contract::v1::SessionMilestonesPolicy>()
+            .extend::<activation::point::Point>();
+    }
+}
+
+impl activation::point::Behavior for SessionMilestonesPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&[command()], &[]))
+    }
+}
+
+/// The `/milestones` command: reads, or explicitly generates, through the host's milestone
+/// service.
+impl bcode_command::contract::v1::Commands for SessionMilestonesPlugin {
+    fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "unsupported milestone operation",
+        )))
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id
-            == bcode_plugin_sdk::settled_turn::contract::INTERFACE_ID_STR
-        {
-            return invoke_observer(&context);
-        }
-        if context.request.interface_id
-            == bcode_plugin_sdk::milestones::policy_contract::INTERFACE_ID_STR
-        {
-            return invoke_policy(&context);
-        }
-        if !command_service::is_command_request(&context.request)
-            || context.request.operation != bcode_command::contract::OP_INVOKE.as_str()
-        {
-            return ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported milestone operation",
-            );
-        }
-        invoke_command(&context)
+    fn invoke(
+        &self,
+        cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
+        std::future::ready(invoke_command(cx, request))
+    }
+}
+
+/// Settled-turn observation: asks the host to evaluate eligible turns.
+impl observer_contract::v1::SettledTurnObserver for SessionMilestonesPlugin {
+    fn observe(
+        &self,
+        cx: &Call,
+        facts: observer_contract::SettledTurn,
+    ) -> impl Future<Output = author::Result<observer_contract::ObserverResponse>> + Send {
+        let cancelled = cx
+            .cancellation()
+            .is_some_and(bmux_plugin_sdk::ServiceCancellation::is_cancelled);
+        std::future::ready(if cancelled {
+            Err(author::Error::service(
+                "observer_unavailable",
+                "settled observer unavailable",
+            ))
+        } else {
+            Ok(observer_response(&facts.into()).into())
+        })
+    }
+
+    fn review(
+        &self,
+        _cx: &Call,
+        _request: observer_contract::ReviewRequest,
+    ) -> impl Future<Output = author::Result<observer_contract::ReviewResponse>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "unsupported observer operation",
+        )))
+    }
+}
+
+/// The milestone policy: pure queries over their requests.
+impl policy_contract::v1::SessionMilestonesPolicy for SessionMilestonesPlugin {
+    fn decide(
+        &self,
+        _cx: &Call,
+        request: policy_contract::DecideRequest,
+    ) -> impl Future<Output = author::Result<policy_contract::Decision>> + Send {
+        std::future::ready(Ok(policy::decide(
+            &policy::config(request.config),
+            &request.facts,
+        )))
+    }
+
+    fn prompt(
+        &self,
+        _cx: &Call,
+        request: policy_contract::PromptRequest,
+    ) -> impl Future<Output = author::Result<policy_contract::MilestonePrompt>> + Send {
+        std::future::ready(
+            policy::prompt(&request.context.into(), request.max_input_tokens)
+                .map(|(system, user)| policy_contract::MilestonePrompt { system, user })
+                .map_err(|error| author::Error::service("invalid_context", error)),
+        )
+    }
+
+    fn validate(
+        &self,
+        _cx: &Call,
+        request: policy_contract::ValidateRequest,
+    ) -> impl Future<Output = author::Result<policy_contract::Generated>> + Send {
+        std::future::ready(
+            policy::validate(&request.text)
+                .map(Into::into)
+                .map_err(|error| author::Error::service("invalid_output", error)),
+        )
     }
 }
 
@@ -112,71 +193,6 @@ fn observer_response(
     }
 }
 
-fn invoke_observer(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.operation != bcode_plugin_sdk::settled_turn::contract::OP_OBSERVE.as_str()
-        || context.cancellation.is_cancelled()
-    {
-        return ServiceResponse::error("observer_unavailable", "settled observer unavailable");
-    }
-    match bcode_plugin_sdk::settled_turn::ObserverCall::decode(&context.request) {
-        Ok(bcode_plugin_sdk::settled_turn::ObserverCall::Observe(facts)) => {
-            bcode_plugin_sdk::settled_turn::observe_response(observer_response(&facts))
-        }
-        Ok(bcode_plugin_sdk::settled_turn::ObserverCall::Review(_)) => {
-            ServiceResponse::error("unsupported_operation", "unsupported observer operation")
-        }
-        Err(response) => response,
-    }
-}
-
-fn invoke_policy(context: &NativeServiceContext) -> ServiceResponse {
-    use bcode_plugin_sdk::milestones::policy_contract::{self as contract, client};
-    let request = &context.request;
-    let operation = request.operation.as_str();
-    if operation == contract::OP_DECIDE.as_str() {
-        return answer::<client::DecideEndpoint>(request, |call| {
-            Ok(policy::decide(
-                &policy::config(call.request.config),
-                &call.request.facts,
-            ))
-        });
-    }
-    if operation == contract::OP_PROMPT.as_str() {
-        return answer::<client::PromptEndpoint>(request, |call| {
-            policy::prompt(&call.request.context.into(), call.request.max_input_tokens)
-                .map(|(system, user)| contract::MilestonePrompt { system, user })
-                .map_err(|error| ServiceResponse::error("invalid_context", error))
-        });
-    }
-    if operation == contract::OP_VALIDATE.as_str() {
-        return answer::<client::ValidateEndpoint>(request, |call| {
-            policy::validate(&call.request.text)
-                .map(Into::into)
-                .map_err(|error| ServiceResponse::error("invalid_output", error))
-        });
-    }
-    ServiceResponse::error(
-        "unsupported_operation",
-        "unsupported milestone policy operation",
-    )
-}
-
-/// Answer one policy call with its checked response frame.
-fn answer<E>(
-    request: &bcode_plugin_sdk::ServiceRequest,
-    respond: impl FnOnce(E::Request) -> Result<E::Response, ServiceResponse>,
-) -> ServiceResponse
-where
-    E: bcode_plugin_sdk::TypedServiceEndpoint,
-    E::Request: serde::de::DeserializeOwned,
-    E::Response: serde::Serialize,
-{
-    match bcode_plugin_sdk::decode_endpoint_request::<E>(request).and_then(respond) {
-        Ok(response) => bcode_plugin_sdk::endpoint_response::<E>(&response),
-        Err(error) => error,
-    }
-}
-
 fn command_request(
     session_id: bcode_session_models::SessionId,
     args: &str,
@@ -188,54 +204,53 @@ fn command_request(
     }
 }
 
-fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
-    let Ok(request) = command_service::decode_invoke(&context.request) else {
-        return ServiceResponse::error("invalid_request", "invalid milestone command");
-    };
+fn invoke_command(
+    cx: &Call,
+    request: InvokeCommandRequest,
+) -> author::Result<InvokeCommandResponse> {
+    let refuse = author::Error::service;
     if request.command_id != COMMAND_ID {
-        return ServiceResponse::error("unknown_command", "unknown milestone command");
+        return Err(refuse("unknown_command", "unknown milestone command"));
     }
     let Some(session_id) = request.context.and_then(|context| context.session()) else {
-        return ServiceResponse::error("session_required", "milestones require an active session");
+        return Err(refuse(
+            "session_required",
+            "milestones require an active session",
+        ));
     };
     let args = request
         .args
         .get("arguments")
         .map_or("", String::as_str)
         .trim();
-    let host_request = match command_request(session_id, args) {
-        Ok(request) => request,
-        Err(error) => return ServiceResponse::error("invalid_arguments", error),
-    };
+    let host_request =
+        command_request(session_id, args).map_err(|error| refuse("invalid_arguments", error))?;
     let (operation, payload) = host_request.bridge_call();
-    let response = context.bridge.request(&ServiceBridgeRequest::InvokeService(
-        ToolInvocationServiceRequest {
-            invocation_id: COMMAND_ID.into(),
-            request_id: format!("{COMMAND_ID}-{session_id}"),
-            route_id: None,
-            interface_id: milestones::contract::INTERFACE_ID_STR.into(),
-            operation,
-            payload,
-        },
-    ));
+    let invocation = bcode_plugin_sdk::definition::product_invocation(cx)
+        .map_err(|_| refuse("unavailable", "milestone host service unavailable"))?;
+    let response = invocation
+        .bridge
+        .request(&ServiceBridgeRequest::InvokeService(
+            ToolInvocationServiceRequest {
+                invocation_id: COMMAND_ID.into(),
+                request_id: format!("{COMMAND_ID}-{session_id}"),
+                route_id: None,
+                interface_id: milestones::contract::INTERFACE_ID_STR.into(),
+                operation,
+                payload,
+            },
+        ));
     let response: MilestonesHostResponse = match response {
         Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
             payload,
-        })) => match serde_json::from_value(payload) {
-            Ok(response) => response,
-            Err(_) => {
-                return ServiceResponse::error(
-                    "invalid_response",
-                    "invalid milestone host response",
-                );
-            }
-        },
+        })) => serde_json::from_value(payload)
+            .map_err(|_| refuse("invalid_response", "invalid milestone host response"))?,
         Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled)) => {
-            return ServiceResponse::error("cancelled", "milestone operation cancelled");
+            return Err(refuse("cancelled", "milestone operation cancelled"));
         }
-        _ => return ServiceResponse::error("unavailable", "milestone host service unavailable"),
+        _ => return Err(refuse("unavailable", "milestone host service unavailable")),
     };
-    command_service::respond(&InvokeCommandResponse {
+    Ok(InvokeCommandResponse {
         success: response.success,
         message: None,
         updated_model: None,
@@ -248,23 +263,23 @@ fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
     })
 }
 
-bcode_plugin_sdk::define_plugin!(
+bcode_plugin_sdk::declared_plugin!(
     SessionMilestonesPlugin,
-    metadata = bcode_plugin_sdk::definition::PluginMetadata {
-        plugin_id: "bcode.session-milestones".into(),
-        version: "0.0.1".into(),
-        roles: vec![bcode_plugin_sdk::definition::ComponentRole::Backend],
-        required_capabilities: Vec::new(),
-        contracts: vec![bcode_plugin_sdk::definition::ContractDescriptor {
-            interface_id: bcode_plugin_sdk::definition::PRODUCT_SERVICE_INTERFACE.into(),
-            major: 1,
-            minor: 0,
-        }],
-        manifest_toml: Some(include_str!("../bcode-plugin.toml").into()),
-    },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::settled_turn::service_contract())
-        .with_service_contract(bcode_plugin_sdk::milestones::policy_service_contract()),
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            bcode_command::contract::SERVICE_DESCRIPTOR,
+            bcode_command::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            observer_contract::SERVICE_DESCRIPTOR,
+            bcode_plugin_sdk::settled_turn::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            policy_contract::SERVICE_DESCRIPTOR,
+            bcode_plugin_sdk::milestones::policy_bpdl::SERVICE_PACKAGES
+        ),
+    ],
 );
 
 #[cfg(test)]
