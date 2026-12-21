@@ -64,6 +64,8 @@ pub struct SharedInstance {
     declaration: String,
     // Whether the definition declares the product adapter contract.
     product_adapter: bool,
+    // A declared component's streaming operations.
+    streaming: std::collections::BTreeSet<(String, String)>,
 }
 impl std::fmt::Debug for SharedInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -177,6 +179,7 @@ impl SharedInstance {
             host_sessions: Mutex::new(BTreeMap::new()),
             retained: Mutex::new(None),
             retirements: std::sync::Condvar::new(),
+            streaming: super::shared_native::streaming_operations(&declaration),
             declaration,
             product_adapter,
         });
@@ -919,12 +922,19 @@ impl SharedInstance {
             cancellation,
             host_services: Some(host_services),
         };
-        // The product adapter streams its events; a declared component serves its
-        // generated contracts' unary operations.
+        // The product adapter streams its events; a declared component streams only the
+        // operations its contracts declare as emitting events.
+        let streams = self.streaming.contains(&(
+            streaming.service.request.service.interface_id.clone(),
+            streaming.service.request.operation.clone(),
+        ));
         let response = if self.product_adapter {
             // The adapter runs synchronous author code that may own its own runtime, so it
             // runs on this calling thread, never inside the serving reactor.
             run_on_caller(implementation.invoke_streaming(call, streaming))
+        } else if streams {
+            self.host
+                .drive(implementation.invoke_streaming(call, streaming))
         } else {
             self.host
                 .drive(implementation.invoke(call, streaming.service))

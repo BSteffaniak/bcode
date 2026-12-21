@@ -97,6 +97,7 @@ bcode_harness_models     = { workspace = true }
 bcode_hello_plugin       = { workspace = true }
 bcode_ipc                = { workspace = true }
 bcode_plugin             = { workspace = true }
+bcode_plugin_models      = { workspace = true }
 bcode_provider_auth      = { workspace = true }
 bcode_question_plugin    = { workspace = true, features = ["tui"] }
 bcode_server             = { workspace = true }

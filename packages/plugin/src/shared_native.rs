@@ -173,6 +173,8 @@ pub struct SharedNative {
     declaration: String,
     // Whether the artifact declares the product adapter contract.
     product_adapter: bool,
+    // A declared component's streaming operations.
+    streaming: std::collections::BTreeSet<(String, String)>,
 }
 impl std::fmt::Debug for SharedNative {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -363,6 +365,7 @@ impl SharedNative {
                 std::num::NonZeroUsize::new(1).expect("control capacity is positive"),
             )),
             unused_invocations: Mutex::new(Vec::new()),
+            streaming: streaming_operations(&declaration),
             declaration,
             product_adapter,
         })
@@ -787,10 +790,15 @@ impl SharedNative {
         let dispatch = Arc::new(super::shared_invocation_host::InvocationDispatch::new(
             binding,
         ));
-        // The product adapter streams its events; a declared component serves its
-        // generated contracts' unary operations.
+        // The product adapter streams its events; a declared component streams only
+        // the operations its contracts declare as emitting events.
+        let streaming = self.product_adapter
+            || self.streaming.contains(&(
+                context.request.interface_id.clone(),
+                context.request.operation.clone(),
+            ));
         let admitted = self.admit_active(&context.plugin_id, "native_stream_admission", || {
-            if self.product_adapter {
+            if streaming {
                 self.execution.begin_streaming_with_dispatch(
                     bmux_plugin_sdk::NativeStreamingServiceContext { service, events },
                     cancellation,
@@ -1352,6 +1360,41 @@ pub fn service_context(
         host_kernel_bridge: native.host_kernel_bridge.clone(),
         host_service_port: None,
     }
+}
+
+/// The operations of a declared component that stream events (BPDL `emits`), as
+/// `(interface, operation)`, read from the contract schemas its declaration embeds.
+/// They are invoked through the streaming entry; every other operation is unary.
+pub fn streaming_operations(declaration: &str) -> std::collections::BTreeSet<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Service {
+        interface_id: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Declaration {
+        #[serde(default)]
+        services: Vec<Service>,
+    }
+    let Ok(parsed) = toml::from_str::<Declaration>(declaration) else {
+        return std::collections::BTreeSet::new();
+    };
+    parsed
+        .services
+        .iter()
+        .filter_map(|service| {
+            bmux_plugin_schema::json_bridge::manifest_service(declaration, &service.interface_id)
+                .ok()
+                .map(|manifest| (service.interface_id.clone(), manifest))
+        })
+        .flat_map(|(interface, manifest)| {
+            manifest
+                .schema
+                .operations()
+                .filter(|operation| operation.emits.is_some())
+                .map(|operation| (interface.clone(), operation.name.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 fn error(plugin_id: &str, hook: &'static str) -> PluginLoadError {

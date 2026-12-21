@@ -1022,6 +1022,125 @@ async fn static_and_dynamic_declared_plugins_serve_generated_providers() {
     }
 }
 
+/// A declared plugin whose contract declares an operation that emits events (BPDL `emits`).
+#[derive(Default)]
+struct NotifyingPlugin;
+
+impl bmux_plugin_sdk::author::Plugin for NotifyingPlugin {
+    fn declare(d: &mut bmux_plugin_sdk::author::Declarations<Self>) {
+        d.provide::<dyn bcode_plugin_models::notification::contract::v1::PluginNotificationProvider>();
+    }
+}
+
+impl bcode_plugin_models::notification::contract::v1::PluginNotificationProvider
+    for NotifyingPlugin
+{
+    async fn watch(
+        &self,
+        _cx: &bmux_plugin_sdk::author::Call,
+        request: bcode_plugin_models::notification::WatchSubject,
+        events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<
+            bcode_plugin_models::notification::PluginNotification,
+        >,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> bmux_plugin_sdk::author::Result<()> {
+        for revision in 1..=2 {
+            events
+                .emit(bcode_plugin_models::notification::PluginNotification {
+                    revision,
+                    scopes: Some(vec![request.interface_id.clone()]),
+                })
+                .await
+                .map_err(|error| bmux_plugin_sdk::author::Error::failed(error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+const NOTIFYING_MANIFEST: &str = r#"
+id      = "bcode.notifying-test"
+name    = "Notifying test"
+version = "0.0.1"
+
+[[services]]
+description  = "Change notifications"
+interface_id = "plugin-notification/v1"
+name         = "Notifications"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_notifying_test.dylib"
+type        = "native"
+"#;
+
+fn notifying_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
+    static SERVICES: &[bmux_plugin_sdk::ServiceInterfaceDescriptor] =
+        &[bcode_plugin_models::notification::contract::SERVICE_DESCRIPTOR];
+    static PACKAGES: &[&str] = &[bcode_plugin_models::notification::bpdl::SERVICE_PACKAGES];
+    bcode_plugin_sdk::definition::declared_plugin_definition::<NotifyingPlugin>(
+        NOTIFYING_MANIFEST,
+        SERVICES,
+        PACKAGES,
+    )
+    .expect("notifying test declaration")
+}
+
+/// An operation its contract declares as emitting events streams them to the caller,
+/// in order, before its terminal response.
+#[tokio::test]
+async fn declared_plugins_stream_the_events_their_contracts_declare() {
+    let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
+        NOTIFYING_MANIFEST,
+        notifying_definition,
+    )];
+    let plugins = bcode_plugin::PluginRuntimeHost::from(
+        bcode_plugin::PluginHost::load_discovered_with_static_bundled_and_config(
+            &bcode_plugin::PluginSelection::all_enabled(),
+            Vec::new(),
+            &bundled,
+            std::collections::BTreeMap::from([(
+                "bcode.notifying-test".into(),
+                shared_config("bcode.notifying-test"),
+            )]),
+        )
+        .expect("notifying declared plugin should activate statically"),
+    );
+    let request = bmux_plugin_sdk::encode_service_message(
+        &bcode_plugin_models::notification::contract::client::WatchRequest {
+            request: bcode_plugin_models::notification::WatchSubject {
+                interface_id: "atlas/v1".into(),
+            },
+        },
+    )
+    .expect("watch request");
+    let mut invocation = plugins
+        .invoke_service_with_events(
+            "bcode.notifying-test",
+            "plugin-notification/v1",
+            "watch",
+            request,
+        )
+        .await
+        .expect("watch invocation");
+    let mut revisions = Vec::new();
+    loop {
+        match invocation.next_event().await.expect("watch event") {
+            bcode_plugin::StreamingServiceInvocationEvent::Event(payload) => {
+                let notification: bcode_plugin_models::notification::PluginNotification =
+                    bmux_plugin_sdk::decode_service_message(&payload).expect("notification");
+                assert_eq!(notification.scopes, Some(vec!["atlas/v1".to_owned()]));
+                revisions.push(notification.revision);
+            }
+            bcode_plugin::StreamingServiceInvocationEvent::Response(response) => {
+                let response = response.expect("watch response");
+                assert!(response.error.is_none(), "{:?}", response.error);
+                break;
+            }
+        }
+    }
+    assert_eq!(revisions, [1, 2]);
+}
+
 #[tokio::test]
 async fn static_and_dynamic_shell_contributions_are_observable_headlessly() {
     let workspace = tempfile::tempdir().expect("shell workspace");

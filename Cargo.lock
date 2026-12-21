@@ -1518,6 +1518,7 @@ dependencies = [
  "bcode_openai_compatible_provider_plugin",
  "bcode_plugin",
  "bcode_plugin_config",
+ "bcode_plugin_models",
  "bcode_plugin_sdk",
  "bcode_provider_auth",
  "bcode_provider_auth_models",
