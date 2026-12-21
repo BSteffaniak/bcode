@@ -12,14 +12,9 @@ use bcode_command::{
     SessionOpenFocus, SlashCommandContribution,
 };
 use bcode_plugin_sdk::prelude::*;
-use bcode_plugin_sdk::{
-    SESSION_DERIVATION_INTERFACE_ID, ServiceBridgeRequest, ServiceBridgeResponse,
-    SessionDerivationServiceRequest, SessionDerivationServiceResponse,
-};
-use bcode_session_models::{
-    SESSION_DERIVATION_CONTRACT_VERSION, SessionDerivationLineage, SessionDerivationOperationId,
-    SessionDerivationRequest, SessionDerivationSourcePolicy, SessionDerivationTerminalOutcome,
-};
+use bcode_plugin_sdk::session_derivation::contract::{self as derivation, client};
+use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, TypedServiceEndpoint};
+use bcode_session_models::{SESSION_DERIVATION_CONTRACT_VERSION, SessionDerivationOperationId};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use bmux_tui::event::Event;
 use bmux_tui::geometry::Rect;
@@ -138,15 +133,16 @@ fn invoke_command(
     if request.command_id == COPY_SESSION_ID_COMMAND_ID {
         return command_service::respond(&copy_session_id_response(session_id));
     }
-    let snapshot = match call_derivation_service(
+    let snapshot = match call_derivation_service::<client::SnapshotEndpoint>(
         context,
         &request.command_id,
-        SessionDerivationServiceRequest::Snapshot { session_id },
+        &client::SnapshotRequest {
+            request: derivation::SnapshotRequest {
+                session_id: session_id.into(),
+            },
+        },
     ) {
-        Ok(SessionDerivationServiceResponse::Snapshot { snapshot }) => snapshot,
-        Ok(_) => {
-            return ServiceResponse::error("unexpected_response", "unexpected snapshot response");
-        }
+        Ok(snapshot) => snapshot,
         Err(error) => return ServiceResponse::error("snapshot_failed", error),
     };
     let args = parse_arguments(request.args.get("arguments").map_or("", String::as_str));
@@ -180,53 +176,47 @@ fn invoke_command(
             .map(|title| format!("[{default_prefix}] {title}"))
     });
     let authoritative_draft = match selected_source_sequence {
-        Some(sequence) => match call_derivation_service(
+        Some(sequence) => match call_derivation_service::<client::PromptEndpoint>(
             context,
             &request.command_id,
-            SessionDerivationServiceRequest::Prompt {
-                session_id,
-                generation: snapshot.generation,
-                sequence,
+            &client::PromptRequest {
+                request: derivation::PromptRequest {
+                    session_id: session_id.into(),
+                    generation: snapshot.generation,
+                    sequence,
+                },
             },
         ) {
-            Ok(SessionDerivationServiceResponse::Prompt { text }) => Some(text),
-            Ok(_) => {
-                return ServiceResponse::error("unexpected_response", "unexpected prompt response");
-            }
+            Ok(text) => Some(text),
             Err(error) => return ServiceResponse::error("prompt_failed", error),
         },
         None => None,
     };
-    let derive = SessionDerivationRequest {
+    let derive = derivation::DeriveRequest {
         version: SESSION_DERIVATION_CONTRACT_VERSION,
-        operation_id: SessionDerivationOperationId::new(),
+        operation_id: SessionDerivationOperationId::new().0.into(),
         idempotency_key: format!("{}-{}", operation_kind, SessionDerivationOperationId::new()),
         source: snapshot,
-        source_policy: SessionDerivationSourcePolicy::ExactGeneration,
+        source_policy: derivation::SourcePolicy::ExactGeneration,
         cutoff_sequence,
         destination_working_directory: None,
         destination_name,
         initial_draft: authoritative_draft,
-        lineage: SessionDerivationLineage {
+        lineage: derivation::Lineage {
             producer: PLUGIN_ID.to_owned(),
             operation_kind: format!("{PLUGIN_ID}/{operation_kind}"),
             selected_source_sequence,
         },
     };
-    let outcome = match call_derivation_service(
+    let outcome = match call_derivation_service::<client::DeriveEndpoint>(
         context,
         &request.command_id,
-        SessionDerivationServiceRequest::Derive {
-            request: Box::new(derive),
-        },
+        &client::DeriveRequest { request: derive },
     ) {
-        Ok(SessionDerivationServiceResponse::Derived { outcome }) => outcome,
-        Ok(_) => {
-            return ServiceResponse::error("unexpected_response", "unexpected derivation response");
-        }
+        Ok(outcome) => outcome,
         Err(error) => return ServiceResponse::error("derivation_failed", error),
     };
-    let SessionDerivationTerminalOutcome::Succeeded { session } = outcome else {
+    let derivation::TerminalOutcome::Succeeded { session } = outcome else {
         return ServiceResponse::error(
             "derivation_incomplete",
             "session derivation did not succeed",
@@ -234,12 +224,12 @@ fn invoke_command(
     };
     command_service::respond(&InvokeCommandResponse {
         success: true,
-        message: Some(format!("Created {}", session.display_title())),
+        message: Some(format!("Created {}", session.title)),
         updated_model: None,
         updated_provider: None,
         updated_thinking: None,
         effects: vec![CommandEffect::open_session(
-            session.id,
+            session.session_id.into(),
             if operation_kind == "fork" {
                 SessionOpenFocus::Composer
             } else {
@@ -255,25 +245,19 @@ fn prompt_selection_fallback(
     session_id: bcode_session_models::SessionId,
     generation: u64,
 ) -> ServiceResponse {
-    let page = match call_derivation_service(
+    let page = match call_derivation_service::<client::PromptsEndpoint>(
         context,
         invocation_id,
-        SessionDerivationServiceRequest::Prompts {
-            session_id,
-            query: bcode_session_models::SessionDerivationPromptQuery {
+        &client::PromptsRequest {
+            request: derivation::PromptsRequest {
+                session_id: session_id.into(),
                 generation,
                 before_sequence: None,
                 limit: 50,
             },
         },
     ) {
-        Ok(SessionDerivationServiceResponse::Prompts { page }) => page,
-        Ok(_) => {
-            return ServiceResponse::error(
-                "unexpected_response",
-                "unexpected prompt page response",
-            );
-        }
+        Ok(page) => page,
         Err(error) => return ServiceResponse::error("prompts_failed", error),
     };
     if page.candidates.is_empty() {
@@ -308,12 +292,14 @@ fn prompt_selection_fallback(
     })
 }
 
-fn call_derivation_service(
+/// Call one `session-derivation/v1` operation over the command's invocation bridge.
+fn call_derivation_service<E: TypedServiceEndpoint>(
     context: &NativeServiceContext,
     invocation_id: &str,
-    request: SessionDerivationServiceRequest,
-) -> Result<SessionDerivationServiceResponse, String> {
-    let payload = serde_json::to_value(request).map_err(|error| error.to_string())?;
+    request: &E::Request,
+) -> Result<E::Response, String> {
+    let (operation, payload) = bcode_model::host_operation::bridge_call::<E>(request)
+        .map_err(|error| error.to_string())?;
     let response = context
         .bridge
         .request(&ServiceBridgeRequest::InvokeService(
@@ -321,8 +307,8 @@ fn call_derivation_service(
                 invocation_id: invocation_id.to_owned(),
                 request_id: format!("{invocation_id}-session-derivation"),
                 route_id: None,
-                interface_id: SESSION_DERIVATION_INTERFACE_ID.to_owned(),
-                operation: "request".to_owned(),
+                interface_id: derivation::INTERFACE_ID_STR.to_owned(),
+                operation,
                 payload,
             },
         ))
@@ -399,9 +385,7 @@ impl bcode_plugin_sdk::tui::PluginTuiSurfaceFactory for ForkSelectSurfaceFactory
         request: bcode_plugin_sdk::tui::PluginTuiSurfaceOpenRequest,
     ) -> bcode_plugin_sdk::tui::PluginTuiSurfaceFuture {
         Box::pin(async move {
-            let candidates = serde_json::from_value::<
-                Vec<bcode_session_models::SessionDerivationPromptCandidate>,
-            >(
+            let candidates = serde_json::from_value::<Vec<derivation::PromptCandidate>>(
                 request
                     .options
                     .get("candidates")
@@ -420,7 +404,7 @@ impl bcode_plugin_sdk::tui::PluginTuiSurfaceFactory for ForkSelectSurfaceFactory
 
 struct ForkSelectSurface {
     hint: String,
-    candidates: Vec<bcode_session_models::SessionDerivationPromptCandidate>,
+    candidates: Vec<derivation::PromptCandidate>,
     selected: usize,
 }
 
@@ -716,13 +700,13 @@ mod tests {
         let mut surface = ForkSelectSurface {
             hint: String::new(),
             candidates: vec![
-                bcode_session_models::SessionDerivationPromptCandidate {
+                derivation::PromptCandidate {
                     sequence: 4,
                     timestamp_ms: 1,
                     preview: "first".to_owned(),
                     truncated: false,
                 },
-                bcode_session_models::SessionDerivationPromptCandidate {
+                derivation::PromptCandidate {
                     sequence: 9,
                     timestamp_ms: 2,
                     preview: "second".to_owned(),

@@ -209,8 +209,9 @@ from builds that predate the declaration require the workspace.
 The bundled `bcode.session-derivation` plugin exclusively contributes `/copy-session-id`,
 `/fork`, `/clone`, and their
 palette entries. It owns prompt selection, default names, cutoffs, user-facing status, and
-post-success navigation. The host exposes only versioned generic command context, a typed
-`bcode.session-derivation/v1` application service, generic plugin surfaces, and portable command
+post-success navigation. The host exposes only versioned generic command context, the
+`session-derivation/v1` application contract (declared in
+`packages/plugin-sdk/bpdl/session-derivation.bpdl`), generic plugin surfaces, and portable command
 effects.
 
 Fork prompt discovery is generation-pinned and bounded. Renderer-neutral Markdown presentation is

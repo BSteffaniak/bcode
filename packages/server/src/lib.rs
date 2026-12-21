@@ -36372,7 +36372,7 @@ async fn resolve_session_plugin_application_request(
         }));
     }
     let sessions = &state.sessions;
-    if request.interface_id != bcode_plugin_sdk::SESSION_DERIVATION_INTERFACE_ID {
+    if request.interface_id != bcode_plugin_sdk::session_derivation::contract::INTERFACE_ID_STR {
         return Ok(ServiceBridgeResponse::Service(
             bcode_tool::ToolInvocationServiceResolution::Unsupported,
         ));
@@ -36385,7 +36385,18 @@ async fn resolve_session_plugin_application_request(
             },
         ));
     };
-    if !derivation_request_targets_session(&request.payload, authorized_session_id) {
+    let call = match DerivationCall::decode(&request.operation, request.payload) {
+        Ok(call) => call,
+        Err(message) => {
+            return Ok(ServiceBridgeResponse::Service(
+                bcode_tool::ToolInvocationServiceResolution::Failed {
+                    code: "invalid_session_derivation_request".to_owned(),
+                    message,
+                },
+            ));
+        }
+    };
+    if !call.targets_session(authorized_session_id) {
         return Ok(ServiceBridgeResponse::Service(
             bcode_tool::ToolInvocationServiceResolution::Failed {
                 code: "session_scope_mismatch".to_owned(),
@@ -36400,106 +36411,123 @@ async fn resolve_session_plugin_application_request(
         ));
     }
     Ok(ServiceBridgeResponse::Service(
-        dispatch_session_derivation_bridge(sessions, request.payload, cancellation).await,
+        dispatch_session_derivation_bridge(sessions, call, cancellation).await,
     ))
 }
 
-fn derivation_request_targets_session(payload: &serde_json::Value, session_id: SessionId) -> bool {
-    serde_json::from_value::<bcode_plugin_sdk::SessionDerivationServiceRequest>(payload.clone())
-        .is_ok_and(|request| match request {
-            bcode_plugin_sdk::SessionDerivationServiceRequest::Snapshot { session_id: target }
-            | bcode_plugin_sdk::SessionDerivationServiceRequest::Prompts {
-                session_id: target,
-                ..
-            }
-            | bcode_plugin_sdk::SessionDerivationServiceRequest::Prompt {
-                session_id: target,
-                ..
-            } => target == session_id,
-            bcode_plugin_sdk::SessionDerivationServiceRequest::Derive { request } => {
-                request.source.session_id == session_id
-            }
-            bcode_plugin_sdk::SessionDerivationServiceRequest::Status { .. }
-            | bcode_plugin_sdk::SessionDerivationServiceRequest::Cancel { .. } => true,
+/// One decoded `session-derivation/v1` bridge call.
+enum DerivationCall {
+    Snapshot(bcode_plugin_sdk::session_derivation::contract::SnapshotRequest),
+    Prompts(bcode_plugin_sdk::session_derivation::contract::PromptsRequest),
+    Prompt(bcode_plugin_sdk::session_derivation::contract::PromptRequest),
+    Derive(Box<bcode_plugin_sdk::session_derivation::contract::DeriveRequest>),
+    Status(bcode_plugin_sdk::session_derivation::contract::OperationRequest),
+    Cancel(bcode_plugin_sdk::session_derivation::contract::OperationRequest),
+}
+
+impl DerivationCall {
+    /// Read a bridge call of `operation` carrying its generated request frame's JSON.
+    fn decode(operation: &str, payload: serde_json::Value) -> Result<Self, String> {
+        use bcode_plugin_sdk::session_derivation::contract::{self, client};
+        fn frame<T: serde::de::DeserializeOwned>(payload: serde_json::Value) -> Result<T, String> {
+            serde_json::from_value(payload).map_err(|error| error.to_string())
+        }
+        Ok(if operation == contract::OP_SNAPSHOT.as_str() {
+            Self::Snapshot(frame::<client::SnapshotRequest>(payload)?.request)
+        } else if operation == contract::OP_PROMPTS.as_str() {
+            Self::Prompts(frame::<client::PromptsRequest>(payload)?.request)
+        } else if operation == contract::OP_PROMPT.as_str() {
+            Self::Prompt(frame::<client::PromptRequest>(payload)?.request)
+        } else if operation == contract::OP_DERIVE.as_str() {
+            Self::Derive(Box::new(frame::<client::DeriveRequest>(payload)?.request))
+        } else if operation == contract::OP_STATUS.as_str() {
+            Self::Status(frame::<client::StatusRequest>(payload)?.request)
+        } else if operation == contract::OP_CANCEL.as_str() {
+            Self::Cancel(frame::<client::CancelRequest>(payload)?.request)
+        } else {
+            return Err(format!(
+                "unsupported session derivation operation {operation}"
+            ));
         })
+    }
+
+    /// Whether the call stays within the command's session; operations are addressed by
+    /// their unguessable identity.
+    fn targets_session(&self, session_id: SessionId) -> bool {
+        let target = match self {
+            Self::Snapshot(request) => request.session_id,
+            Self::Prompts(request) => request.session_id,
+            Self::Prompt(request) => request.session_id,
+            Self::Derive(request) => request.source.session_id,
+            Self::Status(_) | Self::Cancel(_) => return true,
+        };
+        SessionId::from(target) == session_id
+    }
 }
 
 async fn dispatch_session_derivation_bridge(
     sessions: &SessionManager,
-    payload: serde_json::Value,
+    call: DerivationCall,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
 ) -> bcode_tool::ToolInvocationServiceResolution {
-    let request = match serde_json::from_value::<bcode_plugin_sdk::SessionDerivationServiceRequest>(
-        payload,
-    ) {
-        Ok(request) => request,
-        Err(error) => {
-            return bcode_tool::ToolInvocationServiceResolution::Failed {
-                code: "invalid_session_derivation_request".to_owned(),
-                message: error.to_string(),
-            };
-        }
-    };
-    let result: Result<bcode_plugin_sdk::SessionDerivationServiceResponse, SessionError> =
-        match request {
-            bcode_plugin_sdk::SessionDerivationServiceRequest::Snapshot { session_id } => sessions
-                .session_derivation_snapshot(session_id)
-                .await
-                .map(
-                    |snapshot| bcode_plugin_sdk::SessionDerivationServiceResponse::Snapshot {
-                        snapshot,
-                    },
-                ),
-            bcode_plugin_sdk::SessionDerivationServiceRequest::Prompts { session_id, query } => {
+    use bcode_plugin_sdk::session_derivation::{contract, wire};
+    fn encode<T: serde::Serialize>(
+        response: Result<T, SessionError>,
+    ) -> Result<serde_json::Value, String> {
+        serde_json::to_value(response.map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())
+    }
+    let result = match call {
+        DerivationCall::Snapshot(request) => sessions
+            .session_derivation_snapshot(SessionId::from(request.session_id))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|snapshot| {
+                contract::SourceSnapshot::try_from(snapshot).map_err(|error| error.to_string())
+            })
+            .and_then(|snapshot| encode(Ok::<_, SessionError>(snapshot))),
+        DerivationCall::Prompts(request) => {
+            let (session_id, query) = wire::prompt_query(&request);
+            encode(
                 sessions
                     .session_derivation_prompt_candidates(session_id, query)
                     .await
-                    .map(
-                        |page| bcode_plugin_sdk::SessionDerivationServiceResponse::Prompts { page },
-                    )
-            }
-            bcode_plugin_sdk::SessionDerivationServiceRequest::Prompt {
-                session_id,
-                generation,
-                sequence,
-            } => sessions
-                .session_derivation_prompt(session_id, generation, sequence)
+                    .map(contract::PromptPage::from),
+            )
+        }
+        DerivationCall::Prompt(request) => encode(
+            sessions
+                .session_derivation_prompt(
+                    SessionId::from(request.session_id),
+                    request.generation,
+                    request.sequence,
+                )
+                .await,
+        ),
+        DerivationCall::Derive(request) => encode(
+            derive_with_invocation_cancellation(sessions, (*request).into(), cancellation)
                 .await
-                .map(|text| bcode_plugin_sdk::SessionDerivationServiceResponse::Prompt { text }),
-            bcode_plugin_sdk::SessionDerivationServiceRequest::Derive { request } => {
-                derive_with_invocation_cancellation(sessions, *request, cancellation)
-                    .await
-                    .map(
-                        |outcome| bcode_plugin_sdk::SessionDerivationServiceResponse::Derived {
-                            outcome,
-                        },
-                    )
-            }
-            bcode_plugin_sdk::SessionDerivationServiceRequest::Status { operation_id } => sessions
-                .session_derivation_status(operation_id)
+                .map(contract::TerminalOutcome::from),
+        ),
+        DerivationCall::Status(request) => encode(
+            sessions
+                .session_derivation_status(bcode_session_models::SessionDerivationOperationId(
+                    request.operation_id.into(),
+                ))
                 .await
-                .map(
-                    |snapshot| bcode_plugin_sdk::SessionDerivationServiceResponse::Status {
-                        snapshot,
-                    },
-                ),
-            bcode_plugin_sdk::SessionDerivationServiceRequest::Cancel { operation_id } => Ok(
-                bcode_plugin_sdk::SessionDerivationServiceResponse::CancellationRequested {
-                    accepted: sessions.cancel_session_derivation(operation_id).await,
-                },
-            ),
-        };
+                .map(contract::OperationSnapshot::from),
+        ),
+        DerivationCall::Cancel(request) => encode(Ok(sessions
+            .cancel_session_derivation(bcode_session_models::SessionDerivationOperationId(
+                request.operation_id.into(),
+            ))
+            .await)),
+    };
     match result {
-        Ok(response) => match serde_json::to_value(response) {
-            Ok(payload) => bcode_tool::ToolInvocationServiceResolution::Responded { payload },
-            Err(error) => bcode_tool::ToolInvocationServiceResolution::Failed {
-                code: "session_derivation_response_encode_failed".to_owned(),
-                message: error.to_string(),
-            },
-        },
-        Err(error) => bcode_tool::ToolInvocationServiceResolution::Failed {
+        Ok(payload) => bcode_tool::ToolInvocationServiceResolution::Responded { payload },
+        Err(message) => bcode_tool::ToolInvocationServiceResolution::Failed {
             code: "session_derivation_failed".to_owned(),
-            message: error.to_string(),
+            message,
         },
     }
 }

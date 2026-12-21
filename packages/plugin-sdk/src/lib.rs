@@ -25,6 +25,7 @@ pub mod milestones;
 pub mod model_provider_service;
 pub mod notifications;
 pub mod prompt_contribution;
+pub mod session_derivation;
 pub mod settled_turn;
 pub mod tool_service;
 /// Human-friendly path presentation helpers.
@@ -73,66 +74,6 @@ pub struct PluginContributions {
     /// Enabled plugins' renderer-neutral composer declarations.
     #[serde(default)]
     pub composer_contributions: Vec<bcode_plugin_models::composer::PluginOwnedComposerContribution>,
-}
-
-/// Versioned application service for generic session derivation operations.
-pub const SESSION_DERIVATION_INTERFACE_ID: &str = "bcode.session-derivation/v1";
-pub const OP_SESSION_DERIVATION_SNAPSHOT: &str = "snapshot";
-pub const OP_SESSION_DERIVATION_PROMPT: &str = "prompt";
-pub const OP_SESSION_DERIVATION_PROMPTS: &str = "prompts";
-pub const OP_SESSION_DERIVE: &str = "derive";
-pub const OP_SESSION_DERIVATION_STATUS: &str = "status";
-pub const OP_SESSION_DERIVATION_CANCEL: &str = "cancel";
-
-/// Typed request envelope for the generic session-derivation application service.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
-pub enum SessionDerivationServiceRequest {
-    Snapshot {
-        session_id: bcode_session_models::SessionId,
-    },
-    Prompts {
-        session_id: bcode_session_models::SessionId,
-        query: bcode_session_models::SessionDerivationPromptQuery,
-    },
-    Prompt {
-        session_id: bcode_session_models::SessionId,
-        generation: u64,
-        sequence: u64,
-    },
-    Derive {
-        request: Box<bcode_session_models::SessionDerivationRequest>,
-    },
-    Status {
-        operation_id: bcode_session_models::SessionDerivationOperationId,
-    },
-    Cancel {
-        operation_id: bcode_session_models::SessionDerivationOperationId,
-    },
-}
-
-/// Typed response envelope for the generic session-derivation application service.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "result", rename_all = "snake_case")]
-pub enum SessionDerivationServiceResponse {
-    Snapshot {
-        snapshot: bcode_session_models::SessionDerivationSourceSnapshot,
-    },
-    Prompts {
-        page: bcode_session_models::SessionDerivationPromptPage,
-    },
-    Prompt {
-        text: String,
-    },
-    Derived {
-        outcome: bcode_session_models::SessionDerivationTerminalOutcome,
-    },
-    Status {
-        snapshot: bcode_session_models::SessionDerivationOperationSnapshot,
-    },
-    CancellationRequested {
-        accepted: bool,
-    },
 }
 
 /// The session-status contract generated from `bpdl/session-status.bpdl`: a plugin's active

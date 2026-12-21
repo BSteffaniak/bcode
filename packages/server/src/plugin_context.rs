@@ -726,7 +726,8 @@ fn command_application_request_allowed(
             || (request.interface_id != bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
                 && bound_identity(&request.invocation_id, bound_id))
     }) && request.route_id.is_none()
-        && (request.interface_id == bcode_plugin_sdk::SESSION_DERIVATION_INTERFACE_ID
+        && (request.interface_id
+            == bcode_plugin_sdk::session_derivation::contract::INTERFACE_ID_STR
             || request.interface_id == bcode_plugin_sdk::milestones::contract::INTERFACE_ID_STR
             || request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR)
 }
@@ -1640,7 +1641,7 @@ library = "libtest_command_context.dylib"
                 },
             )
         };
-        let interface = bcode_plugin_sdk::SESSION_DERIVATION_INTERFACE_ID;
+        let interface = bcode_plugin_sdk::session_derivation::contract::INTERFACE_ID_STR;
         assert!(allowed(0, "bound-invocation", None, interface));
         assert!(allowed(0, "registered.command", None, interface));
         assert!(allowed(0, "", None, interface));

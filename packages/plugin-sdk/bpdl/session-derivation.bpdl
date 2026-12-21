@@ -1,0 +1,209 @@
+/// The host's generic session-derivation application: stable source snapshots,
+/// bounded prompt candidates, retry-safe derivation of a destination session from a
+/// source prefix, and status and cancellation of a derivation operation. Producers
+/// (such as fork and clone commands) own the product workflow; the host owns
+/// identities, validation, persistence and publication. It is served over the
+/// tool-invocation bridge, where it crosses as JSON, and only within a command's
+/// canonical session context.
+plugin bcode.session_derivation version 1;
+
+capability SESSION_DERIVATION = bcode.session_derivation.application;
+
+/// Snapshot, list prompts, read a prompt, derive, and observe or cancel a derivation.
+@capability(SESSION_DERIVATION)
+@interface-version(1)
+interface session-derivation {
+    /// Stable bounded snapshot of a source session that pins derivation semantics.
+    @strict
+    record source-snapshot {
+        /// Contract version used to interpret this snapshot.
+        version: u32,
+        /// Source session identity.
+        session_id: uuid,
+        /// Opaque current-format source generation.
+        generation: u64,
+        /// Latest canonical event sequence included by this snapshot, or zero for no
+        /// events.
+        latest_sequence: u64,
+        /// Source display title captured for optional presentation and lineage.
+        title: string?,
+        /// Canonical source working directory.
+        working_directory: string,
+    }
+
+    /// Source consistency policy for one derivation request.
+    enum source-policy {
+        /// The canonical source tail must remain exactly equal to the captured
+        /// generation.
+        @default exact_generation,
+        /// The selected immutable prefix must exist; later append-only source events
+        /// are permitted.
+        stable_prefix,
+    }
+
+    /// Producer-owned, renderer-neutral lineage attached to a derived session.
+    @strict
+    record lineage {
+        /// Stable producer namespace, such as a plugin id.
+        producer: string,
+        /// Namespaced producer-owned operation kind; the host stores but does not
+        /// interpret it.
+        operation_kind: string,
+        /// Optional source event selected by the producer for its workflow.
+        selected_source_sequence: u64?,
+    }
+
+    /// Derive one destination session from a stable source snapshot.
+    @strict
+    record derive-request {
+        /// Contract version used to interpret this request.
+        version: u32,
+        /// Stable operation identity used for status, cancellation and duplicate
+        /// delivery.
+        operation_id: uuid,
+        /// Producer-scoped idempotency key. Identical retries return the same terminal
+        /// operation; conflicting payloads using this key fail closed.
+        idempotency_key: string,
+        /// Exact source snapshot selected by the caller; its session must be the
+        /// command's session.
+        source: source-snapshot,
+        /// Source consistency policy.
+        @default source_policy: source-policy,
+        /// Inclusive source sequence copied into the destination, or zero for an empty
+        /// prefix.
+        cutoff_sequence: u64,
+        /// Optional destination working directory override authorized by the calling
+        /// application.
+        destination_working_directory: string?,
+        /// Optional destination display name.
+        destination_name: string?,
+        /// Optional authoritative initial composer draft for the destination.
+        initial_draft: string?,
+        /// Portable producer-owned lineage.
+        lineage: lineage,
+    }
+
+    /// Ask for the command session's current source snapshot.
+    @strict
+    record snapshot-request {
+        /// The command's session.
+        session_id: uuid,
+    }
+
+    /// Ask for one bounded page of user prompt candidates.
+    @strict
+    record prompts-request {
+        /// The command's session.
+        session_id: uuid,
+        /// Source snapshot generation the result must still match.
+        generation: u64,
+        /// Return candidates strictly before this sequence when present.
+        before_sequence: u64?,
+        /// Maximum candidates requested; the host bounds it.
+        limit: u32,
+    }
+
+    /// One bounded user prompt candidate.
+    record prompt-candidate {
+        /// Canonical user-message event sequence.
+        sequence: u64,
+        /// Canonical event timestamp.
+        timestamp_ms: u64,
+        /// Bounded UTF-8 prompt preview.
+        preview: string,
+        /// Whether the preview omits source text.
+        truncated: bool,
+    }
+
+    /// One bounded page of user prompt candidates.
+    record prompt-page {
+        session_id: uuid,
+        generation: u64,
+        candidates: list<prompt-candidate>,
+        next_before_sequence: u64?,
+        has_more: bool,
+    }
+
+    /// Ask for the full text of one user prompt.
+    @strict
+    record prompt-request {
+        /// The command's session.
+        session_id: uuid,
+        /// Source snapshot generation the prompt must still belong to.
+        generation: u64,
+        /// Canonical user-message event sequence.
+        sequence: u64,
+    }
+
+    /// Name one derivation operation.
+    @strict
+    record operation-request {
+        operation_id: uuid,
+    }
+
+    /// The session a successful derivation created.
+    record derived-session {
+        /// Destination session identity.
+        session_id: uuid,
+        /// Destination display title.
+        title: string,
+    }
+
+    /// Stable terminal result of one derivation operation.
+    @tag("status")
+    variant terminal-outcome {
+        succeeded {
+            session: derived-session,
+        },
+        cancelled,
+        failed {
+            code: string,
+            message: string,
+        },
+    }
+
+    /// Durable derivation operation phase.
+    enum phase {
+        validating,
+        copying,
+        finalizing,
+        publishing,
+    }
+
+    /// Bounded monotonic progress of one derivation operation.
+    record progress {
+        phase: phase,
+        copied_events: u64,
+        copied_bytes: u64,
+        source_cutoff_sequence: u64,
+    }
+
+    /// Point-in-time status of one retry-safe derivation operation.
+    record operation-snapshot {
+        version: u32,
+        operation_id: uuid,
+        /// Monotonic operation-local revision used to reject stale updates.
+        revision: u64,
+        progress: progress,
+        /// Once present, this authoritative terminal outcome never changes.
+        outcome: terminal-outcome?,
+    }
+
+    /// The command session's current source snapshot.
+    command snapshot(request: snapshot-request) -> source-snapshot;
+
+    /// One bounded page of user prompt candidates in a stable source snapshot.
+    command prompts(request: prompts-request) -> prompt-page;
+
+    /// The full text of one user prompt in a stable source snapshot.
+    command prompt(request: prompt-request) -> string;
+
+    /// Derive a destination session, waiting for the operation's terminal outcome.
+    command derive(request: derive-request) -> terminal-outcome;
+
+    /// The current status of one derivation operation.
+    command status(request: operation-request) -> operation-snapshot;
+
+    /// Request cancellation of one derivation operation; whether it was accepted.
+    command cancel(request: operation-request) -> bool;
+}
