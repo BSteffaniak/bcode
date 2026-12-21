@@ -62,3 +62,22 @@ interface invocation-host {
     /// Write one bounded host artifact (a `ToolArtifactWriteRequest`).
     command write-artifact(request: json) -> host-outcome;
 }
+
+/// Exact host-admitted credentials for the admitted invocation, read one selection at a
+/// time. Only a plugin that declares invocation credential delivery is offered a resolver;
+/// the host bounds reads per invocation and answers nothing after cancellation. The
+/// material never reaches events, diagnostics or ordinary bridge responses.
+@capability(PRODUCT)
+@interface-version(1)
+interface invocation-credential {
+    /// One credential's material.
+    @strict
+    record credential {
+        /// The credential, for the selected process environment or transport only.
+        @secret value: string,
+    }
+
+    /// Read the credential `selection` names (a `PluginCredentialSelection`); possession
+    /// of the selection grants nothing, the host admits it against the invocation.
+    command read(selection: json) -> credential;
+}

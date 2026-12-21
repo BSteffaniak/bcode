@@ -498,20 +498,7 @@ mod tests {
         deactivated: Arc<std::sync::atomic::AtomicUsize>,
         observed: Arc<std::sync::Mutex<Option<bmux_plugin_sdk::NativeLifecycleContext>>>,
     }
-    impl bcode_plugin_sdk::definition::BcodePluginService for FailingRegistration {
-        fn invoke(
-            &self,
-            _: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            panic!("failed activation cannot admit product work")
-        }
-        fn event(
-            &self,
-            _: bcode_plugin_sdk::NativeEventContext,
-        ) -> Result<(), bcode_plugin_sdk::PluginError> {
-            Ok(())
-        }
-    }
+    impl bcode_plugin_sdk::definition::BcodePluginService for FailingRegistration {}
     impl bmux_plugin_sdk::definition::PluginInstance for FailingRegistration {
         fn activate_scoped(
             &self,
@@ -660,7 +647,7 @@ mod tests {
                     panic!("shared");
                 };
                 instance
-                    .invoke(context(), |_, context, _| {
+                    .invoke(context(), |context, _, _| {
                         started_tx.send(()).expect("started");
                         assert!(
                             context

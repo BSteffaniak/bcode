@@ -59,22 +59,6 @@ fn provider(instance: &dyn PluginInstance) -> Arc<dyn BcodePluginService> {
 }
 
 #[test]
-fn shared_factory_creates_independent_product_state() {
-    let definition = concurrent_plugin_definition::<Counter>(metadata());
-    let a = definition
-        .create(scope("00000000-0000-0000-0000-000000000002"))
-        .unwrap();
-    let b = definition
-        .create(scope("00000000-0000-0000-0000-000000000003"))
-        .unwrap();
-    let a = provider(a.as_ref());
-    let b = provider(b.as_ref());
-    assert_eq!(a.invoke(context()).payload, 0_usize.to_le_bytes());
-    assert_eq!(a.invoke(context()).payload, 1_usize.to_le_bytes());
-    assert_eq!(b.invoke(context()).payload, 0_usize.to_le_bytes());
-}
-
-#[test]
 fn exclusive_reentry_fails_instead_of_waiting_on_parent_mutex() {
     let serial = Serial(Mutex::new(Counter::default()));
     let response = serial.with(|_| serial.invoke(context())).unwrap();
@@ -362,10 +346,6 @@ fn actual_cli_registration_is_component_scoped() {
     let frontend = definition.create(frontend_scope).unwrap();
     let frontend = provider(frontend.as_ref());
     assert!(frontend.cli_registration().is_some());
-    assert_eq!(
-        frontend.invoke(context()).error.unwrap().code,
-        "wrong_component"
-    );
 }
 
 #[test]

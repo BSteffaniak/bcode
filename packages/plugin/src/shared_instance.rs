@@ -22,7 +22,9 @@ enum Phase {
     Destroyed,
 }
 struct Publication {
-    product: Arc<dyn BcodePluginService>,
+    /// The product adapter's registries; absent for a component declared on the shared
+    /// author API, which publishes no product adapter.
+    product: Option<Arc<dyn BcodePluginService>>,
     snapshot: Snapshot,
 }
 struct CallOwner {
@@ -60,6 +62,8 @@ pub struct SharedInstance {
     retirements: std::sync::Condvar,
     // The definition's embedded declaration as the shared host projected it.
     declaration: String,
+    // Whether the definition declares the product adapter contract.
+    product_adapter: bool,
 }
 impl std::fmt::Debug for SharedInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -129,6 +133,8 @@ impl SharedInstance {
         if embedded != *manifest {
             return Err(error(&manifest.id, "embedded_manifest_mismatch"));
         }
+        let product_adapter =
+            bcode_plugin_sdk::definition::declares_product_adapter(&definition.metadata);
         let scope = InstanceScope::new(host.runtime);
         let context = PluginCreateContext {
             cli_command: None,
@@ -172,6 +178,7 @@ impl SharedInstance {
             retained: Mutex::new(None),
             retirements: std::sync::Condvar::new(),
             declaration,
+            product_adapter,
         });
         *instance.retained.lock().expect("fresh retention") = Some(instance.clone());
         Ok(instance)
@@ -561,7 +568,7 @@ impl SharedInstance {
         let provider = state
             .publication
             .as_ref()
-            .map(|publication| publication.product.clone());
+            .and_then(|publication| publication.product.clone());
         drop(state);
         Ok(bcode_plugin_sdk::definition::ProductExtensions::new(
             self.clone(),
@@ -708,11 +715,38 @@ impl SharedInstance {
                 ));
             }
         }
-        let product = product
-            .ok_or_else(|| error(id, "product_provider_missing"))?
-            .map_err(|error| self.failure(id, "product_provider_type", error.to_string()))?;
+        // Only the product adapter serves product registries and activation contributions;
+        // a component declared on the shared author API serves its contracts alone.
+        let (product, snapshot) = if self.product_adapter {
+            let product = product
+                .ok_or_else(|| error(id, "product_provider_missing"))?
+                .map_err(|error| self.failure(id, "product_provider_type", error.to_string()))?;
+            (
+                Some(product),
+                self.product_contributions(id, &activation, &implementation)?,
+            )
+        } else {
+            (None, Snapshot::default())
+        };
+        let mut state = self.state.lock().map_err(|_| error(id, "state_poisoned"))?;
+        activation
+            .mark_active()
+            .map_err(|_| error(id, "activation_transition"))?;
+        state.publication = Some(Publication { product, snapshot });
+        state.phase = Phase::Active;
+        drop(state);
+        drop(admission);
+        Ok(())
+    }
+    /// The product adapter's activation contributions, read once during activation.
+    fn product_contributions(
+        &self,
+        id: &str,
+        activation: &ActivationScope,
+        implementation: &Arc<dyn PluginInstance>,
+    ) -> Result<Snapshot, PluginLoadError> {
         let bytes = self.with_lifecycle(
-            &activation,
+            activation,
             bmux_plugin_runtime::LifecycleInvocationKind::Activation,
             |context| {
                 self.host
@@ -737,15 +771,7 @@ impl SharedInstance {
         if snapshot.version != bcode_plugin_models::activation::ACTIVATION_CONTRIBUTIONS_VERSION {
             return Err(error(id, "activation_contributions_version"));
         }
-        let mut state = self.state.lock().map_err(|_| error(id, "state_poisoned"))?;
-        activation
-            .mark_active()
-            .map_err(|_| error(id, "activation_transition"))?;
-        state.publication = Some(Publication { product, snapshot });
-        state.phase = Phase::Active;
-        drop(state);
-        drop(admission);
-        Ok(())
+        Ok(snapshot)
     }
     fn scope_error(
         &self,
@@ -769,20 +795,26 @@ impl SharedInstance {
         drop(state);
         Ok(snapshot)
     }
+    /// Serve one invocation through the component's generic service surface, exactly as a
+    /// dynamic library is served: the invocation-bound host port answers its settings,
+    /// credentials and bridge operations. `work` installs the invocation's callbacks on the
+    /// context, calls `run` and must drain them before returning (including unwinding).
     pub(super) fn invoke<R>(
         &self,
         context: bcode_plugin_sdk::NativeServiceContext,
         work: impl FnOnce(
-            Arc<dyn BcodePluginService>,
             bcode_plugin_sdk::NativeServiceContext,
             &InvocationScope,
+            &dyn Fn(
+                bcode_plugin_sdk::NativeServiceContext,
+            ) -> Result<bcode_plugin_sdk::ServiceResponse, PluginLoadError>,
         ) -> R,
     ) -> Result<R, PluginLoadError> {
         let id = context.plugin_id.clone();
         if context.cancellation.is_cancelled() {
             return Err(error(&id, "invocation_cancelled_before_admission"));
         }
-        let (invocation, admission, product) = {
+        let (invocation, admission, implementation) = {
             let mut state = self
                 .state
                 .lock()
@@ -790,12 +822,10 @@ impl SharedInstance {
             if state.phase != Phase::Active {
                 return Err(error(&id, "dispatch_not_active"));
             }
-            let product = state
-                .publication
-                .as_ref()
-                .ok_or_else(|| error(&id, "publication_missing"))?
-                .product
-                .clone();
+            let implementation = state
+                .implementation
+                .clone()
+                .ok_or_else(|| error(&id, "implementation_retired"))?;
             let activation = state
                 .activation
                 .as_ref()
@@ -820,7 +850,7 @@ impl SharedInstance {
                 return Err(error(&id, "invocation_admission"));
             };
             drop(state);
-            (invocation, admission, product)
+            (invocation, admission, implementation)
         };
         let mut context = context;
         context.transient_progress_limits = self.host.progress_limits;
@@ -830,7 +860,9 @@ impl SharedInstance {
             if context.cancellation.is_cancelled() {
                 return Err(error(&id, "invocation_cancelled_before_effects"));
             }
-            Ok(work(product, context, &invocation))
+            Ok(work(context, &invocation, &|context| {
+                self.run_service(&implementation, &invocation, context)
+            }))
         }));
         self.state
             .lock()
@@ -850,6 +882,61 @@ impl SharedInstance {
         }
         retirement?;
         result.unwrap_or_else(|_| unreachable!())
+    }
+    /// Drive `implementation`'s generic streaming service entry for one admitted invocation.
+    fn run_service(
+        &self,
+        implementation: &Arc<dyn PluginInstance>,
+        invocation: &InvocationScope,
+        context: bcode_plugin_sdk::NativeServiceContext,
+    ) -> Result<bcode_plugin_sdk::ServiceResponse, PluginLoadError> {
+        let id = context.plugin_id.clone();
+        let cancellation = context.cancellation.link_shared();
+        let callback_execution = self.callback_context(invocation, cancellation.clone())?;
+        let streaming = bmux_plugin_sdk::NativeStreamingServiceContext {
+            service: super::shared_native::service_context(&self.host.native, &context),
+            events: bmux_plugin_sdk::ServiceEventSinkHandle::new(
+                super::shared_native::ProductEvents(context.events.clone()),
+            ),
+        };
+        let binding = super::shared_invocation_host::Binding {
+            runtime: invocation.runtime_id(),
+            instance: invocation.instance_id(),
+            activation: invocation
+                .activation_id()
+                .map_err(|_| error(&id, "invocation_activation_identity"))?,
+            invocation: invocation.id(),
+            context,
+        };
+        let dispatch = super::shared_invocation_host::InvocationDispatch::new(binding);
+        let scope = invocation.clone();
+        let host_services = bmux_plugin_sdk::definition::PluginHostServices::new(move |request| {
+            bmux_plugin_sdk::HostServiceDispatch::invoke(&dispatch, &scope, request)
+        });
+        let call = PluginCallContext {
+            callback_execution: Some(callback_execution),
+            invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
+            cancellation,
+            host_services: Some(host_services),
+        };
+        // The product adapter streams its events; a declared component serves its
+        // generated contracts' unary operations.
+        let response = if self.product_adapter {
+            // The adapter runs synchronous author code that may own its own runtime, so it
+            // runs on this calling thread, never inside the serving reactor.
+            run_on_caller(implementation.invoke_streaming(call, streaming))
+        } else {
+            self.host
+                .drive(implementation.invoke(call, streaming.service))
+        }
+        .map_err(|_| error(&id, "service_invocation_failed"))?;
+        Ok(bcode_plugin_sdk::ServiceResponse {
+            payload: response.payload,
+            error: response.error.map(|error| bcode_plugin_sdk::ServiceError {
+                code: error.code,
+                message: error.message,
+            }),
+        })
     }
     /// Cleanup retires every settled call. A call whose own completion path is
     /// retiring it concurrently is awaited, bounded by the teardown budget, not
@@ -915,8 +1002,18 @@ impl SharedInstance {
         &self,
         context: bcode_plugin_sdk::NativeEventContext,
     ) -> Result<(), PluginLoadError> {
-        let id = context.plugin_id.clone();
-        let (admission, product) = {
+        let bcode_plugin_sdk::NativeEventContext {
+            plugin_id: id,
+            event,
+        } = context;
+        let event = bmux_plugin_sdk::PluginEvent::typed(
+            bmux_plugin_sdk::PluginEventKind::from_owned(
+                bcode_plugin_sdk::definition::PRODUCT_EVENT_KIND.to_string(),
+            ),
+            &event,
+        )
+        .map_err(|_| error(&id, "event_encode"))?;
+        let (admission, implementation) = {
             let state = self
                 .state
                 .lock()
@@ -924,12 +1021,10 @@ impl SharedInstance {
             if state.phase != Phase::Active {
                 return Err(error(&id, "event_not_active"));
             }
-            let product = state
-                .publication
-                .as_ref()
-                .ok_or_else(|| error(&id, "publication_missing"))?
-                .product
-                .clone();
+            let implementation = state
+                .implementation
+                .clone()
+                .ok_or_else(|| error(&id, "implementation_retired"))?;
             let admission = state
                 .activation
                 .as_ref()
@@ -937,17 +1032,20 @@ impl SharedInstance {
                 .try_admit()
                 .map_err(|_| error(&id, "event_admission"))?;
             drop(state);
-            (admission, product)
+            (admission, implementation)
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let result = product.event(context);
-            drop(product);
-            result
+            // As for service calls: synchronous adapter handlers stay on this thread.
+            if self.product_adapter {
+                run_on_caller(implementation.event(event))
+            } else {
+                self.host.drive(implementation.event(event))
+            }
         }));
         drop(admission);
         match result {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(self.failure(&id, "event_failed", error.message())),
+            Ok(Err(error)) => Err(self.failure(&id, "event_failed", error.message)),
             Err(_) => Err(self.failure(&id, "event_panicked", "author event panicked")),
         }
     }
@@ -1277,7 +1375,7 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
                 transient_progress_limits: self.host.progress_limits,
             };
 
-            Self::invoke(self, context, |_, _, invocation| {
+            Self::invoke(self, context, |_, invocation, _| {
                 let dispatch = Arc::new(super::shared_invocation_host::ExtensionDispatch {
                     invocation: invocation.clone(),
                     services,
@@ -1352,7 +1450,7 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
                 transient_progress_limits: self.host.progress_limits,
             };
 
-            Self::invoke(self, context, |_, _, invocation| {
+            Self::invoke(self, context, |_, invocation, _| {
                 let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
                 let callback_execution = self
                     .callback_context(invocation, cancellation.clone())
@@ -1376,6 +1474,28 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
                 )
             })?
         })
+    }
+}
+
+/// Drive `work` to completion on the calling thread, parking between wakes.
+fn run_on_caller<T>(work: impl std::future::Future<Output = T>) -> T {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut work = std::pin::pin!(work);
+    loop {
+        if let std::task::Poll::Ready(value) = work.as_mut().poll(&mut context) {
+            return value;
+        }
+        std::thread::park();
     }
 }
 

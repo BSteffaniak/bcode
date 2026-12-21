@@ -44,7 +44,8 @@ fn dispatch_bound(
             != binding.activation
         || request.capability != invocation_host::CAPABILITY
         || request.payload.len() > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_REQUEST_BYTES
-        || request.interface != invocation_host::contract::INTERFACE_ID_STR
+        || (request.interface != invocation_host::contract::INTERFACE_ID_STR
+            && request.interface != invocation_host::credential_contract::INTERFACE_ID_STR)
     {
         return Err(protocol("invocation host authority mismatch"));
     }
@@ -56,6 +57,21 @@ fn dispatch_bound(
     }
     if request.kind != bmux_plugin_sdk::ServiceKind::Command {
         return Err(protocol("invocation host requires command semantics"));
+    }
+    if request.interface == invocation_host::credential_contract::INTERFACE_ID_STR {
+        if request.operation != invocation_host::credential_contract::OP_READ.as_str() {
+            return Err(protocol("invalid invocation credential operation"));
+        }
+        let selection = invocation_host::decode_credential_request(request.payload)
+            .ok_or_else(|| protocol("invalid invocation credential selection"))?;
+        // The host's invocation bridge admits the selection and bounds reads; any
+        // refusal fails closed without detail.
+        let credential = binding
+            .context
+            .credential(&selection)
+            .map_err(|_| protocol("invocation credential unavailable"))?;
+        return invocation_host::credential_response(&credential)
+            .map_err(|_| protocol("invocation credential encoding failed"));
     }
     if request.operation == invocation_host::contract::OP_INVOCATION_CONTEXT.as_str() {
         if !invocation_host::is_context_request(request.payload) {

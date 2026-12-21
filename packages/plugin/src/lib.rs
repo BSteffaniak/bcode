@@ -1694,7 +1694,7 @@ impl LoadedPlugin {
 
     fn invoke_shared_service(
         &self,
-        mut context: NativeServiceContext,
+        context: NativeServiceContext,
         credentials: Option<SensitiveCredentialResolver>,
         credit: Option<bcode_plugin_sdk::EventReadiness>,
         on_event: &mut dyn FnMut(Vec<u8>),
@@ -1704,75 +1704,67 @@ impl LoadedPlugin {
         ) -> Result<ServiceBridgeResponse, String>,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) -> Result<ServiceResponse, PluginLoadError> {
+        #[cfg(test)]
+        if let LoadedPluginBackend::Test(backend) = &self.backend {
+            let _ = (credentials, credit, on_bridge, cancellation);
+            return Ok(backend.invoke(context, on_event));
+        }
+        // Both packagings are served alike: the component reaches its settings,
+        // credentials and bridge only through the invocation-bound host port, which
+        // answers from these callbacks. A bridge call cancelled before dispatch is a
+        // typed port rejection; a completed reply is never erased by later cancellation.
+        let install = |mut context: NativeServiceContext,
+                       scope: Option<&bmux_plugin_runtime::InvocationScope>,
+                       run: &dyn Fn(
+            NativeServiceContext,
+        ) -> Result<ServiceResponse, PluginLoadError>| {
+            context.cancellation = cancellation.clone();
+            let mut event_state = ServiceCallbackState { on_event };
+            let events = match scope {
+                Some(scope) => CallbackRegistration::scoped(&mut event_state, scope),
+                None => CallbackRegistration::new(&mut event_state),
+            };
+            let mut bridge_state = ServiceBridgeCallbackState {
+                credentials,
+                credential_reads: 0,
+                on_bridge,
+                cancellation: cancellation.clone(),
+            };
+            let bridge = match scope {
+                Some(scope) => CallbackRegistration::scoped(&mut bridge_state, scope),
+                None => CallbackRegistration::new(&mut bridge_state),
+            };
+            context.events = credited(
+                bcode_plugin_sdk::ServiceEventEmitter::new(
+                    Some(service_event_callback),
+                    events.user_data(),
+                ),
+                credit,
+            );
+            context.bridge = bcode_plugin_sdk::ServiceBridge::new(
+                Some(native_product_bridge_callback),
+                bridge.user_data(),
+                bcode_plugin_sdk::ServiceCancellation::default(),
+            );
+            let response = run(context);
+            // RAII drains callbacks on both return and unwind, before the runtime
+            // invocation's author admission can retire or deactivation can proceed.
+            drop(bridge);
+            drop(events);
+            response
+        };
         match &self.backend {
             LoadedPluginBackend::SharedNative(instance) => {
-                context.cancellation = cancellation.clone();
-                let mut event_state = ServiceCallbackState { on_event };
-                let events = CallbackRegistration::new(&mut event_state);
-                let mut bridge_state = ServiceBridgeCallbackState {
-                    credentials,
-                    credential_reads: 0,
-                    on_bridge,
-                    cancellation: cancellation.clone(),
-                };
-                let bridge = CallbackRegistration::new(&mut bridge_state);
-                context.events = credited(
-                    bcode_plugin_sdk::ServiceEventEmitter::new(
-                        Some(service_event_callback),
-                        events.user_data(),
-                    ),
-                    credit,
-                );
-                context.bridge = bcode_plugin_sdk::ServiceBridge::new(
-                    Some(native_product_bridge_callback),
-                    bridge.user_data(),
-                    // Real cancellation is checked by the callback before effects.
-                    // The SDK façade must not erase a successful post-effect reply.
-                    bcode_plugin_sdk::ServiceCancellation::default(),
-                );
-                let response = instance.invoke(&context);
-                drop(bridge);
-                drop(events);
-                response
+                install(context, None, &|context| instance.invoke(&context))
             }
             LoadedPluginBackend::Shared(instance) => {
                 instance.validate_selection(&self.config, &self.manifest.id)?;
-                context.cancellation = cancellation.clone();
-                instance.invoke(context, |product, mut context, invocation| {
-                    let mut event_state = ServiceCallbackState { on_event };
-                    let events = CallbackRegistration::scoped(&mut event_state, invocation);
-                    let mut bridge_state = ServiceBridgeCallbackState {
-                        credentials,
-                        credential_reads: 0,
-                        on_bridge,
-                        cancellation: cancellation.clone(),
-                    };
-                    let bridge = CallbackRegistration::scoped(&mut bridge_state, invocation);
-                    context.events = credited(
-                        bcode_plugin_sdk::ServiceEventEmitter::new(
-                            Some(service_event_callback),
-                            events.user_data(),
-                        ),
-                        credit,
-                    );
-                    context.bridge = bcode_plugin_sdk::ServiceBridge::new(
-                        Some(service_bridge_callback),
-                        bridge.user_data(),
-                        cancellation.clone(),
-                    );
-                    let response = product.invoke(context);
-                    // RAII drains callbacks on both return and unwind, before the runtime
-                    // invocation's author admission can retire or deactivation can proceed.
-                    drop(bridge);
-                    drop(events);
-                    response
-                })
+                instance.invoke(context, |context, invocation, run| {
+                    install(context, Some(invocation), run)
+                })?
             }
             #[cfg(test)]
-            LoadedPluginBackend::Test(backend) => {
-                let _ = (credentials, credit, on_bridge, cancellation);
-                Ok(backend.invoke(context, on_event))
-            }
+            LoadedPluginBackend::Test(_) => unreachable!("test backends are served above"),
         }
     }
 

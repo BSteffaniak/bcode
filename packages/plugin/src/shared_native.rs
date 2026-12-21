@@ -171,6 +171,8 @@ pub struct SharedNative {
     unused_invocations: Mutex<Vec<bmux_plugin_runtime::InvocationScope>>,
     // The artifact's embedded declaration as the shared host projected it.
     declaration: String,
+    // Whether the artifact declares the product adapter contract.
+    product_adapter: bool,
 }
 impl std::fmt::Debug for SharedNative {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -305,6 +307,8 @@ impl SharedNative {
         if embedded != *manifest {
             return Err(error(&manifest.id, "embedded_manifest_mismatch"));
         }
+        let product_adapter =
+            bcode_plugin_sdk::definition::declares_product_adapter(artifact.metadata());
         let execution = artifact
             .create(host.runtime, role, &host.native.available_capabilities)
             .map_err(|_| error(&manifest.id, "shared_native_create"))?;
@@ -360,6 +364,7 @@ impl SharedNative {
             )),
             unused_invocations: Mutex::new(Vec::new()),
             declaration,
+            product_adapter,
         })
     }
 
@@ -695,6 +700,26 @@ impl SharedNative {
         if !matches!(self.finish_step(plugin_id)?, NativeOutcome::Unit) {
             return Err(error(plugin_id, "activate_outcome"));
         }
+        // Only the product adapter serves activation contributions.
+        let snapshot = if self.product_adapter {
+            self.contributions(plugin_id)?
+        } else {
+            Snapshot::default()
+        };
+        let mut ledger = self
+            .lifecycle
+            .lock()
+            .map_err(|_| error(plugin_id, "native_lifecycle_poisoned"))?;
+        *self
+            .snapshot
+            .lock()
+            .map_err(|_| error(plugin_id, "contributions"))? = Some(snapshot);
+        ledger.phase = Phase::Active;
+        drop(ledger);
+        Ok(())
+    }
+
+    fn contributions(&self, plugin_id: &str) -> Result<Snapshot, PluginLoadError> {
         let id = self
             .execution
             .begin(NativeOperation::Extension {
@@ -713,17 +738,7 @@ impl SharedNative {
         if snapshot.version != bcode_plugin_models::activation::ACTIVATION_CONTRIBUTIONS_VERSION {
             return Err(error(plugin_id, "contributions_version"));
         }
-        let mut ledger = self
-            .lifecycle
-            .lock()
-            .map_err(|_| error(plugin_id, "native_lifecycle_poisoned"))?;
-        *self
-            .snapshot
-            .lock()
-            .map_err(|_| error(plugin_id, "contributions"))? = Some(snapshot);
-        ledger.phase = Phase::Active;
-        drop(ledger);
-        Ok(())
+        Ok(snapshot)
     }
 
     fn admit_active<T>(
@@ -751,37 +766,8 @@ impl SharedNative {
         if context.cancellation.is_cancelled() {
             return Err(error(&context.plugin_id, "cancelled_before_admission"));
         }
-        let native = &self.host.native;
         let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
-        let service = bmux_plugin_sdk::NativeServiceContext {
-            plugin_id: context.plugin_id.clone(),
-            request: bmux_plugin_sdk::ServiceRequest {
-                caller_plugin_id: "bcode".to_string(),
-                service: bmux_plugin_sdk::RegisteredService {
-                    capability: bmux_plugin_sdk::HostScope::new("bcode.product")
-                        .expect("static capability"),
-                    kind: bmux_plugin_sdk::ServiceKind::Command,
-                    interface_id: context.request.interface_id.clone(),
-                    provider: bmux_plugin_sdk::ProviderId::Plugin(context.plugin_id.clone()),
-                },
-                operation: context.request.operation.clone(),
-                payload: context.request.payload.clone(),
-            },
-            required_capabilities: native.required_capabilities.clone(),
-            provided_capabilities: native.provided_capabilities.clone(),
-            services: native.services.clone(),
-            available_capabilities: native.available_capabilities.clone(),
-            enabled_plugins: native.enabled_plugins.clone(),
-            plugin_search_roots: native.plugin_search_roots.clone(),
-            host: native.host.clone(),
-            connection: native.connection.clone(),
-            settings: native.settings.clone(),
-            plugin_settings_map: native.plugin_settings_map.clone(),
-            caller_client_id: None,
-            cancellation: bmux_plugin_sdk::CancellationToken::default(),
-            host_kernel_bridge: native.host_kernel_bridge.clone(),
-            host_service_port: None,
-        };
+        let service = service_context(&self.host.native, context);
         let events =
             bmux_plugin_sdk::ServiceEventSinkHandle::new(ProductEvents(context.events.clone()));
         let invocation = self.admit_active(&context.plugin_id, "native_scope_admission", || {
@@ -801,14 +787,29 @@ impl SharedNative {
         let dispatch = Arc::new(super::shared_invocation_host::InvocationDispatch::new(
             binding,
         ));
+        // The product adapter streams its events; a declared component serves its
+        // generated contracts' unary operations.
         let admitted = self.admit_active(&context.plugin_id, "native_stream_admission", || {
-            self.execution.begin_streaming_with_dispatch(
-                bmux_plugin_sdk::NativeStreamingServiceContext { service, events },
-                cancellation,
-                invocation.clone(),
-                Some(dispatch),
-                None,
-            )
+            if self.product_adapter {
+                self.execution.begin_streaming_with_dispatch(
+                    bmux_plugin_sdk::NativeStreamingServiceContext { service, events },
+                    cancellation,
+                    invocation.clone(),
+                    Some(dispatch),
+                    None,
+                )
+            } else {
+                self.execution.begin_with_dispatch(
+                    NativeOperation::Invoke {
+                        invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
+                        context: service,
+                    },
+                    cancellation,
+                    invocation.clone(),
+                    Some(dispatch),
+                    None,
+                )
+            }
         });
         let id = match admitted {
             Ok(id) => id,
@@ -1038,7 +1039,7 @@ impl SharedNative {
 /// The host's end of a dynamic library's event stream: the guest asks `emit_ready` (answered
 /// from the consumer's credit window) before each frame, so a frame arriving here already holds
 /// credit and is handed off without waiting.
-struct ProductEvents(bcode_plugin_sdk::ServiceEventEmitter);
+pub struct ProductEvents(pub bcode_plugin_sdk::ServiceEventEmitter);
 impl bmux_plugin_sdk::ServiceEventSink for ProductEvents {
     fn poll_ready(
         &self,
@@ -1315,6 +1316,42 @@ async fn forward_cancellation(
         .await
         .map_err(|details| SettleFailure::recorded("native_cancel_worker", details))?
         .map_err(|failure| SettleFailure::recorded("native_cancel_failed", failure.to_string()))
+}
+
+/// The generic service context of one product invocation, as the shared runtime serves it.
+pub fn service_context(
+    native: &bmux_plugin_sdk::NativeLifecycleContext,
+    context: &bcode_plugin_sdk::NativeServiceContext,
+) -> bmux_plugin_sdk::NativeServiceContext {
+    bmux_plugin_sdk::NativeServiceContext {
+        plugin_id: context.plugin_id.clone(),
+        request: bmux_plugin_sdk::ServiceRequest {
+            caller_plugin_id: "bcode".to_string(),
+            service: bmux_plugin_sdk::RegisteredService {
+                capability: bmux_plugin_sdk::HostScope::new("bcode.product")
+                    .expect("static capability"),
+                kind: bmux_plugin_sdk::ServiceKind::Command,
+                interface_id: context.request.interface_id.clone(),
+                provider: bmux_plugin_sdk::ProviderId::Plugin(context.plugin_id.clone()),
+            },
+            operation: context.request.operation.clone(),
+            payload: context.request.payload.clone(),
+        },
+        required_capabilities: native.required_capabilities.clone(),
+        provided_capabilities: native.provided_capabilities.clone(),
+        services: native.services.clone(),
+        available_capabilities: native.available_capabilities.clone(),
+        enabled_plugins: native.enabled_plugins.clone(),
+        plugin_search_roots: native.plugin_search_roots.clone(),
+        host: native.host.clone(),
+        connection: native.connection.clone(),
+        settings: native.settings.clone(),
+        plugin_settings_map: native.plugin_settings_map.clone(),
+        caller_client_id: None,
+        cancellation: bmux_plugin_sdk::CancellationToken::default(),
+        host_kernel_bridge: native.host_kernel_bridge.clone(),
+        host_service_port: None,
+    }
 }
 
 fn error(plugin_id: &str, hook: &'static str) -> PluginLoadError {

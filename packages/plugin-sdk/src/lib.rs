@@ -149,6 +149,8 @@ struct ServiceCancellationState {
     wakeup: Condvar,
     // Async observers woken by `cancel` on this handle or any clone.
     wakers: Mutex<Vec<std::task::Waker>>,
+    // Shared runtime tokens handed out by `link_shared`, cancelled with this state.
+    linked: Mutex<Vec<bmux_plugin_sdk::ServiceCancellation>>,
 }
 
 impl Default for ServiceCancellation {
@@ -167,6 +169,7 @@ impl ServiceCancellation {
                 mutex: Mutex::new(()),
                 wakeup: Condvar::new(),
                 wakers: Mutex::new(Vec::new()),
+                linked: Mutex::new(Vec::new()),
             }),
             wait_callback: None,
             wait_user_data: 0,
@@ -196,6 +199,30 @@ impl ServiceCancellation {
         }
     }
 
+    /// A shared runtime token that observes this state: cancelled by [`Self::cancel`] on
+    /// this handle or any clone, and already cancelled when this state is. A handle that
+    /// retains a shared runtime token hands out that token itself.
+    #[must_use]
+    pub fn link_shared(&self) -> bmux_plugin_sdk::ServiceCancellation {
+        if let Some(shared) = &self.shared {
+            return shared.clone();
+        }
+        let linked = bmux_plugin_sdk::ServiceCancellation::new();
+        let mut tokens = self
+            .state
+            .linked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Checked under the registration lock: `cancel` stores the flag before draining.
+        if self.is_cancelled() {
+            linked.cancel();
+        } else {
+            tokens.push(linked.clone());
+        }
+        drop(tokens);
+        linked
+    }
+
     /// Request cancellation and wake threads blocked on this state.
     pub fn cancel(&self) {
         if let Some(shared) = &self.shared {
@@ -220,6 +247,16 @@ impl ServiceCancellation {
         );
         for waker in wakers {
             waker.wake();
+        }
+        let linked = std::mem::take(
+            &mut *self
+                .state
+                .linked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for token in linked {
+            token.cancel();
         }
     }
 
@@ -1588,6 +1625,19 @@ pub trait ProductHostBridge: std::fmt::Debug + Send + Sync {
         &self,
         request: &ServiceBridgeRequest,
     ) -> Result<ServiceBridgeResponse, ServiceBridgeError>;
+
+    /// Read the exact host-admitted credential `selection` names for this invocation.
+    ///
+    /// # Errors
+    /// Fails closed: a host without credential delivery, a denied or exhausted selection,
+    /// cancellation or malformed material are all [`PluginCredentialError::Unavailable`].
+    fn credential(
+        &self,
+        selection: &PluginCredentialSelection,
+    ) -> Result<SensitiveCredential, PluginCredentialError> {
+        let _ = selection;
+        Err(PluginCredentialError::Unavailable)
+    }
 }
 
 /// Cloneable bounded request/reply bridge scoped to one native service invocation.
@@ -2043,6 +2093,13 @@ impl NativeServiceContext {
         selection.validate()?;
         if self.cancellation.is_cancelled() || self.bridge.cancellation.is_cancelled() {
             return Err(PluginCredentialError::Unavailable);
+        }
+        if let Some(owned) = &self.bridge.owned {
+            let credential = owned.credential(selection);
+            if self.cancellation.is_cancelled() || self.bridge.cancellation.is_cancelled() {
+                return Err(PluginCredentialError::Unavailable);
+            }
+            return credential;
         }
         let callback = self
             .bridge

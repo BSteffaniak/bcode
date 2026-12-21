@@ -74,17 +74,32 @@ pub trait BcodePluginService: Send + Sync {
     fn frontend_registry(&self) -> Option<crate::tui::PluginTuiRegistry> {
         None
     }
-    /// Invoke with host-bound configuration, cancellation, events and grants.
-    fn invoke(&self, context: NativeServiceContext) -> ServiceResponse;
-    /// Deliver a host-bound product event.
-    ///
-    /// # Errors
-    /// Returns a plugin failure or an unavailable/reentrant implementation error.
-    fn event(&self, context: NativeEventContext) -> Result<(), PluginError>;
 }
 
 /// Registry identity for the Rust-native product adapter.
 pub const PRODUCT_SERVICE_INTERFACE: &str = "bcode.product-plugin/v1";
+/// Whether `metadata` declares the product adapter contract: such a component serves
+/// product registries and activation contributions besides its service contracts.
+#[must_use]
+pub fn declares_product_adapter(metadata: &PluginMetadata) -> bool {
+    metadata
+        .contracts
+        .iter()
+        .any(|contract| contract.interface_id == PRODUCT_SERVICE_INTERFACE)
+}
+
+/// `metadata` declaring the product adapter contract, which every adapted definition serves.
+fn with_product_adapter_contract(mut metadata: PluginMetadata) -> PluginMetadata {
+    if !declares_product_adapter(&metadata) {
+        metadata.contracts.push(ContractDescriptor {
+            interface_id: PRODUCT_SERVICE_INTERFACE.to_owned(),
+            major: 1,
+            minor: 0,
+        });
+    }
+    metadata
+}
+
 /// Shared event kind whose payload is a serialized Bcode `PluginEvent`.
 ///
 /// Keeping its topic and byte payload in the owning product contract preserves
@@ -210,33 +225,57 @@ impl ProductInvocationHost for SharedInvocationHost {
             .host_services
             .clone()
             .ok_or_else(|| PluginError::failed("Bcode invocation host is not bound"))?;
-        let request = invocation_host::context_request()
-            .map_err(|_| PluginError::failed("Bcode invocation context unavailable"))?;
-        let bytes = services
-            .invoke(bmux_plugin_sdk::HostServiceRequest::new(
-                invocation_host::CAPABILITY,
-                bmux_plugin_sdk::ServiceKind::Command,
-                invocation_host::contract::INTERFACE_ID_STR,
-                invocation_host::contract::OP_INVOCATION_CONTEXT.as_str(),
-                &request,
-            ))
-            .map_err(|_| PluginError::failed("Bcode invocation context unavailable"))?;
-        if bytes.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
-            return Err(PluginError::failed(
-                "Bcode invocation context exceeds bound",
-            ));
-        }
-        let settings = invocation_host::decode_settings(&bytes)
-            .map_err(|_| PluginError::failed("invalid Bcode invocation context"))?;
-        Ok(ProductInvocationContext {
-            config: settings.config,
-            transient_progress_limits: settings.transient_progress_limits,
-            bridge: crate::ServiceBridge::from_owned(
-                Arc::new(SharedProductHostBridge(services)),
-                ServiceCancellation::from_shared(call.cancellation.clone()),
-            ),
-        })
+        resolve_invocation(services, call.cancellation.clone())
     }
+}
+
+/// The host-resolved product context of the service invocation `cx` serves.
+///
+/// For a plugin declared on the shared author API: its settings and credentials and the
+/// bridge to the host's product operations, all through the invocation-bound host port.
+///
+/// # Errors
+/// Returns an error when `cx` did not arrive through the host or the host refuses it.
+pub fn product_invocation(
+    cx: &bmux_plugin_sdk::author::Call,
+) -> Result<ProductInvocationContext, PluginError> {
+    let services = cx
+        .host()
+        .cloned()
+        .ok_or_else(|| PluginError::failed("Bcode invocation host is not bound"))?;
+    resolve_invocation(services, cx.cancellation().cloned().unwrap_or_default())
+}
+
+fn resolve_invocation(
+    services: bmux_plugin_sdk::definition::PluginHostServices,
+    cancellation: bmux_plugin_sdk::ServiceCancellation,
+) -> Result<ProductInvocationContext, PluginError> {
+    let request = invocation_host::context_request()
+        .map_err(|_| PluginError::failed("Bcode invocation context unavailable"))?;
+    let bytes = services
+        .invoke(bmux_plugin_sdk::HostServiceRequest::new(
+            invocation_host::CAPABILITY,
+            bmux_plugin_sdk::ServiceKind::Command,
+            invocation_host::contract::INTERFACE_ID_STR,
+            invocation_host::contract::OP_INVOCATION_CONTEXT.as_str(),
+            &request,
+        ))
+        .map_err(|_| PluginError::failed("Bcode invocation context unavailable"))?;
+    if bytes.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
+        return Err(PluginError::failed(
+            "Bcode invocation context exceeds bound",
+        ));
+    }
+    let settings = invocation_host::decode_settings(&bytes)
+        .map_err(|_| PluginError::failed("invalid Bcode invocation context"))?;
+    Ok(ProductInvocationContext {
+        config: settings.config,
+        transient_progress_limits: settings.transient_progress_limits,
+        bridge: crate::ServiceBridge::from_owned(
+            Arc::new(SharedProductHostBridge(services)),
+            ServiceCancellation::from_shared(cancellation),
+        ),
+    })
 }
 
 impl crate::ProductHostBridge for SharedProductHostBridge {
@@ -267,9 +306,34 @@ impl crate::ProductHostBridge for SharedProductHostBridge {
             })?
             .into_result()
     }
+
+    fn credential(
+        &self,
+        selection: &crate::PluginCredentialSelection,
+    ) -> Result<crate::SensitiveCredential, crate::PluginCredentialError> {
+        let request = invocation_host::credential_request(selection)
+            .map_err(|_| crate::PluginCredentialError::Unavailable)?;
+        let mut response = self
+            .0
+            .invoke(bmux_plugin_sdk::HostServiceRequest::new(
+                invocation_host::CAPABILITY,
+                bmux_plugin_sdk::ServiceKind::Command,
+                invocation_host::credential_contract::INTERFACE_ID_STR,
+                invocation_host::credential_contract::OP_READ.as_str(),
+                &request,
+            ))
+            .map_err(|_| crate::PluginCredentialError::Unavailable)?;
+        let credential = invocation_host::decode_credential(&response);
+        zeroize::Zeroize::zeroize(&mut response);
+        credential
+    }
 }
 
-trait ProductImplementation: BcodePluginService + 'static {
+trait ProductImplementation: Send + Sync + 'static {
+    /// Invoke with host-bound configuration, cancellation, events and grants.
+    fn invoke(&self, context: NativeServiceContext) -> ServiceResponse;
+    /// Deliver a host-bound product event.
+    fn event(&self, context: NativeEventContext) -> Result<(), PluginError>;
     fn activate(&self) -> Result<(), PluginError>;
     fn deactivate(&self) -> Result<(), PluginError>;
     fn contributions(
@@ -316,7 +380,7 @@ impl<P: RustPlugin> Serial<P> {
         Ok(operation(&mut plugin))
     }
 }
-impl<P: RustPlugin> BcodePluginService for Serial<P> {
+impl<P: RustPlugin> ProductImplementation for Serial<P> {
     fn invoke(&self, context: NativeServiceContext) -> ServiceResponse {
         self.with(|plugin| plugin.invoke_service(context))
             .unwrap_or_else(|_| {
@@ -326,8 +390,6 @@ impl<P: RustPlugin> BcodePluginService for Serial<P> {
     fn event(&self, context: NativeEventContext) -> Result<(), PluginError> {
         self.with(|plugin| plugin.handle_event(context))?
     }
-}
-impl<P: RustPlugin> ProductImplementation for Serial<P> {
     fn activate(&self) -> Result<(), PluginError> {
         self.with(RustPlugin::activate)?
     }
@@ -348,15 +410,13 @@ impl<P: RustPlugin> ProductImplementation for Serial<P> {
 }
 
 struct Concurrent<P>(P);
-impl<P: ConcurrentRustPlugin> BcodePluginService for Concurrent<P> {
+impl<P: ConcurrentRustPlugin> ProductImplementation for Concurrent<P> {
     fn invoke(&self, context: NativeServiceContext) -> ServiceResponse {
         self.0.invoke_service_concurrent(context)
     }
     fn event(&self, context: NativeEventContext) -> Result<(), PluginError> {
         self.0.handle_event_concurrent(context)
     }
-}
-impl<P: ConcurrentRustPlugin> ProductImplementation for Concurrent<P> {
     fn activate(&self) -> Result<(), PluginError> {
         self.0.activate_concurrent()
     }
@@ -704,13 +764,12 @@ pub trait ProductComponentExtension: Send + Sync {
     ) -> PluginFuture<'_, PluginResult<Vec<u8>>>;
 }
 
-struct NativeProductService<P> {
-    implementation: Arc<P>,
+struct NativeProductService {
     registrations: ProductRegistrations,
     role: ComponentRole,
     interaction_resources: Arc<resources::InteractionResources>,
 }
-impl<P: ProductImplementation> BcodePluginService for NativeProductService<P> {
+impl BcodePluginService for NativeProductService {
     fn interaction_operation(
         &self,
         call: &PluginCallContext,
@@ -734,18 +793,6 @@ impl<P: ProductImplementation> BcodePluginService for NativeProductService<P> {
             return None;
         }
         self.registrations.composer.map(|factory| factory())
-    }
-    fn invoke(&self, context: NativeServiceContext) -> ServiceResponse {
-        if self.role != ComponentRole::Backend {
-            return ServiceResponse::error(
-                "wrong_component",
-                "backend service unavailable on frontend component",
-            );
-        }
-        self.implementation.invoke(context)
-    }
-    fn event(&self, context: NativeEventContext) -> Result<(), PluginError> {
-        self.implementation.event(context)
     }
     fn cli_registration(&self) -> Option<crate::StaticCliRegistration> {
         (self.role == ComponentRole::Frontend)
@@ -1192,7 +1239,6 @@ impl<P: ProductImplementation> PluginInstance for ProductInstance<P> {
     }
     fn register_typed_services(&self, registry: &mut TypedServiceRegistry) -> PluginResult<()> {
         let provider: Arc<dyn BcodePluginService> = Arc::new(NativeProductService {
-            implementation: self.implementation.clone(),
             registrations: self.registrations.clone(),
             role: self.role,
             interaction_resources: self.interaction_resources.clone(),
@@ -1235,8 +1281,10 @@ pub fn rust_plugin_definition_with_registrations<P: RustPlugin>(
     registrations: ProductRegistrations,
     host: impl Fn(PluginCreateContext) -> Arc<dyn ProductInvocationHost> + Send + Sync + 'static,
 ) -> PluginDefinition {
-    let (metadata, declaration_error) =
-        manifest::shared_metadata(metadata, &registrations.served_contracts());
+    let (metadata, declaration_error) = manifest::shared_metadata(
+        with_product_adapter_contract(metadata),
+        &registrations.served_contracts(),
+    );
     let plugin_id = metadata.plugin_id.clone();
     PluginDefinition::new(metadata, move |scope: PluginCreateContext| {
         if let Some(error) = &declaration_error {
@@ -1288,8 +1336,10 @@ pub fn concurrent_plugin_definition_with_registrations<P: ConcurrentRustPlugin>(
     registrations: ProductRegistrations,
     host: impl Fn(PluginCreateContext) -> Arc<dyn ProductInvocationHost> + Send + Sync + 'static,
 ) -> PluginDefinition {
-    let (metadata, declaration_error) =
-        manifest::shared_metadata(metadata, &registrations.served_contracts());
+    let (metadata, declaration_error) = manifest::shared_metadata(
+        with_product_adapter_contract(metadata),
+        &registrations.served_contracts(),
+    );
     let plugin_id = metadata.plugin_id.clone();
     PluginDefinition::new(metadata, move |scope: PluginCreateContext| {
         if let Some(error) = &declaration_error {
@@ -1447,6 +1497,94 @@ pub fn concurrent_plugin_definition_from_manifest<P: ConcurrentRustPlugin>(
         });
     definition.declarations()?;
     Ok(definition)
+}
+
+/// The definition of a plugin declared on the shared author API (`impl Plugin`), described
+/// by its product manifest.
+///
+/// `services` are the generated descriptors of the BPDL interfaces it serves and `packages`
+/// their contract crates' `SERVICE_PACKAGES`, in the same order; `declare()` must provide
+/// exactly those interfaces. The
+/// component serves its contracts alone: no product adapter, registries or activation
+/// contributions.
+///
+/// # Errors
+/// Returns an error for a malformed manifest or an undeclared provided interface.
+pub fn declared_plugin_definition<P>(
+    manifest: &str,
+    services: &'static [bmux_plugin_sdk::ServiceInterfaceDescriptor],
+    packages: &'static [&'static str],
+) -> PluginResult<PluginDefinition>
+where
+    P: bmux_plugin_sdk::author::Plugin + Default,
+{
+    let mut metadata = metadata_from_manifest(manifest, &ProductRegistrations::default())?;
+    metadata
+        .contracts
+        .retain(|contract| contract.interface_id != PRODUCT_SERVICE_INTERFACE);
+    if services.len() != packages.len() {
+        return Err(PluginCommandError::failed(
+            "every provided interface needs its contract packages",
+        ));
+    }
+    let contracts = services
+        .iter()
+        .zip(packages)
+        .map(|(descriptor, packages)| {
+            ProductServiceContract::new(
+                descriptor.interface_id.clone(),
+                descriptor.contract,
+                packages,
+            )
+        })
+        .collect::<Vec<_>>();
+    let (metadata, declaration_error) = manifest::shared_metadata(metadata, &contracts);
+    if let Some(error) = declaration_error {
+        return Err(PluginCommandError::failed(error));
+    }
+    let declaration = metadata.manifest_toml.clone().unwrap_or_default();
+    // Validate the declarations once, before any host creates an instance.
+    bmux_plugin_sdk::author::DeclaredInstance::new(P::default(), &declaration, services)?;
+    let definition = PluginDefinition::new(metadata, move |scope: PluginCreateContext| {
+        Ok(Arc::new(
+            bmux_plugin_sdk::author::DeclaredInstance::new(P::default(), &declaration, services)?
+                .for_instance(scope.instance),
+        ) as Arc<dyn PluginInstance>)
+    });
+    definition.declarations()?;
+    Ok(definition)
+}
+
+/// Declare a plugin on the shared author API (`impl Plugin`) described by its product manifest.
+///
+/// Emits `plugin_definition()`, and the single dynamic-library entry symbol when the BMUX
+/// packager builds the crate, exactly as BMUX's `plugin!` does.
+///
+/// ```ignore
+/// bcode_plugin_sdk::declared_plugin!(
+///     GraphitePlugin,
+///     manifest = include_str!("../bcode-plugin.toml"),
+///     provides = [(contract::SERVICE_DESCRIPTOR, models::bpdl::SERVICE_PACKAGES)],
+/// );
+/// ```
+#[macro_export]
+macro_rules! declared_plugin {
+    ($plugin:ty, manifest = $manifest:expr, provides = [$(($descriptor:expr, $packages:expr)),* $(,)?] $(,)?) => {
+        /// This crate's plugin definition (inert until the host creates an instance).
+        ///
+        /// # Panics
+        /// Panics when the embedded declaration is invalid, which the crate's tests catch.
+        #[must_use]
+        pub fn plugin_definition() -> $crate::definition::PluginDefinition {
+            static SERVICES: &[$crate::__shared::ServiceInterfaceDescriptor] = &[$($descriptor),*];
+            static PACKAGES: &[&str] = &[$($packages),*];
+            $crate::definition::declared_plugin_definition::<$plugin>(
+                $manifest, SERVICES, PACKAGES,
+            )
+                .expect("embedded Bcode plugin declaration must be valid")
+        }
+        $crate::__shared::packaged_entry!(plugin_definition);
+    };
 }
 
 /// Declare a product implementation: emits `plugin_definition()`, and the
