@@ -10,6 +10,7 @@ use bcode_git::{ApplyTarget, CommitOptions, ConflictSide, DiffTarget, PushOption
 use bmux_keyboard::KeyStroke;
 use bmux_tui::event::Event;
 use bmux_tui::text::{Line, Span};
+use bmux_tui_components::panel_layout::{Direction, PanelCommand};
 use bmux_tui_components::text_input::{TextInputControl, TextInputPolicy};
 use bmux_tui_runtime::Update;
 
@@ -223,6 +224,12 @@ impl App {
             Action::PanelClose => self.close_window(self.last_side),
             Action::PanelMaximize => self.toggle_maximized(self.window),
             Action::PanelReset => self.reset_layout(),
+            Action::PanelMoveLeft => self.panel_command(PanelCommand::Move(Direction::Left)),
+            Action::PanelMoveDown => self.panel_command(PanelCommand::Move(Direction::Down)),
+            Action::PanelMoveUp => self.panel_command(PanelCommand::Move(Direction::Up)),
+            Action::PanelMoveRight => self.panel_command(PanelCommand::Move(Direction::Right)),
+            Action::PanelNextStacked => self.panel_command(PanelCommand::NextTab),
+            Action::PanelPreviousStacked => self.panel_command(PanelCommand::PreviousTab),
             Action::LayoutMenu => self.layout_menu(),
             Action::Help => self.help(),
             Action::Palette => self.palette(),
@@ -1185,7 +1192,7 @@ impl App {
         let Window::Side(focused) = window else {
             return Update::none();
         };
-        let collapsed = self.panels.collapsed.contains(&focused);
+        let collapsed = self.panels.is_minimized(focused);
         let mut items = vec![
             MenuItem::new(
                 'z',

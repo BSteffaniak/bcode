@@ -1792,18 +1792,11 @@ impl App {
 
     /// Bring the panel layout in line with windows, focus, screen mode and command log.
     pub(crate) fn sync_panels(&mut self) {
-        let focused = match (self.window, self.last_side) {
-            (Window::Side(index), _) | (Window::Main, Window::Side(index)) => Some(index),
-            _ => None,
-        };
         let view = PanelView {
-            focused,
             focus: self.panel_key(self.window),
             screen_mode: self.screen_mode,
             command_log: self.command_log,
             sections: self.main.as_ref().map_or(0, |main| main.sections.len()),
-            beside: crate::view::sections_axis(self)
-                == bmux_tui_components::panel_group::PanelGroupAxis::Horizontal,
         };
         self.panels.sync(&view);
     }
@@ -2109,7 +2102,7 @@ impl App {
                 component.event(event, &node, cx)
             })
         };
-        let changed = self.layout_events(mouse.kind);
+        let changed = self.layout_events(Some(mouse.kind));
         (outcome != bmux_tui::event::EventOutcome::Ignored || changed).then(Update::redraw)
     }
 
@@ -2132,20 +2125,22 @@ impl App {
             })
     }
 
-    /// React to what the panel layout did: its window controls run the application's
-    /// collapse, maximize and close, a focused panel focuses its window, and changes are
-    /// saved (a divider drag's when it ends). Returns whether anything happened.
-    fn layout_events(&mut self, kind: MouseEventKind) -> bool {
-        use bmux_tui_components::panel_layout::{PanelEvent, PanelRefusal};
-        let (events, refusal) = {
+    /// React to what the panel layout did: a focused panel focuses its window, maximizing
+    /// toggles full screen mode (the layout's zoom), closing a window or the command log is
+    /// the application's, and changes are saved (a divider or title drag's when it ends).
+    /// `kind` is the pointer event that caused them, if any. Returns whether anything
+    /// happened.
+    pub(crate) fn layout_events(&mut self, kind: Option<MouseEventKind>) -> bool {
+        use bmux_tui_components::panel_layout::{PanelEvent, PanelMode, PanelRefusal};
+        let (events, refusal, mode) = {
             let mut layout = self.panels.layout.borrow_mut();
-            (layout.drain_events(), layout.take_refusal())
+            (layout.drain_events(), layout.take_refusal(), layout.mode())
         };
         let window = |key: &PanelKey| match key {
             PanelKey::Side(index) => Window::Side(*index),
             PanelKey::Main(_) | PanelKey::Log => Window::Main,
         };
-        let mut changed = !events.is_empty();
+        let mut changed = !events.is_empty() || refusal.is_some();
         match refusal {
             Some(PanelRefusal::NotClosable) => {
                 self.toast("The last side window cannot be closed", true);
@@ -2153,8 +2148,14 @@ impl App {
             Some(refusal) => self.toast(refusal.message(), true),
             None => {}
         }
+        // The layout left its zoom mode (a zoomed panel's restore control).
+        if self.screen_mode == ScreenMode::Full && mode != PanelMode::Zoom {
+            self.screen_mode = self.config.layout.screen_mode;
+            changed = true;
+        }
         let mut save = false;
         for event in events {
+            save |= event.changes_layout();
             match event {
                 PanelEvent::Focused(Some(key)) => {
                     if let PanelKey::Main(section) = key {
@@ -2162,38 +2163,33 @@ impl App {
                     }
                     self.focus(window(&key));
                 }
-                PanelEvent::Minimized(PanelKey::Side(index), minimized) => {
-                    self.set_collapsed(index, minimized);
-                }
-                PanelEvent::Maximized(maximized) => {
-                    if let Some(key) = maximized {
+                // Maximizing is full screen mode, which the layout shows zoomed: a double click
+                // on a zoomed title restores.
+                PanelEvent::Maximized(Some(key)) => {
+                    self.panels.layout.borrow_mut().restore_maximized();
+                    let _ = self.panels.layout.borrow_mut().drain_events();
+                    if self.screen_mode == ScreenMode::Full {
+                        self.screen_mode = self.config.layout.screen_mode;
+                    } else {
                         if let PanelKey::Main(section) = key {
                             self.main_section = section;
                         }
                         self.focus(window(&key));
+                        self.screen_mode = ScreenMode::Full;
                     }
-                    self.screen_mode = if maximized.is_some() {
-                        ScreenMode::Full
-                    } else {
-                        self.config.layout.screen_mode
-                    };
                 }
                 PanelEvent::Closed(PanelKey::Side(index)) => self.closed_window(index),
                 PanelEvent::CloseRequested(PanelKey::Log) => self.command_log = false,
-                PanelEvent::Resized => {
-                    self.panels.resized();
-                    save = true;
-                }
-                _ => changed = changed || refusal.is_some(),
+                _ => {}
             }
         }
-        changed |= refusal.is_some();
         if changed {
             self.sync_panels();
         }
-        // A divider drag is saved when it ends.
-        let released = matches!(kind, MouseEventKind::Up(_));
-        if released || ((save || changed) && kind != MouseEventKind::Drag(MouseButton::Left)) {
+        // A drag is saved when it ends.
+        let dragging = kind == Some(MouseEventKind::Drag(MouseButton::Left));
+        let released = matches!(kind, Some(MouseEventKind::Up(_)));
+        if released || ((save || changed) && !dragging) {
             self.save_layout();
         }
         changed
@@ -2249,7 +2245,13 @@ impl App {
                 }
                 self.tabs.insert(window, position);
             }
-            if self.panels.collapsed.remove(&index) {
+            if self.panels.is_minimized(index) {
+                let _ = self
+                    .panels
+                    .layout
+                    .borrow_mut()
+                    .set_minimized(&PanelKey::Side(index), false);
+                let _ = self.panels.layout.borrow_mut().drain_events();
                 self.sync_panels();
                 self.save_layout();
             }
@@ -2268,36 +2270,26 @@ impl App {
         Update::redraw()
     }
 
-    /// Collapse a side window to its title, or expand it again.
+    /// Collapse a side window to its title, or expand it again. A window half screen mode
+    /// collapsed is focused instead, which expands it.
     pub(crate) fn toggle_collapsed(&mut self, window: Window) -> Update<Msg> {
         let Window::Side(index) = window else {
             return Update::none();
         };
-        // In half mode, unfocused windows are collapsed by the mode: show the window instead.
-        if self.screen_mode == ScreenMode::Half && !self.panels.collapsed.contains(&index) {
+        if self.panels.is_collapsed(index) && !self.panels.is_minimized(index) {
             self.focus(window);
-            if self.window == window && self.panels.is_collapsed(index) {
-                return Update::redraw();
-            }
+            self.sync_panels();
+            return Update::redraw();
         }
-        if !self.panels.collapsed.remove(&index) {
-            self.panels.collapsed.insert(index);
-        }
+        let _ = self
+            .panels
+            .layout
+            .borrow_mut()
+            .toggle_minimize(&PanelKey::Side(index));
+        let _ = self.panels.layout.borrow_mut().drain_events();
         self.sync_panels();
         self.save_layout();
         Update::redraw()
-    }
-
-    /// Collapse side window `index` (the user's choice), or expand it: a window collapsed by
-    /// half screen mode is focused instead, which expands it.
-    fn set_collapsed(&mut self, index: usize, collapse: bool) {
-        if collapse {
-            self.panels.collapsed.insert(index);
-        } else if !self.panels.collapsed.remove(&index) {
-            self.focus(Window::Side(index));
-        }
-        self.sync_panels();
-        self.save_layout();
     }
 
     /// Close a side window until it is reopened from the layout menu or focused by number.
@@ -2369,9 +2361,23 @@ impl App {
     fn resized(&mut self, resized: bool) -> Update<Msg> {
         let _ = self.panels.layout.borrow_mut().drain_events();
         if resized {
-            self.panels.resized();
             self.save_layout();
         }
+        Update::redraw()
+    }
+
+    /// Run a panel layout command on the focused panel (moving it, or showing another panel
+    /// of its stack), and remember the result.
+    pub(crate) fn panel_command(
+        &mut self,
+        command: bmux_tui_components::panel_layout::PanelCommand,
+    ) -> Update<Msg> {
+        self.sync_panels();
+        let result = self.panels.layout.borrow_mut().command(command);
+        if let Err(refusal) = result {
+            self.toast(refusal.message(), true);
+        }
+        self.layout_events(None);
         Update::redraw()
     }
 

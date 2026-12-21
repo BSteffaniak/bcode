@@ -182,6 +182,12 @@ actions! {
     PanelClose => Global, "panel-close", "Close the focused window", ["ctrl+w c"];
     PanelMaximize => Global, "panel-maximize", "Maximize / restore the focused panel", ["ctrl+w o"];
     PanelReset => Global, "panel-reset", "Reset the panel layout", ["ctrl+w ="];
+    PanelMoveLeft => Global, "panel-move-left", "Move the focused panel left", ["ctrl+w shift+h"];
+    PanelMoveDown => Global, "panel-move-down", "Move the focused panel down", ["ctrl+w shift+j"];
+    PanelMoveUp => Global, "panel-move-up", "Move the focused panel up", ["ctrl+w shift+k"];
+    PanelMoveRight => Global, "panel-move-right", "Move the focused panel right", ["ctrl+w shift+l"];
+    PanelNextStacked => Global, "panel-next-stacked", "Show the next panel stacked with the focused one", ["ctrl+w ]"];
+    PanelPreviousStacked => Global, "panel-previous-stacked", "Show the previous panel stacked with the focused one", ["ctrl+w ["];
     LayoutMenu => Global, "layout-menu", "Layout menu (reopen closed windows)", ["ctrl+w r"];
     ShellCommand => Global, "shell-command", "Run shell command", [":"];
     CommandLog => Global, "command-log", "Toggle command log", ["@"];

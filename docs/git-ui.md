@@ -145,8 +145,9 @@ By default the left column holds five windows and the right side is the main vie
 the screen mode:
 
 * **normal**: every side window beside the main view.
-* **half**: only the focused side window beside the main view; the others shrink to one-line
-  titles you can click (or disappear with `collapsed_windows = "hidden"`).
+* **half**: only the focused side window expanded; the others in its column shrink to one-line
+  titles you can click (or disappear with `collapsed_windows = "hidden"`). While the main view
+  has focus, the side windows show as in normal mode.
 * **full**: the focused window fills the screen.
 
 Every window is a panel:
@@ -160,11 +161,20 @@ Every window is a panel:
 * **Title buttons**: `▾`/`▸` collapses a side window to its title row or expands it, `□`
   maximizes, `✕` closes. Double-click a title to maximize or restore that panel. The command log
   has its own `✕`.
+* **Move** a panel by dragging its title (off its tabs): drop it on another panel's middle to
+  swap them, near one of its edges to dock beside it, on its title row to stack the two behind
+  tabs, or along the screen's edge to dock beside everything. Drag a tab out of a stack to undock
+  it. `ctrl+w shift+h/j/k/l` move the focused panel and `ctrl+w ]`/`ctrl+w [` show the next or
+  previous panel stacked with it.
+* **Narrow terminals**: below `portrait_below_width` columns the side windows stack above the
+  main view, and the staged and unstaged sections stack when the main view is narrow. These
+  rules follow the panels wherever you moved them and never change your arrangement.
 * **Closed windows** come back through the layout menu (`ctrl+w r`) or by focusing them by
   number. `ctrl+w =` resets the layout.
 * **Reopens where you left it**: everything about the session is saved for the directory
   `bcode git` was started in (`$XDG_STATE_HOME/bcode-git/layouts`, by default
-  `~/.local/state/bcode-git/layouts`): panel sizes, collapsed and closed windows, the screen mode
+  `~/.local/state/bcode-git/layouts`): the panel arrangement and sizes, collapsed and closed
+  windows (by their tabs, so a saved layout keeps matching after editing `windows`), the screen mode
   (including a maximized panel), the command log, the focused window and each window's tab, the
   selected row (followed by identity, so it survives history changes) and scroll position of
   every list, filters,
@@ -422,7 +432,7 @@ windows = [                     # top to bottom; each window lists its tabs; omi
 expand_focused = true           # give the focused side window more height
 expanded_weight = 3             # its height relative to the others
 main_split = "flexible"         # staged/unstaged sections: flexible | stacked | side-by-side
-main_split_min_width = 180      # flexible: side by side from this terminal width
+main_split_min_width = 180      # flexible: side by side from this terminal width (the main view's share of it)
 portrait = "auto"               # stack side windows above the main view: auto | always | never
 portrait_below_width = 84
 status_bar = true               # false hides key hints; progress and messages still show
@@ -758,6 +768,12 @@ currently use `StandaloneHost`, which contributes nothing.
 | `bcode.git.global.panel-maximize` | Maximize / restore the focused panel | `ctrl+w o` |
 | `bcode.git.global.panel-reset` | Reset the panel layout | `ctrl+w =` |
 | `bcode.git.global.layout-menu` | Layout menu (reopen closed windows) | `ctrl+w r` |
+| `bcode.git.global.panel-move-left` | Move the focused panel left | `ctrl+w shift+h` |
+| `bcode.git.global.panel-move-down` | Move the focused panel down | `ctrl+w shift+j` |
+| `bcode.git.global.panel-move-up` | Move the focused panel up | `ctrl+w shift+k` |
+| `bcode.git.global.panel-move-right` | Move the focused panel right | `ctrl+w shift+l` |
+| `bcode.git.global.panel-next-stacked` | Show the next panel stacked with the focused one | `ctrl+w ]` |
+| `bcode.git.global.panel-previous-stacked` | Show the previous panel stacked with the focused one | `ctrl+w [` |
 | `bcode.git.global.shell-command` | Run shell command | `:` |
 | `bcode.git.global.command-log` | Toggle command log | `@` |
 

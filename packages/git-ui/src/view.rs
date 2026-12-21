@@ -18,7 +18,6 @@ use bmux_tui::text::{Line, Span, Text, TextWrap, TrailingAlign, TrailingPlacemen
 use bmux_tui_components::modal_frame::{
     ModalFrame, ModalFrameComponent, ModalPlacement, ModalSizing, ModalTheme,
 };
-use bmux_tui_components::panel_group::PanelGroupAxis;
 use bmux_tui_components::panel_layout::{
     ControlsShown, PanelContent, PanelFeatures, PanelKeymap, PanelLayoutComponent,
 };
@@ -42,7 +41,7 @@ use bmux_tui_components::text_input_box::{
 use crate::actions::head_label;
 use crate::activity::{Load, Subject};
 use crate::app::{App, Row, View, Window};
-use crate::config::{LineCountsAlign, LineCountsShow, MainSplit};
+use crate::config::{LineCountsAlign, LineCountsShow};
 use crate::data::{FileNode, SectionKind, ShownCounts, commit_line, format_time, status_style};
 use crate::flash::{FlashKey, FlashKind};
 use crate::keymap::{Action, Scope, display_key};
@@ -965,21 +964,6 @@ impl Component for Inert<'_> {
     }
 }
 
-/// Axis of the staged/unstaged split.
-pub const fn sections_axis(app: &App) -> PanelGroupAxis {
-    let layout = &app.config.layout;
-    let beside = match layout.main_split {
-        MainSplit::SideBySide => true,
-        MainSplit::Stacked => false,
-        MainSplit::Flexible => app.size.get().0 >= layout.main_split_min_width,
-    };
-    if beside {
-        PanelGroupAxis::Horizontal
-    } else {
-        PanelGroupAxis::Vertical
-    }
-}
-
 /// Position, filter and trailing padding after a side window's name or tabs.
 fn title_suffix(app: &App, view: View) -> Vec<Span> {
     let theme = &app.theme;
@@ -1332,13 +1316,7 @@ pub fn panels<'a>(app: &'a App, frame: &'a Frame) -> Element<'a> {
         }
     }
     let mut component = PanelLayoutComponent::new(crate::panels::ID, &app.panels.layout)
-        .features(
-            PanelFeatures::all()
-                .reorder(false)
-                .dock(false)
-                .stack(false)
-                .controls(ControlsShown::Always),
-        )
+        .features(PanelFeatures::all().controls(ControlsShown::Always))
         .chrome(crate::panels::chrome(&app.theme))
         // The application's keymap runs the panel commands.
         .keymap(PanelKeymap::empty());

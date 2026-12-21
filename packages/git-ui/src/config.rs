@@ -178,7 +178,9 @@ pub struct LayoutConfig {
     pub expanded_weight: u16,
     /// Arrangement of the staged and unstaged sections.
     pub main_split: MainSplit,
-    /// Terminal width from which the flexible split puts sections side by side.
+    /// Terminal width from which the flexible split puts sections side by side. The sections
+    /// compare the main view's width with its starting share of this width, so they follow
+    /// the side column's width and wherever the user moved them.
     pub main_split_min_width: u16,
     /// When to stack side windows above the main view.
     pub portrait: Portrait,
