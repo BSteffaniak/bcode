@@ -1483,6 +1483,71 @@ pub struct ProviderRuntime {
     stopped_async: tokio::sync::watch::Receiver<Option<bool>>,
 }
 
+/// A deadline for futures polled where no Tokio timer runs.
+///
+/// Dropping it stops and joins its thread, so no code of an unloading plugin is left running.
+struct ThreadDeadline {
+    state: Arc<Mutex<DeadlineState>>,
+    disarm: Option<mpsc::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct DeadlineState {
+    elapsed: bool,
+    waker: Option<std::task::Waker>,
+}
+
+impl ThreadDeadline {
+    fn start(timeout: Duration) -> Result<Self, ProviderRuntimeError> {
+        let state = Arc::new(Mutex::new(DeadlineState::default()));
+        let (disarm, disarmed) = mpsc::channel();
+        let expiring = Arc::clone(&state);
+        let thread = thread::Builder::new()
+            .name("bcode-provider-deadline".to_string())
+            .spawn(move || {
+                if disarmed.recv_timeout(timeout) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
+                }
+                let waker = {
+                    let mut state = expiring
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.elapsed = true;
+                    state.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            })
+            .map_err(ProviderRuntimeError::ThreadSpawn)?;
+        Ok(Self {
+            state,
+            disarm: Some(disarm),
+            thread: Some(thread),
+        })
+    }
+
+    /// Whether the deadline passed; otherwise it wakes `context` when it does.
+    fn poll_elapsed(&self, context: &std::task::Context<'_>) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.waker = Some(context.waker().clone());
+        state.elapsed
+    }
+}
+
+impl Drop for ThreadDeadline {
+    fn drop(&mut self) {
+        drop(self.disarm.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 struct RuntimeExit {
     stopped: Arc<(Mutex<Option<bool>>, Condvar)>,
     stopped_async: tokio::sync::watch::Sender<Option<bool>>,
@@ -1603,7 +1668,9 @@ impl ProviderRuntime {
     /// Must run on a different runtime. Timeout or cancellation retains ownership;
     /// neither permits unloading plugin code. No blocking waiter is spawned.
     /// Admission closes on call, even when the returned future is never polled.
-    /// The timeout starts when the future is polled and uses the host Tokio clock.
+    /// The timeout starts when the future is polled. It uses the polling runtime's Tokio clock;
+    /// a plugin loaded as a library has its own Tokio, which its host's executor never enters,
+    /// so there a thread of this crate keeps the time.
     ///
     /// # Errors
     ///
@@ -1625,9 +1692,20 @@ impl ProviderRuntime {
                 Some(false) => return Err(ProviderRuntimeError::ShutdownFailed),
                 None => {}
             }
-            tokio::time::timeout(timeout, wait)
-                .await
-                .map_err(|_| ProviderRuntimeError::ShutdownTimeout)?
+            if tokio::runtime::Handle::try_current().is_ok() {
+                return tokio::time::timeout(timeout, wait)
+                    .await
+                    .unwrap_or(Err(ProviderRuntimeError::ShutdownTimeout));
+            }
+            let mut wait = Box::pin(wait);
+            let deadline = ThreadDeadline::start(timeout)?;
+            std::future::poll_fn(|context| match wait.as_mut().poll(context) {
+                std::task::Poll::Pending if deadline.poll_elapsed(context) => {
+                    std::task::Poll::Ready(Err(ProviderRuntimeError::ShutdownTimeout))
+                }
+                polled => polled,
+            })
+            .await
         };
         let mut timed = Box::pin(timed);
         std::future::poll_fn(move |context| {

@@ -597,3 +597,27 @@ fn shutdown_timeout_retains_ownership_until_blocking_work_releases() {
     assert!(matches!(result, Err(ProviderRuntimeError::ShutdownTimeout)));
     runtime.shutdown(Duration::from_secs(5)).unwrap();
 }
+
+/// A plugin library's Tokio is not its host's, so its shutdown is polled with no runtime entered.
+#[test]
+fn async_shutdown_needs_no_entered_runtime() {
+    let runtime = ProviderRuntime::new().expect("provider runtime");
+    futures::executor::block_on(runtime.shutdown_async(Duration::from_secs(5)))
+        .expect("released without a host timer");
+
+    let runtime = ProviderRuntime::new().expect("provider runtime");
+    let (release, held) = mpsc::channel::<()>();
+    let (started, running) = mpsc::channel();
+    let _task = runtime.spawn(async move {
+        started.send(()).expect("task started");
+        let _ = held.recv();
+    });
+    running.recv().expect("work holds the runtime");
+    assert!(matches!(
+        futures::executor::block_on(runtime.shutdown_async(Duration::from_millis(10))),
+        Err(ProviderRuntimeError::ShutdownTimeout)
+    ));
+    drop(release);
+    futures::executor::block_on(runtime.shutdown_async(Duration::from_secs(5)))
+        .expect("released once its work ended");
+}

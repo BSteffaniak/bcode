@@ -3106,6 +3106,7 @@ dependencies = [
  "bcode_xray",
  "bcode_xray_models",
  "bmux_plugin_sdk",
+ "futures 0.3.34",
  "httpdate",
  "image",
  "serde",
