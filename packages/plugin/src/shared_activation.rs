@@ -249,10 +249,20 @@ impl SharedActivationContext {
         }
         Ok(())
     }
+    /// Drive `work` to settlement on the selected driver, under the caller's diagnostic
+    /// capture origin.
+    ///
+    /// The driver may poll on another thread, which inherits neither the caller's
+    /// thread-local nor its task-local capture context.
     pub(crate) fn drive<T: Send>(&self, work: impl Future<Output = T> + Send) -> T {
+        let crate::diagnostics::DiagnosticOrigin(capture) =
+            crate::diagnostics::DiagnosticOrigin::current();
         let mut result = None;
         self.driver.run(Box::pin(async {
-            result = Some(work.await);
+            result = Some(match capture {
+                Some(capture) => capture.scope(work).await,
+                None => work.await,
+            });
         }));
         result.expect("lifecycle driver must settle work before returning")
     }

@@ -135,6 +135,32 @@ mod tests {
         .expect("shared instance")
     }
 
+    /// Plugin work polled on the driver's own thread still observes the capture origin of
+    /// the invocation that started it, and none when the caller has none.
+    #[test]
+    fn driven_work_keeps_the_callers_capture_origin() {
+        let config = config(bmux_plugin_runtime::PluginRuntimeScopeId::new());
+        let host = config.shared_activation.as_ref().expect("activation");
+        let observed = || {
+            host.drive(async {
+                let before = bcode_xray::CaptureContext::current();
+                tokio::task::yield_now().await;
+                let after = bcode_xray::CaptureContext::current();
+                [before, after]
+                    .map(|capture| capture.map(|capture| capture.correlation().session_id.clone()))
+            })
+        };
+        let capture = bcode_xray::XrayHub::default().context(bcode_xray::XrayCorrelation {
+            session_id: "origin".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            capture.scope_sync(observed),
+            [Some("origin".into()), Some("origin".into())]
+        );
+        assert_eq!(observed(), [None, None]);
+    }
+
     #[test]
     fn selected_host_recovery_retains_sessions_after_all_author_observers_drop() {
         let plugin = hello();
