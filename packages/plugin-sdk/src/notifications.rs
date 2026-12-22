@@ -3,10 +3,10 @@
 //! A plugin that pushes changes of one of its service interfaces keeps a [`NotificationFeed`],
 //! calls [`NotificationFeed::notify`] whenever its data changes (typically from its own watcher
 //! thread), declares `plugin-notification/v1` ([`contract`]) beside the watched interface
-//! (manifest and [`service_contract`]), and answers the host's `watch` of that interface with
-//! [`NotificationFeed::serve`] (see [`watched_interface`]). The plugin must be a
-//! [`ConcurrentRustPlugin`](crate::ConcurrentRustPlugin): the watch stays open for as long as
-//! the host consumes it, and it occupies one of the plugin's declared concurrency slots.
+//! in its manifest and answers the host's `watch` of that interface, the generated
+//! `PluginNotificationProvider` provider, with [`NotificationFeed::serve`]. The watch stays
+//! open for as long as the host consumes it, and it occupies one of the plugin's declared
+//! concurrency slots.
 //!
 //! The contract is defined in [`bcode_plugin_models::notification`].
 
@@ -18,34 +18,9 @@ pub use bcode_plugin_models::notification::{
     MAX_NOTIFICATION_SCOPES, PluginNotification, WatchSubject, contract, normalize_scopes,
 };
 
-use crate::{NativeServiceContext, ServiceRequest, ServiceResponse};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 
-/// Whether `request` is a `plugin-notification/v1` call.
-#[must_use]
-pub fn is_notification_request(request: &ServiceRequest) -> bool {
-    request.interface_id == contract::INTERFACE_ID_STR
-}
-
-/// The interface a `plugin-notification/v1` `watch` observes.
-///
-/// # Errors
-///
-/// Returns the error response to answer with when `request` is not a well-formed watch.
-pub fn watched_interface(request: &ServiceRequest) -> Result<String, ServiceResponse> {
-    crate::decode_endpoint_request::<contract::client::WatchEndpoint>(request)
-        .map(|call| call.request.interface_id)
-}
-
-/// The registration that declares the `plugin-notification/v1` contract a notifying plugin
-/// serves.
-#[must_use]
-pub const fn service_contract() -> crate::definition::ProductServiceContract {
-    crate::definition::ProductServiceContract::new(
-        contract::INTERFACE_ID,
-        contract::SERVICE_CONTRACT,
-        bcode_plugin_models::notification::bpdl::SERVICE_PACKAGES,
-    )
-}
+use crate::ServiceCancellation;
 
 /// Changes remembered for computing a watch's coalesced scopes.
 const FEED_LOG: usize = 64;
@@ -158,35 +133,28 @@ impl NotificationFeed {
     }
 
     /// Serve one host watch invocation, whose subject the caller already resolved to this
-    /// feed (see [`watched_interface`]): emit an initial notification, then one coalesced
+    /// feed: emit an initial notification, then one coalesced
     /// notification per change until the host cancels the invocation or stops consuming it.
     ///
     /// Emitting waits for the host's event credit, so a slow host never makes the feed queue:
     /// changes made meanwhile are folded into the next notification. Blocks the calling
     /// invocation thread for the life of the watch.
-    #[must_use]
-    pub fn serve(&self, context: &NativeServiceContext) -> ServiceResponse {
-        if !context.events.is_available() {
-            return ServiceResponse::error(
-                "notifications_unavailable",
-                "the host did not open an event stream for this watch",
-            );
-        }
-        let cancellation = context.cancellation.clone();
-        let cancelled = move || cancellation.is_cancelled();
+    pub fn serve(
+        &self,
+        events: &TypedServiceEventSink<PluginNotification>,
+        cancellation: &ServiceCancellation,
+    ) {
         let mut emitted = self.revision();
-        if emit(
-            context,
-            &bcode_plugin_models::notification::everything(emitted),
-        )
-        .is_err()
-        {
-            return ended();
+        if !emit(
+            events,
+            bcode_plugin_models::notification::everything(emitted),
+        ) {
+            return;
         }
-        while let Some(revision) = self.wait_change(emitted, &cancelled) {
+        while let Some(revision) = self.wait_change(emitted, &|| cancellation.is_cancelled()) {
             // Fold a burst of changes into one notification.
-            if context.cancellation.wait_cancelled(SETTLE) {
-                break;
+            if cancellation.wait_cancelled(SETTLE) {
+                return;
             }
             let state = self.state();
             let notification = PluginNotification {
@@ -194,22 +162,21 @@ impl NotificationFeed {
                 revision: state.revision.max(revision),
             };
             drop(state);
-            if emit(context, &notification).is_err() {
-                break;
-            }
             emitted = notification.revision;
+            if !emit(events, notification) {
+                return;
+            }
         }
-        ended()
     }
 }
 
-fn emit(context: &NativeServiceContext, notification: &PluginNotification) -> Result<(), String> {
-    let payload = bcode_plugin_models::notification::encode(notification)?;
-    context.events.try_emit(&payload)
-}
-
-fn ended() -> ServiceResponse {
-    crate::endpoint_response::<contract::client::WatchEndpoint>(&())
+/// Emit once the host holds credit; `false` once the stream ended.
+fn emit(
+    events: &TypedServiceEventSink<PluginNotification>,
+    notification: PluginNotification,
+) -> bool {
+    crate::park_until_ready(|cx| events.poll_ready(cx)).is_ok()
+        && events.try_emit(notification).is_ok()
 }
 
 #[cfg(test)]

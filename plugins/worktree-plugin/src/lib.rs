@@ -19,11 +19,13 @@ use bcode_command::{
 };
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::{activation, notifications, tui_visual};
 use bcode_tool::{
     ToolArtifact, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse,
     ToolInvocationResult, ToolList,
 };
 use bcode_worktree_models::{WorktreeCreateRequest, WorktreeListRequest, WorktreeRemoveRequest};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
@@ -47,59 +49,95 @@ pub struct WorktreePlugin {
     atlas: atlas_watch::AtlasWatch,
 }
 
-impl RustPlugin for WorktreePlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        crate::product_registrations()
+impl Plugin for WorktreePlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_tool::contract::v2::Tool>()
+            .provide::<dyn bcode_command::contract::v1::Commands>()
+            .provide::<dyn bcode_atlas_models::plugin::contract::v1::Atlas>()
+            .provide::<dyn notifications::contract::v1::PluginNotificationProvider>()
+            .provide::<dyn tui_visual::contract::v1::TuiVisualAdapter>()
+            .extend::<activation::point::Point>();
     }
 
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        self.register_commands_concurrent(registrar)
-    }
-
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        self.deactivate_concurrent()
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke_service_concurrent(context)
+    fn deactivate(
+        &self,
+        _cx: &mut author::Deactivation,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        self.atlas.stop();
+        std::future::ready(Ok(()))
     }
 }
 
-impl ConcurrentRustPlugin for WorktreePlugin {
-    fn register_commands_concurrent(&self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        for command in worktree_command_contributions() {
-            registrar
-                .register(&command)
-                .map_err(|error| PluginError::failed(error.to_string()))?;
-        }
-        Ok(())
+/// The worktree commands, contributed when the plugin activates.
+impl activation::point::Behavior for WorktreePlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(
+            &worktree_command_contributions(),
+            &[],
+        ))
+    }
+}
+
+/// The worktree tools.
+impl bcode_tool::contract::v2::Tool for WorktreePlugin {
+    fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
+        std::future::ready(Ok(list_tools()))
     }
 
-    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
-        self.atlas.stop();
-        Ok(())
+    fn prepare_tool(
+        &self,
+        _cx: &Call,
+        request: bcode_tool::ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
+        std::future::ready(
+            prepare_tool(
+                &request,
+                [list_definition(), create_definition(), remove_definition()],
+                worktree_policy_operation,
+            )
+            .map_err(author::Error::from),
+        )
     }
 
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        match context.request.interface_id.as_str() {
-            _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(&context),
-            _ if command_service::is_command_request(&context.request) => {
-                invoke_command_service(&context.request)
-            }
-            _ if bcode_plugin_sdk::notifications::is_notification_request(&context.request) => {
-                atlas::invoke_notification_service(&self.atlas, &context)
-            }
-            _ if atlas::is_atlas_request(&context.request) => {
-                atlas::invoke_atlas_service(&self.atlas, &context)
-            }
-            _ if atlas::is_visual_request(&context.request) => {
-                atlas::invoke_visual_service(&context.request)
-            }
-            _ => ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported worktree plugin service interface",
-            ),
-        }
+    fn invoke_tool(
+        &self,
+        cx: &Call,
+        request: ToolInvocationRequest,
+        events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
+        std::future::ready(
+            tool_service::invocation_context(
+                cx,
+                WORKTREE_PLUGIN_ID,
+                ServiceEventEmitter::from_tool_events(events),
+            )
+            .map(|context| invoke_tool(&context, &request)),
+        )
+    }
+}
+
+/// The worktree commands. They are contributed at activation, so nothing lists them.
+impl bcode_command::contract::v1::Commands for WorktreePlugin {
+    fn list(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<bcode_command::CommandList>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "unsupported worktree command operation",
+        )))
+    }
+
+    fn invoke(
+        &self,
+        _cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
+        std::future::ready(invoke_command(&request))
     }
 }
 
@@ -279,53 +317,29 @@ fn worktree_policy_operation(
     )
 }
 
-fn invoke_tool_service(context: &NativeServiceContext) -> ServiceResponse {
-    tool_service::serve(
-        &context.request,
-        || Ok(list_tools()),
-        |preparation| {
-            prepare_tool(
-                &preparation,
-                [list_definition(), create_definition(), remove_definition()],
-                worktree_policy_operation,
-            )
-        },
-        |invocation| Ok(invoke_tool(context, &invocation)),
-    )
-}
-
-fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
-        return ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported worktree command operation",
-        );
-    }
-    let Ok(request) = command_service::decode_invoke(request) else {
-        return ServiceResponse::error(
-            "invalid_request",
-            "invalid worktree command invocation request",
-        );
-    };
+fn invoke_command(request: &InvokeCommandRequest) -> author::Result<InvokeCommandResponse> {
     match request.command_id.as_str() {
-        "command.work-tree.list" => list_worktrees_command(&request),
+        "command.work-tree.list" => list_worktrees_command(request),
         "command.work-tree.createSession"
         | "command.work-tree.attach"
-        | "command.work-tree.remove" => command_route_response(&request),
-        _ => ServiceResponse::error("unknown_command", "unknown worktree command"),
+        | "command.work-tree.remove" => Ok(command_route_response(request)),
+        _ => Err(author::Error::service(
+            "unknown_command",
+            "unknown worktree command",
+        )),
     }
 }
 
-fn list_worktrees_command(request: &InvokeCommandRequest) -> ServiceResponse {
+fn list_worktrees_command(request: &InvokeCommandRequest) -> author::Result<InvokeCommandResponse> {
     let Some(cwd) = request
         .context
         .as_ref()
         .map(bcode_command::CommandInvocationContext::working_directory)
     else {
-        return ServiceResponse::error(
+        return Err(author::Error::service(
             "worktree_cwd_required",
             "worktree commands require canonical working-directory context",
-        );
+        ));
     };
     match bcode_worktree::list_worktrees(&cwd) {
         Ok(response) => {
@@ -338,7 +352,7 @@ fn list_worktrees_command(request: &InvokeCommandRequest) -> ServiceResponse {
                 let branch = worktree.branch.unwrap_or_else(|| "<detached>".to_owned());
                 format!("* {marker} {branch} — {}", display(&worktree.path, &cwd))
             }));
-            command_service::respond(&InvokeCommandResponse {
+            Ok(InvokeCommandResponse {
                 success: true,
                 message: Some("shown worktrees".to_string()),
                 updated_model: None,
@@ -350,12 +364,15 @@ fn list_worktrees_command(request: &InvokeCommandRequest) -> ServiceResponse {
                 }],
             })
         }
-        Err(error) => ServiceResponse::error("worktree_list_failed", error.to_string()),
+        Err(error) => Err(author::Error::service(
+            "worktree_list_failed",
+            error.to_string(),
+        )),
     }
 }
 
-fn command_route_response(request: &InvokeCommandRequest) -> ServiceResponse {
-    command_service::respond(&InvokeCommandResponse {
+fn command_route_response(request: &InvokeCommandRequest) -> InvokeCommandResponse {
+    InvokeCommandResponse {
         success: true,
         message: None,
         updated_model: None,
@@ -366,7 +383,7 @@ fn command_route_response(request: &InvokeCommandRequest) -> ServiceResponse {
             instance_id: request.command_id.clone(),
             options: serde_json::to_value(&request.args).unwrap_or(serde_json::Value::Null),
         }],
-    })
+    }
 }
 
 fn list_tools() -> ToolList {
@@ -616,18 +633,8 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
-// Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(concurrent WorktreePlugin, include_str!("../bcode-plugin.toml"));
-
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::tui_visual::service_contract())
-        .with_service_contract(bcode_plugin_sdk::notifications::service_contract())
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            bcode_atlas_models::plugin::contract::INTERFACE_ID,
-            bcode_atlas_models::plugin::contract::SERVICE_CONTRACT,
-            bcode_atlas_models::plugin::bpdl::SERVICE_PACKAGES,
-        ));
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(worktree_tui_registry),
@@ -637,22 +644,33 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
     registrations
 }
 
-/// Bind this implementation to the host's invocation-scoped capability resolver.
-/// The resolver must retain live cancellation, caller provenance and authorized bridges.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_host::<WorktreePlugin>(
-        plugin_definition().metadata,
-        host,
-    )
-}
+bcode_plugin_sdk::declared_plugin!(
+    WorktreePlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            bcode_tool::contract::SERVICE_DESCRIPTOR,
+            bcode_tool::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_command::contract::SERVICE_DESCRIPTOR,
+            bcode_command::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_atlas_models::plugin::contract::SERVICE_DESCRIPTOR,
+            bcode_atlas_models::plugin::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            notifications::contract::SERVICE_DESCRIPTOR,
+            bcode_plugin_models::notification::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            tui_visual::contract::SERVICE_DESCRIPTOR,
+            tui_visual::bpdl::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
+);
 
 #[cfg(test)]
 mod tests {
@@ -900,29 +918,16 @@ mod tests {
     }
 
     #[test]
-    fn worktree_plugin_registers_palette_commands_from_plugin_code() {
-        extern "C" fn register_command(
-            payload: *const u8,
-            payload_len: usize,
-            user_data: *mut std::ffi::c_void,
-        ) {
-            assert!(!payload.is_null());
-            assert!(!user_data.is_null());
-            let bytes = unsafe { std::slice::from_raw_parts(payload, payload_len) };
-            let contribution = serde_json::from_slice::<CommandContribution>(bytes)
-                .expect("command contribution should decode");
-            let registry = unsafe { &mut *(user_data.cast::<bcode_command::CommandRegistry>()) };
-            registry.register(contribution);
-        }
-
-        let mut plugin = WorktreePlugin::default();
+    fn worktree_plugin_contributes_palette_commands_at_activation() {
+        let contributed = futures::executor::block_on(activation::point::Behavior::contributions(
+            &WorktreePlugin::default(),
+            &Call::detached(),
+        ))
+        .expect("contributions");
         let mut registry = bcode_command::CommandRegistry::new();
-        plugin
-            .register_commands(CommandRegistrar::new(
-                Some(register_command),
-                std::ptr::from_mut(&mut registry).cast::<std::ffi::c_void>(),
-            ))
-            .expect("worktree plugin should register commands");
+        for command in contributed.commands {
+            registry.register(serde_json::from_value(command).expect("command contribution"));
+        }
 
         let commands = registry.commands_for_surface(&CommandSurface::Palette);
 

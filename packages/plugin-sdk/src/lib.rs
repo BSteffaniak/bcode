@@ -544,6 +544,21 @@ impl std::task::Wake for ParkedThread {
     }
 }
 
+/// Park the calling thread until `poll` is ready.
+pub(crate) fn park_until_ready<T>(
+    mut poll: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<T>,
+) -> T {
+    let waker = std::task::Waker::from(Arc::new(ParkedThread(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        match poll(&mut cx) {
+            std::task::Poll::Ready(value) => return value,
+            // A spurious unpark only polls again.
+            std::task::Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
 impl ServiceEventEmitter {
     /// Create an emitter from raw ABI callback parts.
     #[must_use]
@@ -622,15 +637,7 @@ impl ServiceEventEmitter {
 
     /// Park the calling thread until the consumer holds credit for the next event.
     fn wait_ready(&self) -> Result<(), String> {
-        let waker = std::task::Waker::from(Arc::new(ParkedThread(std::thread::current())));
-        let mut cx = std::task::Context::from_waker(&waker);
-        loop {
-            match self.poll_ready(&mut cx) {
-                std::task::Poll::Ready(result) => return result,
-                // A spurious unpark only polls again.
-                std::task::Poll::Pending => std::thread::park(),
-            }
-        }
+        park_until_ready(|cx| self.poll_ready(cx))
     }
 
     /// Emit an incremental service event payload.

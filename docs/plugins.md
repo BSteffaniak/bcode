@@ -267,8 +267,8 @@ polled. The contract is `plugin-notification/v1`, declared in
 `packages/plugin/models/bpdl/plugin-notification.bpdl` and generated into
 `bcode_plugin_models::notification`; the plugin side is
 `bcode_plugin_sdk::notifications::NotificationFeed`. A notifying plugin declares
-`plugin-notification/v1` beside the watched interface, in its manifest and with
-`bcode_plugin_sdk::notifications::service_contract()` in its registrations.
+`plugin-notification/v1` beside the watched interface in its manifest and provides
+the generated `PluginNotificationProvider`.
 
 * **Plugin to daemon.** The daemon opens one long-lived `watch` invocation
   (naming the watched interface) on each provider of an interface a client
@@ -277,10 +277,10 @@ polled. The contract is `plugin-notification/v1`, declared in
   the provider's opaque data revision; `scopes` names what changed in the
   interface's own vocabulary (at most 64), and `None` means anything. A plugin
   keeps a `NotificationFeed`, calls `notify(scopes)` from wherever it learns of a
-  change, and answers the watch of that interface (`watched_interface`) with
-  `feed.serve(&context)`, which coalesces
+  change, and answers the watch of that interface (`request.interface_id`) with
+  `feed.serve(&events, &cancellation)`, which coalesces
   bursts and waits on the invocation's event credit, so a slow consumer never
-  makes it queue. Serving plugins must be concurrent (`ConcurrentRustPlugin`):
+  makes it queue. Serving plugins must declare concurrency in their manifest:
   the watch holds one of the plugin's declared concurrency slots for its
   lifetime. Streams use their own runtime lane (at most 32 across plugins), so
   they never take capacity from tool, model or query work, and deactivating the

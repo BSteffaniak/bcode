@@ -6,7 +6,7 @@
 //! * Session panels running inside a Bcode-managed worktree carry a badge naming it.
 //!
 //! Changes are pushed: the host's notification watch is served from the plugin's
-//! [`AtlasWatch`] feed, which a bounded filesystem watcher on the listed repositories' Git
+//! [`AtlasWatch`](crate::atlas_watch::AtlasWatch) feed, which a bounded filesystem watcher on the listed repositories' Git
 //! metadata bumps (see [`crate::atlas_watch`]).
 //!
 //! Everything here is display data: listing is read-only and bounded, and disabling the
@@ -23,14 +23,16 @@ use bcode_atlas_models::plugin::{
 };
 use bcode_atlas_models::{GroupingStrategy, ViewSettings};
 use bcode_plugin_models::tui_visual::{
-    RenderTuiVisualResponse, SerializedTuiRow, SerializedTuiSpan, SerializedTuiStyleRole,
-    SerializedTuiToolPresentation, TUI_VISUAL_ADAPTER_CONTRACT_VERSION, contract as visual,
+    RenderTuiVisualPresentedResponse, RenderTuiVisualRequest, RenderTuiVisualResponse,
+    SerializedTuiRow, SerializedTuiSpan, SerializedTuiStyleRole, SerializedTuiToolPresentation,
+    TUI_VISUAL_ADAPTER_CONTRACT_VERSION, contract as visual,
 };
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::{ServiceCancellation, notifications};
 use bcode_worktree_models::WorktreeInfo;
+use bmux_plugin_sdk::author::{self, Call};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 
-use crate::atlas_watch::AtlasWatch;
-use crate::{WORKTREE_NODE_ADAPTER, WORKTREE_NODE_SCHEMA};
+use crate::{WORKTREE_NODE_ADAPTER, WORKTREE_NODE_SCHEMA, WorktreePlugin};
 
 /// Repositories listed per request; further scope directories are ignored.
 const MAX_REPOSITORIES: usize = 16;
@@ -41,103 +43,116 @@ const WORKTREE_KIND: &str = "worktree";
 /// Directory components that mark a Bcode-managed worktree: `<repo>/.bcode/worktrees/<name>`.
 const MANAGED_MARKER: [&str; 2] = [".bcode", "worktrees"];
 
-/// Whether `request` targets the Atlas interface.
-pub fn is_atlas_request(request: &ServiceRequest) -> bool {
-    request.interface_id == contract::INTERFACE_ID_STR
-}
-
-/// Serve a `plugin-notification/v1` watch of the Atlas interface. It blocks for as long as
-/// the host keeps it open.
-pub fn invoke_notification_service(
-    watch: &AtlasWatch,
-    context: &NativeServiceContext,
-) -> ServiceResponse {
-    match bcode_plugin_sdk::notifications::watched_interface(&context.request) {
-        Ok(interface) if interface == contract::INTERFACE_ID_STR => watch.feed().serve(context),
-        Ok(_) => ServiceResponse::error(
-            "unsupported_interface",
-            "the worktree plugin pushes notifications only for Atlas",
-        ),
-        Err(response) => response,
+/// Contributions to the Atlas plane.
+impl contract::v1::Atlas for WorktreePlugin {
+    fn describe(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<contract::AtlasContributions>> + Send {
+        std::future::ready(Ok(contributions().into()))
     }
-}
 
-/// Serve one Atlas operation.
-pub fn invoke_atlas_service(watch: &AtlasWatch, context: &NativeServiceContext) -> ServiceResponse {
-    let request = &context.request;
-    let operation = request.operation.as_str();
-    match operation {
-        _ if operation == contract::OP_DESCRIBE.as_str() => {
-            answer::<contract::client::DescribeEndpoint>(request, |()| contributions().into())
-        }
-        _ if operation == contract::OP_LIST_NODES.as_str() => {
-            answer::<contract::client::ListNodesEndpoint>(request, |call| {
-                list_nodes(&call.request.into(), |directory| {
-                    let listed = list_repository(directory);
-                    if let Some((root, _)) = &listed {
-                        // Watch before the listing is answered, so no change can fall between.
-                        watch.register(root);
-                    }
-                    listed
-                })
-                .into()
-            })
-        }
-        _ if operation == contract::OP_DECORATE.as_str() => {
-            answer::<contract::client::DecorateEndpoint>(request, |call| {
-                decorate(&call.request.into()).into()
-            })
-        }
-        _ => ServiceResponse::error(
+    fn list_nodes(
+        &self,
+        _cx: &Call,
+        request: contract::ListNodesRequest,
+    ) -> impl Future<Output = author::Result<contract::NodePage>> + Send {
+        std::future::ready(Ok(list_nodes(&request.into(), |directory| {
+            let listed = list_repository(directory);
+            if let Some((root, _)) = &listed {
+                // Watch before the listing is answered, so no change can fall between.
+                self.atlas.register(root);
+            }
+            listed
+        })
+        .into()))
+    }
+
+    fn group(
+        &self,
+        _cx: &Call,
+        _request: contract::GroupRequest,
+    ) -> impl Future<Output = author::Result<contract::GroupResponse>> + Send {
+        std::future::ready(Err(author::Error::service(
             "unsupported_operation",
             "unsupported worktree atlas operation",
-        ),
+        )))
+    }
+
+    fn decorate(
+        &self,
+        _cx: &Call,
+        request: contract::DecorateRequest,
+    ) -> impl Future<Output = author::Result<contract::DecorateResponse>> + Send {
+        std::future::ready(Ok(decorate(&request.into()).into()))
     }
 }
 
-/// Answer one `atlas/v1` call with its checked response frame.
-fn answer<E>(
-    request: &ServiceRequest,
-    respond: impl FnOnce(E::Request) -> E::Response,
-) -> ServiceResponse
-where
-    E: bcode_atlas_models::plugin::TypedServiceEndpoint,
-    E::Request: serde::de::DeserializeOwned,
-    E::Response: serde::Serialize,
-{
-    match bcode_plugin_sdk::decode_endpoint_request::<E>(request) {
-        Ok(call) => bcode_plugin_sdk::endpoint_response::<E>(&respond(call)),
-        Err(error) => error,
+/// Pushes changes of the Atlas contributions, for as long as the host keeps the watch open.
+impl notifications::contract::v1::PluginNotificationProvider for WorktreePlugin {
+    fn watch(
+        &self,
+        _cx: &Call,
+        request: notifications::WatchSubject,
+        events: TypedServiceEventSink<notifications::PluginNotification>,
+        cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        std::future::ready(if request.interface_id == contract::INTERFACE_ID_STR {
+            self.atlas
+                .feed()
+                .serve(&events, &ServiceCancellation::from_shared(cancellation));
+            Ok(())
+        } else {
+            Err(author::Error::service(
+                "unsupported_interface",
+                "the worktree plugin pushes notifications only for Atlas",
+            ))
+        })
     }
 }
 
-/// Whether `request` targets the plugin's serialized visual adapter
-/// (`tui-visual-adapter/v1`), which renders worktree node cards for Atlas.
-pub fn is_visual_request(request: &ServiceRequest) -> bool {
-    request.interface_id == visual::INTERFACE_ID_STR
+/// Worktree node cards for Atlas.
+impl visual::v1::TuiVisualAdapter for WorktreePlugin {
+    fn render(
+        &self,
+        _cx: &Call,
+        request: visual::VisualRenderRequest,
+    ) -> impl Future<Output = author::Result<visual::VisualRenderResponse>> + Send {
+        std::future::ready(render_node(&request.into()))
+    }
+
+    fn artifact_chunk(
+        &self,
+        _cx: &Call,
+        _request: visual::ArtifactChunkDelivery,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "worktree node cards read no artifacts",
+        )))
+    }
 }
 
-/// Render one worktree node card (`render` of `tui-visual-adapter/v1`).
-pub fn invoke_visual_service(request: &ServiceRequest) -> ServiceResponse {
-    let render = match bcode_plugin_sdk::tui_visual::decode_render(request) {
-        Ok(render) => render,
-        Err(response) => return response,
-    };
-    if render.adapter_id != WORKTREE_NODE_ADAPTER
-        || render.schema != WORKTREE_NODE_SCHEMA
-        || render.schema_version != 1
+/// Render one worktree node card.
+fn render_node(request: &RenderTuiVisualRequest) -> author::Result<visual::VisualRenderResponse> {
+    if request.adapter_id != WORKTREE_NODE_ADAPTER
+        || request.schema != WORKTREE_NODE_SCHEMA
+        || request.schema_version != 1
     {
-        return ServiceResponse::error("unsupported_visual", "unsupported worktree visual");
+        return Err(author::Error::service(
+            "unsupported_visual",
+            "unsupported worktree visual",
+        ));
     }
     let response = RenderTuiVisualResponse {
         version: TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
         render_mode: "transcript_block".to_owned(),
         title: None,
         timeout_ms: None,
-        rows: node_card(&render.payload),
+        rows: node_card(&request.payload),
         anchors: Vec::new(),
     };
-    bcode_plugin_sdk::tui_visual::render_response(response)
+    Ok(RenderTuiVisualPresentedResponse::from(response).into())
 }
 
 fn span(text: impl Into<String>, role: SerializedTuiStyleRole) -> SerializedTuiSpan {
@@ -511,8 +526,11 @@ mod tests {
             .join("\n")
     }
 
-    fn render(payload: serde_json::Value, adapter: &str) -> ServiceResponse {
-        let request = bcode_plugin_models::tui_visual::RenderTuiVisualRequest {
+    fn render(
+        payload: serde_json::Value,
+        adapter: &str,
+    ) -> author::Result<RenderTuiVisualPresentedResponse> {
+        let request = RenderTuiVisualRequest {
             version: TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
             adapter_id: adapter.to_owned(),
             invocation_id: "atlas".to_owned(),
@@ -526,7 +544,7 @@ mod tests {
             }))
             .unwrap(),
         };
-        invoke_visual_service(&bcode_plugin_sdk::tui_visual::render_request(&request).unwrap())
+        render_node(&request).map(|response| response.try_into().unwrap())
     }
 
     #[test]
@@ -537,9 +555,7 @@ mod tests {
                 .iter()
                 .find(|node| node.key.ends_with(suffix))
                 .unwrap();
-            let response = render(node.visual.clone().unwrap(), WORKTREE_NODE_ADAPTER);
-            assert!(response.error.is_none(), "{:?}", response.error);
-            let decoded = bcode_plugin_sdk::tui_visual::decode_render_response(&response.payload)
+            let decoded = render(node.visual.clone().unwrap(), WORKTREE_NODE_ADAPTER)
                 .unwrap()
                 .response;
             decoded.validate().unwrap();
@@ -554,7 +570,7 @@ mod tests {
         let spike = card("spike");
         assert!(spike.starts_with("⎇ detached HEAD"), "{spike}");
         // Another adapter or operation is refused.
-        assert!(render(serde_json::json!({}), "other").error.is_some());
+        assert!(render(serde_json::json!({}), "other").is_err());
     }
 
     #[test]
@@ -621,42 +637,12 @@ mod tests {
     }
 
     #[test]
-    fn unknown_operations_and_bad_payloads_fail_closed() {
-        let watch = AtlasWatch::default();
-        let invoke = |operation: &str, payload: &[u8]| {
-            invoke_atlas_service(
-                &watch,
-                &NativeServiceContext {
-                    plugin_id: "bcode.worktree".to_owned(),
-                    request: ServiceRequest {
-                        interface_id: contract::INTERFACE_ID_STR.to_owned(),
-                        operation: operation.to_owned(),
-                        payload: payload.to_vec(),
-                    },
-                    config: bcode_plugin_sdk::PluginConfigContext::default(),
-                    events: ServiceEventEmitter::default(),
-                    cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-                    bridge: ServiceBridge::default(),
-                    transient_progress_limits: TransientProgressLimits::default(),
-                },
-            )
-        };
-        assert!(invoke("activate", b"{}").error.is_some());
-        assert!(
-            invoke(contract::OP_LIST_NODES.as_str(), b"not a frame")
-                .error
-                .is_some()
-        );
-        let frame =
-            bcode_plugin_sdk::endpoint_request_payload::<contract::client::DescribeEndpoint>(&())
-                .unwrap();
-        let described = invoke(contract::OP_DESCRIBE.as_str(), &frame);
-        assert!(described.error.is_none());
-        let decoded = bcode_plugin_sdk::decode_endpoint_response_payload::<
-            contract::client::DescribeEndpoint,
-        >(&described.payload)
-        .unwrap();
-        let decoded = AtlasContributions::try_from(decoded).unwrap();
-        assert_eq!(decoded.view_presets[0].id, "worktrees");
+    fn the_provider_describes_its_contributions() {
+        use contract::v1::Atlas as _;
+        let plugin = WorktreePlugin::default();
+        let cx = Call::detached();
+        let described = futures::executor::block_on(plugin.describe(&cx)).unwrap();
+        let described = AtlasContributions::try_from(described).unwrap();
+        assert_eq!(described.view_presets[0].id, "worktrees");
     }
 }

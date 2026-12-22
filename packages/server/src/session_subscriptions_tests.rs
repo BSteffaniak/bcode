@@ -306,8 +306,10 @@ mod plugin_notifications {
     use bcode_plugin_models::notification::{
         PluginNotificationChange, PluginNotificationSnapshot, PluginNotificationStatus,
     };
-    use bcode_plugin_sdk::notifications::{NotificationFeed, watched_interface};
+    use bcode_plugin_sdk::notifications::NotificationFeed;
+    use bcode_plugin_sdk::notifications::contract::client::WatchEndpoint;
     use bcode_plugin_sdk::{NativeServiceContext, ServiceResponse};
+    use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
     use std::sync::LazyLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -355,8 +357,23 @@ mod plugin_notifications {
 
     /// Serve `context` from `feed` when it watches [`INTERFACE`].
     fn serve_watch(feed: &NotificationFeed, context: &NativeServiceContext) -> ServiceResponse {
-        match watched_interface(&context.request) {
-            Ok(interface) if interface == INTERFACE => feed.serve(context),
+        match bcode_plugin_sdk::decode_endpoint_request::<WatchEndpoint>(&context.request) {
+            Ok(call) if call.request.interface_id == INTERFACE => {
+                let (deliver, ready) = (context.events.clone(), context.events.clone());
+                let failed = |details| bmux_plugin_sdk::PluginError::ServiceProtocol { details };
+                feed.serve(
+                    &TypedServiceEventSink::with_credit(
+                        move |notification| {
+                            let payload = bcode_plugin_models::notification::encode(&notification)
+                                .map_err(failed)?;
+                            deliver.emit_now(&payload).map_err(failed)
+                        },
+                        move |cx| ready.poll_ready(cx).map_err(failed),
+                    ),
+                    &context.cancellation,
+                );
+                bcode_plugin_sdk::endpoint_response::<WatchEndpoint>(&())
+            }
             Ok(_) => ServiceResponse::error("unsupported_interface", "unsupported"),
             Err(response) => response,
         }
