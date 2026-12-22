@@ -3143,6 +3143,7 @@ dependencies = [
  "bcode_tesseract_ocr",
  "bcode_tool",
  "bcode_tui_components",
+ "bmux_plugin_sdk",
  "bmux_tui",
  "image",
  "reqwest 0.12.28",

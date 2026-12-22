@@ -21,6 +21,7 @@ bcode_tool = { workspace = true }
 bcode_tui_components = { workspace = true, features = [
     "tool-card",
 ], optional = true }
+bmux_plugin_sdk = { workspace = true }
 bmux_tui = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 reqwest = { workspace = true }
@@ -30,10 +31,17 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "process", "time"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
 # component with one of them; workspace builds never select them.
-_bundled-tesseract-runtime = ["bcode_tesseract_ocr/artifact-resources", "dep:bcode_tesseract_ocr", "dep:image"]
+_bundled-tesseract-runtime = [
+    "bcode_tesseract_ocr/artifact-resources",
+    "dep:bcode_tesseract_ocr",
+    "dep:image",
+]
 bundled-tesseract = ["bundled-tesseract-default"]
 bundled-tesseract-all = [
     "bundled-tesseract-dynamic",

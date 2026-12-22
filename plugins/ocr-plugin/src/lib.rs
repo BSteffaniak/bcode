@@ -13,6 +13,7 @@ use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
     ToolResultContent,
 };
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,30 +48,63 @@ impl Default for OcrPlugin {
     }
 }
 
-impl RustPlugin for OcrPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        crate::product_registrations()
+impl Plugin for OcrPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_tool::contract::v2::Tool>();
     }
 
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        if let Ok(runtime) = &self.runtime {
-            runtime
-                .shutdown(Duration::from_secs(5))
-                .map_err(|error| PluginError::failed(error.to_string()))?;
-        }
-        Ok(())
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.shutdown_runtime().await.map_err(author::Error::failed)
     }
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        match context.request.interface_id.as_str() {
-            _ if tool_service::is_tool_request(&context.request) => {
-                self.invoke_tool_service(&context)
-            }
-            _ => ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported OCR plugin service interface",
-            ),
-        }
+}
+
+/// The OCR tools. Extraction runs on the plugin's own provider runtime and is awaited, never
+/// blocked on, from the host's executor.
+impl bcode_tool::contract::v2::Tool for OcrPlugin {
+    fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
+        std::future::ready(Ok(list_tools()))
     }
+
+    fn prepare_tool(
+        &self,
+        _cx: &Call,
+        request: bcode_tool::ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
+        std::future::ready(
+            prepare_tool(
+                &request,
+                [extract_tool_definition(), status_tool_definition()],
+                ocr_policy_preparation,
+            )
+            .map_err(|response| service_error(&response)),
+        )
+    }
+
+    async fn invoke_tool(
+        &self,
+        cx: &Call,
+        request: ToolInvocationRequest,
+        events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<ToolInvocationResponse> {
+        let context = bcode_plugin_sdk::definition::product_service_context(
+            cx,
+            OCR_PLUGIN_ID,
+            bcode_tool::contract::INTERFACE_ID_STR,
+            bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
+            ServiceEventEmitter::from_tool_events(events),
+        )
+        .map_err(|error| author::Error::service("unavailable", error.message()))?;
+        Ok(self.invoke_tool(&context, &request).await)
+    }
+}
+
+/// A refusal response as the author error a generated provider answers with.
+fn service_error(response: &ServiceResponse) -> author::Error {
+    response.error.as_ref().map_or_else(
+        || author::Error::failed("refused without an error"),
+        |error| author::Error::service(error.code.clone(), error.message.clone()),
+    )
 }
 
 #[derive(Clone)]
@@ -268,22 +302,18 @@ fn apply_ocr_preparation(
 }
 
 impl OcrPlugin {
-    fn invoke_tool_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        tool_service::serve(
-            &context.request,
-            || Ok(list_tools()),
-            |preparation| {
-                prepare_tool(
-                    &preparation,
-                    [extract_tool_definition(), status_tool_definition()],
-                    ocr_policy_preparation,
-                )
-            },
-            |invocation| Ok(self.invoke_tool(context, &invocation)),
-        )
+    /// Close the provider runtime and await its release.
+    async fn shutdown_runtime(&self) -> Result<(), String> {
+        match &self.runtime {
+            Ok(runtime) => runtime
+                .shutdown_async(Duration::from_secs(5))
+                .await
+                .map_err(|error| error.to_string()),
+            Err(_) => Ok(()),
+        }
     }
 
-    fn invoke_tool(
+    async fn invoke_tool(
         &self,
         context: &NativeServiceContext,
         invocation: &ToolInvocationRequest,
@@ -303,7 +333,10 @@ impl OcrPlugin {
             &invocation.arguments,
         ));
         match invocation.name.as_str() {
-            "ocr.extract" => self.invoke_extract(invocation, context.events.clone()),
+            "ocr.extract" => {
+                self.invoke_extract(invocation, context.events.clone())
+                    .await
+            }
             "ocr.status" => invoke_status(&invocation.tool_call_id),
             _ => ToolInvocationResponse {
                 output: format!("unknown OCR tool: {}", invocation.name),
@@ -315,7 +348,7 @@ impl OcrPlugin {
         }
     }
 
-    fn invoke_extract(
+    async fn invoke_extract(
         &self,
         invocation: &ToolInvocationRequest,
         events: ServiceEventEmitter,
@@ -342,13 +375,16 @@ impl OcrPlugin {
         };
         let progress = ProgressReporter::new(events, invocation.tool_call_id.clone());
         progress.emit("OCR extraction started");
-        match runtime.block_on(extract_async(
-            request,
-            descriptor
-                .workspace_root
-                .unwrap_or_else(|| PathBuf::from(".")),
-            Some(progress),
-        )) {
+        match runtime
+            .execute(extract_async(
+                request,
+                descriptor
+                    .workspace_root
+                    .unwrap_or_else(|| PathBuf::from(".")),
+                Some(progress),
+            ))
+            .await
+        {
             Ok(Ok(response)) => ocr_tool_response(&response, &invocation.tool_call_id),
             Ok(Err(error)) => tool_error(error.to_string()),
             Err(error) => tool_error(error.to_string()),
@@ -1038,9 +1074,6 @@ const fn tool_error(output: String) -> ToolInvocationResponse {
     }
 }
 
-// Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(serial OcrPlugin, include_str!("../bcode-plugin.toml"));
-
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     #[cfg(feature = "tui")]
@@ -1051,22 +1084,15 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
     registrations
 }
 
-/// Bind this implementation to the host's invocation-scoped capability resolver.
-/// The resolver must retain live cancellation, caller provenance and authorized bridges.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_host::<OcrPlugin>(
-        plugin_definition().metadata,
-        host,
-    )
-}
+bcode_plugin_sdk::declared_plugin!(
+    OcrPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        bcode_tool::contract::SERVICE_DESCRIPTOR,
+        bcode_tool::bpdl::SERVICE_PACKAGES
+    )],
+    frontend = product_registrations(),
+);
 
 #[cfg(feature = "tui")]
 #[must_use]
@@ -1089,16 +1115,21 @@ mod tests {
 
     #[test]
     fn deactivation_releases_runtime_work() {
-        let mut plugin = OcrPlugin::default();
+        let plugin = OcrPlugin::default();
         let task = plugin
             .runtime
             .as_ref()
             .expect("runtime")
             .spawn(std::future::pending::<()>());
-        plugin.deactivate().expect("shutdown");
+        let host = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("host runtime");
+        host.block_on(plugin.shutdown_runtime()).expect("shutdown");
         assert!(task.is_finished());
         assert!(plugin.runtime.as_ref().unwrap().block_on(async {}).is_err());
-        plugin.deactivate().expect("idempotent shutdown");
+        host.block_on(plugin.shutdown_runtime())
+            .expect("idempotent shutdown");
     }
 
     #[test]
