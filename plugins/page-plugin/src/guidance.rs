@@ -15,7 +15,6 @@
 //! person. The answer depends only on the request and configuration, so provider prompt
 //! caches stay valid.
 
-use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::prompt_contribution::{
     PromptAudience, PromptContributionRequest, PromptSection,
 };
@@ -100,16 +99,16 @@ pub fn prompt_sections(
     vec![PromptSection::new(HEADING, text)]
 }
 
-/// Answers a prompt-contribution request from the plugin configuration.
-pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    bcode_plugin_sdk::prompt_contribution::respond(&context.request, |request| {
-        let config = PluginPageConfig::of(context);
-        prompt_sections(
-            request,
-            GuidanceMode::parse(config.guidance.as_deref()),
-            config.inline.unwrap_or(true),
-        )
-    })
+/// Sections for a turn under the plugin configuration.
+pub fn configured_sections(
+    request: &PromptContributionRequest,
+    config: &PluginPageConfig,
+) -> Vec<PromptSection> {
+    prompt_sections(
+        request,
+        GuidanceMode::parse(config.guidance.as_deref()),
+        config.inline.unwrap_or(true),
+    )
 }
 
 #[cfg(test)]
@@ -202,35 +201,18 @@ mod tests {
     }
 
     #[test]
-    fn the_plugin_service_follows_its_configuration() {
-        use bcode_plugin_sdk::RustPlugin as _;
-        use bcode_plugin_sdk::prompt_contribution::contract::client::{
-            ContributeEndpoint, ContributeRequest,
-        };
-        let mut plugin = crate::PagePlugin::default();
-        let frame = bcode_plugin_sdk::endpoint_request::<ContributeEndpoint>(&ContributeRequest {
-            request: request(&[PAGE_CREATE]),
-        })
-        .unwrap();
-        let mut ask = |config: serde_json::Value| {
-            let response = plugin.invoke_service(NativeServiceContext {
-                plugin_id: bcode_page_models::PAGE_PLUGIN_ID.into(),
-                request: frame.clone(),
-                config: bcode_plugin_sdk::PluginConfigContext {
-                    config,
-                    ..Default::default()
-                },
-                events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-                cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-                bridge: bcode_plugin_sdk::ServiceBridge::default(),
-                transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+    fn the_guidance_follows_the_plugin_configuration() {
+        let ask = |config: serde_json::Value| {
+            let config = PluginPageConfig::of(&bcode_plugin_sdk::PluginConfigContext {
+                config,
+                ..Default::default()
             });
-            bcode_plugin_sdk::decode_endpoint_response::<ContributeEndpoint>(&response).unwrap()
+            configured_sections(&request(&[PAGE_CREATE]), &config)
         };
-        assert_eq!(ask(serde_json::Value::Null).sections.len(), 1);
-        assert_eq!(ask(serde_json::json!({"inline": true})).sections.len(), 1);
-        assert_eq!(ask(serde_json::json!({"guidance": "off"})).sections, NONE);
-        assert_eq!(ask(serde_json::json!({"inline": false})).sections, NONE);
+        assert_eq!(ask(serde_json::Value::Null).len(), 1);
+        assert_eq!(ask(serde_json::json!({"inline": true})).len(), 1);
+        assert_eq!(ask(serde_json::json!({"guidance": "off"})), NONE);
+        assert_eq!(ask(serde_json::json!({"inline": false})), NONE);
     }
 
     #[test]
