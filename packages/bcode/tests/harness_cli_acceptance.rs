@@ -804,13 +804,14 @@ impl Cli {
         (confirmed, after)
     }
 
-    /// Request an ordinary (non-forced) daemon stop and wait until the exact daemon exited,
-    /// so its shutdown cleanup and execution lifetime release are complete.
-    fn graceful_stop(&self) {
-        let records = bcode_daemon_lifecycle::read_records(&self.root.path().join("state"));
-        assert!(!records.is_empty(), "a running daemon must be registered");
-        let reply = self.run(&self.config, &["server", "stop"]);
-        assert!(reply.ok, "graceful daemon stop failed: {}", reply.output);
+    /// Wait until every registered daemon exited.
+    fn await_daemon_exit(&self) {
+        Self::await_exit(bcode_daemon_lifecycle::read_records(
+            &self.root.path().join("state"),
+        ));
+    }
+
+    fn await_exit(records: Vec<(std::path::PathBuf, bcode_daemon_lifecycle::DaemonRecord)>) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -827,6 +828,16 @@ impl Cli {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
+    }
+
+    /// Request an ordinary (non-forced) daemon stop and wait until the exact daemon exited,
+    /// so its shutdown cleanup and execution lifetime release are complete.
+    fn graceful_stop(&self) {
+        let records = bcode_daemon_lifecycle::read_records(&self.root.path().join("state"));
+        assert!(!records.is_empty(), "a running daemon must be registered");
+        let reply = self.run(&self.config, &["server", "stop"]);
+        assert!(reply.ok, "graceful daemon stop failed: {}", reply.output);
+        Self::await_exit(records);
     }
 
     fn reconcile(&self, target: &Value) -> Reply {
@@ -1313,6 +1324,26 @@ fn clean_daemon_restart_recovers_released_session_and_admits_next_turn() {
     );
     assert!(!cli.native.join("turn-3.effect").exists());
     cli.stop();
+}
+
+/// The daemon a user started must stay stoppable after the configuration changed.
+#[test]
+fn a_daemon_stops_for_a_caller_whose_configuration_changed() {
+    let cli = Cli::new("cancel");
+    for stop in [
+        &["server", "stop-if-idle"][..],
+        &["server", "stop"],
+        &["server", "stop", "--force", "--yes"],
+    ] {
+        let started = cli.run(&cli.config, &["server", "start"]);
+        assert!(started.ok, "{}", started.output);
+        // The changed configuration selects other plugins than the daemon runs.
+        let refused = cli.run(&cli.offline, &["server", "status"]);
+        assert!(refused.output.contains("incompatible_config"));
+        let stopped = cli.run(&cli.offline, stop);
+        assert!(stopped.ok, "{stop:?}: {}", stopped.output);
+        cli.await_daemon_exit();
+    }
 }
 
 /// A registered installation (rather than one written into a configuration file) is closed
