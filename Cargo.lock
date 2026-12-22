@@ -2385,6 +2385,7 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_tool",
  "bcode_tui_components",
+ "bmux_plugin_sdk",
  "bmux_tui",
  "pdf-extract",
  "reqwest 0.12.28",
@@ -2392,6 +2393,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

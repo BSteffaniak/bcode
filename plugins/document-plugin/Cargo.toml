@@ -20,6 +20,7 @@ bcode_tool = { workspace = true }
 bcode_tui_components = { workspace = true, features = [
     "tool-card",
 ], optional = true }
+bmux_plugin_sdk = { workspace = true }
 bmux_tui = { workspace = true, optional = true }
 pdf-extract = { workspace = true }
 reqwest = { workspace = true }
@@ -27,6 +28,9 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
