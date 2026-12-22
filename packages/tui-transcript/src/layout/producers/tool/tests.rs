@@ -665,6 +665,41 @@ fn prose_interactions_show_every_line_wrapped_and_their_outcome_in_the_header() 
 }
 
 #[test]
+fn a_producer_title_replaces_the_generic_interaction_card() {
+    let interaction = |title: &str| InteractionViewSummary {
+        interaction_id: "i".to_owned(),
+        producer_id: Some("example.question".to_owned()),
+        exchange_schema: Some("example.question.request".to_owned()),
+        exchange_schema_version: Some(1),
+        kind: "example.question.request".to_owned(),
+        tool_call_id: None,
+        title: Some(title.to_owned()),
+        required: false,
+        snapshot: Some(json!({ "questions": [] })),
+        state: InteractionViewState::Pending,
+        status_detail: None,
+        resolved: false,
+        resolution: None,
+    };
+    let render = |title: &str| {
+        let interaction = interaction(title);
+        single(
+            StructureConfig::default(),
+            item("t", TranscriptViewItemKind::Interaction { interaction }),
+        )
+        .render_item("t", 60)
+        .text()
+    };
+    let titled = render("Which database?");
+    assert!(titled.contains("Which database?"), "{titled}");
+    assert!(titled.contains("awaiting input"), "{titled}");
+    assert!(!titled.contains("schema"), "{titled}");
+    assert!(!titled.contains("example.question"), "{titled}");
+    // Named after its producer only, it stays the generic card.
+    assert!(render("example.question").contains("schema example.question.request"));
+}
+
+#[test]
 fn argument_fields_are_bounded() {
     let long = "x".repeat(500);
     let arguments = json!({

@@ -472,13 +472,13 @@ pub async fn load_pending_interactions(
             })
             .unwrap_or_else(|| exchange.schema.clone());
         interactions.push(InteractionViewSummary {
-            interaction_id: exchange.exchange_id.clone(),
-            producer_id: Some(exchange.producer_id.clone()),
-            exchange_schema: Some(exchange.schema.clone()),
+            title: Some(exchange.display_title().to_owned()),
+            interaction_id: exchange.exchange_id,
+            producer_id: Some(exchange.producer_id),
+            exchange_schema: Some(exchange.schema),
             exchange_schema_version: Some(exchange.schema_version),
             kind,
             tool_call_id: Some(exchange.invocation_id),
-            title: Some(exchange.producer_id),
             required: exchange.response_policy == ToolExchangeResponsePolicy::Required,
             snapshot: Some(exchange.payload),
             state: InteractionViewState::Pending,

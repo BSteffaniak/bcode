@@ -6815,6 +6815,18 @@ pub(crate) fn validate_durable_interaction_batch(
                 return Err(invalid());
             }
         }
+        bcode_session_models::DurableInteractionTransition::Settle {
+            exchange_resolution,
+            ..
+        } => {
+            if events.len() != 2
+                || events[1].0.session_id != first.session_id
+                || first.sequence.checked_add(1) != Some(events[1].0.sequence)
+                || !matches!(&events[1].0.kind, SessionEventKind::ToolExchangeResolved { event } if event == exchange_resolution)
+            {
+                return Err(invalid());
+            }
+        }
         _ if events.len() != 1 => return Err(invalid()),
         _ => {}
     }

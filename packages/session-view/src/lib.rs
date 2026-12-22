@@ -902,7 +902,7 @@ fn stage_interaction_request(
     )?;
     let id = next.try_clone_string(&request.exchange_id, 6, limits)?;
     let producer = next.try_clone_string(&request.producer_id, 7, limits)?;
-    let title = next.try_clone_string(&request.producer_id, 7, limits)?;
+    let title = next.try_clone_string(request.display_title(), 7, limits)?;
     let schema = next.try_clone_string(&request.schema, 7, limits)?;
     let kind = next.try_clone_string(&request.schema, 6, limits)?;
     let invocation = next.try_clone_string(&request.invocation_id, 7, limits)?;
@@ -1582,7 +1582,7 @@ fn interaction_from_exchange_request(
         exchange_schema_version: Some(request.schema_version),
         kind: request.schema.clone(),
         tool_call_id: Some(request.invocation_id.clone()),
-        title: Some(request.producer_id.clone()),
+        title: Some(request.display_title().to_owned()),
         required: request.response_policy
             == bcode_session_models::ToolExchangeResponsePolicy::Required,
         snapshot: Some(request.payload.clone()),
@@ -1933,6 +1933,32 @@ struct RichToolCheckpoint {
     tool_invocations: BTreeMap<String, ToolInvocationAggregate>,
     contribution_sequences: BTreeMap<String, u64>,
     contribution_placements: BTreeMap<String, bcode_session_models::ToolContributionPlacement>,
+}
+
+/// The interaction an event hands over from its invocation to the session, if any.
+const fn made_session_owned(
+    kind: &SessionEventKind,
+) -> Option<&bcode_session_models::DurableInteractionOperation> {
+    match kind {
+        SessionEventKind::DurableInteractionCommitted { operation }
+            if matches!(
+                operation.transition,
+                bcode_session_models::DurableInteractionTransition::Background { .. }
+            ) =>
+        {
+            Some(operation)
+        }
+        _ => None,
+    }
+}
+
+fn session_owned_exchange_key(
+    operation: &bcode_session_models::DurableInteractionOperation,
+) -> String {
+    format!(
+        "{}:{}",
+        operation.key.invocation_id, operation.key.interaction_id
+    )
 }
 
 /// These durable events advance the observation cursor without retaining semantic view owners.
@@ -6686,6 +6712,9 @@ impl SessionView {
         if external::is_external_event(&event.kind) {
             return self.apply_external_event_bounded(event, retained, limits);
         }
+        if let Some(operation) = made_session_owned(&event.kind) {
+            self.release_session_owned_exchange_bounded(operation, retained, limits)?;
+        }
         if is_cursor_only_observed_event(&event.kind) {
             self.snapshot.session_id = Some(event.session_id);
             if event.sequence != 0 {
@@ -8035,6 +8064,30 @@ impl SessionView {
         let next = self.commit_interaction_bounded(event, (interaction, released), next, limits)?;
         self.snapshot.active_exchanges.remove(&key);
         self.snapshot.active_exchanges.insert(key, staged);
+        *retained = next;
+        Ok(())
+    }
+
+    /// Stops a session-owned interaction from ending with its invocation, and returns what
+    /// tracking it had been charged. The interaction itself stays pending in the view.
+    fn release_session_owned_exchange_bounded(
+        &mut self,
+        operation: &bcode_session_models::DurableInteractionOperation,
+        retained: &mut bcode_session_view_models::retention::ObservationRetentionUsage,
+        limits: bcode_session_view_models::retention::ObservationRetentionLimits,
+    ) -> Result<(), bcode_session_view_models::retention::ObservationRetentionExceeded> {
+        use bcode_session_view_models::retention::ObservationRetentionUsage;
+        let key = session_owned_exchange_key(operation);
+        let Some((old_key, old)) = self.snapshot.active_exchanges.get_key_value(&key) else {
+            return Ok(());
+        };
+        let mut next = *retained;
+        next.try_release(ObservationRetentionUsage::string(old_key, 3))?;
+        next.try_release(ObservationRetentionUsage::collection(1, 2))?;
+        next.try_release(
+            bcode_session_models::retention_events::inspect_tool_exchange_request(old, &limits)?,
+        )?;
+        self.snapshot.active_exchanges.remove(&key);
         *retained = next;
         Ok(())
     }
@@ -12021,6 +12074,11 @@ impl SessionView {
                     .terminal_interactions
                     .contains_key(&request.exchange_id)
                 {
+                    self.place_interaction_item(
+                        &request.exchange_id,
+                        event.sequence,
+                        event.timestamp_ms,
+                    );
                     return;
                 }
                 self.snapshot.active_exchanges.insert(
@@ -12032,6 +12090,19 @@ impl SessionView {
                     event.sequence,
                     Some(event.timestamp_ms),
                 );
+                self.place_interaction_item(
+                    &request.exchange_id,
+                    event.sequence,
+                    event.timestamp_ms,
+                );
+            }
+            SessionEventKind::DurableInteractionCommitted { .. } => {
+                // The session owns it now: it stays answerable when its invocation ends.
+                if let Some(operation) = made_session_owned(&event.kind) {
+                    self.snapshot
+                        .active_exchanges
+                        .remove(&session_owned_exchange_key(operation));
+                }
             }
             SessionEventKind::ToolExchangeResolved { event: resolution } => {
                 self.apply_exchange_resolution(event, resolution);
@@ -17670,6 +17741,38 @@ impl SessionView {
             .insert(interaction.interaction_id, id);
     }
 
+    /// Put an interaction kept across a window rebuild, or known from hydration alone, where its
+    /// request belongs: after the items applied before it. One already in place stays. Later
+    /// interactions say nothing about that, as they may be waiting for their place too.
+    fn place_interaction_item(&mut self, interaction_id: &str, sequence: u64, timestamp_ms: u64) {
+        let items = &mut self.snapshot.transcript.items;
+        let Some(index) = self
+            .interaction_item_ids
+            .get(interaction_id)
+            .and_then(|id| items.iter().position(|item| item.id == *id))
+        else {
+            return;
+        };
+        let later = &items[index + 1..];
+        let in_place = later.iter().any(|item| {
+            item.sequence > Some(sequence)
+                && !matches!(item.kind, TranscriptViewItemKind::Interaction { .. })
+        });
+        let Some(earlier) = later
+            .iter()
+            .rposition(|item| item.sequence <= Some(sequence))
+            .filter(|_| !in_place)
+        else {
+            return;
+        };
+        let mut item = items.remove(index);
+        item.sequence = Some(sequence);
+        item.timestamp_ms = Some(timestamp_ms);
+        items.insert(index + 1 + earlier, item);
+        self.snapshot.transcript.revision = self.snapshot.transcript.revision.saturating_add(1);
+        self.bump_revision();
+    }
+
     fn update_interaction_transcript_item(&mut self, interaction: &InteractionViewSummary) {
         let Some(id) = self
             .interaction_item_ids
@@ -21264,6 +21367,80 @@ mod tests {
     }
 
     #[test]
+    fn session_owned_exchange_stays_pending_after_its_invocation_ends() {
+        use bcode_session_models::{ToolExchangeResolution, ToolInvocationLifecycleStage};
+        let session_id = SessionId::new();
+        let mut history =
+            exchange_ending_history(session_id, None, ToolInvocationLifecycleStage::Completed);
+        history.insert(
+            1,
+            event(
+                session_id,
+                10,
+                SessionEventKind::DurableInteractionCommitted {
+                    operation: bcode_session_models::DurableInteractionOperation {
+                        version: bcode_session_models::DURABLE_INTERACTION_VERSION,
+                        key: bcode_session_models::DurableInteractionKey {
+                            turn_id: "turn".into(),
+                            invocation_id: "call".into(),
+                            interaction_id: "question".into(),
+                        },
+                        operation_id: "initial".into(),
+                        request_digest: "a".repeat(64),
+                        producer_plugin_id: "future.producer".into(),
+                        request_event_sequence: 8,
+                        exchange_request_event_sequence: 9,
+                        expected_revision: None,
+                        transition:
+                            bcode_session_models::DurableInteractionTransition::Background {
+                                payload: bcode_session_models::DurableInteractionPayload {
+                                    contract_id: "question".into(),
+                                    contract_version: 1,
+                                    json: "{}".into(),
+                                },
+                                title: "Which database?".into(),
+                            },
+                    },
+                },
+            ),
+        );
+        let mut view = SessionView::new();
+        view.apply_history(&history);
+        let interaction = question_interaction(&view);
+        assert!(!interaction.resolved);
+        assert_eq!(interaction.state, InteractionViewState::Pending);
+        assert!(view.snapshot().active_exchanges.is_empty());
+        assert_eq!(
+            bounded_view_of(&history).snapshot().interactions,
+            view.snapshot().interactions
+        );
+
+        let answer = ToolExchangeResolution::Responded {
+            payload: serde_json::json!({"opaque_answer": 42}),
+        };
+        history.push(event(
+            session_id,
+            12,
+            SessionEventKind::ToolExchangeResolved {
+                event: bcode_session_models::ToolExchangeResolutionEvent {
+                    invocation_id: "call".to_owned(),
+                    exchange_id: "question".to_owned(),
+                    resolution: answer.clone(),
+                },
+            },
+        ));
+        view.apply_event(history.last().expect("answer"));
+        assert_eq!(
+            question_interaction(&view).resolution.as_ref(),
+            Some(&answer)
+        );
+        assert_eq!(
+            bounded_view_of(&history).snapshot().interactions,
+            view.snapshot().interactions
+        );
+    }
+
+    #[test]
     fn invocation_ending_keeps_the_recorded_exchange_resolution() {
         use bcode_session_models::{ToolExchangeResolution, ToolInvocationLifecycleStage};
         let answer = ToolExchangeResolution::Responded {
@@ -21514,6 +21691,129 @@ mod tests {
             .expect("terminal interaction");
         assert_eq!(interaction.resolution, Some(first));
         assert_eq!(interaction.state, InteractionViewState::Resolved);
+    }
+
+    #[test]
+    fn a_rebuilt_window_keeps_an_open_interaction_where_it_was_asked() {
+        let session_id = SessionId::new();
+        let said = |sequence, text: &str| {
+            event(
+                session_id,
+                sequence,
+                SessionEventKind::SystemMessage {
+                    text: text.to_owned(),
+                },
+            )
+        };
+        let events = [
+            said(1, "before"),
+            event(
+                session_id,
+                2,
+                SessionEventKind::ToolExchangeRequested {
+                    request: bcode_session_models::ToolExchangeRequest {
+                        invocation_id: "call".to_owned(),
+                        exchange_id: "interaction".to_owned(),
+                        producer_id: "example.plugin".to_owned(),
+                        schema: "example.request".to_owned(),
+                        schema_version: 1,
+                        payload: serde_json::json!({}),
+                        response_policy: bcode_session_models::ToolExchangeResponsePolicy::Optional,
+                    },
+                },
+            ),
+            said(3, "after"),
+        ];
+        let order = |view: &SessionView| {
+            view.snapshot()
+                .transcript
+                .items
+                .iter()
+                .map(|item| item.sequence)
+                .collect::<Vec<_>>()
+        };
+        let mut view = SessionView::new();
+        view.apply_history(&events);
+        let asked = order(&view);
+        assert_eq!(asked, [Some(1), Some(2), Some(3)]);
+
+        view.rebuild_history_window(&events);
+        assert_eq!(order(&view), asked);
+        // Seen again, it stays where it is.
+        view.apply_event(&events[1]);
+        assert_eq!(order(&view), asked);
+
+        // Its outcome is kept in the same place.
+        view.apply_event(&event(
+            session_id,
+            4,
+            SessionEventKind::ToolExchangeResolved {
+                event: bcode_session_models::ToolExchangeResolutionEvent {
+                    invocation_id: "call".to_owned(),
+                    exchange_id: "interaction".to_owned(),
+                    resolution: bcode_session_models::ToolExchangeResolution::Cancelled,
+                },
+            },
+        ));
+        view.rebuild_history_window(&events);
+        assert_eq!(order(&view), asked);
+    }
+
+    #[test]
+    fn a_rebuilt_window_keeps_several_open_interactions_in_order() {
+        let session_id = SessionId::new();
+        let asked = |sequence, id: &str| {
+            event(
+                session_id,
+                sequence,
+                SessionEventKind::ToolExchangeRequested {
+                    request: bcode_session_models::ToolExchangeRequest {
+                        invocation_id: id.to_owned(),
+                        exchange_id: id.to_owned(),
+                        producer_id: "example.plugin".to_owned(),
+                        schema: "example.request".to_owned(),
+                        schema_version: 1,
+                        payload: serde_json::json!({}),
+                        response_policy: bcode_session_models::ToolExchangeResponsePolicy::Optional,
+                    },
+                },
+            )
+        };
+        let said = |sequence| {
+            event(
+                session_id,
+                sequence,
+                SessionEventKind::SystemMessage {
+                    text: "text".to_owned(),
+                },
+            )
+        };
+        let events = [
+            said(1),
+            asked(2, "first"),
+            asked(3, "second"),
+            said(4),
+            asked(5, "third"),
+            said(6),
+        ];
+        let order = |view: &SessionView| {
+            view.snapshot()
+                .transcript
+                .items
+                .iter()
+                .map(|item| item.sequence)
+                .collect::<Vec<_>>()
+        };
+        let mut view = SessionView::new();
+        view.apply_history(&events);
+        let expected = (1..=6).map(Some).collect::<Vec<_>>();
+        assert_eq!(order(&view), expected);
+        view.rebuild_history_window(&events);
+        assert_eq!(order(&view), expected);
+        for event in &events[1..5] {
+            view.apply_event(event);
+        }
+        assert_eq!(order(&view), expected);
     }
 
     #[test]

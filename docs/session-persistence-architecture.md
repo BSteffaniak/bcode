@@ -995,6 +995,7 @@ older decoder cannot even preserve (for example a changed payload encoding).
 | `delegation_queue` | `compat` | `delegation_queue_changed` events: a coordinator's delegation work queue (see "Delegation work queue"). |
 | `outcome_ledger` | `compat` | `outcome_ledger_changed` events: a coordinator's outcome ledger (see "Outcome ledger"). |
 | `compaction_user_references` | `write_incompat` | `context_compacted` and `provider_context_compacted` events whose (portable) summary uses `bcode.compaction.protected.v2`: protected user records stored by reference to canonical sequences (see `docs/model-specific-context-compaction.md`). |
+| `background_interactions` | `read_incompat` | `durable_interaction_committed` events that create (`background`) or resolve (`settle`) an interaction the session owns instead of its invocation (see `docs/interactive-tools-architecture.md`). |
 
 ### Schema steps
 

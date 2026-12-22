@@ -512,6 +512,24 @@ pub struct ToolExchangeRequest {
     pub response_policy: ToolExchangeResponsePolicy,
 }
 
+impl ToolExchangeRequest {
+    /// Payload field a producer may set to the text that names the exchange to people.
+    pub const TITLE_FIELD: &'static str = "title";
+
+    /// What to call the exchange: the producer's title, or the producer when it set none.
+    ///
+    /// The payload stays opaque otherwise; only a top-level, non-blank string
+    /// [`Self::TITLE_FIELD`] is read.
+    #[must_use]
+    pub fn display_title(&self) -> &str {
+        self.payload
+            .get(Self::TITLE_FIELD)
+            .and_then(serde_json::Value::as_str)
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(&self.producer_id)
+    }
+}
+
 /// Terminal resolution of one invocation exchange.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -594,6 +612,34 @@ pub struct ToolInvocationLifecycleEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exchanges_are_named_by_their_producer_title_or_their_producer() {
+        let named = |payload| {
+            ToolExchangeRequest {
+                invocation_id: "call".to_owned(),
+                exchange_id: "exchange".to_owned(),
+                producer_id: "example.plugin".to_owned(),
+                schema: "example.request".to_owned(),
+                schema_version: 1,
+                payload,
+                response_policy: ToolExchangeResponsePolicy::Optional,
+            }
+            .display_title()
+            .to_owned()
+        };
+        assert_eq!(
+            named(serde_json::json!({"title": "Which one?"})),
+            "Which one?"
+        );
+        for untitled in [
+            serde_json::json!({"title": " "}),
+            serde_json::json!({"title": 1}),
+            serde_json::json!(["title"]),
+        ] {
+            assert_eq!(named(untitled), "example.plugin");
+        }
+    }
 
     #[test]
     fn presentation_scope_close_retains_highest_accepted_revision() {

@@ -68,6 +68,7 @@ pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
     SUBMISSION_STEERING_REDIRECT,
     SUBMISSION_STEERING_REFUSAL,
     COMPACTION_USER_REFERENCES,
+    BACKGROUND_INTERACTIONS,
 ];
 
 /// Permission requests owned by something other than a tool call
@@ -156,6 +157,15 @@ pub const COMPACTION_USER_REFERENCES: StorageFeature = StorageFeature {
     class: StorageFeatureClass::WriteIncompat,
 };
 
+/// Durable interactions the session owns after their invocation has ended.
+///
+/// Builds that predate [`crate::DurableInteractionTransition::Background`] cannot decode the
+/// operation, so they cannot read the session.
+pub const BACKGROUND_INTERACTIONS: StorageFeature = StorageFeature {
+    id: "background_interactions",
+    class: StorageFeatureClass::ReadIncompat,
+};
+
 /// Whether a context compaction summary uses [`COMPACTION_USER_REFERENCES_FORMAT`].
 #[must_use]
 pub fn compaction_summary_uses_user_references(summary: &str) -> bool {
@@ -223,6 +233,15 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
             if compaction_summary_uses_user_references(&snapshot.portable_summary) =>
         {
             vec![COMPACTION_USER_REFERENCES]
+        }
+        crate::SessionEventKind::DurableInteractionCommitted { operation }
+            if matches!(
+                operation.transition,
+                crate::DurableInteractionTransition::Background { .. }
+                    | crate::DurableInteractionTransition::Settle { .. }
+            ) =>
+        {
+            vec![BACKGROUND_INTERACTIONS]
         }
         crate::SessionEventKind::SubmissionRecoveryAuthorized { descriptor, .. }
             if descriptor.account_reference.is_some() =>
@@ -490,6 +509,50 @@ mod tests {
             StorageFeatureClass::WriteIncompat
         );
         assert!(is_known_storage_feature(COMPACTION_USER_REFERENCES.id));
+    }
+
+    #[test]
+    fn only_session_owned_interactions_require_their_feature() {
+        let payload = crate::DurableInteractionPayload {
+            contract_id: "form".into(),
+            contract_version: 1,
+            json: "{}".into(),
+        };
+        let committed = |transition| crate::SessionEventKind::DurableInteractionCommitted {
+            operation: crate::DurableInteractionOperation {
+                version: crate::DURABLE_INTERACTION_VERSION,
+                key: crate::DurableInteractionKey {
+                    turn_id: "turn".into(),
+                    invocation_id: "call".into(),
+                    interaction_id: "form".into(),
+                },
+                operation_id: "open".into(),
+                request_digest: "a".repeat(64),
+                producer_plugin_id: "producer".into(),
+                request_event_sequence: 1,
+                exchange_request_event_sequence: 2,
+                expected_revision: None,
+                transition,
+            },
+        };
+        assert_eq!(
+            event_storage_features(&committed(
+                crate::DurableInteractionTransition::Checkpoint {
+                    payload: payload.clone(),
+                }
+            )),
+            Vec::new()
+        );
+        assert_eq!(
+            event_storage_features(&committed(
+                crate::DurableInteractionTransition::Background {
+                    payload,
+                    title: "Which database?".into(),
+                }
+            )),
+            vec![BACKGROUND_INTERACTIONS]
+        );
+        assert!(is_known_storage_feature(BACKGROUND_INTERACTIONS.id));
     }
 
     #[test]

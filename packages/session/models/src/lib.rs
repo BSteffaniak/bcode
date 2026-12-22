@@ -847,6 +847,10 @@ pub struct PendingToolExchangeSummary {
     pub session_id: SessionId,
     /// Producer-owned request, including its schema identity and payload.
     pub request: ToolExchangeRequest,
+    /// Whether the session owns the exchange: the invocation that asked went on without an
+    /// answer, so nothing waits for one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 impl PendingToolExchangeSummary {

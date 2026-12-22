@@ -168,6 +168,7 @@ pub fn question(id: &str, session: SessionId, payload: Value) -> PendingToolExch
             payload,
             response_policy: ToolExchangeResponsePolicy::Required,
         },
+        background: false,
     }
 }
 

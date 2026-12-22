@@ -4125,12 +4125,19 @@ impl SessionActor {
             ),
             Some(activity_timestamp_ms),
         )];
-        if let bcode_session_models::DurableInteractionTransition::Complete {
-            result,
-            exchange_resolution,
-            ..
-        } = operation.transition
-        {
+        let (exchange_resolution, result) = match operation.transition {
+            bcode_session_models::DurableInteractionTransition::Complete {
+                result,
+                exchange_resolution,
+                ..
+            } => (Some(exchange_resolution), Some(result)),
+            bcode_session_models::DurableInteractionTransition::Settle {
+                exchange_resolution,
+                ..
+            } => (Some(exchange_resolution), None),
+            _ => (None, None),
+        };
+        if let Some(exchange_resolution) = exchange_resolution {
             let mut resolution = self.state.build_next_event(
                 SessionEventKind::ToolExchangeResolved {
                     event: exchange_resolution,
@@ -4141,6 +4148,8 @@ impl SessionActor {
                 SessionError::EventSerialization("interaction sequence overflow".into())
             })?;
             events.push((resolution, Some(activity_timestamp_ms)));
+        }
+        if let Some(result) = result {
             let mut event = self.state.build_next_event(
                 SessionEventKind::ToolInvocationResultRecorded { record: *result },
                 activity_timestamp_ms,

@@ -63,20 +63,20 @@ async fn indexed_lifecycle_rejects_missing_invocation_wrong_request_and_finished
     let root = tempfile::tempdir().unwrap();
     let session = SessionId::new();
     let (db, operation) = prepare_terminal_fixture(root.path(), session).await;
-    validate_current_lifecycle(db.database(), &operation)
+    validate_current_lifecycle(db.database(), &operation, false)
         .await
         .unwrap();
     let mut mismatch = operation.clone();
     mismatch.request_event_sequence = 0;
     assert!(
-        validate_current_lifecycle(db.database(), &mismatch)
+        validate_current_lifecycle(db.database(), &mismatch, false)
             .await
             .is_err()
     );
     mismatch = operation.clone();
     mismatch.key.invocation_id = "missing".into();
     assert!(
-        validate_current_lifecycle(db.database(), &mismatch)
+        validate_current_lifecycle(db.database(), &mismatch, false)
             .await
             .is_err()
     );
@@ -88,7 +88,7 @@ async fn indexed_lifecycle_rejects_missing_invocation_wrong_request_and_finished
     };
     db.append_event(&finish).await.unwrap();
     assert!(
-        validate_current_lifecycle(db.database(), &operation)
+        validate_current_lifecycle(db.database(), &operation, false)
             .await
             .is_err()
     );

@@ -886,7 +886,7 @@ fn interaction_anatomy(
 }
 
 /// Anatomy of an interaction whose title is prose (several lines, such as a question with its
-/// options): every line is a wrapped paragraph of the body, and the status detail (an answer,
+/// options, or the title an exchange's producer wrote for people): every line is a wrapped paragraph of the body, and the status detail (an answer,
 /// say) stays in the header where a collapsed unit still shows it.
 fn prose_interaction_anatomy(
     interaction: &InteractionViewSummary,
@@ -894,10 +894,14 @@ fn prose_interaction_anatomy(
     status: UnitStatus,
     state_text: &str,
 ) -> Option<ToolAnatomy> {
-    let prose = interaction
-        .title
-        .as_deref()
-        .filter(|title| title.contains('\n'))?;
+    let prose = interaction.title.as_deref().filter(|title| {
+        // An exchange without a title of its own is named after its producer.
+        title.contains('\n')
+            || interaction
+                .producer_id
+                .as_deref()
+                .is_some_and(|producer| producer != *title)
+    })?;
     let sections = prose
         .lines()
         .filter(|line| !line.trim().is_empty())

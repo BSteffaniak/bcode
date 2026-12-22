@@ -1,4 +1,6 @@
 //! Durable interaction storage tests.
+#[path = "durable_interaction_background_tests.rs"]
+mod background_tests;
 #[path = "durable_interaction_batch_tests.rs"]
 mod batch_tests;
 #[path = "durable_interaction_codec_tests.rs"]
@@ -347,6 +349,15 @@ async fn prepare_terminal_fixture(
     root: &std::path::Path,
     session: SessionId,
 ) -> (crate::db::SessionDb, DurableInteractionOperation) {
+    prepare_fixture(root, session, operation().transition).await
+}
+
+/// A session with one running call, its exchange, and an interaction created by `transition`.
+async fn prepare_fixture(
+    root: &std::path::Path,
+    session: SessionId,
+    transition: DurableInteractionTransition,
+) -> (crate::db::SessionDb, DurableInteractionOperation) {
     let db = crate::db::SessionDb::open_turso_in_root(session, root)
         .await
         .unwrap();
@@ -370,6 +381,7 @@ async fn prepare_terminal_fixture(
     };
     db.append_event(&request).await.unwrap();
     let mut initial = operation();
+    initial.transition = transition;
     initial.request_event_sequence = 1;
     initial.exchange_request_event_sequence = 2;
     let mut exchange = request.clone();

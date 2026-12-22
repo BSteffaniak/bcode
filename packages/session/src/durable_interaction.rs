@@ -6,10 +6,10 @@ use crate::{
     db_row::required_string,
 };
 use bcode_session_models::{
-    DURABLE_INTERACTION_VERSION, DurableInteractionKey, DurableInteractionLocator,
-    DurableInteractionOperation, DurableInteractionPage, DurableInteractionQuery,
-    DurableInteractionReceipt, DurableInteractionRecord, DurableInteractionTransition,
-    MAX_DURABLE_INTERACTION_OPERATIONS, MAX_DURABLE_INTERACTION_PAGE,
+    BackgroundInteractionState, DURABLE_INTERACTION_VERSION, DurableInteractionKey,
+    DurableInteractionLocator, DurableInteractionOperation, DurableInteractionPage,
+    DurableInteractionQuery, DurableInteractionReceipt, DurableInteractionRecord,
+    DurableInteractionTransition, MAX_DURABLE_INTERACTION_OPERATIONS, MAX_DURABLE_INTERACTION_PAGE,
     MAX_DURABLE_INTERACTION_RETAINED_BYTES, SessionEvent, SessionEventKind, SessionId,
 };
 use switchy::database::{
@@ -261,26 +261,38 @@ pub async fn retained_operation(
     {
         return Err(invalid());
     }
-    if let DurableInteractionTransition::Complete {
-        result,
-        exchange_resolution,
-        ..
-    } = &operation.transition
-    {
+    let (exchange_resolution, result) = match &operation.transition {
+        DurableInteractionTransition::Complete {
+            result,
+            exchange_resolution,
+            ..
+        } => (Some(exchange_resolution), Some(result)),
+        DurableInteractionTransition::Settle {
+            exchange_resolution,
+            ..
+        } => (Some(exchange_resolution), None),
+        _ => (None, None),
+    };
+    if let Some(exchange_resolution) = exchange_resolution {
         let resolution = exact_source(
             db,
             session_id,
             receipt.event_sequence.checked_add(1).ok_or_else(invalid)?,
         )
         .await?;
+        if !matches!(resolution.kind, SessionEventKind::ToolExchangeResolved { event } if event == *exchange_resolution)
+        {
+            return Err(invalid());
+        }
+    }
+    if let Some(result) = result {
         let terminal = exact_source(
             db,
             session_id,
             receipt.event_sequence.checked_add(2).ok_or_else(invalid)?,
         )
         .await?;
-        if !matches!(resolution.kind, SessionEventKind::ToolExchangeResolved { event } if event == *exchange_resolution)
-            || !matches!(terminal.kind, SessionEventKind::ToolInvocationResultRecorded { record } if record == **result)
+        if !matches!(terminal.kind, SessionEventKind::ToolInvocationResultRecorded { record } if record == **result)
         {
             return Err(invalid());
         }
@@ -419,25 +431,7 @@ pub fn advance(
     let mut record = if let Some(previous) = previous {
         previous
     } else {
-        let DurableInteractionTransition::Checkpoint { payload } = &operation.transition else {
-            return Err(invalid());
-        };
-        if operation.expected_revision.is_some() {
-            return Err(invalid());
-        }
-        DurableInteractionRecord {
-            version: DURABLE_INTERACTION_VERSION,
-            key: operation.key.clone(),
-            producer_plugin_id: operation.producer_plugin_id.clone(),
-            request_event_sequence: operation.request_event_sequence,
-            exchange_request_event_sequence: operation.exchange_request_event_sequence,
-            receipt: receipt.clone(),
-            checkpoint: payload.clone(),
-            outcome: None,
-            tool_result_event_sequence: None,
-            continuation_publication_id: None,
-            retained_operation_bytes: 0,
-        }
+        initial_record(operation, receipt.clone())?
     };
     match &operation.transition {
         DurableInteractionTransition::Checkpoint { payload } => {
@@ -449,8 +443,23 @@ pub fn advance(
             }
             record.checkpoint = payload.clone();
         }
-        DurableInteractionTransition::Complete { outcome, .. } => {
+        // Only ever the first transition: an invocation's own wait never changes hands.
+        DurableInteractionTransition::Background { .. } => {
+            if operation.expected_revision.is_some() {
+                return Err(invalid());
+            }
+        }
+        DurableInteractionTransition::Settle {
+            outcome, report, ..
+        } => {
             if record.outcome.is_some() {
+                return Err(invalid());
+            }
+            record.background.as_mut().ok_or_else(invalid)?.report = Some(report.clone());
+            record.outcome = Some(outcome.clone());
+        }
+        DurableInteractionTransition::Complete { outcome, .. } => {
+            if record.outcome.is_some() || record.background.is_some() {
                 return Err(invalid());
             }
             record.outcome = Some(outcome.clone());
@@ -471,6 +480,41 @@ pub fn advance(
     record.receipt = receipt;
     record.retained_operation_bytes = retained_operation_bytes;
     Ok(record)
+}
+
+/// The record an interaction's first transition creates.
+fn initial_record(
+    operation: &DurableInteractionOperation,
+    receipt: DurableInteractionReceipt,
+) -> SessionDbResult<DurableInteractionRecord> {
+    let (payload, background) = match &operation.transition {
+        DurableInteractionTransition::Checkpoint { payload } => (payload, None),
+        DurableInteractionTransition::Background { payload, title } => (
+            payload,
+            Some(BackgroundInteractionState {
+                title: title.clone(),
+                report: None,
+            }),
+        ),
+        _ => return Err(invalid()),
+    };
+    if operation.expected_revision.is_some() {
+        return Err(invalid());
+    }
+    Ok(DurableInteractionRecord {
+        version: DURABLE_INTERACTION_VERSION,
+        key: operation.key.clone(),
+        producer_plugin_id: operation.producer_plugin_id.clone(),
+        request_event_sequence: operation.request_event_sequence,
+        exchange_request_event_sequence: operation.exchange_request_event_sequence,
+        receipt,
+        checkpoint: payload.clone(),
+        outcome: None,
+        tool_result_event_sequence: None,
+        continuation_publication_id: None,
+        retained_operation_bytes: 0,
+        background,
+    })
 }
 
 fn transition_receipt(
@@ -529,6 +573,10 @@ pub async fn validate_append(db: &dyn Database, event: &SessionEvent) -> Session
         }
         if let Some(row) = rows.first() {
             let interaction: DurableInteractionRecord = bounded_json(row, "record", 512 * 1024)?;
+            // A background interaction leaves its invocation's result to the invocation.
+            if interaction.background.is_some() {
+                return Ok(());
+            }
             if interaction.tool_result_event_sequence != Some(event.sequence) {
                 return Err(invalid());
             }
@@ -595,7 +643,7 @@ async fn validate_resolution_append(
                 "operation",
                 bcode_session_models::MAX_DURABLE_INTERACTION_OPERATION_BYTES,
             )?;
-            if !matches!(operation.transition, DurableInteractionTransition::Complete { exchange_resolution, .. } if exchange_resolution == *resolution)
+            if !matches!(operation.transition, DurableInteractionTransition::Complete { exchange_resolution, .. } | DurableInteractionTransition::Settle { exchange_resolution, .. } if exchange_resolution == *resolution)
             {
                 return Err(invalid());
             }
@@ -638,6 +686,10 @@ async fn validate_exchange_binding(
     if let DurableInteractionTransition::Complete {
         exchange_resolution,
         ..
+    }
+    | DurableInteractionTransition::Settle {
+        exchange_resolution,
+        ..
     } = &operation.transition
         && (exchange_resolution.invocation_id != request.invocation_id
             || exchange_resolution.exchange_id != request.exchange_id)
@@ -671,20 +723,24 @@ async fn validate_exchange_binding(
     Ok(())
 }
 
+/// `session_owned` is whether the interaction already belongs to the session: it outlives its
+/// turn and invocation, so only their canonical identity is checked, not that they still run.
 async fn validate_current_lifecycle(
     db: &dyn Database,
     operation: &DurableInteractionOperation,
+    session_owned: bool,
 ) -> SessionDbResult<()> {
     // Exact indexed terminal evidence is negative proof only, never dispatch authority.
-    if db
-        .select("turn_evidence")
-        .columns(&["event_seq"])
-        .where_eq("turn_id", operation.key.turn_id.clone())
-        .where_eq("evidence_kind", "terminal")
-        .limit(1)
-        .execute_first(db)
-        .await?
-        .is_some()
+    if !session_owned
+        && db
+            .select("turn_evidence")
+            .columns(&["event_seq"])
+            .where_eq("turn_id", operation.key.turn_id.clone())
+            .where_eq("evidence_kind", "terminal")
+            .limit(1)
+            .execute_first(db)
+            .await?
+            .is_some()
     {
         return Err(invalid());
     }
@@ -700,11 +756,13 @@ async fn validate_current_lifecycle(
     {
         return Err(invalid());
     }
-    if !matches!(
-        operation.transition,
-        DurableInteractionTransition::PublishContinuation { .. }
-    ) && (required_string(&row, "status")? != "running"
-        || crate::db_row::optional_i64(&row, "event_seq_end").is_some())
+    if !session_owned
+        && !matches!(
+            operation.transition,
+            DurableInteractionTransition::PublishContinuation { .. }
+        )
+        && (required_string(&row, "status")? != "running"
+            || crate::db_row::optional_i64(&row, "event_seq_end").is_some())
     {
         return Err(invalid());
     }
@@ -736,9 +794,12 @@ pub async fn validate_transition(
     {
         return Err(invalid());
     }
-    validate_current_lifecycle(db, operation).await?;
-    validate_exchange_binding(db, session_id, operation, sequence).await?;
     let previous = lookup(db, &operation.key).await?;
+    let session_owned = previous
+        .as_ref()
+        .is_some_and(|previous| previous.background.is_some());
+    validate_current_lifecycle(db, operation, session_owned).await?;
+    validate_exchange_binding(db, session_id, operation, sequence).await?;
     if previous.is_none()
         && db
             .select("durable_interactions")
@@ -752,10 +813,12 @@ pub async fn validate_transition(
         return Err(invalid());
     }
     // A terminal invocation cannot acquire a new wait or a second outcome.
-    if !matches!(
-        operation.transition,
-        DurableInteractionTransition::PublishContinuation { .. }
-    ) {
+    if !session_owned
+        && !matches!(
+            operation.transition,
+            DurableInteractionTransition::PublishContinuation { .. }
+        )
+    {
         let terminal = db
             .select("tool_runs")
             .columns(&["status"])
@@ -968,6 +1031,7 @@ pub async fn project(db: &dyn Database, event: &SessionEvent) -> SessionDbResult
                     event_sequence: event.sequence,
                     terminal: record.outcome.is_some(),
                     continuation_published: record.continuation_publication_id.is_some(),
+                    background: record.background.is_some(),
                 })?,
             )
             .value("record", serde_json::to_string(&record)?)

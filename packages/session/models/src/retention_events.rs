@@ -1527,6 +1527,10 @@ fn durable_interaction(
     i.nodes(1, 4)?;
     match &operation.transition {
         crate::DurableInteractionTransition::Checkpoint { payload }
+        | crate::DurableInteractionTransition::Background { payload, .. }
+        | crate::DurableInteractionTransition::Settle {
+            outcome: payload, ..
+        }
         | crate::DurableInteractionTransition::Complete {
             outcome: payload, ..
         } => {
@@ -1539,13 +1543,32 @@ fn durable_interaction(
             i.text(publication_id, 5)?;
         }
     }
-    if let crate::DurableInteractionTransition::Complete {
-        result,
-        exchange_resolution,
-        ..
-    } = &operation.transition
-    {
-        terminal_result_record_at(i, result, 5)?;
+    let exchange_resolution = match &operation.transition {
+        crate::DurableInteractionTransition::Complete {
+            result,
+            exchange_resolution,
+            ..
+        } => {
+            terminal_result_record_at(i, result, 5)?;
+            Some(exchange_resolution)
+        }
+        crate::DurableInteractionTransition::Settle {
+            exchange_resolution,
+            report,
+            ..
+        } => {
+            i.nodes(1, 5)?;
+            i.text(report, 6)?;
+            Some(exchange_resolution)
+        }
+        crate::DurableInteractionTransition::Background { title, .. } => {
+            i.nodes(1, 5)?;
+            i.text(title, 6)?;
+            None
+        }
+        _ => None,
+    };
+    if let Some(exchange_resolution) = exchange_resolution {
         i.nodes(3, 5)?;
         i.text(&exchange_resolution.invocation_id, 6)?;
         i.text(&exchange_resolution.exchange_id, 6)?;

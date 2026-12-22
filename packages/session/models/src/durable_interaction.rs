@@ -15,6 +15,10 @@ pub const MAX_DURABLE_INTERACTION_OPERATION_BYTES: usize = 192 * 1024;
 pub const MAX_DURABLE_INTERACTION_OPERATIONS: u64 = 128;
 /// Cumulative retained operation bytes allowed per interaction.
 pub const MAX_DURABLE_INTERACTION_RETAINED_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum bytes in the title of a background interaction.
+pub const MAX_BACKGROUND_INTERACTION_TITLE_BYTES: usize = 1024;
+/// Maximum bytes in the producer's report of a background interaction's outcome.
+pub const MAX_BACKGROUND_INTERACTION_REPORT_BYTES: usize = 32 * 1024;
 /// Maximum metadata entries per recovery page.
 pub const MAX_DURABLE_INTERACTION_PAGE: usize = 100;
 
@@ -73,6 +77,24 @@ pub enum DurableInteractionTransition {
         /// Caller-stable identity; retry with the identical operation.
         publication_id: String,
     },
+    /// Create the interaction as one the session owns, not its invocation: it stays open after
+    /// the invocation and its turn end, and only [`Self::Settle`] gives it an outcome.
+    Background {
+        /// Producer-owned initial checkpoint.
+        payload: DurableInteractionPayload,
+        /// Producer-written title naming the interaction to people and to the model.
+        title: String,
+    },
+    /// Seal a background interaction with its own outcome. The invocation that opened it has
+    /// its own result, so none is recorded here.
+    Settle {
+        /// Producer-defined terminal outcome.
+        outcome: DurableInteractionPayload,
+        /// Resolution of the original canonical exchange, committed with the outcome.
+        exchange_resolution: crate::ToolExchangeResolutionEvent,
+        /// The outcome as the producer reports it to the model.
+        report: String,
+    },
 }
 
 impl std::fmt::Debug for DurableInteractionTransition {
@@ -87,6 +109,14 @@ impl std::fmt::Debug for DurableInteractionTransition {
                 .debug_tuple("PublishContinuation")
                 .field(publication_id)
                 .finish(),
+            Self::Background { payload, .. } => f
+                .debug_tuple("Background")
+                .field(payload)
+                .finish_non_exhaustive(),
+            Self::Settle { outcome, .. } => f
+                .debug_tuple("Settle")
+                .field(outcome)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -132,6 +162,24 @@ pub struct DurableInteractionReceipt {
     pub tool_result_event_sequence: Option<u64>,
 }
 
+/// What a session-owned interaction carries beyond an invocation's own durable wait.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundInteractionState {
+    /// Producer-written title.
+    pub title: String,
+    /// The settled outcome as the producer reports it to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+}
+
+impl std::fmt::Debug for BackgroundInteractionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackgroundInteractionState")
+            .field("reported", &self.report.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Latest bounded recovery state, derived exclusively from canonical interaction events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableInteractionRecord {
@@ -157,6 +205,9 @@ pub struct DurableInteractionRecord {
     pub continuation_publication_id: Option<String>,
     /// Cumulative retained operation bytes; receipts are never silently truncated.
     pub retained_operation_bytes: u64,
+    /// Present when the session owns the interaction rather than its invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<BackgroundInteractionState>,
 }
 
 /// Metadata-only page query; payloads are read individually with exact keys.
@@ -181,6 +232,9 @@ pub struct DurableInteractionLocator {
     pub terminal: bool,
     /// Whether a continuation obligation has been published.
     pub continuation_published: bool,
+    /// Whether the session owns the interaction rather than its invocation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 /// Bounded recovery discovery, not execution authority or an event stream.
@@ -235,6 +289,14 @@ impl DurableInteractionKey {
 fn identity(value: &str) -> Result<(), &'static str> {
     if value.trim().is_empty() || value.len() > MAX_DURABLE_INTERACTION_ID_BYTES {
         Err("durable_interaction_identity")
+    } else {
+        Ok(())
+    }
+}
+
+fn bounded_text(value: &str, limit: usize, field: &'static str) -> Result<(), &'static str> {
+    if value.trim().is_empty() || value.len() > limit {
+        Err(field)
     } else {
         Ok(())
     }
@@ -300,6 +362,30 @@ impl DurableInteractionOperation {
             }
             DurableInteractionTransition::PublishContinuation { publication_id } => {
                 identity(publication_id)?;
+            }
+            DurableInteractionTransition::Background { payload, title } => {
+                payload.validate()?;
+                bounded_text(
+                    title,
+                    MAX_BACKGROUND_INTERACTION_TITLE_BYTES,
+                    "durable_interaction_title",
+                )?;
+            }
+            DurableInteractionTransition::Settle {
+                outcome,
+                exchange_resolution,
+                report,
+            } => {
+                outcome.validate()?;
+                identity(&exchange_resolution.exchange_id)?;
+                if exchange_resolution.invocation_id != self.key.invocation_id {
+                    return Err("durable_interaction_exchange_identity");
+                }
+                bounded_text(
+                    report,
+                    MAX_BACKGROUND_INTERACTION_REPORT_BYTES,
+                    "durable_interaction_report",
+                )?;
             }
         }
         if serde_json::to_vec(self)
