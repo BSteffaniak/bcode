@@ -288,6 +288,26 @@ fn delegates_natively(
     Ok(native_target)
 }
 
+/// What the invocation does, for the permission policy.
+///
+/// A child works in the directory it is given, so `external` directories, those outside the
+/// workspace, are declared as paths: the policy's external directory rule then decides about
+/// them as it does for any other tool.
+fn policy_operation(read_only: bool, external: Vec<String>) -> ToolPolicyOperation {
+    if read_only {
+        return ToolPolicyOperation::ReadOnly;
+    }
+    if external.is_empty() {
+        return ToolPolicyOperation::Mutating;
+    }
+    ToolPolicyOperation::Compound {
+        operations: vec![
+            ToolPolicyOperation::Mutating,
+            ToolPolicyOperation::Read { paths: external },
+        ],
+    }
+}
+
 fn prepare_simple(
     context: &NativeServiceContext,
     request: &bcode_tool::ToolPreparationRequest,
@@ -337,25 +357,26 @@ fn prepare_simple(
         )?),
         _ => None,
     };
+    let mut invocation = invocation.clone();
+    let external = if native_target {
+        invocation.bind_directories(&scope)
+    } else {
+        Vec::new()
+    };
     let read_only = invocation.read_only();
-    Ok(ToolPolicyPreparation::new(
-        !read_only,
-        if read_only {
-            ToolPolicyOperation::ReadOnly
-        } else {
-            ToolPolicyOperation::Mutating
-        },
+    Ok(
+        ToolPolicyPreparation::new(!read_only, policy_operation(read_only, external))
+            .with_descriptor(json!({
+                "simple": invocation,
+                "route_id": route_id,
+                "native_route_id": native_route_id,
+                "native_target": native_target,
+                "native_limits": native.limits,
+                "native_queue_concurrency": native.queue_concurrency,
+                "scope": scope,
+                "instance": instance,
+            })),
     )
-    .with_descriptor(json!({
-        "simple": invocation,
-        "route_id": route_id,
-        "native_route_id": native_route_id,
-        "native_target": native_target,
-        "native_limits": native.limits,
-        "native_queue_concurrency": native.queue_concurrency,
-        "scope": scope,
-        "instance": instance,
-    })))
 }
 
 pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
@@ -912,5 +933,24 @@ mod tests {
         let needed = ["delegated-binding", "start", "followup"];
         assert_eq!(route_for(&routes(&needed), &needed).unwrap(), "host-route");
         assert!(route_for(&routes(&["start", "followup"]), &needed).is_err());
+    }
+
+    #[test]
+    fn external_child_directories_are_left_to_the_permission_policy() {
+        assert_eq!(
+            policy_operation(false, Vec::new()),
+            ToolPolicyOperation::Mutating
+        );
+        assert_eq!(
+            policy_operation(false, vec!["/other/repo".into()]),
+            ToolPolicyOperation::Compound {
+                operations: vec![
+                    ToolPolicyOperation::Mutating,
+                    ToolPolicyOperation::Read {
+                        paths: vec!["/other/repo".into()]
+                    },
+                ]
+            }
+        );
     }
 }

@@ -29,8 +29,11 @@ default; external coding agents remain available as configured targets of the sa
 and no default external instance is configured. Bcode-child-only options:
 
 * `title`, `agent` (an agent profile), `model` (resolved through the model catalog), `cwd` (an
-  absolute working directory) and `worktree` (`cwd` is an existing registered worktree of the
-  parent's repository).
+  absolute working directory) and `worktree` (`cwd` must be the top directory of an existing Git
+  checkout: a worktree of the parent's repository or of another local repository). A `cwd` outside
+  the parent's workspace is declared to the permission policy as a path, by its canonical name, so
+  the agent's `external_directory` rule allows, asks about or denies it like any other tool's
+  external path. For queued tasks that decision is made when they are enqueued.
 * `worktree_name`: create a new Git worktree for the child and run it there (see
   [worktree-backed children](#worktree-backed-children)). Exclusive with `cwd` and `worktree`.
 * `permissions`: `inherit` (default), `agent_profile` or `always_ask`. See below.

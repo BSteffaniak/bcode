@@ -524,13 +524,28 @@ async fn spawn_in_directory(
         };
         let cwd = parent.working_directory;
         let path = path.clone();
+        // A delegated child may work in another local repository. The delegating tool declares
+        // that directory to the permission policy, which decides about directories outside the
+        // parent's workspace before the delegation reaches the host.
+        let delegated = request.delegation.is_some();
         let registered = tokio::task::spawn_blocking(move || {
-            bcode_worktree::validate_registered_worktree(&cwd, &path)
+            let registered = bcode_worktree::validate_registered_worktree(&cwd, &path);
+            if delegated && registered.is_err() {
+                return bcode_worktree::validate_registered_worktree(&path, &path);
+            }
+            registered
         })
         .await;
         match registered {
             Ok(Ok(worktree)) if worktree.path() == directory => {
                 request.worktree_directory = Some(directory);
+            }
+            _ if delegated => {
+                return failed(
+                    SessionSpawnStage::Preparation,
+                    "worktree_invalid",
+                    "cwd is not the top directory of a Git checkout; pass the checkout's top directory, or omit worktree to run in a plain directory",
+                );
             }
             _ => {
                 return failed(

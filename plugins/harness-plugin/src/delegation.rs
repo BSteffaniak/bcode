@@ -186,7 +186,49 @@ pub struct InterruptInput {
     pub session_id: String,
 }
 
+/// Resolve a child's directory for the permission decision and return the path to declare when it
+/// is outside `workspace`.
+///
+/// `cwd` becomes the canonical directory, so the child starts in the directory that was decided
+/// about even when the given path goes through a symbolic link. One that cannot be resolved is
+/// declared as given; starting the child refuses it.
+fn bind_directory(cwd: &mut String, workspace: &std::path::Path) -> Option<String> {
+    let directory = std::path::Path::new(cwd.as_str()).canonicalize().ok();
+    if let Some(directory) = directory
+        && let Some(text) = directory.to_str()
+    {
+        text.clone_into(cwd);
+        if workspace
+            .canonicalize()
+            .is_ok_and(|workspace| directory.starts_with(workspace))
+        {
+            return None;
+        }
+    }
+    Some(cwd.clone())
+}
+
 impl SimpleInvocation {
+    /// Bind the directories named for Bcode children to canonical paths and return those outside
+    /// the workspace, for the permission policy.
+    pub fn bind_directories(&mut self, scope: &InvocationScope) -> Vec<String> {
+        let workspace = std::path::Path::new(&scope.working_directory);
+        match self {
+            Self::Delegate(input) => input
+                .cwd
+                .iter_mut()
+                .filter_map(|cwd| bind_directory(cwd, workspace))
+                .collect(),
+            Self::Enqueue(input) => input
+                .tasks
+                .iter_mut()
+                .filter_map(|task| task.cwd.as_mut())
+                .filter_map(|cwd| bind_directory(cwd, workspace))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Parse a simplified invocation for `tool_name`.
     ///
     /// Returns `Ok(None)` for advanced `request_json` invocations of respond/interrupt.

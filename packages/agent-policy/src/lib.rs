@@ -3728,4 +3728,40 @@ mod tests {
 
         assert_eq!(result.response.decision, AgentDecision::Deny);
     }
+
+    #[test]
+    fn external_directories_named_by_a_compound_follow_the_external_directory_rule() {
+        let decide = |action, directory: &str| {
+            let config = AgentConfig {
+                accent: None,
+                tools: BTreeMap::from([("harness.delegate".to_string(), true)]),
+                permission: PermissionConfig {
+                    external_directory: action,
+                    tools: BTreeMap::from([("harness.delegate".to_string(), Action::Allow)]),
+                    ..PermissionConfig::default()
+                },
+            };
+            let mut request = path_request("harness.delegate", directory);
+            request.operation = ToolPolicyOperation::Compound {
+                operations: vec![
+                    ToolPolicyOperation::Mutating,
+                    ToolPolicyOperation::Read {
+                        paths: vec![directory.to_string()],
+                    },
+                ],
+            };
+            evaluate_tool_call(&config, &request, Path::new("/tmp/project")).response
+        };
+        let denied = decide(Action::Deny, "/tmp/other");
+        assert_eq!(denied.decision, AgentDecision::Deny);
+        assert!(denied.reason.unwrap().contains("/tmp/other"));
+        assert_eq!(
+            decide(Action::Ask, "/tmp/other").decision,
+            AgentDecision::Ask
+        );
+        assert_eq!(
+            decide(Action::Allow, "/tmp/other").decision,
+            AgentDecision::Allow
+        );
+    }
 }

@@ -1135,6 +1135,60 @@ async fn delegations_can_run_children_in_a_new_worktree() {
     drop(fixture);
 }
 
+#[tokio::test]
+async fn children_can_work_in_another_local_repository() {
+    let fixture = Fixture::new().await;
+    let home = repository();
+    let other = repository();
+    let parent = fixture
+        .state
+        .sessions
+        .create_session(None, home.path().canonicalize().unwrap())
+        .await
+        .unwrap();
+    let child_id = SessionId::new();
+    let mut request = delegate_request(child_id);
+    request.working_directory = Some(other.path().to_path_buf());
+    request.worktree = true;
+    let _: NativeAdmissionResponse = fixture
+        .ok(
+            parent.id,
+            native_delegation_contract::OP_DELEGATE.as_str(),
+            serde_json::to_value(&request).unwrap(),
+        )
+        .await;
+    let child = fixture
+        .state
+        .sessions
+        .session_summary_non_owning(child_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        child.working_directory,
+        other.path().canonicalize().unwrap()
+    );
+
+    // A directory that is not a checkout's top directory is refused with what to do.
+    let nested = other.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    for directory in [nested.as_path(), plain.path()] {
+        let mut request = delegate_request(SessionId::new());
+        request.working_directory = Some(directory.to_path_buf());
+        request.worktree = true;
+        let (code, message) = fixture
+            .failure(
+                parent.id,
+                native_delegation_contract::OP_DELEGATE.as_str(),
+                serde_json::to_value(request).unwrap(),
+            )
+            .await;
+        assert_eq!(code, "native_delegation_spawn_failed");
+        assert!(message.contains("top directory"), "{message}");
+    }
+    drop(fixture);
+}
+
 const GIB: u64 = 1024 * 1024 * 1024;
 
 #[tokio::test]

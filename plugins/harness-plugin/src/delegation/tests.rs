@@ -750,3 +750,39 @@ fn result_reads_past_empty_committed_batches_until_the_cursor_stops() {
     assert_eq!(outcome.output["latest_result"], "reply batched");
     assert_eq!(outcome.output["cursor"], "3");
 }
+
+#[test]
+fn directories_outside_the_workspace_are_declared_by_their_real_path() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let inside = workspace.path().join("nested");
+    std::fs::create_dir(&inside).unwrap();
+    let link = workspace.path().join("link");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    let scope = InvocationScope {
+        parent_session_id: SessionId::new().to_string(),
+        working_directory: workspace.path().to_str().unwrap().into(),
+    };
+    let real = outside.path().canonicalize().unwrap();
+    let real = real.to_str().unwrap();
+    let bind = |cwd: &std::path::Path| {
+        let mut invocation = SimpleInvocation::parse(
+            DELEGATE_TOOL,
+            &serde_json::json!({"prompt": "work", "cwd": cwd}),
+        )
+        .unwrap()
+        .unwrap();
+        let external = invocation.bind_directories(&scope);
+        let SimpleInvocation::Delegate(input) = invocation else {
+            panic!("delegate");
+        };
+        (external, input.cwd.unwrap())
+    };
+    assert_eq!(bind(&inside).0, Vec::<String>::new());
+    assert_eq!(
+        bind(outside.path()),
+        (vec![real.to_owned()], real.to_owned())
+    );
+    // A link inside the workspace does not hide where the child would work.
+    assert_eq!(bind(&link), (vec![real.to_owned()], real.to_owned()));
+}
