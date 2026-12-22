@@ -2356,7 +2356,8 @@ fn grep_files_with_rg(
     if let Some(glob) = &request.glob {
         command.arg("--glob").arg(glob);
     }
-    command.arg(&request.pattern).arg(&request.path);
+    // `--` ends the options: a pattern may start with a minus.
+    command.arg("--").arg(&request.pattern).arg(&request.path);
     let output = run_external_command(command, request.timeout_ms)?;
     if output.exit_code == Some(127) {
         return Ok(None);
@@ -4062,6 +4063,25 @@ mod tests {
         assert_eq!(response.contents, "tail");
         assert_eq!(response.total_bytes, 16);
         assert!(response.truncated);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn grep_accepts_a_pattern_that_starts_with_a_minus() {
+        let root = temp_dir("grep-minus");
+        std::fs::write(root.join("points.txt"), "x = -2.5\n").expect("file");
+        let request = GrepRequest {
+            path: root.clone(),
+            pattern: "-2.5".to_string(),
+            glob: None,
+            ignore_case: false,
+            max_matches: Some(10),
+            timeout_ms: None,
+        };
+        // Absent where ripgrep is not installed.
+        if let Some(response) = grep_files_with_rg(&request, 10).expect("grep") {
+            assert_eq!(response.matches.len(), 1, "{:?}", response.message);
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
