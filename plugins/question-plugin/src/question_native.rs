@@ -368,7 +368,8 @@ pub fn question_interaction_registry() -> bcode_plugin_sdk::interaction::PluginI
 pub fn question_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
     let mut registry = bcode_plugin_sdk::tui::PluginTuiRegistry::default();
     question_tui::register_keymap(&mut registry);
-    registry.register_interactive_surface::<
+    // Questions wait durably, so terminals open them from the committed snapshot.
+    registry.register_canonical_interactive_surface::<
         question_interaction::QuestionInteractionController,
         question_tui::QuestionTerminalRenderer,
     >();
@@ -401,6 +402,27 @@ mod tests {
             serde_json::to_value(live).unwrap(),
             serde_json::to_value(recovered).unwrap()
         );
+    }
+
+    /// A pending question is always a durable wait, which a terminal opens from the committed
+    /// snapshot. Without a renderer for it the question can be seen but never answered.
+    #[cfg(feature = "tui")]
+    #[test]
+    fn terminal_opens_a_question_from_its_committed_snapshot() {
+        let controller =
+            question_interaction::QuestionInteractionController::new(outcome_request());
+        let snapshot = serde_json::to_value(controller.snapshot()).unwrap();
+        let registry = question_tui_registry();
+        let mut open =
+            Box::pin(registry.open_canonical(crate::QUESTION_INTERACTION_KIND, snapshot));
+        let std::task::Poll::Ready(surface) = open
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        else {
+            panic!("opening a committed question performs no asynchronous work");
+        };
+        let mut surface = surface.expect("the question renderer opens committed snapshots");
+        assert!(surface.preferred_height(80) > 0);
     }
 
     fn outcome_request() -> NormalizedQuestionRequest {

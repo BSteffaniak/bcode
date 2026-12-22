@@ -1901,6 +1901,79 @@ mod tests {
             .join("\n")
     }
 
+    /// A pending question is a durable wait whose committed view has no focus. The terminal
+    /// keeps its own focus and unsent input across acknowledgements, so keys pressed while a
+    /// commit is in flight are neither lost nor applied to the wrong control.
+    #[test]
+    fn committed_question_keeps_focus_and_input_across_acknowledgements() {
+        fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+            let std::task::Poll::Ready(value) = Box::pin(future)
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            else {
+                panic!("opening a committed question performs no asynchronous work");
+            };
+            value
+        }
+        let request = crate::parse_question_request(serde_json::json!({"questions": [{
+            "question": "Proceed?",
+            "options": [{"label": "Yes", "value": "yes"}, {"label": "No", "value": "no"}],
+            "custom": true,
+        }]}))
+        .expect("request");
+        let mut server = QuestionInteractionController::new(request);
+        let registry = crate::question_tui_registry();
+        let mut surface = ready(registry.open_canonical(
+            crate::QUESTION_INTERACTION_KIND,
+            serde_json::to_value(server.snapshot()).unwrap(),
+        ))
+        .expect("surface");
+        let mut commit = |surface: &mut bcode_plugin_sdk::tui::BoxedPluginTuiSurface| {
+            let input = surface.take_canonical_input().expect("unsent input");
+            let output = server.handle_input(input);
+            // The durable view always focuses the first control.
+            server.handle_input(InteractionInput::Focus {
+                control_id: option_control_id(0, 0),
+            });
+            surface
+                .apply_canonical_snapshot(serde_json::to_value(server.snapshot()).unwrap())
+                .expect("acknowledged");
+            (output, server.snapshot())
+        };
+
+        // As the terminal routes keys: the focused editor first, then the form.
+        let press = |surface: &mut bcode_plugin_sdk::tui::BoxedPluginTuiSurface, event: Event| {
+            let edited = surface.focused_text_field_event(&event, &TestHost);
+            if edited.outcome == bmux_tui::event::EventOutcome::Ignored {
+                surface.handle_event_result(&event, &TestHost);
+            }
+        };
+
+        // Focus is this terminal's own: moving it sends nothing.
+        press(&mut surface, key(KeyCode::Tab));
+        assert_eq!(surface.take_canonical_input(), None);
+        // It selects the second option, and keeps its focus when that is acknowledged.
+        press(&mut surface, key(KeyCode::Space));
+        let (_, view) = commit(&mut surface);
+        assert_eq!(view.answers[0].selected, ["no"]);
+        // Typing ahead of the commits sends the whole text once.
+        press(&mut surface, key(KeyCode::Tab));
+        for letter in ['a', 'b', 'c'] {
+            press(&mut surface, key(KeyCode::Char(letter)));
+        }
+        let (_, view) = commit(&mut surface);
+        assert_eq!(view.answers[0].custom.as_deref(), Some("abc"));
+        assert_eq!(surface.take_canonical_input(), None);
+        // Tab reaches Submit, which answers with what was committed.
+        press(&mut surface, key(KeyCode::Tab));
+        press(&mut surface, key(KeyCode::Enter));
+        let (output, _) = commit(&mut surface);
+        assert!(
+            matches!(output, InteractionOutput::Submitted { .. }),
+            "{output:?}"
+        );
+    }
+
     const fn key(key: KeyCode) -> Event {
         Event::Key(KeyStroke {
             key,

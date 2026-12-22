@@ -49,6 +49,14 @@ pub trait PluginInteraction: Send + 'static {
         let _ = snapshot;
         None
     }
+
+    /// The control focused in `snapshot`, so an attachment can keep its own focus when a
+    /// durable view, which has none, replaces the snapshot.
+    #[must_use]
+    fn focused_control(snapshot: &Self::Snapshot) -> Option<InteractionControlId> {
+        let _ = snapshot;
+        None
+    }
 }
 
 /// Advertised local adapter route for one opaque exchange schema/version.

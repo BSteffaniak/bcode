@@ -723,6 +723,10 @@ impl PluginInteraction for QuestionInteractionController {
     fn restore_snapshot(snapshot: serde_json::Value) -> Option<Self> {
         Self::from_snapshot(serde_json::from_value(snapshot).ok()?).ok()
     }
+
+    fn focused_control(snapshot: &Self::Snapshot) -> Option<InteractionControlId> {
+        Some(snapshot.focused_control_id.clone())
+    }
 }
 
 /// Return a stable question option control id.

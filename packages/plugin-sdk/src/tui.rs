@@ -2360,7 +2360,10 @@ where
     R: TerminalInteractionRenderer<C>,
 {
     controller: Option<C>,
-    canonical_input: Option<InteractionInput>,
+    /// Semantic inputs of a durable interaction not yet handed to the host, oldest first.
+    canonical_inputs: std::collections::VecDeque<InteractionInput>,
+    /// A terminal input was handed over; only an acknowledged snapshot accepts more.
+    closing: bool,
     decode_snapshot: Option<CanonicalSnapshotDecoder<C::Snapshot>>,
     snapshot: C::Snapshot,
     renderer: R,
@@ -2378,7 +2381,8 @@ where
         let snapshot = controller.snapshot();
         Self {
             controller: Some(controller),
-            canonical_input: None,
+            canonical_inputs: std::collections::VecDeque::new(),
+            closing: false,
             decode_snapshot: None,
             snapshot,
             renderer,
@@ -2398,10 +2402,7 @@ where
 
     fn apply_input(&mut self, input: InteractionInput) -> PluginTuiAction {
         let Some(controller) = self.controller.as_mut() else {
-            if self.canonical_input.is_none() {
-                self.canonical_input = Some(input);
-            }
-            return PluginTuiAction::None;
+            return self.apply_canonical_input(input);
         };
         let output = controller.handle_input(input);
         self.snapshot = controller.snapshot();
@@ -2409,6 +2410,56 @@ where
             self.work_shape.snapshot_materializations.saturating_add(1);
         self.invalidate_measurement();
         plugin_tui_action_from_interaction_output(output)
+    }
+
+    /// Apply input to a durable interaction. Presentation input (focus) stays with this
+    /// attachment. Semantic input is shown at once and queued for the host; ending the
+    /// interaction is only ever shown from an acknowledged snapshot.
+    fn apply_canonical_input(&mut self, input: InteractionInput) -> PluginTuiAction {
+        if self.closing {
+            return PluginTuiAction::None;
+        }
+        let Some(mut controller) = self.restored_controller() else {
+            // Without a local controller, one unacknowledged input at a time.
+            if self.canonical_inputs.is_empty() {
+                self.canonical_inputs.push_back(input);
+            }
+            return PluginTuiAction::None;
+        };
+        let presentation = matches!(
+            input,
+            InteractionInput::Focus { .. }
+                | InteractionInput::Navigate { .. }
+                | InteractionInput::Blur { .. }
+                | InteractionInput::Tick
+        );
+        match controller.handle_input(input.clone()) {
+            InteractionOutput::None => return PluginTuiAction::None,
+            InteractionOutput::Redraw => self.snapshot = controller.snapshot(),
+            InteractionOutput::Submitted { .. } | InteractionOutput::Cancelled => {
+                self.closing = true;
+            }
+        }
+        if !presentation {
+            // Typing replaces the text not yet handed over instead of queueing every key.
+            if let (
+                Some(InteractionInput::Change { control_id, .. }),
+                InteractionInput::Change {
+                    control_id: next, ..
+                },
+            ) = (self.canonical_inputs.back(), &input)
+                && control_id == next
+            {
+                self.canonical_inputs.pop_back();
+            }
+            self.canonical_inputs.push_back(input);
+        }
+        self.invalidate_measurement();
+        PluginTuiAction::Redraw
+    }
+
+    fn restored_controller(&self) -> Option<C> {
+        C::restore_snapshot(serde_json::to_value(&self.snapshot).ok()?)
     }
 
     fn apply_terminal_input(&mut self, input: TerminalInteractionInput) -> PluginTuiEventResult {
@@ -2443,14 +2494,34 @@ where
     R: TerminalInteractionRenderer<C>,
 {
     fn take_canonical_input(&mut self) -> Option<InteractionInput> {
-        self.canonical_input.take()
+        self.canonical_inputs.pop_front()
     }
 
     fn apply_canonical_snapshot(&mut self, snapshot: serde_json::Value) -> Result<(), String> {
         let decode = self
             .decode_snapshot
             .ok_or("canonical terminal presentation unsupported")?;
+        let focused = C::focused_control(&self.snapshot);
         self.snapshot = decode(snapshot).map_err(|error| error.to_string())?;
+        self.closing = false;
+        // The durable view knows neither this attachment's focus nor its unsent input.
+        if let Some(mut controller) = self.restored_controller() {
+            for input in &self.canonical_inputs {
+                if matches!(
+                    controller.handle_input(input.clone()),
+                    InteractionOutput::Submitted { .. } | InteractionOutput::Cancelled
+                ) {
+                    self.closing = true;
+                    break;
+                }
+            }
+            if let Some(control_id) = focused {
+                controller.handle_input(InteractionInput::Focus { control_id });
+            }
+            if !self.closing {
+                self.snapshot = controller.snapshot();
+            }
+        }
         self.invalidate_measurement();
         Ok(())
     }
@@ -3262,7 +3333,8 @@ mod typed_interaction_surface_tests {
         let _guard = TEST_COUNTERS.lock().expect("test counter lock");
         let mut surface = TypedTerminalInteractionSurface::<CountingController, CountingRenderer> {
             controller: None,
-            canonical_input: None,
+            canonical_inputs: std::collections::VecDeque::new(),
+            closing: false,
             decode_snapshot: Some(serde_json::from_value::<usize>),
             snapshot: 7,
             renderer: CountingRenderer,
@@ -3471,7 +3543,8 @@ where
             let snapshot = serde_json::from_value::<C::Snapshot>(snapshot)?;
             Ok(Box::new(TypedTerminalInteractionSurface::<C, R> {
                 controller: None,
-                canonical_input: None,
+                canonical_inputs: std::collections::VecDeque::new(),
+                closing: false,
                 decode_snapshot: Some(serde_json::from_value::<C::Snapshot>),
                 snapshot,
                 renderer: R::default(),

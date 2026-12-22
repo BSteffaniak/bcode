@@ -377,6 +377,32 @@ impl NativeDurableSurface {
                 self.painted_revision = state.view.revision;
             }
         }
+        drop(state);
+        self.send_next();
+    }
+
+    /// Hand the renderer's oldest unsent input to the commit task, one at a time.
+    fn send_next(&mut self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.pending.is_some()
+            || state.failure.is_some()
+            || state.view.revision != self.painted_revision
+        {
+            return;
+        }
+        let Some(input) = self.renderer.take_canonical_input() else {
+            return;
+        };
+        match state.admit(input) {
+            Ok(request) => {
+                if self.sender.try_send(request).is_err() {
+                    state.failure = Some(InteractionControllerError::Unavailable);
+                }
+            }
+            Err(error) => state.failure = Some(error),
+        }
     }
 
     fn start(
@@ -498,25 +524,16 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for NativeDurableSurface {
         host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
     ) -> PluginTuiAction {
         self.refresh();
-        if self.state.lock().map_or(true, |state| {
-            state.pending.is_some() || state.failure.is_some()
-        }) {
+        if self
+            .state
+            .lock()
+            .map_or(true, |state| state.failure.is_some())
+        {
             return PluginTuiAction::None;
         }
         let result =
             super::plugin_surface_host::compose_surface_input(self.renderer.as_mut(), event, host);
-        if let Some(input) = self.renderer.take_canonical_input()
-            && let Ok(mut state) = self.state.lock()
-        {
-            match state.admit(input) {
-                Ok(request) => {
-                    if self.sender.try_send(request).is_err() {
-                        state.failure = Some(InteractionControllerError::Unavailable);
-                    }
-                }
-                Err(error) => state.failure = Some(error),
-            }
-        }
+        self.send_next();
         // Canonical terminal publication is delivered by the receipt path, never a local Close.
         match result.action {
             PluginTuiAction::Redraw => PluginTuiAction::Redraw,
