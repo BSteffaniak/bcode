@@ -312,27 +312,31 @@ impl NativeEnqueueRequest {
         }
         let mut ids = std::collections::BTreeSet::new();
         let mut keys = std::collections::BTreeSet::new();
-        for task in &self.tasks {
-            task.request.validate()?;
+        for (index, task) in self.tasks.iter().enumerate() {
+            let at = |reason: String| format!("tasks[{index}]: {reason}");
+            task.request.validate().map_err(at)?;
             if task.request.cancel_with_turn {
-                return Err(
+                return Err(at(
                     "queued tasks cannot use cancel_with_turn: they outlive the enqueuing turn"
                         .into(),
-                );
+                ));
             }
             validate_task_fields(
                 task.key.as_deref(),
                 task.priority,
                 &task.depends_on,
                 &task.ledger_refs,
-            )?;
+            )
+            .map_err(at)?;
             if !ids.insert(task.request.child_id) {
-                return Err("duplicate task in one enqueue request".into());
+                return Err(at("duplicate task in one enqueue request".into()));
             }
             if let Some(key) = &task.key
                 && !keys.insert(key.as_str())
             {
-                return Err("duplicate task key in one enqueue request".into());
+                return Err(at(format!(
+                    "duplicate task key {key} in one enqueue request"
+                )));
             }
         }
         Ok(())

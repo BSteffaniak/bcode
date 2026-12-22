@@ -187,6 +187,9 @@ omitted.
 
 ## Failures
 
+Invalid arguments are refused before permission is asked, naming the field and the reason, for
+example `tasks[2].priority: invalid type: string "high", expected i32`.
+
 Refused operations return a fixed `code` plus a host-authored `detail`: one line of at most 512
 bytes built from fixed text, typed codes and caller-supplied identities, such as the inner
 spawn stage and code of `native_delegation_spawn_failed`, why the parent's account cannot be

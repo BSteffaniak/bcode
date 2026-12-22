@@ -140,7 +140,9 @@ pub fn identity(value: &str, field: &str) -> Result<(), String> {
         || value.trim() != value
         || value.chars().any(char::is_control)
     {
-        return Err(format!("invalid {field}"));
+        return Err(format!(
+            "invalid {field}: it must be 1 to {MAX_DELEGATION_ID_BYTES} bytes without surrounding spaces, line breaks or control characters"
+        ));
     }
     Ok(())
 }
@@ -175,7 +177,9 @@ fn prompt(value: &str) -> Result<(), String> {
         return Err("prompt must not be empty".into());
     }
     if value.len() > MAX_DELEGATION_PROMPT_BYTES {
-        return Err("prompt exceeds bound".into());
+        return Err(format!(
+            "prompt must be at most {MAX_DELEGATION_PROMPT_BYTES} bytes"
+        ));
     }
     Ok(())
 }

@@ -126,6 +126,14 @@ impl EnqueueInput {
         invocation_id: &str,
         settings: NativeSettings,
     ) -> Result<NativeEnqueueRequest, String> {
+        for (index, task) in self.tasks.iter().enumerate() {
+            crate::delegation::validate_directory_options(
+                task.cwd.as_deref(),
+                task.worktree,
+                task.worktree_name.as_deref(),
+            )
+            .map_err(|reason| format!("tasks[{index}]: {reason}"))?;
+        }
         let tasks = self
             .tasks
             .iter()
@@ -561,6 +569,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rejected_enqueue_arguments_name_the_field_and_the_reason() {
+        let refusal = |arguments: Value| {
+            crate::delegation::SimpleInvocation::parse(ENQUEUE_TOOL, &arguments).unwrap_err()
+        };
+        let wrong_type =
+            refusal(json!({"tasks":[{"prompt":"a"},{"prompt":"b","priority":"high"}]}));
+        assert!(wrong_type.contains("tasks[1].priority"), "{wrong_type}");
+        assert!(wrong_type.contains("expected i32"), "{wrong_type}");
+        let missing = refusal(json!({"tasks":[{"title":"no prompt"}]}));
+        assert!(missing.contains("tasks[0]"), "{missing}");
+        assert!(missing.contains("missing field `prompt`"), "{missing}");
+        let unknown = refusal(json!({"tasks":[{"prompt":"a","working_dir":"/x"}]}));
+        assert!(unknown.contains("unknown field `working_dir`"), "{unknown}");
+        let relative = refusal(json!({"tasks":[{"prompt":"a"},{"prompt":"b","cwd":"x"}]}));
+        assert_eq!(relative, "tasks[1]: cwd must be an absolute path");
+        let mixed = refusal(json!({"tasks":[{"prompt":"a","cwd":"/x","worktree_name":"n"}]}));
+        assert!(
+            mixed.starts_with("tasks[0]: worktree_name creates a new worktree"),
+            "{mixed}"
+        );
+        let title = refusal(json!({"tasks":[{"prompt":"a","title":" padded "}]}));
+        assert!(title.starts_with("tasks[0]: invalid title"), "{title}");
+        let long = refusal(json!({"tasks": "x".repeat(4096)}));
+        assert!(long.len() <= 512, "{long}");
     }
 
     #[test]

@@ -186,6 +186,54 @@ pub struct InterruptInput {
     pub session_id: String,
 }
 
+/// Longest explanation of invalid arguments, in bytes.
+const MAX_ARGUMENT_ERROR_BYTES: usize = 512;
+
+/// Decode a tool's arguments, naming the field that is wrong and why.
+fn arguments_of<T: serde::de::DeserializeOwned>(
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<T, String> {
+    serde_path_to_error::deserialize(arguments).map_err(|error| {
+        let path = error.path().to_string();
+        let at = if path == "." {
+            String::new()
+        } else {
+            format!(" at {path}")
+        };
+        bcode_session_models::delegation::bounded_single_line(
+            &format!("invalid {tool_name} arguments{at}: {}", error.inner()),
+            MAX_ARGUMENT_ERROR_BYTES,
+        )
+    })
+}
+
+/// Check the directory options of a Bcode child, by their tool names.
+///
+/// # Errors
+///
+/// * `worktree_name` with `cwd` or `worktree`, a relative `cwd`, or `worktree` without `cwd`.
+pub fn validate_directory_options(
+    cwd: Option<&str>,
+    worktree: Option<bool>,
+    worktree_name: Option<&str>,
+) -> Result<(), String> {
+    let worktree = worktree.unwrap_or(false);
+    if worktree_name.is_some() && (cwd.is_some() || worktree) {
+        return Err(
+            "worktree_name creates a new worktree, so it cannot be combined with cwd or worktree"
+                .into(),
+        );
+    }
+    match cwd {
+        Some(cwd) if !std::path::Path::new(cwd).is_absolute() => {
+            Err("cwd must be an absolute path".into())
+        }
+        None if worktree => Err("worktree requires cwd, the existing checkout to use".into()),
+        _ => Ok(()),
+    }
+}
+
 /// Resolve a child's directory for the permission decision and return the path to declare when it
 /// is outside `workspace`.
 ///
@@ -238,44 +286,21 @@ impl SimpleInvocation {
     /// * Rejects unknown tools, unknown fields and malformed or oversized inputs.
     /// * Rejects respond inputs that do not choose exactly one of `approve` or `answer`.
     pub fn parse(tool_name: &str, arguments: &Value) -> Result<Option<Self>, String> {
-        let invalid = |_| format!("invalid {tool_name} arguments");
         let invocation = match tool_name {
-            DELEGATE_TOOL => {
-                Self::Delegate(serde_json::from_value(arguments.clone()).map_err(invalid)?)
-            }
-            CONTINUE_TOOL => {
-                Self::Continue(serde_json::from_value(arguments.clone()).map_err(invalid)?)
-            }
-            RESULT_TOOL => {
-                Self::Result(serde_json::from_value(arguments.clone()).map_err(invalid)?)
-            }
+            DELEGATE_TOOL => Self::Delegate(arguments_of(tool_name, arguments)?),
+            CONTINUE_TOOL => Self::Continue(arguments_of(tool_name, arguments)?),
+            RESULT_TOOL => Self::Result(arguments_of(tool_name, arguments)?),
             "harness.respond" | "harness.interrupt" if arguments.get("request_json").is_some() => {
                 return Ok(None);
             }
-            "harness.respond" => {
-                Self::Respond(serde_json::from_value(arguments.clone()).map_err(invalid)?)
-            }
-            "harness.interrupt" => {
-                Self::Interrupt(serde_json::from_value(arguments.clone()).map_err(invalid)?)
-            }
-            crate::native::WAIT_TOOL => {
-                Self::Wait(serde_json::from_value(arguments.clone()).map_err(invalid)?)
-            }
-            crate::native::CONTEXT_TOOL => {
-                Self::Context(serde_json::from_value(arguments.clone()).map_err(invalid)?)
-            }
-            crate::queue::ENQUEUE_TOOL => {
-                Self::Enqueue(serde_json::from_value(arguments.clone()).map_err(invalid)?)
-            }
-            crate::queue::QUEUE_TOOL => {
-                Self::Queue(serde_json::from_value(arguments.clone()).map_err(invalid)?)
-            }
-            crate::queue::DEQUEUE_TOOL => {
-                Self::Dequeue(serde_json::from_value(arguments.clone()).map_err(invalid)?)
-            }
-            crate::queue::DISPATCH_TOOL => {
-                Self::Dispatch(serde_json::from_value(arguments.clone()).map_err(invalid)?)
-            }
+            "harness.respond" => Self::Respond(arguments_of(tool_name, arguments)?),
+            "harness.interrupt" => Self::Interrupt(arguments_of(tool_name, arguments)?),
+            crate::native::WAIT_TOOL => Self::Wait(arguments_of(tool_name, arguments)?),
+            crate::native::CONTEXT_TOOL => Self::Context(arguments_of(tool_name, arguments)?),
+            crate::queue::ENQUEUE_TOOL => Self::Enqueue(arguments_of(tool_name, arguments)?),
+            crate::queue::QUEUE_TOOL => Self::Queue(arguments_of(tool_name, arguments)?),
+            crate::queue::DEQUEUE_TOOL => Self::Dequeue(arguments_of(tool_name, arguments)?),
+            crate::queue::DISPATCH_TOOL => Self::Dispatch(arguments_of(tool_name, arguments)?),
             crate::ledger::LEDGER_TOOL => {
                 Self::Ledger(crate::ledger::LedgerInput::parse(arguments)?)
             }
@@ -291,6 +316,11 @@ impl SimpleInvocation {
                 if let Some(instance) = &input.instance_id {
                     identity(instance, "instance_id")?;
                 }
+                validate_directory_options(
+                    input.cwd.as_deref(),
+                    input.worktree,
+                    input.worktree_name.as_deref(),
+                )?;
                 prompt(&input.prompt)
             }
             Self::Continue(input) => {
@@ -391,7 +421,9 @@ fn prompt(value: &str) -> Result<(), String> {
         return Err("prompt must not be empty".into());
     }
     if value.len() > MAX_HARNESS_TEXT_BYTES {
-        return Err("prompt exceeds bound".into());
+        return Err(format!(
+            "prompt must be at most {MAX_HARNESS_TEXT_BYTES} bytes"
+        ));
     }
     Ok(())
 }
