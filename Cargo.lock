@@ -4076,6 +4076,7 @@ dependencies = [
  "bcode_tui_components",
  "bcode_workflow_models",
  "bmux_keyboard",
+ "bmux_plugin_sdk",
  "bmux_pty",
  "bmux_terminal_grid",
  "bmux_tui",

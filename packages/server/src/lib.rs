@@ -54790,23 +54790,17 @@ library = "test"
     /// The fixture must not change the identity, version, roles, required capabilities or
     /// service contracts the implementation was built for.
     ///
-    /// The fixture is built through the same SDK manifest adapter as the shell's own
-    /// `plugin_definition()` (projection of product service declarations plus declaration
-    /// validation, with the shell's real component registrations). Overwriting
+    /// The fixture is built exactly as the shell's own `plugin_definition()` is (projection of
+    /// product service declarations plus declaration validation, with the shell's real
+    /// contracts and frontend registrations). Overwriting
     /// `metadata.manifest_toml` on an already-built definition would embed an unprojected
     /// declaration that the shared factory rejects.
     fn shell_definition_declaring(
         manifest_toml: &str,
     ) -> bcode_plugin_sdk::definition::PluginDefinition {
-        use bcode_plugin_sdk::RustPlugin as _;
-        use bcode_plugin_sdk::definition::concurrent_plugin_definition_from_manifest;
-        use bcode_shell_plugin::ShellPlugin;
         let production = bcode_shell_plugin::plugin_definition();
-        let definition = concurrent_plugin_definition_from_manifest::<ShellPlugin>(
-            manifest_toml,
-            ShellPlugin::component_registrations(),
-        )
-        .expect("fixture shell manifest declaration");
+        let definition = bcode_shell_plugin::plugin_definition_declaring(manifest_toml)
+            .expect("fixture shell manifest declaration");
         assert_eq!(definition.metadata.plugin_id, production.metadata.plugin_id);
         assert_eq!(definition.metadata.version, production.metadata.version);
         assert_eq!(definition.metadata.roles, production.metadata.roles);

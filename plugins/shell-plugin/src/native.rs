@@ -10,6 +10,7 @@ use bcode_tool::{
     ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage, ToolInvocationRequest,
     ToolInvocationResponse, ToolInvocationResult, ToolList,
 };
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use contracts::{
     DEFAULT_SHELL_TIMEOUT_MS, SHELL_INVOCATION_INPUT_SCHEMA, SHELL_RECORDING_CONTENT_TYPE,
     SHELL_RECORDING_REF_KEY, SHELL_RUN_SCHEMA, SHELL_RUN_TOOL_NAME, SHELL_SCHEMA_VERSION,
@@ -42,34 +43,125 @@ const DAEMON_PRIVATE_ENV_VARS: &[&str] = &[
     "GH_TOKEN",
 ];
 
+const SHELL_PLUGIN_ID: &str = "bcode.shell";
+
 /// shell plugin.
 #[derive(Default)]
 pub struct ShellPlugin;
 
-impl ConcurrentRustPlugin for ShellPlugin {
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        invoke_shell_service(&context)
+impl Plugin for ShellPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_tool::contract::v2::Tool>()
+            .provide::<dyn bcode_workflow_models::contract::step::v1::WorkflowStep>()
+            .provide::<dyn bcode_plugin_sdk::background_job::contract::v1::BackgroundJob>();
+    }
+    // Background jobs are durable: they outlive the plugin and the daemon, so deactivation
+    // stops nothing.
+}
+
+/// The shell tools. Each invocation runs with the host-resolved product context of its call:
+/// the same policy, sandboxing, environment and authorization checks as every packaging.
+impl bcode_tool::contract::v2::Tool for ShellPlugin {
+    fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
+        std::future::ready(Ok(list_tools()))
     }
 
-    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
-        // Background jobs are durable: they outlive the plugin and the daemon.
-        Ok(())
+    fn prepare_tool(
+        &self,
+        _cx: &Call,
+        request: bcode_tool::ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
+        std::future::ready(
+            prepare_shell_tool(&request).map_err(|response| service_error(&response)),
+        )
+    }
+
+    fn invoke_tool(
+        &self,
+        cx: &Call,
+        request: ToolInvocationRequest,
+        events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
+        std::future::ready(
+            bcode_plugin_sdk::definition::product_service_context(
+                cx,
+                SHELL_PLUGIN_ID,
+                bcode_tool::contract::INTERFACE_ID_STR,
+                bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
+                ServiceEventEmitter::from_tool_events(events),
+            )
+            .map(|context| invoke_tool(&context, request))
+            .map_err(|error| author::Error::service("unavailable", error.message())),
+        )
     }
 }
 
-impl RustPlugin for ShellPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        crate::product_registrations()
+/// `shell.exec` workflow steps.
+impl bcode_workflow_models::contract::step::v1::WorkflowStep for ShellPlugin {
+    fn describe(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<
+        Output = author::Result<bcode_workflow_models::contract::step::StepKindsDescription>,
+    > + Send {
+        std::future::ready(Ok(crate::workflow_step::describe()))
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        invoke_shell_service(&context)
+    fn run(
+        &self,
+        _cx: &Call,
+        request: bcode_workflow_models::contract::step::StepRunRequest,
+    ) -> impl Future<Output = author::Result<bcode_workflow_models::contract::step::StepRunResponse>>
+    + Send {
+        std::future::ready(Ok(crate::workflow_step::jobs().run(&request)))
     }
 
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        // Background jobs are durable: they outlive the plugin and the daemon.
-        Ok(())
+    fn abort(
+        &self,
+        _cx: &Call,
+        request: bcode_workflow_models::contract::step::StepAbortRequest,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        crate::workflow_step::jobs().abort(&request);
+        std::future::ready(Ok(()))
     }
+}
+
+/// Status and termination of background shell jobs.
+impl bcode_plugin_sdk::background_job::contract::v1::BackgroundJob for ShellPlugin {
+    fn status(
+        &self,
+        _cx: &Call,
+        request: bcode_plugin_sdk::background_job::JobRequest,
+    ) -> impl Future<Output = author::Result<bcode_plugin_sdk::background_job::StatusResponse>> + Send
+    {
+        std::future::ready(Ok(crate::background::jobs().status(&request)))
+    }
+
+    fn terminate(
+        &self,
+        _cx: &Call,
+        request: bcode_plugin_sdk::background_job::JobRequest,
+    ) -> impl Future<Output = author::Result<bcode_plugin_sdk::background_job::TerminateResponse>> + Send
+    {
+        std::future::ready(Ok(crate::background::jobs().terminate(&request)))
+    }
+}
+
+/// A refusal response as the author error a generated provider answers with.
+fn service_error(response: &ServiceResponse) -> author::Error {
+    response.error.as_ref().map_or_else(
+        || author::Error::failed("refused without an error"),
+        |error| author::Error::service(error.code.clone(), error.message.clone()),
+    )
+}
+
+/// Answer one service request with checked frames through the same handlers the generated
+/// providers use; the crate's authorization parity and command tests drive the plugin here.
+#[doc(hidden)]
+#[must_use]
+pub fn invoke_service(context: &NativeServiceContext) -> ServiceResponse {
+    invoke_shell_service(context)
 }
 
 fn invoke_shell_service(context: &NativeServiceContext) -> ServiceResponse {
@@ -2870,40 +2962,53 @@ fn file_storage_uri(path: &Path) -> Option<String> {
         .map(|uri| uri.to_string())
 }
 
-// Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(concurrent ShellPlugin, include_str!("../bcode-plugin.toml"));
-
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            bcode_workflow_models::contract::step::INTERFACE_ID,
-            bcode_workflow_models::contract::step::SERVICE_CONTRACT,
-            bcode_workflow_models::bpdl::SERVICE_PACKAGES,
-        ));
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(shell_tui_registry),
-        ..registrations
+        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     };
+    #[cfg(not(feature = "tui"))]
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     registrations
 }
 
-/// Bind this implementation to the host's invocation-scoped capability resolver.
-/// The resolver must retain live cancellation, caller provenance and authorized bridges.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::concurrent_plugin_definition_with_host::<ShellPlugin>(
-        plugin_definition().metadata,
-        host,
+/// The shell's definition declared by `manifest`: the same implementation and contracts as
+/// [`plugin_definition`], for hosts and fixtures that extend its declaration.
+///
+/// # Errors
+/// Returns an error when `manifest` is not a valid declaration of the shell's contracts.
+pub fn plugin_definition_declaring(
+    manifest: &str,
+) -> bcode_plugin_sdk::definition::PluginResult<bcode_plugin_sdk::definition::PluginDefinition> {
+    static SERVICES: &[bmux_plugin_sdk::ServiceInterfaceDescriptor] = &[
+        bcode_tool::contract::SERVICE_DESCRIPTOR,
+        bcode_workflow_models::contract::step::SERVICE_DESCRIPTOR,
+        bcode_plugin_sdk::background_job::contract::SERVICE_DESCRIPTOR,
+    ];
+    static PACKAGES: &[&str] = &[
+        bcode_tool::bpdl::SERVICE_PACKAGES,
+        bcode_workflow_models::bpdl::SERVICE_PACKAGES,
+        bcode_plugin_sdk::background_job::bpdl::SERVICE_PACKAGES,
+    ];
+    bcode_plugin_sdk::definition::declared_plugin_definition_with_frontend::<ShellPlugin>(
+        manifest,
+        SERVICES,
+        PACKAGES,
+        product_registrations(),
     )
 }
+
+/// This crate's plugin definition (inert until the host creates an instance).
+///
+/// # Panics
+/// Panics when the embedded declaration is invalid, which the crate's tests catch.
+#[must_use]
+pub fn plugin_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
+    plugin_definition_declaring(include_str!("../bcode-plugin.toml"))
+        .expect("embedded Bcode plugin declaration must be valid")
+}
+bcode_plugin_sdk::__shared::packaged_entry!(plugin_definition);
 
 #[cfg(feature = "tui")]
 #[must_use]
@@ -3047,7 +3152,7 @@ mod tests {
             );
             bcode_plugin_sdk::decode_endpoint_response::<
                 bcode_tool::contract::client::InvokeToolEndpoint,
-            >(&ShellPlugin.invoke_service_concurrent(decoded))
+            >(&invoke_shell_service(&decoded))
             .unwrap()
         };
         for invalid in [

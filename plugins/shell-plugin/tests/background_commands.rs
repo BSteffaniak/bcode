@@ -20,11 +20,10 @@ fn supervisor_process() {
 use bcode_plugin_sdk::background_job::{JobRequest, StatusResponse};
 use bcode_plugin_sdk::tool_service::{invoke_tool_request, prepare_tool_request};
 use bcode_plugin_sdk::{
-    ConcurrentRustPlugin, NativeServiceContext, PluginConfigContext, ProductHostBridge,
-    ServiceBridge, ServiceBridgeError, ServiceBridgeRequest, ServiceBridgeResponse,
-    ServiceCancellation, ServiceEventEmitter, ServiceRequest,
+    NativeServiceContext, PluginConfigContext, ProductHostBridge, ServiceBridge,
+    ServiceBridgeError, ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation,
+    ServiceEventEmitter, ServiceRequest,
 };
-use bcode_shell_plugin::ShellPlugin;
 use bcode_tool::contract::client::{InvokeToolEndpoint, PrepareToolEndpoint};
 use bcode_tool::{
     ToolHostContextEntry, ToolInvocationDescriptor, ToolInvocationRequest,
@@ -140,7 +139,7 @@ impl Session {
     /// Prepare and invoke one tool call as the daemon does.
     fn call(&self, call_id: &str, tool: &str, arguments: Value) -> (Value, bool) {
         let prepared = bcode_plugin_sdk::decode_endpoint_response::<PrepareToolEndpoint>(
-            &ShellPlugin.invoke_service_concurrent(context(
+            &bcode_shell_plugin::invoke_service(&context(
                 prepare_tool_request(ToolPreparationRequest {
                     invocation: ToolInvocationDescriptor {
                         invocation_id: call_id.to_owned(),
@@ -167,7 +166,7 @@ impl Session {
             ServiceCancellation::default(),
         );
         let response = bcode_plugin_sdk::decode_endpoint_response::<InvokeToolEndpoint>(
-            &ShellPlugin.invoke_service_concurrent(invoke),
+            &bcode_shell_plugin::invoke_service(&invoke),
         )
         .expect("invocation");
         let value = serde_json::from_str(&response.output)
@@ -186,7 +185,7 @@ fn status(job_id: &str) -> StatusResponse {
     })
     .unwrap();
     bcode_plugin_sdk::decode_endpoint_response::<StatusEndpoint>(
-        &ShellPlugin.invoke_service_concurrent(context(request)),
+        &bcode_shell_plugin::invoke_service(&context(request)),
     )
     .expect("status")
 }
