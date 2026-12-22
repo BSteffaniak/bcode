@@ -1,12 +1,11 @@
 //! Optional model discovery/selection service; no model-provider or native agent loop.
 use super::{
-    ClaudeSession, Config, HARNESS_SCHEMA_VERSION, HarnessFailure, HarnessServiceResponseKind,
-    HarnessSessionTarget, InstanceConfig, MAX_HARNESS_WIRE_BYTES, NativeServiceContext, PLUGIN_ID,
-    PluginState, ServiceResponse,
+    ClaudeSession, HarnessFailure, HarnessServiceResponseKind, HarnessSessionTarget,
+    InstanceConfig, InvocationCredential, PluginState,
 };
 use bcode_harness_models::{
     HarnessModel, HarnessModelEvidence, HarnessModelSelection, HarnessModelsRequest,
-    HarnessModelsRequestKind, HarnessModelsResponse, HarnessModelsResponseKind,
+    HarnessModelsRequestKind, HarnessModelsResponseKind,
 };
 
 pub struct RetainedSelection {
@@ -26,73 +25,11 @@ pub fn same_selection(
 }
 
 impl PluginState {
-    pub(super) fn invoke_models_service(
-        &mut self,
-        context: &NativeServiceContext,
-    ) -> ServiceResponse {
-        if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
-            return ServiceResponse::error("invalid_request", "Model request exceeds bound");
-        }
-        let request: HarnessModelsRequest = match bcode_harness_models::decode_models_request(
-            &context.request.operation,
-            &context.request.payload,
-        ) {
-            Ok(request) => request,
-            Err(_) => return ServiceResponse::error("invalid_request", "Invalid model request"),
-        };
-        if request.validate().is_err()
-            || request.instance.plugin_id != PLUGIN_ID
-            || request.kind.operation() != context.request.operation
-        {
-            return ServiceResponse::error(
-                "invalid_request",
-                "Model contract or operation mismatch",
-            );
-        }
-        let configuration: Config = match context.config() {
-            Ok(configuration) => configuration,
-            Err(_) => {
-                return ServiceResponse::error("invalid_config", "Invalid Claude configuration");
-            }
-        };
-        let result =
-            if let Some(selected) = configuration.instances.get(&request.instance.instance_id) {
-                if self.runtime.is_none() {
-                    self.runtime = tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(2)
-                        .enable_all()
-                        .build()
-                        .ok();
-                }
-                if let Some(runtime) = self.runtime.take() {
-                    let result = runtime.block_on(self.invoke_models(&request, selected, context));
-                    self.runtime = Some(runtime);
-                    result
-                } else {
-                    Err(HarnessFailure::Unavailable)
-                }
-            } else {
-                Err(HarnessFailure::Unavailable)
-            };
-        let response = HarnessModelsResponse {
-            schema_version: HARNESS_SCHEMA_VERSION,
-            request_id: request.request_id.clone(),
-            instance_id: request.instance.instance_id.clone(),
-            kind: result.unwrap_or_else(|response| HarnessModelsResponseKind::Failure { response }),
-        };
-        if response.validate_for(&request).is_err() {
-            return ServiceResponse::error("invalid_response", "Model response violates contract");
-        }
-        bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
-            ServiceResponse::error("invalid_response", "Model response encoding failed")
-        })
-    }
-
-    async fn invoke_models(
+    pub(super) async fn invoke_models(
         &mut self,
         request: &HarnessModelsRequest,
         selected: &InstanceConfig,
-        context: &NativeServiceContext,
+        credential: &InvocationCredential,
     ) -> Result<HarnessModelsResponseKind, HarnessFailure> {
         match &request.kind {
             HarnessModelsRequestKind::DiscoverModels => {
@@ -102,7 +39,7 @@ impl PluginState {
                     &request.instance,
                     selected.config_directory.clone(),
                     None,
-                    context,
+                    credential,
                 )?;
                 let session = ClaudeSession::spawn(options)
                     .await
@@ -142,7 +79,13 @@ impl PluginState {
                     return Err(HarnessFailure::Unsupported);
                 }
                 let opened = self
-                    .open_with_model(&request.instance, open, selected, context, Some(selection))
+                    .open_with_model(
+                        &request.instance,
+                        open,
+                        selected,
+                        credential,
+                        Some(selection),
+                    )
                     .await?;
                 let target = match opened {
                     HarnessServiceResponseKind::Prepared { response: value } => {

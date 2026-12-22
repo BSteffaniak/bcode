@@ -1107,62 +1107,94 @@ fn native_settlement_does_not_invent_a_turn_id() {
             .any(|value| matches!(&value.kind, HarnessObservationKind::Settlement { .. }))
     );
 }
-#[test]
-fn oversized_or_malformed_requests_do_not_start_a_runtime() {
-    for payload in [vec![b'x'; MAX_HARNESS_WIRE_BYTES + 1], b"not-json".to_vec()] {
-        let mut plugin = PluginState::default();
-        let context = NativeServiceContext {
-            plugin_id: PLUGIN_ID.into(),
-            request: bcode_plugin_sdk::ServiceRequest {
-                interface_id: bcode_harness_models::contract::INTERFACE_ID_STR.into(),
-                operation: "open".into(),
-                payload,
-            },
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: bcode_plugin_sdk::ServiceBridge::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        };
-        assert!(plugin.invoke_service(&context).error.is_some());
-        assert!(plugin.runtime.is_none());
-        assert!(plugin.processes.is_empty());
+fn harness_instance() -> HarnessInstance {
+    HarnessInstance {
+        instance_id: "instance".into(),
+        plugin_id: PLUGIN_ID.into(),
+        executable: "/explicit/claude".into(),
+        config_namespace: "/isolated/claude".into(),
+        auth: HarnessAuthBinding {
+            provider_id: "claude-code".into(),
+            profile: "native".into(),
+            credential_namespace: "/isolated/claude".into(),
+            custody: HarnessAuthCustody::NativeManaged,
+        },
     }
 }
-#[test]
-fn terminal_auth_refuses_malformed_preparation_without_starting_runtime() {
-    let interface = bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR;
-    let operation = bcode_harness_models::terminal_auth_contract::OP_PREPARE_LOGIN;
-    let operation = operation.as_str();
-    {
-        for (operation, payload, code) in [
-            (operation, b"not-json".to_vec(), "invalid_request"),
-            (
-                operation,
-                vec![b'x'; MAX_HARNESS_WIRE_BYTES + 1],
-                "invalid_request",
-            ),
-            ("launch", b"{}".to_vec(), "unsupported_operation"),
-        ] {
-            let mut plugin = PluginState::default();
-            let context = NativeServiceContext {
-                plugin_id: PLUGIN_ID.into(),
-                request: bcode_plugin_sdk::ServiceRequest {
-                    interface_id: interface.into(),
-                    operation: operation.into(),
-                    payload,
-                },
-                config: bcode_plugin_sdk::PluginConfigContext::default(),
-                events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-                cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-                bridge: bcode_plugin_sdk::ServiceBridge::default(),
-                transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-            };
-            let response = plugin.invoke_service(&context);
-            assert_eq!(response.error.unwrap().code, code);
-            assert!(plugin.runtime.is_none());
-            assert!(plugin.processes.is_empty());
-        }
+
+fn refusal<T: std::fmt::Debug>(result: author::Result<T>) -> String {
+    author::error_response(&result.expect_err("refused"))
+        .error
+        .expect("service error")
+        .code
+}
+
+#[tokio::test]
+async fn refused_requests_do_not_start_a_runtime() {
+    use bcode_harness_models::contract::v1::Harness as _;
+    use bcode_harness_models::models_contract::v1::HarnessModels as _;
+    use bcode_harness_models::terminal_auth_contract::v1::HarnessTerminalAuth as _;
+    let plugin = ClaudeCodePlugin::default();
+    let cx = Call::detached();
+    let inspect = HarnessRequest {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: "inspect".into(),
+        instance: harness_instance(),
+        kind: HarnessRequestKind::Inspect,
+    };
+    let mut foreign = inspect.clone();
+    foreign.instance.plugin_id = "other".into();
+    let mut future = inspect.clone();
+    future.schema_version = u16::MAX;
+    let mut oversized = inspect.clone();
+    oversized.request_id = "x".repeat(MAX_HARNESS_WIRE_BYTES);
+    assert_eq!(refusal(plugin.open(&cx, inspect).await), "invalid_request");
+    for request in [foreign, future, oversized] {
+        assert_eq!(
+            refusal(plugin.inspect(&cx, request).await),
+            "invalid_request"
+        );
+    }
+    let mut login = bcode_harness_models::HarnessLoginRequest {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: "login".into(),
+        instance: harness_instance(),
+    };
+    // Settings come from the host that admits a call; without one nothing is prepared.
+    assert_eq!(
+        refusal(plugin.prepare_login(&cx, login.clone()).await),
+        "unavailable"
+    );
+    login.schema_version = u16::MAX;
+    let context = bare_context();
+    assert_eq!(refusal(prepare_handoff(&context, login)), "invalid_request");
+    let discover = HarnessModelsRequest {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: "models".into(),
+        instance: harness_instance(),
+        kind: bcode_harness_models::HarnessModelsRequestKind::DiscoverModels,
+    };
+    assert_eq!(
+        refusal(plugin.open_selected(&cx, discover).await),
+        "invalid_request"
+    );
+    assert!(plugin.runtime.get().is_none());
+    assert!(plugin.state.lock().await.processes.is_empty());
+}
+
+fn bare_context() -> NativeServiceContext {
+    NativeServiceContext {
+        plugin_id: PLUGIN_ID.into(),
+        request: bcode_plugin_sdk::ServiceRequest {
+            interface_id: String::new(),
+            operation: String::new(),
+            payload: Vec::new(),
+        },
+        config: bcode_plugin_sdk::PluginConfigContext::default(),
+        events: ServiceEventEmitter::default(),
+        cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+        bridge: bcode_plugin_sdk::ServiceBridge::default(),
+        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
     }
 }
 
@@ -1311,19 +1343,90 @@ fn plugin_manifest_declares_managed_tools_bridge_prefix_and_covered_tools() {
     );
 }
 
-#[test]
-fn releasing_the_plugin_inside_an_async_task_does_not_destroy_its_runtime_there() {
-    let host = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let mut plugin = PluginState::default();
-    plugin.runtime = Some(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap(),
+#[tokio::test]
+async fn deactivation_ends_the_runtime_and_later_operations_are_refused() {
+    use bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue as _;
+    let plugin = ClaudeCodePlugin::default();
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let (started, running) = tokio::sync::oneshot::channel();
+    let work = plugin.on_state(move |_state| async move {
+        started.send(()).expect("test waits");
+        let _ = held.await;
+    });
+    let deactivate = async {
+        running.await.expect("operation started");
+        plugin.release().await
+    };
+    let (work, deactivated) = tokio::join!(work, deactivate);
+    deactivated.expect("deactivated");
+    drop(release);
+    assert_eq!(refusal(work), "unavailable");
+    let request = ManagedToolQueueRequest::Drain {
+        scope: bcode_harness_models::ManagedToolQueueScope {
+            session_id: "session".into(),
+            generation: 1,
+            bridge_id: "host-issued".into(),
+        },
+    };
+    assert_eq!(
+        refusal(plugin.drain(&Call::detached(), request).await),
+        "unavailable"
     );
-    // A Tokio runtime destroyed on an async worker panics; the daemon releases plugins there.
-    host.block_on(async move { drop(plugin) });
+}
+
+#[tokio::test]
+async fn a_panicked_operation_closes_the_state_and_an_abandoned_one_completes() {
+    let plugin = ClaudeCodePlugin::default();
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    {
+        let mut abandoned = std::pin::pin!(plugin.on_state(move |_state| async move {
+            let _ = held.await;
+            finished.send(()).expect("test waits");
+        }));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(abandoned.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+    }
+    release.send(()).expect("the operation still runs");
+    done.await.expect("a native mutation is never cut short");
+    let panicked = plugin
+        .on_state(|state| async move {
+            let _held = state;
+            panic!("synthetic failure")
+        })
+        .await;
+    assert_eq!(refusal::<()>(panicked), "unavailable");
+    assert_eq!(
+        refusal(plugin.on_state(|_state| async {}).await),
+        "unavailable"
+    );
+}
+
+#[tokio::test]
+async fn a_waiting_observe_ends_when_its_call_is_cancelled_or_nothing_is_retained() {
+    let state = tokio::sync::Mutex::new(PluginState::default());
+    let request = HarnessRequest {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: "observe".into(),
+        instance: harness_instance(),
+        kind: HarnessRequestKind::Observe {
+            request: HarnessObserveRequest {
+                target: normalizer().target,
+                after: None,
+                limit: 1,
+                wait_millis: 60_000,
+                retention: None,
+            },
+        },
+    };
+    let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
+    // The unknown session is reported by the operation itself, at once.
+    wait_for_observations(&state, &request, &cancellation).await;
+    let held = state.lock().await;
+    cancellation.cancel();
+    wait_for_observations(&state, &request, &cancellation).await;
+    drop(held);
 }

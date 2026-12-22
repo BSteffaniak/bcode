@@ -4,9 +4,8 @@
 #[path = "recovery_tests.rs"]
 mod tests;
 use super::{
-    Config, HARNESS_SCHEMA_VERSION, HarnessControlRequest, HarnessFailure, HarnessInstance,
-    HarnessOpenRequest, HarnessRequest, HarnessRequestKind, InstanceConfig, MAX_HARNESS_ID_BYTES,
-    MAX_HARNESS_WIRE_BYTES, NativeServiceContext, PLUGIN_ID, PluginState, ServiceResponse,
+    HARNESS_SCHEMA_VERSION, HarnessControlRequest, HarnessFailure, HarnessInstance,
+    HarnessOpenRequest, HarnessRequest, HarnessRequestKind, InstanceConfig, PluginState,
 };
 use bcode_harness_models::{
     HARNESS_RECOVERY_SCHEMA_VERSION, HarnessRecoveryRequest, HarnessRecoveryRequestKind,
@@ -14,63 +13,18 @@ use bcode_harness_models::{
 };
 
 impl PluginState {
-    pub(super) fn recovery_service(&mut self, context: &NativeServiceContext) -> ServiceResponse {
-        let result = self.recovery_evidence(context);
-        result.map_or_else(
-            |_| {
-                ServiceResponse::error(
-                    "recovery_unavailable",
-                    "Exact recovery evidence unavailable",
-                )
-            },
-            |response| {
-                bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
-                    ServiceResponse::error("invalid_response", "Harness response encoding failed")
-                })
-            },
-        )
-    }
-
-    fn recovery_evidence(
+    /// Exact retained evidence for `request`, which the caller validated.
+    pub(super) fn recovery_evidence(
         &mut self,
-        context: &NativeServiceContext,
+        request: HarnessRecoveryRequest,
+        selected: &InstanceConfig,
     ) -> Result<HarnessRecoveryResponse, HarnessFailure> {
-        if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
-            return Err(HarnessFailure::InvalidRequest);
-        }
-        let request: HarnessRecoveryRequest = bcode_harness_models::decode_recovery_request(
-            &context.request.operation,
-            &context.request.payload,
-        )
-        .map_err(|_| HarnessFailure::InvalidRequest)?;
-        if request.schema_version != HARNESS_RECOVERY_SCHEMA_VERSION
-            || request.request_id.trim().is_empty()
-            || request.request_id.len() > MAX_HARNESS_ID_BYTES
-            || request.instance.plugin_id != PLUGIN_ID
-        {
-            return Err(HarnessFailure::InvalidRequest);
-        }
-        request
-            .instance
-            .validate()
-            .map_err(|_| HarnessFailure::InvalidRequest)?;
-        let configuration: Config = context.config().map_err(|_| HarnessFailure::Unavailable)?;
-        let selected = configuration
-            .instances
-            .get(&request.instance.instance_id)
-            .ok_or(HarnessFailure::Unavailable)?;
         let kind = match request.kind {
             HarnessRecoveryRequestKind::PrepareResume { request: open } => {
-                if context.request.operation != "prepare_resume" {
-                    return Err(HarnessFailure::InvalidRequest);
-                }
                 validate_resume(&request.instance, &open, selected)?;
                 HarnessRecoveryResponseKind::ResumeValidated { request: open }
             }
             HarnessRecoveryRequestKind::ReleaseTransport { request: control } => {
-                if context.request.operation != "release_transport" {
-                    return Err(HarnessFailure::InvalidRequest);
-                }
                 // No stop, no native request, no synthesized Close, no mutation replay.
                 // Host independently proves canonical Close; this adapter proves its retained reap.
                 selected.inspection_options(&request.instance)?;

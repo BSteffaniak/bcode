@@ -136,6 +136,7 @@ fn selected_api_secret_enters_only_api_environment() {
         live: AtomicBool::new(true),
     };
     let context = context(&grant);
+    let credential = InvocationCredential::read(&context, &config, &instance);
     let mut options = LaunchOptions {
         executable: "/isolated/claude".into(),
         expected_version: "fixture".into(),
@@ -151,7 +152,7 @@ fn selected_api_secret_enters_only_api_environment() {
         auth_support: NativeAuthSupport::Unknown,
         limits: Limits::default(),
     };
-    InstanceConfig::inject_api_credential(&mut options, &context, &selection).unwrap();
+    InstanceConfig::inject_api_credential(&mut options, &credential, &selection).unwrap();
     assert_eq!(options.environment.0.len(), 1);
     assert_eq!(
         options.environment.0["ANTHROPIC_API_KEY"],
@@ -165,51 +166,59 @@ fn selected_api_secret_enters_only_api_environment() {
     assert!(!format!("{context:?}").contains("synthetic-api-material"));
     options.environment.0.clear();
     options.billing_route = BillingRoute::NativeAccount;
-    assert!(InstanceConfig::inject_api_credential(&mut options, &context, &selection).is_err());
+    assert!(InstanceConfig::inject_api_credential(&mut options, &credential, &selection).is_err());
     assert!(options.environment.0.is_empty());
 }
 
-#[test]
-fn api_inspection_is_nonsecret_and_does_not_require_credential_readiness() {
-    use bcode_plugin_sdk::RustPlugin as _;
+#[tokio::test]
+async fn api_inspection_is_nonsecret_and_does_not_require_credential_readiness() {
     let instance = instance();
-    let selection = configured()
-        .credential_selection(&instance)
-        .unwrap()
-        .unwrap();
-    let denied = Grant {
-        selection,
-        live: AtomicBool::new(false),
+    let request = bcode_harness_models::HarnessRequest {
+        schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+        request_id: "inspect".into(),
+        instance,
+        kind: bcode_harness_models::HarnessRequestKind::Inspect,
     };
-    let mut context = context(&denied);
-    let config = serde_json::json!({
-        "executable":"/isolated/claude", "config_directory":"/isolated/config",
-        "exact_version":"fixture", "setting_sources":[],
-        "billing":{"route":"api_key", "provider_id":"claude-code",
-            "profile":"selected-api", "credential_namespace":"vault:selected-api"}
-    });
-    context.config.config = serde_json::json!({"instances":{"api-instance":config}});
-    context.request.operation = "inspect".into();
-    context.request.payload =
-        bcode_harness_models::encode_harness_request(&bcode_harness_models::HarnessRequest {
-            schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
-            request_id: "inspect".into(),
-            instance,
-            kind: bcode_harness_models::HarnessRequestKind::Inspect,
-        })
-        .unwrap();
-    let response = crate::ClaudeCodePlugin::default().invoke_service(context);
-    assert!(response.error.is_none());
-    let response: bcode_harness_models::HarnessServiceResponse =
-        bcode_harness_models::decode_response_frame(&response.payload).unwrap();
+    assert!(!crate::launches_native_process(&request.kind));
+    let kind = crate::PluginState::default()
+        .invoke(&request, &configured(), &InvocationCredential::none())
+        .await
+        .expect("inspection");
     assert!(matches!(
-        &response.kind,
+        &kind,
         bcode_harness_models::HarnessServiceResponseKind::Inspection { .. }
     ));
+}
+
+#[test]
+fn a_delivered_credential_serves_only_its_own_selection_and_a_live_call() {
+    let config = configured();
+    let instance = instance();
+    let selection = config.credential_selection(&instance).unwrap().unwrap();
+    let grant = Grant {
+        selection: selection.clone(),
+        live: AtomicBool::new(true),
+    };
+    let context = context(&grant);
+    let delivered = InvocationCredential::read(&context, &config, &instance);
+    assert!(delivered.for_selection(&selection).is_ok());
+    let mut other = selection.clone();
+    other.profile = "other".into();
+    assert!(delivered.for_selection(&other).is_err());
     assert!(
-        !serde_json::to_string(&response)
-            .unwrap()
-            .contains("synthetic-api-material")
+        InvocationCredential::none()
+            .for_selection(&selection)
+            .is_err()
+    );
+    // Cancelled while the operation waited its turn: nothing is launched with the secret.
+    context.cancellation.cancel();
+    assert!(delivered.for_selection(&selection).is_err());
+    grant.live.store(false, Ordering::SeqCst);
+    let context = self::context(&grant);
+    let denied = InvocationCredential::read(&context, &config, &instance);
+    assert_eq!(
+        denied.for_selection(&selection).unwrap_err(),
+        HarnessFailure::Authentication
     );
 }
 
@@ -272,6 +281,7 @@ fn open_options_carry_bcode_context_for_new_and_resumed_processes() {
         live: AtomicBool::new(true),
     };
     let context = context(&grant);
+    let credential = InvocationCredential::read(&context, &config, &instance);
     let mut open = bcode_harness_models::HarnessOpenRequest {
         open_id: "open".into(),
         session_id: "062eb7ca-1970-4e5c-9f2e-43121a388b11".into(),
@@ -282,12 +292,12 @@ fn open_options_carry_bcode_context_for_new_and_resumed_processes() {
         bridged_tools: Vec::new(),
         context: None,
     };
-    let plain = config.open_options(&instance, &open, &context).unwrap();
+    let plain = config.open_options(&instance, &open, &credential).unwrap();
     assert_eq!(plain.append_system_prompt, None);
     open.context = Some(bcode_harness_models::HarnessContext {
         text: "Use pages for diagrams.".into(),
     });
-    let fresh = config.open_options(&instance, &open, &context).unwrap();
+    let fresh = config.open_options(&instance, &open, &credential).unwrap();
     assert_eq!(
         fresh.append_system_prompt.as_deref(),
         Some("Use pages for diagrams.")
@@ -301,7 +311,7 @@ fn open_options_carry_bcode_context_for_new_and_resumed_processes() {
         native_version: "fixture".into(),
         generation: 2,
     });
-    let resumed = config.open_options(&instance, &open, &context).unwrap();
+    let resumed = config.open_options(&instance, &open, &credential).unwrap();
     assert_eq!(
         resumed.resume_session_id.as_deref(),
         Some("0f6a3a52-5b8c-4b67-9c1e-3d2f9a1b7c11")

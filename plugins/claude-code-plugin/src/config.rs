@@ -47,6 +47,66 @@ pub enum ApiBilling {
     },
 }
 
+/// The credential the host admits for one invocation.
+///
+/// Read from the host before the operation reaches the plugin's runtime: the host answers
+/// synchronously, and the readers of other sessions share that runtime.
+pub struct InvocationCredential {
+    delivered: Option<(
+        bcode_plugin_sdk::PluginCredentialSelection,
+        Result<bcode_plugin_sdk::SensitiveCredential, HarnessFailure>,
+    )>,
+    cancellation: bcode_plugin_sdk::ServiceCancellation,
+}
+
+impl InvocationCredential {
+    /// Ask the host for the credential `selected` names, if its billing route has one.
+    ///
+    /// A refusal is kept and reported by the launch that needs the credential.
+    pub fn read(
+        context: &bcode_plugin_sdk::NativeServiceContext,
+        selected: &InstanceConfig,
+        instance: &HarnessInstance,
+    ) -> Self {
+        let delivered = selected
+            .credential_selection(instance)
+            .ok()
+            .flatten()
+            .map(|selection| {
+                let credential = context
+                    .credential(&selection)
+                    .map_err(|_| HarnessFailure::Authentication);
+                (selection, credential)
+            });
+        Self {
+            delivered,
+            cancellation: context.cancellation.clone(),
+        }
+    }
+
+    /// No credential, for an operation that launches nothing.
+    pub fn none() -> Self {
+        Self {
+            delivered: None,
+            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+        }
+    }
+
+    fn for_selection(
+        &self,
+        selection: &bcode_plugin_sdk::PluginCredentialSelection,
+    ) -> Result<&bcode_plugin_sdk::SensitiveCredential, HarnessFailure> {
+        match &self.delivered {
+            Some((delivered, Ok(credential)))
+                if delivered == selection && !self.cancellation.is_cancelled() =>
+            {
+                Ok(credential)
+            }
+            _ => Err(HarnessFailure::Authentication),
+        }
+    }
+}
+
 impl InstanceConfig {
     /// Resolve non-secret selection only; these fields never grant credential access.
     /// # Errors
@@ -106,12 +166,12 @@ impl InstanceConfig {
         instance: &HarnessInstance,
         cwd: PathBuf,
         resume: Option<String>,
-        context: &bcode_plugin_sdk::NativeServiceContext,
+        credential: &InvocationCredential,
     ) -> Result<LaunchOptions, HarnessFailure> {
         let selection = self.credential_selection(instance)?;
         let mut options = self.options_selected(instance, cwd, resume)?;
         if let Some(selection) = selection {
-            Self::inject_api_credential(&mut options, context, &selection)?;
+            Self::inject_api_credential(&mut options, credential, &selection)?;
         }
         Ok(options)
     }
@@ -126,7 +186,7 @@ impl InstanceConfig {
         &self,
         instance: &HarnessInstance,
         open: &bcode_harness_models::HarnessOpenRequest,
-        context: &bcode_plugin_sdk::NativeServiceContext,
+        credential: &InvocationCredential,
     ) -> Result<LaunchOptions, HarnessFailure> {
         let mut options = self.options_with_context(
             instance,
@@ -134,7 +194,7 @@ impl InstanceConfig {
             open.resume
                 .as_ref()
                 .map(|binding| binding.native_session_id.clone()),
-            context,
+            credential,
         )?;
         options.append_system_prompt = open.context.as_ref().map(|context| context.text.clone());
         Ok(options)
@@ -142,7 +202,7 @@ impl InstanceConfig {
 
     fn inject_api_credential(
         options: &mut LaunchOptions,
-        context: &bcode_plugin_sdk::NativeServiceContext,
+        credential: &InvocationCredential,
         selection: &bcode_plugin_sdk::PluginCredentialSelection,
     ) -> Result<(), HarnessFailure> {
         if options.billing_route != BillingRoute::ApiKey
@@ -150,9 +210,7 @@ impl InstanceConfig {
         {
             return Err(HarnessFailure::Policy);
         }
-        let key = context
-            .credential(selection)
-            .map_err(|_| HarnessFailure::Authentication)?;
+        let key = credential.for_selection(selection)?;
         options
             .environment
             .0

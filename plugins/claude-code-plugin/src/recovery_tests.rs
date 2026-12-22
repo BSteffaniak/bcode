@@ -1,9 +1,10 @@
 //! Resume validation is pure: nonexistent selected executables cannot be launched here.
 use super::{
     HARNESS_SCHEMA_VERSION, HarnessControlRequest, HarnessFailure, HarnessInstance,
-    HarnessOpenRequest, InstanceConfig, PLUGIN_ID, validate_release, validate_resume,
+    HarnessOpenRequest, InstanceConfig, validate_release, validate_resume,
     validate_resume_selection,
 };
+use crate::PLUGIN_ID;
 use bcode_harness_models::HarnessSessionTarget;
 
 fn fixture() -> (HarnessInstance, HarnessOpenRequest, InstanceConfig) {

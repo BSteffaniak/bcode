@@ -1,7 +1,7 @@
 //! Plugin-owned installation discovery using the trusted host launch environment.
 use super::{
-    HARNESS_SCHEMA_VERSION, HarnessFailure, HarnessInstance, InstanceConfig,
-    MAX_HARNESS_WIRE_BYTES, NativeServiceContext, PLUGIN_ID, PathBuf, PluginState, ServiceResponse,
+    Error, HARNESS_SCHEMA_VERSION, HarnessFailure, HarnessInstance, InstanceConfig, PLUGIN_ID,
+    PathBuf, author,
 };
 use bcode_claude_code::{
     BillingRoute, LaunchOptions, Limits, NativeAuthSupport, NativeEnvironment, SettingsInheritance,
@@ -10,7 +10,8 @@ use bcode_claude_code::{
 use bcode_harness_models::{
     HarnessAuthCustody, HarnessCandidateExecutableIdentity, HarnessCandidateReadiness,
     HarnessCandidatesRequest, HarnessCandidatesResponse, HarnessCandidatesResponseKind,
-    HarnessInstallationCandidate, MAX_HARNESS_CANDIDATES,
+    HarnessInstallationCandidate, HarnessPrepareCandidateRequest, HarnessPrepareCandidateResponse,
+    HarnessPrepareCandidateResponseKind, MAX_HARNESS_CANDIDATES,
 };
 use std::{collections::BTreeSet, path::Path, time::UNIX_EPOCH};
 
@@ -258,7 +259,7 @@ async fn discover(
 }
 
 fn prepare_from_discovery(
-    request: &bcode_harness_models::HarnessPrepareCandidateRequest,
+    request: &HarnessPrepareCandidateRequest,
     fresh: HarnessCandidatesResponseKind,
 ) -> Result<bcode_harness_models::HarnessPreparedCandidate, HarnessFailure> {
     request
@@ -317,127 +318,56 @@ fn prepare_from_discovery(
     })
 }
 
-impl PluginState {
-    fn fresh_candidates(&mut self) -> Result<HarnessCandidatesResponseKind, HarnessFailure> {
-        let input = SearchEnvironment::trusted_host()?;
-        if self.runtime.is_none() {
-            self.runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .ok();
-        }
-        let runtime = self.runtime.as_ref().ok_or(HarnessFailure::Unavailable)?;
-        runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(12), discover(input))
-                .await
-                .map_err(|_| HarnessFailure::Unavailable)?
-        })
-    }
+/// Search the trusted launch environment again; nothing is retained between requests.
+async fn fresh_candidates() -> Result<HarnessCandidatesResponseKind, HarnessFailure> {
+    let input = SearchEnvironment::trusted_host()?;
+    tokio::time::timeout(std::time::Duration::from_secs(12), discover(input))
+        .await
+        .map_err(|_| HarnessFailure::Unavailable)?
+}
 
-    fn prepare_candidate_service(&mut self, context: &NativeServiceContext) -> ServiceResponse {
-        use bcode_harness_models::{
-            HarnessPrepareCandidateRequest, HarnessPrepareCandidateResponse,
-            HarnessPrepareCandidateResponseKind,
-        };
-        if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
-            return ServiceResponse::error(
-                "invalid_request",
-                "Candidate preparation exceeds bounds",
-            );
-        }
-        let request: HarnessPrepareCandidateRequest =
-            match bcode_harness_models::decode_prepare_candidate_request(&context.request.payload) {
-                Ok(request) => request,
-                Err(_) => {
-                    return ServiceResponse::error(
-                        "invalid_request",
-                        "Invalid candidate preparation request",
-                    );
-                }
-            };
-        if request.validate().is_err() || request.candidate.plugin_id != PLUGIN_ID {
-            return ServiceResponse::error(
-                "invalid_request",
-                "Incompatible candidate preparation request",
-            );
-        }
-        // Only fresh trusted search output may be prepared. Never execute a request-supplied path.
-        let result = self
-            .fresh_candidates()
-            .and_then(|fresh| prepare_from_discovery(&request, fresh));
-        let response = HarnessPrepareCandidateResponse {
-            schema_version: HARNESS_SCHEMA_VERSION,
-            request_id: request.request_id.clone(),
-            plugin_id: PLUGIN_ID.into(),
-            kind: result.map_or_else(
-                |response| HarnessPrepareCandidateResponseKind::Failure { response },
-                |prepared| HarnessPrepareCandidateResponseKind::Prepared {
-                    response: Box::new(prepared),
-                },
-            ),
-        };
-        if response.validate_for(&request, PLUGIN_ID).is_err() {
-            return ServiceResponse::error(
-                "invalid_response",
-                "Invalid candidate preparation metadata",
-            );
-        }
-        bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
-            ServiceResponse::error("invalid_response", "Candidate preparation encoding failed")
-        })
-    }
+/// The bounded installed candidates, or why they could not be searched.
+pub async fn discover_response(
+    request: &HarnessCandidatesRequest,
+) -> author::Result<HarnessCandidatesResponse> {
+    let response = HarnessCandidatesResponse {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: request.request_id.clone(),
+        plugin_id: PLUGIN_ID.into(),
+        kind: fresh_candidates()
+            .await
+            .unwrap_or_else(|response| HarnessCandidatesResponseKind::Failure { response }),
+    };
+    response
+        .validate_for(request, PLUGIN_ID)
+        .map_err(|_| Error::service("invalid_response", "Invalid candidate discovery metadata"))?;
+    Ok(response)
+}
 
-    pub(super) fn candidates_service(&mut self, context: &NativeServiceContext) -> ServiceResponse {
-        if context.request.operation
-            == bcode_harness_models::candidates_contract::OP_PREPARE_CANDIDATE.as_str()
-        {
-            return self.prepare_candidate_service(context);
-        }
-        if context.request.operation
-            != bcode_harness_models::candidates_contract::OP_DISCOVER_CANDIDATES.as_str()
-            || context.request.payload.len() > 4096
-        {
-            return ServiceResponse::error(
-                "invalid_request",
-                "Invalid candidate discovery operation",
-            );
-        }
-        let request: HarnessCandidatesRequest =
-            match bcode_harness_models::decode_discover_candidates_request(&context.request.payload)
-            {
-                Ok(request) => request,
-                Err(_) => {
-                    return ServiceResponse::error(
-                        "invalid_request",
-                        "Invalid candidate discovery request",
-                    );
-                }
-            };
-        if request.validate().is_err() {
-            return ServiceResponse::error(
-                "invalid_request",
-                "Incompatible candidate discovery request",
-            );
-        }
-        let result = self.fresh_candidates();
-        let response = HarnessCandidatesResponse {
-            schema_version: HARNESS_SCHEMA_VERSION,
-            request_id: request.request_id.clone(),
-            plugin_id: PLUGIN_ID.into(),
-            kind: result
-                .unwrap_or_else(|response| HarnessCandidatesResponseKind::Failure { response }),
-        };
-        if response.validate_for(&request, PLUGIN_ID).is_err() {
-            return ServiceResponse::error(
-                "invalid_response",
-                "Invalid candidate discovery metadata",
-            );
-        }
-        bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
-            ServiceResponse::error("invalid_response", "Candidate encoding failed")
-        })
-    }
+/// Prepare the requested candidate if a fresh trusted search still finds exactly it.
+///
+/// Only fresh trusted search output may be prepared. Never execute a request-supplied path.
+pub async fn prepare_response(
+    request: &HarnessPrepareCandidateRequest,
+) -> author::Result<HarnessPrepareCandidateResponse> {
+    let result = fresh_candidates()
+        .await
+        .and_then(|fresh| prepare_from_discovery(request, fresh));
+    let response = HarnessPrepareCandidateResponse {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: request.request_id.clone(),
+        plugin_id: PLUGIN_ID.into(),
+        kind: result.map_or_else(
+            |response| HarnessPrepareCandidateResponseKind::Failure { response },
+            |prepared| HarnessPrepareCandidateResponseKind::Prepared {
+                response: Box::new(prepared),
+            },
+        ),
+    };
+    response.validate_for(request, PLUGIN_ID).map_err(|_| {
+        Error::service("invalid_response", "Invalid candidate preparation metadata")
+    })?;
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -607,7 +537,7 @@ mod tests {
             let mut drifted = candidate.clone();
             drifted.native_version = version.into();
             drifted.readiness = readiness;
-            let request = bcode_harness_models::HarnessPrepareCandidateRequest {
+            let request = HarnessPrepareCandidateRequest {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: "prepare-drift".into(),
                 instance_id: "chosen-native".into(),

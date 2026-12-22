@@ -73,6 +73,7 @@ bcode_agent_policy       = { workspace = true }
 bcode_code_review_models = { workspace = true }
 bcode_command            = { workspace = true }
 bcode_config             = { workspace = true }
+bcode_harness_models     = { workspace = true }
 bcode_model              = { workspace = true }
 bcode_tool               = { workspace = true }
 bcode_xray               = { workspace = true }

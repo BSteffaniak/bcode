@@ -20,7 +20,6 @@ fn load(enabled: &[&str]) -> bcode_plugin::PluginHost {
 /// The harnesses answer them with their typed rejection. An entry goes when its plugin is ported.
 const UNPORTED: &[(&str, &str)] = &[
     ("bcode.antigravity-harness", "harness-tool-queue/v1"),
-    ("bcode.claude-code", "harness-tool-queue/v1"),
     ("bcode.codex-harness", "harness-tool-queue/v1"),
     ("bcode.feedback", "prompt-contribution/v1"),
 ];
@@ -100,6 +99,47 @@ fn declared_operations_refuse_undecodable_requests() {
             "{plugin_id}"
         );
     }
+    host.deactivate_all().expect("deactivate");
+}
+
+/// A harness operation reaches its plugin, which asks the host for its settings before it acts,
+/// and one addressed to another plugin is refused.
+#[cfg(feature = "static-bundled-claude-code-plugin")]
+#[test]
+fn a_harness_operation_is_served_through_the_host() {
+    use bcode_harness_models as harness;
+    let request = |plugin_id: &str| harness::HarnessRequest {
+        schema_version: harness::HARNESS_SCHEMA_VERSION,
+        request_id: "inspect".into(),
+        instance: harness::HarnessInstance {
+            instance_id: "unconfigured".into(),
+            plugin_id: plugin_id.into(),
+            executable: "/nonexistent/claude".into(),
+            config_namespace: "/nonexistent/config".into(),
+            auth: harness::HarnessAuthBinding {
+                provider_id: "claude-code".into(),
+                profile: "native".into(),
+                credential_namespace: "/nonexistent/config".into(),
+                custody: harness::HarnessAuthCustody::NativeManaged,
+            },
+        },
+        kind: harness::HarnessRequestKind::Inspect,
+    };
+    let mut host = load(&["bcode.claude-code"]);
+    let inspect = |plugin_id| {
+        host.loaded_plugins()[0]
+            .invoke_service(
+                harness::contract::INTERFACE_ID_STR,
+                "inspect",
+                harness::encode_harness_request(&request(plugin_id)).expect("request"),
+            )
+            .expect("answered")
+    };
+    // Admitted, then refused on the settings it asked the host for: this host has none.
+    let answer = inspect("bcode.claude-code");
+    assert_eq!(answer.error.expect("refused").code, "invalid_config");
+    let foreign = inspect("bcode.other");
+    assert_eq!(foreign.error.expect("refused").code, "invalid_request");
     host.deactivate_all().expect("deactivate");
 }
 

@@ -168,6 +168,7 @@ impl Normalizer {
         retired
     }
     #[must_use]
+    #[cfg(test)]
     pub fn retained_attribution(&self) -> &[crate::RetainedAttribution] {
         self.attribution.evidence()
     }
