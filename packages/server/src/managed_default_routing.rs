@@ -339,11 +339,9 @@ async fn discover_receipt(
             .await;
         let compatibility = match declaration {
             Ok(value) => value,
+            Err(error) if error.is_unsupported() => continue,
             Err(bcode_plugin::PluginServiceCallError::Service { code, .. })
-                if matches!(
-                    code.as_str(),
-                    "unsupported_operation" | "unsupported_provider" | "unsupported_interface"
-                ) =>
+                if code == "unsupported_provider" =>
             {
                 continue;
             }

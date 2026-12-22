@@ -2047,6 +2047,18 @@ pub enum PluginServiceCallError {
     ResponseDecode(#[source] serde_json::Error),
 }
 
+impl PluginServiceCallError {
+    /// Whether the plugin does not serve the called operation, rather than failing it.
+    #[must_use]
+    pub fn is_unsupported(&self) -> bool {
+        match self {
+            Self::Service { code, .. } => bcode_plugin_sdk::is_unsupported_service_code(code),
+            Self::Invoke(PluginLoadError::ServiceNotRegistered(_)) => true,
+            _ => false,
+        }
+    }
+}
+
 /// The product invocation carrying the generated client's checked request frame for one
 /// operation of a BPDL-generated contract.
 ///

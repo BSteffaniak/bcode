@@ -45,17 +45,12 @@ fn pool_compatibility_response(
             )?;
             Ok(Some(compatibility))
         }
+        Err(error) if error.is_unsupported() => Ok(None),
         Err(bcode_plugin::PluginServiceCallError::Service { code, .. })
-            if matches!(
-                code.as_str(),
-                "unsupported_interface" | "unsupported_operation" | "unsupported_provider"
-            ) =>
+            if code == "unsupported_provider" =>
         {
             Ok(None)
         }
-        Err(bcode_plugin::PluginServiceCallError::Invoke(
-            bcode_plugin::PluginLoadError::ServiceNotRegistered(_),
-        )) => Ok(None),
         Err(_) => Err(
             "Authentication pool compatibility could not be validated; credentials were not changed.",
         ),
@@ -649,6 +644,7 @@ mod tests {
     fn optional_pool_capability_accepts_only_explicitly_unsupported_services() {
         for code in [
             "unsupported_interface",
+            "unsupported_service_interface",
             "unsupported_operation",
             "unsupported_provider",
         ] {

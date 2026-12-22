@@ -32,12 +32,6 @@ const CHANGE_LOG: usize = 64;
 /// First and longest wait before reopening a failed stream.
 const RETRY_INITIAL: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
-/// Service error codes meaning the provider does not implement the watch operation.
-const UNSUPPORTED_CODES: [&str; 3] = [
-    "unsupported_operation",
-    "unsupported_service",
-    "unsupported_interface",
-];
 
 fn failure(code: &str, message: &str) -> Failure {
     Failure {
@@ -454,7 +448,8 @@ async fn fold_stream(
             Ok(StreamingServiceInvocationEvent::Response(Ok(response))) => {
                 return match response.error {
                     Some(error)
-                        if !received && UNSUPPORTED_CODES.contains(&error.code.as_str()) =>
+                        if !received
+                            && bcode_plugin_sdk::is_unsupported_service_code(&error.code) =>
                     {
                         StreamEnd::Unsupported
                     }

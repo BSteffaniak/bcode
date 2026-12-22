@@ -2712,6 +2712,20 @@ pub struct ServiceError {
     pub message: String,
 }
 
+/// Whether a service error code says the plugin does not serve the called operation.
+///
+/// Optional interfaces and operations are discovered by calling them.
+#[must_use]
+pub fn is_unsupported_service_code(code: &str) -> bool {
+    matches!(
+        code,
+        "unsupported_operation"
+            | "unsupported_service"
+            | "unsupported_interface"
+            | "unsupported_service_interface"
+    )
+}
+
 /// Trait implemented by native Rust plugins.
 pub trait RustPlugin: Default + Send + 'static {
     /// Declare actual component-local factories for both packaging modes.
