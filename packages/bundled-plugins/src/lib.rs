@@ -645,6 +645,8 @@ fn worktree_plugin() -> bcode_plugin::StaticBundledPlugin {
 }
 
 #[cfg(test)]
+mod host_tests;
+#[cfg(test)]
 mod test_host;
 
 #[cfg(test)]

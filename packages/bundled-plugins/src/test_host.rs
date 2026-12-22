@@ -1,6 +1,8 @@
 //! Explicit test host for the production shared-factory selection path.
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
+/// Drives plugin work off the calling thread, as the production driver does, so a test sees what
+/// a plugin loses with its caller's thread.
 struct Driver(tokio::runtime::Runtime);
 impl bcode_plugin::SharedLifecycleDriver for Driver {
     fn runtime_handle(&self) -> tokio::runtime::Handle {
@@ -8,7 +10,12 @@ impl bcode_plugin::SharedLifecycleDriver for Driver {
     }
 
     fn run(&self, work: Pin<Box<dyn Future<Output = ()> + Send + '_>>) {
-        self.0.block_on(work);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| self.0.block_on(work))
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        });
     }
 }
 struct Registrations;
