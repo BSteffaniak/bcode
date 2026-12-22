@@ -181,7 +181,8 @@ pub fn policy_operations(
     Ok(facts)
 }
 
-pub fn run(
+/// Run one recap operation confined to `root`.
+pub async fn run(
     context: &NativeServiceContext,
     operation: &str,
     invocation: &str,
@@ -217,10 +218,6 @@ pub fn run(
         store,
         options: engine_options(&store_root),
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "recap runtime unavailable")?;
     let identity = tempfile::Builder::new()
         .prefix("operation-")
         .tempdir()
@@ -244,9 +241,9 @@ pub fn run(
             store_root: &store_root,
         },
         &engine,
-        &runtime,
         &cancel,
-    );
+    )
+    .await;
     observer.observe(Event::Terminal {
         status: if result.is_ok() {
             Status::Succeeded
@@ -278,10 +275,9 @@ struct Invocation<'a> {
     id: &'a str,
     store_root: &'a Path,
 }
-fn run_engine(
+async fn run_engine(
     invocation: Invocation<'_>,
     engine: &Engine<'_>,
-    runtime: &tokio::runtime::Runtime,
     cancel: &Cancellation,
 ) -> Result<String, String> {
     let Invocation {
@@ -292,80 +288,78 @@ fn run_engine(
         id,
         store_root,
     } = invocation;
-    runtime.block_on(async {
-        let operation = async {
-            let mut progress = |_| {
-                if context.cancellation.is_cancelled() {
-                    cancel.cancel();
-                }
-            };
-            let intent = GenerationIntent {
-                focus: args.get("focus").cloned(),
-                ..Default::default()
-            };
-            match operation {
-                "recap.create" => {
-                    let request = GenerateRequest {
-                        id: id.to_owned(),
-                        source_id: id.to_owned(),
-                        source_title: id.to_owned(),
-                        input: source(args, root)?,
-                        transcript: transcript(args, root)?,
-                        intent,
-                    };
-                    let document = engine
-                        .generate(&request, cancel, &mut progress)
-                        .await
-                        .map_err(super::diagnostics::engine)?;
-                    serde_json::to_string(&document).map_err(|_| "recap encoding failed".into())
-                }
-                "recap.resume" => {
-                    let options =
-                        bcode_recap::generation::Journal::configuration(Path::new(store_root), id)
-                            .map_err(|error| error.to_string())?;
-                    let resumed = Engine {
-                        executor: engine.executor,
-                        store: engine.store.clone(),
-                        options,
-                    };
-                    let document = resumed
-                        .resume_generation(
-                            id,
-                            cancel,
-                            &mut progress,
-                            args.get("retry_uncertain")
-                                .is_some_and(|value| value == "true"),
-                        )
-                        .await
-                        .map_err(super::diagnostics::engine)?;
-                    serde_json::to_string(&document).map_err(|_| "recap encoding failed".into())
-                }
-                "recap.refine" => {
-                    let document = engine
-                        .refine(id, intent, cancel, &mut progress)
-                        .await
-                        .map_err(super::diagnostics::engine)?;
-                    serde_json::to_string(&document).map_err(|_| "recap encoding failed".into())
-                }
-                "recap.export" => {
-                    let export = engine
-                        .export(id, cancel, &mut progress)
-                        .map_err(super::diagnostics::engine)?;
-                    publish_export(store_root, id, &export.html)
-                }
-                _ => Err("unsupported recap operation".into()),
+    let operation = async {
+        let mut progress = |_| {
+            if context.cancellation.is_cancelled() {
+                cancel.cancel();
             }
         };
-        tokio::pin!(operation);
-        loop {
-            tokio::select! {
-                result = &mut operation => break result,
-                () = tokio::time::sleep(Duration::from_millis(25)) => {
-                    if context.cancellation.is_cancelled() { cancel.cancel(); }
-                }
+        let intent = GenerationIntent {
+            focus: args.get("focus").cloned(),
+            ..Default::default()
+        };
+        match operation {
+            "recap.create" => {
+                let request = GenerateRequest {
+                    id: id.to_owned(),
+                    source_id: id.to_owned(),
+                    source_title: id.to_owned(),
+                    input: source(args, root)?,
+                    transcript: transcript(args, root)?,
+                    intent,
+                };
+                let document = engine
+                    .generate(&request, cancel, &mut progress)
+                    .await
+                    .map_err(super::diagnostics::engine)?;
+                serde_json::to_string(&document).map_err(|_| "recap encoding failed".into())
+            }
+            "recap.resume" => {
+                let options =
+                    bcode_recap::generation::Journal::configuration(Path::new(store_root), id)
+                        .map_err(|error| error.to_string())?;
+                let resumed = Engine {
+                    executor: engine.executor,
+                    store: engine.store.clone(),
+                    options,
+                };
+                let document = resumed
+                    .resume_generation(
+                        id,
+                        cancel,
+                        &mut progress,
+                        args.get("retry_uncertain")
+                            .is_some_and(|value| value == "true"),
+                    )
+                    .await
+                    .map_err(super::diagnostics::engine)?;
+                serde_json::to_string(&document).map_err(|_| "recap encoding failed".into())
+            }
+            "recap.refine" => {
+                let document = engine
+                    .refine(id, intent, cancel, &mut progress)
+                    .await
+                    .map_err(super::diagnostics::engine)?;
+                serde_json::to_string(&document).map_err(|_| "recap encoding failed".into())
+            }
+            "recap.export" => {
+                let export = engine
+                    .export(id, cancel, &mut progress)
+                    .map_err(super::diagnostics::engine)?;
+                publish_export(store_root, id, &export.html)
+            }
+            _ => Err("unsupported recap operation".into()),
+        }
+    };
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            result = &mut operation => break result,
+            () = tokio::time::sleep(Duration::from_millis(25)) => {
+                if context.cancellation.is_cancelled() { cancel.cancel(); }
             }
         }
-    })
+    }
 }
 
 fn validate_store_root(store_root: &Path) -> Result<(), String> {
@@ -505,7 +499,14 @@ mod tests {
             ("id".into(), "denied".into()),
             ("source".into(), "video.mp4".into()),
         ]);
-        assert!(super::run(&context, "recap.create", "receipt", &args, workspace.path()).is_err());
+        let runtime = bcode_model_provider_runtime::ProviderRuntime::new().unwrap();
+        let root = workspace.path().to_path_buf();
+        let result = runtime
+            .block_on(
+                async move { super::run(&context, "recap.create", "receipt", &args, &root).await },
+            )
+            .unwrap();
+        assert!(result.is_err());
         assert!(!workspace.path().join(".recap").exists());
         assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 1);
     }

@@ -14,15 +14,17 @@ version.workspace    = true
 crate-type = ["rlib"]
 
 [dependencies]
-base64.workspace           = true
-bcode_command.workspace    = true
-bcode_model.workspace      = true
-bcode_plugin_sdk.workspace = true
-bcode_recap.workspace      = true
-bcode_tool.workspace       = true
-serde_json.workspace       = true
-tempfile.workspace         = true
-tokio                      = { workspace = true, features = ["rt-multi-thread", "time"] }
+base64.workspace                       = true
+bcode_command.workspace                = true
+bcode_model.workspace                  = true
+bcode_model_provider_runtime.workspace = true
+bcode_plugin_sdk.workspace             = true
+bcode_recap.workspace                  = true
+bcode_tool.workspace                   = true
+bmux_plugin_sdk.workspace              = true
+serde_json.workspace                   = true
+tempfile.workspace                     = true
+tokio                                  = { workspace = true, features = ["macros", "time"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
