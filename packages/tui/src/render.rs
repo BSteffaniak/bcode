@@ -590,6 +590,18 @@ pub fn sidebar_chrome(app: &BmuxApp, width: u16) -> crate::main_panels::SidebarC
     }
 }
 
+/// Paint the main panel layout's highlights (the hovered or dragged divider, a panel drag's
+/// drop preview) over the panels' bodies.
+fn paint_panel_overlays(app: &BmuxApp, layout: FrameLayout, frame: &mut PaintCx<'_, '_>) {
+    if !layout.sidebar.is_empty() {
+        app.main_panels().paint_overlays(
+            layout.full,
+            &sidebar_chrome(app, layout.sidebar.width),
+            frame,
+        );
+    }
+}
+
 /// Paint the sidebar pane and the child monitor (in the pane, or as an overlay over the
 /// body) using the public terminal acceptance interface.
 fn paint_child_monitor(
@@ -813,9 +825,7 @@ pub fn render_prepared_damage_with(
         );
     }
     // A panel drag previews where it goes over everything the chat painted.
-    if let Some(preview) = app.main_panels().drop_preview(layout.full) {
-        frame.restyle(LocalRect::terminal(preview), theme.selection);
-    }
+    paint_panel_overlays(app, layout, frame);
     let enabled = !app.composer().text().trim().is_empty();
     super::composer_submit::paint_menu(
         &mut app.composer_submit,

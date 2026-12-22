@@ -1985,35 +1985,28 @@ impl BcodeRuntimeModel {
         mouse: bmux_tui::event::MouseEvent,
     ) -> Option<super::invalidation::UiInvalidation> {
         use super::invalidation::UiInvalidation;
-        use super::monitor_presentation::MonitorAction;
         use bmux_tui::event::MouseEventKind;
         if self.loop_state.modal_foreground() {
             self.chat.app.main_panels().cancel_gesture();
             return None;
         }
         let layout = self.committed_layout?;
-        let hit = self.committed_hits.hit_mouse(mouse);
-        let key = hit.as_ref().map(|hit| hit.id().as_str());
-        let on_chrome = matches!(mouse.kind, MouseEventKind::Down(_))
-            && (key.is_some_and(|key| {
-                key.strip_prefix(super::main_panels::LAYOUT_ID)
-                    .is_some_and(|rest| rest.starts_with('.'))
-            }) || (layout.sidebar().contains(mouse.position)
-                && key != Some("child-monitor-panel")
-                && key.and_then(MonitorAction::from_key).is_none()));
         let sidebar_chrome = super::render::sidebar_chrome(&self.chat.app, layout.sidebar().width);
         let pinned = self.chat.app.monitor_pinned();
-        let mut hover_changed = false;
-        let routed = self.chat.app.main_panels().mouse(
-            mouse,
-            self.committed_area,
-            &sidebar_chrome,
-            on_chrome,
-            &mut hover_changed,
-        );
-        // Hover feedback repaints when the event's route finishes, whoever handles it.
-        self.panel_hover_redraw |= hover_changed;
-        let changed = routed?;
+        let routed = self
+            .chat
+            .app
+            .main_panels()
+            .mouse(mouse, self.committed_area, &sidebar_chrome);
+        // Pointer moves update the chrome's hover feedback but are never the chrome's: the
+        // screen's own hover sees them too. The chrome repaints when the event's route
+        // finishes, whoever handles it.
+        if matches!(mouse.kind, MouseEventKind::Move) || !routed.is_chrome() {
+            self.panel_hover_redraw |= routed.chrome_changed;
+            return None;
+        }
+        let changed =
+            routed.chrome_changed || routed.outcome == bmux_tui::event::EventOutcome::Redraw;
         let panels = self.chat.app.main_panels();
         if (pinned && !panels.pinned())
             || (panels.sidebar_minimized() && self.chat.app.sidebar_focused())
@@ -9843,10 +9836,11 @@ mod tests {
         );
         assert!(!model.chat.app.child_panel_focused());
         assert!(model.chat.app.monitor_pinned());
+        // The monitor's close action is in the sidebar's body (its title row is the layout's).
         model
             .committed_hits
-            .push(HitRegion::new("child-monitor-close", Rect::new(116, 0, 3, 1)).layer(2));
-        let close = MouseEvent::new(press, Point::new(117, 0));
+            .push(HitRegion::new("child-monitor-close", Rect::new(116, 1, 3, 1)).layer(2));
+        let close = MouseEvent::new(press, Point::new(117, 1));
         model.chat.app.open_child_panel();
         assert!(model.route_monitor_mouse(close).is_some());
         assert!(!model.chat.app.monitor_overlay());

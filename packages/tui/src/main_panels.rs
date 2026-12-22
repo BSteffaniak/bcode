@@ -11,28 +11,21 @@
 //! [`SIDEBAR_HIDE_BELOW`] columns (the quick switcher stands in for it) and when the chat's
 //! minimum size leaves no room, and a short terminal shows the chat alone.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
-use bmux_tui::component::{
-    Component, Constraints, EventCx, LayoutCx, LayoutId, LayoutNode, LogicalSize,
-};
-use bmux_tui::event::{Event, EventOutcome, MouseEvent, MouseEventKind};
+use bmux_tui::event::{Event, MouseEvent};
 use bmux_tui::geometry::Rect;
-use bmux_tui::paint::{LocalRect, PaintCx};
+use bmux_tui::paint::PaintCx;
 use bmux_tui::prelude::Line;
 use bmux_tui_components::panel_group::PanelDividerMode;
 use bmux_tui_components::panel_layout::{
-    Member, Node, PanelChrome, PanelContent, PanelFeatures, PanelKeymap, PanelLayout,
-    PanelLayoutComponent, PanelLayoutOptions, PanelSave, PanelSpec, Size, panel, row,
+    PanelChrome, PanelContent, PanelFeatures, PanelKeymap, PanelLayout, PanelLayoutComponent,
+    PanelLayoutOptions, PanelRouted, PanelSave, PanelSpec, Size, panel, row,
 };
 use serde::{Deserialize, Serialize};
 
 /// Layout identity; the component's hit regions start with it.
 pub const LAYOUT_ID: &str = "main-panels";
-/// Identity of the sidebar body slot the monitor paints into.
-const SIDEBAR_BODY_ID: &str = "main-panels.sidebar-body";
-/// Identity of the chat slot.
-const CHAT_BODY_ID: &str = "main-panels.chat-body";
 
 /// Below this many columns the sidebar gives way; the quick switcher stands in for it.
 pub const SIDEBAR_HIDE_BELOW: u16 = 90;
@@ -74,8 +67,6 @@ pub struct MainSplit {
 #[derive(Debug, Clone)]
 pub struct MainPanels {
     layout: RefCell<PanelLayout<MainPanel>>,
-    /// A press the component took, so its drag and release go to it too.
-    gesture: Cell<bool>,
 }
 
 impl Default for MainPanels {
@@ -93,6 +84,14 @@ fn default_layout() -> PanelLayout<MainPanel> {
         &MainPanel::Chat,
         PanelSpec::new()
             .primary(true)
+            // Bcode paints and frames the chat itself. Being bare also puts the divider
+            // handle on the sidebar's own border, on whichever side of the chat it is
+            // docked, so the chat's edge column stays the chat's (text selection, the
+            // composer); stacked, the handle is the upper panel's bottom row, never the
+            // sidebar's title row (its drag handle and window controls).
+            .bare(true)
+            // Nothing stacks with the chat: it has no title row or tabs.
+            .stackable(false)
             .closable(false)
             .minimizable(false)
             .movable(false)
@@ -107,63 +106,15 @@ fn default_layout() -> PanelLayout<MainPanel> {
     )
     .with_closed(&MainPanel::Sidebar)
     .with_options(PanelLayoutOptions {
-        // Handles overlay borders, so no cell is spent on a divider line (see
-        // `fit_divider`, which keeps them there when the sidebar moves).
+        // Handles overlay borders, so no cell is spent on a divider line.
         divider_mode: PanelDividerMode::Overlay {
             before: 1,
             after: 0,
         },
-        side_by_side_overlay: Some((0, 1)),
         focus_only_below_height: Some(CHAT_ALONE_BELOW_HEIGHT),
         bare_when_alone: true,
         ..PanelLayoutOptions::default()
     })
-}
-
-/// Where divider handles sit. Side by side, the handle is the sidebar's own border on
-/// whichever side of the chat it is docked, so the chat's edge column stays the chat's (text
-/// selection, the composer). Stacked, it is the upper panel's bottom row: the sidebar's
-/// title row is its drag handle and window controls, so the handle never covers it.
-fn fit_divider(layout: &mut PanelLayout<MainPanel>) {
-    let sidebar_first = layout.keys().first() == Some(&MainPanel::Sidebar);
-    let mut options = *layout.options();
-    options.divider_mode = PanelDividerMode::Overlay {
-        before: 1,
-        after: 0,
-    };
-    options.side_by_side_overlay = Some(if sidebar_first { (1, 0) } else { (0, 1) });
-    layout.set_options(options);
-}
-
-/// The member holding `key` in `node`, if any.
-fn member_of(node: &Node<MainPanel>, key: MainPanel) -> Option<&Member<MainPanel>> {
-    let Node::Group(group) = node else {
-        return None;
-    };
-    group
-        .members()
-        .iter()
-        .find_map(|member| match member.node() {
-            Node::Panel(found) if *found == key => Some(member),
-            Node::Stack(stack) if stack.tabs().contains(&key) => Some(member),
-            nested => member_of(nested, key),
-        })
-}
-
-/// A slot of the layout that Bcode paints itself: it measures its whole area and paints
-/// nothing, so the component never covers what Bcode painted there.
-struct Slot(&'static str);
-
-impl Component for Slot {
-    fn layout(&self, constraints: Constraints, _cx: &mut LayoutCx) -> LayoutNode {
-        let size = LogicalSize::new(
-            constraints.max_width(),
-            constraints.max_height().unwrap_or(0),
-        );
-        LayoutNode::leaf(LayoutId::new(self.0), constraints.constrain(size))
-    }
-
-    fn paint(&self, _layout: &LayoutNode, _cx: &mut PaintCx<'_, '_>) {}
 }
 
 /// What the sidebar pane shows on its title row.
@@ -181,7 +132,6 @@ impl MainPanels {
     pub fn new() -> Self {
         Self {
             layout: RefCell::new(default_layout()),
-            gesture: Cell::new(false),
         }
     }
 
@@ -209,7 +159,7 @@ impl MainPanels {
     /// size is not a column count (docked above or below the chat, say).
     #[must_use]
     pub fn requested_width(&self) -> u16 {
-        match member_of(self.layout.borrow().root(), MainPanel::Sidebar).map(Member::requested) {
+        match self.layout.borrow().requested_size(&MainPanel::Sidebar) {
             Some(Size::Cells(cells)) => cells,
             _ => 0,
         }
@@ -309,7 +259,6 @@ impl MainPanels {
             // The chat column never closes or minimizes, whatever a damaged file says.
             let _ = layout.reopen(&MainPanel::Chat);
             let _ = layout.set_minimized(&MainPanel::Chat, false);
-            fit_divider(&mut layout);
             return;
         }
         self.set_requested_width(sidebar.width);
@@ -320,119 +269,55 @@ impl MainPanels {
     fn component<'a>(&'a self, sidebar: &SidebarChrome) -> PanelLayoutComponent<'a, MainPanel> {
         PanelLayoutComponent::new(LAYOUT_ID, &self.layout)
             // Keyboard commands are Bcode's own bindings (`ctrl+w` deletes a word in the
-            // composer). There is nothing to stack the sidebar with: the chat has no title
-            // row or tabs, Bcode painting it itself.
-            .features(PanelFeatures::all().keyboard(false).stack(false))
+            // composer).
+            .features(PanelFeatures::all().keyboard(false))
             .keymap(PanelKeymap::empty())
             .chrome(sidebar.chrome)
-            .panel(MainPanel::Chat, PanelContent::bare(Slot(CHAT_BODY_ID)))
+            .panel(
+                MainPanel::Chat,
+                PanelContent::painted_by_app(Line::default()),
+            )
             .panel(
                 MainPanel::Sidebar,
-                PanelContent::new(sidebar.title.clone(), Slot(SIDEBAR_BODY_ID)),
+                PanelContent::painted_by_app(sidebar.title.clone()),
             )
     }
 
-    /// Paint the panel chrome (the sidebar's border, title and controls, divider highlights
-    /// and the drop preview) over `area`; returns the sidebar body for the monitor, if the
-    /// sidebar is shown with room for one.
+    /// Paint the panel chrome (the sidebar's border, title and controls) over `area`;
+    /// returns the sidebar body for the monitor, if the sidebar is shown with room for one.
     pub fn paint(
         &self,
         area: Rect,
         sidebar: &SidebarChrome,
         cx: &mut PaintCx<'_, '_>,
     ) -> Option<Rect> {
-        let component = self.component(sidebar);
-        let node = component.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
-        cx.with_child(
-            i32::from(area.x),
-            i64::from(area.y),
-            LocalRect::new(0, 0, area.width, area.height),
-            |cx| component.paint(&node, cx),
-        );
-        Self::sidebar_body(&node, area)
+        self.component(sidebar)
+            .paint_at(cx, area)
+            .body(&MainPanel::Sidebar)
+            .filter(|body| !body.is_empty())
     }
 
-    /// The drop preview of a panel drag in progress, in terminal cells.
+    /// Paint what the layout highlights over the panels' bodies at `area` (as painted with
+    /// [`Self::paint`]): the hovered or dragged divider and a panel drag's drop preview.
+    pub fn paint_overlays(&self, area: Rect, sidebar: &SidebarChrome, cx: &mut PaintCx<'_, '_>) {
+        self.component(sidebar).paint_overlays_at(cx, area);
+    }
+
+    /// Route `mouse` to the layout at `area`: its chrome handles presses on the sidebar's
+    /// title row, border and divider and the gestures they start, and tracks hover.
+    /// [`PanelRouted::is_chrome`] says whether the chrome took the event.
     #[must_use]
-    pub fn drop_preview(&self, area: Rect) -> Option<Rect> {
-        self.layout.borrow().drop_preview().map(|preview| {
-            Rect::new(
-                area.x.saturating_add(preview.x),
-                area.y.saturating_add(preview.y),
-                preview.width,
-                preview.height,
-            )
-        })
-    }
-
-    fn sidebar_body(node: &LayoutNode, area: Rect) -> Option<Rect> {
-        let body = EventCx::new(node).find_visible_rect(&LayoutId::new(SIDEBAR_BODY_ID))?;
-        let body = Rect::new(
-            area.x.saturating_add(body.x),
-            area.y.saturating_add(body.y),
-            body.width,
-            body.height,
-        );
-        (!body.is_empty()).then_some(body)
-    }
-
-    /// Whether a panel gesture (title press, panel drag or divider drag) is in progress.
-    #[must_use]
-    pub fn gesture_active(&self) -> bool {
-        let layout = self.layout.borrow();
-        self.gesture.get() || layout.dragging().is_some() || layout.divider_dragging().is_some()
-    }
-
-    /// Route `mouse` to the panel chrome when it is on the chrome (`on_chrome`: the top hit
-    /// is one of the layout's regions, or the press is on the sidebar's border) or continues
-    /// a gesture the chrome took. Returns `None` when the event is not the chrome's, else
-    /// whether anything drawn changed.
-    ///
-    /// Pointer moves update the chrome's hover feedback but are never the chrome's: the
-    /// screen's own hover sees them too. They return `None` with `hover_changed` set.
     pub fn mouse(
         &self,
         mouse: MouseEvent,
         area: Rect,
         sidebar: &SidebarChrome,
-        on_chrome: bool,
-        hover_changed: &mut bool,
-    ) -> Option<bool> {
-        let moved = matches!(mouse.kind, MouseEventKind::Move);
-        if !moved && !on_chrome && !self.gesture_active() {
-            return None;
-        }
-        let component = self.component(sidebar);
-        let node = component.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
-        let before = component.revision();
-        let local = MouseEvent::new(
-            mouse.kind,
-            bmux_tui::geometry::Point::new(
-                mouse.position.x.saturating_sub(area.x),
-                mouse.position.y.saturating_sub(area.y),
-            ),
-        );
-        let outcome = component.event(&Event::Mouse(local), &node, &mut EventCx::new(&node));
-        let changed = component.revision() != before || outcome == EventOutcome::Redraw;
-        match mouse.kind {
-            MouseEventKind::Down(_) => self.gesture.set(outcome != EventOutcome::Ignored),
-            MouseEventKind::Up(_) => {
-                self.gesture.set(false);
-                // A drop may have moved the sidebar to the other side of the chat.
-                fit_divider(&mut self.layout.borrow_mut());
-            }
-            _ => {}
-        }
-        if moved {
-            *hover_changed |= changed;
-            return None;
-        }
-        Some(changed)
+    ) -> PanelRouted<MainPanel> {
+        self.component(sidebar).event_at(&Event::Mouse(mouse), area)
     }
 
     /// Stop a gesture in progress (a modal took over, focus left).
     pub fn cancel_gesture(&self) {
-        self.gesture.set(false);
         self.layout.borrow_mut().cancel_gesture();
     }
 
@@ -560,7 +445,6 @@ mod tests {
                     side,
                 };
                 let _ = layout.move_panel(&MainPanel::Sidebar, &target);
-                fit_divider(&mut layout);
             }
             let sidebar = panels.split(area).sidebar;
             let border = if side == Direction::Left {
@@ -579,7 +463,6 @@ mod tests {
                     side,
                 };
                 let _ = layout.move_panel(&MainPanel::Sidebar, &target);
-                fit_divider(&mut layout);
             }
             let split = panels.split(area);
             let upper = if side == Direction::Up {
