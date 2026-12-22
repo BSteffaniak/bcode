@@ -28246,22 +28246,19 @@ fn tool_result_recovery(
             .and_then(serde_json::Value::as_str);
         match (call.name.as_str(), path) {
             ("filesystem.read", Some(path)) => {
-                if let Some([head, tail]) =
-                    json_string_field_positions(result, "contents", [omitted.start, omitted.end])
-                {
-                    let first_line = call
-                        .arguments
-                        .get("offset")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(1)
-                        .max(1);
-                    let first = first_line.saturating_add(usize_to_u64(head.newlines));
-                    let last = first_line.saturating_add(usize_to_u64(tail.newlines));
-                    let limit = last.saturating_sub(first).saturating_add(1);
-                    return format!(
-                        "The omitted text spans lines {first}-{last} of {path:?}. Read exactly that range with filesystem.read {{\"path\": {path:?}, \"offset\": {first}, \"limit\": {limit}}}; {split}."
-                    );
-                }
+                let [head, tail] = read_result_newlines(result, [omitted.start, omitted.end]);
+                let first_line = call
+                    .arguments
+                    .get("offset")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1)
+                    .max(1);
+                let first = first_line.saturating_add(usize_to_u64(head));
+                let last = first_line.saturating_add(usize_to_u64(tail));
+                let limit = last.saturating_sub(first).saturating_add(1);
+                return format!(
+                    "The omitted text spans lines {first}-{last} of {path:?}. Read exactly that range with filesystem.read {{\"path\": {path:?}, \"offset\": {first}, \"limit\": {limit}}}; {split}."
+                );
             }
             ("artifact.read", Some(path)) => {
                 let start = serde_json::from_str::<serde_json::Value>(result)
@@ -28290,6 +28287,30 @@ fn tool_result_recovery(
         "No complete copy of this result was retained. To inspect the omitted chars {}-{} of the result, repeat the originating call for a narrower range or a more specific query; {split}.",
         omitted.start, omitted.end
     )
+}
+
+/// Count the file's line feeds before each character index of a `filesystem.read` result.
+///
+/// The result is the file's text itself, or a JSON object holding it in `contents` in older
+/// sessions. The text is told apart by parsing, since a file may contain such a field itself.
+fn read_result_newlines<const N: usize>(result: &str, char_positions: [usize; N]) -> [usize; N] {
+    let is_object = serde_json::from_str::<serde_json::Value>(result).is_ok_and(|value| {
+        value
+            .get("contents")
+            .is_some_and(serde_json::Value::is_string)
+    });
+    if is_object
+        && let Some(positions) = json_string_field_positions(result, "contents", char_positions)
+    {
+        return positions.map(|position| position.newlines);
+    }
+    char_positions.map(|end| {
+        result
+            .chars()
+            .take(end)
+            .filter(|character| *character == '\n')
+            .count()
+    })
 }
 
 /// Decoded position inside one JSON string value.
@@ -52489,13 +52510,23 @@ library = "test"
             );
             contents
         });
-        let output = serde_json::json!({ "contents": contents }).to_string();
-        for first_line in [1_usize, 40] {
+        // The text itself, as the tool sends it, naming the field older results held it in.
+        let plain = format!(
+            "{}\n\n[Showing lines 1-240 of 900. Use offset=241 to continue.]",
+            contents.replacen("body text", "\"contents\":\"body text", 1)
+        );
+        let encoded = serde_json::json!({ "contents": contents }).to_string();
+        for (output, first_line, quote, end) in [
+            (&plain, 1_usize, "\"", "\n"),
+            (&plain, 40, "\"", "\n"),
+            (&encoded, 1, "\\\"", "\\n"),
+            (&encoded, 40, "\\\"", "\\n"),
+        ] {
             let call = tool_call(
                 "filesystem.read",
                 serde_json::json!({"path": "src/big.rs", "offset": first_line}),
             );
-            let projected = project_tool_result_for_model_context(&output, Some(&call), 4_000);
+            let projected = project_tool_result_for_model_context(output, Some(&call), 4_000);
             assert!(projected.chars().count() <= 4_000);
             assert!(projected.contains("filesystem.read"));
             assert!(!projected.contains("No readable artifact locator"));
@@ -52505,9 +52536,10 @@ library = "test"
             for index in 1..=240 {
                 // The tool returned file line `first_line + index - 1` as its `index`th line.
                 let file_line = first_line + index - 1;
-                let encoded =
-                    format!("line {index:03}: \\\"quoted\\\" body text for the reader\\n");
-                let visible = projected.contains(&encoded);
+                let line = format!("line {index:03}: {quote}quoted{quote} ");
+                let visible = projected.split(end).any(|shown| {
+                    shown.contains(&line) && shown.ends_with("body text for the reader")
+                });
                 assert!(
                     visible || reread.contains(&file_line),
                     "line {file_line} neither visible nor in re-read range {reread:?}"
