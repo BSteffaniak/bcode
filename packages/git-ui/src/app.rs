@@ -2132,26 +2132,21 @@ impl App {
     /// happened.
     pub(crate) fn layout_events(&mut self, kind: Option<MouseEventKind>) -> bool {
         use bmux_tui_components::panel_layout::{PanelEvent, PanelMode, PanelRefusal};
-        let (events, refusal, mode) = {
+        let (events, refusal) = {
             let mut layout = self.panels.layout.borrow_mut();
-            (layout.drain_events(), layout.take_refusal(), layout.mode())
+            (layout.drain_events(), layout.take_refusal())
         };
         let window = |key: &PanelKey| match key {
             PanelKey::Side(index) => Window::Side(*index),
             PanelKey::Main(_) | PanelKey::Log => Window::Main,
         };
-        let mut changed = !events.is_empty() || refusal.is_some();
+        let changed = !events.is_empty() || refusal.is_some();
         match refusal {
             Some(PanelRefusal::NotClosable) => {
                 self.toast("The last side window cannot be closed", true);
             }
             Some(refusal) => self.toast(refusal.message(), true),
             None => {}
-        }
-        // The layout left its zoom mode (a zoomed panel's restore control).
-        if self.screen_mode == ScreenMode::Full && mode != PanelMode::Zoom {
-            self.screen_mode = self.config.layout.screen_mode;
-            changed = true;
         }
         let mut save = false;
         for event in events {
@@ -2177,6 +2172,13 @@ impl App {
                         self.focus(window(&key));
                         self.screen_mode = ScreenMode::Full;
                     }
+                }
+                // The layout left its zoom mode (a zoomed panel's restore control, a double
+                // click on its title, minimizing it).
+                PanelEvent::ModeChanged(mode)
+                    if self.screen_mode == ScreenMode::Full && mode != PanelMode::Zoom =>
+                {
+                    self.screen_mode = self.config.layout.screen_mode;
                 }
                 PanelEvent::Closed(PanelKey::Side(index)) => self.closed_window(index),
                 PanelEvent::CloseRequested(PanelKey::Log) => self.command_log = false,

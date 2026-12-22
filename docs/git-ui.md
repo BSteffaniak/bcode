@@ -147,7 +147,7 @@ the screen mode:
 * **normal**: every side window beside the main view.
 * **half**: only the focused side window expanded; the others in its column shrink to one-line
   titles you can click (or disappear with `collapsed_windows = "hidden"`). While the main view
-  has focus, the side windows show as in normal mode.
+  has focus, the side window focused last stays the expanded one.
 * **full**: the focused window fills the screen.
 
 Every window is a panel:

@@ -768,12 +768,18 @@ fn half_mode_shows_one_side_window_beside_the_changes() {
     assert!(!screen.contains("first commit"), "{screen}");
     assert!(screen.contains("Unstaged changes"), "{screen}");
 
-    // Clicking a collapsed title focuses that window, which then expands.
+    // Clicking a collapsed title focuses that window (on release, so the title can be
+    // dragged), which then expands.
     let area = harness.region("panels.pane-4.action.minimize");
-    harness.send(RuntimeEvent::Terminal(Event::Mouse(MouseEvent::new(
+    for kind in [
         MouseEventKind::Down(MouseButton::Left),
-        Point::new(1, area.y),
-    ))));
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        harness.send(RuntimeEvent::Terminal(Event::Mouse(MouseEvent::new(
+            kind,
+            Point::new(1, area.y),
+        ))));
+    }
     assert_eq!(harness.app.focused_window(), Window::Side(3));
     let screen = harness.screen(120, 30);
     assert!(screen.contains("first commit"), "{screen}");

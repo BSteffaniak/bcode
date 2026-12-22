@@ -9,8 +9,8 @@
 //! rules:
 //!
 //! * **Screen modes.** Half mode is the layout's accordion mode (collapsing, or hiding, the
-//!   focused side window's neighbours), full mode its zoom mode. Modes are never saved as the
-//!   user's collapses.
+//!   neighbours of the side window focused last, also while the main view has focus), full
+//!   mode its zoom mode. Modes are never saved as the user's collapses.
 //! * **Arrangement rules.** The side column stacks above the main column below
 //!   `portrait_below_width` columns, and the sections stack when the main view is narrow
 //!   (`stack_below` on their groups); until the user sizes the side windows, the focused one
@@ -33,12 +33,10 @@ use bmux_tui_components::pane::PaneStyles;
 use bmux_tui_components::panel_chrome::WindowGlyphs;
 use bmux_tui_components::panel_group::PanelGroupAxis;
 use bmux_tui_components::panel_layout::{
-    CloseBehavior, Member, Node, PanelChrome, PanelLayout, PanelLayoutOptions, PanelMode,
+    CloseBehavior, Group, Member, Node, PanelChrome, PanelLayout, PanelLayoutOptions, PanelMode,
     PanelSave, PanelSnapshot, PanelSpec, Size, column, panel, row,
 };
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::app::View;
 use crate::config::{CollapsedWindows, LayoutConfig, MainSplit, Portrait, ScreenMode};
@@ -177,20 +175,27 @@ impl Panels {
         }
         layout.set_present(&PanelKey::Main(1), view.sections > 1);
         layout.set_present(&PanelKey::Log, view.command_log);
-        layout.set_mode(self.mode(view));
+        let mode = self.mode(view, &layout);
+        layout.set_mode(mode);
         let _ = layout.focus(&view.focus);
         // The application's own changes are not reported back to it.
         let _ = layout.drain_events();
     }
 
-    /// The layout mode showing `view`'s screen mode. Half mode collapses the focused side
-    /// window's neighbours; while the main view has focus, the side windows show as they are
-    /// (an accordion follows the focused panel, which is then a main panel).
-    fn mode(&self, view: &PanelView) -> PanelMode {
+    /// The layout mode showing `view`'s screen mode. Half mode collapses the neighbours of
+    /// the side window focused last: the side windows' groups remember focus, so they keep
+    /// their accordion while the main view has focus. With no such group (the side windows
+    /// rearranged apart), an accordion would follow the focused panel, so the main view's
+    /// focus shows the side windows as they are.
+    fn mode(&self, view: &PanelView, layout: &PanelLayout<PanelKey>) -> PanelMode {
         match view.screen_mode {
-            ScreenMode::Half if matches!(view.focus, PanelKey::Side(_)) => PanelMode::Accordion {
-                hide: self.config.collapsed_windows == CollapsedWindows::Hidden,
-            },
+            ScreenMode::Half
+                if matches!(view.focus, PanelKey::Side(_)) || remembers_focus(layout.root()) =>
+            {
+                PanelMode::Accordion {
+                    hide: self.config.collapsed_windows == CollapsedWindows::Hidden,
+                }
+            }
             ScreenMode::Full => PanelMode::Zoom,
             ScreenMode::Normal | ScreenMode::Half => PanelMode::Normal,
         }
@@ -274,10 +279,13 @@ impl Panels {
         // Full screen mode is the session's.
         save.snapshot.maximized = None;
         let names: Vec<String> = self.windows.iter().map(|tabs| window_key(tabs)).collect();
-        let panels = rekey(&save, |value| {
-            let index = side_index(value)?;
-            Some(serde_json::json!({ "Window": names.get(index)? }))
-        })?;
+        let panels = save.map_keys(|key| match key {
+            PanelKey::Side(index) => {
+                SavedPanel::Window(names.get(index).cloned().unwrap_or_default())
+            }
+            PanelKey::Main(section) => SavedPanel::Main(section),
+            PanelKey::Log => SavedPanel::Log,
+        });
         let saved = Saved {
             version: VERSION,
             panels: Some(panels),
@@ -310,8 +318,17 @@ impl Panels {
         let windows = &self.windows;
         let names: Vec<String> = windows.iter().map(|tabs| window_key(tabs)).collect();
         let lookup = |name: &String| names.iter().position(|candidate| candidate == name);
+        // Windows no longer configured get keys the layout does not know, so loading drops
+        // them.
+        let mut unknown = BTreeMap::<String, usize>::new();
+        let mut index_of = |name: String| {
+            lookup(&name).unwrap_or_else(|| {
+                let next = windows.len() + unknown.len();
+                *unknown.entry(name).or_insert(next)
+            })
+        };
         let rules = Rules::new(&self.config, windows);
-        match saved.version {
+        let (mut save, migrate) = match saved.version {
             1 => {
                 let side = |names: &[String]| -> Vec<PanelKey> {
                     names
@@ -321,53 +338,42 @@ impl Panels {
                         .collect()
                 };
                 let sizes = saved.v1_sizes(windows, self.config.screen_mode);
-                let root = rules.apply_to_member(
-                    tree(&self.config, windows, &sizes),
-                    Some(saved.side_resized),
-                )?;
-                Some(unadapted(PanelSnapshot {
-                    root: root.node().clone(),
+                let snapshot = PanelSnapshot {
+                    root: tree(&self.config, windows, &sizes).node().clone(),
                     minimized: side(&saved.collapsed),
                     closed: side(&saved.closed),
                     maximized: None,
                     focus: None,
-                }))
+                };
+                (unadapted(snapshot), Some(saved.side_resized))
             }
             2 => {
                 // Indexes of the windows the layout was saved with, by name.
-                let layout = saved.layout.as_ref()?;
-                let from_saved = |value: &Value| {
-                    let name = saved.windows.get(side_index(value)?)?;
-                    let index = lookup(name).unwrap_or(usize::MAX - names.len());
-                    Some(serde_json::json!({ "Side": index }))
-                };
-                let mut value = serde_json::to_value(unadapted(layout.clone())).ok()?;
-                map_values(&mut value, &from_saved);
-                if let Some(root) = value.get_mut("root") {
-                    rules.apply(root, Some(saved.side_resized));
-                }
-                serde_json::from_value(value).ok()
+                let snapshot = saved.layout.clone()?.map_keys(|key| match key {
+                    PanelKey::Side(index) => saved
+                        .windows
+                        .get(index)
+                        .map_or(PanelKey::Side(index), |name| {
+                            PanelKey::Side(index_of(name.clone()))
+                        }),
+                    key => key,
+                });
+                (unadapted(snapshot), Some(saved.side_resized))
             }
             VERSION => {
-                // Windows no longer configured get keys the layout does not know, so loading
-                // drops them.
-                let unknown = RefCell::new(BTreeMap::<String, usize>::new());
-                let mut save: PanelSave<PanelKey> = rekey(saved.panels.as_ref()?, |value| {
-                    let name = value.as_object()?.get("Window")?.as_str()?.to_owned();
-                    let index = lookup(&name).unwrap_or_else(|| {
-                        let mut unknown = unknown.borrow_mut();
-                        let next = windows.len() + unknown.len();
-                        *unknown.entry(name).or_insert(next)
-                    });
-                    Some(serde_json::json!({ "Side": index }))
-                })?;
-                let mut root = serde_json::to_value(&save.snapshot.root).ok()?;
-                rules.apply(&mut root, None);
-                save.snapshot.root = serde_json::from_value(root).ok()?;
-                Some(save)
+                let save = saved.panels.clone()?.map_keys(|key| match key {
+                    SavedPanel::Window(name) => PanelKey::Side(index_of(name)),
+                    SavedPanel::Main(section) => PanelKey::Main(section),
+                    SavedPanel::Log => PanelKey::Log,
+                });
+                (save, None)
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        save.snapshot
+            .root
+            .for_each_group_mut(&mut |group| rules.apply(group, migrate));
+        Some(save)
     }
 }
 
@@ -416,10 +422,11 @@ fn is_status(tabs: &[View]) -> bool {
 
 /// The configured layout, with its rules.
 fn default_tree(config: &LayoutConfig, windows: &[Vec<View>]) -> Member<PanelKey> {
-    let tree = tree(config, windows, &Sizes::new());
-    Rules::new(config, windows)
-        .apply_to_member(tree.clone(), None)
-        .unwrap_or(tree)
+    let mut tree = tree(config, windows, &Sizes::new());
+    let rules = Rules::new(config, windows);
+    tree.node_mut()
+        .for_each_group_mut(&mut |group| rules.apply(group, None));
+    tree
 }
 
 /// The tree for `windows`: the side column beside the main column (the staged and unstaged
@@ -481,7 +488,9 @@ fn side_width(config: &LayoutConfig) -> u16 {
 ///   `portrait_below_width` columns (always or never, as `portrait` says);
 /// * a side-by-side group of the two sections stacks when narrower than the main view's share
 ///   of `main_split_min_width` (always or never, as `main_split` says);
-/// * a group of two or more side windows grows the focused one (`expand_focused`).
+/// * a group of two or more side windows grows the focused one (`expand_focused`) and
+///   remembers focus, so half mode's accordion and the growth stay on the side window
+///   focused last while the main view has focus.
 ///
 /// Every other group gets no rule.
 struct Rules {
@@ -517,39 +526,17 @@ impl Rules {
         }
     }
 
-    fn apply_to_member(
-        &self,
-        member: Member<PanelKey>,
-        migrate: Option<bool>,
-    ) -> Option<Member<PanelKey>> {
-        let mut value = serde_json::to_value(member).ok()?;
-        if let Some(node) = value.get_mut("node") {
-            self.apply(node, migrate);
-        }
-        serde_json::from_value(value).ok()
-    }
-
-    /// Apply the rules to every group under `node` (a serialized [`Node`]).
+    /// Apply the rules to `group` (not the groups under it).
     ///
-    /// `migrate` is set for version 2 layouts, with whether the user had sized the side
+    /// `migrate` is set for version 1 and 2 layouts, with whether the user had sized the side
     /// windows: their sections group may have been saved stacked, and their side sizes were
     /// focus expansion's unless the user sized them.
-    fn apply(&self, node: &mut Value, migrate: Option<bool>) {
-        let Some(group) = node.get_mut("Group").and_then(Value::as_object_mut) else {
-            return;
-        };
-        let horizontal = serde_json::to_value(PanelGroupAxis::Horizontal).ok();
-        let member_nodes: Vec<Node<PanelKey>> = group
-            .get("members")
-            .and_then(Value::as_array)
-            .map(|members| {
-                members
-                    .iter()
-                    .filter_map(|member| serde_json::from_value(member.get("node")?.clone()).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let under: Vec<Vec<PanelKey>> = member_nodes.iter().map(panels_under).collect();
+    fn apply(&self, group: &mut Group<PanelKey>, migrate: Option<bool>) {
+        let under: Vec<Vec<PanelKey>> = group
+            .members()
+            .iter()
+            .map(|member| panels_under(member.node()))
+            .collect();
         let main_at = under
             .iter()
             .position(|keys| keys.contains(&PanelKey::Main(0)));
@@ -559,9 +546,10 @@ impl Rules {
             })
         });
         let is_panel = |key: PanelKey| {
-            member_nodes
+            group
+                .members()
                 .iter()
-                .any(|node| matches!(node, Node::Panel(panel) if *panel == key))
+                .any(|member| matches!(member.node(), Node::Panel(panel) if *panel == key))
         };
         let sections = is_panel(PanelKey::Main(0)) && is_panel(PanelKey::Main(1));
         let side_member = |node: &Node<PanelKey>| match node {
@@ -572,43 +560,37 @@ impl Rules {
                 .all(|key| matches!(key, PanelKey::Side(_))),
             Node::Group(_) => false,
         };
-        let sides = member_nodes.iter().filter(|node| side_member(node)).count();
-        if migrate.is_some()
-            && sections
-            && let Some(axis) = horizontal.clone()
-        {
-            group.insert("axis".into(), axis);
+        let sides = group
+            .members()
+            .iter()
+            .filter(|member| side_member(member.node()))
+            .count();
+        if migrate.is_some() && sections {
+            group.set_axis(PanelGroupAxis::Horizontal);
         }
-        let is_horizontal = group.get("axis") == horizontal.as_ref();
+        let is_horizontal = group.axis() == PanelGroupAxis::Horizontal;
         let stack_below = match (portrait, sections) {
             (true, _) if is_horizontal => self.portrait,
             (false, true) if is_horizontal => self.sections,
             _ => None,
         };
-        let grow = (sides >= 2 && !portrait).then_some(self.grow).flatten();
-        group.insert("stack_below".into(), serde_json::json!(stack_below));
-        group.insert("grow_focused".into(), serde_json::json!(grow));
+        let side_column = sides >= 2 && !portrait;
+        group.set_stack_below(stack_below);
+        group.set_grow_focused(side_column.then_some(self.grow).flatten());
+        group.set_remember_focus(side_column);
         if let Some(user_sized) = migrate
             && sides >= 2
         {
             if user_sized {
-                group.insert("user_sized".into(), Value::Bool(true));
-            } else if let Some(members) = group.get_mut("members").and_then(Value::as_array_mut) {
+                group.set_user_sized(true);
+            } else {
                 // Focus expansion's sizes: back to the defaults.
-                for (member, node) in members.iter_mut().zip(&member_nodes) {
-                    if let Node::Panel(PanelKey::Side(index)) = node
+                for member in group.members_mut() {
+                    if let Node::Panel(PanelKey::Side(index)) = member.node()
                         && let Some(size) = self.side_sizes.get(*index)
-                        && let Ok(size) = serde_json::to_value(size)
                     {
-                        member["size"] = size;
+                        member.set_size(*size);
                     }
-                }
-            }
-        }
-        if let Some(members) = group.get_mut("members").and_then(Value::as_array_mut) {
-            for member in members {
-                if let Some(node) = member.get_mut("node") {
-                    self.apply(node, migrate);
                 }
             }
         }
@@ -625,36 +607,18 @@ const fn unadapted(snapshot: PanelSnapshot<PanelKey>) -> PanelSave<PanelKey> {
     }
 }
 
-/// The index of a serialized `PanelKey::Side`.
-fn side_index(value: &Value) -> Option<usize> {
-    let object = value.as_object()?;
-    if object.len() != 1 {
-        return None;
+/// Whether a group under `node` remembers focus (holds side windows).
+fn remembers_focus(node: &Node<PanelKey>) -> bool {
+    match node {
+        Node::Group(group) => {
+            group.remembers_focus()
+                || group
+                    .members()
+                    .iter()
+                    .any(|member| remembers_focus(member.node()))
+        }
+        Node::Panel(_) | Node::Stack(_) => false,
     }
-    usize::try_from(object.get("Side")?.as_u64()?).ok()
-}
-
-/// Replace every value `map` maps, outermost first.
-fn map_values(value: &mut Value, map: &impl Fn(&Value) -> Option<Value>) {
-    if let Some(mapped) = map(value) {
-        *value = mapped;
-        return;
-    }
-    match value {
-        Value::Array(items) => items.iter_mut().for_each(|item| map_values(item, map)),
-        Value::Object(fields) => fields.values_mut().for_each(|item| map_values(item, map)),
-        _ => {}
-    }
-}
-
-/// `from` with its panel keys mapped by `map` (on their serialized form).
-fn rekey<A: Serialize, B: DeserializeOwned>(
-    from: &A,
-    map: impl Fn(&Value) -> Option<Value>,
-) -> Option<B> {
-    let mut value = serde_json::to_value(from).ok()?;
-    map_values(&mut value, &map);
-    serde_json::from_value(value).ok()
 }
 
 fn panels_under(node: &Node<PanelKey>) -> Vec<PanelKey> {
@@ -1078,6 +1042,23 @@ command_log = { fixed = 5 }
         assert!(panels.is_collapsed(2));
         assert!(!panels.is_minimized(2));
         assert!(!panels.is_collapsed(1));
+        // The main view's focus keeps the side window focused last expanded.
+        panels.sync(&view(ScreenMode::Half, PanelKey::Main(0)));
+        let arrangement = panels
+            .layout
+            .borrow_mut()
+            .arrange_in(Rect::new(0, 0, 120, 40))
+            .clone();
+        assert!(panels.is_collapsed(2));
+        assert!(!panels.is_collapsed(1));
+        assert!(
+            arrangement
+                .panels
+                .iter()
+                .filter(|placed| !matches!(placed.key, PanelKey::Side(_)))
+                .all(|placed| !placed.shape.minimized()),
+            "the main view stays expanded"
+        );
         panels.sync(&view(ScreenMode::Full, PanelKey::Side(1)));
         assert_eq!(panels.layout.borrow().mode(), PanelMode::Zoom);
         assert_eq!(panels.layout.borrow().maximized(), None);
