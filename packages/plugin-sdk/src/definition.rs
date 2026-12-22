@@ -263,15 +263,16 @@ pub fn product_invocation(
 /// no payload (the generated provider already decoded it).
 ///
 /// # Errors
-/// Returns an error when `cx` did not arrive through the host or the host refuses it.
+/// Returns the `unavailable` service error when `cx` did not arrive through the host or the host refuses it.
 pub fn product_service_context(
     cx: &bmux_plugin_sdk::author::Call,
     plugin_id: &str,
     interface_id: &str,
     operation: &str,
     events: ServiceEventEmitter,
-) -> Result<NativeServiceContext, PluginError> {
-    let invocation = product_invocation(cx)?;
+) -> bmux_plugin_sdk::author::Result<NativeServiceContext> {
+    let invocation = product_invocation(cx)
+        .map_err(|error| bmux_plugin_sdk::author::Error::service("unavailable", error.message()))?;
     Ok(NativeServiceContext {
         plugin_id: plugin_id.to_owned(),
         request: crate::ServiceRequest {

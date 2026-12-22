@@ -76,7 +76,7 @@ impl bcode_tool::contract::v2::Tool for OcrPlugin {
                 [extract_tool_definition(), status_tool_definition()],
                 ocr_policy_preparation,
             )
-            .map_err(|response| service_error(&response)),
+            .map_err(author::Error::from),
         )
     }
 
@@ -87,24 +87,13 @@ impl bcode_tool::contract::v2::Tool for OcrPlugin {
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> author::Result<ToolInvocationResponse> {
-        let context = bcode_plugin_sdk::definition::product_service_context(
+        let context = tool_service::invocation_context(
             cx,
             OCR_PLUGIN_ID,
-            bcode_tool::contract::INTERFACE_ID_STR,
-            bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
             ServiceEventEmitter::from_tool_events(events),
-        )
-        .map_err(|error| author::Error::service("unavailable", error.message()))?;
+        )?;
         Ok(self.invoke_tool(&context, &request).await)
     }
-}
-
-/// A refusal response as the author error a generated provider answers with.
-fn service_error(response: &ServiceResponse) -> author::Error {
-    response.error.as_ref().map_or_else(
-        || author::Error::failed("refused without an error"),
-        |error| author::Error::service(error.code.clone(), error.message.clone()),
-    )
 }
 
 #[derive(Clone)]

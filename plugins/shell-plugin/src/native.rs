@@ -71,9 +71,7 @@ impl bcode_tool::contract::v2::Tool for ShellPlugin {
         _cx: &Call,
         request: bcode_tool::ToolPreparationRequest,
     ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
-        std::future::ready(
-            prepare_shell_tool(&request).map_err(|response| service_error(&response)),
-        )
+        std::future::ready(prepare_shell_tool(&request).map_err(author::Error::from))
     }
 
     fn invoke_tool(
@@ -84,15 +82,12 @@ impl bcode_tool::contract::v2::Tool for ShellPlugin {
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
         std::future::ready(
-            bcode_plugin_sdk::definition::product_service_context(
+            tool_service::invocation_context(
                 cx,
                 SHELL_PLUGIN_ID,
-                bcode_tool::contract::INTERFACE_ID_STR,
-                bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
                 ServiceEventEmitter::from_tool_events(events),
             )
-            .map(|context| invoke_tool(&context, request))
-            .map_err(|error| author::Error::service("unavailable", error.message())),
+            .map(|context| invoke_tool(&context, request)),
         )
     }
 }
@@ -146,14 +141,6 @@ impl bcode_plugin_sdk::background_job::contract::v1::BackgroundJob for ShellPlug
     {
         std::future::ready(Ok(crate::background::jobs().terminate(&request)))
     }
-}
-
-/// A refusal response as the author error a generated provider answers with.
-fn service_error(response: &ServiceResponse) -> author::Error {
-    response.error.as_ref().map_or_else(
-        || author::Error::failed("refused without an error"),
-        |error| author::Error::service(error.code.clone(), error.message.clone()),
-    )
 }
 
 /// Answer one service request with checked frames through the same handlers the generated

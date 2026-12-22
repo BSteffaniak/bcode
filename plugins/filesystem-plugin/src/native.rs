@@ -62,7 +62,7 @@ impl<C: path_search::SearchClock + Default + 'static> bcode_tool::contract::v2::
     ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
         std::future::ready(
             prepare_tool(&request, tool_definitions(), filesystem_policy_operation)
-                .map_err(|response| service_error(&response)),
+                .map_err(author::Error::from),
         )
     }
 
@@ -74,15 +74,12 @@ impl<C: path_search::SearchClock + Default + 'static> bcode_tool::contract::v2::
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
     ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
         std::future::ready(
-            bcode_plugin_sdk::definition::product_service_context(
+            tool_service::invocation_context(
                 cx,
                 FILESYSTEM_PLUGIN_ID,
-                bcode_tool::contract::INTERFACE_ID_STR,
-                bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
                 ServiceEventEmitter::from_tool_events(events),
             )
-            .map(|context| invoke_tool(&context, &request))
-            .map_err(|error| author::Error::service("unavailable", error.message())),
+            .map(|context| invoke_tool(&context, &request)),
         )
     }
 }
@@ -105,18 +102,9 @@ impl<C: path_search::SearchClock + Default + 'static>
                 bcode_filesystem_models::contract::OP_SEARCH_PATHS.as_str(),
                 ServiceEventEmitter::default(),
             )
-            .map(|context| path_search::serve_search(&context, &request, &self.0))
-            .map_err(|error| author::Error::service("unavailable", error.message())),
+            .map(|context| path_search::serve_search(&context, &request, &self.0)),
         )
     }
-}
-
-/// A refusal response as the author error a generated provider answers with.
-fn service_error(response: &ServiceResponse) -> author::Error {
-    response.error.as_ref().map_or_else(
-        || author::Error::failed("refused without an error"),
-        |error| author::Error::service(error.code.clone(), error.message.clone()),
-    )
 }
 
 struct ProgressReporter {

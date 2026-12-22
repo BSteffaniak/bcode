@@ -2372,6 +2372,16 @@ pub struct ServiceResponse {
     pub error: Option<ServiceError>,
 }
 
+/// A refusal response as the author error a generated provider answers with.
+impl From<ServiceResponse> for bmux_plugin_sdk::author::Error {
+    fn from(response: ServiceResponse) -> Self {
+        response.error.map_or_else(
+            || Self::failed("refused without an error"),
+            |error| Self::service(error.code, error.message),
+        )
+    }
+}
+
 impl ServiceResponse {
     /// Create a successful service response.
     #[must_use]

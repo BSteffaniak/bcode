@@ -11,7 +11,10 @@ use bcode_tool::{
     ToolPreparationResponse,
 };
 
-use crate::{ServiceRequest, ServiceResponse, decode_endpoint_request, endpoint_response};
+use crate::{
+    NativeServiceContext, ServiceEventEmitter, ServiceRequest, ServiceResponse,
+    decode_endpoint_request, endpoint_response,
+};
 
 /// Whether `request` is addressed to the tool contract.
 #[must_use]
@@ -52,6 +55,29 @@ pub fn serve(
         ))
     };
     answer.unwrap_or_else(|response| response)
+}
+
+/// The product service context of the tool operation `cx` serves.
+///
+/// For a plugin providing the generated `tool/v2` trait: its host-resolved settings,
+/// credentials and bridge, and `events` for the invocation's presentation and progress.
+///
+/// # Errors
+///
+/// Returns the `unavailable` service error when `cx` did not arrive through the host or the
+/// host refuses it.
+pub fn invocation_context(
+    cx: &bmux_plugin_sdk::author::Call,
+    plugin_id: &str,
+    events: ServiceEventEmitter,
+) -> bmux_plugin_sdk::author::Result<NativeServiceContext> {
+    crate::definition::product_service_context(
+        cx,
+        plugin_id,
+        bcode_tool::contract::INTERFACE_ID_STR,
+        bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
+        events,
+    )
 }
 
 /// The product invocation for one tool-contract operation.

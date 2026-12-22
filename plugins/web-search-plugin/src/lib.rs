@@ -150,7 +150,7 @@ impl bcode_tool::contract::v2::Tool for WebSearchPlugin {
             service_context(cx, ServiceEventEmitter::default()).and_then(|context| {
                 let credentials = ProviderCredentials::new(context.credentials());
                 prepare_web_tool(&request, &context.config, &credentials)
-                    .map_err(|response| service_error(&response))
+                    .map_err(author::Error::from)
             }),
         )
     }
@@ -169,22 +169,7 @@ impl bcode_tool::contract::v2::Tool for WebSearchPlugin {
 
 /// The product service context of the tool operation `cx` serves.
 fn service_context(cx: &Call, events: ServiceEventEmitter) -> author::Result<NativeServiceContext> {
-    bcode_plugin_sdk::definition::product_service_context(
-        cx,
-        WEB_SEARCH_PLUGIN_ID,
-        bcode_tool::contract::INTERFACE_ID_STR,
-        bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
-        events,
-    )
-    .map_err(|error| author::Error::service("unavailable", error.message()))
-}
-
-/// A refusal response as the author error a generated provider answers with.
-fn service_error(response: &ServiceResponse) -> author::Error {
-    response.error.as_ref().map_or_else(
-        || author::Error::failed("refused without an error"),
-        |error| author::Error::service(error.code.clone(), error.message.clone()),
-    )
+    tool_service::invocation_context(cx, WEB_SEARCH_PLUGIN_ID, events)
 }
 
 const WEB_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
