@@ -13,9 +13,7 @@ use bmux_tui::event::Event;
 #[cfg(test)]
 use bmux_tui::frame::Frame;
 use bmux_tui::geometry::Rect;
-#[cfg(test)]
-use bmux_tui::paint::LocalRect;
-use bmux_tui::paint::PaintCx;
+use bmux_tui::paint::{LocalRect, PaintCx};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -27,6 +25,9 @@ use super::keymap::{BmuxAction, BmuxKeyMap, BmuxScope};
 #[derive(Debug)]
 struct InteractiveTextInputResolver {
     keymap: BmuxKeyMap,
+    /// Escape returns to the composer and never reaches the surface, so it is no key of any
+    /// surface action.
+    escape_leaves: bool,
 }
 
 impl bcode_plugin_sdk::tui::PluginTuiTextInputResolver for InteractiveTextInputResolver {
@@ -46,6 +47,12 @@ impl bcode_plugin_sdk::tui::PluginTuiTextInputResolver for InteractiveTextInputR
             .registry()
             .keys_for_action(scope, action)
             .into_iter()
+            .filter(|key| {
+                !self.escape_leaves
+                    || !["esc", "escape"]
+                        .iter()
+                        .any(|escape| key.eq_ignore_ascii_case(escape))
+            })
             .map(str::to_owned)
             .collect()
     }
@@ -71,7 +78,15 @@ impl bcode_plugin_sdk::tui::PluginTuiTextInputResolver for InteractiveTextInputR
     }
 }
 
-const SURFACE_OPEN_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// First pause before a failed open is tried again; it grows fourfold per attempt up to
+/// [`MAX_SURFACE_OPEN_RETRY_DELAY`]. The first ones cover a request seen before the daemon
+/// finished recording it.
+const SURFACE_OPEN_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_SURFACE_OPEN_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Failed attempts after which a retried open is worth telling the user about.
+const REPORTED_OPEN_ATTEMPTS: u32 = 3;
+/// Rows the host adds below a session-owned surface: how to reach it, or how to leave it.
+const GUIDE_ROWS: u16 = 1;
 const MAX_INTERACTION_LOGICAL_ROWS: u16 = 4_096;
 const MAX_INTERACTION_VISIBLE_ROWS: u16 = 512;
 const MAX_INTERACTION_VISIBLE_CELLS: usize = 131_072;
@@ -83,6 +98,22 @@ pub struct InteractiveSurfaceRequest {
     surface_kind: String,
     request_json: String,
     retry_at: Option<Instant>,
+    attempts: u32,
+    /// Why it can never be opened here. It stays queued, so it is not tried again.
+    failure: Option<String>,
+    /// Opened before and set aside for a newer request.
+    parked: bool,
+}
+
+/// Why an interactive surface did not open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceOpenError {
+    /// The interaction that was being opened.
+    pub interaction_id: String,
+    /// What went wrong, for the user.
+    pub reason: String,
+    /// Whether trying again cannot help.
+    pub permanent: bool,
 }
 
 impl InteractiveSurfaceRequest {
@@ -98,6 +129,40 @@ impl InteractiveSurfaceRequest {
             surface_kind: surface_kind.into(),
             request_json: request_json.into(),
             retry_at: None,
+            attempts: 0,
+            failure: None,
+            parked: false,
+        }
+    }
+
+    /// An open failure of this request that another attempt may get past.
+    #[must_use]
+    pub fn transient(&self, reason: impl Into<String>) -> SurfaceOpenError {
+        SurfaceOpenError {
+            interaction_id: self.interaction_id.clone(),
+            reason: reason.into(),
+            permanent: false,
+        }
+    }
+
+    /// An open failure of this request that no attempt gets past.
+    #[must_use]
+    pub fn permanent(&self, reason: impl Into<String>) -> SurfaceOpenError {
+        SurfaceOpenError {
+            permanent: true,
+            ..self.transient(reason)
+        }
+    }
+
+    fn controller_failure(&self, error: InteractionControllerError) -> SurfaceOpenError {
+        match error {
+            InteractionControllerError::Unavailable
+            | InteractionControllerError::Conflict
+            | InteractionControllerError::LimitExceeded => self.transient(error.message()),
+            InteractionControllerError::Unsupported
+            | InteractionControllerError::InvalidContract
+            | InteractionControllerError::NotPending
+            | InteractionControllerError::Unauthorized => self.permanent(error.message()),
         }
     }
 
@@ -122,12 +187,16 @@ impl InteractiveSurfaceRequest {
     /// Return whether another open attempt may start now.
     #[must_use]
     pub fn ready(&self, now: Instant) -> bool {
-        self.retry_at.is_none_or(|retry_at| now >= retry_at)
+        self.failure.is_none() && self.retry_at.is_none_or(|retry_at| now >= retry_at)
     }
 
     /// Defer another open attempt after a failed surface initialization.
     pub fn defer_retry(&mut self, now: Instant) {
-        self.retry_at = now.checked_add(SURFACE_OPEN_RETRY_DELAY);
+        let delay = SURFACE_OPEN_RETRY_DELAY
+            .saturating_mul(4_u32.saturating_pow(self.attempts))
+            .min(MAX_SURFACE_OPEN_RETRY_DELAY);
+        self.attempts = self.attempts.saturating_add(1);
+        self.retry_at = now.checked_add(delay);
     }
 }
 
@@ -156,13 +225,19 @@ impl InteractiveSurfaceQueue {
         true
     }
 
-    /// Return the next request when its retry delay has elapsed.
+    /// Return the oldest request that may be opened now. With `fresh`, only one that was not
+    /// opened before and set aside.
+    ///
+    /// A request that is waiting to be retried, or that can never open, does not hold up the
+    /// ones behind it.
     #[must_use]
-    pub fn front_ready(&self, now: Instant) -> Option<&InteractiveSurfaceRequest> {
-        self.pending.front().filter(|request| request.ready(now))
+    pub fn next_ready(&self, now: Instant, fresh: bool) -> Option<&InteractiveSurfaceRequest> {
+        self.pending
+            .iter()
+            .find(|request| request.ready(now) && !(fresh && request.parked))
     }
 
-    /// Return when a deferred front request becomes ready, while that is still ahead.
+    /// Return when the next deferred request becomes ready, while that is still ahead.
     ///
     /// The deadline only wakes the loop for a deferred request. Once it has elapsed the
     /// request is ready, and opening it waits on other events (an open surface closing, an
@@ -171,21 +246,45 @@ impl InteractiveSurfaceQueue {
     #[must_use]
     pub fn next_retry_at(&self, now: Instant) -> Option<Instant> {
         self.pending
-            .front()
-            .and_then(|request| request.retry_at)
+            .iter()
+            .filter(|request| request.failure.is_none())
+            .filter_map(|request| request.retry_at)
             .filter(|retry_at| *retry_at > now)
+            .min()
     }
 
-    /// Remove and return the next request.
-    pub fn pop_front(&mut self) -> Option<InteractiveSurfaceRequest> {
-        self.pending.pop_front()
-    }
-
-    /// Defer the next request after a failed open attempt.
-    pub fn defer_front(&mut self, now: Instant) {
-        if let Some(request) = self.pending.front_mut() {
-            request.defer_retry(now);
+    /// Record a failed open. Returns the reason when the user should hear of it: at once when
+    /// it is permanent, and after a few attempts when it is being retried.
+    pub fn failed(&mut self, error: &SurfaceOpenError, now: Instant) -> Option<String> {
+        let request = self
+            .pending
+            .iter_mut()
+            .find(|request| request.interaction_id == error.interaction_id)?;
+        if error.permanent {
+            request.failure = Some(error.reason.clone());
+            return Some(error.reason.clone());
         }
+        request.defer_retry(now);
+        (request.attempts >= REPORTED_OPEN_ATTEMPTS).then(|| error.reason.clone())
+    }
+
+    /// Set an open surface's request aside, behind every other one. Its answers so far are
+    /// the daemon's, so opening it again shows them.
+    pub fn park(&mut self, surface: InteractiveSurfaceState) {
+        let mut request = surface.request;
+        request.retry_at = None;
+        request.attempts = 0;
+        request.parked = true;
+        self.pending.push_back(request);
+    }
+
+    /// Offer the request set aside longest again. Returns whether there was one.
+    pub fn unpark_next(&mut self) -> bool {
+        self.pending
+            .iter_mut()
+            .find(|request| request.parked)
+            .map(|request| request.parked = false)
+            .is_some()
     }
 
     /// Whether a request for `interaction_id` is queued.
@@ -552,30 +651,110 @@ pub struct InteractiveSurfaceState {
     last_width: u16,
     last_preferred_height: u16,
     canonical: Option<bcode_session_models::SessionId>,
+    request: InteractiveSurfaceRequest,
+    /// Whether the session went on without waiting for this one. The composer then keeps the
+    /// keys until the user turns to the surface.
+    session_owned: bool,
+    /// Whether the user turned to a session-owned surface.
+    focused: bool,
+    /// Keys that turn to it, as configured.
+    focus_keys: String,
+}
+
+fn focus_keys(keymap: &BmuxKeyMap) -> String {
+    let keys = keymap.registry().keys_for_action(
+        BmuxScope::Chat.id(),
+        BmuxAction::InteractionFocusActive.id(),
+    );
+    // The last binding is the one every terminal can send: Ctrl-I is Tab in many.
+    keys.last().map(|key| (*key).to_owned()).unwrap_or_default()
 }
 
 impl InteractiveSurfaceState {
+    fn assemble(
+        request: InteractiveSurfaceRequest,
+        surface: BoxedPluginTuiSurface,
+        keymap: &BmuxKeyMap,
+        canonical: Option<bcode_session_models::SessionId>,
+        session_owned: bool,
+    ) -> Self {
+        let (redraw_sender, _redraw_receiver) = mpsc::channel(1);
+        let host = TokioPluginTuiHost::current(redraw_sender).with_text_input_resolver(Arc::new(
+            InteractiveTextInputResolver {
+                keymap: keymap.clone(),
+                escape_leaves: session_owned,
+            },
+        ));
+        Self {
+            interaction_id: request.interaction_id.clone(),
+            surface,
+            host,
+            pending_resolution: None,
+            retry_resolution: None,
+            last_width: 0,
+            last_preferred_height: 0,
+            canonical,
+            request,
+            session_owned,
+            focused: false,
+            focus_keys: focus_keys(keymap),
+        }
+    }
+
+    /// Whether the session went on without waiting for this interaction.
+    #[must_use]
+    pub const fn is_session_owned(&self) -> bool {
+        self.session_owned
+    }
+
+    /// Whether ordinary keys belong to this surface instead of the composer.
+    #[must_use]
+    pub const fn takes_keys(&self) -> bool {
+        !self.session_owned || self.focused
+    }
+
+    /// Give the keys to a session-owned surface, or back to the composer.
+    pub const fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
+    fn guide(&self) -> String {
+        if self.focused {
+            "Esc returns to the composer; the question stays open".to_owned()
+        } else if self.focus_keys.is_empty() {
+            "Click here to answer; the agent keeps working".to_owned()
+        } else {
+            format!(
+                "Click here or press {} to answer; the agent keeps working",
+                self.focus_keys
+            )
+        }
+    }
+
+    const fn guide_rows(&self) -> u16 {
+        if self.session_owned { GUIDE_ROWS } else { 0 }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_surface_for_test(
         interaction_id: impl Into<String>,
         surface: BoxedPluginTuiSurface,
         keymap: &BmuxKeyMap,
     ) -> Self {
-        let (redraw_sender, _redraw_receiver) = mpsc::channel(1);
-        Self {
-            interaction_id: interaction_id.into(),
+        Self::assemble(
+            InteractiveSurfaceRequest::new(interaction_id, "", "{}"),
             surface,
-            host: TokioPluginTuiHost::current(redraw_sender).with_text_input_resolver(Arc::new(
-                InteractiveTextInputResolver {
-                    keymap: keymap.clone(),
-                },
-            )),
-            pending_resolution: None,
-            retry_resolution: None,
-            canonical: None,
-            last_width: 0,
-            last_preferred_height: 0,
-        }
+            keymap,
+            None,
+            false,
+        )
+    }
+
+    /// Present this fixture as one its session does not wait for.
+    #[cfg(test)]
+    pub(crate) const fn session_owned_for_test(mut self) -> Self {
+        self.session_owned = true;
+        self
     }
 
     #[cfg(test)]
@@ -607,25 +786,15 @@ impl InteractiveSurfaceState {
         let interaction_id = interaction_id.into();
         let surface_kind = surface_kind.into();
         let request = serde_json::from_str(request_json).unwrap_or_else(|_| json!({}));
-        let (redraw_sender, _redraw_receiver) = mpsc::channel(1);
-        let host = TokioPluginTuiHost::current(redraw_sender).with_text_input_resolver(Arc::new(
-            InteractiveTextInputResolver {
-                keymap: keymap.clone(),
-            },
-        ));
-        let (plugin_id, surface) =
+        let (_plugin_id, surface) =
             open_surface(runtime, &interaction_id, &surface_kind, request).await?;
-        let _ = plugin_id;
-        Ok(Self {
-            interaction_id,
+        Ok(Self::assemble(
+            InteractiveSurfaceRequest::new(interaction_id, surface_kind, request_json),
             surface,
-            host,
-            pending_resolution: None,
-            retry_resolution: None,
-            canonical: None,
-            last_width: 0,
-            last_preferred_height: 0,
-        })
+            keymap,
+            None,
+            false,
+        ))
     }
 
     /// Open one queued interaction through the frontend's selected component adapters.
@@ -650,29 +819,21 @@ impl InteractiveSurfaceState {
                 },
             )
             .await?;
-        let (redraw_sender, _redraw_receiver) = mpsc::channel(1);
-        let host = TokioPluginTuiHost::current(redraw_sender).with_text_input_resolver(Arc::new(
-            InteractiveTextInputResolver {
-                keymap: keymap.clone(),
-            },
-        ));
-        Ok(Self {
-            interaction_id: request.interaction_id.clone(),
+        Ok(Self::assemble(
+            request.clone(),
             surface,
-            host,
-            pending_resolution: None,
-            retry_resolution: None,
-            canonical: None,
-            last_width: 0,
-            last_preferred_height: 0,
-        })
+            keymap,
+            None,
+            false,
+        ))
     }
 
     /// Discover canonical evidence before opening the queued request through the frontend's
     /// selected presentation adapters.
     ///
     /// # Errors
-    /// Rejects missing/corrupt durable evidence or missing renderer adapters without fallback.
+    /// Rejects missing/corrupt durable evidence or missing renderer adapters without fallback,
+    /// saying whether another attempt can help.
     pub async fn open_canonical_request_with_presentation(
         presentation: &crate::plugin_tui::PluginTuiPresentation,
         request: &InteractiveSurfaceRequest,
@@ -680,45 +841,46 @@ impl InteractiveSurfaceState {
         client: &bcode_client::BcodeClient,
         session_id: bcode_session_models::SessionId,
         changed: NativeInteractionChanged,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SurfaceOpenError> {
         let consumer = client
             .interaction_controller_consumer()
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| request.transient(error.to_string()))?;
         let Some(view) = discover_native_view(&consumer, session_id, request.interaction_id())
             .await
-            .map_err(|error| format!("canonical interaction discovery: {error:?}"))?
+            .map_err(|error| request.controller_failure(error))?
         else {
             return Self::open_request_with_presentation(presentation, request, keymap)
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|error| request.permanent(error.to_string()));
         };
         if matches!(
             view.snapshot.output,
             bcode_tool::InteractionOutput::Submitted { .. }
                 | bcode_tool::InteractionOutput::Cancelled
         ) {
-            return Err("canonical interaction is terminal".to_owned());
+            return Err(request.permanent("it already has an outcome"));
         }
-        let renderer = crate::plugin_tui::open_canonical_interaction_surface(&view).await?;
-        let (redraw_sender, _redraw_receiver) = mpsc::channel(1);
-        let host = TokioPluginTuiHost::current(redraw_sender).with_text_input_resolver(Arc::new(
-            InteractiveTextInputResolver {
-                keymap: keymap.clone(),
-            },
-        ));
-        Ok(Self {
-            interaction_id: request.interaction_id.clone(),
-            surface: Box::new(NativeDurableSurface::start(
+        let session_owned = client
+            .list_pending_tool_exchanges()
+            .await
+            .map_err(|error| request.transient(error.to_string()))?
+            .into_iter()
+            .find(|pending| pending.request.exchange_id == request.interaction_id)
+            .ok_or_else(|| request.transient("the daemon is not waiting for an answer to it"))?
+            .background;
+        let renderer = crate::plugin_tui::open_canonical_interaction_surface(&view)
+            .await
+            .map_err(|error| request.permanent(error))?;
+        Ok(Self::assemble(
+            request.clone(),
+            Box::new(NativeDurableSurface::start(
                 renderer, consumer, view, changed,
             )),
-            host,
-            pending_resolution: None,
-            retry_resolution: None,
-            canonical: Some(session_id),
-            last_width: 0,
-            last_preferred_height: 0,
-        })
+            keymap,
+            Some(session_id),
+            session_owned,
+        ))
     }
 
     /// Update configured composer-like text input intent without reopening the surface.
@@ -726,7 +888,9 @@ impl InteractiveSurfaceState {
         self.host
             .set_text_input_resolver(Arc::new(InteractiveTextInputResolver {
                 keymap: keymap.clone(),
+                escape_leaves: self.session_owned,
             }));
+        self.focus_keys = focus_keys(keymap);
         self.surface.prepare_keymap(&self.host);
     }
 
@@ -772,17 +936,22 @@ impl InteractiveSurfaceState {
     pub fn preferred_height(&mut self, width: u16) -> u16 {
         self.surface.prepare_keymap(&self.host);
         self.last_width = width;
-        self.last_preferred_height =
-            bounded_surface_height(width, self.surface.preferred_height(width));
+        self.last_preferred_height = self.height_with_guide(width);
         self.last_preferred_height
+    }
+
+    fn height_with_guide(&mut self, width: u16) -> u16 {
+        bounded_surface_height(
+            width,
+            self.surface
+                .preferred_height(width)
+                .saturating_add(self.guide_rows()),
+        )
     }
 
     fn preferred_height_for_event(&mut self) -> u16 {
         self.surface.prepare_keymap(&self.host);
-        bounded_surface_height(
-            self.last_width,
-            self.surface.preferred_height(self.last_width),
-        )
+        self.height_with_guide(self.last_width)
     }
 
     /// Render a bounded logical slice without allocating the full logical surface.
@@ -803,19 +972,55 @@ impl InteractiveSurfaceState {
         ) else {
             return;
         };
-        self.surface.render_slice_with_host(
-            logical_height,
-            logical_row_offset,
-            destination,
-            frame,
-            &self.host,
-        );
+        // The guide follows the surface's own rows, so their coordinates stay the surface's.
+        let surface_height = logical_height.saturating_sub(self.guide_rows());
+        let surface_rows = surface_height
+            .saturating_sub(logical_row_offset)
+            .min(destination.height);
+        if surface_rows > 0 {
+            let cursor = frame.cursor();
+            self.surface.render_slice_with_host(
+                surface_height,
+                logical_row_offset,
+                Rect {
+                    height: surface_rows,
+                    ..destination
+                },
+                frame,
+                &self.host,
+            );
+            if !self.takes_keys() && frame.cursor() != cursor {
+                // Typing goes to the composer, so its cursor is the one to show.
+                match cursor {
+                    Some(cursor) => frame.set_cursor(cursor.position, cursor.visible),
+                    None => frame.hide_cursor(),
+                }
+            }
+        }
+        if self.session_owned && surface_rows < destination.height {
+            let row = Rect::new(
+                destination.x,
+                destination.y.saturating_add(surface_rows),
+                destination.width,
+                GUIDE_ROWS,
+            );
+            frame.write_line(
+                LocalRect::terminal(row),
+                &bmux_tui::prelude::Line::from_spans(vec![bmux_tui::prelude::Span::styled(
+                    self.guide(),
+                    bmux_tui::prelude::Style::new().add_modifier(bmux_tui::style::Modifier::DIM),
+                )]),
+            );
+        }
     }
 
     /// Return focused logical rows for host-owned pinned reveal behavior.
     #[must_use]
     #[allow(dead_code)]
     pub fn focused_row_range(&mut self, width: u16) -> Option<std::ops::Range<u16>> {
+        if !self.takes_keys() {
+            return None;
+        }
         self.surface.prepare_keymap(&self.host);
         self.surface.focused_row_range(width)
     }
@@ -1480,6 +1685,20 @@ mod tests {
     }
 
     #[test]
+    fn a_session_owned_surface_offers_no_escape_key() {
+        use bcode_plugin_sdk::tui::PluginTuiTextInputResolver as _;
+        let keys = |escape_leaves| {
+            InteractiveTextInputResolver {
+                keymap: BmuxKeyMap::from_config(&bcode_config::TuiConfig::default()),
+                escape_leaves,
+            }
+            .keys("monitor", "tui.control.cancel")
+        };
+        assert_eq!(keys(false), ["escape"]);
+        assert_eq!(keys(true), [] as [String; 0]);
+    }
+
+    #[test]
     fn logical_height_and_visible_render_work_have_independent_host_limits() {
         assert_eq!(bounded_surface_height(0, u16::MAX), 0);
         assert_eq!(bounded_surface_height(1, 0), 1);
@@ -1865,16 +2084,79 @@ mod tests {
             None
         ));
         let now = Instant::now();
-        assert!(queue.front_ready(now).is_some());
-        queue.defer_front(now);
-        assert!(queue.front_ready(now).is_none());
+        let error = queue
+            .next_ready(now, false)
+            .expect("ready")
+            .transient("busy");
+        assert_eq!(queue.failed(&error, now), None);
+        assert!(queue.next_ready(now, false).is_none());
         assert_eq!(
             queue.next_retry_at(now),
             Some(now + SURFACE_OPEN_RETRY_DELAY)
         );
-        assert!(queue.front_ready(now + SURFACE_OPEN_RETRY_DELAY).is_some());
+        assert!(
+            queue
+                .next_ready(now + SURFACE_OPEN_RETRY_DELAY, false)
+                .is_some()
+        );
         // An elapsed retry is no longer a deadline: the ready request waits on events.
         assert_eq!(queue.next_retry_at(now + SURFACE_OPEN_RETRY_DELAY), None);
+    }
+
+    #[test]
+    fn a_request_that_cannot_open_is_reported_and_never_holds_up_the_next() {
+        let mut queue = InteractiveSurfaceQueue::default();
+        for id in ["broken", "good"] {
+            assert!(queue.enqueue(InteractiveSurfaceRequest::new(id, "surface", "{}"), None));
+        }
+        let now = Instant::now();
+        let error = queue
+            .next_ready(now, false)
+            .expect("ready")
+            .permanent("no terminal form");
+        assert_eq!(
+            queue.failed(&error, now).as_deref(),
+            Some("no terminal form")
+        );
+        let ready = |queue: &InteractiveSurfaceQueue, now| {
+            queue
+                .next_ready(now, false)
+                .map(|request| request.interaction_id().to_owned())
+        };
+        assert_eq!(ready(&queue, now).as_deref(), Some("good"));
+        assert_eq!(queue.next_retry_at(now), None);
+        assert!(queue.remove("good"));
+        assert_eq!(ready(&queue, now + Duration::from_secs(3_600)), None);
+        // Still known, so hydration does not queue it again.
+        assert!(!queue.enqueue(
+            InteractiveSurfaceRequest::new("broken", "surface", "{}"),
+            None
+        ));
+    }
+
+    #[test]
+    fn repeated_open_failures_back_off_and_are_reported() {
+        let mut queue = InteractiveSurfaceQueue::default();
+        assert!(queue.enqueue(
+            InteractiveSurfaceRequest::new("first", "surface", "{}"),
+            None
+        ));
+        let mut now = Instant::now();
+        let error = queue
+            .next_ready(now, false)
+            .expect("ready")
+            .transient("busy");
+        let mut delays = Vec::new();
+        let mut reported = Vec::new();
+        for _ in 0..6 {
+            reported.push(queue.failed(&error, now).is_some());
+            let next = queue.next_retry_at(now).expect("retried");
+            delays.push(next - now);
+            now = next;
+        }
+        assert_eq!(reported, [false, false, true, true, true, true]);
+        assert!(delays.is_sorted());
+        assert_eq!(delays.last(), Some(&MAX_SURFACE_OPEN_RETRY_DELAY));
     }
 
     #[tokio::test]

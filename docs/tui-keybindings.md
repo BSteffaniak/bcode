@@ -163,7 +163,7 @@ placement = "transcript"
 offscreen_focus = "retain"
 ```
 
-`transcript` and `retain` are the defaults. `placement = "pinned"` fixes the active interaction above the composer. `offscreen_focus = "suspend"` returns ordinary input to the composer while an inline interaction is fully hidden; use `tui.interaction.focusActive` to restore it.
+`transcript` and `retain` are the defaults. `placement = "pinned"` fixes the active interaction above the composer. `offscreen_focus = "suspend"` returns ordinary input to the composer while an inline interaction is fully hidden; use `tui.interaction.focusActive` (`ctrl+i` or `alt+q`) to restore it. The same action turns to a question left open in the background, and `escape` returns to the composer without dismissing it.
 
 ## Permission dialogs
 

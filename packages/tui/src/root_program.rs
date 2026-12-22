@@ -79,7 +79,12 @@ pub enum BcodeRuntimeMessage {
         responsibility: super::plugin_tui::dynamic::FrontendEffectResponsibility,
     },
     /// Completed attempt to open the next inline interactive surface.
-    InteractiveSurfaceOpened(Result<super::interactive_surface::InteractiveSurfaceState, String>),
+    InteractiveSurfaceOpened(
+        Result<
+            Box<super::interactive_surface::InteractiveSurfaceState>,
+            super::interactive_surface::SurfaceOpenError,
+        >,
+    ),
     /// A committed native interaction update, scoped to its original session and exchange.
     NativeDurableChanged {
         session_id: bcode_session_models::SessionId,
@@ -3720,6 +3725,69 @@ impl BcodeRuntimeModel {
         .then_some(action)
     }
 
+    /// Move the keys between the composer and a question the session does not wait for: a press
+    /// on it or the focus key turns to it, the focus key again goes on to the next open
+    /// question, and Escape, the interrupt key or a press elsewhere return to the composer.
+    /// Leaving never answers it. Returns whether the event is used up; a press is not.
+    fn route_session_owned_focus(&mut self, event: &Event) -> bool {
+        use super::keymap::BmuxAction;
+        use bmux_tui::event::MouseEventKind;
+        if !self.loop_state.session_owned_surface() {
+            return false;
+        }
+        let focused = self.loop_state.interactive_surface_takes_keys();
+        let consumed = match event {
+            Event::Key(stroke) => {
+                let action = self
+                    .settings
+                    .keymap()
+                    .action_for_key(super::keymap::BmuxScope::Chat, *stroke);
+                if action == Some(BmuxAction::InteractionFocusActive) {
+                    let going_on = focused && self.loop_state.focus_next_session_owned_surface();
+                    if !going_on {
+                        self.loop_state.focus_session_owned_surface(true);
+                    }
+                    // The next one is revealed once it is open.
+                    if !going_on
+                        && self.chat.app.tui_config().interactions.placement
+                            == bcode_config::TuiInteractionPlacement::Transcript
+                    {
+                        let now = self.transcript_host.now();
+                        let _changed = self.transcript_host.reveal_inline_interaction(now);
+                    }
+                } else if focused
+                    && !self.loop_state.composer_interaction.visible()
+                    && (stroke.key == bmux_keyboard::KeyCode::Escape
+                        || action == Some(BmuxAction::AppInterrupt))
+                {
+                    self.loop_state.focus_session_owned_surface(false);
+                } else {
+                    return false;
+                }
+                true
+            }
+            Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)) => {
+                let inside = self
+                    .loop_state
+                    .active_interactive_surface_geometry()
+                    .is_some_and(|geometry| geometry.destination.contains(mouse.position));
+                if inside == focused {
+                    return false;
+                }
+                self.loop_state.focus_session_owned_surface(inside);
+                false
+            }
+            _ => return false,
+        };
+        let _screen = self.synchronize_screen();
+        self.synchronize_composer_interaction();
+        self.invalidation = self
+            .invalidation
+            .merge(super::invalidation::UiInvalidation::Structural);
+        self.presentation_damage = bmux_tui::damage::Damage::Full;
+        consumed
+    }
+
     fn interactive_surface_resolution_command(
         &mut self,
         interaction_id: String,
@@ -3839,7 +3907,7 @@ impl BcodeRuntimeModel {
                                 &presentation, &request, &keymap,
                             )
                             .await
-                            .map_err(|error| error.to_string())
+                            .map_err(|error| request.permanent(error.to_string()))
                         }
                         Some(presentation) => {
                             if let (Some(session_id), Some(client)) = (session_id, client) {
@@ -3857,12 +3925,12 @@ impl BcodeRuntimeModel {
                                     &presentation, &request, &keymap, &client, session_id, changed,
                                 ).await
                             } else {
-                                Err("canonical interaction requires an attached session".to_owned())
+                                Err(request.transient("it needs an attached session"))
                             }
                         }
-                        None => Err("no selected frontend presentation is available".to_owned()),
+                        None => Err(request.transient("no plugin presentation is loaded")),
                     };
-                    Some(BcodeRuntimeMessage::InteractiveSurfaceOpened(result))
+                    Some(BcodeRuntimeMessage::InteractiveSurfaceOpened(result.map(Box::new)))
                 },
             ));
         }
@@ -5210,11 +5278,18 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 let transcript_focus_owns = matches!(event, Event::Key(_))
                     && self.transcript_owns_keys()
                     && !self.loop_state.modal_foreground();
+                if !self.loop_state.modal_foreground()
+                    && !transcript_focus_owns
+                    && self.route_session_owned_focus(&event)
+                {
+                    return Ok(bmux_tui_runtime::Update::redraw());
+                }
                 if self.loop_state.has_interactive_surface()
                     && !self.loop_state.modal_foreground()
                     && !transcript_focus_owns
                 {
                     if let Event::Key(stroke) = event
+                        && self.loop_state.interactive_surface_takes_keys()
                         && !(stroke.key == bmux_keyboard::KeyCode::Escape
                             && self.loop_state.composer_interaction.visible())
                         && let Some(action) = self.root_interactive_surface_host_key(stroke)
@@ -5753,7 +5828,11 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                     if surface.canonical_session().is_some_and(|session_id| {
                         self.chat.attached_session_id() != Some(session_id)
                     }) {
-                        Err("stale canonical interaction session scope".to_owned())
+                        Err(super::interactive_surface::SurfaceOpenError {
+                            interaction_id: surface.interaction_id().to_owned(),
+                            reason: "it belongs to another session".to_owned(),
+                            permanent: false,
+                        })
                     } else {
                         Ok(surface)
                     }
@@ -5775,12 +5854,11 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                     super::chat_loop::InteractiveSurfaceOpenCompletion::Stale => {
                         super::invalidation::UiInvalidation::None
                     }
-                    super::chat_loop::InteractiveSurfaceOpenCompletion::Failed => {
-                        self.chat
-                            .app
-                            .set_status("Interactive request unavailable; retrying".to_owned());
-                        super::invalidation::UiInvalidation::Paint
-                    }
+                    super::chat_loop::InteractiveSurfaceOpenCompletion::Failed(status) => status
+                        .map_or(super::invalidation::UiInvalidation::None, |status| {
+                            self.chat.app.set_status(status);
+                            super::invalidation::UiInvalidation::Paint
+                        }),
                 }
             }
             bmux_tui_runtime::RuntimeEvent::Message(
@@ -11051,7 +11129,7 @@ X"
         let _update = bmux_tui_runtime::Program::update(
             &mut model,
             bmux_tui_runtime::RuntimeEvent::Message(
-                super::BcodeRuntimeMessage::InteractiveSurfaceOpened(Ok(surface)),
+                super::BcodeRuntimeMessage::InteractiveSurfaceOpened(Ok(Box::new(surface))),
             ),
         )
         .expect("stale open completion is handled");

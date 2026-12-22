@@ -394,11 +394,12 @@ pub struct InteractiveSurfaceGeometry {
     pub destination: Rect,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InteractiveSurfaceOpenCompletion {
     Opened,
     Stale,
-    Failed,
+    /// It did not open; carries the status to show, if the user should hear of it.
+    Failed(Option<String>),
 }
 
 pub struct ChatLoopState {
@@ -466,6 +467,10 @@ pub struct ChatLoopState {
     session_picker_generation: u64,
     session_picker_launch_directory: std::path::PathBuf,
     pub(super) interactive_surface_queue: InteractiveSurfaceQueue,
+    /// The user asked for the next open question, so it gets the keys when it opens.
+    focus_next_surface: bool,
+    /// Bring the open surface into view once its rows are part of the transcript.
+    reveal_surface: bool,
     artifact_stream: Option<ArtifactStreamCoordinator>,
     markdown_image_loader: Option<super::markdown_image::MarkdownImageLoader>,
     markdown_image_compositor: bmux_image::tui::TuiImageCompositor,
@@ -572,6 +577,8 @@ impl ChatLoopState {
             session_picker_generation: 0,
             session_picker_launch_directory: std::path::PathBuf::new(),
             interactive_surface_queue: InteractiveSurfaceQueue::default(),
+            focus_next_surface: false,
+            reveal_surface: false,
             artifact_stream: passive_client.cloned().map(ArtifactStreamCoordinator::new),
             markdown_image_loader: super::markdown_image::MarkdownImageLoader::new().ok(),
             markdown_image_compositor: bmux_image::tui::TuiImageCompositor::new(),
@@ -2376,37 +2383,102 @@ impl ChatLoopState {
     pub fn next_surface_open_request(
         &self,
     ) -> Option<super::interactive_surface::InteractiveSurfaceRequest> {
-        if self.interactive_surface.is_some() {
-            return None;
+        self.next_openable_surface(Instant::now()).cloned()
+    }
+
+    /// One surface shows at a time. A session-owned one the user has not turned to makes room
+    /// for a newer request, which may be one the session does wait for.
+    fn next_openable_surface(
+        &self,
+        now: Instant,
+    ) -> Option<&super::interactive_surface::InteractiveSurfaceRequest> {
+        match &self.interactive_surface {
+            Some(surface) if surface.takes_keys() => None,
+            Some(_) => self.interactive_surface_queue.next_ready(now, true),
+            None => self.interactive_surface_queue.next_ready(now, false),
         }
-        self.interactive_surface_queue
-            .front_ready(Instant::now())
-            .cloned()
     }
 
     pub fn complete_interactive_surface_open(
         &mut self,
-        result: Result<InteractiveSurfaceState, String>,
+        result: Result<Box<InteractiveSurfaceState>, super::interactive_surface::SurfaceOpenError>,
     ) -> InteractiveSurfaceOpenCompletion {
+        let now = Instant::now();
+        let focus = std::mem::take(&mut self.focus_next_surface);
         match result {
-            Ok(surface) => {
+            Ok(mut surface) => {
                 let is_expected = self
-                    .interactive_surface_queue
-                    .front_ready(Instant::now())
+                    .next_openable_surface(now)
                     .is_some_and(|request| request.interaction_id() == surface.interaction_id());
-                if !is_expected || self.interactive_surface.is_some() {
+                if !is_expected {
                     return InteractiveSurfaceOpenCompletion::Stale;
                 }
-                self.interactive_surface_queue.pop_front();
-                self.interactive_surface = Some(surface);
+                self.interactive_surface_queue
+                    .remove(surface.interaction_id());
+                surface.set_focused(focus);
+                self.reveal_surface = focus;
+                if let Some(replaced) = self.interactive_surface.replace(*surface) {
+                    self.interactive_surface_queue.park(replaced);
+                }
                 InteractiveSurfaceOpenCompletion::Opened
             }
             Err(error) => {
-                self.interactive_surface_queue.defer_front(Instant::now());
-                tracing::warn!(%error, "failed to open interactive TUI surface");
-                InteractiveSurfaceOpenCompletion::Failed
+                tracing::warn!(
+                    interaction_id = error.interaction_id,
+                    reason = error.reason,
+                    permanent = error.permanent,
+                    "failed to open interactive TUI surface"
+                );
+                let permanent = error.permanent;
+                InteractiveSurfaceOpenCompletion::Failed(
+                    self.interactive_surface_queue
+                        .failed(&error, now)
+                        .map(|reason| {
+                            if permanent {
+                                format!("Cannot show this request here: {reason}")
+                            } else {
+                                format!("Cannot show this request yet, retrying: {reason}")
+                            }
+                        }),
+                )
             }
         }
+    }
+
+    /// Whether the visible surface is one its session does not wait for.
+    pub fn session_owned_surface(&self) -> bool {
+        self.interactive_surface
+            .as_ref()
+            .is_some_and(InteractiveSurfaceState::is_session_owned)
+    }
+
+    /// Whether the visible surface gets ordinary keys rather than the composer.
+    pub fn interactive_surface_takes_keys(&self) -> bool {
+        self.interactive_surface
+            .as_ref()
+            .is_some_and(InteractiveSurfaceState::takes_keys)
+    }
+
+    /// Turn to the visible session-owned surface, or back to the composer.
+    pub const fn focus_session_owned_surface(&mut self, focused: bool) {
+        if let Some(surface) = &mut self.interactive_surface {
+            surface.set_focused(focused);
+        }
+    }
+
+    /// Turn from the visible session-owned surface to the next open request: one that was not
+    /// shown yet, or else the one set aside longest. Returns whether there is one.
+    pub fn focus_next_session_owned_surface(&mut self) -> bool {
+        let unseen = self
+            .interactive_surface_queue
+            .next_ready(Instant::now(), true)
+            .is_some();
+        let found = unseen || self.interactive_surface_queue.unpark_next();
+        if found {
+            self.focus_next_surface = true;
+            self.focus_session_owned_surface(false);
+        }
+        found
     }
 
     pub(super) const fn active_interactive_surface_geometry(
@@ -2469,11 +2541,14 @@ impl ChatLoopState {
         &self,
         config: bcode_config::TuiInteractionConfig,
     ) -> bool {
-        !self.interactive_surface_geometry.is_some_and(|geometry| {
-            geometry.placement == InteractiveSurfacePlacement::Transcript
-                && geometry.destination.is_empty()
-                && config.offscreen_focus == bcode_config::TuiInteractionOffscreenFocus::Suspend
-        })
+        self.interactive_surface
+            .as_ref()
+            .is_none_or(InteractiveSurfaceState::takes_keys)
+            && !self.interactive_surface_geometry.is_some_and(|geometry| {
+                geometry.placement == InteractiveSurfacePlacement::Transcript
+                    && geometry.destination.is_empty()
+                    && config.offscreen_focus == bcode_config::TuiInteractionOffscreenFocus::Suspend
+            })
     }
 
     /// Keep the committed terminal scene while an async operation owns the surface.
@@ -3099,7 +3174,7 @@ impl ChatLoopState {
             Some(Foreground::Appearance) => BcodeRuntimeScreen::Theme,
             Some(Foreground::Commands) => BcodeRuntimeScreen::CommandPalette,
             Some(Foreground::Slash) => BcodeRuntimeScreen::SlashPalette,
-            None if self.has_interactive_surface() => BcodeRuntimeScreen::InteractiveSurface,
+            None if self.interactive_surface_takes_keys() => BcodeRuntimeScreen::InteractiveSurface,
             None => BcodeRuntimeScreen::Chat,
         }
     }
@@ -6386,7 +6461,9 @@ pub fn draw_chat_frame<W: Write>(
             now,
         );
         transcript.set_composer_area(layout.composer());
-        transcript.sync_inline_interaction(active_inline_rows, now)
+        let changed = transcript.sync_inline_interaction(active_inline_rows, now);
+        let reveal = active_inline_rows.is_some() && std::mem::take(&mut loop_state.reveal_surface);
+        (reveal && transcript.reveal_inline_interaction(now)) || changed
     });
     let inspector_component_theme = transcript
         .inspector_open()
@@ -9532,7 +9609,7 @@ mod scheduler_tests {
             ["queued"]
         );
         assert_eq!(
-            state.complete_interactive_surface_open(Ok(surface("opening"))),
+            state.complete_interactive_surface_open(Ok(Box::new(surface("opening")))),
             InteractiveSurfaceOpenCompletion::Stale
         );
         assert!(!state.has_interactive_surface());
@@ -9557,8 +9634,11 @@ mod scheduler_tests {
         ));
 
         assert_eq!(
-            state.complete_interactive_surface_open(Err("unavailable".to_owned())),
-            InteractiveSurfaceOpenCompletion::Failed
+            state.complete_interactive_surface_open(Err(InteractiveSurfaceRequest::new(
+                "first", "surface", "{}"
+            )
+            .transient("unavailable"))),
+            InteractiveSurfaceOpenCompletion::Failed(None)
         );
         assert!(state.next_surface_open_request().is_none());
         assert!(
@@ -9567,6 +9647,69 @@ mod scheduler_tests {
                 .is_some()
         );
         assert_eq!(state.interactive_surface_queue.interaction_ids(), ["first"]);
+    }
+
+    #[tokio::test]
+    async fn an_open_question_makes_room_for_a_newer_request_until_the_user_turns_to_it() {
+        let mut state = loop_state();
+        let enqueue = |state: &mut ChatLoopState, id: &str| {
+            assert!(
+                state
+                    .interactive_surface_queue
+                    .enqueue(InteractiveSurfaceRequest::new(id, "surface", "{}"), None)
+            );
+        };
+        let next = |state: &ChatLoopState| {
+            state
+                .next_surface_open_request()
+                .map(|request| request.interaction_id().to_owned())
+        };
+        enqueue(&mut state, "first");
+        assert_eq!(
+            state.complete_interactive_surface_open(Ok(Box::new(
+                surface("first").session_owned_for_test()
+            ))),
+            InteractiveSurfaceOpenCompletion::Opened
+        );
+        assert!(!state.interactive_surface_takes_keys());
+
+        // Answering is not interrupted by a newer request.
+        enqueue(&mut state, "second");
+        state.focus_session_owned_surface(true);
+        assert_eq!(next(&state), None);
+        assert_eq!(
+            state.complete_interactive_surface_open(Ok(Box::new(surface("second")))),
+            InteractiveSurfaceOpenCompletion::Stale
+        );
+        assert!(state.focus_next_session_owned_surface());
+        assert_eq!(next(&state).as_deref(), Some("second"));
+        assert_eq!(
+            state.complete_interactive_surface_open(Ok(Box::new(
+                surface("second").session_owned_for_test()
+            ))),
+            InteractiveSurfaceOpenCompletion::Opened
+        );
+        assert_eq!(state.active_interactive_surface_id(), Some("second"));
+        // The first one waits its turn instead of trading places on its own.
+        assert_eq!(state.interactive_surface_queue.interaction_ids(), ["first"]);
+        assert_eq!(next(&state), None);
+
+        // The user goes on to it, and gets to answer it at once.
+        assert!(state.interactive_surface_takes_keys());
+        assert!(state.focus_next_session_owned_surface());
+        assert_eq!(next(&state).as_deref(), Some("first"));
+        assert_eq!(
+            state.complete_interactive_surface_open(Ok(Box::new(
+                surface("first").session_owned_for_test()
+            ))),
+            InteractiveSurfaceOpenCompletion::Opened
+        );
+        assert_eq!(state.active_interactive_surface_id(), Some("first"));
+        assert!(state.interactive_surface_takes_keys());
+
+        // Once it is answered, the other one comes back by itself.
+        observe_interactive_surface_event(&mut state, &resolved_event("first"));
+        assert_eq!(next(&state).as_deref(), Some("second"));
     }
 
     #[tokio::test]
@@ -9581,7 +9724,7 @@ mod scheduler_tests {
         }
 
         assert_eq!(
-            state.complete_interactive_surface_open(Ok(surface("second"))),
+            state.complete_interactive_surface_open(Ok(Box::new(surface("second")))),
             InteractiveSurfaceOpenCompletion::Stale
         );
         assert_eq!(
@@ -9589,7 +9732,7 @@ mod scheduler_tests {
             ["first", "second"]
         );
         assert_eq!(
-            state.complete_interactive_surface_open(Ok(surface("first"))),
+            state.complete_interactive_surface_open(Ok(Box::new(surface("first")))),
             InteractiveSurfaceOpenCompletion::Opened
         );
         assert_eq!(state.active_interactive_surface_id(), Some("first"));

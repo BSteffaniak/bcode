@@ -681,8 +681,18 @@ offscreen_focus = "retain"
 * `offscreen_focus = "retain"` is the default. Keyboard input continues to reach the active inline
   interaction while the user scrolls backward for context.
 * `offscreen_focus = "suspend"` routes ordinary input back to the composer while the inline item is
-  fully hidden. `tui.interaction.focusActive` restores the item into view; its default binding is
-  Ctrl-I and it can be remapped under `[tui.keybindings.chat]`.
+  fully hidden. `tui.interaction.focusActive` restores the item into view; its default bindings are
+  Ctrl-I and Alt-Q (many terminals send Ctrl-I as Tab) and it can be remapped under
+  `[tui.keybindings.chat]`.
+* A request the session does not wait for (a question left open in the background) leaves the keys
+  with the composer. A click on it or `tui.interaction.focusActive` turns to it, and the same key
+  again goes on to the next open one; Escape or a click elsewhere returns to the composer and
+  leaves the question open. A host-owned row below the surface says so. One surface shows at a
+  time: a newer request replaces an open question the user has not turned to, which comes back
+  when the newer one ends.
+* A surface that cannot open says why in the status row. Transient failures are retried with a
+  growing pause; a permanent one (no renderer for it, an invalid request) is not, and neither holds
+  up other requests.
 
 Placement and off-screen focus are renderer-owned and apply on configuration reload without changing
 controller or exchange state. Interaction values and validation remain plugin-owned. Host-configured

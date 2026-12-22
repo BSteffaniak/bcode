@@ -1520,6 +1520,8 @@ fn default_chat_bindings() -> Vec<BmuxKeyBinding> {
         bind("ctrl+up", BmuxAction::TranscriptLineUp),
         bind("ctrl+down", BmuxAction::TranscriptLineDown),
         bind("ctrl+i", BmuxAction::InteractionFocusActive),
+        // Many terminals send Ctrl-I as Tab.
+        bind("alt+q", BmuxAction::InteractionFocusActive),
     ]
 }
 
