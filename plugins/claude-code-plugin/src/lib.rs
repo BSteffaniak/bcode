@@ -15,6 +15,7 @@ mod normalize;
 mod observation_wake;
 mod parent_bridge;
 mod recovery;
+mod retained_runtime;
 mod retention;
 mod tool_bridge;
 pub(crate) use attribution::RetainedAttribution;
@@ -44,11 +45,12 @@ use bcode_plugin_sdk::{NativeServiceContext, ServiceEventEmitter, activation};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Error, Plugin};
 use config::{Config, InstanceConfig, InvocationCredential};
 use normalize::Normalizer;
+use retained_runtime::RetainedRuntime;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -309,7 +311,7 @@ struct Process {
 /// sessions, and serialize on its state; the host only awaits their answers.
 #[derive(Default)]
 pub struct ClaudeCodePlugin {
-    runtime: OnceLock<Option<ProviderRuntime>>,
+    runtime: RetainedRuntime,
     state: Arc<tokio::sync::Mutex<PluginState>>,
 }
 
@@ -712,7 +714,7 @@ fn state_unavailable() -> Error {
 impl ClaudeCodePlugin {
     /// End the retained native sessions and the runtime reading them.
     async fn release(&self) -> author::Result<()> {
-        let Some(Some(runtime)) = self.runtime.get() else {
+        let Some(runtime) = self.runtime.release() else {
             return Ok(());
         };
         runtime
@@ -734,8 +736,7 @@ impl ClaudeCodePlugin {
     ) -> author::Result<T> {
         let runtime = self
             .runtime
-            .get_or_init(|| ProviderRuntime::new().ok())
-            .as_ref()
+            .get_or_start(ProviderRuntime::new)
             .ok_or_else(state_unavailable)?;
         runtime.spawn(work).await.map_err(|_| state_unavailable())
     }
