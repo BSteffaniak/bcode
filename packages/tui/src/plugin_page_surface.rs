@@ -290,20 +290,14 @@ impl PageSurfaceView {
         match event {
             Event::Key(stroke) => match stroke.key {
                 KeyCode::Escape => None,
-                KeyCode::Tab => {
-                    let rendering = &self.mounted.as_ref()?.rendering;
-                    let rows = self
-                        .painted
-                        .map_or(rendering.snapshot.rows, |(area, _)| u32::from(area.height));
-                    let mut state = bmux_html_view::HtmlViewState {
-                        scroll_row: self.painted.map_or(0, |(_, row)| row),
-                        focus: self.focus,
-                    };
-                    let backwards = stroke.modifiers.shift;
-                    let node = state.focus_next(&rendering.snapshot, rows.max(1), backwards);
-                    self.focus = node;
-                    Some(self.dispatch(InputEvent::Focus { node }, host))
-                }
+                // The page steps through every focus target, those its own scroll panes hide
+                // included (it scrolls them there); the new focus comes back with the outcome.
+                KeyCode::Tab => Some(self.dispatch(
+                    InputEvent::FocusStep {
+                        backwards: stroke.modifiers.shift,
+                    },
+                    host,
+                )),
                 _ => live::dom_key(*stroke).map(|event| self.dispatch(event, host)),
             },
             Event::Paste(text) => {

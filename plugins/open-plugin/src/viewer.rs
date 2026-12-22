@@ -349,14 +349,59 @@ impl Viewer {
     }
 
     fn typing(&self) -> bool {
+        let typed = |role: FocusRole| matches!(role, FocusRole::Input | FocusRole::Other);
         self.page.as_ref().is_some_and(|page| {
             page.state.focus.is_some_and(|node| {
-                page.snapshot.focusables.iter().any(|target| {
-                    target.node == node
-                        && matches!(target.role, FocusRole::Input | FocusRole::Other)
-                })
+                // Snapshots list the focus targets their scroll panes show; the document
+                // knows the rest.
+                page.snapshot
+                    .focusables
+                    .iter()
+                    .find(|target| target.node == node)
+                    .map_or_else(
+                        || {
+                            page.document
+                                .focus_target(node)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|target| typed(target.role))
+                        },
+                        |target| typed(target.role),
+                    )
             })
         })
+    }
+
+    /// Move the page focus to the next (or previous) element in the whole document: the
+    /// page scrolls its own panes to it, and the view scrolls to where it shows.
+    fn step_focus(&mut self, backwards: bool) {
+        self.dispatch(InputEvent::FocusStep { backwards });
+        let rows = u32::from(self.page_rows());
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let Some(node) = page.state.focus else {
+            return;
+        };
+        let rect = page
+            .snapshot
+            .focusables
+            .iter()
+            .find(|t| t.node == node)
+            .map(|target| target.rect)
+            .or_else(|| {
+                page.document
+                    .focus_target(node)
+                    .ok()
+                    .flatten()
+                    .map(|t| t.rect)
+            });
+        if let Some(rect) = rect {
+            page.state.scroll_to(&page.snapshot, rows, rect);
+            if self.graphics {
+                self.relayout();
+            }
+        }
     }
 
     /// Deliver user input to the page and act on what it activated.
@@ -495,14 +540,7 @@ impl Viewer {
         let rows = i64::from(self.page_rows());
         match stroke.key {
             KeyCode::Escape => return true,
-            KeyCode::Tab => {
-                let backwards = stroke.modifiers.shift;
-                let page_rows = u32::from(self.page_rows());
-                if let Some(page) = self.page.as_mut() {
-                    let node = page.state.focus_next(&page.snapshot, page_rows, backwards);
-                    self.dispatch(InputEvent::Focus { node });
-                }
-            }
+            KeyCode::Tab => self.step_focus(stroke.modifiers.shift),
             KeyCode::Left if stroke.modifiers.alt => self.go_back(),
             KeyCode::Right if stroke.modifiers.alt => self.go_forward(),
             KeyCode::PageDown => self.scroll_by(rows - 1),

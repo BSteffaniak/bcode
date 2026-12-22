@@ -596,30 +596,20 @@ impl TranscriptV2Host {
             })
     }
 
-    /// Move a focused live page's focus to its next (or previous) focus target and tell the
-    /// document.
+    /// Move a focused live page's focus to its next (or previous) focus target: the document
+    /// steps through every one, those its own scroll panes hide included (it scrolls them
+    /// there), and the new focus is mirrored when the job completes.
     fn step_page_focus(&mut self, backwards: bool) -> bool {
         let Some(focused) = self.pages.focused.clone() else {
             return false;
         };
-        let Some((_, Some(rendering))) = self.page_parts(&focused.unit, &focused.contribution_id)
-        else {
+        let Some((_, Some(_))) = self.page_parts(&focused.unit, &focused.contribution_id) else {
             return false;
         };
-        let mut state = bmux_html_view::HtmlViewState {
-            scroll_row: 0,
-            focus: focused.node,
-        };
-        let node = state.focus_next(
-            &rendering.snapshot,
-            rendering.snapshot.rows.max(1),
-            backwards,
-        );
-        self.mirror_page_focus(&focused.unit, &focused.contribution_id, node);
         self.queue_page_input(
             &focused.unit,
             &focused.contribution_id,
-            bmux_html::models::InputEvent::Focus { node },
+            bmux_html::models::InputEvent::FocusStep { backwards },
         );
         self.invalidated = true;
         true

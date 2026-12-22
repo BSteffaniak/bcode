@@ -606,28 +606,17 @@ impl GuideHtml {
         })
     }
 
-    /// Move the focused body's focus to its next (or previous) element and tell its document.
+    /// Move the focused body's focus to its next (or previous) element: its document steps
+    /// through every focus target, those its own scroll panes hide included (it scrolls them
+    /// to the target), and the new focus is mirrored when the job completes.
     pub fn step_focus(&self, backwards: bool, spawn: Spawn<'_>) {
-        let mut state = self.inner.state();
-        let Some((key, node)) = state.focus.clone() else {
+        let Some((key, _)) = self.inner.state().focus.clone() else {
             return;
         };
-        let Some(rendering) = state.rendering(&key).cloned() else {
+        if self.inner.state().rendering(&key).is_none() {
             return;
-        };
-        let mut view = bmux_html_view::HtmlViewState {
-            scroll_row: 0,
-            focus: node,
-        };
-        let next = view.focus_next(
-            &rendering.snapshot,
-            rendering.snapshot.rows.max(1),
-            backwards,
-        );
-        state.focus = Some((key.clone(), next));
-        drop(state);
-        self.inner.bump();
-        self.input(key, InputEvent::Focus { node: next }, spawn);
+        }
+        self.input(key, InputEvent::FocusStep { backwards }, spawn);
     }
 
     /// Queue input for the body laid out as `key` and start a job when none runs.
