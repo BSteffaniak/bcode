@@ -10,6 +10,10 @@ use std::{
     sync::Arc,
 };
 
+/// Stack of every thread that polls plugin work: the daemon runtime's own, which plugin work
+/// had when it ran on that runtime's threads.
+const DRIVER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 struct Driver {
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -26,12 +30,16 @@ impl bcode_plugin::SharedLifecycleDriver for Driver {
         // Synchronous plugin APIs may be entered from a Tokio worker. Poll only
         // on a dedicated scoped thread, never nest block_on on that worker.
         std::thread::scope(|scope| {
-            let join = scope.spawn(|| {
-                self.runtime
-                    .as_ref()
-                    .expect("serving lifecycle runtime")
-                    .block_on(work);
-            });
+            let join = std::thread::Builder::new()
+                .name("bcode-plugin-driver".to_owned())
+                .stack_size(DRIVER_STACK_BYTES)
+                .spawn_scoped(scope, || {
+                    self.runtime
+                        .as_ref()
+                        .expect("serving lifecycle runtime")
+                        .block_on(work);
+                })
+                .expect("plugin driver thread");
             if let Err(panic) = join.join() {
                 std::panic::resume_unwind(panic);
             }
@@ -83,6 +91,7 @@ impl Runtime {
             driver: Arc::new(Driver {
                 runtime: Some(
                     tokio::runtime::Builder::new_multi_thread()
+                        .thread_stack_size(DRIVER_STACK_BYTES)
                         .enable_all()
                         .build()
                         .expect("shared plugin lifecycle runtime initialization"),
@@ -261,6 +270,26 @@ mod tests {
         );
         assert!(root.is_absolute() && root.is_dir());
         root
+    }
+
+    /// Plugin work has the daemon runtime's stack wherever the driver polls it.
+    #[test]
+    fn driven_work_has_the_daemon_runtimes_stack() {
+        use bcode_plugin::SharedLifecycleDriver as _;
+        // The large stack frame is what the test is about.
+        #[allow(clippy::large_stack_arrays)]
+        #[inline(never)]
+        fn use_half_the_stack() -> usize {
+            let frame = std::hint::black_box([1_u8; DRIVER_STACK_BYTES / 2]);
+            frame.iter().map(|byte| usize::from(*byte)).sum()
+        }
+        let runtime = Runtime::new();
+        let mut used = (0, 0);
+        runtime.driver.run(Box::pin(async {
+            let spawned = tokio::spawn(async { use_half_the_stack() }).await;
+            used = (use_half_the_stack(), spawned.expect("spawned work"));
+        }));
+        assert_eq!(used, (DRIVER_STACK_BYTES / 2, DRIVER_STACK_BYTES / 2));
     }
 
     #[test]
