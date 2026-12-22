@@ -14,9 +14,9 @@ use std::{
 };
 
 const OBSERVER_MANIFEST: &str = "id='test.failure-observer'\nname='Failure observer'\nversion='0.0.1'\n[[services]]\ninterface_id='host-failure-observer/v1'\nname='Observer'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
-const TOOLS_MANIFEST: &str = "id='test.fixture-tools'\nname='Fixture tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v1'\nname='Tools'\n[concurrency]\ntype='concurrent'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
-const PANIC_MANIFEST: &str = "id='test.panicking-tools'\nname='Panicking tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v1'\nname='Tools'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
-const BROKEN_MANIFEST: &str = "id='test.broken-tools'\nname='Broken tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v1'\nname='Tools'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const TOOLS_MANIFEST: &str = "id='test.fixture-tools'\nname='Fixture tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v2'\nname='Tools'\n[concurrency]\ntype='concurrent'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const PANIC_MANIFEST: &str = "id='test.panicking-tools'\nname='Panicking tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v2'\nname='Tools'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const BROKEN_MANIFEST: &str = "id='test.broken-tools'\nname='Broken tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v2'\nname='Tools'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
 static OBSERVED: Mutex<Vec<HostFailure>> = Mutex::new(Vec::new());
 

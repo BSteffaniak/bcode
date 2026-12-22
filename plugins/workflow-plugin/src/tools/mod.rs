@@ -1,4 +1,4 @@
-//! Agent tools: workflows exposed to models as `tool/v1` tools.
+//! Agent tools: workflows exposed to models as `tool/v2` tools.
 //!
 //! | Tool | Purpose |
 //! |---|---|
@@ -161,7 +161,7 @@ pub fn failure(message: impl Into<String>) -> ToolInvocationResponse {
     }
 }
 
-/// Serve a `tool/v1` request with `host`'s engine.
+/// Serve a `tool/v2` request with `host`'s engine.
 #[must_use]
 pub fn invoke_service(
     host: Option<&WorkflowHost>,

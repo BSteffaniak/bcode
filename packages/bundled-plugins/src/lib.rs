@@ -1568,7 +1568,7 @@ mod tests {
                 .manifest()
                 .services
                 .iter()
-                .all(|service| service.interface_id != "tool/v1")
+                .all(|service| service.interface_id != "tool/v2")
                 || plugin.manifest().id != "bcode.vim-edit"
         }));
         assert!(
@@ -1625,7 +1625,7 @@ mod tests {
                 .manifest()
                 .services
                 .iter()
-                .any(|service| service.interface_id == "tool/v1")
+                .any(|service| service.interface_id == "tool/v2")
         );
         assert!(
             explicitly_enabled_host

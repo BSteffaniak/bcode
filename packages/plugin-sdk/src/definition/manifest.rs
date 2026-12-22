@@ -328,7 +328,7 @@ library = "example.dylib"
             assert_eq!(service.contract, contract.contract);
         }
         let tools =
-            bmux_plugin_schema::json_bridge::manifest_service(&projected, "tool/v1").unwrap();
+            bmux_plugin_schema::json_bridge::manifest_service(&projected, "tool/v2").unwrap();
         tools
             .schema
             .encode_request("list_tools", &serde_json::Value::Null)

@@ -12,7 +12,7 @@ name         = "Feedback Store"
 [[services]]
 class        = "tool_execution"
 description  = "Record, search, triage, link and resolve feedback"
-interface_id = "tool/v1"
+interface_id = "tool/v2"
 name         = "Feedback Tools"
 
 [[services]]

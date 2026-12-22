@@ -742,6 +742,11 @@ impl From<serde_json::Error> for PresentationUpdateError {
     }
 }
 
+/// `event` as the `invoke_tool` operation's typed event frame.
+fn tool_event_frame(event: &bcode_tool::TypedToolEvent) -> Result<Vec<u8>, serde_json::Error> {
+    bcode_tool::encode_tool_event(event).map_err(<serde_json::Error as serde::ser::Error>::custom)
+}
+
 /// Small replace-oriented publisher for one invocation-owned primary presentation.
 ///
 /// Every successful call emits one monotonic replacement. Invocation lifecycle closure is owned
@@ -1000,7 +1005,7 @@ impl PrimaryPresentationPublisher {
             artifact,
             payload,
         };
-        let encoded = serde_json::to_vec(&update)?;
+        let encoded = tool_event_frame(&bcode_tool::TypedToolEvent::Presentation(update))?;
         if encoded.len() > self.limits.max_encoded_bytes {
             return Err(PresentationUpdateError::TooLarge {
                 actual: encoded.len(),
@@ -1364,7 +1369,8 @@ impl TransientProgressPublisher {
             bcode_tool::ToolContributionPlacement::Progress,
             event,
         );
-        let encoded = serde_json::to_vec(&envelope)?;
+        let encoded =
+            tool_event_frame(&bcode_tool::TypedToolEvent::ContributionEnvelope(envelope))?;
         if encoded.len() > self.limits.max_encoded_bytes {
             return Err(TransientProgressError::TooLarge {
                 actual: encoded.len(),
@@ -3110,8 +3116,7 @@ mod tests {
             .expect("event collector")
             .iter()
             .map(|payload| {
-                serde_json::from_slice::<bcode_tool::ToolPresentationUpdate>(payload)
-                    .expect("presentation update")
+                bcode_tool::decode_presentation_update(payload).expect("presentation update")
             })
             .collect::<Vec<_>>();
         assert_eq!(decoded.len(), 3);
@@ -3146,8 +3151,7 @@ mod tests {
             .expect("event collector")
             .last()
             .map(|payload| {
-                serde_json::from_slice::<bcode_tool::ToolPresentationUpdate>(payload)
-                    .expect("schema presentation update")
+                bcode_tool::decode_presentation_update(payload).expect("schema presentation update")
             })
             .expect("final presentation update");
         assert_eq!(final_update.schema, "example.presentation.final");
@@ -3240,8 +3244,7 @@ mod tests {
             .expect("event collector")
             .iter()
             .map(|payload| {
-                serde_json::from_slice::<bcode_tool::ToolContributionEnvelope>(payload)
-                    .expect("progress envelope")
+                bcode_tool::decode_contribution_envelope(payload).expect("progress envelope")
             })
             .collect::<Vec<_>>();
         assert_eq!(decoded.len(), 4);
@@ -3384,7 +3387,7 @@ mod tests {
             .expect("context progress");
         let envelope: bcode_tool::ToolContributionEnvelope = {
             let encoded = events.lock().expect("event collector");
-            serde_json::from_slice(&encoded[0]).expect("progress envelope")
+            bcode_tool::decode_tool_event_value(&encoded[0]).expect("progress envelope")
         };
         assert_eq!(envelope.contribution.producer_id, context.plugin_id);
     }

@@ -4552,18 +4552,18 @@ async fn execute_plugin_tool(
             message: error.to_string(),
         })? {
             bcode_plugin::StreamingServiceInvocationEvent::Event(payload) => {
-                if let Ok(event) =
-                    serde_json::from_slice::<bcode_tool::ToolInvocationLifecycleEvent>(&payload)
-                {
-                    let _ = scope.emit_lifecycle(event);
-                } else if let Ok(update) =
-                    serde_json::from_slice::<bcode_tool::ToolPresentationUpdate>(&payload)
-                {
-                    let _ = scope.emit_presentation_update(update);
-                } else if let Ok(event) =
-                    serde_json::from_slice::<bcode_tool::ToolContributionEvent>(&payload)
-                {
-                    let _ = scope.emit_contribution(event);
+                match bcode_tool::decode_tool_event(&payload) {
+                    Ok(bcode_tool::TypedToolEvent::Lifecycle(event)) => {
+                        let _ = scope.emit_lifecycle(event);
+                    }
+                    Ok(bcode_tool::TypedToolEvent::Presentation(update)) => {
+                        let _ = scope.emit_presentation_update(update);
+                    }
+                    Ok(bcode_tool::TypedToolEvent::Contribution(event)) => {
+                        let _ = scope.emit_contribution(event);
+                    }
+                    // Session-routed contribution envelopes have no headless consumer.
+                    Ok(bcode_tool::TypedToolEvent::ContributionEnvelope(_)) | Err(_) => {}
                 }
             }
             bcode_plugin::StreamingServiceInvocationEvent::Response(response) => {
@@ -6327,7 +6327,7 @@ impl Bcode {
     ///
     /// Tool definitions, policy metadata, side-effect classification, permission requirements,
     /// and UI metadata come directly from the owning plugin. Plugins without a declared
-    /// `tool/v1` service are not queried.
+    /// `tool/v2` service are not queried.
     ///
     /// # Errors
     ///

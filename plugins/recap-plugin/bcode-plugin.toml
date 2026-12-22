@@ -9,7 +9,7 @@ name                  = "Recap Commands"
 
 [[services]]
 class        = "tool_execution"
-interface_id = "tool/v1"
+interface_id = "tool/v2"
 name         = "Recap Tools"
 
 [concurrency]

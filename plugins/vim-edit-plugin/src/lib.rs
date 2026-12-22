@@ -1180,7 +1180,7 @@ mod tests {
     extern "C" fn collect_event(payload: *const u8, len: usize, user_data: *mut c_void) {
         let events = unsafe { &mut *(user_data.cast::<Vec<bcode_tool::ToolPresentationUpdate>>()) };
         let payload = unsafe { std::slice::from_raw_parts(payload, len) };
-        events.push(serde_json::from_slice(payload).expect("presentation update"));
+        events.push(bcode_tool::decode_presentation_update(payload).expect("presentation update"));
     }
 
     fn test_presentation(

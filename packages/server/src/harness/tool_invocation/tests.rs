@@ -46,7 +46,7 @@ impl RustPlugin for NeverNative {
     }
 }
 
-const STRICT_MANIFEST: &str = "id='test.strict-tools'\nname='Strict tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v1'\nname='Tools'\n[concurrency]\ntype='concurrent'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const STRICT_MANIFEST: &str = "id='test.strict-tools'\nname='Strict tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v2'\nname='Tools'\n[concurrency]\ntype='concurrent'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
 /// One read-only tool, `fixture.strict`, that refuses a call without `path` while preparing it.
 #[derive(Default)]

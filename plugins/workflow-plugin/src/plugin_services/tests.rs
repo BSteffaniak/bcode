@@ -129,7 +129,7 @@ fn services() -> ApplicationPluginServices<FakeApplication> {
         vec![
             summary("zeta.steps", "workflow-step/v1"),
             summary("alpha.steps", "workflow-step/v1"),
-            summary("bcode.shell", "tool/v1"),
+            summary("bcode.shell", "tool/v2"),
         ],
     )
 }

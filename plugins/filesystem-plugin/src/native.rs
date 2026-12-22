@@ -111,7 +111,9 @@ impl ProgressReporter {
     fn emit(&mut self, message: impl Into<String>) {
         self.sequence = self.sequence.saturating_add(1);
         let event = progress_lifecycle_event(&self.tool_call_id, self.sequence, message.into());
-        if let Ok(payload) = serde_json::to_vec(&event) {
+        if let Ok(payload) =
+            bcode_tool::encode_tool_event(&bcode_tool::TypedToolEvent::Lifecycle(event))
+        {
             self.events.emit(&payload);
         }
     }
@@ -1824,7 +1826,9 @@ fn emit_grep_context_candidates(
                 payload,
             },
         );
-        if let Ok(bytes) = serde_json::to_vec(&envelope) {
+        if let Ok(bytes) = bcode_tool::encode_tool_event(
+            &bcode_tool::TypedToolEvent::ContributionEnvelope(envelope),
+        ) {
             events.emit(&bytes);
         }
     }
@@ -1879,7 +1883,7 @@ mod judgement_context_producer_tests {
         assert_eq!(messages.len(), 2);
         for (index, message) in messages.iter().enumerate() {
             let envelope: bcode_tool::ToolContributionEnvelope =
-                serde_json::from_slice(message).unwrap();
+                bcode_tool::decode_tool_event_value(message).unwrap();
             let contribution = envelope.contribution;
             assert_eq!(contribution.invocation_id, "call-a");
             assert_eq!(contribution.producer_id, FILESYSTEM_PLUGIN_ID);
@@ -3087,8 +3091,7 @@ mod tests {
             .expect("updates")
             .iter()
             .map(|payload| {
-                serde_json::from_slice::<bcode_tool::ToolPresentationUpdate>(payload)
-                    .expect("presentation update")
+                bcode_tool::decode_presentation_update(payload).expect("presentation update")
             })
             .collect();
         (response, updates)
@@ -3634,7 +3637,7 @@ mod tests {
         let updates = updates.lock().unwrap();
         assert_eq!(updates.len(), 1);
         let update: bcode_tool::ToolPresentationUpdate =
-            serde_json::from_slice(&updates[0]).unwrap();
+            bcode_tool::decode_tool_event_value(&updates[0]).unwrap();
         drop(updates);
         assert_eq!(update.schema, "bcode.filesystem.batch");
         assert_eq!(update.revision, 1);
@@ -3685,8 +3688,7 @@ mod tests {
             .expect("update collector")
             .iter()
             .map(|payload| {
-                serde_json::from_slice::<bcode_tool::ToolPresentationUpdate>(payload)
-                    .expect("typed presentation update")
+                bcode_tool::decode_presentation_update(payload).expect("typed presentation update")
             })
             .collect::<Vec<_>>();
         assert_eq!(updates.len(), 2);

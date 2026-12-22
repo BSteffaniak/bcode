@@ -11,7 +11,7 @@ capability TOOL = bcode.tool.provider;
 /// failure to run one is the call's error, a tool's own error result is
 /// `is_error`.
 @capability(TOOL)
-@interface-version(1)
+@interface-version(2)
 interface tool {
     /// One model-callable tool.
     @strict
@@ -180,10 +180,32 @@ interface tool {
         result: tool-invocation-result?,
     }
 
+    /// One event an invocation emits before its response. Each case carries its owning
+    /// tool model's value as JSON.
+    @tag("kind")
+    variant tool-event {
+        /// Invocation progress or stage change (a `ToolInvocationLifecycleEvent`).
+        lifecycle {
+            event: json,
+        },
+        /// A presentation revision of the invocation's display (a `ToolPresentationUpdate`).
+        presentation {
+            update: json,
+        },
+        /// A contribution the invocation makes (a `ToolContributionEvent`).
+        contribution {
+            event: json,
+        },
+        /// A contribution envelope routed to the session (a `ToolContributionEnvelope`).
+        contribution-envelope {
+            envelope: json,
+        },
+    }
+
     /// The plugin's tools and discovery facts.
     command list_tools() -> tool-list;
     /// Prepare one invocation without side effects.
     command prepare_tool(request: tool-preparation-request) -> tool-preparation-response;
     /// Invoke one prepared tool.
-    command invoke_tool(request: tool-invocation-request) -> tool-invocation-response;
+    command invoke_tool(request: tool-invocation-request) -> tool-invocation-response emits tool-event;
 }

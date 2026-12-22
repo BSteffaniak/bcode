@@ -101,7 +101,9 @@ impl ProgressReporter {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .saturating_add(1);
         let event = progress_lifecycle_event(&self.tool_call_id, sequence, message.into());
-        if let Ok(payload) = serde_json::to_vec(&event) {
+        if let Ok(payload) =
+            bcode_tool::encode_tool_event(&bcode_tool::TypedToolEvent::Lifecycle(event))
+        {
             self.events.emit(&payload);
         }
     }

@@ -39,12 +39,12 @@ EOF
 "${root}/target/debug/bcode" plugin list | grep "bcode.openai-compatible" >/dev/null
 "${root}/target/debug/bcode" plugin list | grep "bcode.default-agents" >/dev/null
 "${root}/target/debug/bcode" plugin services | grep "filesystem-paths/v1" >/dev/null
-"${root}/target/debug/bcode" plugin services | grep "tool/v1" >/dev/null
+"${root}/target/debug/bcode" plugin services | grep "tool/v2" >/dev/null
 "${root}/target/debug/bcode" plugin services | grep "model-provider/v1" >/dev/null
 "${root}/target/debug/bcode" plugin services | grep "agent-profile/v1" >/dev/null
 # Generated contracts take JSON through the schema their plugin declares.
 "${root}/target/debug/bcode" plugin invoke bcode.openai-compatible model-provider/v1 models '{"request":{}}' | grep '"provider_id":"openai"' >/dev/null
-"${root}/target/debug/bcode" plugin invoke bcode.shell tool/v1 list_tools | grep '"name":"shell.run"' >/dev/null
-"${root}/target/debug/bcode" plugin invoke bcode.filesystem tool/v1 list_tools | grep '"name":"filesystem.write"' >/dev/null
+"${root}/target/debug/bcode" plugin invoke bcode.shell tool/v2 list_tools | grep '"name":"shell.run"' >/dev/null
+"${root}/target/debug/bcode" plugin invoke bcode.filesystem tool/v2 list_tools | grep '"name":"filesystem.write"' >/dev/null
 
 echo "smoke-bundled-plugins: PASS"

@@ -716,7 +716,7 @@ fn validate_tool_presentation_declarations<'a>(
                 reason: reason.to_owned(),
             };
             if !has_tool_service {
-                return Err(invalid("the declaring plugin does not provide tool/v1"));
+                return Err(invalid("the declaring plugin does not provide tool/v2"));
             }
             if tool_name.is_empty() {
                 return Err(invalid("tool_name must not be empty"));
@@ -7023,7 +7023,7 @@ name = "Static"
 version = "0.0.1"
 
 [[services]]
-interface_id = "tool/v1"
+interface_id = "tool/v2"
 
 [[presentation.tools]]
 tool_name = "static.read"
@@ -7770,7 +7770,7 @@ name = "Example Plugin"
 version = "0.1.0"
 
 [[services]]
-interface_id = "tool/v1"
+interface_id = "tool/v2"
 class = "tool_execution"
 
 [runtime]
@@ -7794,11 +7794,11 @@ library = "libexample_plugin.dylib"
     #[test]
     fn classifies_versioned_tool_and_model_operations() {
         assert_eq!(
-            classify_invocation("tool/v1", "invoke_tool"),
+            classify_invocation("tool/v2", "invoke_tool"),
             PluginInvocationClass::ToolExecution
         );
         assert_eq!(
-            classify_invocation("tool/v1", "list_tools"),
+            classify_invocation("tool/v2", "list_tools"),
             PluginInvocationClass::Query
         );
         assert_eq!(
@@ -10411,7 +10411,7 @@ library = "libexample_plugin.dylib"
             .await
             .unwrap();
         for (interface, operation, expected) in [
-            ("tool/v1", "list_tools", PluginInvocationClass::Query),
+            ("tool/v2", "list_tools", PluginInvocationClass::Query),
             ("model-provider/v1", "models", PluginInvocationClass::Query),
             (
                 "bcode.profile",
@@ -12273,7 +12273,7 @@ library = "libexample_plugin.dylib"
             let mut manifest = test_manifest("shell");
             manifest.concurrency = PluginConcurrencyConfig::Concurrent;
             manifest.services = vec![PluginService {
-                interface_id: "tool/v1".to_string(),
+                interface_id: "tool/v2".to_string(),
                 name: Some("shell".to_string()),
                 description: None,
                 class: Some(PluginInvocationClass::ToolExecution),
@@ -12314,7 +12314,7 @@ library = "libexample_plugin.dylib"
                 slow_runtime
                     .invoke_service_scoped(
                         "shell",
-                        "tool/v1",
+                        "tool/v2",
                         "slow_shell",
                         Vec::new(),
                         PluginInvocationScope::session("session-a"),
@@ -12327,7 +12327,7 @@ library = "libexample_plugin.dylib"
             let fast = runtime
                 .invoke_service_scoped(
                     "shell",
-                    "tool/v1",
+                    "tool/v2",
                     "fast_shell",
                     Vec::new(),
                     PluginInvocationScope::session("session-b"),

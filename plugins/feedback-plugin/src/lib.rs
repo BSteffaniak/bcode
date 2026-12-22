@@ -6,7 +6,7 @@
 //!
 //! * `bcode.feedback/v1` serves typed store operations to clients such as `bcode feedback`
 //!   and `bcode-feedback`, acting as [`Actor::User`].
-//! * `tool/v1` gives every session `feedback.*` tools acting as [`Actor::Agent`]. Tool
+//! * `tool/v2` gives every session `feedback.*` tools acting as [`Actor::Agent`]. Tool
 //!   output redacts sensitive facet values.
 //!
 //! * While active in the daemon, a dispatcher thread delivers queued triage requests to the

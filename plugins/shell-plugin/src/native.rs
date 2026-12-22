@@ -2695,7 +2695,9 @@ fn shell_capture_observer(
 }
 
 fn emit_tool_lifecycle(events: &ServiceEventEmitter, event: &ToolInvocationLifecycleEvent) {
-    if let Ok(payload) = serde_json::to_vec(event) {
+    if let Ok(payload) =
+        bcode_tool::encode_tool_event(&bcode_tool::TypedToolEvent::Lifecycle(event.clone()))
+    {
         events.emit(&payload);
     }
 }
@@ -3438,9 +3440,7 @@ mod tests {
             .lock()
             .expect("events")
             .iter()
-            .filter_map(|payload| {
-                serde_json::from_slice::<bcode_tool::ToolPresentationUpdate>(payload).ok()
-            })
+            .filter_map(|payload| bcode_tool::decode_presentation_update(payload).ok())
             .collect::<Vec<_>>();
         assert_eq!(updates.len(), 3);
         assert_eq!(updates[0].schema, "bcode.tool.request.shell.run");
@@ -3510,9 +3510,7 @@ mod tests {
             .lock()
             .expect("events")
             .iter()
-            .filter_map(|payload| {
-                serde_json::from_slice::<bcode_tool::ToolPresentationUpdate>(payload).ok()
-            })
+            .filter_map(|payload| bcode_tool::decode_presentation_update(payload).ok())
             .filter_map(|update| update.artifact)
             .map(|artifact| artifact.revision)
             .collect::<Vec<_>>();
@@ -3587,7 +3585,7 @@ mod tests {
                 .lock()
                 .expect("events")
                 .iter()
-                .map(|payload| serde_json::from_slice(payload).expect("presentation"))
+                .map(|payload| bcode_tool::decode_tool_event_value(payload).expect("presentation"))
                 .collect();
             assert_eq!(updates.len(), if together { 2 } else { 3 });
             for update in &updates {
@@ -3657,7 +3655,8 @@ mod tests {
         let events = events.lock().expect("events");
         assert_eq!(events.len(), 3);
         let last: bcode_tool::ToolPresentationUpdate =
-            serde_json::from_slice(events.last().unwrap()).expect("final presentation");
+            bcode_tool::decode_tool_event_value(events.last().unwrap())
+                .expect("final presentation");
         drop(events);
         let artifact = last.artifact.expect("final recording");
         assert!(artifact.finalized);
@@ -4523,9 +4522,7 @@ mod tests {
             .lock()
             .expect("events")
             .iter()
-            .filter_map(|payload| {
-                serde_json::from_slice::<bcode_tool::ToolPresentationUpdate>(payload).ok()
-            })
+            .filter_map(|payload| bcode_tool::decode_presentation_update(payload).ok())
             .filter_map(|update| update.artifact)
             .map(|artifact| {
                 (
@@ -5783,7 +5780,8 @@ mod tests {
         for event in events {
             ipc_bytes = ipc_bytes.saturating_add(event.payload.len());
             let update: bcode_tool::ToolPresentationUpdate =
-                serde_json::from_slice(&event.payload).expect("artifact presentation update");
+                bcode_tool::decode_tool_event_value(&event.payload)
+                    .expect("artifact presentation update");
             assert_eq!(
                 update.identity,
                 bcode_tool::ToolPresentationIdentity::Primary
@@ -6072,12 +6070,10 @@ mod tests {
         let recorded_events = recorded_events.lock().expect("recorded lock");
         assert!(!recorded_events.is_empty());
         assert!(recorded_events.iter().all(|payload| {
-            serde_json::from_slice::<bcode_tool::ToolPresentationUpdate>(payload).is_ok_and(
-                |update| {
-                    update.identity == bcode_tool::ToolPresentationIdentity::Primary
-                        && update.artifact.is_some()
-                },
-            )
+            bcode_tool::decode_presentation_update(payload).is_ok_and(|update| {
+                update.identity == bcode_tool::ToolPresentationIdentity::Primary
+                    && update.artifact.is_some()
+            })
         }));
         drop(recorded_events);
     }

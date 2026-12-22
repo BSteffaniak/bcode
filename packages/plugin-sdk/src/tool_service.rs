@@ -1,4 +1,4 @@
-//! Serving the generated `tool/v1` contract from a product plugin.
+//! Serving the generated `tool/v2` contract from a product plugin.
 //!
 //! A tool owner answers the three operations with typed values; requests and
 //! responses cross as the generated client's checked frames. A failure to

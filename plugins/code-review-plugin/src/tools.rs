@@ -1,4 +1,4 @@
-//! Review tools: the code review exposed to agents as `tool/v1` tools.
+//! Review tools: the code review exposed to agents as `tool/v2` tools.
 //!
 //! Any Bcode session can call them. A session the review app started for its assistant is bound
 //! to that review (see [`bcode_code_review::assistant`]), so its tools act on the review on
@@ -588,7 +588,7 @@ pub fn access(name: &str) -> Option<Access> {
         .map(|spec| spec.access)
 }
 
-/// Serve a `tool/v1` request.
+/// Serve a `tool/v2` request.
 pub fn invoke_service(data: &ReviewData, context: &NativeServiceContext) -> ServiceResponse {
     tool_service::serve(
         &context.request,

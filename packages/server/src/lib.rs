@@ -32868,72 +32868,17 @@ async fn invoke_plugin_tool_transport(
                 match event.map_err(|error| ToolTransportFailure::runtime(&error))? {
                     StreamingServiceInvocationEvent::Event(payload) => {
                         if !cancel_state.is_cancelled() {
-                            if let Ok(lifecycle) = serde_json::from_slice::<
-                                bcode_session_models::ToolInvocationLifecycleEvent,
-                            >(&payload)
-                            {
-                                if route_canonical_events_to_scope {
-                                    if let Some(scope) = invocation_scope {
-                                        let _accepted = scope.emit_lifecycle(lifecycle);
-                                    }
-                                } else {
-                                    append_plugin_tool_lifecycle_event(
-                                        state,
-                                        session_id,
-                                        &call.id,
-                                        lifecycle,
-                                    )
-                                    .await;
-                                }
-                            } else if let Ok(update) = serde_json::from_slice::<
-                                bcode_tool::ToolPresentationUpdate,
-                            >(&payload)
-                            {
-                                if route_canonical_events_to_scope {
-                                    if let Some(scope) = invocation_scope {
-                                        route_scoped_plugin_presentation_update(
-                                            state, session_id, &call.id, plugin_id, scope, update,
-                                        )
-                                        .await;
-                                    }
-                                } else {
-                                    publish_unscoped_plugin_presentation_update(
-                                        state, session_id, &call.id, plugin_id, update,
-                                    )
-                                    .await;
-                                }
-                            } else if let Ok(envelope) = serde_json::from_slice::<
-                                bcode_session_models::ToolContributionEnvelope,
-                            >(&payload)
-                            {
-                                append_tool_contribution_envelope(
-                                    state,
-                                    session_id,
-                                    &call.id,
-                                    plugin_id,
-                                    envelope,
-                                )
-                                .await;
-                            } else if let Ok(contribution) = serde_json::from_slice::<
-                                bcode_session_models::ToolContributionEvent,
-                            >(&payload)
-                            {
-                                if route_canonical_events_to_scope && contribution.artifact.is_none() {
-                                    if let Some(scope) = invocation_scope {
-                                        let _accepted = scope.emit_contribution(contribution);
-                                    }
-                                } else if let Err(error) = append_tool_contribution_event(
-                                    state,
-                                    session_id,
-                                    &call.id,
-                                    plugin_id,
-                                    contribution,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(%error, "failed to route tool contribution");
-                                }
-                            }
+                            route_plugin_tool_event(
+                                state,
+                                session_id,
+                                &call.id,
+                                plugin_id,
+                                invocation_scope,
+                                route_canonical_events_to_scope,
+                                &payload,
+                                "failed to route tool contribution",
+                            )
+                            .await;
                         }
                     }
                     StreamingServiceInvocationEvent::Response(response) => {
@@ -32948,51 +32893,17 @@ async fn invoke_plugin_tool_transport(
     while !cancel_state.is_cancelled()
         && let Some(payload) = invocation.try_recv_event()
     {
-        if let Ok(lifecycle) =
-            serde_json::from_slice::<bcode_session_models::ToolInvocationLifecycleEvent>(&payload)
-        {
-            if route_canonical_events_to_scope {
-                if let Some(scope) = invocation_scope {
-                    let _accepted = scope.emit_lifecycle(lifecycle);
-                }
-            } else {
-                append_plugin_tool_lifecycle_event(state, session_id, &call.id, lifecycle).await;
-            }
-        } else if let Ok(update) =
-            serde_json::from_slice::<bcode_tool::ToolPresentationUpdate>(&payload)
-        {
-            if route_canonical_events_to_scope {
-                if let Some(scope) = invocation_scope {
-                    route_scoped_plugin_presentation_update(
-                        state, session_id, &call.id, plugin_id, scope, update,
-                    )
-                    .await;
-                }
-            } else {
-                publish_unscoped_plugin_presentation_update(
-                    state, session_id, &call.id, plugin_id, update,
-                )
-                .await;
-            }
-        } else if let Ok(envelope) =
-            serde_json::from_slice::<bcode_session_models::ToolContributionEnvelope>(&payload)
-        {
-            append_tool_contribution_envelope(state, session_id, &call.id, plugin_id, envelope)
-                .await;
-        } else if let Ok(contribution) =
-            serde_json::from_slice::<bcode_session_models::ToolContributionEvent>(&payload)
-        {
-            if route_canonical_events_to_scope && contribution.artifact.is_none() {
-                if let Some(scope) = invocation_scope {
-                    let _accepted = scope.emit_contribution(contribution);
-                }
-            } else if let Err(error) =
-                append_tool_contribution_event(state, session_id, &call.id, plugin_id, contribution)
-                    .await
-            {
-                tracing::warn!(%error, "failed to route trailing tool contribution");
-            }
-        }
+        route_plugin_tool_event(
+            state,
+            session_id,
+            &call.id,
+            plugin_id,
+            invocation_scope,
+            route_canonical_events_to_scope,
+            &payload,
+            "failed to route trailing tool contribution",
+        )
+        .await;
     }
     if let Some(scope) = invocation_scope {
         let _ = scope.unregister_cancellation();
@@ -33002,6 +32913,85 @@ async fn invoke_plugin_tool_transport(
     >(&response)
     .map_err(|error| ToolTransportFailure::service(&error))?;
     Ok(response)
+}
+
+/// Route one `invoke_tool` event (the contract's typed event frame) to the invocation's scope
+/// or the session. An event that does not decode is dropped.
+#[allow(clippy::too_many_arguments)]
+async fn route_plugin_tool_event(
+    state: &ServerState,
+    session_id: SessionId,
+    invocation_id: &str,
+    plugin_id: &str,
+    invocation_scope: Option<&InvocationScope>,
+    route_canonical_events_to_scope: bool,
+    payload: &[u8],
+    contribution_failure: &'static str,
+) {
+    match bcode_tool::decode_tool_event(payload) {
+        Ok(bcode_tool::TypedToolEvent::Lifecycle(lifecycle)) => {
+            if route_canonical_events_to_scope {
+                if let Some(scope) = invocation_scope {
+                    let _accepted = scope.emit_lifecycle(lifecycle);
+                }
+            } else {
+                append_plugin_tool_lifecycle_event(state, session_id, invocation_id, lifecycle)
+                    .await;
+            }
+        }
+        Ok(bcode_tool::TypedToolEvent::Presentation(update)) => {
+            if route_canonical_events_to_scope {
+                if let Some(scope) = invocation_scope {
+                    route_scoped_plugin_presentation_update(
+                        state,
+                        session_id,
+                        invocation_id,
+                        plugin_id,
+                        scope,
+                        update,
+                    )
+                    .await;
+                }
+            } else {
+                publish_unscoped_plugin_presentation_update(
+                    state,
+                    session_id,
+                    invocation_id,
+                    plugin_id,
+                    update,
+                )
+                .await;
+            }
+        }
+        Ok(bcode_tool::TypedToolEvent::ContributionEnvelope(envelope)) => {
+            append_tool_contribution_envelope(
+                state,
+                session_id,
+                invocation_id,
+                plugin_id,
+                envelope,
+            )
+            .await;
+        }
+        Ok(bcode_tool::TypedToolEvent::Contribution(contribution)) => {
+            if route_canonical_events_to_scope && contribution.artifact.is_none() {
+                if let Some(scope) = invocation_scope {
+                    let _accepted = scope.emit_contribution(contribution);
+                }
+            } else if let Err(error) = append_tool_contribution_event(
+                state,
+                session_id,
+                invocation_id,
+                plugin_id,
+                contribution,
+            )
+            .await
+            {
+                tracing::warn!(%error, "{contribution_failure}");
+            }
+        }
+        Err(_) => {}
+    }
 }
 
 /// Prepare one plugin tool call through the generated tool contract.
@@ -54887,7 +54877,7 @@ version = "0.0.1"
 
 [[services]]
 name = "Tool inventory"
-interface_id = "tool/v1"
+interface_id = "tool/v2"
 
 [[services]]
 name = "Shell Workflow Step"

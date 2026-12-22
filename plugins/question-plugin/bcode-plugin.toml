@@ -4,7 +4,7 @@ version = "0.0.1"
 
 [[services]]
 description  = "Interactive read-only question/ask tool"
-interface_id = "tool/v1"
+interface_id = "tool/v2"
 name         = "Question Tool"
 
 [[services]]

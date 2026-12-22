@@ -71,6 +71,147 @@ pub use bpdl::tool::{
     ToolResultContent,
 };
 
+pub use bpdl::tool::ToolEvent;
+
+/// One event a tool invocation emits before its response, as its owning tool model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedToolEvent {
+    /// Invocation progress or a stage change.
+    Lifecycle(ToolInvocationLifecycleEvent),
+    /// A presentation revision of the invocation's display.
+    Presentation(ToolPresentationUpdate),
+    /// A contribution the invocation makes.
+    Contribution(ToolContributionEvent),
+    /// A contribution envelope routed to the session.
+    ContributionEnvelope(ToolContributionEnvelope),
+}
+
+impl TypedToolEvent {
+    /// The contract's event value carrying this event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the event's model cannot be encoded.
+    pub fn to_event(&self) -> Result<ToolEvent, serde_json::Error> {
+        Ok(match self {
+            Self::Lifecycle(event) => ToolEvent::Lifecycle {
+                event: serde_json::to_value(event)?,
+            },
+            Self::Presentation(update) => ToolEvent::Presentation {
+                update: serde_json::to_value(update)?,
+            },
+            Self::Contribution(event) => ToolEvent::Contribution {
+                event: serde_json::to_value(event)?,
+            },
+            Self::ContributionEnvelope(envelope) => ToolEvent::ContributionEnvelope {
+                envelope: serde_json::to_value(envelope)?,
+            },
+        })
+    }
+
+    /// The owning model of the contract's `event`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the event's value is not its case's model.
+    pub fn from_event(event: ToolEvent) -> Result<Self, serde_json::Error> {
+        Ok(match event {
+            ToolEvent::Lifecycle { event } => Self::Lifecycle(serde_json::from_value(event)?),
+            ToolEvent::Presentation { update } => {
+                Self::Presentation(serde_json::from_value(update)?)
+            }
+            ToolEvent::Contribution { event } => Self::Contribution(serde_json::from_value(event)?),
+            ToolEvent::ContributionEnvelope { envelope } => {
+                Self::ContributionEnvelope(serde_json::from_value(envelope)?)
+            }
+        })
+    }
+}
+
+/// Encode `event` as the `invoke_tool` operation's typed event frame.
+///
+/// # Errors
+///
+/// Returns an error when the event cannot be encoded.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_tool_event(event: &TypedToolEvent) -> Result<Vec<u8>, String> {
+    let event = event.to_event().map_err(|error| error.to_string())?;
+    bmux_plugin_sdk::encode_service_message::<contract::client::InvokeToolEvent>(&event)
+        .map_err(|error| error.to_string())
+}
+
+/// Decode one `invoke_tool` event frame into its owning model.
+///
+/// # Errors
+///
+/// Returns an error when `payload` is not an event frame or its value is not its case's model.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_tool_event(payload: &[u8]) -> Result<TypedToolEvent, String> {
+    let event =
+        bmux_plugin_sdk::decode_service_message::<contract::client::InvokeToolEvent>(payload)
+            .map_err(|error| error.to_string())?;
+    TypedToolEvent::from_event(event).map_err(|error| error.to_string())
+}
+
+/// Decode one `invoke_tool` event frame expected to carry a presentation revision.
+///
+/// # Errors
+///
+/// Returns an error when `payload` is not an event frame or carries another event.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_presentation_update(payload: &[u8]) -> Result<ToolPresentationUpdate, String> {
+    match decode_tool_event(payload)? {
+        TypedToolEvent::Presentation(update) => Ok(update),
+        other => Err(format!("not a presentation update: {other:?}")),
+    }
+}
+
+/// Decode one `invoke_tool` event frame expected to carry a lifecycle event.
+///
+/// # Errors
+///
+/// Returns an error when `payload` is not an event frame or carries another event.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_lifecycle_event(payload: &[u8]) -> Result<ToolInvocationLifecycleEvent, String> {
+    match decode_tool_event(payload)? {
+        TypedToolEvent::Lifecycle(event) => Ok(event),
+        other => Err(format!("not a lifecycle event: {other:?}")),
+    }
+}
+
+/// Decode one `invoke_tool` event frame expected to carry a contribution envelope.
+///
+/// # Errors
+///
+/// Returns an error when `payload` is not an event frame or carries another event.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_contribution_envelope(payload: &[u8]) -> Result<ToolContributionEnvelope, String> {
+    match decode_tool_event(payload)? {
+        TypedToolEvent::ContributionEnvelope(envelope) => Ok(envelope),
+        other => Err(format!("not a contribution envelope: {other:?}")),
+    }
+}
+
+/// Decode one `invoke_tool` event frame and read the model its case carries as `T`.
+///
+/// # Errors
+///
+/// Returns an error when `payload` is not an event frame or its value is not a `T`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_tool_event_value<T: serde::de::DeserializeOwned>(
+    payload: &[u8],
+) -> Result<T, String> {
+    let event =
+        bmux_plugin_sdk::decode_service_message::<contract::client::InvokeToolEvent>(payload)
+            .map_err(|error| error.to_string())?;
+    let value = match event {
+        ToolEvent::Lifecycle { event } | ToolEvent::Contribution { event } => event,
+        ToolEvent::Presentation { update } => update,
+        ToolEvent::ContributionEnvelope { envelope } => envelope,
+    };
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
 impl ToolList {
     /// Attach argument-independent policies supplied by the owning plugin.
     #[must_use]
