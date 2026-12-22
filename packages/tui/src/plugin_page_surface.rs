@@ -67,11 +67,25 @@ pub fn set_engine_config(config: &live::PageEngineConfig) {
     }
 }
 
+/// Document rows a surface first lays out, before it knows which rows show.
+const FIRST_WINDOW_ROWS: u32 = 64;
+
 /// The laid-out page of a surface.
 struct Mounted {
     key: String,
     width: u16,
     rendering: PageRendering,
+}
+
+impl Mounted {
+    /// Whether the rendering lists document rows `shown` (a whole rendering lists all).
+    fn lists(&self, shown: &std::ops::Range<u32>) -> bool {
+        self.rendering
+            .snapshot
+            .root_rows
+            .as_ref()
+            .is_none_or(|rows| rows.start <= shown.start && shown.end <= rows.end)
+    }
 }
 
 /// A plugin surface that may mount a page (module documentation).
@@ -127,22 +141,50 @@ impl PageSurfaceView {
             .filter(|surface| surface.page.html.is_some())
     }
 
-    /// Lay the mounted page out `width` cells wide unless it already is.
-    fn ensure_layout(&mut self, width: u16) -> Option<&PageRendering> {
+    /// Lay the mounted page out `width` cells wide unless it already is, listing document
+    /// rows `shown` (`None`: whichever rows it lists already). The engine paints only the
+    /// rows around the view; the surface lays out again as the view leaves them.
+    fn ensure_layout(
+        &mut self,
+        width: u16,
+        shown: Option<std::ops::Range<u32>>,
+    ) -> Option<&PageRendering> {
         let surface = self.page()?;
         let key = surface.page.render_key();
-        let current = self
-            .mounted
-            .as_ref()
-            .is_some_and(|mounted| mounted.key == key && mounted.width == width);
+        let current = self.mounted.as_ref().is_some_and(|mounted| {
+            mounted.key == key
+                && mounted.width == width
+                && shown.as_ref().is_none_or(|shown| mounted.lists(shown))
+        });
         if !current {
+            self.worker.as_ref()?;
+            let window = shown.unwrap_or_else(|| {
+                self.painted.map_or(0..FIRST_WINDOW_ROWS, |(area, row)| {
+                    row..row.saturating_add(u32::from(area.height))
+                })
+            });
+            self.layout_rows(&surface, width, Some(window))?;
+        }
+        self.mounted.as_ref().map(|mounted| &mounted.rendering)
+    }
+
+    /// Lay the mounted page out `width` cells wide listing document rows `window` (`None`:
+    /// all of them).
+    fn layout_rows(
+        &mut self,
+        surface: &PluginTuiPageSurface,
+        width: u16,
+        window: Option<std::ops::Range<u32>>,
+    ) -> Option<()> {
+        let key = surface.page.render_key();
+        {
             let worker = self.worker.as_ref()?;
             let rendering = worker
-                .layout(
+                .layout_window(
                     &surface.page,
                     width.max(1),
-                    self.dark,
-                    true,
+                    window,
+                    (self.dark, true),
                     &PageCancellation::default(),
                 )
                 .ok()?;
@@ -158,9 +200,11 @@ impl PageSurfaceView {
                 width,
                 rendering,
             });
+            // Ticks right away: the page's timers, and the rest of a layout that stopped
+            // below the view (`snapshot.pending`), with no input.
             self.next_tick = Some(Instant::now());
         }
-        self.mounted.as_ref().map(|mounted| &mounted.rendering)
+        Some(())
     }
 
     /// Tick the page when it is due and lay it out again when it changed.
@@ -224,7 +268,9 @@ impl PageSurfaceView {
         let mut action = PluginTuiAction::Redraw;
         for activation in outcome.activations.iter().take(live::MAX_MESSAGES_PER_JOB) {
             let message = match activation {
-                Activation::Link { href, .. } | Activation::Navigate { href } => {
+                Activation::Link { href, .. }
+                | Activation::Navigate { href }
+                | Activation::OpenWindow { href, .. } => {
                     follow_web_link(href);
                     None
                 }
@@ -242,7 +288,10 @@ impl PageSurfaceView {
                     method: method.clone(),
                     payload: payload.clone(),
                 }),
-                Activation::HostMessage { .. } | Activation::Toggled { .. } => None,
+                Activation::HostMessage { .. }
+                | Activation::Toggled { .. }
+                | Activation::PostMessage { .. }
+                | Activation::CloseWindow { .. } => None,
             };
             if let (Some(message), Some(host)) = (message, host) {
                 let answer = self.inner.page_message(&message, host);
@@ -335,7 +384,8 @@ impl PageSurfaceView {
     /// Paint the mounted page from logical row `row` into `area`; false when no page is
     /// mounted (the surface then renders itself).
     fn paint_page(&mut self, area: Rect, row: u16, frame: &mut PaintCx<'_, '_>) -> bool {
-        if self.page().is_none() || self.ensure_layout(area.width).is_none() {
+        let shown = u32::from(row)..u32::from(row).saturating_add(u32::from(area.height));
+        if self.page().is_none() || self.ensure_layout(area.width, Some(shown)).is_none() {
             self.painted = None;
             return false;
         }
@@ -463,7 +513,7 @@ impl PluginTuiSurface for PageSurfaceView {
 
     fn preferred_height(&mut self, width: u16) -> u16 {
         let inner = self.inner.preferred_height(width);
-        self.ensure_layout(width).map_or(inner, |rendering| {
+        self.ensure_layout(width, None).map_or(inner, |rendering| {
             u16::try_from(rendering.snapshot.rows.max(1)).unwrap_or(u16::MAX)
         })
     }
@@ -512,7 +562,18 @@ impl PluginTuiSurface for PageSurfaceView {
             return self.inner.focused_row_range(width);
         }
         let focus = self.focus?;
-        let rendering = self.ensure_layout(width)?;
+        let listed = self
+            .ensure_layout(width, None)?
+            .snapshot
+            .focusables
+            .iter()
+            .any(|focusable| focusable.node == focus);
+        if !listed {
+            // Focus moved off the listed rows: find it in the whole document.
+            let surface = self.page()?;
+            self.layout_rows(&surface, width, None)?;
+        }
+        let rendering = &self.mounted.as_ref()?.rendering;
         let rect = rendering
             .snapshot
             .focusables

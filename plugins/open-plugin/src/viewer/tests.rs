@@ -275,3 +275,54 @@ fn mouse_presses_releases_and_drags_reach_the_page() {
         "10"
     );
 }
+
+/// With the native engine, the viewer lists only the rows around its view, finishes a
+/// layout that stopped below them at the next tick, and lays out again as it scrolls away.
+#[cfg(feature = "html-pages")]
+#[test]
+fn the_native_engine_lists_the_rows_around_the_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = (0..600).fold(String::new(), |mut body, i| {
+        use std::fmt::Write as _;
+        let _ = write!(body, "<p>line {i}</p>");
+        body
+    });
+    let page = write(dir.path(), "long.html", &body);
+    let mut viewer = Viewer::new(
+        bmux_html::HtmlEngine::native(),
+        EngineSettings::default(),
+        SourceRules::default(),
+        Arc::new(TableFetcher::default()),
+        false,
+        false,
+    );
+    viewer.resize(60, 20);
+    viewer.open(&Target::File(page));
+    let listed = |viewer: &Viewer| viewer.snapshot().unwrap().root_rows.clone().unwrap();
+    assert!(listed(&viewer).end < 400, "{:?}", listed(&viewer));
+    // The rest of a progressive layout lands at the next tick.
+    for _ in 0..4 {
+        if !viewer.snapshot().unwrap().pending {
+            break;
+        }
+        viewer.tick();
+    }
+    assert!(!viewer.snapshot().unwrap().pending);
+    assert!(viewer.snapshot().unwrap().rows >= 600);
+    viewer.handle(&key(KeyCode::Char('G')));
+    let bottom = viewer.scroll_row();
+    assert!(bottom > 500);
+    let rows = listed(&viewer);
+    assert!(
+        rows.start <= bottom && bottom < rows.end,
+        "{rows:?} lists the view at {bottom}"
+    );
+    let text: String = viewer
+        .snapshot()
+        .unwrap()
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    assert!(text.contains("line 599"));
+}

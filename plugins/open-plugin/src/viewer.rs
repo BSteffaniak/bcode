@@ -312,16 +312,28 @@ impl Viewer {
         let width = self.size.0;
         let graphics = self.graphics;
         let max_px = self.settings.limits.island_max_px;
+        let now = self.epoch.elapsed();
         let Some(page) = self.page.as_mut() else {
             return;
         };
+        // The engine paints only the rows around the view (the viewer lays out again when
+        // the view leaves them), and may stop a layout at a new width below them.
+        let top = page.state.scroll_row;
+        let _ = page
+            .document
+            .set_root_window(Some(top..top.saturating_add(u32::from(rows))));
         page.snapshot = page
             .document
             .layout(crate::render::viewport(width, rows, true));
         page.width = width;
         let max = bmux_html_view::HtmlViewState::max_scroll(&page.snapshot, u32::from(rows));
         page.state.scroll_row = page.state.scroll_row.min(max);
-        page.next_wake = page.document.next_wake().ok().flatten();
+        page.next_wake = if page.snapshot.pending {
+            // The rest of the layout at the next tick, with no input.
+            Some(now)
+        } else {
+            page.document.next_wake().ok().flatten()
+        };
         page.rasters.clear();
         if graphics {
             for request in bmux_html_view::HtmlView::visible_islands(
@@ -343,9 +355,22 @@ impl Viewer {
         if let Some(page) = self.page.as_mut() {
             page.state.scroll_by(&page.snapshot, rows, delta);
         }
-        if self.graphics {
+        if self.graphics || !self.shows_view() {
             self.relayout();
         }
+    }
+
+    /// Whether the snapshot lists the rows the view shows (it lists those around the view
+    /// it was laid out for).
+    fn shows_view(&self) -> bool {
+        let rows = u32::from(self.page_rows());
+        self.page.as_ref().is_none_or(|page| {
+            let top = page.state.scroll_row;
+            page.snapshot
+                .root_rows
+                .as_ref()
+                .is_none_or(|listed| listed.start <= top && top.saturating_add(rows) <= listed.end)
+        })
     }
 
     fn typing(&self) -> bool {
@@ -398,7 +423,7 @@ impl Viewer {
             });
         if let Some(rect) = rect {
             page.state.scroll_to(&page.snapshot, rows, rect);
-            if self.graphics {
+            if self.graphics || !self.shows_view() {
                 self.relayout();
             }
         }
@@ -428,7 +453,9 @@ impl Viewer {
     /// Act on one activation the user's input caused; true when it opened another page.
     fn activate(&mut self, activation: Activation) -> bool {
         match activation {
-            Activation::Link { href, .. } | Activation::Navigate { href } => self.follow(&href),
+            Activation::Link { href, .. }
+            | Activation::Navigate { href }
+            | Activation::OpenWindow { href, .. } => self.follow(&href),
             Activation::Submit {
                 action,
                 method,
@@ -449,7 +476,10 @@ impl Viewer {
                 url.query_pairs_mut().clear().extend_pairs(fields);
                 self.follow(url.as_str())
             }
-            Activation::Toggled { .. } | Activation::HostMessage { .. } => false,
+            Activation::Toggled { .. }
+            | Activation::HostMessage { .. }
+            | Activation::PostMessage { .. }
+            | Activation::CloseWindow { .. } => false,
         }
     }
 
@@ -466,6 +496,9 @@ impl Viewer {
                     page.state.scroll_row = rect.row.min(
                         bmux_html_view::HtmlViewState::max_scroll(&page.snapshot, rows),
                     );
+                }
+                if !self.shows_view() {
+                    self.relayout();
                 }
                 return false;
             }
@@ -636,7 +669,7 @@ impl Viewer {
         // Activations scripts request on their own (timers) are not followed.
         let _ = page.document.take_activations();
         page.next_wake = page.document.next_wake().ok().flatten();
-        if dirty.is_clean() {
+        if dirty.is_clean() && !page.snapshot.pending {
             return false;
         }
         self.relayout();

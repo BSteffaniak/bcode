@@ -347,11 +347,36 @@ impl PageLayoutWorker {
         graphics: bool,
         cancellation: &PageCancellation,
     ) -> Result<PageRendering, String> {
+        self.layout_window(page, width, None, (dark, graphics), cancellation)
+    }
+
+    /// [`Self::layout`] for a host that shows the page's document rows `window` (`None`:
+    /// all of them): the engine paints and lists those rows with a margin
+    /// (`snapshot.root_rows`), and a first layout at a new width may stop below them
+    /// (`snapshot.pending`: the next layout or live tick finishes it). Lay out again with a
+    /// new window when the view leaves the listed rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request was cancelled or the page cannot be loaded.
+    /// Layout failures and engine crashes return an error snapshot instead.
+    pub fn layout_window(
+        &self,
+        page: &PageRef,
+        width: u16,
+        window: Option<std::ops::Range<u32>>,
+        (dark, graphics): (bool, bool),
+        cancellation: &PageCancellation,
+    ) -> Result<PageRendering, String> {
         if cancellation.is_cancelled() {
             return Err("cancelled".to_owned());
         }
         let page = self.prepared(page, dark, graphics);
         let document = self.document(&page)?;
+        // Documents are shared between workers: every layout says which rows it wants.
+        document
+            .set_root_window(window)
+            .map_err(|error| error.to_string())?;
         let rendering = self.render_document(&document, width, dark, graphics, cancellation);
         if cancellation.is_cancelled() {
             return Err("cancelled".to_owned());

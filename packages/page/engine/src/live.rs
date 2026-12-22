@@ -542,9 +542,10 @@ pub enum ActivationEffect {
 #[must_use]
 pub fn activation_effect(page: &PageRef, activation: &Activation) -> ActivationEffect {
     match activation {
-        Activation::Link { href, .. } | Activation::Navigate { href } => {
-            ActivationEffect::Follow(href.clone())
-        }
+        // A new window is a link to follow: pages have no tabs of their own.
+        Activation::Link { href, .. }
+        | Activation::Navigate { href }
+        | Activation::OpenWindow { href, .. } => ActivationEffect::Follow(href.clone()),
         Activation::Submit { fields, .. } => {
             ActivationEffect::Deliver(PageMessage::submit(page, fields))
         }
@@ -555,7 +556,10 @@ pub fn activation_effect(page: &PageRef, activation: &Activation) -> ActivationE
         } if bridge == BRIDGE_GLOBAL && method == "send" => {
             ActivationEffect::Deliver(PageMessage::send(page, payload))
         }
-        Activation::HostMessage { .. } | Activation::Toggled { .. } => ActivationEffect::None,
+        Activation::HostMessage { .. }
+        | Activation::Toggled { .. }
+        | Activation::PostMessage { .. }
+        | Activation::CloseWindow { .. } => ActivationEffect::None,
     }
 }
 
