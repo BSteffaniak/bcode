@@ -114,10 +114,8 @@ const INPUT_MAX_ROWS: u16 = 6;
 const WHEEL_ROWS: usize = 3;
 /// Cells of a model's name in a question's or card's `model · effort` label at most.
 const MODEL_LABEL_CELLS: usize = 24;
-/// Cells the title keeps when it is cut to leave room for the usage.
+/// Cells the title keeps when it is cut to leave room for the status.
 const MIN_TITLE_CELLS: u16 = 12;
-/// Cells of the window controls the hosting layout draws on the title row, with their joint.
-const WINDOW_CONTROL_CELLS: u16 = 10;
 /// Cells of a history row's `✕` (a space and the glyph).
 const DELETE_CELLS: usize = 2;
 /// Bytes of a message the panel sends at most.
@@ -194,7 +192,11 @@ impl AssistantChrome {
     pub fn content<'a>(&self, body: impl Component + 'a) -> PanelContent<'a> {
         let mut content = PanelContent::new(self.title.clone(), body);
         if let Some(right) = &self.right_title {
-            content = content.right_title(right.clone());
+            // The title is cut, down to its kept cells, before the status is dropped.
+            content = content
+                .right_title(right.clone())
+                .right_title_first()
+                .min_title_width(MIN_TITLE_CELLS);
         }
         if let Some(footer) = &self.footer {
             content = content.footer(footer.clone());
@@ -3825,9 +3827,6 @@ impl Assistant {
         if !status.is_empty() {
             chrome.right_title = Some(theme.pane_status(&status));
         }
-        let status_width = chrome.right_title.as_ref().map_or(0, |status| {
-            u16::try_from(status.width()).unwrap_or(u16::MAX)
-        });
         if focused {
             let hints = self
                 .hints()
@@ -3864,23 +3863,6 @@ impl Assistant {
                 id,
                 Line::from_spans(vec![Span::styled(format!(" {label} "), style)]),
             ));
-        }
-        // The title is cut where it would leave the status no room on the title row: the
-        // corners, the buttons with their joints, the window controls and the status with a
-        // cell on each side.
-        if let Some(placement) = self.placement().filter(|_| status_width > 0) {
-            let actions: u16 = chrome
-                .actions
-                .iter()
-                .map(|action| u16::try_from(action.label.width()).unwrap_or(u16::MAX) + 1)
-                .sum();
-            let room = placement
-                .rect
-                .width
-                .saturating_sub(4 + actions + WINDOW_CONTROL_CELLS + status_width + 2);
-            if usize::from(room) < chrome.title.width() && room >= MIN_TITLE_CELLS {
-                chrome.title = chrome.title.clone().truncate(usize::from(room));
-            }
         }
         chrome
     }

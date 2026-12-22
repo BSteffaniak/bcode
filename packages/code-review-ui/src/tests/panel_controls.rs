@@ -400,15 +400,7 @@ fn every_panel_grows_shrinks_and_resets_by_key() {
         setup.settle();
         setup.scenario.key("alt+0");
         setup.settle();
-        if kind == PanelKind::Review {
-            // The document resizes against the right column; resetting resets every panel's
-            // own size, which the column holding the guide and the threads has not.
-            assert!(
-                area(&setup, kind).unwrap().width >= before.width - 8,
-                "{kind:?} reset"
-            );
-            continue;
-        }
+        // The document resizes against the right column: resetting it resets that column too.
         assert_eq!(area(&setup, kind).unwrap(), before, "{kind:?} reset");
     }
     // The old keys still resize the file panel from anywhere.

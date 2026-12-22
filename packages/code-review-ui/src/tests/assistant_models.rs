@@ -396,6 +396,20 @@ fn usage_shows_tokens_and_cost_on_the_title_row() {
 }
 
 #[test]
+fn a_narrow_title_row_cuts_the_title_before_the_usage() {
+    for width in [160u16, 140, 120] {
+        let mut setup = setup(width, 40, true);
+        let session = conversation(&mut setup);
+        let mut used = snapshot(vec![user("first")]);
+        used.runtime.cumulative_metered_tokens = 12_345;
+        let screen = setup.deliver(&session, used);
+        let title = screen.row_text(title_row(&screen));
+        assert!(title.contains("12.3k tok"), "{width}: {title}");
+        assert!(title.contains("Assistant"), "{width}: {title}");
+    }
+}
+
+#[test]
 fn the_model_chip_region_is_its_painted_cells_at_every_width() {
     for width in [100u16, 40, 24, 12, 1] {
         // Small enough that the focused panel covers the whole area.

@@ -417,20 +417,6 @@ fn placement(arrangement: &Arrangement<PanelId>, id: PanelId) -> SidePlacement {
     }
 }
 
-/// The size of the group member holding exactly `id` in `node`, if any.
-fn member_size(node: &Node<PanelId>, id: PanelId) -> Option<Size> {
-    let Node::Group(group) = node else {
-        return None;
-    };
-    group
-        .members()
-        .iter()
-        .find_map(|member| match member.node() {
-            Node::Panel(key) if *key == id => Some(member.requested()),
-            node => member_size(node, id),
-        })
-}
-
 /// The panels that are members of the group `id` is a member of (`id` included), if any.
 fn siblings(node: &Node<PanelId>, id: PanelId) -> Option<Vec<PanelId>> {
     let Node::Group(group) = node else {
@@ -617,43 +603,6 @@ fn convert_legacy(state: &ReviewPanelState) -> PanelSave<PanelId> {
     }
 }
 
-/// The stacks under `node`: their tabs and the shown one.
-fn stacks_of(node: &Node<PanelId>) -> Vec<(Vec<PanelId>, usize)> {
-    match node {
-        Node::Panel(_) => Vec::new(),
-        Node::Stack(stack) => vec![(stack.tabs().to_vec(), stack.active())],
-        Node::Group(group) => group
-            .members()
-            .iter()
-            .flat_map(|member| stacks_of(member.node()))
-            .collect(),
-    }
-}
-
-/// Stack the panels of each of `stacks` again where loading the save split them up.
-///
-/// BMUX's `PanelLayout::load` drops the shown tab of a saved stack (its duplicate check sees
-/// that tab twice), so the stack comes back as separate panels; each is stacked again behind
-/// the first tab, and the shown tab is shown again.
-fn restore_stacks(layout: &mut PanelLayout<PanelId>, stacks: &[(Vec<PanelId>, usize)]) {
-    for (tabs, active) in stacks {
-        let Some(first) = tabs.first() else {
-            continue;
-        };
-        if layout.stack_of(first) == *tabs {
-            continue;
-        }
-        for tab in &tabs[1..] {
-            if !layout.stack_of(first).contains(tab) {
-                let _ = layout.move_panel(tab, &Target::Stack(*first));
-            }
-        }
-        if let Some(shown) = tabs.get(*active) {
-            layout.activate_tab(shown);
-        }
-    }
-}
-
 impl Default for Panels {
     fn default() -> Self {
         Self {
@@ -690,9 +639,7 @@ impl Panels {
         let save = save.unwrap_or_else(|| convert_legacy(state));
         {
             let layout = panels.layout.get_mut();
-            let stacks = stacks_of(&save.snapshot.root);
             layout.load(save);
-            restore_stacks(layout, &stacks);
             // The assistant is the app's: absent until it shows it.
             layout.set_present(&PanelId::Assistant, false);
             let _ = layout.drain_events();
@@ -740,7 +687,7 @@ impl Panels {
     pub fn share(&self, id: PanelId, right: bool) -> Option<u16> {
         let layout = self.layout.borrow();
         let size = if right {
-            member_size(layout.root(), id)
+            layout.requested_size(&id)
         } else {
             layout
                 .save()
@@ -785,9 +732,7 @@ impl Panels {
         };
         // Kept per review, it starts at its configured size until the user sizes it.
         if member.per_review && first {
-            if member_size(layout.root(), PanelId::Assistant)
-                == Some(Size::percent(ASSISTANT_PERCENT))
-            {
+            if layout.is_default_size(&PanelId::Assistant) {
                 let _ = layout.set_size(&PanelId::Assistant, dock_size(member.width));
             }
             layout.set_relocation(
@@ -1300,9 +1245,11 @@ impl Panels {
     }
 
     /// Forget the size chosen for panel `id` (for the document, every panel's), so it takes
-    /// its default size again. Returns whether a saved size changed.
+    /// its default size again: along its group, and across it (the size of the group it is
+    /// in, the guide and threads column's width say). Returns whether a saved size changed.
     pub fn reset_size(&mut self, id: PanelId) -> bool {
-        // A size is relative to the panel's neighbours in its group: they get theirs back too.
+        // A size is relative to the panel's neighbours in its group (a divider drag sizes
+        // both): they get theirs back too.
         let ids: Vec<PanelId> = if id == PanelId::Review {
             PanelId::ALL.to_vec()
         } else {
@@ -1311,9 +1258,19 @@ impl Panels {
         let ids = ids.as_slice();
         let mut changed = false;
         {
+            let relocated = self
+                .layout
+                .get_mut()
+                .arrangement()
+                .map(|arrangement| arrangement.relocated)
+                .unwrap_or_default();
             let layout = self.layout.get_mut();
             for id in ids {
                 changed |= layout.reset_size(id).is_ok();
+                // Under the document by its relocation rule, its own size there is its size.
+                if !relocated.contains(id) {
+                    changed |= layout.reset_size_at(id, 1).is_ok();
+                }
             }
             let _ = layout.drain_events();
         }
@@ -1494,6 +1451,34 @@ mod tests {
             "{:?}",
             arrangement(&panels)
         );
+    }
+
+    #[test]
+    fn resetting_a_side_panel_resets_its_column_and_its_place_in_it() {
+        let mut panels = Panels::default();
+        panels.show_guide();
+        panels.toggle_threads();
+        panels.sync(200, 50);
+        let rect = |panels: &Panels| arrangement(panels).panel(&PanelId::Guide).unwrap().rect;
+        let before = rect(&panels);
+        assert_eq!(panels.placement(PanelId::Guide), SidePlacement::Right);
+        // Wider (the column), then taller (its place in the column, from under it).
+        assert!(panels.resize(PanelId::Guide, 10));
+        assert!(
+            panels
+                .layout
+                .get_mut()
+                .resize(&PanelId::Guide, Some(PanelGroupAxis::Vertical), 4)
+                .is_ok()
+        );
+        panels.sync(200, 50);
+        let resized = rect(&panels);
+        assert_ne!(resized.width, before.width);
+        assert_ne!(resized.height, before.height);
+        assert!(panels.reset_size(PanelId::Guide));
+        panels.sync(200, 50);
+        assert_eq!(rect(&panels), before);
+        assert!(!panels.reset_size(PanelId::Guide), "nothing left to reset");
     }
 
     #[test]
