@@ -126,7 +126,7 @@ pub async fn create(client: &BcodeClient, root: &Path) -> TestResult<Value> {
             "rich" => "[browser-rich-markdown]".into(),
             "cancel" => "[browser-cancel]".into(),
             "config" => "configured browser submission 日本語 🦀 e\u{301}".into(),
-            _ => format!("tool-call question {}", json!({"questions":[{
+            _ => format!("tool-call question {}", json!({"wait":true, "questions":[{
                 "header":"Browser acceptance", "question":"Choose a genuine plugin answer 日本語 🦀 e\u{301}", "required":true,
                 "control":"radio", "selection_mode":"single", "custom":true, "custom_mode":"exclusive",
                 "options":[{"label":"First option", "value":"first", "description":"Canonical first"},

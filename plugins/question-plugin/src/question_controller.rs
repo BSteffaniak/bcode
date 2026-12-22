@@ -66,7 +66,7 @@ pub struct QuestionCheckpointV1 {
 fn validate_binding(binding: &DurableInteractionBinding) -> Result<(), ()> {
     binding.validate().map_err(|_| ())?;
     if binding.capability != durable_capability()
-        || binding.tool_name != "question"
+        || !matches!(binding.tool_name.as_str(), "question" | "ask")
         || binding.exchange_schema_version != 1
     {
         return Err(());

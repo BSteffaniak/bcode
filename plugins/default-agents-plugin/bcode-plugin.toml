@@ -57,6 +57,7 @@ build_tools = [
     "ocr.extract",
     "ocr.status",
     "question",
+    "question.manage",
     "ask",
     # Offered by the harness plugin when Bcode child delegation is enabled (the default) or an
     # external agent instance is configured.

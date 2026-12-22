@@ -123,11 +123,48 @@ lifecycle.
   a `Cancelled` resolution and the result the invocation reports for a cancelled exchange. It is
   distinct from a person's dismissal, which is an answer. A cancelled owning turn may still
   record this cancellation; an answer never commits after cancellation.
-* The session view ends an exchange that is still unresolved when its own invocation ends
+* Unless the session owns it (see [Background interactions](#background-interactions)), the
+  session view ends an exchange that is still unresolved when its own invocation ends
   (completed, failed or cancelled), since nothing can answer it any more. It shows a derived
   `invocation_ended` failure, or cancellation; a resolution recorded earlier always stays.
 * Unknown adapters remain generic, bounded transcript items rather than being guessed as a known
   interaction type.
+
+## Background interactions
+
+A tool that can go on without an answer leaves its request open instead of blocking its call. It
+opens one through the nested host service `background-interaction-host/v1`, declared in
+`packages/plugin-sdk/bpdl/background-interaction.bpdl`
+(`bcode_plugin_sdk::background_interaction`), and returns at once with the request's identity.
+The `question` tool asks this way unless it is called with `wait: true`.
+
+* **Ownership.** The session owns the request from the moment it is recorded. Its record is a
+  durable interaction created with a `Background` transition while the asking call still runs,
+  and ended by a `Settle` transition that records the outcome and resolves the exchange. It never
+  completes the asking call, whose result ("open, pending, id") was recorded when it returned.
+  Blocking waits keep their own transitions and rules.
+* **Answering.** Clients list, open and answer it like any pending exchange;
+  `PendingToolExchangeSummary::background` tells it apart. The end of its call or turn, a
+  cancelled turn and a disconnected client leave it open. A daemon restart restores it from its
+  record when the session is first recovered. When no connected client can answer at the time of
+  asking, `open` is refused with `no_compatible_consumer` and nothing is asked.
+* **Outcome.** The producer's durable controller words the outcome. The host delivers it to the
+  session once, as a session notification keyed by the interaction: steering for a live turn, a
+  follow-up turn otherwise. An outcome the session already read, and its own withdrawal, are not
+  reported again.
+* **Managing.** The same service lists, reads and withdraws the plugin's own interactions in the
+  calling session (`question.manage` for questions). Withdrawing closes the form everywhere; if
+  an outcome came first, it stands and is returned.
+* **Turn scheduling.** `background_interactions::open_background_interactions` returns the
+  interactions whose outcome a session has not been given yet. It reads daemon memory only and
+  knows no producer.
+* **Fallback.** `open` fails with `unsupported` when the invocation cannot leave a request behind
+  (no turn that could be told of the outcome, no durable storage or no durable controller).
+  Nothing was asked, so the plugin can use a blocking exchange.
+
+An exchange payload object may carry a top-level string `title`: what the request is called where
+its own renderer is not shown, such as the transcript card. Without one, clients name it after its
+producer.
 
 ## Session-owned durable interaction recovery
 

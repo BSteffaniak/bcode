@@ -223,6 +223,28 @@ pub fn parse_question_request(value: Value) -> Result<NormalizedQuestionRequest,
     })
 }
 
+/// Whether the arguments of a question call ask to wait for the answer (`wait`, false when
+/// absent).
+///
+/// # Errors
+/// Returns a diagnostic when `wait` is not a boolean.
+pub fn wait_requested(arguments: &Value) -> Result<bool, String> {
+    let wait = arguments.as_object().and_then(|object| {
+        object
+            .iter()
+            .find(|(key, _)| canonical_key(key) == "wait")
+            .map(|(_, value)| value)
+    });
+    match wait {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(wait)) => Ok(*wait),
+        Some(other) => Err(format!(
+            "Invalid question tool input: `wait` must be a boolean, got {}.",
+            type_name(other)
+        )),
+    }
+}
+
 fn parse_question(index: usize, value: Value) -> Result<Question, String> {
     let object = match value {
         Value::Object(object) => object,

@@ -277,7 +277,7 @@ async fn independent_session_path(
         initial.event,
         SessionObservationEvent::Snapshot { initial: true, .. }
     ));
-    let prompt = r#"tool-call question {"questions":[{"header":"Pick","question":"Pick one","required":true,"custom":false,"control":"radio","selection_mode":"single","options":[{"label":"One","value":"one","description":"First"},{"label":"Two","value":"two","description":"Second"}]}]}"#;
+    let prompt = r#"tool-call question {"wait":true,"questions":[{"header":"Pick","question":"Pick one","required":true,"custom":false,"control":"radio","selection_mode":"single","options":[{"label":"One","value":"one","description":"First"},{"label":"Two","value":"two","description":"Second"}]}]}"#;
     let admission = SessionApplication::submit_turn(
         client,
         session.id,
@@ -921,7 +921,7 @@ async fn consumer(client: bcode_client::BcodeClient, effective_config: String) {
 
     // Hold one authenticated controller socket for the entire live question.
     let controller = client.interaction_controller_consumer().await.unwrap();
-    let prompt = r#"tool-call question {"questions":[{"header":"Pick","question":"Pick one","required":true,"custom":false,"control":"radio","selection_mode":"single","options":[{"label":"One","value":"one","description":"First"},{"label":"Two","value":"two","description":"Second"}]}]}"#;
+    let prompt = r#"tool-call question {"wait":true,"questions":[{"header":"Pick","question":"Pick one","required":true,"custom":false,"control":"radio","selection_mode":"single","options":[{"label":"One","value":"one","description":"First"},{"label":"Two","value":"two","description":"Second"}]}]}"#;
     let admission = SessionApplication::submit_turn(
         &client,
         id,
@@ -1359,7 +1359,7 @@ async fn restricted_controller_consumer(
     }
     let controller = client.interaction_controller_consumer().await.unwrap();
     let admission = SessionApplication::submit_turn(&client, session.id,
-        r#"tool-call question {"questions":[{"header":"Pick","question":"Pick one","required":true,"custom":false,"control":"radio","selection_mode":"single","options":[{"label":"One","value":"one","description":"First"}]}]}"#.into(),
+        r#"tool-call question {"wait":true,"questions":[{"header":"Pick","question":"Pick one","required":true,"custom":false,"control":"radio","selection_mode":"single","options":[{"label":"One","value":"one","description":"First"}]}]}"#.into(),
         TurnAdmissionMetadata::default()).await.unwrap();
     let TurnAdmission::Accepted(receipt) = admission else {
         panic!("restricted admission failed: {admission:?}");
@@ -1842,7 +1842,7 @@ async fn independent_cancel_and_spawn(
     let admission = SessionApplication::submit_turn(
         client,
         session_id,
-        r#"tool-call question {"questions":[{"header":"Cancel","question":"Wait for cancellation","required":true,"custom":false,"control":"radio","selection_mode":"single","options":[{"label":"Wait","value":"wait","description":"Leave unanswered"}]}]}"#.into(),
+        r#"tool-call question {"wait":true,"questions":[{"header":"Cancel","question":"Wait for cancellation","required":true,"custom":false,"control":"radio","selection_mode":"single","options":[{"label":"Wait","value":"wait","description":"Leave unanswered"}]}]}"#.into(),
         TurnAdmissionMetadata::default(),
     )
     .await

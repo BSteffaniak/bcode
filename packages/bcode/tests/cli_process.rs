@@ -2654,7 +2654,7 @@ fn controller_drive_live_question_consumes_canonical_answer() {
     };
     let first: serde_json::Value = serde_json::from_str(&first).unwrap();
     assert_eq!(first["type"], "snapshot");
-    let prompt = r#"tool-call question {"questions":[{"header":"Pick","question":"Pick one","required":true,"custom":false,"control":"radio","selection_mode":"single","options":[{"label":"One","value":"one","description":"First"},{"label":"Two","value":"two","description":"Second"}]}]}"#;
+    let prompt = r#"tool-call question {"wait":true,"questions":[{"header":"Pick","question":"Pick one","required":true,"custom":false,"control":"radio","selection_mode":"single","options":[{"label":"One","value":"one","description":"First"},{"label":"Two","value":"two","description":"Second"}]}]}"#;
     graph_cli_json(
         root.path(),
         &[

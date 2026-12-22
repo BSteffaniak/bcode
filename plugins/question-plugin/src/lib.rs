@@ -4,6 +4,8 @@
 
 //! Interactive question tool plugin for Bcode.
 
+#[cfg(feature = "native")]
+mod question_background;
 #[cfg(any(feature = "native", feature = "presentation"))]
 pub mod question_controller;
 mod question_domain;
@@ -21,7 +23,7 @@ mod question_tui;
 mod question_types;
 pub use question_domain::{
     answered_outcome, dismissed_outcome, format_question_outcome_output, parse_question_request,
-    unanswered_outcome,
+    unanswered_outcome, wait_requested,
 };
 // Portable interaction controllers do not require terminal packaging; only the
 // native TUI registry is frontend-capability gated.

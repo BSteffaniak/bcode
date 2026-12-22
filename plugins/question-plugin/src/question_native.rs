@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 #[derive(Debug, Default)]
 pub struct QuestionPlugin;
 
+use super::question_background::{self, Opened};
 use super::question_controller;
 use super::question_interaction;
 use super::{
@@ -47,8 +48,19 @@ impl bcode_tool::contract::v2::Tool for QuestionPlugin {
         std::future::ready(
             prepare_tool(
                 &request,
-                [question_tool_definition()],
-                |_request, _definition| Ok(question_policy_preparation()),
+                [
+                    question_tool_definition(),
+                    question_background::manage_definition(),
+                ],
+                |_request, definition| {
+                    Ok(
+                        if definition.name == question_background::MANAGE_TOOL_NAME {
+                            manage_policy_preparation()
+                        } else {
+                            question_policy_preparation()
+                        },
+                    )
+                },
             )
             .map_err(author::Error::from),
         )
@@ -83,22 +95,53 @@ fn question_policy_preparation() -> bcode_plugin_sdk::ToolPolicyPreparation {
     )
 }
 
+/// `question.manage` reaches only the questions the session itself asked.
+fn manage_policy_preparation() -> bcode_plugin_sdk::ToolPolicyPreparation {
+    bcode_plugin_sdk::ToolPolicyPreparation::read_only().with_identity(
+        bcode_plugin_sdk::ToolPolicyIdentity {
+            aliases: Vec::new(),
+            compatibility_aliases: Vec::new(),
+            // A turn that may not ask the user has no questions to manage either.
+            capabilities: vec!["ask_user".to_string(), "interactive_question".to_string()],
+            permission_category: Some("read".to_string()),
+        },
+    )
+}
+
 fn list_tools() -> ToolList {
-    ToolList::with_runtime_stable_discovery(vec![question_tool_definition()], |_| {
-        bcode_tool::ToolDiscoveryPolicy {
-            capabilities: question_policy_preparation().identity.capabilities,
-            ..bcode_tool::ToolDiscoveryPolicy::new(true)
-        }
-    })
+    ToolList::with_runtime_stable_discovery(
+        vec![
+            question_tool_definition(),
+            question_background::manage_definition(),
+        ],
+        |tool| {
+            let policy = if tool.name == question_background::MANAGE_TOOL_NAME {
+                manage_policy_preparation()
+            } else {
+                question_policy_preparation()
+            };
+            bcode_tool::ToolDiscoveryPolicy {
+                capabilities: policy.identity.capabilities,
+                ..bcode_tool::ToolDiscoveryPolicy::new(true)
+            }
+        },
+    )
 }
 
 fn question_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: TOOL_NAME.to_string(),
         description: concat!(
-            "Ask the user one or more concise questions during execution. ",
+            "Ask the user one or more concise questions during execution. The call returns at once ",
+            "with a question id while the form stays open, and the answer arrives later as a message. ",
+            "Ask as soon as you know you need an answer, before the work that depends on it; in the ",
+            "same reply say what depends on the answer, then keep working on everything that does ",
+            "not, without guessing it. When nothing else is left, just end your reply: the answer ",
+            "still reaches you. Set wait=true only when nothing at all can proceed without it; the ",
+            "call then returns the answer itself. Use question.manage to list, read or withdraw ",
+            "open questions. ",
             "Use questions: [...] with canonical field names only. ",
-            "Prefer optional questions; set required=true only when genuinely blocked. ",
+            "Prefer optional questions; set required=true only when an empty answer is useless. ",
             "Use control=radio and selection_mode=single for exclusive choices, or ",
             "control=checkbox and selection_mode=multiple for checkboxes. ",
             "Use custom=false only when the answer must be one of the listed options. ",
@@ -115,6 +158,11 @@ fn canonical_input_schema() -> Value {
         "type": "object",
         "required": ["questions"],
         "properties": {
+            "wait": {
+                "type": "boolean",
+                "default": false,
+                "description": "Block until the user answers. Only when nothing else can proceed."
+            },
             "questions": {
                 "type": "array",
                 "minItems": 1,
@@ -153,20 +201,56 @@ fn invoke_tool(
     context: &NativeServiceContext,
     invocation: ToolInvocationRequest,
 ) -> ToolInvocationResponse {
+    if invocation.name == question_background::MANAGE_TOOL_NAME {
+        return question_background::manage(
+            &context.bridge,
+            &invocation.tool_call_id,
+            invocation.arguments,
+        )
+        .map_or_else(tool_error, tool_text);
+    }
     if invocation.name != TOOL_NAME && invocation.name != "ask" {
         return tool_error(format!("unsupported question tool: {}", invocation.name));
     }
+    let wait = match super::wait_requested(&invocation.arguments) {
+        Ok(wait) => wait,
+        Err(error) => return tool_error(error),
+    };
     let request = match parse_question_request(invocation.arguments) {
         Ok(request) => request,
         Err(error) => return tool_error(error),
     };
+    let exchange_id = format!("{}-question", invocation.tool_call_id);
+    if !wait {
+        match question_background::open(
+            &context.bridge,
+            &invocation.tool_call_id,
+            &exchange_id,
+            &request,
+        ) {
+            Ok(Opened::Pending(interaction)) => {
+                return tool_text(question_background::pending_result(&interaction));
+            }
+            Ok(Opened::NoConsumer) => {
+                return question_outcome_from_exchange(
+                    &request,
+                    ToolExchangeResolution::NoCompatibleConsumer,
+                )
+                .map_or_else(tool_error, |outcome| {
+                    question_response(&invocation.tool_call_id, &outcome)
+                });
+            }
+            Ok(Opened::Unsupported) => {}
+            Err(error) => return tool_error(error),
+        }
+    }
     let exchange = ServiceBridgeRequest::Exchange(ToolExchangeRequest {
         invocation_id: invocation.tool_call_id.clone(),
-        exchange_id: format!("{}-question", invocation.tool_call_id),
+        exchange_id,
         producer_id: "bcode.question".to_string(),
         schema: QUESTION_EXCHANGE_SCHEMA.to_string(),
         schema_version: 1,
-        payload: serde_json::to_value(&request).unwrap_or(Value::Null),
+        payload: question_background::payload(&request),
         response_policy: if request.questions.iter().any(|question| question.required) {
             ToolExchangeResponsePolicy::Required
         } else {
@@ -232,6 +316,16 @@ fn question_response(
 ) -> ToolInvocationResponse {
     question_controller::durable_question_response(interaction_id, outcome)
         .unwrap_or_else(|()| tool_error("question outcome could not be encoded".into()))
+}
+
+const fn tool_text(output: String) -> ToolInvocationResponse {
+    ToolInvocationResponse {
+        output,
+        is_error: false,
+        content: Vec::new(),
+        full_output: None,
+        result: None,
+    }
 }
 
 const fn tool_error(output: String) -> ToolInvocationResponse {
@@ -655,6 +749,17 @@ mod tests {
             QuestionSelectionMode::Multiple
         );
         assert_eq!(request.questions[0].control, QuestionControl::Checkbox);
+    }
+
+    #[test]
+    fn waiting_is_opt_in_and_checked() {
+        assert_eq!(crate::wait_requested(&json!({"question": "Q?"})), Ok(false));
+        assert_eq!(
+            crate::wait_requested(&json!([{"question": "Q?"}])),
+            Ok(false)
+        );
+        assert_eq!(crate::wait_requested(&json!({"Wait": true})), Ok(true));
+        assert!(crate::wait_requested(&json!({"wait": "yes"})).is_err());
     }
 
     #[test]
