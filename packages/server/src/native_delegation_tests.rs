@@ -1189,6 +1189,74 @@ async fn children_can_work_in_another_local_repository() {
     drop(fixture);
 }
 
+#[tokio::test]
+async fn contexts_page_through_every_child_and_can_leave_results_out() {
+    let fixture = Fixture::new().await;
+    let mut expected = BTreeSet::new();
+    for _ in 0..5 {
+        let child = SessionId::new();
+        let _: NativeAdmissionResponse = fixture
+            .ok(
+                fixture.parent.id,
+                native_delegation_contract::OP_DELEGATE.as_str(),
+                serde_json::to_value(delegate_request(child)).unwrap(),
+            )
+            .await;
+        expected.insert(child);
+    }
+    let _: NativeSummariesResponse = fixture
+        .ok(
+            fixture.parent.id,
+            native_delegation_contract::OP_WAIT.as_str(),
+            serde_json::json!({
+                "session_ids": expected,
+                "until": NativeWaitUntil::All,
+                "timeout_ms": 30_000,
+            }),
+        )
+        .await;
+    let mut seen = BTreeSet::new();
+    let mut after: Option<SessionId> = None;
+    for _ in 0..10 {
+        let page: NativeContextResponse = fixture
+            .ok(
+                fixture.parent.id,
+                native_delegation_contract::OP_CONTEXT.as_str(),
+                serde_json::json!({
+                    "children_after": after,
+                    "children_limit": 2,
+                    "compact": true,
+                }),
+            )
+            .await;
+        assert!(page.children.len() <= 2);
+        for child in &page.children {
+            assert!(seen.insert(child.session_id), "listed once");
+            assert_eq!(child.latest_result, None);
+            assert!(child.latest_result_truncated, "harness.result has the text");
+            assert_eq!(child.status, NativeChildStatus::Settled);
+            assert!(child.working_directory.is_some());
+        }
+        assert_eq!(page.children_truncated, page.children_after.is_some());
+        after = page.children_after;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, expected);
+    assert_eq!(
+        fixture
+            .failure_code(
+                fixture.parent.id,
+                native_delegation_contract::OP_CONTEXT.as_str(),
+                serde_json::json!({"children_limit": 0}),
+            )
+            .await,
+        "native_delegation_invalid_request"
+    );
+    drop(fixture);
+}
+
 const GIB: u64 = 1024 * 1024 * 1024;
 
 #[tokio::test]

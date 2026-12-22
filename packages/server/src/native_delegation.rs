@@ -57,7 +57,6 @@ const MAX_HISTORY_PAGES: usize = 4;
 const CHILD_PAGE: usize = 128;
 const MAX_CHILD_PAGES: usize = 16;
 const MAX_CANCEL_SCAN_PAGES: usize = 2;
-const MAX_CONTEXT_CHILDREN: usize = 16;
 const MAX_CONTEXT_DEPTH_WALK: u32 = 256;
 const WAIT_POLL: Duration = Duration::from_secs(2);
 /// Poll interval while a wait follows a queued task, whose queue changes publish no activity.
@@ -1604,6 +1603,7 @@ fn task_summary(task: &DelegationQueueTask) -> NativeChildSummary {
             .flatten(),
         pending: Vec::new(),
         issue: None,
+        working_directory: None,
     }
 }
 
@@ -1618,6 +1618,7 @@ fn unknown_summary(session_id: SessionId, issue: &str) -> NativeChildSummary {
         failure: None,
         pending: Vec::new(),
         issue: Some(issue.to_owned()),
+        working_directory: None,
     }
 }
 
@@ -1784,6 +1785,9 @@ async fn context(
     caller: Caller<'_>,
     input: NativeContextRequest,
 ) -> Result<NativeContextResponse, Failure> {
+    input
+        .validate()
+        .map_err(|message| Failure::new("native_delegation_invalid_request", message))?;
     let summary = state
         .sessions
         .session_summary(caller.session_id)
@@ -1802,18 +1806,26 @@ async fn context(
             id: agent.id,
         })
         .collect();
+    let limit = input
+        .children_limit
+        .unwrap_or(bcode_session_models::delegation::DEFAULT_CONTEXT_CHILDREN);
     let page = state
         .sessions
         .query_child_sessions(bcode_session_models::SessionChildQuery {
             parent_id: caller.session_id,
-            after: None,
-            limit: MAX_CONTEXT_CHILDREN,
+            after: input.children_after,
+            limit: usize::try_from(limit).unwrap_or(usize::MAX),
         })
         .await
         .map_err(|error| session_failure(&error))?;
     let mut children = Vec::with_capacity(page.children.len());
     for child in &page.children {
-        children.push(summarize(state, child).await);
+        let mut summary = summarize(state, child).await;
+        summary.working_directory = Some(child.working_directory.clone());
+        if input.compact {
+            summary.latest_result_truncated |= summary.latest_result.take().is_some();
+        }
+        children.push(summary);
     }
     let remaining_depth = input
         .limits
@@ -1844,6 +1856,7 @@ async fn context(
         agents,
         children,
         children_truncated: page.next_after.is_some(),
+        children_after: page.next_after,
         limits: input.limits,
         can_delegate,
         remaining_depth,
@@ -2359,6 +2372,7 @@ async fn summarize_with_outcome(
         failure,
         pending,
         issue,
+        working_directory: None,
     };
     (summary, outcome)
 }
@@ -2556,6 +2570,7 @@ mod tests {
             failure: None,
             pending: Vec::new(),
             issue: None,
+            working_directory: None,
         }
     }
 

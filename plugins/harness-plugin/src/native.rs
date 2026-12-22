@@ -235,7 +235,49 @@ impl WaitInput {
 /// `harness.context` input.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ContextInput {}
+pub struct ContextInput {
+    /// Cursor of a previous answer: list the children after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_after: Option<String>,
+    /// Most children to examine in this page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_limit: Option<u32>,
+    /// Leave out the children's latest result text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
+}
+
+impl ContextInput {
+    /// Validate the input.
+    ///
+    /// # Errors
+    ///
+    /// * A cursor that is not a session identity, or a page size out of bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        self.request(NativeSettings::default()).map(drop)
+    }
+
+    fn request(&self, settings: NativeSettings) -> Result<NativeContextRequest, String> {
+        let request = NativeContextRequest {
+            limits: settings.limits,
+            delegate_tool: Some(crate::delegation::DELEGATE_TOOL.to_owned()),
+            children_after: self
+                .children_after
+                .as_deref()
+                .map(|cursor| {
+                    cursor.parse::<SessionId>().map_err(|_| {
+                        "children_after must be the children_after of a previous harness.context answer"
+                            .to_owned()
+                    })
+                })
+                .transpose()?,
+            children_limit: self.children_limit,
+            compact: self.compact,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
 
 /// Host failure codes are fixed strings and the reason; a host-authored detail, already bounded
 /// to one line, says why. Child or external-agent text is never presented as a reason.
@@ -547,11 +589,7 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
             if let Some(pipeline) = pipeline {
                 output["pipeline"] = Value::String(pipeline);
             }
-            let fixed = output.to_string().len();
-            output["children"] = Value::Array(fit_children(
-                response.children,
-                WAIT_OUTPUT_BUDGET_BYTES.saturating_sub(fixed),
-            ));
+            insert_children(&mut output, response.children);
             Outcome::ok(output)
         }
         // An external agent's child is not a Bcode child; say how to follow it instead.
@@ -684,43 +722,122 @@ fn compact_pending(mut pending: NativePendingInteraction, cap: usize) -> NativeP
     pending
 }
 
-/// Present every child within `budget` serialized bytes.
-///
-/// Identity, title, status, failure and pending prompts always survive (compacted when several
-/// children share the output); latest results share what remains, shorter results first, and
-/// a shortened result sets `latest_result_truncated`.
-fn fit_children(children: Vec<NativeChildSummary>, budget: usize) -> Vec<Value> {
-    let several = children.len() > 1;
-    // Compaction caps shrink with the number of children so their fixed fields fit together.
-    let allowance = budget / children.len().max(1);
+/// Where a child's full result is, said once for all listed children.
+const RESULT_POINTER: &str = "latest_result_truncated marks a child whose result is shortened or left out here; harness.result with its session_id returns the longer text.";
+
+/// Add `children` to `output`, keeping the whole answer within [`WAIT_OUTPUT_BUDGET_BYTES`].
+fn insert_children(output: &mut Value, children: Vec<NativeChildSummary>) {
+    output["full_results"] = Value::String(RESULT_POINTER.to_owned());
+    let fixed = output.to_string().len() + r#","children":[]"#.len();
+    let entries = fit_children(children, WAIT_OUTPUT_BUDGET_BYTES.saturating_sub(fixed));
+    let shortened = entries
+        .iter()
+        .any(|entry| entry["latest_result_truncated"] == true);
+    if !shortened && let Some(object) = output.as_object_mut() {
+        object.remove("full_results");
+    }
+    output["children"] = Value::Array(entries);
+}
+
+/// How much of the fields around a child's result a listing keeps, from most to least.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Detail {
+    /// Everything; previews only shortened to their share.
+    Shared,
+    /// One pending prompt, saying what is asked and why, without its resources.
+    Brief,
+    /// Status, short title, and the failure or what the first pending prompt asks.
+    Minimal,
+    /// Identity, status and the number of pending prompts.
+    Status,
+}
+
+/// One child's entry without its result.
+fn child_entry(child: &NativeChildSummary, allowance: usize, detail: Detail) -> Value {
+    let mut child = child.clone();
     let title_cap = WAIT_TITLE_BYTES.min(allowance / 6).max(24);
     let failure_cap = WAIT_FAILURE_BYTES.min(allowance / 3).max(48);
     let pending_cap = WAIT_PENDING_PREVIEW_BYTES.min(allowance / 8).max(32);
-    let mut results = Vec::with_capacity(children.len());
-    let mut entries = children
+    let fit = |text: Option<String>, cap| text.map(|text| shorten(&text, cap));
+    let pending = child.pending.len();
+    child.title = fit(child.title, title_cap);
+    child.failure = fit(child.failure, failure_cap);
+    child.issue = fit(child.issue, failure_cap);
+    child.pending = std::mem::take(&mut child.pending)
         .into_iter()
-        .map(|mut child| {
-            results.push(child.latest_result.take());
-            if several {
-                child.title = child.title.map(|title| shorten(&title, title_cap));
-                child.failure = child.failure.map(|failure| shorten(&failure, failure_cap));
-                let pending = child.pending.len();
-                child.pending = child
-                    .pending
-                    .into_iter()
-                    .take(WAIT_PENDING)
-                    .map(|pending| compact_pending(pending, pending_cap))
-                    .collect();
-                let mut entry = serde_json::to_value(&child).unwrap_or(Value::Null);
-                if pending > WAIT_PENDING {
-                    entry["pending_omitted"] = json!(pending - WAIT_PENDING);
-                }
-                entry
-            } else {
-                serde_json::to_value(&child).unwrap_or(Value::Null)
-            }
+        .take(match detail {
+            Detail::Shared => WAIT_PENDING,
+            Detail::Brief | Detail::Minimal => 1,
+            Detail::Status => 0,
         })
+        .map(|pending| compact_pending(pending, pending_cap))
+        .collect();
+    if detail >= Detail::Brief {
+        child.working_directory = None;
+        for pending in &mut child.pending {
+            pending.resources.clear();
+            pending.tool_name = fit(pending.tool_name.take(), pending_cap);
+        }
+    }
+    if detail >= Detail::Minimal {
+        child.title = fit(child.title, 24);
+        child.failure = fit(child.failure, 32).filter(|_| child.pending.is_empty());
+        child.issue = None;
+        for pending in &mut child.pending {
+            pending.policy_reason = None;
+        }
+    }
+    if detail == Detail::Status {
+        child.title = None;
+        child.failure = None;
+    }
+    let shown = child.pending.len();
+    let mut entry = serde_json::to_value(&child).unwrap_or(Value::Null);
+    if detail >= Detail::Minimal
+        && let Some(pending) = entry.get_mut("pending").and_then(Value::as_array_mut)
+    {
+        // The parent cannot answer the prompt, so what is asked matters more than its identity.
+        for pending in pending.iter_mut().filter_map(Value::as_object_mut) {
+            pending.remove("request_id");
+        }
+    }
+    if pending > shown {
+        entry["pending_omitted"] = json!(pending - shown);
+    }
+    entry
+}
+
+/// Present every child within `budget` serialized bytes.
+///
+/// Every child keeps its identity and status. Title, failure and pending prompts are compacted
+/// when several children share the output, and further only when they would not fit otherwise;
+/// latest results share what remains, shorter results first, and a shortened result sets
+/// `latest_result_truncated`.
+fn fit_children(mut children: Vec<NativeChildSummary>, budget: usize) -> Vec<Value> {
+    let allowance = budget / children.len().max(1);
+    let mut results = children
+        .iter_mut()
+        .map(|child| child.latest_result.take())
         .collect::<Vec<_>>();
+    let mut entries = Vec::new();
+    if let [child] = children.as_slice() {
+        entries.push(serde_json::to_value(child).unwrap_or(Value::Null));
+    } else {
+        for detail in [
+            Detail::Shared,
+            Detail::Brief,
+            Detail::Minimal,
+            Detail::Status,
+        ] {
+            entries = children
+                .iter()
+                .map(|child| child_entry(child, allowance, detail))
+                .collect::<Vec<_>>();
+            if Value::Array(entries.clone()).to_string().len() <= budget {
+                break;
+            }
+        }
+    }
     // Each result costs its JSON-escaped text plus its field; escaping can only grow text.
     let fixed = Value::Array(entries.clone()).to_string().len();
     let field = r#","latest_result":"""#.len();
@@ -758,13 +875,23 @@ fn fit_children(children: Vec<NativeChildSummary>, budget: usize) -> Vec<Value> 
 
 /// Describe the calling session's delegation context.
 #[must_use]
-pub fn context(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcome {
-    let request = NativeContextRequest {
-        limits: settings.limits,
-        delegate_tool: Some(crate::delegation::DELEGATE_TOOL.to_owned()),
+pub fn context(
+    app: &dyn ManagedApplication,
+    input: &ContextInput,
+    settings: NativeSettings,
+) -> Outcome {
+    let request = match input.request(settings) {
+        Ok(request) => request,
+        Err(message) => {
+            return Outcome::error(
+                json!({"status":"failed","reason":"invalid_request","hint":message}),
+            );
+        }
     };
     match call::<client::ContextEndpoint>(app, &request) {
-        Ok(response) => {
+        Ok(mut response) => {
+            let children = std::mem::take(&mut response.children);
+            let more = response.children_after.is_some();
             let disk_note = response.disk.as_ref().map(disk_note);
             let mut output =
                 serde_json::to_value(response).unwrap_or_else(|_| json!({"status":"unavailable"}));
@@ -779,6 +906,12 @@ pub fn context(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcom
             {
                 object.insert("ledger".into(), ledger);
             }
+            if more {
+                output["children_next"] = json!(
+                    "More children exist: call harness.context again with children_after set to this answer's children_after. compact true lists them without result text."
+                );
+            }
+            insert_children(&mut output, children);
             Outcome::ok(output)
         }
         Err(failure) => native_failure(None, "context", &failure),
@@ -934,7 +1067,11 @@ mod tests {
             calls: RefCell::default(),
             reply: Box::new(reply),
         };
-        let outcome = context(&recorder, NativeSettings::default());
+        let outcome = context(
+            &recorder,
+            &ContextInput::default(),
+            NativeSettings::default(),
+        );
         let note = outcome.output["disk"]["note"].as_str().unwrap();
         assert!(note.contains("10.0 GiB free"), "{note}");
         assert!(note.contains("refused below 4.0 GiB"), "{note}");
@@ -1049,6 +1186,7 @@ mod tests {
             failure: Some("f".repeat(1024)),
             pending: Vec::new(),
             issue: None,
+            working_directory: None,
         }
     }
 
@@ -1089,6 +1227,125 @@ mod tests {
             assert!(child["title"].as_str().unwrap().starts_with("lane "));
             assert!(child["failure"].as_str().is_some());
             assert_eq!(child["latest_result_truncated"], true);
+        }
+    }
+
+    #[test]
+    fn crowded_waits_keep_every_child_and_what_blocks_it() {
+        let children = (0..bcode_session_models::delegation::MAX_DELEGATION_BATCH)
+            .map(|index| {
+                let mut child = long_summary(index);
+                child.status = NativeChildStatus::NeedsAttention;
+                child.pending = (0..4)
+                    .map(|request| NativePendingInteraction {
+                        request_id: format!("request-{index}-{request}"),
+                        kind: bcode_session_models::delegation::NativePendingKind::Permission,
+                        tool_name: Some("shell.run".into()),
+                        prompt: None,
+                        arguments_preview: Some(format!("command: {}", "make ".repeat(100))),
+                        policy_reason: Some("shell commands ask ".repeat(20)),
+                        resources: vec!["https://example.com/".repeat(20); 4],
+                    })
+                    .collect();
+                child
+            })
+            .collect::<Vec<_>>();
+        let response = json!({"children": children, "timed_out": false});
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(move |_| Ok(response.clone())),
+        };
+        let outcome = wait(
+            &recorder,
+            &WaitInput {
+                session_ids: children
+                    .iter()
+                    .map(|child| child.session_id.to_string())
+                    .collect(),
+                until: NativeWaitUntil::Any,
+                timeout_seconds: Some(1),
+            },
+        );
+        let rendered = outcome.output.to_string();
+        assert!(
+            rendered.len() <= WAIT_OUTPUT_BUDGET_BYTES,
+            "{} bytes",
+            rendered.len()
+        );
+        assert!(
+            outcome.output["full_results"]
+                .as_str()
+                .unwrap()
+                .contains("harness.result")
+        );
+        let listed = outcome.output["children"].as_array().unwrap();
+        assert_eq!(listed.len(), children.len());
+        for (entry, child) in listed.iter().zip(&children) {
+            assert_eq!(entry["session_id"], child.session_id.to_string());
+            assert_eq!(entry["status"], "needs_attention");
+            assert_eq!(entry["latest_result_truncated"], true);
+            assert_eq!(entry["pending_omitted"], 3);
+            assert!(
+                entry["pending"][0]["arguments_preview"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("command:")
+            );
+        }
+    }
+
+    #[test]
+    fn context_pages_children_and_points_at_the_next_page() {
+        let cursor = SessionId::new();
+        let child = long_summary(0);
+        let response = json!({
+            "session_id": SessionId::new(),
+            "depth": 0,
+            "working_directory": "/work",
+            "agents": [],
+            "children": [child],
+            "children_truncated": true,
+            "children_after": cursor,
+            "limits": NativeSettings::default().limits,
+        });
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(move |operation| {
+                if operation
+                    == bcode_session_models::native_delegation_bpdl::native_delegation::OP_CONTEXT
+                        .as_str()
+                {
+                    Ok(response.clone())
+                } else {
+                    Err(CallFailure::Unknown)
+                }
+            }),
+        };
+        let input: ContextInput = serde_json::from_value(
+            json!({"children_after": cursor, "children_limit": 5, "compact": true}),
+        )
+        .unwrap();
+        input.validate().unwrap();
+        let outcome = context(&recorder, &input, NativeSettings::default());
+        let request = recorder.calls.borrow()[0].1["request"].clone();
+        assert_eq!(request["children_after"], cursor.to_string());
+        assert_eq!(request["children_limit"], 5);
+        assert_eq!(request["compact"], true);
+        assert_eq!(outcome.output["children_after"], cursor.to_string());
+        assert!(
+            outcome.output["children_next"]
+                .as_str()
+                .unwrap()
+                .contains("children_after")
+        );
+        assert_eq!(outcome.output["children"].as_array().unwrap().len(), 1);
+        for invalid in [
+            json!({"children_after": "not-a-session"}),
+            json!({"children_limit": 0}),
+            json!({"children_limit": 1000}),
+        ] {
+            let input: ContextInput = serde_json::from_value(invalid).unwrap();
+            assert!(input.validate().is_err());
         }
     }
 
@@ -1385,7 +1642,11 @@ mod tests {
             calls: RefCell::default(),
             reply: Box::new(|_| Err(CallFailure::Unknown)),
         };
-        let _ = context(&recorder, NativeSettings::default());
+        let _ = context(
+            &recorder,
+            &ContextInput::default(),
+            NativeSettings::default(),
+        );
         assert_eq!(
             recorder.calls.borrow()[0].1["request"]["delegate_tool"],
             crate::delegation::DELEGATE_TOOL

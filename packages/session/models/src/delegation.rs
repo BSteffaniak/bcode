@@ -430,6 +430,40 @@ pub struct NativeContextRequest {
     /// Tool whose availability to the calling agent decides whether it can delegate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegate_tool: Option<String>,
+    /// List children after this one: a previous response's `children_after`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_after: Option<SessionId>,
+    /// Most children to examine, at most [`MAX_CONTEXT_CHILDREN`]
+    /// ([`DEFAULT_CONTEXT_CHILDREN`] when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_limit: Option<u32>,
+    /// Leave out the children's latest result text.
+    #[serde(default)]
+    pub compact: bool,
+}
+
+/// Children a context lists in one page by default.
+pub const DEFAULT_CONTEXT_CHILDREN: u32 = 16;
+/// Most children one context page examines.
+pub const MAX_CONTEXT_CHILDREN: u32 = 32;
+
+impl NativeContextRequest {
+    /// Validate the page size.
+    ///
+    /// # Errors
+    ///
+    /// * A `children_limit` of zero or beyond [`MAX_CONTEXT_CHILDREN`].
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .children_limit
+            .is_some_and(|limit| limit == 0 || limit > MAX_CONTEXT_CHILDREN)
+        {
+            return Err(format!(
+                "children_limit must be between 1 and {MAX_CONTEXT_CHILDREN}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Normalized delegated-child status, derived from observed activity.
@@ -558,6 +592,9 @@ pub struct NativeChildSummary {
     /// Bounded explanation when the summary is degraded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
+    /// Where the child works; reported in context listings only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<PathBuf>,
 }
 
 /// Outcome of delegate or continue.
@@ -654,6 +691,9 @@ pub struct NativeContextResponse {
     /// Whether more children exist than were listed.
     #[serde(default)]
     pub children_truncated: bool,
+    /// Cursor to the next page of children, present when more exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_after: Option<SessionId>,
     /// Limits the plugin enforces.
     pub limits: NativeDelegationLimits,
     /// Whether this session's agent is offered the delegate tool; unknown when the request

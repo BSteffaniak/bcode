@@ -136,8 +136,12 @@ fn simple_definitions(
         });
         definitions.push(ToolDefinition {
             name: crate::native::CONTEXT_TOOL.into(),
-            description: "Describe this Bcode session for delegation: session_id, parent, nesting depth, workspace, current model, available agent profiles, existing children with their status, the delegation limits, whether this session can delegate (can_delegate), the nesting levels still available (remaining_depth, unlimited when absent) and how many more children may run now (active_children_headroom), free disk space for the workspace and for new worktrees with the floor below which worktree creation is refused (disk); when this session records outcomes with harness.ledger, also the ledger's counts per state and its open items (ledger).".into(),
-            input_schema: json!({"type":"object", "additionalProperties":false, "properties": {}}),
+            description: "Describe this Bcode session for delegation: session_id, parent, nesting depth, workspace, current model, available agent profiles, existing children with their status, the delegation limits, whether this session can delegate (can_delegate), the nesting levels still available (remaining_depth, unlimited when absent) and how many more children may run now (active_children_headroom), children are listed a page at a time: when children_after is present, pass it back to list the next page, and use compact to see status, title and working_directory without result text; free disk space for the workspace and for new worktrees with the floor below which worktree creation is refused (disk); when this session records outcomes with harness.ledger, also the ledger's counts per state and its open items (ledger).".into(),
+            input_schema: json!({"type":"object", "additionalProperties":false, "properties": {
+                "children_after": {"type":"string", "description":"children_after of a previous answer: list the children after it."},
+                "children_limit": {"type":"integer", "minimum":1, "maximum": bcode_session_models::delegation::MAX_CONTEXT_CHILDREN, "description":"Most children to list in one page (default 16)."},
+                "compact": {"type":"boolean", "description":"List children without their latest_result text (default false)."},
+            }}),
         });
         definitions.extend(crate::queue::definitions(queue_settings));
         definitions.push(crate::ledger::definition());
@@ -600,7 +604,7 @@ fn invoke_native(
         S::Respond(input) => crate::native::respond(app, &input.session_id),
         S::Interrupt(input) => crate::native::interrupt(app, &input.session_id),
         S::Wait(input) => Some(crate::native::wait(app, input)),
-        S::Context(_) => Some(crate::native::context(app, settings)),
+        S::Context(input) => Some(crate::native::context(app, input, settings)),
         S::Enqueue(input) => Some(crate::queue::enqueue(
             app,
             scope,

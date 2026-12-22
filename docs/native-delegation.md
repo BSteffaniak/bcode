@@ -140,7 +140,8 @@ bounded, single-line preview of what is asked (512 bytes per field):
 * Questions: `prompt`, the question text found in the exchange payload, or nothing when the
   producer's payload has no recognizable question text.
 
-Previews are untrusted child output, as the user sees it in the parent's view.
+Previews are untrusted child output, as the user sees it in the parent's view. A
+"waiting for the user" notification names what is asked and the policy's reason.
 
 ## Cancellation
 
@@ -401,11 +402,17 @@ task covers (see [orchestration runtime](orchestration-runtime.md#3-work-queue-a
 The harness plugin turns it into a refill cue in `pipeline` when lanes are draining; child-outcome
 and dispatcher notifications receive the same facts and cue.
 
-`harness.wait` renders all requested children within one output budget (12 KiB), well inside the
+`harness.context` lists direct children one page at a time (`children_limit`, 16 by default and 32
+at most). `children_after` in the answer is the cursor of the next page. `compact: true` leaves out
+latest results and keeps status, title, failure, pending prompts and `working_directory`.
+
+`harness.wait` and `harness.context` render all listed children within one output budget (12 KiB), well inside the
 host's projection of a tool result into model context, so no child is cut from the middle. Every
 child keeps its `session_id`, `title`, `status`, `failure` and pending prompts (compacted when
 several children are listed: shorter titles and failures, at most three pending entries with
-shorter previews and a `pending_omitted` count). Latest results share the remaining budget,
+shorter previews and a `pending_omitted` count). When even that would not fit, every child is
+reduced step by step, down to its `session_id`, `status` and number of pending prompts, but none is
+left out. Latest results share the remaining budget,
 shorter ones first; a shortened result keeps its beginning and end and sets
 `latest_result_truncated`, and `harness.result` returns the longer text.
 

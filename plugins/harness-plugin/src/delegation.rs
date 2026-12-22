@@ -322,7 +322,8 @@ impl SimpleInvocation {
             }
             Self::Interrupt(input) => session(&input.session_id),
             Self::Wait(input) => input.validate(),
-            Self::Context(_) | Self::Queue(_) => Ok(()),
+            Self::Context(input) => input.validate(),
+            Self::Queue(_) => Ok(()),
             Self::Enqueue(input) => input.validate(),
             Self::Dequeue(input) => input.validate(),
             Self::Dispatch(input) => input.validate(),

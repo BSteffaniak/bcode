@@ -110,6 +110,12 @@ interface native-delegation {
         @default limits: native-delegation-limits,
         /// The delegation tool name, for wording.
         @default delegate_tool: string?,
+        /// List children after this one: a previous response's `children_after`.
+        @default children_after: uuid?,
+        /// Most children to examine.
+        @default children_limit: u32?,
+        /// Leave out the children's latest result text.
+        @default compact: bool,
     }
 
     /// A child's status.
@@ -153,6 +159,8 @@ interface native-delegation {
         failure: string?,
         @default pending: list<native-pending-interaction>,
         issue: string?,
+        /// Where the child works; context listings only.
+        working_directory: string?,
     }
 
     /// The worktree a delegation used.
@@ -236,6 +244,8 @@ interface native-delegation {
         agents: list<native-delegation-agent>,
         children: list<native-child-summary>,
         @default children_truncated: bool,
+        /// Cursor to the next page of children.
+        children_after: uuid?,
         limits: native-delegation-limits,
         can_delegate: bool?,
         remaining_depth: u32?,

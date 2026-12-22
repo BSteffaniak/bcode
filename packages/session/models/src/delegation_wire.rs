@@ -319,6 +319,9 @@ impl From<crate::delegation::NativeContextRequest> for wire::NativeContextReques
         Self {
             limits: value.limits.into(),
             delegate_tool: value.delegate_tool,
+            children_after: value.children_after.map(Into::into),
+            children_limit: value.children_limit,
+            compact: value.compact,
         }
     }
 }
@@ -328,6 +331,9 @@ impl From<wire::NativeContextRequest> for crate::delegation::NativeContextReques
         Self {
             limits: value.limits.into(),
             delegate_tool: value.delegate_tool,
+            children_after: value.children_after.map(SessionId::from),
+            children_limit: value.children_limit,
+            compact: value.compact,
         }
     }
 }
@@ -371,6 +377,7 @@ impl From<crate::delegation::NativeChildSummary> for wire::NativeChildSummary {
             failure: value.failure,
             pending: into_all(value.pending),
             issue: value.issue,
+            working_directory: value.working_directory.map(path_text),
         }
     }
 }
@@ -386,6 +393,7 @@ impl From<wire::NativeChildSummary> for crate::delegation::NativeChildSummary {
             failure: value.failure,
             pending: into_all(value.pending),
             issue: value.issue,
+            working_directory: value.working_directory.map(PathBuf::from),
         }
     }
 }
@@ -571,6 +579,7 @@ impl From<crate::delegation::NativeContextResponse> for wire::NativeContextRespo
             agents: into_all(value.agents),
             children: into_all(value.children),
             children_truncated: value.children_truncated,
+            children_after: value.children_after.map(Into::into),
             limits: value.limits.into(),
             can_delegate: value.can_delegate,
             remaining_depth: value.remaining_depth,
@@ -592,6 +601,7 @@ impl From<wire::NativeContextResponse> for crate::delegation::NativeContextRespo
             agents: into_all(value.agents),
             children: into_all(value.children),
             children_truncated: value.children_truncated,
+            children_after: value.children_after.map(SessionId::from),
             limits: value.limits.into(),
             can_delegate: value.can_delegate,
             remaining_depth: value.remaining_depth,

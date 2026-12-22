@@ -10,6 +10,7 @@ use bcode_plugin_sdk::child_outcome::{
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_session_models::delegation::{NativePendingKind, bounded_single_line};
+use std::fmt::Write as _;
 
 /// Bytes of the child's latest result quoted in a notification.
 const RESULT_PREVIEW_BYTES: usize = 600;
@@ -27,6 +28,38 @@ pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
         Ok(call) => bcode_plugin_sdk::endpoint_response::<ComposeEndpoint>(&compose(&call.request)),
         Err(refusal) => refusal,
     }
+}
+
+/// One line about something a child waits for the user on.
+fn pending_line(pending: &bcode_session_models::delegation::NativePendingInteraction) -> String {
+    let kind = match pending.kind {
+        NativePendingKind::Permission => "permission",
+        NativePendingKind::Question => "question",
+    };
+    let detail = pending
+        .tool_name
+        .iter()
+        .chain(pending.arguments_preview.iter())
+        .chain(pending.prompt.iter())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut line = if detail.is_empty() {
+        kind.to_owned()
+    } else {
+        format!(
+            "{kind}: {}",
+            bounded_single_line(&detail, PENDING_PREVIEW_BYTES)
+        )
+    };
+    if let Some(reason) = &pending.policy_reason {
+        let _ = write!(
+            line,
+            " (asked because: {})",
+            bounded_single_line(reason, PENDING_PREVIEW_BYTES)
+        );
+    }
+    line
 }
 
 /// Compose the parent's notification for one child outcome.
@@ -57,28 +90,7 @@ pub fn compose(request: &ComposeRequest) -> ComposeResponse {
             .pending
             .iter()
             .take(2)
-            .map(|pending| {
-                let kind = match pending.kind {
-                    NativePendingKind::Permission => "permission",
-                    NativePendingKind::Question => "question",
-                };
-                let detail = pending
-                    .tool_name
-                    .iter()
-                    .chain(pending.arguments_preview.iter())
-                    .chain(pending.prompt.iter())
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if detail.is_empty() {
-                    kind.to_owned()
-                } else {
-                    format!(
-                        "{kind}: {}",
-                        bounded_single_line(&detail, PENDING_PREVIEW_BYTES)
-                    )
-                }
-            })
+            .map(pending_line)
             .collect::<Vec<_>>()
             .join("; ");
         lines.push(format!(
@@ -230,6 +242,7 @@ mod tests {
                 failure: None,
                 pending: Vec::new(),
                 issue: None,
+                working_directory: None,
             }
             .into(),
             lanes: None,
@@ -393,14 +406,16 @@ mod tests {
                 tool_name: Some("shell.run".into()),
                 prompt: None,
                 arguments_preview: Some("command: cargo test".into()),
-                policy_reason: None,
+                policy_reason: Some("shell commands ask".into()),
                 resources: Vec::new(),
             }
             .into(),
         );
         let text = compose(&request).notification.unwrap().text;
         assert!(text.contains("is waiting for the user"));
-        assert!(text.contains("permission: shell.run command: cargo test"));
+        assert!(text.contains(
+            "permission: shell.run command: cargo test (asked because: shell commands ask)"
+        ));
         assert!(!text.contains("partial"));
     }
 }
