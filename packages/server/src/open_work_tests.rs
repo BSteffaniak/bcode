@@ -106,3 +106,26 @@ fn one_turn_continues_a_bounded_number_of_times() {
     }
     assert_eq!(continued, MAX_CONTINUATIONS);
 }
+
+#[test]
+fn work_beside_an_unanswered_question_is_mentioned_once() {
+    let mut hold = TurnHold::default();
+    assert_eq!(hold.beside_question(None), None);
+    let done = ledger(vec![item("a", OutcomeState::Delivered, None)]);
+    assert_eq!(hold.beside_question(Some(&done)), None);
+    let open = ledger(vec![item("b", OutcomeState::InProgress, None)]);
+    let note = hold.beside_question(Some(&open)).expect("open work");
+    assert!(note.contains("- b: deliver b"), "{note}");
+    assert_eq!(hold.beside_question(Some(&open)), None);
+}
+
+#[test]
+fn an_unanswered_question_holds_the_turn_but_is_not_running_work() {
+    let live = Live {
+        questions: 1,
+        ..Live::default()
+    };
+    assert!(live.reports());
+    assert!(!live.running());
+    assert_eq!(live.describe(), "1 answer");
+}

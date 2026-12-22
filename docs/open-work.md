@@ -14,6 +14,7 @@ name.
 | New input arrived for this turn | It is activated and the model is called. |
 | Other input is queued behind the turn | The turn ends so that input runs. Live work belongs to the session, so the next turn waits for the same work. |
 | Live work: active delegated children, dispatchable queued tasks, background jobs | The turn **sleeps**. No model call is made until something is reported. |
+| An unanswered background question | The turn sleeps until the answer, however long it takes. If ledger items are open, the model is told once to go on with what does not depend on it. |
 | Unfinished [outcome ledger](native-delegation.md#outcome-ledger) items, nothing live | The same turn continues with a request-local host note naming the items. |
 | An item recorded as blocked | The model is asked once per turn to check that the reason really needs the user or an outside party. |
 | Nothing | The turn ends. |

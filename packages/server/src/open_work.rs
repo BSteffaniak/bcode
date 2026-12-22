@@ -7,6 +7,9 @@
 //!   background jobs that hold the turn). The turn sleeps without calling the model. A steering
 //!   message or a notification reporting an outcome wakes it; both already reach a live turn as
 //!   steering, so the model sees exactly the new information.
+//! * **Unanswered background interactions**, such as a question to the user. The turn sleeps on
+//!   them too, for as long as the person takes. Items that may not depend on the answer are
+//!   mentioned to the model once before it does.
 //! * **Open items** of the session's outcome ledger, when nothing is live. The same turn
 //!   continues with a request-local host note naming them. No user message is invented.
 //! * **Nothing.** The turn ends.
@@ -60,11 +63,18 @@ struct Live {
     children: usize,
     jobs: usize,
     queued: usize,
+    /// Interactions waiting for a person.
+    questions: usize,
 }
 
 impl Live {
     const fn running(self) -> bool {
         self.children > 0 || self.jobs > 0
+    }
+
+    /// Whether something will still report, by itself or through a person.
+    const fn reports(self) -> bool {
+        self.running() || self.questions > 0
     }
 
     fn describe(self) -> String {
@@ -73,6 +83,7 @@ impl Live {
             (self.children, "delegated child", "delegated children"),
             (self.jobs, "background job", "background jobs"),
             (self.queued, "queued task", "queued tasks"),
+            (self.questions, "answer", "answers"),
         ] {
             if count > 0 {
                 parts.push(format!("{count} {}", if count == 1 { one } else { many }));
@@ -103,6 +114,8 @@ pub struct TurnHold {
     /// Blocked items whose reason the model was already asked to check.
     challenged: BTreeSet<String>,
     silence: Duration,
+    /// Whether the model was told to go on with what an unanswered question leaves open.
+    told_beside_question: bool,
 }
 
 impl Default for TurnHold {
@@ -113,6 +126,7 @@ impl Default for TurnHold {
             open: None,
             challenged: BTreeSet::new(),
             silence: FIRST_SILENCE,
+            told_beside_question: false,
         }
     }
 }
@@ -121,6 +135,29 @@ impl TurnHold {
     /// Work was started or reported since the last stop.
     const fn progressed(&mut self) {
         self.stalled_stops = 0;
+    }
+
+    /// The one note about work beside an unanswered question, before the turn sleeps on it.
+    fn beside_question(&mut self, ledger: Option<&OutcomeLedger>) -> Option<String> {
+        if self.told_beside_question {
+            return None;
+        }
+        let open = ledger?
+            .items
+            .iter()
+            .filter(|item| item.state.is_actionable())
+            .take(MAX_NAMED_ITEMS)
+            .collect::<Vec<_>>();
+        if open.is_empty() {
+            return None;
+        }
+        self.told_beside_question = true;
+        let mut note = "Host status: you stopped while your question is unanswered, and these outcome ledger items are still open:".to_owned();
+        for item in open {
+            let _ = write!(note, "\n- {}: {}", item.id, item.text);
+        }
+        note.push_str("\nContinue with everything that does not depend on the answer. If it all does, just say so briefly: the turn then waits for the answer, which reaches you by itself.");
+        Some(note)
     }
 
     /// Decide from the ledger while nothing is live.
@@ -288,6 +325,11 @@ async fn live(state: &ServerState, session_id: SessionId) -> Option<Live> {
         children,
         jobs: state.background_jobs.holding_turn(session_id),
         queued,
+        questions: super::background_interactions::open_background_interactions(
+            state, session_id, None,
+        )
+        .await
+        .len(),
     })
 }
 
@@ -321,6 +363,7 @@ pub async fn after_model_stop(
         {
             hold.progressed();
             hold.silence = FIRST_SILENCE;
+            hold.told_beside_question = false;
             wake(state, session_id, &turn_id, last_live).await;
             return Ok(Stop::Input);
         }
@@ -329,7 +372,7 @@ pub async fn after_model_stop(
         }
         let current = match last_live {
             // Any session's activity announces a change; read this one's work at a steady pace.
-            Some(known) if known.running() && read_at.elapsed() < POLL => known,
+            Some(known) if known.reports() && read_at.elapsed() < POLL => known,
             _ => {
                 read_at = Instant::now();
                 // Unreadable state is not idle state: a sleeping turn keeps sleeping.
@@ -338,14 +381,23 @@ pub async fn after_model_stop(
                     .unwrap_or_else(|| last_live.unwrap_or_default())
             }
         };
-        if current.running() || (current.queued > 0 && started.elapsed() < DISPATCH_GRACE) {
+        if current.reports() || (current.queued > 0 && started.elapsed() < DISPATCH_GRACE) {
+            if !current.running()
+                && current.questions > 0
+                && let Some(note) =
+                    hold.beside_question(load_ledger(state, session_id).await.as_ref())
+            {
+                wake(state, session_id, &turn_id, last_live).await;
+                return Ok(Stop::Note(note));
+            }
             if last_live != Some(current) {
                 let waiting = format!("{WAITING_FOR}{}", current.describe());
                 show(state, session_id, &turn_id, waiting).await;
             }
             last_live = Some(current);
             ended_at = None;
-            if started.elapsed() >= hold.silence {
+            // A person may take any time to answer; only work can be stuck.
+            if current.running() && started.elapsed() >= hold.silence {
                 hold.silence = hold.silence.saturating_mul(2);
                 wake(state, session_id, &turn_id, last_live).await;
                 return Ok(Stop::Note(format!(
@@ -359,10 +411,7 @@ pub async fn after_model_stop(
         {
             // The outcome is delivered as steering shortly after the work ends.
         } else {
-            let ledger = super::outcome_ledger::load(state, session_id)
-                .await
-                .ok()
-                .flatten();
+            let ledger = load_ledger(state, session_id).await;
             return match hold.judge(ledger.as_ref()) {
                 Verdict::Finished => end(state, session_id, context).await,
                 Verdict::Continue(note) => {
@@ -377,6 +426,13 @@ pub async fn after_model_stop(
         }
         next_change(state, session_id, context, cancel_state, &mut changes).await;
     }
+}
+
+async fn load_ledger(state: &ServerState, session_id: SessionId) -> Option<OutcomeLedger> {
+    super::outcome_ledger::load(state, session_id)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// The live turn, when notifications can steer it. Only such turns can be woken, so only they
