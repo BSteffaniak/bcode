@@ -5463,8 +5463,7 @@ async fn handle_server_command(command: ServerCommand) -> Result<(), CliError> {
         ServerCommand::Metrics { json, report } => server_metrics(json, report).await?,
         ServerCommand::Diagnose { json } => server_diagnose(json).await?,
         ServerCommand::StopIfIdle { wait } => {
-            let client = BcodeClient::default_endpoint()
-                .with_daemon_availability(DaemonAvailability::RequireRunning);
+            let client = server_stop_client();
             let status = client.verified_server_status().await?;
             let root = bcode_config::default_state_dir();
             let record = bcode_daemon_lifecycle::read_records_strict(&root, 4096)?
@@ -14879,9 +14878,17 @@ async fn terminate_verified_daemon(
     wait_for_daemon_exit(expected).await
 }
 
+/// A client that stops the selected daemon.
+///
+/// Stopping submits no model work, so it sends no configuration: a daemon must stay stoppable
+/// after the caller's configuration changed, or no longer loads, since the daemon started.
+fn server_stop_client() -> BcodeClient {
+    BcodeClient::default_endpoint_without_runtime_context()
+        .with_daemon_availability(DaemonAvailability::RequireRunning)
+}
+
 async fn server_stop(force: bool) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint()
-        .with_daemon_availability(DaemonAvailability::RequireRunning);
+    let client = server_stop_client();
     if force {
         let status = match client.server_status().await {
             Ok(status) => status,
