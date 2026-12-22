@@ -40,6 +40,7 @@ pub use bcode_filesystem_models::{
     SearchPathsOutput as SearchPathsResponse, SearchPathsScope, SearchPathsState,
 };
 
+#[cfg(test)]
 type SearchPathsEndpoint = bcode_filesystem_models::contract::client::SearchPathsEndpoint;
 
 /// Source of the instants a search's `timeout_ms` budget is measured on.
@@ -88,8 +89,27 @@ impl<'a> Deadline<'a> {
 
 /// Answer one `search-paths` call. Every failure is a terminal search state, never a
 /// service error.
+/// Largest encoded search request served; a larger one is refused before any authorization.
+const MAX_REQUEST_BYTES: usize = 16_384;
+
+/// Answer one decoded search request: refused when its encoding exceeds the request bound,
+/// otherwise authorized and run exactly as a framed request is.
+pub(crate) fn serve_search(
+    context: &NativeServiceContext,
+    request: &SearchPathsRequest,
+    clock: &dyn SearchClock,
+) -> SearchPathsResponse {
+    let oversized = bmux_plugin_sdk::encode_service_message(request)
+        .map_or(true, |encoded| encoded.len() > MAX_REQUEST_BYTES);
+    if oversized {
+        return SearchPathsResponse::terminal(SearchPathsState::Unavailable, "request_too_large");
+    }
+    authorized_search(context, request, clock)
+}
+
+#[cfg(test)]
 pub(crate) fn invoke(context: &NativeServiceContext, clock: &dyn SearchClock) -> ServiceResponse {
-    let response = if context.request.payload.len() > 16_384 {
+    let response = if context.request.payload.len() > MAX_REQUEST_BYTES {
         SearchPathsResponse::terminal(SearchPathsState::Unavailable, "request_too_large")
     } else {
         bcode_plugin_sdk::decode_endpoint_request::<SearchPathsEndpoint>(&context.request)

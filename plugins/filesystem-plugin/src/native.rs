@@ -5,6 +5,7 @@ use bcode_tool::{
     ToolInvocationLifecycleStage, ToolInvocationRequest, ToolInvocationResponse,
     ToolInvocationResult, ToolList, ToolResultContent,
 };
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt::Write as _;
@@ -31,50 +32,91 @@ const DEFAULT_ARTIFACT_GREP_MAX_MATCHES: usize = 100;
 const FILESYSTEM_PLUGIN_ID: &str = "bcode.filesystem";
 const FILESYSTEM_REQUEST_SCHEMA: &str = "bcode.filesystem.request";
 
-/// filesystem plugin.
-#[derive(Default)]
-pub struct FilesystemPlugin;
-
-impl RustPlugin for FilesystemPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        crate::product_registrations()
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        invoke_filesystem_service(&context, &path_search::SystemClock)
-    }
-}
-
 /// The filesystem plugin with composer path search budgets measured on `C`.
 #[derive(Default)]
-struct FilesystemPluginWithSearchClock<C>(C);
+pub struct FilesystemPluginOn<C>(C);
 
-impl<C: path_search::SearchClock + Default + 'static> RustPlugin
-    for FilesystemPluginWithSearchClock<C>
-{
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        crate::product_registrations()
-    }
+/// The filesystem plugin.
+pub type FilesystemPlugin = FilesystemPluginOn<path_search::SystemClock>;
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        invoke_filesystem_service(&context, &self.0)
+impl<C: path_search::SearchClock + Default + 'static> Plugin for FilesystemPluginOn<C> {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_tool::contract::v2::Tool>()
+            .provide::<dyn bcode_filesystem_models::contract::v1::FilesystemPaths>();
     }
 }
 
-fn invoke_filesystem_service(
-    context: &NativeServiceContext,
-    search_clock: &dyn path_search::SearchClock,
-) -> ServiceResponse {
-    match context.request.interface_id.as_str() {
-        interface if interface == bcode_filesystem_models::contract::INTERFACE_ID_STR => {
-            path_search::invoke(context, search_clock)
-        }
-        _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(context),
-        _ => ServiceResponse::error(
-            "unsupported_interface",
-            "unsupported filesystem plugin service interface",
-        ),
+/// The filesystem tools. Each invocation runs with the host-resolved product context of its
+/// call: the same authorization, workspace grants and confinement as every packaging.
+impl<C: path_search::SearchClock + Default + 'static> bcode_tool::contract::v2::Tool
+    for FilesystemPluginOn<C>
+{
+    fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
+        std::future::ready(Ok(list_tools()))
     }
+
+    fn prepare_tool(
+        &self,
+        _cx: &Call,
+        request: bcode_tool::ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
+        std::future::ready(
+            prepare_tool(&request, tool_definitions(), filesystem_policy_operation)
+                .map_err(|response| service_error(&response)),
+        )
+    }
+
+    fn invoke_tool(
+        &self,
+        cx: &Call,
+        request: ToolInvocationRequest,
+        events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
+        std::future::ready(
+            bcode_plugin_sdk::definition::product_service_context(
+                cx,
+                FILESYSTEM_PLUGIN_ID,
+                bcode_tool::contract::INTERFACE_ID_STR,
+                bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
+                ServiceEventEmitter::from_tool_events(events),
+            )
+            .map(|context| invoke_tool(&context, &request))
+            .map_err(|error| author::Error::service("unavailable", error.message())),
+        )
+    }
+}
+
+/// Composer path search, authorized by the host for the invocation's workspace.
+impl<C: path_search::SearchClock + Default + 'static>
+    bcode_filesystem_models::contract::v1::FilesystemPaths for FilesystemPluginOn<C>
+{
+    fn search_paths(
+        &self,
+        cx: &Call,
+        request: bcode_filesystem_models::SearchPathsInput,
+    ) -> impl Future<Output = author::Result<bcode_filesystem_models::SearchPathsOutput>> + Send
+    {
+        std::future::ready(
+            bcode_plugin_sdk::definition::product_service_context(
+                cx,
+                FILESYSTEM_PLUGIN_ID,
+                bcode_filesystem_models::contract::INTERFACE_ID_STR,
+                bcode_filesystem_models::contract::OP_SEARCH_PATHS.as_str(),
+                ServiceEventEmitter::default(),
+            )
+            .map(|context| path_search::serve_search(&context, &request, &self.0))
+            .map_err(|error| author::Error::service("unavailable", error.message())),
+        )
+    }
+}
+
+/// A refusal response as the author error a generated provider answers with.
+fn service_error(response: &ServiceResponse) -> author::Error {
+    response.error.as_ref().map_or_else(
+        || author::Error::failed("refused without an error"),
+        |error| author::Error::service(error.code.clone(), error.message.clone()),
+    )
 }
 
 struct ProgressReporter {
@@ -488,21 +530,6 @@ fn apply_filesystem_preparation(
         serde_json::Value::String(path.display().to_string()),
     );
     Ok(())
-}
-
-fn invoke_tool_service(context: &NativeServiceContext) -> ServiceResponse {
-    tool_service::serve(
-        &context.request,
-        || Ok(list_tools()),
-        |preparation| {
-            prepare_tool(
-                &preparation,
-                tool_definitions(),
-                filesystem_policy_operation,
-            )
-        },
-        |invocation| Ok(invoke_tool(context, &invocation)),
-    )
 }
 
 fn list_tools() -> ToolList {
@@ -2888,49 +2915,54 @@ fn filesystem_artifact_result(
     }
 }
 
-// Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(serial FilesystemPlugin, include_str!("../bcode-plugin.toml"));
-
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            bcode_filesystem_models::contract::INTERFACE_ID,
-            bcode_filesystem_models::contract::SERVICE_CONTRACT,
-            bcode_filesystem_models::bpdl::SERVICE_PACKAGES,
-        ));
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(filesystem_tui_registry),
-        ..registrations
+        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     };
+    #[cfg(not(feature = "tui"))]
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     registrations
 }
 
-/// Bind this implementation to the host's invocation-scoped capability resolver.
-/// The resolver must retain live cancellation, caller provenance and authorized bridges.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_host::<FilesystemPlugin>(
-        plugin_definition().metadata,
-        host,
+/// The filesystem plugin's definition with composer path search's `timeout_ms` budget
+/// measured on `C`.
+fn definition_on<C: path_search::SearchClock + Default + 'static>()
+-> bcode_plugin_sdk::definition::PluginDefinition {
+    static SERVICES: &[bmux_plugin_sdk::ServiceInterfaceDescriptor] = &[
+        bcode_tool::contract::SERVICE_DESCRIPTOR,
+        bcode_filesystem_models::contract::SERVICE_DESCRIPTOR,
+    ];
+    static PACKAGES: &[&str] = &[
+        bcode_tool::bpdl::SERVICE_PACKAGES,
+        bcode_filesystem_models::bpdl::SERVICE_PACKAGES,
+    ];
+    bcode_plugin_sdk::definition::declared_plugin_definition_with_frontend::<FilesystemPluginOn<C>>(
+        include_str!("../bcode-plugin.toml"),
+        SERVICES,
+        PACKAGES,
+        product_registrations(),
     )
+    .expect("embedded Bcode plugin declaration must be valid")
 }
+
+/// This crate's plugin definition (inert until the host creates an instance).
+///
+/// # Panics
+/// Panics when the embedded declaration is invalid, which the crate's tests catch.
+#[must_use]
+pub fn plugin_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
+    definition_on::<path_search::SystemClock>()
+}
+bcode_plugin_sdk::__shared::packaged_entry!(plugin_definition);
 
 /// This plugin with its composer path search's `timeout_ms` budget measured on `C`
 /// instead of the system clock, for hosts and tests that decide when time passes.
 #[must_use]
 pub fn plugin_definition_with_search_clock<C: path_search::SearchClock + Default + 'static>()
 -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition::<FilesystemPluginWithSearchClock<C>>(
-        plugin_definition().metadata,
-    )
+    definition_on::<C>()
 }
 
 #[cfg(feature = "tui")]
@@ -3044,7 +3076,7 @@ mod tests {
         Vec<bcode_tool::ToolPresentationUpdate>,
     ) {
         let updates = Mutex::new(Vec::<Vec<u8>>::new());
-        let mut context = NativeServiceContext {
+        let context = NativeServiceContext {
             plugin_id: FILESYSTEM_PLUGIN_ID.to_owned(),
             request: bcode_plugin_sdk::tool_service::list_tools_request().expect("tool request"),
             config: bcode_plugin_sdk::PluginConfigContext {
@@ -3059,8 +3091,8 @@ mod tests {
             bridge: bcode_plugin_sdk::ServiceBridge::default(),
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         };
-        context.request = bcode_plugin_sdk::tool_service::prepare_tool_request(
-            bcode_tool::ToolPreparationRequest {
+        let prepared = prepare_tool(
+            &bcode_tool::ToolPreparationRequest {
                 invocation: bcode_tool::ToolInvocationDescriptor {
                     invocation_id: tool_call_id.to_owned(),
                     tool_name: name.to_owned(),
@@ -3068,24 +3100,19 @@ mod tests {
                 },
                 host_context: workspace_context(workspace_root),
             },
+            tool_definitions(),
+            filesystem_policy_operation,
         )
-        .unwrap();
-        let prepared = bcode_plugin_sdk::decode_endpoint_response::<
-            bcode_tool::contract::client::PrepareToolEndpoint,
-        >(&invoke_tool_service(&context))
         .expect("tool preparation");
-        context.request =
-            bcode_plugin_sdk::tool_service::invoke_tool_request(ToolInvocationRequest {
+        let response = invoke_tool(
+            &context,
+            &ToolInvocationRequest {
                 tool_call_id: tool_call_id.to_owned(),
                 name: name.to_owned(),
                 arguments,
                 preparation_descriptor: prepared.descriptor,
-            })
-            .unwrap();
-        let response = bcode_plugin_sdk::decode_endpoint_response::<
-            bcode_tool::contract::client::InvokeToolEndpoint,
-        >(&invoke_tool_service(&context))
-        .expect("tool response");
+            },
+        );
         let updates = updates
             .lock()
             .expect("updates")
