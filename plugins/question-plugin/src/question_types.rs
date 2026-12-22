@@ -16,7 +16,7 @@ pub struct NormalizedQuestionRequest {
     pub(crate) submit_on_choice: bool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui"))]
 impl NormalizedQuestionRequest {
     /// A request for `questions`, answered with an explicit submit.
     #[must_use]
