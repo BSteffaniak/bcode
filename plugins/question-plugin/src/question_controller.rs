@@ -8,10 +8,10 @@ use bcode_plugin_models::interaction_controller::{
 };
 #[cfg(feature = "native")]
 use bcode_plugin_models::interaction_controller::{
-    InteractionControllerDiscovery, controller_contract, durable_contract,
+    InteractionControllerDiscovery, controller_contract, durable_contract, wire::DurableCall,
 };
 #[cfg(feature = "native")]
-use bcode_plugin_sdk::{NativeServiceContext, ServiceResponse};
+use bmux_plugin_sdk::author::{self, Call};
 
 use super::{
     QUESTION_EXCHANGE_SCHEMA, QUESTION_INTERACTION_KIND,
@@ -421,75 +421,114 @@ pub(super) fn durable_question_response(
     })
 }
 
-/// Route only the separate durable producer service, `interaction-durable/v1`. Service
-/// registration belongs to the plugin manifest/native adapter; ephemeral v1 operations
-/// are unchanged.
-#[must_use]
+/// Refuse a request whose encoding is over the host's controller bound.
 #[cfg(feature = "native")]
-pub fn invoke_durable(context: &NativeServiceContext) -> ServiceResponse {
-    use bcode_plugin_models::interaction_controller::durable_contract::client::{
-        CancelEndpoint, CompleteEndpoint, DiscoverEndpoint, ExportEndpoint, RespondEndpoint,
-        RestoreEndpoint,
-    };
-    use bcode_plugin_models::interaction_controller::wire::DurableCall;
-    use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
-    let request = &context.request;
-    if request.payload.len() > MAX_CONTROLLER_BYTES {
-        return invalid();
-    }
-    let operation = request.operation.as_str();
-    let call = if operation == durable_contract::OP_DISCOVER.as_str() {
-        decode_endpoint_request::<DiscoverEndpoint>(request)
-            .map(|call| DurableCall::Discover(call.request))
-    } else if operation == durable_contract::OP_EXPORT.as_str() {
-        decode_endpoint_request::<ExportEndpoint>(request)
-            .map(|call| DurableCall::Export(call.request))
-    } else if operation == durable_contract::OP_RESTORE.as_str() {
-        decode_endpoint_request::<RestoreEndpoint>(request)
-            .map(|call| DurableCall::Restore(call.request))
-    } else if operation == durable_contract::OP_COMPLETE.as_str() {
-        decode_endpoint_request::<CompleteEndpoint>(request)
-            .map(|call| DurableCall::Complete(call.request))
-    } else if operation == durable_contract::OP_RESPOND.as_str() {
-        decode_endpoint_request::<RespondEndpoint>(request)
-            .map(|call| DurableCall::Respond(call.request))
-    } else if operation == durable_contract::OP_CANCEL.as_str() {
-        decode_endpoint_request::<CancelEndpoint>(request)
-            .map(|call| DurableCall::Cancel(call.request))
+fn bounded<T: Serialize>(request: T) -> author::Result<T> {
+    let within =
+        serde_json::to_vec(&request).is_ok_and(|bytes| bytes.len() <= MAX_CONTROLLER_BYTES);
+    if within {
+        Ok(request)
     } else {
-        return ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported durable question operation",
-        );
-    };
-    let Ok(request) = call
-        .map_err(drop)
-        .and_then(|call| DurableInteractionRequest::try_from(call).map_err(drop))
-    else {
-        return invalid();
-    };
-    let Ok(response) = durable_transition(request) else {
-        return invalid();
-    };
-    match response {
-        DurableInteractionResponse::Capabilities(capabilities)
-            if operation == durable_contract::OP_DISCOVER.as_str() =>
-        {
-            endpoint_response::<DiscoverEndpoint>(&durable_contract::DurableCapabilities {
-                capabilities: capabilities.into_iter().map(Into::into).collect(),
-            })
+        Err(author::Error::service(
+            "controller_limit_exceeded",
+            "question controller request exceeds size limit",
+        ))
+    }
+}
+
+/// Run one durable operation through its owning validation.
+#[cfg(feature = "native")]
+fn durable(call: DurableCall) -> author::Result<DurableInteractionResponse> {
+    DurableInteractionRequest::try_from(call)
+        .map_err(|_| invalid())
+        .and_then(|request| durable_transition(request).map_err(|_| invalid()))
+}
+
+/// The transition a restoring operation answers with.
+#[cfg(feature = "native")]
+fn restored(call: DurableCall) -> author::Result<controller_contract::Transition> {
+    match durable(call)? {
+        DurableInteractionResponse::Restored(transition) => {
+            transition.try_into().map_err(|_| invalid())
         }
-        DurableInteractionResponse::Exported(checkpoint) => {
-            endpoint_response::<ExportEndpoint>(&checkpoint.into())
-        }
-        DurableInteractionResponse::Completed(completion) => {
-            endpoint_response::<CompleteEndpoint>(&completion.into())
-        }
-        DurableInteractionResponse::Restored(transition) => transition.try_into().map_or_else(
-            |_| invalid(),
-            |transition| endpoint_response::<RestoreEndpoint>(&transition),
-        ),
-        DurableInteractionResponse::Capabilities(_) => invalid(),
+        _ => Err(invalid()),
+    }
+}
+
+/// Producer checkpoints of pending questions, for the host's durable interactions.
+#[cfg(feature = "native")]
+impl durable_contract::v1::InteractionDurable for crate::QuestionPlugin {
+    fn discover(
+        &self,
+        _cx: &Call,
+        request: durable_contract::DurableDiscoverRequest,
+    ) -> impl Future<Output = author::Result<durable_contract::DurableCapabilities>> + Send {
+        std::future::ready(bounded(request).and_then(|request| {
+            match durable(DurableCall::Discover(request))? {
+                DurableInteractionResponse::Capabilities(capabilities) => {
+                    Ok(durable_contract::DurableCapabilities {
+                        capabilities: capabilities.into_iter().map(Into::into).collect(),
+                    })
+                }
+                _ => Err(invalid()),
+            }
+        }))
+    }
+
+    fn export(
+        &self,
+        _cx: &Call,
+        request: durable_contract::ExportRequest,
+    ) -> impl Future<Output = author::Result<durable_contract::ProducerCheckpoint>> + Send {
+        std::future::ready(bounded(request).and_then(|request| {
+            match durable(DurableCall::Export(request))? {
+                DurableInteractionResponse::Exported(checkpoint) => Ok(checkpoint.into()),
+                _ => Err(invalid()),
+            }
+        }))
+    }
+
+    fn restore(
+        &self,
+        _cx: &Call,
+        request: durable_contract::RestoreRequest,
+    ) -> impl Future<Output = author::Result<controller_contract::Transition>> + Send {
+        std::future::ready(
+            bounded(request).and_then(|request| restored(DurableCall::Restore(request))),
+        )
+    }
+
+    fn complete(
+        &self,
+        _cx: &Call,
+        request: durable_contract::CompleteRequest,
+    ) -> impl Future<Output = author::Result<durable_contract::InvocationCompletion>> + Send {
+        std::future::ready(bounded(request).and_then(|request| {
+            match durable(DurableCall::Complete(request))? {
+                DurableInteractionResponse::Completed(completion) => Ok(completion.into()),
+                _ => Err(invalid()),
+            }
+        }))
+    }
+
+    fn respond(
+        &self,
+        _cx: &Call,
+        request: durable_contract::RespondRequest,
+    ) -> impl Future<Output = author::Result<controller_contract::Transition>> + Send {
+        std::future::ready(
+            bounded(request).and_then(|request| restored(DurableCall::Respond(request))),
+        )
+    }
+
+    fn cancel(
+        &self,
+        _cx: &Call,
+        request: durable_contract::CancelRequest,
+    ) -> impl Future<Output = author::Result<controller_contract::Transition>> + Send {
+        std::future::ready(
+            bounded(request).and_then(|request| restored(DurableCall::Cancel(request))),
+        )
     }
 }
 
@@ -505,69 +544,56 @@ pub fn route() -> InteractionControllerRoute {
     }
 }
 
-/// Route the versioned controller service. All diagnostics deliberately omit payloads.
-#[must_use]
+/// The question transitions, for hosts that keep the controller state themselves.
 #[cfg(feature = "native")]
-pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    use bcode_plugin_models::interaction_controller::controller_contract::client::{
-        DiscoverEndpoint, InputEndpoint, OpenEndpoint,
-    };
-    use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
-    if context.request.payload.len() > MAX_CONTROLLER_BYTES {
-        return ServiceResponse::error(
-            "controller_limit_exceeded",
-            "question controller request exceeds size limit",
-        );
-    }
-    let request = &context.request;
-    let operation = request.operation.as_str();
-    let answer = |transition: Result<InteractionControllerTransition, ()>| {
-        transition
-            .and_then(|transition| transition.try_into().map_err(|_| ()))
-            .map_or_else(
-                |()| invalid(),
-                |transition| endpoint_response::<OpenEndpoint>(&transition),
-            )
-    };
-    if operation == controller_contract::OP_DISCOVER.as_str() {
-        let Ok(call) = decode_endpoint_request::<DiscoverEndpoint>(request) else {
-            return invalid();
-        };
-        if call.request.version != INTERACTION_CONTROLLER_VERSION {
-            return invalid();
-        }
-        return endpoint_response::<DiscoverEndpoint>(
-            &InteractionControllerDiscovery {
+impl controller_contract::v1::InteractionController for crate::QuestionPlugin {
+    fn discover(
+        &self,
+        _cx: &Call,
+        request: controller_contract::DiscoveryRequest,
+    ) -> impl Future<Output = author::Result<controller_contract::Discovery>> + Send {
+        std::future::ready(if request.version == INTERACTION_CONTROLLER_VERSION {
+            Ok(InteractionControllerDiscovery {
                 version: INTERACTION_CONTROLLER_VERSION,
                 routes: vec![route()],
             }
-            .into(),
-        );
+            .into())
+        } else {
+            Err(invalid())
+        })
     }
-    if operation == controller_contract::OP_OPEN.as_str() {
-        let Ok(call) = decode_endpoint_request::<OpenEndpoint>(request) else {
-            return invalid();
-        };
-        return answer(transition(call.request.into()).map_err(|_| ()));
+
+    fn open(
+        &self,
+        _cx: &Call,
+        request: controller_contract::OpenRequest,
+    ) -> impl Future<Output = author::Result<controller_contract::Transition>> + Send {
+        std::future::ready(bounded(request).and_then(|request| answer(request.into())))
     }
-    if operation == controller_contract::OP_INPUT.as_str() {
-        let Ok(call) = decode_endpoint_request::<InputEndpoint>(request) else {
-            return invalid();
-        };
-        let Ok(request) = InteractionControllerRequest::try_from(call.request) else {
-            return invalid();
-        };
-        return answer(transition(request).map_err(|_| ()));
+
+    fn input(
+        &self,
+        _cx: &Call,
+        request: controller_contract::InputRequest,
+    ) -> impl Future<Output = author::Result<controller_contract::Transition>> + Send {
+        std::future::ready(bounded(request).and_then(|request| {
+            answer(InteractionControllerRequest::try_from(request).map_err(|_| invalid())?)
+        }))
     }
-    ServiceResponse::error(
-        "unsupported_operation",
-        "unsupported question controller operation",
-    )
 }
 
 #[cfg(feature = "native")]
-fn invalid() -> ServiceResponse {
-    ServiceResponse::error(
+fn answer(
+    request: InteractionControllerRequest,
+) -> author::Result<controller_contract::Transition> {
+    transition(request)
+        .map_err(|_| invalid())
+        .and_then(|transition| transition.try_into().map_err(|_| invalid()))
+}
+
+#[cfg(feature = "native")]
+fn invalid() -> author::Error {
+    author::Error::service(
         "invalid_controller_contract",
         "invalid or unsupported question controller contract",
     )

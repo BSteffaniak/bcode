@@ -1,13 +1,15 @@
 //! Native service and registration adapters.
 use super::{QUESTION_INLINE_SURFACE, QUESTION_INTERACTION_KIND};
+use bcode_plugin_models::interaction_controller::{controller_contract, durable_contract};
 use bcode_plugin_sdk::{
-    ConcurrentRustPlugin, NativeServiceContext, RustPlugin, ServiceBridgeRequest,
-    ServiceBridgeResponse, ServiceResponse, prepare_tool, tool_service,
+    NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse, ServiceEventEmitter,
+    prepare_tool, tool_service,
 };
 use bcode_tool::{
     ToolCompatibilityAlias, ToolDefinition, ToolExchangeRequest, ToolExchangeResolution,
     ToolExchangeResponsePolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
 };
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde_json::{Value, json};
 
 #[derive(Debug, Default)]
@@ -23,51 +25,51 @@ use super::{
 #[cfg(feature = "tui")]
 use super::{question_outcome_tui, question_tui};
 
-impl ConcurrentRustPlugin for QuestionPlugin {
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        invoke_question_service(&context)
+impl Plugin for QuestionPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_tool::contract::v2::Tool>()
+            .provide::<dyn controller_contract::v1::InteractionController>()
+            .provide::<dyn durable_contract::v1::InteractionDurable>();
     }
 }
 
-impl RustPlugin for QuestionPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
+/// The question tool.
+impl bcode_tool::contract::v2::Tool for QuestionPlugin {
+    fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
+        std::future::ready(Ok(list_tools()))
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        invoke_question_service(&context)
-    }
-}
-
-fn invoke_question_service(context: &NativeServiceContext) -> ServiceResponse {
-    match context.request.interface_id.as_str() {
-        _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(context),
-        bcode_plugin_models::interaction_controller::controller_contract::INTERFACE_ID_STR => {
-            question_controller::invoke(context)
-        }
-        bcode_plugin_models::interaction_controller::durable_contract::INTERFACE_ID_STR => {
-            question_controller::invoke_durable(context)
-        }
-        _ => ServiceResponse::error(
-            "unsupported_interface",
-            "unsupported question plugin service interface",
-        ),
-    }
-}
-
-fn invoke_tool_service(context: &NativeServiceContext) -> ServiceResponse {
-    tool_service::serve(
-        &context.request,
-        || Ok(list_tools()),
-        |preparation| {
+    fn prepare_tool(
+        &self,
+        _cx: &Call,
+        request: bcode_tool::ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
+        std::future::ready(
             prepare_tool(
-                &preparation,
+                &request,
                 [question_tool_definition()],
                 |_request, _definition| Ok(question_policy_preparation()),
             )
-        },
-        |invocation| Ok(invoke_tool(context, invocation)),
-    )
+            .map_err(author::Error::from),
+        )
+    }
+
+    fn invoke_tool(
+        &self,
+        cx: &Call,
+        request: ToolInvocationRequest,
+        events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
+        std::future::ready(
+            tool_service::invocation_context(
+                cx,
+                "bcode.question",
+                ServiceEventEmitter::from_tool_events(events),
+            )
+            .map(|context| invoke_tool(&context, request)),
+        )
+    }
 }
 
 fn question_policy_preparation() -> bcode_plugin_sdk::ToolPolicyPreparation {
@@ -291,13 +293,19 @@ mod shared_definition_tests {
                 bcode_plugin_sdk::definition::ComponentRole::Frontend,
             ]
         );
-        assert!(
-            metadata
-                .contracts
-                .iter()
-                .any(|contract| contract.interface_id
-                    == bcode_plugin_sdk::definition::PRODUCT_SERVICE_INTERFACE)
-        );
+        for interface in [
+            bcode_tool::contract::INTERFACE_ID_STR,
+            controller_contract::INTERFACE_ID_STR,
+            durable_contract::INTERFACE_ID_STR,
+        ] {
+            assert!(
+                metadata
+                    .contracts
+                    .iter()
+                    .any(|contract| contract.interface_id.as_str() == interface),
+                "{interface}"
+            );
+        }
     }
 }
 
@@ -310,38 +318,27 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         frontend: Some(question_tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
-    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-        bcode_plugin_models::interaction_controller::controller_contract::INTERFACE_ID,
-        bcode_plugin_models::interaction_controller::controller_contract::SERVICE_CONTRACT,
-        bcode_plugin_models::interaction_controller::bpdl::SERVICE_PACKAGES,
-    ))
-    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-        bcode_plugin_models::interaction_controller::durable_contract::INTERFACE_ID,
-        bcode_plugin_models::interaction_controller::durable_contract::SERVICE_CONTRACT,
-        bcode_plugin_models::interaction_controller::bpdl::SERVICE_PACKAGES,
-    ))
 }
 
-bcode_plugin_sdk::define_plugin!(
-    concurrent QuestionPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = product_registrations(),
+bcode_plugin_sdk::declared_plugin!(
+    QuestionPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            bcode_tool::contract::SERVICE_DESCRIPTOR,
+            bcode_tool::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            controller_contract::SERVICE_DESCRIPTOR,
+            bcode_plugin_models::interaction_controller::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            durable_contract::SERVICE_DESCRIPTOR,
+            bcode_plugin_models::interaction_controller::bpdl::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
 );
-/// Bind host-authorized invocation capabilities to the shared definition.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::concurrent_plugin_definition_with_registrations::<QuestionPlugin>(
-        plugin_definition().metadata,
-        product_registrations(),
-        host,
-    )
-}
 
 #[must_use]
 pub fn question_interaction_adapter(
