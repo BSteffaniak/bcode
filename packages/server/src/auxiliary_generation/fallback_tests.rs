@@ -117,9 +117,9 @@ impl bcode_plugin_sdk::RustPlugin for FixtureProvider {
                 .emit(&event)
                 .unwrap();
         }
-        bcode_plugin_sdk::endpoint_response::<RunTurnEndpoint>(&bcode_model::RunTurnResponse {
-            stop_reason: Some(bcode_model::StopReason::EndTurn),
-        })
+        bcode_plugin_sdk::endpoint_response::<RunTurnEndpoint>(
+            &bcode_model::RunTurnResponse::stopped(bcode_model::StopReason::EndTurn),
+        )
     }
 }
 

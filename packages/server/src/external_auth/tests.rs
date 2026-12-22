@@ -150,9 +150,9 @@ impl ModelProvider for SyntheticProvider {
                 text: auth.credentials["api_key"].value.clone(),
             })
             .unwrap();
-        Ok(bcode_model::RunTurnResponse {
-            stop_reason: Some(bcode_model::StopReason::EndTurn),
-        })
+        Ok(bcode_model::RunTurnResponse::stopped(
+            bcode_model::StopReason::EndTurn,
+        ))
     }
 }
 

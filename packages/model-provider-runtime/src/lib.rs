@@ -2313,8 +2313,8 @@ pub struct BoundedTurn {
 
 /// Serve one turn through [`BlockingModelProviderInvoker::run_turn`], bounded by `timeout`.
 ///
-/// `on_event` sees each streamed event in order, including the events a provider emits while it
-/// ends a cancelled turn. Returning [`std::ops::ControlFlow::Break`] cancels the streaming call.
+/// `on_event` sees each streamed event in order; a cancelled call emits no more, and its response
+/// reports the turn's final billing. Returning [`std::ops::ControlFlow::Break`] cancels the streaming call.
 /// When `timeout` elapses first, the call is cancelled the same way and the result reports it.
 pub fn run_turn_with_timeout<I>(
     invoker: &mut I,

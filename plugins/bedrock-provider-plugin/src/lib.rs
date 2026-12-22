@@ -389,9 +389,7 @@ fn stream_turn_events(
                 emit_provider_turn_event(events, event)
             })
             .unwrap_or(StopReason::Cancelled);
-            return RunTurnResponse {
-                stop_reason: Some(stop_reason),
-            };
+            return RunTurnResponse::stopped(stop_reason);
         }
         let terminal = forward_turn_events(turn, &mut positions, |event| {
             emit_provider_turn_event(events, event)
@@ -401,9 +399,7 @@ fn stream_turn_events(
                 // A stream the host ended stops the request too.
                 turn.cancel();
             }
-            return RunTurnResponse {
-                stop_reason: Some(stop_reason),
-            };
+            return RunTurnResponse::stopped(stop_reason);
         }
         let _cancelled = cancellation.wait_cancelled(TURN_DRAIN_INTERVAL);
     }

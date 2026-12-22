@@ -16,9 +16,9 @@ use bcode_model::{
     ModelMessage, ModelParameters, ModelTurnRequest, NativeWebSearchRequest,
     NativeWebSearchResponse, PromptCacheHints, PromptCacheMode, PromptCachePoint,
     ProviderCapabilities, ProviderCapability, ProviderErrorCategory, ProviderRequestContext,
-    ProviderRequestProjection, ProviderTurnEvent, StopReason, StructuredOutputRequest,
-    ToolCallRequestPolicy, ToolChoice, ToolDefinition, ToolResult, ToolSchemaMode,
-    ValidateConfigRequest, ValidateConfigResponse,
+    ProviderRequestProjection, ProviderTurnEvent, RunTurnResponse, StopReason,
+    StructuredOutputRequest, ToolCallRequestPolicy, ToolChoice, ToolDefinition, ToolResult,
+    ToolSchemaMode, ValidateConfigRequest, ValidateConfigResponse,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -247,7 +247,34 @@ impl ProviderEventValidator {
                 "TurnFinished(ToolCall) requires a completed tool call",
             );
         }
-        Ok(ProviderEventSummary {
+        Ok(self.summary(stop_reason))
+    }
+
+    /// Validate a turn whose call the consumer cancelled.
+    ///
+    /// The cancelled stream takes no more events, so a turn that had not already reported its
+    /// terminal event ends with its response's stop reason.
+    fn finish_cancelled(
+        &self,
+        response: &RunTurnResponse,
+    ) -> Result<ProviderEventSummary, ProviderConformanceError> {
+        if self.terminal.is_some() {
+            return self.finish();
+        }
+        if !self.started {
+            return violation(CANCELLATION, "event stream omitted TurnStarted");
+        }
+        if response.stop_reason != Some(StopReason::Cancelled) {
+            return violation(
+                CANCELLATION,
+                "a cancelled call must answer with the Cancelled stop reason",
+            );
+        }
+        Ok(self.summary(StopReason::Cancelled))
+    }
+
+    fn summary(&self, stop_reason: StopReason) -> ProviderEventSummary {
+        ProviderEventSummary {
             stop_reason,
             text_events: self.text_events,
             reasoning_events: self.reasoning_events,
@@ -255,7 +282,7 @@ impl ProviderEventValidator {
             tool_calls: self.finished_tool_calls.clone(),
             error_category: self.error_category,
             request_projections: self.request_projections.clone(),
-        })
+        }
     }
 
     fn observe_one(&mut self, event: &ProviderTurnEvent) -> Result<(), ProviderConformanceError> {
@@ -1406,7 +1433,7 @@ where
 /// Serve one turn through `run_turn`, validating every streamed event as it arrives.
 ///
 /// With `cancel_after_start`, the suite cancels the streaming call once the provider has emitted
-/// its first event; the provider must still end the turn with a valid terminal sequence.
+/// its first event; the provider must still end the turn, in its events or its response.
 fn execute_turn<I>(
     invoker: &mut I,
     options: &ProviderConformanceOptions,
@@ -1460,7 +1487,12 @@ where
     }
     let response =
         response.map_err(|message| ProviderConformanceError::Invocation { case, message })?;
-    let summary = validator.finish().map_err(|error| recase(error, case))?;
+    let summary = if cancel_after_start {
+        validator.finish_cancelled(&response)
+    } else {
+        validator.finish()
+    }
+    .map_err(|error| recase(error, case))?;
     if response
         .stop_reason
         .is_some_and(|stop_reason| stop_reason != summary.stop_reason)

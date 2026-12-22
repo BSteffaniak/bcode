@@ -1777,7 +1777,5 @@ fn account_dispatched(events: TurnEvents<'_>) -> bcode_model::RunTurnResponse {
         text: "account-dispatched".into(),
     };
     events.emit(&evidence).unwrap();
-    bcode_model::RunTurnResponse {
-        stop_reason: Some(bcode_model::StopReason::EndTurn),
-    }
+    bcode_model::RunTurnResponse::stopped(bcode_model::StopReason::EndTurn)
 }

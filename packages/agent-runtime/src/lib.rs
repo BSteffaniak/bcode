@@ -2440,7 +2440,7 @@ impl AgentRuntime {
                     });
                 }
                 ProviderTurnStep::Ended(result) => {
-                    return output.finish_without_terminal_event(result);
+                    return output.finish_without_terminal_event(*result);
                 }
             };
             if let Some(response) = output.apply(&mut turn, event).await? {
@@ -2510,7 +2510,7 @@ enum ProviderTurnStep {
     /// The provider pushed an event.
     Event(Box<ProviderTurnEvent>),
     /// The provider's turn future completed and every queued event was delivered.
-    Ended(Result<RunTurnResponse>),
+    Ended(Box<Result<RunTurnResponse>>),
     /// The request or scope was cancelled.
     Cancelled,
     /// The turn deadline expired.
@@ -2521,7 +2521,7 @@ enum ProviderTurnWake {
     Cancelled,
     TimedOut,
     Event(Option<Box<ProviderTurnEvent>>),
-    Settled(Result<RunTurnResponse>),
+    Settled(Box<Result<RunTurnResponse>>),
 }
 
 /// One provider [`ModelProviderInvoker::run_turn`] call driven by the runtime.
@@ -2609,11 +2609,13 @@ impl<'a> RunningProviderTurn<'a> {
                 if let Some(event) = self.events.try_recv() {
                     return ProviderTurnStep::Event(Box::new(event));
                 }
-                return ProviderTurnStep::Ended(self.settled.take().unwrap_or_else(|| {
-                    Err(RuntimeError::ProviderInvocation(
-                        "provider turn already ended".into(),
-                    ))
-                }));
+                return ProviderTurnStep::Ended(Box::new(self.settled.take().unwrap_or_else(
+                    || {
+                        Err(RuntimeError::ProviderInvocation(
+                            "provider turn already ended".into(),
+                        ))
+                    },
+                )));
             };
             let remaining = remaining_provider_time(request, start);
             let scope_cancellation = scope.control().cancellation();
@@ -2632,7 +2634,7 @@ impl<'a> RunningProviderTurn<'a> {
                 () = scope_cancellation.cancelled() => ProviderTurnWake::Cancelled,
                 () = sleep(remaining) => ProviderTurnWake::TimedOut,
                 event = next_event => ProviderTurnWake::Event(event),
-                result = future => ProviderTurnWake::Settled(result),
+                result = future => ProviderTurnWake::Settled(Box::new(result)),
             };
             match wake {
                 ProviderTurnWake::Cancelled => return ProviderTurnStep::Cancelled,
@@ -2642,7 +2644,7 @@ impl<'a> RunningProviderTurn<'a> {
                 ProviderTurnWake::Event(None) => self.events_closed = true,
                 ProviderTurnWake::Settled(result) => {
                     self.future = None;
-                    self.settled = Some(result);
+                    self.settled = Some(*result);
                 }
             }
         }
@@ -5218,7 +5220,10 @@ mod tests {
             };
             events.emit(event);
             if stop_reason.is_some() {
-                return Some(RunTurnResponse { stop_reason });
+                return Some(RunTurnResponse {
+                    stop_reason,
+                    ..RunTurnResponse::default()
+                });
             }
             tokio::task::yield_now().await;
         }
@@ -5239,9 +5244,7 @@ mod tests {
                 self.finished = true;
                 Ok(response.unwrap_or_else(|| {
                     self.cancelled = true;
-                    RunTurnResponse {
-                        stop_reason: Some(StopReason::Cancelled),
-                    }
+                    RunTurnResponse::stopped(StopReason::Cancelled)
                 }))
             })
         }
@@ -5683,9 +5686,7 @@ mod tests {
                 Ok(
                     push_scripted_events(&mut self.active, &events, &cancellation)
                         .await
-                        .unwrap_or(RunTurnResponse {
-                            stop_reason: Some(StopReason::Cancelled),
-                        }),
+                        .unwrap_or_else(|| RunTurnResponse::stopped(StopReason::Cancelled)),
                 )
             })
         }
@@ -9055,9 +9056,7 @@ mod tests {
                     "CANCEL_SECRET_SENTINEL".into(),
                 ));
             }
-            Ok(RunTurnResponse {
-                stop_reason: Some(StopReason::Cancelled),
-            })
+            Ok(RunTurnResponse::stopped(StopReason::Cancelled))
         }
 
         /// End the turn after the provider delivered its terminal event.
@@ -9071,9 +9070,7 @@ mod tests {
                     "FINISH_SECRET_SENTINEL".into(),
                 ));
             }
-            Ok(RunTurnResponse {
-                stop_reason: Some(stop_reason),
-            })
+            Ok(RunTurnResponse::stopped(stop_reason))
         }
     }
 
@@ -9546,9 +9543,7 @@ mod tests {
                     events.emit(ProviderTurnEvent::TurnFinished {
                         stop_reason: StopReason::EndTurn,
                     });
-                    return Ok(RunTurnResponse {
-                        stop_reason: Some(StopReason::EndTurn),
-                    });
+                    return Ok(RunTurnResponse::stopped(StopReason::EndTurn));
                 }
                 cancellation.cancelled().await;
                 self.lifecycle.cancelled_turn()

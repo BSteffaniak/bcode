@@ -1783,12 +1783,18 @@ interface model-provider {
 
     /// Terminal result of one push-streamed provider turn.
     ///
-    /// `run_turn` returns it when the turn-long streaming call completes. Every turn event is
-    /// emitted before it, so this carries only the terminal outcome.
+    /// `run_turn` returns it when the turn-long streaming call completes, after every event it
+    /// emitted. A cancelled call takes no more events, so what a provider still learns while it
+    /// ends a cancelled turn, the turn's final billing, travels here instead.
     @strict
     record run-turn-response {
         /// Provider-reported stop reason, when the turn reached one.
         @default stop_reason: stop-reason?,
+        /// Final cumulative usage of a cancelled turn, unless a usage event already reported it.
+        @default final_usage: token-usage?,
+        /// Provider billing evidence of a cancelled turn that no event reported, if capture was
+        /// requested.
+        @default @secret final_original_usage: session.original-usage?,
     }
 
     /// Optional local model-choice extension response.
@@ -2104,8 +2110,8 @@ interface model-provider {
     command validate_config(request: validate-config-request) -> validate-config-response;
     /// Required. Serve one model turn: emit ordered normalized events, starting with
     /// `turn_started` and ending at a terminal event, then return the terminal outcome.
-    /// Cancelling the call cancels the turn; the provider stops promptly and cleans up as the
-    /// call unwinds. Events flow at the consumer's pace: emitting waits for its credit.
+    /// Cancelling the call cancels the turn; the provider stops promptly, cleans up as the call
+    /// unwinds and returns the turn's final billing in its response. Events flow at the consumer's pace: emitting waits for its credit.
     command run_turn(request: model-turn-request) -> run-turn-response emits provider-turn-event;
     /// Optional. Check the exact model against the provider's authoritative local catalog
     /// without credentials or network; unknown surfaces stay unknown and never select a

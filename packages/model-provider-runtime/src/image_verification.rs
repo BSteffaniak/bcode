@@ -898,7 +898,7 @@ mod tests {
             if cancellation.is_cancelled() {
                 self.cancels += 1;
             }
-            Ok(bcode_model::RunTurnResponse { stop_reason: None })
+            Ok(bcode_model::RunTurnResponse::default())
         }
 
         fn invoke(

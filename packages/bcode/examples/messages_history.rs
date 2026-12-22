@@ -30,11 +30,7 @@ impl ModelProviderInvoker for HistoryAwareProvider {
         events.emit(ProviderTurnEvent::TurnFinished {
             stop_reason: StopReason::EndTurn,
         });
-        Box::pin(async {
-            Ok(RunTurnResponse {
-                stop_reason: Some(StopReason::EndTurn),
-            })
-        })
+        Box::pin(async { Ok(RunTurnResponse::stopped(StopReason::EndTurn)) })
     }
 }
 

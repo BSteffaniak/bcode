@@ -3243,14 +3243,10 @@ fn stream_fake_turn_events(
             turn.cancel();
             let stop_reason = forward_events(turn.drain(), &mut positions, events)
                 .unwrap_or(StopReason::Cancelled);
-            return RunTurnResponse {
-                stop_reason: Some(stop_reason),
-            };
+            return RunTurnResponse::stopped(stop_reason);
         }
         if let Some(stop_reason) = forward_events(turn.drain(), &mut positions, events) {
-            return RunTurnResponse {
-                stop_reason: Some(stop_reason),
-            };
+            return RunTurnResponse::stopped(stop_reason);
         }
         let _cancelled = cancellation.wait_cancelled(FAKE_TURN_DRAIN_INTERVAL);
     }

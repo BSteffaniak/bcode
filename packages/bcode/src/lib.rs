@@ -5152,9 +5152,9 @@ impl ModelProviderInvoker for PluginModelProviderInvoker {
                         if !events.emit(event) {
                             // The runtime stopped consuming this turn; dropping the invocation
                             // cancels the plugin's work.
-                            return Ok(RunTurnResponse {
-                                stop_reason: Some(bcode_model::StopReason::Cancelled),
-                            });
+                            return Ok(RunTurnResponse::stopped(
+                                bcode_model::StopReason::Cancelled,
+                            ));
                         }
                     }
                     bcode_plugin::StreamingServiceInvocationEvent::Response(response) => {
@@ -9317,13 +9317,12 @@ impl Agent {
                 };
                 response
             } else {
-                let runtime_response = self
-                    .run_provider_tool_loop(
-                        provider,
-                        request.clone(),
-                        Arc::clone(&self.invocation_event_sink),
-                    )
-                    .await;
+                let runtime_response = Box::pin(self.run_provider_tool_loop(
+                    provider,
+                    request.clone(),
+                    Arc::clone(&self.invocation_event_sink),
+                ))
+                .await;
                 let runtime_response = runtime_response?;
                 let mut response = GenerateTextResponse::from(runtime_response);
                 if let Some(miss) = miss {

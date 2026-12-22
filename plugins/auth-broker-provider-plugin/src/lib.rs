@@ -516,9 +516,7 @@ impl AuthBrokerProviderPlugin {
         // Always release the broker turn, whatever ended the stream.
         let released = self.release(&turn_id, broker);
         match (streamed, released) {
-            (Ok(stop_reason), _) => Ok(model::RunTurnResponse {
-                stop_reason: Some(stop_reason),
-            }),
+            (Ok(stop_reason), _) => Ok(model::RunTurnResponse::stopped(stop_reason)),
             (Err(_), Err(cleanup)) => Err(cleanup),
             (Err(error), Ok(())) => Err(error),
         }

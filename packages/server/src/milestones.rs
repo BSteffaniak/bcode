@@ -631,9 +631,9 @@ mod tests {
                 );
                 return bcode_plugin_sdk::endpoint_response::<
                     bcode_model::contract::client::RunTurnEndpoint,
-                >(&bcode_model::RunTurnResponse {
-                    stop_reason: Some(bcode_model::StopReason::EndTurn),
-                });
+                >(&bcode_model::RunTurnResponse::stopped(
+                    bcode_model::StopReason::EndTurn,
+                ));
             }
             for event in [
                 ProviderTurnEvent::Usage {
@@ -653,9 +653,7 @@ mod tests {
                     .emit(&bcode_model::encode_turn_event(&event).unwrap());
             }
             bcode_plugin_sdk::endpoint_response::<bcode_model::contract::client::RunTurnEndpoint>(
-                &bcode_model::RunTurnResponse {
-                    stop_reason: Some(bcode_model::StopReason::EndTurn),
-                },
+                &bcode_model::RunTurnResponse::stopped(bcode_model::StopReason::EndTurn),
             )
         }
     }

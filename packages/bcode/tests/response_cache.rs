@@ -215,9 +215,9 @@ impl ModelProviderInvoker for CountingProvider {
                 let batch: Vec<bcode::ProviderTurnEvent> = std::mem::take(&mut self.events);
                 if batch.is_empty() {
                     cancellation.cancelled().await;
-                    return Ok(bcode::RunTurnResponse {
-                        stop_reason: Some(bcode::StopReason::Cancelled),
-                    });
+                    return Ok(bcode::RunTurnResponse::stopped(
+                        bcode::StopReason::Cancelled,
+                    ));
                 }
                 for event in batch {
                     let stop_reason = match &event {
@@ -228,7 +228,10 @@ impl ModelProviderInvoker for CountingProvider {
                     };
                     events.emit(event);
                     if stop_reason.is_some() {
-                        return Ok(bcode::RunTurnResponse { stop_reason });
+                        return Ok(bcode::RunTurnResponse {
+                            stop_reason,
+                            ..bcode::RunTurnResponse::default()
+                        });
                     }
                 }
             }
@@ -398,9 +401,9 @@ impl ModelProviderInvoker for SharedProvider {
                 let batch: Vec<bcode::ProviderTurnEvent> = std::mem::take(&mut self.events);
                 if batch.is_empty() {
                     cancellation.cancelled().await;
-                    return Ok(bcode::RunTurnResponse {
-                        stop_reason: Some(bcode::StopReason::Cancelled),
-                    });
+                    return Ok(bcode::RunTurnResponse::stopped(
+                        bcode::StopReason::Cancelled,
+                    ));
                 }
                 for event in batch {
                     let stop_reason = match &event {
@@ -411,7 +414,10 @@ impl ModelProviderInvoker for SharedProvider {
                     };
                     events.emit(event);
                     if stop_reason.is_some() {
-                        return Ok(bcode::RunTurnResponse { stop_reason });
+                        return Ok(bcode::RunTurnResponse {
+                            stop_reason,
+                            ..bcode::RunTurnResponse::default()
+                        });
                     }
                 }
             }
@@ -817,9 +823,7 @@ impl ModelProviderInvoker for JsonProvider {
             events.emit(ProviderTurnEvent::TurnFinished {
                 stop_reason: StopReason::EndTurn,
             });
-            Ok(bcode::RunTurnResponse {
-                stop_reason: Some(StopReason::EndTurn),
-            })
+            Ok(bcode::RunTurnResponse::stopped(StopReason::EndTurn))
         })
     }
 }
@@ -944,9 +948,9 @@ impl ModelProviderInvoker for ToolLoopProvider {
                 let batch: Vec<bcode::ProviderTurnEvent> = std::mem::take(&mut self.events);
                 if batch.is_empty() {
                     cancellation.cancelled().await;
-                    return Ok(bcode::RunTurnResponse {
-                        stop_reason: Some(bcode::StopReason::Cancelled),
-                    });
+                    return Ok(bcode::RunTurnResponse::stopped(
+                        bcode::StopReason::Cancelled,
+                    ));
                 }
                 for event in batch {
                     let stop_reason = match &event {
@@ -957,7 +961,10 @@ impl ModelProviderInvoker for ToolLoopProvider {
                     };
                     events.emit(event);
                     if stop_reason.is_some() {
-                        return Ok(bcode::RunTurnResponse { stop_reason });
+                        return Ok(bcode::RunTurnResponse {
+                            stop_reason,
+                            ..bcode::RunTurnResponse::default()
+                        });
                     }
                 }
             }
@@ -1026,9 +1033,9 @@ impl ModelProviderInvoker for StructuredToolLoopProvider {
                 let batch: Vec<bcode::ProviderTurnEvent> = std::mem::take(&mut self.events);
                 if batch.is_empty() {
                     cancellation.cancelled().await;
-                    return Ok(bcode::RunTurnResponse {
-                        stop_reason: Some(bcode::StopReason::Cancelled),
-                    });
+                    return Ok(bcode::RunTurnResponse::stopped(
+                        bcode::StopReason::Cancelled,
+                    ));
                 }
                 for event in batch {
                     let stop_reason = match &event {
@@ -1039,7 +1046,10 @@ impl ModelProviderInvoker for StructuredToolLoopProvider {
                     };
                     events.emit(event);
                     if stop_reason.is_some() {
-                        return Ok(bcode::RunTurnResponse { stop_reason });
+                        return Ok(bcode::RunTurnResponse {
+                            stop_reason,
+                            ..bcode::RunTurnResponse::default()
+                        });
                     }
                 }
             }

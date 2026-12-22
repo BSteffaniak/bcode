@@ -2408,18 +2408,14 @@ fn stream_turn_events(
             }
             let stop_reason =
                 forward_events(produced, &mut positions, events).unwrap_or(StopReason::Cancelled);
-            return RunTurnResponse {
-                stop_reason: Some(stop_reason),
-            };
+            return RunTurnResponse::stopped(stop_reason);
         }
         if let Some(stop_reason) = forward_events(turn.drain(), &mut positions, events) {
             if stop_reason == StopReason::Cancelled {
                 // A stream the host ended stops the request too.
                 turn.cancel();
             }
-            return RunTurnResponse {
-                stop_reason: Some(stop_reason),
-            };
+            return RunTurnResponse::stopped(stop_reason);
         }
         let _cancelled = cancellation.wait_cancelled(TURN_DRAIN_INTERVAL);
     }

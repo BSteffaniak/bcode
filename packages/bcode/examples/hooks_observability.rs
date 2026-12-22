@@ -44,9 +44,7 @@ impl ModelProviderInvoker for ExampleProvider {
             for event in self.events.drain(..) {
                 events.emit(event);
             }
-            Ok(RunTurnResponse {
-                stop_reason: Some(StopReason::EndTurn),
-            })
+            Ok(RunTurnResponse::stopped(StopReason::EndTurn))
         })
     }
 }

@@ -295,12 +295,13 @@ where
                     };
                     if !events.emit(event) {
                         // The consumer abandoned the turn; stop the provider.
-                        return Ok(RunTurnResponse {
-                            stop_reason: Some(StopReason::Cancelled),
-                        });
+                        return Ok(RunTurnResponse::stopped(StopReason::Cancelled));
                     }
                     if stop_reason.is_some() {
-                        return Ok(RunTurnResponse { stop_reason });
+                        return Ok(RunTurnResponse {
+                            stop_reason,
+                            ..RunTurnResponse::default()
+                        });
                     }
                 }
                 let Some(running) = execution.as_mut() else {

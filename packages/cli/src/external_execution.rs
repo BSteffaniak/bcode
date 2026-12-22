@@ -294,9 +294,9 @@ mod tests {
             ] {
                 events.emit(&event).unwrap();
             }
-            Ok(bcode_model::RunTurnResponse {
-                stop_reason: Some(bcode_model::StopReason::EndTurn),
-            })
+            Ok(bcode_model::RunTurnResponse::stopped(
+                bcode_model::StopReason::EndTurn,
+            ))
         }
     }
 

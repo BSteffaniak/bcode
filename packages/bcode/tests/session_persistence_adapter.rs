@@ -52,9 +52,9 @@ impl ModelProviderInvoker for TextProvider {
                 ];
                 if batch.is_empty() {
                     cancellation.cancelled().await;
-                    return Ok(bcode::RunTurnResponse {
-                        stop_reason: Some(bcode::StopReason::Cancelled),
-                    });
+                    return Ok(bcode::RunTurnResponse::stopped(
+                        bcode::StopReason::Cancelled,
+                    ));
                 }
                 for event in batch {
                     let stop_reason = match &event {
@@ -65,7 +65,10 @@ impl ModelProviderInvoker for TextProvider {
                     };
                     events.emit(event);
                     if stop_reason.is_some() {
-                        return Ok(bcode::RunTurnResponse { stop_reason });
+                        return Ok(bcode::RunTurnResponse {
+                            stop_reason,
+                            ..bcode::RunTurnResponse::default()
+                        });
                     }
                 }
             }

@@ -573,9 +573,7 @@ fn cancelled_turn(events: &ProviderTurnEventSink) -> RunTurnResponse {
     events.emit(ProviderTurnEvent::TurnFinished {
         stop_reason: StopReason::Cancelled,
     });
-    RunTurnResponse {
-        stop_reason: Some(StopReason::Cancelled),
-    }
+    RunTurnResponse::stopped(StopReason::Cancelled)
 }
 
 impl ModelProviderInvoker for ScriptedProvider {
@@ -637,7 +635,10 @@ impl ModelProviderInvoker for ScriptedProvider {
                         }
                         if stop_reason.is_some() {
                             release.completed = true;
-                            return Ok(RunTurnResponse { stop_reason });
+                            return Ok(RunTurnResponse {
+                                stop_reason,
+                                ..RunTurnResponse::default()
+                            });
                         }
                     }
                     ScriptedProviderAction::Delay(delay) => {

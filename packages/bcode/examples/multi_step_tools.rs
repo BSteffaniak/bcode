@@ -71,11 +71,7 @@ impl ModelProviderInvoker for ToolThenTextProvider {
             events.emit(event);
         }
         events.emit(ProviderTurnEvent::TurnFinished { stop_reason });
-        Box::pin(async move {
-            Ok(RunTurnResponse {
-                stop_reason: Some(stop_reason),
-            })
-        })
+        Box::pin(async move { Ok(RunTurnResponse::stopped(stop_reason)) })
     }
 }
 

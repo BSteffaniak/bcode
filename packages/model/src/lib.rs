@@ -177,6 +177,17 @@ pub fn decode_turn_event(payload: &[u8]) -> Result<ProviderTurnEvent, String> {
     Ok(event)
 }
 
+impl RunTurnResponse {
+    /// A turn that ended with `stop_reason` and reported everything else through its events.
+    #[must_use]
+    pub fn stopped(stop_reason: StopReason) -> Self {
+        Self {
+            stop_reason: Some(stop_reason),
+            ..Self::default()
+        }
+    }
+}
+
 impl ProviderRetryRuleMatch {
     /// Return whether this matcher has at least one configured condition.
     #[must_use]

@@ -21986,7 +21986,8 @@ async fn stream_model_turn_events(
     (assistant, outcome)
 }
 
-/// Give provider cancellation finalizers a bounded opportunity to deliver billing evidence.
+/// Give provider cancellation finalizers a bounded opportunity to deliver billing evidence, as
+/// events it emitted before the cancellation or in the response that ends the call.
 /// Only usage is accepted here: late text/tools must not reopen terminal execution.
 async fn drain_interrupted_request_usage(
     state: &ServerState,
@@ -22052,7 +22053,10 @@ async fn receive_final_billing_usage(
         for _ in 0..128 {
             let payload = match invocation.next_event().await {
                 Ok(StreamingServiceInvocationEvent::Event(payload)) => payload,
-                Ok(StreamingServiceInvocationEvent::Response(_)) | Err(_) => break,
+                Ok(StreamingServiceInvocationEvent::Response(response)) => {
+                    return response_billing_usage(&response.ok()?, provider, original);
+                }
+                Err(_) => break,
             };
             match bcode_model::decode_turn_event(&payload) {
                 Ok(ProviderTurnEvent::OriginalUsage { original: report }) => {
@@ -22074,6 +22078,23 @@ async fn receive_final_billing_usage(
     .await
     .ok()
     .flatten()
+}
+
+/// The final billing a cancelled turn's response carries. The response ends the call, so its
+/// usage is terminal.
+fn response_billing_usage(
+    response: &bcode_plugin_sdk::ServiceResponse,
+    provider: &str,
+    original: &mut Option<bcode_session_models::OriginalUsage>,
+) -> Option<TokenUsage> {
+    if response.error.is_some() {
+        return None;
+    }
+    let response = bcode_model::decode_run_turn_response(&response.payload).ok()?;
+    if let Some(report) = response.final_original_usage {
+        bcode_model_provider_runtime::receive_original_usage(provider, original, report).ok()?;
+    }
+    response.final_usage
 }
 
 const fn model_event_is_progress(event: &ProviderTurnEvent) -> bool {
@@ -52390,6 +52411,37 @@ library = "test"
                 stop_reason: bcode_model::StopReason::Cancelled,
             }),
             Some(final_usage)
+        );
+    }
+
+    #[test]
+    fn cancellation_billing_reads_the_response_that_ends_the_call() {
+        use bcode_model::contract::client::RunTurnEndpoint;
+        let usage = TokenUsage {
+            total_tokens: Some(21),
+            ..TokenUsage::default()
+        };
+        let billed = |response: bcode_plugin_sdk::ServiceResponse| {
+            response_billing_usage(&response, "provider", &mut None)
+        };
+        assert_eq!(
+            billed(bcode_plugin_sdk::endpoint_response::<RunTurnEndpoint>(
+                &bcode_model::RunTurnResponse {
+                    final_usage: Some(usage.clone()),
+                    ..bcode_model::RunTurnResponse::stopped(bcode_model::StopReason::Cancelled)
+                }
+            )),
+            Some(usage)
+        );
+        assert_eq!(
+            billed(bcode_plugin_sdk::endpoint_response::<RunTurnEndpoint>(
+                &bcode_model::RunTurnResponse::stopped(bcode_model::StopReason::Cancelled)
+            )),
+            None
+        );
+        assert_eq!(
+            billed(bcode_plugin_sdk::ServiceResponse::error("failed", "failed")),
+            None
         );
     }
 

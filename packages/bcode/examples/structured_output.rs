@@ -41,9 +41,7 @@ impl ModelProviderInvoker for JsonProvider {
             events.emit(ProviderTurnEvent::TurnFinished {
                 stop_reason: StopReason::EndTurn,
             });
-            Ok(RunTurnResponse {
-                stop_reason: Some(StopReason::EndTurn),
-            })
+            Ok(RunTurnResponse::stopped(StopReason::EndTurn))
         })
     }
 }
