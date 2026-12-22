@@ -618,17 +618,13 @@ impl WorkflowUi {
 
     /// Run a panel command (`ctrl+w` …) for `stroke`, if it is one.
     pub(crate) fn panel_key(&mut self, stroke: KeyStroke) -> Option<Response> {
-        let restorable = {
-            let layout = self.panels.layout.borrow();
-            layout.maximized().is_some()
-                || layout.mode() == bmux_tui_components::panel_layout::PanelMode::Zoom
-        };
-        // `esc` restores a maximized pane, and is the application's otherwise.
-        if stroke.key == bmux_keyboard::KeyCode::Escape
-            && self.panels.pending.is_empty()
-            && !restorable
-        {
-            return None;
+        // `esc` restores a maximized or zoomed pane, and is the application's otherwise.
+        if stroke.key == bmux_keyboard::KeyCode::Escape && self.panels.pending.is_empty() {
+            self.sync_panels();
+            let restore = bmux_tui_components::panel_layout::PanelCommand::RestoreMaximized;
+            self.panels.layout.borrow_mut().command(restore).ok()?;
+            self.panel_events();
+            return Some(Response::REDRAW);
         }
         let pending = !self.panels.pending.is_empty();
         let mut keys = std::mem::take(&mut self.panels.pending);
