@@ -9364,6 +9364,17 @@ library = "libexample_plugin.dylib"
         ActivatedNativeTestPlugin(Arc::new(plugin))
     }
 
+    /// Answer as a host that cannot leave a question open, so the tool asks and waits instead.
+    fn without_background_interactions(
+        request: &ServiceBridgeRequest,
+    ) -> Option<ServiceBridgeResponse> {
+        matches!(request, ServiceBridgeRequest::InvokeService(_)).then_some(
+            ServiceBridgeResponse::Service(
+                bcode_tool::ToolInvocationServiceResolution::Unsupported,
+            ),
+        )
+    }
+
     fn assert_question_exchange_plugin(plugin: &LoadedPlugin) {
         let request = bcode_tool::ToolInvocationRequest {
             tool_call_id: "question-call".to_string(),
@@ -9387,6 +9398,9 @@ library = "libexample_plugin.dylib"
                 request.payload,
                 |_| {},
                 |request, _| {
+                    if let Some(response) = without_background_interactions(&request) {
+                        return Ok(response);
+                    }
                     requests.push(request);
                     Ok(ServiceBridgeResponse::Exchange(
                         bcode_tool::ToolExchangeResolution::Responded {
@@ -9443,6 +9457,9 @@ library = "libexample_plugin.dylib"
                 request.payload,
                 |_| {},
                 |request, _| {
+                    if let Some(response) = without_background_interactions(&request) {
+                        return Ok(response);
+                    }
                     bridge_started_tx
                         .send(())
                         .expect("question bridge start should be observed");
