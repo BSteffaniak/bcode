@@ -8,8 +8,8 @@
 //! bounded ledger, so the current ledger is the latest such event and is read without replaying
 //! history. The event uses the [`crate::OUTCOME_LEDGER`] storage feature.
 //!
-//! A bounded [`LedgerSummary`] of the ledger is offered to settled-turn reviewers (such as the
-//! continuation gate) and to `harness.context`.
+//! A bounded [`LedgerSummary`] of the ledger is offered to settled-turn reviewers and to
+//! `harness.context`.
 
 use serde::{Deserialize, Serialize};
 
@@ -551,8 +551,8 @@ pub struct NativeLedgerResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<NativeLedgerSkipped>,
     /// The calling session is a delegated child with no delegated work of its own (no active
-    /// children and no queue tasks): a worker, whose ledger the continuation gate does not act
-    /// on and whose outcome reaches its coordinator through its final response.
+    /// children and no queue tasks): a worker, whose outcome reaches its coordinator through its
+    /// final response.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegated_worker: bool,
 }

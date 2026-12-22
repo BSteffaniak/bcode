@@ -413,6 +413,46 @@ pub async fn end_interrupted_turn(
     session_id: SessionId,
     turn_id: &str,
 ) -> Result<bool, super::ServerError> {
+    let ended = end_orphaned_turn(state, session_id, turn_id, false).await?;
+    if ended {
+        // Wake the actor so the next FIFO item can run.
+        let _handle = live_submission_runtime(state, session_id).await;
+    }
+    Ok(ended)
+}
+
+/// End the interrupted queue head when it had only been waiting for work to report
+/// ([`super::open_work`]): its model had answered and nothing of its own was running, so the
+/// daemon that ran it lost nothing. False leaves the turn for its user to decide. Called by the
+/// session's own actor, which then looks for its next input.
+///
+/// # Errors
+/// Returns storage, ownership, concurrent-change, and incomplete-evidence errors.
+pub async fn end_waiting_turn(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    turn_id: &str,
+) -> Result<bool, super::ServerError> {
+    if super::provider_retry_recovery::is_recovering(state, session_id, turn_id).await?
+        || !state
+            .sessions
+            .interrupted_recovery_work(session_id)
+            .await?
+            .tools
+            .is_empty()
+        || !super::open_work::was_only_waiting(state, session_id).await?
+    {
+        return Ok(false);
+    }
+    end_orphaned_turn(state, session_id, turn_id, true).await
+}
+
+async fn end_orphaned_turn(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    turn_id: &str,
+    completed: bool,
+) -> Result<bool, super::ServerError> {
     use bcode_session_models::SessionEventKind;
 
     let _ownership = state
@@ -482,7 +522,15 @@ pub async fn end_interrupted_turn(
     {
         return Ok(false);
     }
-    let events = interrupted_terminal_events(state, session_id, turn_id, generation).await?;
+    let mut events = interrupted_terminal_events(state, session_id, turn_id, generation).await?;
+    if completed
+        && let Some(SessionEventKind::ModelTurnFinished {
+            outcome, message, ..
+        }) = events.last_mut()
+    {
+        *outcome = bcode_session_models::ModelTurnOutcome::Completed;
+        *message = None;
+    }
     let mut expected_generation = generation;
     for kind in events {
         let permission = match &kind {
@@ -503,7 +551,6 @@ pub async fn end_interrupted_turn(
         }
     }
     drop(admission_guard);
-    let _handle = live_submission_runtime(state, session_id).await;
     Ok(true)
 }
 

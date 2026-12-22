@@ -12,9 +12,7 @@
 //! * [`commands`]: `/loop` and `/goal`, which start those templates through the workflow
 //!   service, and `bcode goal` on the command line;
 //! * [`continuation`]: continuing a finished run and answering a goal's clarification;
-//! * [`session_progress`] and [`tool_result_triage`]: advisory services for ordinary sessions;
-//! * [`continuation_gate`]: a settled-turn observer that keeps coordinator sessions from ending
-//!   a turn while requested work remains actionable.
+//! * [`session_progress`] and [`tool_result_triage`]: advisory services for ordinary sessions.
 
 use bcode_plugin_sdk::loop_advisory::{progress_contract, triage_contract};
 use bcode_plugin_sdk::prelude::*;
@@ -23,7 +21,6 @@ use bcode_workflow_models::contract::{step, template};
 mod cli;
 pub mod commands;
 pub mod continuation;
-pub mod continuation_gate;
 pub mod judge;
 pub mod runs;
 /// Typed advisory progress service for ordinary sessions.
@@ -76,9 +73,6 @@ impl ConcurrentRustPlugin for LoopPlugin {
             {
                 tool_result_triage::invoke(&context)
             }
-            bcode_plugin_sdk::settled_turn::contract::INTERFACE_ID_STR => {
-                continuation_gate::invoke(&context)
-            }
             step::INTERFACE_ID_STR => judge::invoke(&context),
             template::INTERFACE_ID_STR => templates::invoke(&context),
             _ if command_service::is_command_request(request) => {
@@ -118,7 +112,6 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         cli: Some(cli_registration()),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
-    .with_service_contract(bcode_plugin_sdk::settled_turn::service_contract())
     .with_service_contract(bcode_plugin_sdk::loop_advisory::progress_service_contract())
     .with_service_contract(bcode_plugin_sdk::loop_advisory::triage_service_contract())
     .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(

@@ -182,6 +182,14 @@ impl Fixture {
     }
 
     fn register(&self, job_id: &str) -> ToolInvocationServiceResolution {
+        self.register_holding(job_id, None)
+    }
+
+    fn register_holding(
+        &self,
+        job_id: &str,
+        holds_turn: Option<bool>,
+    ) -> ToolInvocationServiceResolution {
         register(
             &self.state,
             self.session,
@@ -192,7 +200,9 @@ impl Fixture {
                 route_id: None,
                 interface_id: host_contract::INTERFACE_ID_STR.into(),
                 operation: host_contract::OP_REGISTER.as_str().into(),
-                payload: serde_json::json!({ "request": { "job_id": job_id } }),
+                payload: serde_json::json!({
+                    "request": { "job_id": job_id, "holds_turn": holds_turn }
+                }),
             },
         )
     }
@@ -214,6 +224,7 @@ impl Fixture {
                 plugin_id: PLUGIN.into(),
                 job_id: job_id.into(),
                 session_id: session,
+                holds_turn: true,
             },
         )
         .unwrap();
@@ -330,7 +341,7 @@ async fn ending_the_session_terminates_its_jobs() {
     fixture
         .state
         .background_jobs
-        .bind(PLUGIN, "job-other", other, None)
+        .bind(PLUGIN, "job-other", other, true, None)
         .unwrap();
 
     end_session(&fixture.state, fixture.session).await;
@@ -355,16 +366,23 @@ async fn ending_the_session_terminates_its_jobs() {
 fn registrations_are_unique_and_bounded() {
     let jobs = BackgroundJobs::default();
     let session = SessionId::new();
-    jobs.bind(PLUGIN, "job", session, None).unwrap();
-    assert!(jobs.bind(PLUGIN, "job", SessionId::new(), None).is_err());
+    jobs.bind(PLUGIN, "job", session, true, None).unwrap();
+    assert!(
+        jobs.bind(PLUGIN, "job", SessionId::new(), true, None)
+            .is_err()
+    );
     // The same identifier from another plugin is a different job.
-    jobs.bind("bcode.other", "job", session, None).unwrap();
+    jobs.bind("bcode.other", "job", session, true, None)
+        .unwrap();
     for index in 2..MAX_FOLLOWED_JOBS {
-        jobs.bind(PLUGIN, &format!("job-{index}"), session, None)
+        jobs.bind(PLUGIN, &format!("job-{index}"), session, true, None)
             .unwrap();
     }
     assert_eq!(jobs.active_count(), MAX_FOLLOWED_JOBS);
-    assert!(jobs.bind(PLUGIN, "one-too-many", session, None).is_err());
+    assert!(
+        jobs.bind(PLUGIN, "one-too-many", session, true, None)
+            .is_err()
+    );
     assert_eq!(jobs.take_session(session).len(), MAX_FOLLOWED_JOBS);
     assert_eq!(jobs.active_count(), 0);
 }
@@ -432,6 +450,7 @@ async fn a_registration_another_daemon_holds_is_left_to_it() {
             plugin_id: PLUGIN.into(),
             job_id: "job-held".into(),
             session_id: fixture.session,
+            holds_turn: true,
         },
     )
     .unwrap();
@@ -496,5 +515,189 @@ async fn ending_the_session_removes_the_registrations_of_its_jobs() {
     assert!(fixture.registration_path("job-registered").exists());
     end_session(&fixture.state, fixture.session).await;
     assert!(!fixture.registration_path("job-registered").exists());
+    drop(fixture);
+}
+
+/// Submit `text` to the fixture session, steering its live turn or as a turn of its own.
+async fn submit(fixture: &Fixture, text: &str, steer: bool) {
+    crate::enqueue_prompt_submission(
+        &fixture.state,
+        fixture.session,
+        bcode_session_models::ClientId::new(),
+        bcode_session_models::SubmissionId(format!("test-{}", SessionId::new())),
+        text.into(),
+        if steer {
+            bcode_session_models::SubmissionPlacement::Steer
+        } else {
+            bcode_session_models::SubmissionPlacement::FollowUp
+        },
+        false,
+        bcode_session_models::TurnAdmissionMetadata::default(),
+    )
+    .await
+    .expect("accepted");
+}
+
+/// Provider answers and finished turns of the session so far.
+async fn answers_and_finished(fixture: &Fixture) -> (usize, usize) {
+    let history = fixture
+        .state
+        .sessions
+        .session_history(fixture.session)
+        .await
+        .unwrap();
+    let count = |matches: fn(&SessionEventKind) -> bool| {
+        history.iter().filter(|event| matches(&event.kind)).count()
+    };
+    (
+        count(|kind| {
+            matches!(
+                kind,
+                SessionEventKind::PositionedAssistantResponseSegment { .. }
+            )
+        }),
+        count(|kind| matches!(kind, SessionEventKind::ModelTurnFinished { .. })),
+    )
+}
+
+async fn until(fixture: &Fixture, what: &str, expected: (usize, usize)) {
+    let reached = tokio::time::timeout(Duration::from_secs(30), async {
+        while answers_and_finished(fixture).await != expected {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        reached.is_ok(),
+        "{what}: expected {expected:?}, got {:?}",
+        answers_and_finished(fixture).await
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_sleeps_until_its_job_reports_and_wakes_for_the_user() {
+    let fixture = Box::pin(Fixture::new()).await;
+    let (answers, finished) = answers_and_finished(&fixture).await;
+    set_job("job-sleep", StatusResponse::Running);
+    assert!(responded(&fixture.register("job-sleep")));
+    submit(&fixture, "echo-all start", false).await;
+    until(&fixture, "the model answers", (answers + 1, finished)).await;
+    // The turn stays open and asks the model nothing.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        answers_and_finished(&fixture).await,
+        (answers + 1, finished)
+    );
+
+    // A message from the user wakes the same turn, which then sleeps again.
+    submit(&fixture, "echo-all how is it going", true).await;
+    until(&fixture, "the user is answered", (answers + 2, finished)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        answers_and_finished(&fixture).await,
+        (answers + 2, finished)
+    );
+
+    // The exit wakes it once more; nothing is open then, so it ends.
+    set_job("job-sleep", exited("job-sleep exited with status 0"));
+    until(&fixture, "the turn ends", (answers + 3, finished + 1)).await;
+    assert_eq!(
+        notifications(&fixture.state, fixture.session).await.len(),
+        1
+    );
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_left_running_does_not_hold_the_turn() {
+    let fixture = Box::pin(Fixture::new()).await;
+    let (answers, finished) = answers_and_finished(&fixture).await;
+    set_job("job-server", StatusResponse::Running);
+    assert!(responded(&fixture.register("job-server")));
+    submit(&fixture, "echo-all start", false).await;
+    until(&fixture, "the model answers", (answers + 1, finished)).await;
+    // Released while the turn sleeps on it.
+    assert!(responded(
+        &fixture.register_holding("job-server", Some(false))
+    ));
+    until(&fixture, "the turn ends", (answers + 1, finished + 1)).await;
+    assert!(
+        fixture
+            .state
+            .background_jobs
+            .owner(PLUGIN, "job-server")
+            .is_some()
+    );
+    set_job("job-server", StatusResponse::Unknown);
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_input_runs_while_the_job_continues() {
+    let fixture = Box::pin(Fixture::new()).await;
+    let (answers, finished) = answers_and_finished(&fixture).await;
+    set_job("job-queued", StatusResponse::Running);
+    assert!(responded(&fixture.register("job-queued")));
+    submit(&fixture, "echo-all first", false).await;
+    until(&fixture, "the model answers", (answers + 1, finished)).await;
+    submit(&fixture, "echo-all second", false).await;
+    // The first turn makes room; the second sleeps on the same job.
+    until(&fixture, "the second runs", (answers + 2, finished + 1)).await;
+    set_job("job-queued", exited("job-queued exited"));
+    until(&fixture, "the second ends", (answers + 3, finished + 2)).await;
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_ledger_item_continues_the_turn_until_it_pauses_visibly() {
+    let fixture = Box::pin(Fixture::new()).await;
+    let (answers, finished) = answers_and_finished(&fixture).await;
+    let cancel_state = TurnCancelState::default();
+    let recorded = native_delegation::invocation(
+        &fixture.state,
+        native_delegation::Caller {
+            session_id: fixture.session,
+            plugin_id: "bcode.harness",
+            invocation_id: "ledger",
+            cancel_state: &cancel_state,
+        },
+        ToolInvocationServiceRequest {
+            request_id: "ledger".into(),
+            invocation_id: "ledger".into(),
+            route_id: Some(native_delegation_contract::INTERFACE_ID_STR.into()),
+            interface_id: native_delegation_contract::INTERFACE_ID_STR.into(),
+            operation: native_delegation_contract::OP_LEDGER.as_str().into(),
+            payload: serde_json::json!({ "request": {
+                "changes": [{"action": "add", "id": "docs", "text": "write the docs"}],
+            }}),
+        },
+    )
+    .await;
+    assert!(responded(&recorded), "{recorded:?}");
+    submit(&fixture, "echo-all start", false).await;
+    // The first answer and three continuations, all in one turn.
+    until(&fixture, "the turn pauses", (answers + 4, finished + 1)).await;
+    let history = fixture
+        .state
+        .sessions
+        .session_history(fixture.session)
+        .await
+        .unwrap();
+    assert!(history.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::SystemMessage { text, .. }
+            if text.contains("Paused with unfinished work") && text.contains("write the docs")
+    )));
+    // No message was invented on the user's behalf.
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| matches!(
+                &event.kind,
+                SessionEventKind::UserMessage { .. } | SessionEventKind::SubmissionAccepted { .. }
+            ))
+            .count(),
+        2
+    );
     drop(fixture);
 }

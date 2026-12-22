@@ -212,6 +212,8 @@ interface native-delegation {
         children: list<native-child-summary>,
         @default timed_out: bool,
         lanes: native-lane-facts?,
+        /// The wait returned early because a message from the user waits for the turn.
+        @default user_waiting: bool,
     }
 
     /// One child after a control operation.

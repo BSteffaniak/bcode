@@ -47,6 +47,9 @@ pub struct ShellRunArguments {
     /// Run as a background job instead of in the foreground terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
+    /// With `background`: the session's turn does not wait for the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leave_running: Option<bool>,
 }
 
 impl ShellRunArguments {

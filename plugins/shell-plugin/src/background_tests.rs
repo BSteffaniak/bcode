@@ -33,6 +33,10 @@ fn supervisor_process() {
 struct FakeHost {
     refuse: bool,
     registered: Mutex<Vec<String>>,
+    /// Jobs the session's turn does not wait for.
+    released: Mutex<Vec<String>>,
+    /// The user sent a message to the invoking turn.
+    user_waiting: std::sync::atomic::AtomicBool,
 }
 
 impl ProductHostBridge for FakeHost {
@@ -44,6 +48,14 @@ impl ProductHostBridge for FakeHost {
             return Err(ServiceBridgeError::Unavailable);
         };
         assert_eq!(request.interface_id, host_contract::INTERFACE_ID_STR);
+        if request.operation == host_contract::OP_INPUT_WAITING.as_str() {
+            let waiting = self.user_waiting.load(std::sync::atomic::Ordering::SeqCst);
+            return Ok(ServiceBridgeResponse::Service(
+                ToolInvocationServiceResolution::Responded {
+                    payload: json!({ "waiting": waiting }),
+                },
+            ));
+        }
         assert_eq!(request.operation, host_contract::OP_REGISTER.as_str());
         let host_contract::client::RegisterRequest { request: register } =
             serde_json::from_value(request.payload.clone()).unwrap();
@@ -54,6 +66,9 @@ impl ProductHostBridge for FakeHost {
                     message: "too many jobs".into(),
                 },
             ));
+        }
+        if register.holds_turn == Some(false) {
+            self.released.lock().unwrap().push(register.job_id.clone());
         }
         self.registered.lock().unwrap().push(register.job_id);
         Ok(ServiceBridgeResponse::Service(
@@ -173,6 +188,7 @@ impl Fixture {
                 invocation_id: "call-1",
                 bridge: &self.bridge,
                 artifact_dir: self.dir.path(),
+                holds_turn: true,
             },
             spawn,
             limits,
@@ -210,11 +226,24 @@ impl Fixture {
         value
     }
 
+    const fn caller(&self) -> Caller<'_> {
+        Caller {
+            invocation_id: "call-1",
+            bridge: &self.bridge,
+        }
+    }
+
     fn job(&self, session: &str, arguments: serde_json::Value) -> serde_json::Value {
         let arguments: JobArguments = serde_json::from_value(arguments).unwrap();
         let response = self
             .jobs
-            .job_tool(session, Some(self.artifacts()), &arguments, &never);
+            .job_tool(
+                session,
+                Some(self.artifacts()),
+                &self.caller(),
+                &arguments,
+                &never,
+            );
         serde_json::from_str(&response.output).unwrap()
     }
 
@@ -464,11 +493,42 @@ fn waits_are_bounded_and_cancellable_without_killing_the_job() {
         serde_json::from_value(json!({"job_id": id, "action": "wait"})).unwrap();
     let cancelled = fixture
         .jobs
-        .job_tool("session-a", None, &arguments, &|| true);
+        .job_tool("session-a", None, &fixture.caller(), &arguments, &|| true);
     assert!(started.elapsed() < Duration::from_secs(5));
     let cancelled: serde_json::Value = serde_json::from_str(&cancelled.output).unwrap();
     assert_eq!(cancelled["state"], "running");
     assert_eq!(cancelled["timed_out"], false);
+}
+
+#[test]
+fn a_wait_answers_when_the_user_sends_a_message() {
+    let fixture = Fixture::new();
+    let id = job_id(&fixture.start("sleep 30"));
+    fixture
+        .host
+        .user_waiting
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = Instant::now();
+    let waited = fixture.job(
+        "session-a",
+        json!({"job_id": id, "action": "wait", "timeout_ms": 25_000}),
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(waited["state"], "running");
+    assert_eq!(waited["timed_out"], false);
+}
+
+#[test]
+fn a_job_can_be_left_running_so_the_turn_need_not_wait() {
+    let fixture = Fixture::new();
+    let id = job_id(&fixture.start("sleep 30"));
+    assert!(fixture.host.released.lock().unwrap().is_empty());
+    let left = fixture.job(
+        "session-a",
+        json!({"job_id": id, "action": "leave_running"}),
+    );
+    assert_eq!(left["state"], "running");
+    assert_eq!(*fixture.host.released.lock().unwrap(), [id]);
 }
 
 #[test]

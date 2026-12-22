@@ -116,7 +116,7 @@ pub const DELEGATION_QUEUE: StorageFeature = StorageFeature {
 /// `outcome_ledger_changed` events: a coordinator's durable outcome ledger.
 ///
 /// Builds that do not know them keep them as inert history; nothing they append or derive
-/// depends on the ledger, and their continuation gate simply reviews without it.
+/// depends on the ledger.
 pub const OUTCOME_LEDGER: StorageFeature = StorageFeature {
     id: "outcome_ledger",
     class: StorageFeatureClass::Compat,

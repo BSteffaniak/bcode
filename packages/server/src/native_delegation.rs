@@ -1504,6 +1504,7 @@ async fn result(
         children: summaries,
         timed_out: false,
         lanes: None,
+        user_waiting: false,
     })
 }
 
@@ -1705,15 +1706,19 @@ async fn wait(
         let (summaries, observations) =
             observe_targets(state, caller.session_id, &mut targets).await;
         let satisfied = wait_satisfied(input.until, &summaries);
-        if satisfied || Instant::now() >= deadline {
+        // A wait must not keep the user's message from the turn.
+        let user_waiting =
+            !satisfied && crate::open_work::user_input_waiting(state, caller.session_id).await;
+        if satisfied || user_waiting || Instant::now() >= deadline {
             record_observations(state, caller.session_id, observations).await;
             let lanes =
                 crate::outcome_ledger::lane_facts(state, caller.session_id, caller.session_id)
                     .await;
             return Ok(NativeSummariesResponse {
                 children: summaries,
-                timed_out: !satisfied,
+                timed_out: !satisfied && !user_waiting,
                 lanes,
+                user_waiting,
             });
         }
         // Queue changes are not activity changes; a waited task is rechecked sooner.

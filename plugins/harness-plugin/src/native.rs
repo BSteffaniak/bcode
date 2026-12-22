@@ -422,7 +422,7 @@ pub fn delegate(
                 "target": NATIVE_TARGET,
                 "status": if response.reused { "already_submitted" } else { "submitted" },
                 "child": response.child,
-                "next": "The child runs in the background. Use harness.wait to block until it settles or needs attention, harness.result to check it, and harness.continue to send a follow-up. Its permission prompts and questions appear to the user in this session.",
+                "next": "The child runs in the background and its outcome is reported to you; continue with other work, or end your reply and the turn stays open until then. Use harness.wait only to block for it within this step, harness.result to check it, and harness.continue to send a follow-up. Its permission prompts and questions appear to the user in this session.",
             });
             if let Some(worktree) = response.worktree {
                 output["worktree"] = json!({
@@ -572,8 +572,10 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
             let mut output = json!({
                 "timed_out": response.timed_out,
                 "children": [],
-                "next": if response.timed_out {
-                    "No child reached the condition before the deadline; wait again or check harness.result."
+                "next": if response.user_waiting {
+                    "Returned early: the user sent a message, which follows. Handle it first. The children keep running, and their results are reported to you, so waiting again is not necessary."
+                } else if response.timed_out {
+                    "No child reached the condition before the deadline. Waiting again is not necessary: do other work, or end your reply; the turn stays open without cost and each child's result is reported to you when it settles."
                 } else {
                     "Review each child's status and latest_result; a failed child reports why in failure. needs_attention means the user must answer a prompt in this session (pending says what is asked). A queued task has not started yet; a blocked one reports why in failure and starts only after harness.dequeue reprioritizes it. A shortened latest_result (latest_result_truncated) is available in full from harness.result."
                 },

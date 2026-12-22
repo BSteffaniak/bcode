@@ -49,6 +49,14 @@ A job:
 A command that exits before `shell.run` returns reports `state: "exited"` and its exit code
 directly.
 
+## Jobs and the turn
+
+A running job keeps the session's turn open: when the model ends its reply, the turn sleeps
+without calling the model and wakes when the job ends (see [open work](open-work.md)). For a
+command meant to keep running, such as a server, start it with `leave_running: true`, or use
+`shell.job` with action `leave_running` later; its exit is still reported. A `wait` answers early
+when the user sends a message to the running turn.
+
 ## Exit notifications
 
 When a job ends, its session receives an automatic message (a session notification, see the

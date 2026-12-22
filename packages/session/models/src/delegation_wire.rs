@@ -496,6 +496,7 @@ impl From<crate::delegation::NativeSummariesResponse> for wire::NativeSummariesR
             children: into_all(value.children),
             timed_out: value.timed_out,
             lanes: value.lanes.map(Into::into),
+            user_waiting: value.user_waiting,
         }
     }
 }
@@ -506,6 +507,7 @@ impl From<wire::NativeSummariesResponse> for crate::delegation::NativeSummariesR
             children: into_all(value.children),
             timed_out: value.timed_out,
             lanes: value.lanes.map(Into::into),
+            user_waiting: value.user_waiting,
         }
     }
 }

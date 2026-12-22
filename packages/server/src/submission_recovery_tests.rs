@@ -1529,7 +1529,7 @@ async fn an_unresolved_activation_outranks_older_input_that_was_passed_over() {
             .create_session(None, std::env::current_dir().unwrap())
             .await
             .unwrap();
-        let state = crate::tests::test_server_state_with_fake_provider(sessions);
+        let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
         accept(&state, session.id, "passed-over", false, None, None).await;
         let ran = accept(&state, session.id, "ran", false, None, None).await;
         accept(&state, session.id, "later", false, None, None).await;
@@ -1556,4 +1556,135 @@ async fn an_unresolved_activation_outranks_older_input_that_was_passed_over() {
         );
         drop(state);
     }
+}
+
+/// A turn whose model had answered was only waiting for work to report. The next daemon ends
+/// it, so its session's queue does not wait for someone to cancel it.
+#[tokio::test]
+async fn a_turn_interrupted_while_only_waiting_is_ended_but_unfinished_ones_are_not() {
+    let directory = tempfile::tempdir().unwrap();
+    let sessions = SessionManager::persistent(directory.path().join("sessions")).unwrap();
+    let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
+    for (answered, status_text) in [
+        (true, Some("waiting for 1 background job")),
+        (true, Some("")),
+        (true, None),
+        (false, None),
+    ] {
+        let waited = answered && status_text.is_some_and(|text| !text.is_empty());
+        let session = state
+            .sessions
+            .create_session(None, directory.path().to_owned())
+            .await
+            .unwrap()
+            .id;
+        let first = pending(&state, session, "start the build", false).await;
+        state
+            .sessions
+            .activate_submission(session, first.receipt.submission_id)
+            .await
+            .unwrap();
+        let turn_id = first.submission.target.turn_id().0.clone();
+        let mut events = vec![SessionEventKind::ModelTurnStarted {
+            turn_id: turn_id.clone(),
+        }];
+        if answered {
+            events.push(SessionEventKind::AssistantMessage {
+                text: "The build is running.".into(),
+            });
+        }
+        if let Some(message) = status_text {
+            events.push(SessionEventKind::RuntimeWorkProgress {
+                work_id: bcode_session_models::WorkId::new(format!("model_{turn_id}")),
+                message: message.into(),
+                progress_at_ms: None,
+                completed_units: None,
+                total_units: None,
+            });
+        }
+        for event in events {
+            state.sessions.append_event(session, event).await.unwrap();
+        }
+        assert_eq!(
+            crate::submission_recovery::end_waiting_turn(&state, session, &turn_id)
+                .await
+                .unwrap(),
+            waited
+        );
+        let expected = (!waited).then_some(SubmissionQueueBlocker::InterruptedTurn);
+        assert_eq!(status(&state, session).await.unwrap().blocker, expected);
+    }
+    state.request_shutdown();
+}
+
+/// Opening a session after a daemon stopped reports a turn that only waited as completed.
+#[tokio::test]
+async fn a_turn_that_only_waited_is_not_reported_as_failed_after_a_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let sessions = SessionManager::persistent(directory.path().join("sessions")).unwrap();
+    let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
+    for (status_text, expected) in [
+        (
+            "waiting for 1 background job",
+            crate::ModelTurnOutcome::Completed,
+        ),
+        ("", crate::ModelTurnOutcome::Error),
+    ] {
+        let session = state
+            .sessions
+            .create_session(None, directory.path().to_owned())
+            .await
+            .unwrap()
+            .id;
+        let first = pending(&state, session, "start the build", false).await;
+        state
+            .sessions
+            .activate_submission(session, first.receipt.submission_id)
+            .await
+            .unwrap();
+        let turn_id = first.submission.target.turn_id().0.clone();
+        let work_id = bcode_session_models::WorkId::new(format!("model_{turn_id}"));
+        for event in [
+            SessionEventKind::RuntimeWorkStarted {
+                work_id: work_id.clone(),
+                kind: bcode_session_models::RuntimeWorkKind::ModelTurn,
+                label: format!("model turn {turn_id}"),
+                parent_work_id: None,
+                started_at_ms: Some(1),
+                cancellable: true,
+                tool_call_id: None,
+                plugin_id: None,
+                service_interface: None,
+                operation: None,
+            },
+            SessionEventKind::ModelTurnStarted {
+                turn_id: turn_id.clone(),
+            },
+            SessionEventKind::AssistantMessage {
+                text: "The build is running.".into(),
+            },
+            SessionEventKind::RuntimeWorkProgress {
+                work_id,
+                message: status_text.into(),
+                progress_at_ms: None,
+                completed_units: None,
+                total_units: None,
+            },
+        ] {
+            state.sessions.append_event(session, event).await.unwrap();
+        }
+        crate::recover_abandoned_session_runtime_work(&state, session)
+            .await
+            .unwrap();
+        let history = state.sessions.session_history(session).await.unwrap();
+        let outcomes = history
+            .iter()
+            .filter_map(|event| match &event.kind {
+                SessionEventKind::ModelTurnFinished { outcome, .. } => Some(*outcome),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes, [expected]);
+    }
+    state.request_shutdown();
 }

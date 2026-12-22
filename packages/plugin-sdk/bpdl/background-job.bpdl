@@ -21,10 +21,25 @@ interface background-job-host {
         /// Plugin-scoped job identifier, unique across daemon restarts (the host keeps
         /// registrations across them): nonempty visible ASCII, at most 128 bytes.
         job_id: string,
+        /// Whether the session's turn waits for the job before it ends. Absent means it
+        /// does. `false` leaves the job running beside the session (a development server);
+        /// its exit is still reported.
+        holds_turn: bool?,
     }
 
-    /// Register one job; the host binds it to the invoking plugin and session.
+    /// Whether a message from the user waits for the invoking turn.
+    @strict
+    record input-waiting-response {
+        /// A tool that only waits should answer now, so the turn can take the message.
+        waiting: bool,
+    }
+
+    /// Register one job; the host binds it to the invoking plugin and session. Registering
+    /// a job of the same plugin and session again updates `holds_turn`.
     command register(request: register-request) -> unit;
+
+    /// Report whether a message from the user waits for the invoking turn.
+    command input-waiting() -> input-waiting-response;
 }
 
 /// The interface a plugin serves so the host can follow its registered jobs.

@@ -22,6 +22,7 @@ mod delegation_queue_tests;
 mod disk_space;
 mod external_auth;
 mod native_delegation;
+mod open_work;
 mod outcome_ledger;
 #[cfg(test)]
 mod outcome_ledger_tests;
@@ -763,6 +764,8 @@ enum SessionRuntimePhase {
     PreparingModelRequest,
     ProviderActive,
     Compacting,
+    /// The model stopped; the turn sleeps while live work may still report.
+    Waiting,
     FinishingTurn,
 }
 
@@ -5100,9 +5103,33 @@ async fn recover_abandoned_session_runtime_work_best_effort_inner(
             // Dispatch still requires session ownership and exact execution-descriptor validation.
             let _handle = session_runtime_handle(state, session_id).await;
         }
+        // Its actor ends a turn that had only been waiting for work to report.
+        Ok(_) if interrupted_turn_only_waited(state, session_id).await => {
+            let _handle = session_runtime_handle(state, session_id).await;
+        }
         Ok(_) => {}
         Err(error) => tracing::warn!(%session_id, %error, "pending submission recovery deferred"),
     }
+}
+
+/// Whether an earlier daemon left the queue head activated while it only waited.
+async fn interrupted_turn_only_waited(state: &ServerState, session_id: SessionId) -> bool {
+    let activated = state
+        .sessions
+        .submission_queue_status(session_id)
+        .await
+        .is_ok_and(|queue| {
+            queue.oldest.is_some_and(|record| {
+                matches!(
+                    record.status,
+                    bcode_session_models::SubmissionStatus::Activated { .. }
+                )
+            })
+        });
+    activated
+        && open_work::was_only_waiting(state, session_id)
+            .await
+            .unwrap_or(false)
 }
 
 async fn enqueue_recovered_model_turn(
@@ -5356,7 +5383,8 @@ async fn recover_abandoned_session_runtime_work_inner(
 }
 
 /// Finish the saved active work no owner holds: re-admit an abandoned top-level model turn when
-/// it can be, else record it as failed (and its turn as errored).
+/// it can be, else record it as failed (and its turn as errored). A turn that had only been
+/// waiting for work to report lost nothing and is recorded as completed.
 async fn finish_abandoned_runtime_work(
     state: &Arc<ServerState>,
     session_id: SessionId,
@@ -5364,6 +5392,7 @@ async fn finish_abandoned_runtime_work(
     owned_tree: &std::collections::BTreeSet<WorkId>,
     work_ids: &std::collections::BTreeSet<WorkId>,
 ) -> Result<(), ServerError> {
+    let only_waited = open_work::was_only_waiting(state, session_id).await?;
     for work in active {
         if owned_tree.contains(&work.work_id) {
             continue;
@@ -5372,6 +5401,28 @@ async fn finish_abandoned_runtime_work(
             && work.parent_work_id.is_none()
             && enqueue_recovered_model_turn(state, session_id, &work).await?
         {
+            continue;
+        }
+        if only_waited
+            && work.parent_work_id.is_none()
+            && let Some(turn_id) = work.label.strip_prefix("model turn ")
+        {
+            append_runtime_work_finished_event(
+                state,
+                session_id,
+                work.work_id,
+                RuntimeWorkStatus::Completed,
+                None,
+            )
+            .await;
+            append_model_turn_finished_event(
+                state,
+                session_id,
+                turn_id.to_owned(),
+                ModelTurnOutcome::Completed,
+                None,
+            )
+            .await;
             continue;
         }
         let message = if work
@@ -13973,8 +14024,49 @@ async fn recover_pending_submission_hint_with_authority_inner(
     Ok(None)
 }
 
+/// End the interrupted queue head when it had only been waiting for work to report.
+async fn end_turn_that_only_waited(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    record: &bcode_session_models::SubmissionRecord,
+) -> bool {
+    let turn_id = &record.submission.target.turn_id().0;
+    submission_recovery::end_waiting_turn(state, session_id, turn_id)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%session_id, turn_id, %error, "interrupted waiting turn was not ended");
+            false
+        })
+}
+
+/// The dispatch that continues the activated queue head, if one is held. A head that had only
+/// been waiting for work to report is ended instead, so later input can run.
+async fn continue_activated_submission(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    record: &bcode_session_models::SubmissionRecord,
+    after: &mut Option<u64>,
+    hints: &mut Vec<FollowupCommand>,
+) -> Option<FollowupCommand> {
+    // Recovery continues this exact obligation; it does not admit another
+    // turn around the FIFO head or authorize replay of fresh activation hints.
+    let recovered = hints
+        .iter()
+        .position(|command| matches_recovered_submission(command, session_id, record))
+        .map(|index| hints.remove(index));
+    // Examined once per runtime: a turn that is not over stays as it is.
+    let examined = Some(record.receipt.accepted_event_sequence);
+    if recovered.is_none() && *after != examined {
+        *after = examined;
+        if Box::pin(end_turn_that_only_waited(state, session_id, record)).await {
+            *after = None;
+        }
+    }
+    recovered
+}
+
 async fn next_pending_submission_command(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     session_id: SessionId,
     after: &mut Option<u64>,
     hints: &mut Vec<FollowupCommand>,
@@ -13989,12 +14081,7 @@ async fn next_pending_submission_command(
             bcode_session_models::SubmissionStatus::Activated { .. }
         )
     {
-        // Recovery continues this exact obligation; it does not admit another
-        // turn around the FIFO head or authorize replay of fresh activation hints.
-        return Ok(hints
-            .iter()
-            .position(|command| matches_recovered_submission(command, session_id, record))
-            .map(|index| hints.remove(index)));
+        return Ok(continue_activated_submission(state, session_id, record, after, hints).await);
     }
     let records = state
         .sessions
@@ -17766,7 +17853,7 @@ struct ModelTurnRecoveryState {
     structured_output_finalization: bool,
     structured_result_corrections: u32,
     structured_result_correction_error: Option<String>,
-    retry_instruction: Option<&'static str>,
+    retry_instruction: Option<std::borrow::Cow<'static, str>>,
 }
 
 impl ModelTurnRecoveryState {
@@ -18716,6 +18803,7 @@ async fn run_model_turn_inner(
     let mut next_assistant_segment_order = 0_u32;
     let mut next_output_position = 0_u64;
     let mut recovery = ModelTurnRecoveryState::default();
+    let mut hold = open_work::TurnHold::default();
     if recovering {
         match provider_retry_recovery::restore(
             state,
@@ -18813,7 +18901,7 @@ async fn run_model_turn_inner(
             rounds.provider_round(),
             provider_plugin_id.as_deref(),
             selection.model_id.as_deref(),
-            recovery.retry_instruction,
+            recovery.retry_instruction.as_deref(),
             &selection,
             &compaction_policy,
             &static_context,
@@ -18969,7 +19057,7 @@ async fn run_model_turn_inner(
                     rounds.provider_round(),
                     provider_plugin_id.as_deref(),
                     selection.model_id.as_deref(),
-                    recovery.retry_instruction,
+                    recovery.retry_instruction.as_deref(),
                     &selection,
                     &compaction_policy,
                     &static_context,
@@ -19284,11 +19372,12 @@ async fn run_model_turn_inner(
             {
                 let had_incomplete_tool_call = !outcome.incomplete_tool_calls.is_empty();
                 recovery.retried_after_context_pressure = true;
-                recovery.retry_instruction = Some(if had_incomplete_tool_call {
-                    MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION
-                } else {
-                    MAX_TOKENS_CONTINUATION_INSTRUCTION
-                });
+                recovery.retry_instruction =
+                    Some(std::borrow::Cow::Borrowed(if had_incomplete_tool_call {
+                        MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION
+                    } else {
+                        MAX_TOKENS_CONTINUATION_INSTRUCTION
+                    }));
                 set_runtime_phase(phase, SessionRuntimePhase::Compacting).await;
                 let protected = Box::pin(compaction_recovery::protect(
                     state,
@@ -19367,13 +19456,33 @@ async fn run_model_turn_inner(
             }
             Some(reason) => {
                 if reason == bcode_model::StopReason::EndTurn {
-                    match activate_pending_steering(state, session_id, command_context, true).await
-                    {
-                        Ok(true) => {
+                    set_runtime_phase(phase, SessionRuntimePhase::Waiting).await;
+                    let stop = Box::pin(open_work::after_model_stop(
+                        state,
+                        session_id,
+                        command_context,
+                        cancel_state.as_ref(),
+                        &mut hold,
+                    ))
+                    .await;
+                    set_runtime_phase(phase, SessionRuntimePhase::ProviderActive).await;
+                    match stop {
+                        Ok(open_work::Stop::Input) => {
                             rounds.complete_provider_round();
                             continue;
                         }
-                        Ok(false) => {}
+                        Ok(open_work::Stop::Note(note)) => {
+                            rounds.complete_provider_round();
+                            recovery.retry_instruction = Some(note.into());
+                            continue;
+                        }
+                        Ok(open_work::Stop::Cancelled) => {
+                            return ModelTurnCompletion::with_message(
+                                ModelTurnOutcome::Cancelled,
+                                "model turn cancelled",
+                            );
+                        }
+                        Ok(open_work::Stop::End) => {}
                         Err(error) => {
                             return ModelTurnCompletion::with_message(
                                 ModelTurnOutcome::Error,
@@ -19606,11 +19715,11 @@ async fn record_max_tokens_continuation(
     had_incomplete_tool_call: bool,
 ) {
     recovery.max_tokens_continuations = recovery.max_tokens_continuations.saturating_add(1);
-    recovery.retry_instruction = Some(if had_incomplete_tool_call {
+    recovery.retry_instruction = Some(std::borrow::Cow::Borrowed(if had_incomplete_tool_call {
         MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION
     } else {
         MAX_TOKENS_CONTINUATION_INSTRUCTION
-    });
+    }));
     append_provider_event_trace(
         state,
         session_id,
@@ -19762,7 +19871,7 @@ async fn recover_malformed_arguments(
         return false;
     }
     recovery.retried_after_malformed_tool_arguments = true;
-    recovery.retry_instruction = Some(MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION);
+    recovery.retry_instruction = Some(MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION.into());
     append_provider_event_trace(
         state,
         session_id,
@@ -19792,7 +19901,7 @@ async fn recover_repetitive_arguments(
     }
     recovery.repetitive_tool_argument_retries =
         recovery.repetitive_tool_argument_retries.saturating_add(1);
-    recovery.retry_instruction = Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION);
+    recovery.retry_instruction = Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION.into());
     append_provider_event_trace(
         state,
         session_id,
@@ -32436,13 +32545,11 @@ async fn resolve_server_plugin_bridge_request(
         {
             let resolution = if request.invocation_id != call.id
                 || request.route_id.is_some()
-                || request.operation
-                    != bcode_plugin_sdk::background_job::host_contract::OP_REGISTER.as_str()
                 || cancel_state.is_cancelled()
             {
                 ToolInvocationServiceResolution::Cancelled
             } else {
-                background_jobs::register(state, session_id, plugin_id, &request)
+                background_jobs::serve_host(state, session_id, plugin_id, &request).await
             };
             ServiceBridgeResponse::Service(resolution)
         }
@@ -49916,7 +50023,7 @@ library = "test"
     fn successful_provider_round_resets_retry_attempts() {
         let mut recovery = ModelTurnRecoveryState {
             retry_attempts: BTreeMap::from([("builtin.overload".to_string(), 3)]),
-            retry_instruction: Some(MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION),
+            retry_instruction: Some(MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION.into()),
             ..ModelTurnRecoveryState::default()
         };
 
@@ -57532,7 +57639,7 @@ library = "libbcode_shell_plugin.dylib"
             .create_session(None, test_working_directory())
             .await
             .unwrap();
-        let state = test_server_state(sessions);
+        let state = Arc::new(test_server_state(sessions));
         let (_, first) = admit_turn(
             &state,
             session.id,
@@ -57831,7 +57938,7 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     async fn rejected_recovery_queue_hints(
-        state: &ServerState,
+        state: &Arc<ServerState>,
         session_id: SessionId,
         activation: &SessionEvent,
         later: &SessionEvent,
@@ -57880,7 +57987,7 @@ library = "libbcode_shell_plugin.dylib"
             .create_session(None, test_working_directory())
             .await
             .unwrap();
-        let state = test_server_state(sessions);
+        let state = Arc::new(test_server_state(sessions));
         let client = ClientId::new();
         let (_, accepted) = admit_turn(
             &state,

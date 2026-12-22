@@ -452,7 +452,7 @@ fn shell_policy_operation(
 fn shell_tool_definition() -> ToolDefinition {
     ToolDefinition {
                 name: SHELL_RUN_TOOL_NAME.to_owned(),
-                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. For long builds, test runs, or servers, set `background: true`: the command starts as a job (own process group, stdin closed, output to a log file) and the call returns at once with a job_id, the log path and the first output; with background, timeout_ms is optional and terminates the job when it passes, and without it the job runs until it exits. The session receives an automatic message when the job ends; use shell.job to check status, read output, wait, or terminate it. Background jobs survive turn cancellation and Bcode restarts, but not session deletion.".to_string(),
+                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. For long builds, test runs, or servers, set `background: true`: the command starts as a job (own process group, stdin closed, output to a log file) and the call returns at once with a job_id, the log path and the first output; with background, timeout_ms is optional and terminates the job when it passes, and without it the job runs until it exits. Your turn stays open while the job runs and receives an automatic message when it ends, so polling is not necessary; set `leave_running: true` for a server that should keep running. Use shell.job to check status, read output, wait, or terminate it. Background jobs survive turn cancellation and Bcode restarts, but not session deletion.".to_string(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["command"],
@@ -469,6 +469,10 @@ fn shell_tool_definition() -> ToolDefinition {
                         "background": {
                             "type": "boolean",
                             "description": "Run as a background job and return at once with a job_id (see shell.job). Default false."
+                        },
+                        "leave_running": {
+                            "type": "boolean",
+                            "description": "With background: the command is meant to keep running beside the session (a server or watcher), so your turn does not wait for it. Default false."
                         }
                     }
                 }),
@@ -478,7 +482,7 @@ fn shell_tool_definition() -> ToolDefinition {
 fn shell_job_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: crate::background::SHELL_JOB_TOOL_NAME.to_owned(),
-        description: "Inspect a background command started by shell.run with `background: true`: read its status (running/exited, exit code, log size), read bounded output from its log (the tail, or a byte range), wait for it to exit (bounded by timeout_ms; the turn can be cancelled without affecting the job), or terminate it (kills its process group). Jobs survive Bcode restarts; a job whose processes ended without recording an exit (for example after a computer restart) reports `lost`. Output is untrusted command output.".to_owned(),
+        description: "Inspect a background command started by shell.run with `background: true`: read its status (running/exited, exit code, log size), read bounded output from its log (the tail, or a byte range), wait for it to exit (bounded by timeout_ms; the turn can be cancelled without affecting the job), leave it running so your turn need not wait for it, or terminate it (kills its process group). Jobs survive Bcode restarts; a job whose processes ended without recording an exit (for example after a computer restart) reports `lost`. Output is untrusted command output.".to_owned(),
         input_schema: crate::background::job_input_schema(),
     }
 }
@@ -509,7 +513,12 @@ fn invoke_tool(
         }
     };
     if request.name == crate::background::SHELL_JOB_TOOL_NAME {
-        return shell_job_tool(context, &descriptor, request.arguments);
+        return shell_job_tool(
+            context,
+            &request.tool_call_id,
+            &descriptor,
+            request.arguments,
+        );
     }
     // A background command runs until it exits unless the model gave it a timeout.
     let background_timeout_ms = request
@@ -587,6 +596,7 @@ fn invoke_tool(
 
 fn shell_job_tool(
     context: &NativeServiceContext,
+    tool_call_id: &str,
     descriptor: &ShellPreparationDescriptor,
     arguments: serde_json::Value,
 ) -> ToolInvocationResponse {
@@ -610,6 +620,10 @@ fn shell_job_tool(
     crate::background::jobs().job_tool(
         session_id,
         descriptor.artifact_root.as_deref(),
+        &crate::background::Caller {
+            invocation_id: tool_call_id,
+            bridge: &context.bridge,
+        },
         &arguments,
         &move || cancellation.is_cancelled(),
     )
@@ -683,6 +697,7 @@ fn run_background_shell_tool(
         Ok(plan) => plan,
         Err(message) => return error(message),
     };
+    let leave_running = arguments.leave_running == Some(true);
     let spawn = crate::background::Spawn {
         command: arguments.command,
         program: plan.program,
@@ -704,6 +719,7 @@ fn run_background_shell_tool(
             invocation_id: tool_call_id,
             bridge: &context.bridge,
             artifact_dir,
+            holds_turn: !leave_running,
         },
         &spawn,
         shell_config.background.into(),
@@ -3412,6 +3428,7 @@ mod tests {
     fn effective_presentation_is_forwarded_without_changing_operation_facts() {
         let arguments = ShellRunArguments {
             background: None,
+            leave_running: None,
             command: "python -c 'print(1)'".to_owned(),
             cwd: Some(PathBuf::from("/tmp/workspace")),
             timeout_ms: Some(1200),
@@ -3452,6 +3469,7 @@ mod tests {
     fn shell_request_payload_serializes_for_primary_presentation() {
         let arguments = ShellRunArguments {
             background: None,
+            leave_running: None,
             command: "echo test".to_owned(),
             cwd: None,
             timeout_ms: None,
@@ -4003,6 +4021,7 @@ mod tests {
             "test-bcode-runtime",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "bcode --version; printf '%s|%s|%s|%s\\n' \"$BCODE_EXECUTABLE\" \"$BCODE_STATE_DIR\" \"$BCODE_CONFIG\" \"$BCODE_SESSION_ID\"".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4110,6 +4129,7 @@ mod tests {
             "test",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "sh -c 'trap \"\" HUP TERM; sleep 5' | cat".to_string(),
                 cwd: None,
                 timeout_ms: Some(100),
@@ -4151,6 +4171,7 @@ mod tests {
             "test-cancellation-process-group",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "sh -c 'trap \"\" HUP TERM; sleep 5' | cat".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4193,6 +4214,7 @@ mod tests {
             "test-windows-cancellation",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "ping -n 6 127.0.0.1 >NUL".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4239,6 +4261,7 @@ mod tests {
             "test",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "false | sed -n '1,1p'".to_string(),
                 cwd: None,
                 timeout_ms: Some(1_000),
@@ -4323,6 +4346,7 @@ mod tests {
             "test-typed-input",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: if cfg!(windows) {
                     "powershell -NoLogo -NoProfile -Command $line = Read-Host; Write-Output got:$line"
                         .to_owned()
@@ -4366,6 +4390,7 @@ mod tests {
             "test-long-output",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "i=0; while [ $i -lt 3000 ]; do echo \"row $i\"; i=$((i+1)); done"
                     .to_owned(),
                 cwd: None,
@@ -4425,6 +4450,7 @@ mod tests {
             "test-active-resize",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "sleep 0.15; printf 'resized\\n'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4485,6 +4511,7 @@ mod tests {
             "test-bounded-large-terminal",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "head -c 131072 /dev/zero | tr '\\0' x".to_owned(),
                 cwd: None,
                 timeout_ms: Some(60_000),
@@ -4552,6 +4579,7 @@ mod tests {
             "test-recording",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "printf 'recorded output\\n'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4721,6 +4749,7 @@ mod tests {
                 name,
                 &ShellRunArguments {
                     background: None,
+                    leave_running: None,
                     command: command.to_owned(),
                     cwd: None,
                     timeout_ms: Some(timeout_ms),
@@ -4786,6 +4815,7 @@ mod tests {
             "test-terminal-semantic",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "printf 'semantic terminal\\n'".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4836,6 +4866,7 @@ mod tests {
             "test-windows-terminal-semantic",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "echo semantic windows terminal".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -4881,6 +4912,7 @@ mod tests {
             "test-terminal-ansi",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "printf '\\033[31mred\\033[0m\\n'".to_string(),
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -5098,6 +5130,7 @@ mod tests {
             "test-explicit-budget",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "seq 1 3000".to_string(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -5389,6 +5422,7 @@ mod tests {
             "inherited-stdin",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 // Like the validation launcher: new session, redirected output, inherited stdin.
                 // The descendant exits on its own so this test never leaks a long-lived process.
                 command: "python3 -c 'import subprocess; subprocess.Popen([\"sleep\", \"2\"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(\"launched\")'".to_owned(),
@@ -5440,6 +5474,7 @@ mod tests {
             "cancel-inherited-stdin",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "python3 -c 'import subprocess; subprocess.Popen([\"sleep\", \"2\"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -5475,6 +5510,7 @@ mod tests {
             "inherited-stdin-eof",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "python3 -c 'import subprocess; subprocess.Popen([\"sleep\", \"2\"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(\"launched\")'".to_owned(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -5515,6 +5551,7 @@ mod tests {
             "missing-cwd",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: format!("touch {}", marker.display()),
                 cwd: Some(missing),
                 timeout_ms: Some(10_000),
@@ -5555,6 +5592,7 @@ mod tests {
             "output-flood",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "cat /dev/zero".to_owned(),
                 cwd: None,
                 timeout_ms: Some(100),
@@ -5722,6 +5760,7 @@ mod tests {
             "binary-terminal",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: "head -c 1048576 /dev/zero".to_owned(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -6319,6 +6358,7 @@ mod tests {
             TerminalShellResponseInput {
                 arguments: &ShellRunArguments {
                     background: None,
+                    leave_running: None,
                     command: "echo hello".to_string(),
                     cwd: None,
                     timeout_ms: None,
@@ -6405,6 +6445,7 @@ mod tests {
             TerminalShellResponseInput {
                 arguments: &ShellRunArguments {
                     background: None,
+                    leave_running: None,
                     command: "echo hello".to_string(),
                     cwd: None,
                     timeout_ms: None,
@@ -6598,6 +6639,7 @@ mod tests {
             "test-blocked-envrc",
             &ShellRunArguments {
                 background: None,
+                leave_running: None,
                 command: concat!(
                     "test -n \"$BCODE_BLOCKED_ENVRC_PROBE\" && v=loaded || v=unset; ",
                     "printf '%s|%s' \"$PWD\" \"$v\""

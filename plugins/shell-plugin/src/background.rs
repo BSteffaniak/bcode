@@ -76,6 +76,8 @@ const NOTIFICATION_TAIL_BYTES: u64 = 1024;
 const COMMAND_PREVIEW_CHARS: usize = 200;
 /// How often waits check for the exit and for turn cancellation.
 const WAIT_SLICE: Duration = Duration::from_millis(50);
+/// How often a wait asks whether the user sent a message.
+const INPUT_CHECK: Duration = Duration::from_secs(1);
 /// Display label of exit notifications.
 const NOTIFICATION_LABEL: &str = "Background command";
 
@@ -208,6 +210,16 @@ pub struct Owner<'a> {
     pub bridge: &'a ServiceBridge,
     /// The session's artifact directory, where job files are written.
     pub artifact_dir: &'a Path,
+    /// Whether the session's turn waits for the job before it ends.
+    pub holds_turn: bool,
+}
+
+/// The invocation asking about a job.
+pub struct Caller<'a> {
+    /// The invocation.
+    pub invocation_id: &'a str,
+    /// Its host bridge.
+    pub bridge: &'a ServiceBridge,
 }
 
 /// The background jobs this process knows.
@@ -327,12 +339,16 @@ pub fn readable(bytes: &[u8]) -> String {
 }
 
 /// Register `job_id` with the host for the invocation; `Err` explains a refusal.
-fn register(owner: &Owner<'_>, job_id: &str) -> Result<(), String> {
-    let response = owner
-        .bridge
+fn register(
+    bridge: &ServiceBridge,
+    invocation_id: &str,
+    job_id: &str,
+    holds_turn: bool,
+) -> Result<(), String> {
+    let response = bridge
         .request(&ServiceBridgeRequest::InvokeService(
             ToolInvocationServiceRequest {
-                invocation_id: owner.invocation_id.to_owned(),
+                invocation_id: invocation_id.to_owned(),
                 request_id: format!("background-job-{job_id}"),
                 route_id: None,
                 interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
@@ -341,6 +357,7 @@ fn register(owner: &Owner<'_>, job_id: &str) -> Result<(), String> {
                 payload: serde_json::to_value(host_contract::client::RegisterRequest {
                     request: RegisterRequest {
                         job_id: job_id.to_owned(),
+                        holds_turn: Some(holds_turn),
                     },
                 })
                 .map_err(|error| error.to_string())?,
@@ -357,6 +374,30 @@ fn register(owner: &Owner<'_>, job_id: &str) -> Result<(), String> {
         }) => Err(format!("the host refused the background job: {message}")),
         _ => Err("the host does not run background jobs for this invocation".into()),
     }
+}
+
+/// Whether a message from the user waits for the invoking turn. A host that cannot say has
+/// none.
+#[must_use]
+pub fn input_waiting(bridge: &ServiceBridge, invocation_id: &str) -> bool {
+    let response = bridge.request(&ServiceBridgeRequest::InvokeService(
+        ToolInvocationServiceRequest {
+            invocation_id: invocation_id.to_owned(),
+            request_id: "background-job-input-waiting".to_owned(),
+            route_id: None,
+            interface_id: host_contract::INTERFACE_ID_STR.to_owned(),
+            operation: host_contract::OP_INPUT_WAITING.as_str().to_owned(),
+            payload: json!({}),
+        },
+    ));
+    let Ok(ServiceBridgeResponse::Service(
+        bcode_tool::ToolInvocationServiceResolution::Responded { payload },
+    )) = response
+    else {
+        return false;
+    };
+    serde_json::from_value::<host_contract::InputWaitingResponse>(payload)
+        .is_ok_and(|response| response.waiting)
 }
 
 /// Start the supervisor of the job whose record is written, and wait until it has started the
@@ -450,6 +491,8 @@ pub enum JobAction {
     Output,
     /// Wait for the exit, bounded.
     Wait,
+    /// Let the turn end while the job runs, as for a development server.
+    LeaveRunning,
     /// Kill the job's process group.
     Terminate,
 }
@@ -473,8 +516,8 @@ pub fn job_input_schema() -> serde_json::Value {
             "job_id": { "type": "string", "description": "Handle returned by shell.run with background: true." },
             "action": {
                 "type": "string",
-                "enum": ["status", "output", "wait", "terminate"],
-                "description": "status (default): state, exit status, log size. output: bounded log output (tail by default, or offset/length). wait: wait for the exit up to timeout_ms, then report status and the output tail. terminate: kill the job's process group."
+                "enum": ["status", "output", "wait", "leave_running", "terminate"],
+                "description": "status (default): state, exit status, log size. output: bounded log output (tail by default, or offset/length). wait: wait for the exit up to timeout_ms, then report status and the output tail (it returns early when the user sends a message). leave_running: let your turn end while the job runs, for a server or other command meant to keep running. terminate: kill the job's process group."
             },
             "tail_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_READ_BYTES, "description": "output: bytes from the end of the log (default 4096)." },
             "offset": { "type": "integer", "minimum": 0, "description": "output: read a byte range starting here instead of the tail." },
@@ -802,7 +845,7 @@ impl BackgroundJobs {
         };
         let job_id = files.job_id().to_owned();
         let started = (|| {
-            register(owner, &job_id)?;
+            register(owner.bridge, owner.invocation_id, &job_id, owner.holds_turn)?;
             std::fs::create_dir_all(files.dir())
                 .map_err(|error| format!("cannot create {}: {error}", files.dir().display()))?;
             write_atomic(&files.record(), &record)
@@ -839,10 +882,12 @@ impl BackgroundJobs {
         result["first_output_truncated"] = json!(view.log_bytes() > first.len() as u64);
         result["note"] = json!(if view.outcome.is_some() {
             "The command already exited; its full output is in the log (read it with shell.job action output)."
+        } else if !owner.holds_turn {
+            "The command keeps running beside this session, and across Bcode restarts, until it exits, is terminated, or its timeout_ms passes. Your turn can end meanwhile; this session receives an automatic message if it ends. Use shell.job to check status, read output, wait, or terminate it; it is also terminated when the session is deleted."
         } else if record.timeout_ms.is_some() {
-            "The command keeps running after this turn ends, and across Bcode restarts, until it exits or its timeout_ms passes (then it is terminated). This session receives an automatic message when it ends. Use shell.job to check status, read output, wait, or terminate it; it is also terminated when the session is deleted."
+            "The command runs until it exits or its timeout_ms passes (then it is terminated), across Bcode restarts too. Your turn stays open while it runs: continue with other work, or end your reply, and you receive an automatic message when it ends; polling is not necessary. Use shell.job to check status, read output, wait, or terminate it; it is also terminated when the session is deleted."
         } else {
-            "The command keeps running after this turn ends, and across Bcode restarts, until it exits. This session receives an automatic message when it ends. Use shell.job to check status, read output, wait, or terminate it; it is also terminated when the session is deleted."
+            "The command runs until it exits, across Bcode restarts too. Your turn stays open while it runs: continue with other work, or end your reply, and you receive an automatic message when it ends; polling is not necessary. For a command meant to keep running, such as a server, use shell.job with action leave_running so the turn can end. Use shell.job to check status, read output, wait, or terminate it; it is also terminated when the session is deleted."
         });
         let failed = view
             .exit()
@@ -871,11 +916,54 @@ impl BackgroundJobs {
             .map(|job| job.view())
     }
 
+    /// Answer the `wait` action: until the exit, the deadline, or a message from the user.
+    fn wait_tool(
+        &self,
+        view: View,
+        caller: &Caller<'_>,
+        arguments: &JobArguments,
+        cancelled: &dyn Fn() -> bool,
+    ) -> (View, serde_json::Value) {
+        let job_id = arguments.job_id.as_str();
+        let budget = Duration::from_millis(
+            arguments
+                .timeout_ms
+                .unwrap_or(DEFAULT_WAIT_MS)
+                .min(MAX_WAIT_MS),
+        );
+        // Asked now and then, not on every slice: the answer reads session state.
+        let asked = std::cell::Cell::new(self.clock.now());
+        let interrupted = std::cell::Cell::new(false);
+        let stop = || {
+            if !interrupted.get() && self.clock.now() >= asked.get() + INPUT_CHECK {
+                asked.set(self.clock.now());
+                interrupted.set(input_waiting(caller.bridge, caller.invocation_id));
+            }
+            interrupted.get() || cancelled()
+        };
+        let view = self.wait(job_id, budget, &stop).unwrap_or(view);
+        let mut result = view.status_json();
+        if view.outcome.is_none() && interrupted.get() {
+            result["note"] = json!(
+                "Returned early: the user sent a message, which follows. Handle it first. The job keeps running, and you receive an automatic message when it ends."
+            );
+        }
+        let (tail, earlier) = view.tail(DEFAULT_TAIL_BYTES);
+        result["timed_out"] = json!(view.outcome.is_none() && !interrupted.get() && !cancelled());
+        result["output_tail"] = json!(tail);
+        result["output_tail_shortened"] = json!(earlier);
+        if view.exit().is_some_and(|exit| exit.timed_out) {
+            result["job_timed_out"] = json!(true);
+        }
+        (view, result)
+    }
+
     /// Answer `shell.job` for `session_id`, whose artifact directory is `artifact_dir`.
     pub fn job_tool(
         &self,
         session_id: &str,
         artifact_dir: Option<&Path>,
+        caller: &Caller<'_>,
         arguments: &JobArguments,
         cancelled: &dyn Fn() -> bool,
     ) -> ToolInvocationResponse {
@@ -923,21 +1011,18 @@ impl BackgroundJobs {
                 result["output"] = json!(readable(&bytes));
                 (view, result)
             }
-            JobAction::Wait => {
-                let budget = Duration::from_millis(
-                    arguments
-                        .timeout_ms
-                        .unwrap_or(DEFAULT_WAIT_MS)
-                        .min(MAX_WAIT_MS),
-                );
-                let view = self.wait(job_id, budget, cancelled).unwrap_or(view);
+            JobAction::Wait => self.wait_tool(view, caller, arguments, cancelled),
+            JobAction::LeaveRunning => {
                 let mut result = view.status_json();
-                let (tail, earlier) = view.tail(DEFAULT_TAIL_BYTES);
-                result["timed_out"] = json!(view.outcome.is_none() && !cancelled());
-                result["output_tail"] = json!(tail);
-                result["output_tail_shortened"] = json!(earlier);
-                if view.exit().is_some_and(|exit| exit.timed_out) {
-                    result["job_timed_out"] = json!(true);
+                if view.outcome.is_none() {
+                    if let Err(message) =
+                        register(caller.bridge, caller.invocation_id, job_id, false)
+                    {
+                        return error_response(message);
+                    }
+                    result["note"] = json!(
+                        "Your turn no longer waits for this job. It keeps running until it exits or is terminated, and you receive an automatic message if it ends."
+                    );
                 }
                 (view, result)
             }

@@ -2,8 +2,7 @@
 //! and `harness.queue`.
 //!
 //! The host keeps the ledger as durable state of the calling session. This module shapes
-//! requests and presents bounded results; the continuation gate (loop plugin) decides what the
-//! ledger means for continuing a turn.
+//! requests and presents bounded results; the host keeps a turn open while items are unfinished.
 
 use bcode_session_models::delegation::MAX_DELEGATION_ID_BYTES;
 use bcode_session_models::native_delegation_bpdl::native_delegation::client;

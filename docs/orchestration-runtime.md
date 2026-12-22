@@ -16,8 +16,8 @@ model sees.
 * Long builds and test runs block the coordinator's turn in the foreground.
 * Refilling lanes depends on the model remembering to do it, so batches drain
   to one running child.
-* The continuation gate infers remaining work by scraping the final response.
-  It has no structured record of the requested outcomes.
+* Nothing holds a structured record of the requested outcomes, so a turn could
+  end with work unfinished.
 
 ## 1. Session notifications
 
@@ -129,8 +129,8 @@ daemon at a time; requests name the session's artifact directory so the plugin
 can find a job an earlier daemon started. Deleting the session asks the plugin
 to terminate its jobs (at the next startup, for a session deleted while no
 daemon followed them), and followed jobs keep the daemon from stopping for
-idleness. The continuation gate reviews turns started by these notifications
-by default (`notification_producers` includes `bcode.shell`). See
+idleness. A running job also keeps the session's turn open unless it was
+registered with `holds_turn: false`; see [open work](open-work.md) and
 [background commands](background-commands.md).
 
 ## 3. Work queue and dispatch
@@ -172,9 +172,7 @@ task whose dependency failed, was interrupted, or was cancelled becomes
 `blocked` and is reported, not started. A task that cannot start because the
 parent's execution context is unavailable, or for another reason than a full
 delegation slot, also becomes `blocked` with the reason instead of being
-retried. Dispatcher notifications come from the harness plugin, which
-`notification_producers` already lists, so the continuation gate reviews the
-turns they start without a configuration change.
+retried.
 
 **Refill cue.** When a queue drains, lanes fall idle while the ledger may
 still list actionable work. The host attaches bounded lane facts to
@@ -211,22 +209,14 @@ state with bounded item text and counts: canonical `outcome_ledger_changed`
 events, each holding the whole ledger, read as the latest such event (storage
 feature `outcome_ledger`, `compat`). `harness.queue` shows the items its tasks
 reference and `harness.context` the ledger's counts and open items. The ledger
-is for coordinators: delegated workers report through their final handoff, a
-worker's ledger does not make it a coordinator for the continuation gate, and
+is for coordinators: delegated workers report through their final handoff, and
 `harness.ledger` called from a delegated child with no children or queue of its
 own answers with a note saying so. See
 [native delegation](native-delegation.md#outcome-ledger).
 
-The continuation gate asks the host for orchestration context and receives a
-bounded summary: counts per state, actionable and blocked items, queued tasks
-(and whether dispatch is paused), and running children. The host only gathers
-it; the policy is the loop plugin's. When actionable items remain and nothing
-is running or queued, the gate continues the turn without consulting a judge,
-naming the items, within the usual chain limits. When every item is delivered
-with evidence and nothing runs, it leaves the turn ended without a judge. A
-judge is consulted only when the ledger is empty or inconclusive (work in
-flight, blocked items, delivered items without evidence). See
-[continuation gate](continuation-gate.md#outcome-ledger).
+While an item is `not_started` or `in_progress`, the session's turn does not
+end: it sleeps while children, queued tasks or jobs run, and otherwise continues
+with a host note naming the items, within bounds. See [open work](open-work.md).
 
 ## 5. Resource budgets
 

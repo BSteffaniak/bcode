@@ -165,7 +165,7 @@ async fn repetition_recovery_retries_once_per_successful_round() {
     let mut recovery = ModelTurnRecoveryState::default();
     assert!(recover_repetitive_arguments(&state, session.id, "t", &error, &mut recovery).await);
     assert_eq!(
-        recovery.retry_instruction,
+        recovery.retry_instruction.as_deref(),
         Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION)
     );
     assert!(

@@ -7,9 +7,9 @@
 //! event-type index without replaying history. Queue tasks link items through their
 //! `ledger_refs`; linking a task here adds the item to that task in the queue.
 //!
-//! The host stores and summarizes; it never changes an item's state on its own. What a state
-//! means for continuing a turn is decided by settled-turn reviewers (the continuation gate),
-//! which receive [`review_summary`] when they ask for orchestration context.
+//! The host stores and summarizes; it never changes an item's state on its own. Open items keep
+//! the session's turn from ending ([`super::open_work`]). Settled-turn reviewers receive
+//! [`review_summary`] when they ask for orchestration context.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex};

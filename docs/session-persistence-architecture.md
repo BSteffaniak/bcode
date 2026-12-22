@@ -683,8 +683,7 @@ canonical session state stored as `outcome_ledger_changed` events. Each change a
 holding the whole bounded ledger; the latest such event is the current ledger, located through the
 existing `idx_events_event_type` index, so reading it never replays history and needs no
 projection. The events use the `compat` storage feature `outcome_ledger`: a build that does not
-know it keeps them as inert history, and nothing it appends or derives depends on the ledger (its
-continuation gate simply reviews without it).
+know it keeps them as inert history, and nothing it appends or derives depends on the ledger.
 
 ## Host approval decisions
 

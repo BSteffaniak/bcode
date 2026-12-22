@@ -33,7 +33,7 @@ use bcode_session_models::SessionId;
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -68,6 +68,13 @@ struct Registration {
     plugin_id: String,
     job_id: String,
     session_id: SessionId,
+    /// Whether the session's turn waits for the job ([`BackgroundJobs::holding_turn`]).
+    #[serde(default = "holds_turn_default")]
+    holds_turn: bool,
+}
+
+const fn holds_turn_default() -> bool {
+    true
 }
 
 /// A registration file this daemon holds locked while it follows the job.
@@ -95,18 +102,25 @@ impl Claim {
             &registration.plugin_id,
             &registration.job_id,
         ));
-        let bytes = serde_json::to_vec(registration).map_err(std::io::Error::other)?;
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)?;
         file.try_lock().map_err(std::io::Error::other)?;
-        file.set_len(0)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(Self { path, file })
+        let mut claim = Self { path, file };
+        claim.write(registration)?;
+        Ok(claim)
+    }
+
+    /// Replace the stored registration.
+    fn write(&mut self, registration: &Registration) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(registration).map_err(std::io::Error::other)?;
+        self.file.set_len(0)?;
+        self.file.rewind()?;
+        self.file.write_all(&bytes)?;
+        self.file.sync_all()
     }
 
     /// Lock and read the registration at `path`; `None` when another daemon holds it, or it is
@@ -141,6 +155,7 @@ impl Claim {
 #[derive(Debug)]
 struct Followed {
     session: SessionId,
+    holds_turn: bool,
     claim: Option<Claim>,
 }
 
@@ -161,11 +176,50 @@ impl BackgroundJobs {
         self.lock().len()
     }
 
+    /// Jobs `session_id`'s turn waits for.
+    #[must_use]
+    pub fn holding_turn(&self, session_id: SessionId) -> usize {
+        self.lock()
+            .values()
+            .filter(|followed| followed.session == session_id && followed.holds_turn)
+            .count()
+    }
+
+    /// Change whether the owning session's turn waits for a followed job. `None` when
+    /// `session_id` has no such job.
+    fn update(
+        &self,
+        plugin_id: &str,
+        job_id: &str,
+        session_id: SessionId,
+        holds_turn: bool,
+    ) -> Option<std::io::Result<()>> {
+        let mut jobs = self.lock();
+        let followed = jobs
+            .get_mut(&(plugin_id.to_owned(), job_id.to_owned()))
+            .filter(|followed| followed.session == session_id)?;
+        let stored = followed.claim.as_mut().map_or(Ok(()), |claim| {
+            claim.write(&Registration {
+                version: REGISTRATION_VERSION,
+                plugin_id: plugin_id.to_owned(),
+                job_id: job_id.to_owned(),
+                session_id,
+                holds_turn,
+            })
+        });
+        if stored.is_ok() {
+            followed.holds_turn = holds_turn;
+        }
+        drop(jobs);
+        Some(stored)
+    }
+
     fn bind(
         &self,
         plugin_id: &str,
         job_id: &str,
         session_id: SessionId,
+        holds_turn: bool,
         claim: Option<Claim>,
     ) -> Result<(), String> {
         let mut jobs = self.lock();
@@ -182,6 +236,7 @@ impl BackgroundJobs {
             key,
             Followed {
                 session: session_id,
+                holds_turn,
                 claim,
             },
         );
@@ -248,6 +303,27 @@ fn request(state: &ServerState, job_id: &str, session: SessionId) -> JobRequest 
     }
 }
 
+/// Answer a `background-job-host/v1` call of `plugin_id` from a live invocation owned by
+/// `session_id`, which the caller has verified.
+pub async fn serve_host(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    plugin_id: &str,
+    request: &ToolInvocationServiceRequest,
+) -> ToolInvocationServiceResolution {
+    let operation = request.operation.as_str();
+    if operation == host_contract::OP_REGISTER.as_str() {
+        register(state, session_id, plugin_id, request)
+    } else if operation == host_contract::OP_INPUT_WAITING.as_str() {
+        let waiting = super::open_work::user_input_waiting(state, session_id).await;
+        ToolInvocationServiceResolution::Responded {
+            payload: serde_json::json!({ "waiting": waiting }),
+        }
+    } else {
+        ToolInvocationServiceResolution::Cancelled
+    }
+}
+
 /// Register a job that `plugin_id` started in an invocation owned by `session_id`, and start
 /// following it. The caller has verified that the request belongs to the live invocation.
 pub fn register(
@@ -265,9 +341,26 @@ pub fn register(
     if !is_valid_job_id(&register.job_id) {
         return failed("invalid_request", "invalid background job identifier");
     }
-    if let Err(message) = state
-        .background_jobs
-        .bind(plugin_id, &register.job_id, session_id, None)
+    let holds_turn = register.holds_turn.unwrap_or(true);
+    if let Some(updated) =
+        state
+            .background_jobs
+            .update(plugin_id, &register.job_id, session_id, holds_turn)
+    {
+        return match updated {
+            Ok(()) => ToolInvocationServiceResolution::Responded {
+                payload: serde_json::Value::Null,
+            },
+            Err(error) => failed(
+                "registration_refused",
+                format!("the background job could not be recorded: {error}"),
+            ),
+        };
+    }
+    if let Err(message) =
+        state
+            .background_jobs
+            .bind(plugin_id, &register.job_id, session_id, holds_turn, None)
     {
         return failed("registration_refused", message);
     }
@@ -277,6 +370,7 @@ pub fn register(
             plugin_id: plugin_id.to_owned(),
             job_id: register.job_id.clone(),
             session_id,
+            holds_turn,
         };
         match Claim::create(&dir, &registration) {
             Ok(claim) => state
@@ -342,6 +436,7 @@ pub async fn recover(state: &Arc<ServerState>) {
                         &registration.plugin_id,
                         &registration.job_id,
                         session,
+                        registration.holds_turn,
                         Some(claim),
                     )
                     .is_ok()

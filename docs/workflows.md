@@ -1235,9 +1235,8 @@ through the host's optional judgement service as progress monitoring, so the
 
 `loop.judge` is an ordinary plugin step, so any definition can use it after its own evaluator.
 
-Outside workflows, the loop plugin's [continuation gate](continuation-gate.md) applies the same
-judging rules to coordinator sessions: when a coordinator ends a turn while requested work remains
-actionable, it starts a bounded, attributed continuation turn.
+Outside workflows no judge decides whether a session continues: the host keeps a turn open while
+recorded work is unfinished or running. See [open work](open-work.md).
 
 ## Extending workflows with plugins
 

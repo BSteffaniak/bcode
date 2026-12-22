@@ -129,6 +129,16 @@ pub fn runtime_work_detail(runtime_work: &[RuntimeWorkView]) -> Option<String> {
             .cmp(&runtime_work_priority(right))
             .then_with(|| left.work_id.cmp(&right.work_id))
     })?;
+    // A turn that says what it is doing (such as waiting for running work) needs no label.
+    if work.kind == RuntimeWorkKind::ModelTurn
+        && work.status == RuntimeWorkStatus::Running
+        && let Some(message) = work
+            .message
+            .as_deref()
+            .filter(|message| !message.is_empty())
+    {
+        return Some(message.to_owned());
+    }
     let prefix = match work.status {
         RuntimeWorkStatus::Queued => "queued",
         RuntimeWorkStatus::Cancelling => "cancelling",
@@ -146,7 +156,11 @@ pub fn runtime_work_detail(runtime_work: &[RuntimeWorkView]) -> Option<String> {
         | RuntimeWorkStatus::TimedOut
         | RuntimeWorkStatus::Suspended => return None,
     };
-    let detail = match (work.label.is_empty(), work.message.as_deref()) {
+    let message = work
+        .message
+        .as_deref()
+        .filter(|message| !message.is_empty());
+    let detail = match (work.label.is_empty(), message) {
         (true, Some(message)) => message.to_owned(),
         (true, None) => work.work_id.to_string(),
         (false, Some(message)) if message != work.label => {

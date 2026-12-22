@@ -293,10 +293,10 @@ pub async fn restore(
     recovery.structured_result_correction_error = checkpoint.recovery_flags.correction_error;
     recovery.retry_instruction = match checkpoint.recovery_flags.instruction {
         None => None,
-        Some(0) => Some(MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION),
-        Some(1) => Some(MAX_TOKENS_CONTINUATION_INSTRUCTION),
-        Some(2) => Some(MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION),
-        Some(3) => Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION),
+        Some(0) => Some(MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION.into()),
+        Some(1) => Some(MAX_TOKENS_CONTINUATION_INSTRUCTION.into()),
+        Some(2) => Some(MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION.into()),
+        Some(3) => Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION.into()),
         Some(_) => {
             return Err(bcode_session::SessionError::EventSerialization(
                 "retry instruction is unsupported".into(),
@@ -367,17 +367,23 @@ pub async fn schedule(
                 finalization: recovery.structured_output_finalization,
                 corrections: recovery.structured_result_corrections,
                 correction_error: recovery.structured_result_correction_error.clone(),
-                instruction: match recovery.retry_instruction {
-                    Some(MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION) => Some(0),
-                    Some(MAX_TOKENS_CONTINUATION_INSTRUCTION) => Some(1),
-                    Some(MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION) => Some(2),
-                    Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION) => Some(3),
-                    _ => None,
-                },
+                instruction: instruction_code(recovery),
             },
         }),
     )
     .await
+}
+
+/// Stored code of the pending retry instruction. A host note about open work has none: it is
+/// decided again when the model next stops.
+fn instruction_code(recovery: &ModelTurnRecoveryState) -> Option<u8> {
+    match recovery.retry_instruction.as_deref()? {
+        MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION => Some(0),
+        MAX_TOKENS_CONTINUATION_INSTRUCTION => Some(1),
+        MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION => Some(2),
+        REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION => Some(3),
+        _ => None,
+    }
 }
 
 pub fn compaction_checkpoint(
@@ -389,18 +395,7 @@ pub fn compaction_checkpoint(
         u64,
     ),
 ) -> Result<RetryCheckpoint, bcode_session::SessionError> {
-    let instruction = match recovery.retry_instruction {
-        None => None,
-        Some(MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION) => Some(0),
-        Some(MAX_TOKENS_CONTINUATION_INSTRUCTION) => Some(1),
-        Some(MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION) => Some(2),
-        Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION) => Some(3),
-        Some(_) => {
-            return Err(bcode_session::SessionError::EventSerialization(
-                "compaction recovery instruction is unsupported".into(),
-            ));
-        }
-    };
+    let instruction = instruction_code(recovery);
     if recovery.retry_attempts.len() > 64 {
         return Err(bcode_session::SessionError::EventSerialization(
             "compaction recovery retry accounting exceeds checkpoint bounds".into(),
@@ -1161,7 +1156,7 @@ mod tests {
         assert!(recovery.structured_output_finalization);
         assert_eq!(recovery.structured_result_corrections, 2);
         assert_eq!(
-            recovery.retry_instruction,
+            recovery.retry_instruction.as_deref(),
             Some(MAX_TOKENS_INCOMPLETE_TOOL_CALL_INSTRUCTION)
         );
         assert!(rounds.begin_tool_round().is_ok());
@@ -1172,7 +1167,7 @@ mod tests {
     fn repetition_recovery_survives_checkpoints_and_older_flags_default_off() {
         let recovery = ModelTurnRecoveryState {
             repetitive_tool_argument_retries: 1,
-            retry_instruction: Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION),
+            retry_instruction: Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION.into()),
             ..ModelTurnRecoveryState::default()
         };
         let rounds = ModelTurnRoundState::new(None);

@@ -625,6 +625,9 @@ pub struct NativeSummariesResponse {
     /// work queue or an outcome ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lanes: Option<NativeLaneFacts>,
+    /// Whether a wait returned early because a message from the user waits for the turn.
+    #[serde(default)]
+    pub user_waiting: bool,
 }
 
 /// Most uncovered actionable ledger items listed in [`NativeLaneFacts`].

@@ -375,14 +375,12 @@ it. `harness.queue` adds the state and text of the items its listed tasks refere
 
 The ledger is durable session state: canonical `outcome_ledger_changed` events, each holding the
 whole bounded ledger, read as the latest such event (storage feature `outcome_ledger`, `compat`).
-The [continuation gate](continuation-gate.md#outcome-ledger) receives a bounded summary and
-continues a coordinator that ends its turn with actionable items while nothing runs or is queued.
+A turn does not end while items are actionable; see [open work](open-work.md).
 
 **Coordinators only.** The ledger records the user's requested outcomes for the coordinating
 session. A delegated worker reports its outcome, evidence and anything unfinished through its
 final response, which is its handoff; the tool description and the default delegation guidance
-say so. The continuation gate does not treat a child as a coordinator for its ledger alone (see
-[continuation gate](continuation-gate.md)). When the caller is a delegated child with no active
+say so. When the caller is a delegated child with no active
 children and no queue tasks, the call still applies but the response sets `delegated_worker` and
 the harness plugin adds a note pointing at the handoff. It warns rather than refuses because a
 child that coordinates may record outcomes just before it delegates or queues its first task, and
