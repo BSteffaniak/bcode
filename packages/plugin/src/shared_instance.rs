@@ -723,18 +723,14 @@ impl SharedInstance {
         }
         // Only the product adapter serves product registries and activation contributions;
         // a component declared on the shared author API serves its contracts alone.
-        // Only the product adapter publishes product registries.
-        let product = if self.product_adapter {
-            Some(
-                product
-                    .ok_or_else(|| error(id, "product_provider_missing"))?
-                    .map_err(|error| {
-                        self.failure(id, "product_provider_type", error.to_string())
-                    })?,
-            )
-        } else {
-            None
-        };
+        // Product registries are published by the product adapter and by the frontend of a
+        // plugin whose backend is declared on the shared author API.
+        if self.product_adapter && product.is_none() {
+            return Err(error(id, "product_provider_missing"));
+        }
+        let product = product
+            .transpose()
+            .map_err(|error| self.failure(id, "product_provider_type", error.to_string()))?;
         // A plugin contributes commands and authentication providers only through the
         // activation-contributions extension point its declaration lists.
         let snapshot = if self.contributes {

@@ -514,6 +514,9 @@ pub struct ServiceEventEmitter {
         bmux_plugin_sdk::PluginInvocationId,
         bmux_plugin_sdk::ServiceEventSinkHandle,
     )>,
+    // The typed `invoke_tool` event sink a generated provider receives.
+    tool_events:
+        Option<bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>>,
 }
 
 impl std::fmt::Debug for ServiceEventEmitter {
@@ -523,6 +526,7 @@ impl std::fmt::Debug for ServiceEventEmitter {
             .field("callback", &self.callback.is_some())
             .field("credit", &self.readiness.is_some())
             .field("shared", &self.shared)
+            .field("tool_events", &self.tool_events.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -549,6 +553,20 @@ impl ServiceEventEmitter {
             user_data: user_data as usize,
             readiness: None,
             shared: None,
+            tool_events: None,
+        }
+    }
+
+    /// Emit through the typed `invoke_tool` event sink a generated tool provider receives.
+    /// Payloads are the contract's event frames ([`bcode_tool::encode_tool_event`]); the
+    /// sink's credit window bounds emission.
+    #[must_use]
+    pub fn from_tool_events(
+        sink: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+    ) -> Self {
+        Self {
+            tool_events: Some(sink),
+            ..Self::default()
         }
     }
 
@@ -576,7 +594,7 @@ impl ServiceEventEmitter {
     /// Return whether this invocation supports incremental events.
     #[must_use]
     pub fn is_available(&self) -> bool {
-        self.callback.is_some() || self.shared.is_some()
+        self.callback.is_some() || self.shared.is_some() || self.tool_events.is_some()
     }
 
     /// Whether the consumer holds credit for the next event.
@@ -588,6 +606,11 @@ impl ServiceEventEmitter {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), String>> {
         if let Some((_, sink)) = &self.shared {
+            return sink
+                .poll_ready(cx)
+                .map_err(|_| "invocation event stream ended".to_owned());
+        }
+        if let Some(sink) = &self.tool_events {
             return sink
                 .poll_ready(cx)
                 .map_err(|_| "invocation event stream ended".to_owned());
@@ -640,6 +663,15 @@ impl ServiceEventEmitter {
     /// # Errors
     /// Returns an error when unavailable or when the shared host rejects the event.
     pub fn emit_now(&self, payload: &[u8]) -> Result<(), String> {
+        if let Some(sink) = &self.tool_events {
+            let event = bmux_plugin_sdk::decode_service_message::<
+                bcode_tool::contract::client::InvokeToolEvent,
+            >(payload)
+            .map_err(|_| "invocation event is not a tool event frame".to_owned())?;
+            return sink
+                .try_emit(event)
+                .map_err(|_| "invocation event was rejected".to_owned());
+        }
         if let Some((invocation_id, sink)) = &self.shared {
             return sink
                 .emit_event(bmux_plugin_sdk::ServiceEvent {

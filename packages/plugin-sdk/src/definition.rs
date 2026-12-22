@@ -255,6 +255,40 @@ pub fn product_invocation(
     resolve_invocation(services, cx.cancellation().cloned().unwrap_or_default())
 }
 
+/// The product service context of the operation `cx` serves.
+///
+/// For a plugin on the shared author API whose handlers take one: its host-resolved
+/// settings, credentials and bridge ([`product_invocation`]), its `events` and the
+/// invocation's live cancellation. The request carries `interface_id` and `operation` and
+/// no payload (the generated provider already decoded it).
+///
+/// # Errors
+/// Returns an error when `cx` did not arrive through the host or the host refuses it.
+pub fn product_service_context(
+    cx: &bmux_plugin_sdk::author::Call,
+    plugin_id: &str,
+    interface_id: &str,
+    operation: &str,
+    events: ServiceEventEmitter,
+) -> Result<NativeServiceContext, PluginError> {
+    let invocation = product_invocation(cx)?;
+    Ok(NativeServiceContext {
+        plugin_id: plugin_id.to_owned(),
+        request: crate::ServiceRequest {
+            interface_id: interface_id.to_owned(),
+            operation: operation.to_owned(),
+            payload: Vec::new(),
+        },
+        config: invocation.config,
+        events,
+        cancellation: ServiceCancellation::from_shared(
+            cx.cancellation().cloned().unwrap_or_default(),
+        ),
+        bridge: invocation.bridge,
+        transient_progress_limits: invocation.transient_progress_limits,
+    })
+}
+
 fn resolve_invocation(
     services: bmux_plugin_sdk::definition::PluginHostServices,
     cancellation: bmux_plugin_sdk::ServiceCancellation,
@@ -1269,6 +1303,32 @@ impl<P: ProductImplementation> PluginInstance for ProductInstance<P> {
     }
 }
 
+/// The frontend component of a plugin whose backend is declared on the shared author API: it
+/// serves product registries only and no backend operation.
+struct FrontendOnly;
+impl ProductImplementation for FrontendOnly {
+    fn invoke(&self, _context: NativeServiceContext) -> ServiceResponse {
+        ServiceResponse::error(
+            "wrong_component",
+            "backend service unavailable on frontend component",
+        )
+    }
+    fn event(&self, _context: NativeEventContext) -> Result<(), PluginError> {
+        Ok(())
+    }
+    fn activate(&self) -> Result<(), PluginError> {
+        Ok(())
+    }
+    fn deactivate(&self) -> Result<(), PluginError> {
+        Ok(())
+    }
+    fn contributions(
+        &self,
+    ) -> Result<bcode_plugin_models::activation::ActivationContributions, PluginError> {
+        Ok(bcode_plugin_models::activation::ActivationContributions::default())
+    }
+}
+
 /// Adapt an existing exclusive implementation without global singleton state.
 ///
 /// The host owns lifecycle admission; concurrent or recursive exclusive calls
@@ -1535,7 +1595,31 @@ pub fn declared_plugin_definition<P>(
 where
     P: bmux_plugin_sdk::author::Plugin + Default,
 {
-    let mut metadata = metadata_from_manifest(manifest, &ProductRegistrations::default())?;
+    declared_plugin_definition_with_frontend::<P>(
+        manifest,
+        services,
+        packages,
+        ProductRegistrations::default(),
+    )
+}
+
+/// [`declared_plugin_definition`] for a plugin that also has a frontend component.
+///
+/// Its backend is the declared plugin, and its frontend serves `frontend`'s registrations
+/// (TUI, CLI, interactions, composer, presentation extensions) as product registries.
+///
+/// # Errors
+/// As [`declared_plugin_definition`].
+pub fn declared_plugin_definition_with_frontend<P>(
+    manifest: &str,
+    services: &'static [bmux_plugin_sdk::ServiceInterfaceDescriptor],
+    packages: &'static [&'static str],
+    frontend: ProductRegistrations,
+) -> PluginResult<PluginDefinition>
+where
+    P: bmux_plugin_sdk::author::Plugin + Default,
+{
+    let mut metadata = metadata_from_manifest(manifest, &frontend)?;
     metadata
         .contracts
         .retain(|contract| contract.interface_id != PRODUCT_SERVICE_INTERFACE);
@@ -1575,7 +1659,25 @@ where
     let declaration = metadata.manifest_toml.clone().unwrap_or_default();
     // Validate the declarations once, before any host creates an instance.
     bmux_plugin_sdk::author::DeclaredInstance::new(P::default(), &declaration, services)?;
+    let plugin_id = metadata.plugin_id.clone();
     let definition = PluginDefinition::new(metadata, move |scope: PluginCreateContext| {
+        if scope.role == ComponentRole::Frontend {
+            return Ok(Arc::new(ProductInstance {
+                scope: scope.clone(),
+                implementation: Arc::new(FrontendOnly),
+                role: scope.role,
+                registrations: frontend.clone(),
+                composer_registry: frontend.composer.map(|factory| factory()),
+                extensions: frontend.instance_extensions(&scope),
+                interaction_resources: Arc::new(resources::InteractionResources::new(
+                    frontend.interactions,
+                    frontend.interaction_policy,
+                )),
+                plugin_id: plugin_id.clone(),
+                contributions: Mutex::new(None),
+                host: Arc::new(SharedInvocationHost),
+            }) as Arc<dyn PluginInstance>);
+        }
         Ok(Arc::new(
             bmux_plugin_sdk::author::DeclaredInstance::new(P::default(), &declaration, services)?
                 .for_instance(scope.instance),
@@ -1599,6 +1701,22 @@ where
 /// ```
 #[macro_export]
 macro_rules! declared_plugin {
+    ($plugin:ty, manifest = $manifest:expr, provides = [$(($descriptor:expr, $packages:expr)),* $(,)?], frontend = $frontend:expr $(,)?) => {
+        /// This crate's plugin definition (inert until the host creates an instance).
+        ///
+        /// # Panics
+        /// Panics when the embedded declaration is invalid, which the crate's tests catch.
+        #[must_use]
+        pub fn plugin_definition() -> $crate::definition::PluginDefinition {
+            static SERVICES: &[$crate::__shared::ServiceInterfaceDescriptor] = &[$($descriptor),*];
+            static PACKAGES: &[&str] = &[$($packages),*];
+            $crate::definition::declared_plugin_definition_with_frontend::<$plugin>(
+                $manifest, SERVICES, PACKAGES, $frontend,
+            )
+            .expect("embedded Bcode plugin declaration must be valid")
+        }
+        $crate::__shared::packaged_entry!(plugin_definition);
+    };
     ($plugin:ty, manifest = $manifest:expr, provides = [$(($descriptor:expr, $packages:expr)),* $(,)?] $(,)?) => {
         /// This crate's plugin definition (inert until the host creates an instance).
         ///
