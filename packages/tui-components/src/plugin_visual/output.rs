@@ -123,9 +123,12 @@ pub fn images_supported(images: &[ImagePlacement], width: u16, rows: usize) -> b
                 height,
                 format,
             } => {
-                let channels = match format {
-                    ImagePixelFormat::Rgb8 => 3usize,
-                    ImagePixelFormat::Rgba8 => 4usize,
+                // Every format but RGB has four channels, those of a newer BMUX included. Not a
+                // match: its wildcard would stand for one variant where there are only two.
+                let channels = if *format == ImagePixelFormat::Rgb8 {
+                    3usize
+                } else {
+                    4usize
                 };
                 let expected = usize::try_from(*width)
                     .ok()
