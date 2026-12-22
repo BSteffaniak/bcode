@@ -1,5 +1,9 @@
 //! Retained exact-invocation product authority; no ambient or polling-thread binding.
-use bcode_plugin_sdk::definition::{ProductInvocationSettings, invocation_host};
+use bcode_plugin_sdk::definition::{
+    ProductHostOutcome, ProductInvocationSettings, invocation_host,
+};
+use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
+use bcode_tool::{ToolArtifactWriteRequest, ToolArtifactWriteResolution};
 /// Exact selected owner identity; IDs validate binding, never confer authority.
 #[derive(Clone)]
 pub struct Binding {
@@ -14,11 +18,18 @@ pub struct Binding {
 /// only on its newly allocated invocation; never bind it instance-wide.
 pub struct InvocationDispatch {
     binding: Binding,
+    partial: PartialArtifact,
 }
+
+/// The artifact this invocation is sending in parts, and how many have arrived.
+type PartialArtifact = std::sync::Mutex<Option<(usize, ToolArtifactWriteRequest)>>;
 impl InvocationDispatch {
     #[must_use]
     pub const fn new(binding: Binding) -> Self {
-        Self { binding }
+        Self {
+            binding,
+            partial: std::sync::Mutex::new(None),
+        }
     }
 }
 impl bmux_plugin_sdk::HostServiceDispatch for InvocationDispatch {
@@ -27,11 +38,60 @@ impl bmux_plugin_sdk::HostServiceDispatch for InvocationDispatch {
         invocation: &bmux_plugin_runtime::InvocationScope,
         request: bmux_plugin_sdk::HostServiceRequest<'_>,
     ) -> bmux_plugin_sdk::Result<Vec<u8>> {
-        dispatch_bound(&self.binding, invocation, &request)
+        dispatch_bound(&self.binding, &self.partial, invocation, &request)
     }
 }
+enum Joined {
+    Complete(ToolArtifactWriteRequest),
+    /// The answer to a part that others follow.
+    Waiting(ProductHostOutcome),
+}
+
+/// Add one part to the artifact being received. Parts arrive in order; a first part replaces an
+/// artifact that was never completed.
+fn join_artifact_part(
+    partial: &PartialArtifact,
+    part: invocation_host::ArtifactPart,
+    artifact: ToolArtifactWriteRequest,
+) -> bmux_plugin_sdk::Result<Joined> {
+    let mut held = partial
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let whole = if part.index == 0 {
+        artifact
+    } else {
+        let (received, mut whole) = held
+            .take()
+            .ok_or_else(|| protocol("artifact part without a beginning"))?;
+        if received != part.index
+            || whole.artifact_id != artifact.artifact_id
+            || whole.invocation_id != artifact.invocation_id
+            || whole.bytes.len().saturating_add(artifact.bytes.len())
+                > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES
+        {
+            return Err(protocol("artifact parts do not fit together"));
+        }
+        whole.bytes.extend_from_slice(&artifact.bytes);
+        whole
+    };
+    if part.last {
+        return Ok(Joined::Complete(whole));
+    }
+    let received = ServiceBridgeResponse::Artifact(ToolArtifactWriteResolution::Written {
+        artifact_id: whole.artifact_id.clone(),
+        byte_len: u64::try_from(whole.bytes.len()).unwrap_or(u64::MAX),
+        reference: serde_json::Value::Null,
+    });
+    *held = Some((part.index + 1, whole));
+    drop(held);
+    Ok(Joined::Waiting(ProductHostOutcome::Responded {
+        response: received,
+    }))
+}
+
 fn dispatch_bound(
     binding: &Binding,
+    partial: &PartialArtifact,
     invocation: &bmux_plugin_runtime::InvocationScope,
     request: &bmux_plugin_sdk::HostServiceRequest<'_>,
 ) -> bmux_plugin_sdk::Result<Vec<u8>> {
@@ -83,8 +143,18 @@ fn dispatch_bound(
         })
         .map_err(|_| protocol("invocation context encoding failed"));
     }
-    let product_request = invocation_host::decode_bridge_call(request.operation, request.payload)
-        .ok_or_else(|| protocol("invalid invocation host operation"))?;
+    let product_request =
+        match invocation_host::decode_artifact_part(request.operation, request.payload) {
+            Some((part, artifact)) => match join_artifact_part(partial, part, artifact)? {
+                Joined::Complete(artifact) => ServiceBridgeRequest::WriteArtifact(artifact),
+                Joined::Waiting(received) => {
+                    return invocation_host::outcome_response(&received)
+                        .map_err(|_| protocol("product host response encoding failed"));
+                }
+            },
+            None => invocation_host::decode_bridge_call(request.operation, request.payload)
+                .ok_or_else(|| protocol("invalid invocation host operation"))?,
+        };
     let outcome = match binding.context.bridge.request(&product_request) {
         // Proven rejection before dispatch stays a typed port rejection, so the
         // author sees cancellation without the host call poisoning its port.

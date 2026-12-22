@@ -29,6 +29,7 @@ pub async fn hydrate_tool_result_images(
         return;
     };
     if !supported {
+        note_images_not_shown(&mut request.messages);
         return;
     }
     let encoded_limit = catalog_limit.min(HOST_IMAGE_BASE64_SAFETY_CEILING);
@@ -88,6 +89,22 @@ pub async fn hydrate_tool_result_images(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Tell a model that takes no image input that it is not seeing a picture.
+fn note_images_not_shown(messages: &mut [bcode_model::ModelMessage]) {
+    for block in messages.iter_mut().flat_map(|message| &mut message.content) {
+        if let ContentBlock::ToolResult { result } = block
+            && result
+                .content
+                .iter()
+                .any(|content| matches!(content, bcode_model::ToolResultContent::ImageRef { .. }))
+        {
+            result.output.push_str(
+                "\n\n[image not shown: the selected model does not accept images from tools]",
+            );
         }
     }
 }

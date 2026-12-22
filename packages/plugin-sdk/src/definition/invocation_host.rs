@@ -136,6 +136,71 @@ pub fn bridge_call(
     }
 }
 
+/// Artifact content one call carries: with base64 and its frame it stays below the bound of a
+/// single native call.
+const ARTIFACT_PART_BYTES: usize = 640 * 1024;
+
+/// Position of one call in an artifact write sent in parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArtifactPart {
+    /// Zero-based position.
+    pub index: usize,
+    /// Whether this part completes the artifact.
+    pub last: bool,
+}
+
+/// The calls that carry an artifact too large for a single one; `None` when one call holds it.
+///
+/// A call that cannot be encoded is an error in its place.
+#[must_use]
+pub fn artifact_part_calls(
+    request: &bcode_tool::ToolArtifactWriteRequest,
+) -> Option<impl Iterator<Item = Result<(String, Vec<u8>), ServiceBridgeError>> + '_> {
+    let count = request.bytes.len().div_ceil(ARTIFACT_PART_BYTES);
+    (count > 1).then(|| {
+        request
+            .bytes
+            .chunks(ARTIFACT_PART_BYTES)
+            .enumerate()
+            .map(move |(index, bytes)| {
+                let mut value = serde_json::to_value(bcode_tool::ToolArtifactWriteRequest {
+                    invocation_id: request.invocation_id.clone(),
+                    artifact_id: request.artifact_id.clone(),
+                    content_type: request.content_type.clone(),
+                    bytes: bytes.to_vec(),
+                    metadata: request.metadata.clone(),
+                })
+                .map_err(encode_error)?;
+                value["part"] = serde_json::to_value(ArtifactPart {
+                    index,
+                    last: index + 1 == count,
+                })
+                .map_err(encode_error)?;
+                Ok((
+                    contract::OP_WRITE_ARTIFACT.as_str().to_owned(),
+                    crate::endpoint_request_payload::<WriteArtifactEndpoint>(
+                        &WriteArtifactRequest { request: value },
+                    )
+                    .map_err(encode_error)?,
+                ))
+            })
+    })
+}
+
+/// Read one part of an artifact write; `None` when the call is not one.
+#[must_use]
+pub fn decode_artifact_part(
+    operation: &str,
+    payload: &[u8],
+) -> Option<(ArtifactPart, bcode_tool::ToolArtifactWriteRequest)> {
+    if operation != contract::OP_WRITE_ARTIFACT.as_str() {
+        return None;
+    }
+    let call = crate::decode_endpoint_request_payload::<WriteArtifactEndpoint>(payload).ok()?;
+    let part = serde_json::from_value(call.request.get("part")?.clone()).ok()?;
+    Some((part, serde_json::from_value(call.request).ok()?))
+}
+
 /// Read a bridge call of `operation` carrying `payload`; `None` when `operation` is not a
 /// bridge operation of the contract or `payload` is not its request frame.
 #[must_use]

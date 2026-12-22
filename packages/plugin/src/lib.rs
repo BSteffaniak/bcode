@@ -28,7 +28,7 @@ mod test_backend;
 
 use bcode_plugin_sdk::{
     CURRENT_PLUGIN_ABI_VERSION, NativeEventContext, NativeServiceContext, PluginConfigContext,
-    PluginEvent, SERVICE_BRIDGE_MAX_REQUEST_BYTES, SERVICE_BRIDGE_MAX_RESPONSE_BYTES,
+    PluginEvent, SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES, SERVICE_BRIDGE_MAX_RESPONSE_BYTES,
     SERVICE_BRIDGE_STATUS_CANCELLED, SERVICE_BRIDGE_STATUS_FAILED,
     SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT, SERVICE_BRIDGE_STATUS_OK,
     SERVICE_BRIDGE_STATUS_RESPONSE_TOO_LARGE, ServiceBridgeRequest, ServiceBridgeResponse,
@@ -239,7 +239,7 @@ extern "C" fn service_bridge_callback(
     if request_ptr.is_null()
         || output_len.is_null()
         || user_data.is_null()
-        || request_len > SERVICE_BRIDGE_MAX_REQUEST_BYTES
+        || request_len > SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES
     {
         return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
     }
@@ -317,6 +317,9 @@ fn service_bridge_callback_with_state(
     let Ok(request) = serde_json::from_slice::<ServiceBridgeRequest>(request) else {
         return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
     };
+    if request_len > request.max_encoded_bytes() {
+        return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
+    }
     let Ok(response) = (state.on_bridge)(request, state.cancellation.clone()) else {
         return SERVICE_BRIDGE_STATUS_FAILED;
     };

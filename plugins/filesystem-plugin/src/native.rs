@@ -1425,6 +1425,65 @@ fn utf8_boundary_at_or_before_bytes(bytes: &[u8], mut index: usize) -> usize {
     index
 }
 
+/// Store the image's bytes with the session, so a request can carry the picture itself.
+fn store_image(
+    path: &Path,
+    image: &ImageFileMetadata,
+    tool_call_id: &str,
+    bridge: Option<&ServiceBridge>,
+) -> Result<bcode_tool::ToolArtifactRef, String> {
+    let bridge = bridge
+        .filter(|bridge| bridge.is_available())
+        .ok_or_else(|| "this host does not store images".to_owned())?;
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let request = ServiceBridgeRequest::WriteArtifact(bcode_tool::ToolArtifactWriteRequest {
+        invocation_id: tool_call_id.to_owned(),
+        artifact_id: format!("{tool_call_id}-filesystem-image-bytes"),
+        content_type: image.mime_type.clone(),
+        bytes,
+        metadata: json!({
+            "width": image.width,
+            "height": image.height,
+            "source_path": path.display().to_string(),
+        }),
+    });
+    let resolution = match bridge.request(&request) {
+        Ok(ServiceBridgeResponse::Artifact(resolution)) => resolution,
+        Ok(_) => return Err("the host answered with something else".to_owned()),
+        Err(bcode_plugin_sdk::ServiceBridgeError::RequestTooLarge { .. }) => {
+            return Err("it is too large; read a smaller copy".to_owned());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    match resolution {
+        bcode_tool::ToolArtifactWriteResolution::Written {
+            artifact_id,
+            byte_len,
+            reference,
+        } => Ok(bcode_tool::ToolArtifactRef {
+            key: "inline-image".to_owned(),
+            content_type: Some(image.mime_type.clone()),
+            storage_uri: reference
+                .get("uri")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned),
+            byte_len: Some(byte_len),
+            metadata: Some(json!({
+                "artifact_id": artifact_id,
+                "width": image.width,
+                "height": image.height,
+            })),
+        }),
+        bcode_tool::ToolArtifactWriteResolution::TooLarge { max_bytes } => Err(format!(
+            "it is larger than {max_bytes} bytes; read a smaller copy"
+        )),
+        bcode_tool::ToolArtifactWriteResolution::Cancelled => {
+            Err("the read was cancelled".to_owned())
+        }
+        bcode_tool::ToolArtifactWriteResolution::Failed { message, .. } => Err(message),
+    }
+}
+
 fn image_tool_response(
     path: &Path,
     image: ImageFileMetadata,
@@ -1434,58 +1493,23 @@ fn image_tool_response(
 ) -> ToolInvocationResponse {
     let metadata = std::fs::metadata(path);
     let byte_len = metadata.as_ref().map_or(0, std::fs::Metadata::len);
+    let mime_type = image.mime_type.clone();
+    let stored = store_image(path, &image, tool_call_id, bridge);
+    let outcome = match &stored {
+        Ok(_) => {
+            "The image is attached for visual inspection when the model accepts images.".to_owned()
+        }
+        Err(reason) => format!("The image could not be attached, so it is not visible: {reason}."),
+    };
     let output = format!(
-        "Read image file [{}]\nPath: {}\nDimensions: {}x{}\nSize: {} bytes\nReturned image reference for visual inspection.",
+        "Read image file [{}]\nPath: {}\nDimensions: {}x{}\nSize: {} bytes\n{outcome}",
         image.mime_type,
         display(path, working_directory),
         image.width,
         image.height,
         byte_len
     );
-    let mime_type = image.mime_type.clone();
-    let image_reference = bridge
-        .filter(|bridge| bridge.is_available())
-        .and_then(|bridge| {
-            let bytes = std::fs::read(path).ok()?;
-            let response = bridge
-                .request(&ServiceBridgeRequest::WriteArtifact(
-                    bcode_tool::ToolArtifactWriteRequest {
-                        invocation_id: tool_call_id.to_owned(),
-                        artifact_id: format!("{tool_call_id}-filesystem-image-bytes"),
-                        content_type: mime_type.clone(),
-                        bytes,
-                        metadata: json!({
-                            "width": image.width,
-                            "height": image.height,
-                            "source_path": path.display().to_string(),
-                        }),
-                    },
-                ))
-                .ok()?;
-            let ServiceBridgeResponse::Artifact(bcode_tool::ToolArtifactWriteResolution::Written {
-                artifact_id,
-                byte_len,
-                reference,
-            }) = response
-            else {
-                return None;
-            };
-            let storage_uri = reference
-                .get("uri")
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned);
-            Some(bcode_tool::ToolArtifactRef {
-                key: "inline-image".to_owned(),
-                content_type: Some(mime_type.clone()),
-                storage_uri,
-                byte_len: Some(byte_len),
-                metadata: Some(json!({
-                    "artifact_id": artifact_id,
-                    "width": image.width,
-                    "height": image.height,
-                })),
-            })
-        });
+    let image_reference = stored.ok();
     let has_image_artifact = image_reference.is_some();
     let image_artifact = ToolInvocationResult::Artifact {
         artifact: ToolArtifact {

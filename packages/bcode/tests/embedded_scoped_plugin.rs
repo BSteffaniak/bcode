@@ -440,8 +440,20 @@ async fn embedded_filesystem_batch_prepares_and_commits_both_targets() {
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
 }
 
-#[derive(Debug, Default)]
-struct BoundedSnapshotSink(Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
+#[derive(Debug)]
+struct BoundedSnapshotSink {
+    max_bytes: usize,
+    stored: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+}
+
+impl BoundedSnapshotSink {
+    fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes,
+            stored: Mutex::default(),
+        })
+    }
+}
 
 impl InvocationArtifactSink for BoundedSnapshotSink {
     fn write(
@@ -450,14 +462,19 @@ impl InvocationArtifactSink for BoundedSnapshotSink {
         commit: ArtifactCommitGuard,
     ) -> InvocationCapabilityFuture<'_, ToolArtifactWriteResolution> {
         Box::pin(async move {
-            if request.bytes.len() > 4096 {
-                return ToolArtifactWriteResolution::TooLarge { max_bytes: 4096 };
+            if request.bytes.len() > self.max_bytes {
+                return ToolArtifactWriteResolution::TooLarge {
+                    max_bytes: u64::try_from(self.max_bytes).unwrap(),
+                };
             }
             commit
                 .commit(|| {
                     let byte_len = u64::try_from(request.bytes.len()).unwrap();
                     let uri = format!("artifact://{}", request.artifact_id);
-                    self.0.lock().unwrap().insert(uri.clone(), request.bytes);
+                    self.stored
+                        .lock()
+                        .unwrap()
+                        .insert(uri.clone(), request.bytes);
                     ToolArtifactWriteResolution::Written {
                         artifact_id: request.artifact_id,
                         byte_len,
@@ -469,6 +486,67 @@ impl InvocationArtifactSink for BoundedSnapshotSink {
     }
 }
 
+/// A one-pixel PNG; bytes after it are ignored by image readers.
+const PIXEL_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
+    0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0,
+    5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+/// Read a 3 MiB image with a host that stores at most `max_bytes`.
+async fn read_large_image(max_bytes: usize, visible: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("screenshot.png");
+    let mut image = PIXEL_PNG.to_vec();
+    image.resize(3 * 1024 * 1024, 255);
+    std::fs::write(&path, &image).unwrap();
+    let sink = BoundedSnapshotSink::new(max_bytes);
+    let agent = Agent::builder()
+        .plugin_runtime(dynamic_plugin_runtime("filesystem", "bcode.filesystem"))
+        .plugin_tool(
+            ToolDefinition {
+                name: "filesystem.read".to_owned(),
+                description: "image integration".to_owned(),
+                input_schema: serde_json::json!({"type":"object"}),
+            },
+            "bcode.filesystem",
+        )
+        .authorization_coordinator(Arc::new(AllowAuthorization))
+        .artifact_sink(sink.clone())
+        .build();
+    let output = agent
+        .execute_tool_call(&ToolCall {
+            id: "image-read".to_owned(),
+            name: "filesystem.read".to_owned(),
+            arguments: serde_json::json!({"path": path}),
+        })
+        .await
+        .unwrap();
+    assert!(!output.invocation.is_error, "{}", output.invocation.output);
+    assert_eq!(
+        output.invocation.output.contains("not visible"),
+        !visible,
+        "{}",
+        output.invocation.output
+    );
+    let stored = sink.stored.lock().unwrap();
+    assert_eq!(
+        stored.values().collect::<Vec<_>>(),
+        if visible { vec![&image] } else { vec![] }
+    );
+}
+
+#[tokio::test]
+async fn embedded_filesystem_stores_a_screenshot_sized_image_whole() {
+    read_large_image(4 * 1024 * 1024, true).await;
+}
+
+/// It must not be called attached.
+#[tokio::test]
+async fn embedded_filesystem_says_an_image_the_host_cannot_hold_is_not_visible() {
+    read_large_image(4096, false).await;
+}
+
 #[tokio::test]
 async fn embedded_filesystem_retains_oversized_sources_through_artifact_sink() {
     let directory = tempfile::tempdir().unwrap();
@@ -476,7 +554,7 @@ async fn embedded_filesystem_retains_oversized_sources_through_artifact_sink() {
     let before = format!("old{}", "界".repeat(30000));
     let after = before.replacen("old", "new", 1);
     std::fs::write(&path, &before).unwrap();
-    let sink = Arc::new(BoundedSnapshotSink::default());
+    let sink = BoundedSnapshotSink::new(4096);
     let agent = Agent::builder()
         .plugin_runtime(dynamic_plugin_runtime("filesystem", "bcode.filesystem"))
         .plugin_tool(
@@ -498,7 +576,7 @@ async fn embedded_filesystem_retains_oversized_sources_through_artifact_sink() {
     assert!(!output.invocation.is_error, "{}", output.invocation.output);
     assert_eq!(std::fs::read(&path).unwrap(), after.as_bytes());
     let outcome: serde_json::Value = serde_json::from_str(&output.invocation.output).unwrap();
-    let stored = sink.0.lock().unwrap();
+    let stored = sink.stored.lock().unwrap();
     let diff = format!(
         "--- before\n+++ after\n@@ -1,1 +1,1 @@\n-{before}\n\\ No newline at end of file\n+{after}\n\\ No newline at end of file\n"
     );
@@ -523,7 +601,7 @@ async fn embedded_filesystem_denial_prevents_mutation_and_retention() {
     let second = directory.path().join("second.txt");
     std::fs::write(&first, "one").unwrap();
     std::fs::write(&second, "two").unwrap();
-    let sink = Arc::new(BoundedSnapshotSink::default());
+    let sink = BoundedSnapshotSink::new(4096);
     let agent = Agent::builder()
         .plugin_runtime(dynamic_plugin_runtime("filesystem", "bcode.filesystem"))
         .plugin_tool(
@@ -562,7 +640,7 @@ async fn embedded_filesystem_denial_prevents_mutation_and_retention() {
     assert_eq!(std::fs::read(&first).unwrap(), b"one");
     assert_eq!(std::fs::read(&second).unwrap(), b"two");
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
-    assert!(sink.0.lock().unwrap().is_empty());
+    assert!(sink.stored.lock().unwrap().is_empty());
 
     // The allowed target succeeds alone, so the batch rejection above is not a
     // blanket tool denial or an unrelated preparation failure.
@@ -609,7 +687,7 @@ async fn embedded_filesystem_cancelled_admission_prevents_mutation() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("unchanged.txt");
     std::fs::write(&path, "before").unwrap();
-    let sink = Arc::new(BoundedSnapshotSink::default());
+    let sink = BoundedSnapshotSink::new(4096);
     let agent = Agent::builder()
         .plugin_runtime(dynamic_plugin_runtime("filesystem", "bcode.filesystem"))
         .plugin_tool(
@@ -635,7 +713,7 @@ async fn embedded_filesystem_cancelled_admission_prevents_mutation() {
     assert!(result.is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"before");
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
-    assert!(sink.0.lock().unwrap().is_empty());
+    assert!(sink.stored.lock().unwrap().is_empty());
 }
 
 #[derive(Default)]

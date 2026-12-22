@@ -121,6 +121,10 @@ pub type ServiceCancellationWaitCallback = extern "C" fn(u64, *mut c_void) -> bo
 
 /// Maximum encoded bridge request accepted by the native ABI.
 pub const SERVICE_BRIDGE_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// Maximum encoded artifact write. An artifact carries file content, such as an image, so it
+/// may be larger than other requests; it crosses the native ABI in parts where one call is
+/// bounded to less.
+pub const SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES: usize = 6 * 1024 * 1024;
 /// Maximum encoded bridge response accepted by the native ABI.
 pub const SERVICE_BRIDGE_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Bridge request completed successfully.
@@ -1443,6 +1447,19 @@ pub enum ServiceBridgeRequest {
     WriteArtifact(bcode_tool::ToolArtifactWriteRequest),
 }
 
+impl ServiceBridgeRequest {
+    /// Largest encoding of this request the host accepts.
+    #[must_use]
+    pub const fn max_encoded_bytes(&self) -> usize {
+        match self {
+            Self::WriteArtifact(_) => SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES,
+            Self::Exchange(_) | Self::ReceiveInput { .. } | Self::InvokeService(_) => {
+                SERVICE_BRIDGE_MAX_REQUEST_BYTES
+            }
+        }
+    }
+}
+
 /// Renderer- and transport-neutral response returned through the native invocation bridge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1632,12 +1649,10 @@ impl AsyncServiceBridge {
         if cancellation.is_cancelled() {
             return Err(ServiceBridgeError::Cancelled);
         }
-        let actual = bounded_bridge_size(&request, SERVICE_BRIDGE_MAX_REQUEST_BYTES)?;
-        if actual > SERVICE_BRIDGE_MAX_REQUEST_BYTES {
-            return Err(ServiceBridgeError::RequestTooLarge {
-                actual,
-                maximum: SERVICE_BRIDGE_MAX_REQUEST_BYTES,
-            });
+        let maximum = request.max_encoded_bytes();
+        let actual = bounded_bridge_size(&request, maximum)?;
+        if actual > maximum {
+            return Err(ServiceBridgeError::RequestTooLarge { actual, maximum });
         }
         let mut abandonment = AbandonedAsyncBridgeRequest(Some(cancellation.clone()));
         let response = (self.handler)(request.clone(), cancellation.clone()).await;
@@ -1748,11 +1763,12 @@ impl ServiceBridge {
             return Err(ServiceBridgeError::Cancelled);
         }
         if let Some(owned) = &self.owned {
-            let request_bytes = bounded_bridge_size(request, SERVICE_BRIDGE_MAX_REQUEST_BYTES)?;
-            if request_bytes > SERVICE_BRIDGE_MAX_REQUEST_BYTES {
+            let maximum = request.max_encoded_bytes();
+            let request_bytes = bounded_bridge_size(request, maximum)?;
+            if request_bytes > maximum {
                 return Err(ServiceBridgeError::RequestTooLarge {
                     actual: request_bytes,
-                    maximum: SERVICE_BRIDGE_MAX_REQUEST_BYTES,
+                    maximum,
                 });
             }
             // Exactly one call, even if the result exceeds the response bound.
@@ -1773,10 +1789,10 @@ impl ServiceBridge {
         let callback = self.callback.ok_or(ServiceBridgeError::Unavailable)?;
         let encoded = serde_json::to_vec(request)
             .map_err(|error| ServiceBridgeError::Encode(error.to_string()))?;
-        if encoded.len() > SERVICE_BRIDGE_MAX_REQUEST_BYTES {
+        if encoded.len() > request.max_encoded_bytes() {
             return Err(ServiceBridgeError::RequestTooLarge {
                 actual: encoded.len(),
-                maximum: SERVICE_BRIDGE_MAX_REQUEST_BYTES,
+                maximum: request.max_encoded_bytes(),
             });
         }
         let mut output = vec![0; SERVICE_BRIDGE_MAX_RESPONSE_BYTES];

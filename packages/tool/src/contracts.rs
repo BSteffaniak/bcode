@@ -182,11 +182,37 @@ pub struct ToolArtifactWriteRequest {
     pub artifact_id: String,
     /// Artifact content type.
     pub content_type: String,
-    /// Complete artifact bytes. Host sinks enforce their configured bound.
+    /// Complete artifact bytes, encoded as base64. Host sinks enforce their configured bound.
+    #[serde(with = "artifact_bytes")]
     pub bytes: Vec<u8>,
     /// Opaque producer metadata.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub metadata: serde_json::Value,
+}
+
+/// Artifact bytes as a base64 string: a list of numbers is several times the artifact's size.
+/// A list is still read, for producers built before the string form.
+mod artifact_bytes {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Encoded {
+        Text(String),
+        List(Vec<u8>),
+    }
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        match Encoded::deserialize(deserializer)? {
+            Encoded::Text(text) => STANDARD.decode(text).map_err(D::Error::custom),
+            Encoded::List(bytes) => Ok(bytes),
+        }
+    }
 }
 
 /// Terminal result of a bounded host artifact write.
@@ -213,6 +239,26 @@ mod tests {
     use bcode_tool_models::{
         ToolContributionEvent, ToolContributionOperation, ToolContributionPersistence,
     };
+
+    #[test]
+    fn artifact_bytes_travel_compactly_and_lists_are_still_read() {
+        let request = ToolArtifactWriteRequest {
+            invocation_id: "call".to_owned(),
+            artifact_id: "image".to_owned(),
+            content_type: "image/png".to_owned(),
+            bytes: vec![255; 300_000],
+            metadata: serde_json::Value::Null,
+        };
+        let mut value = serde_json::to_value(&request).expect("encode");
+        assert!(value.to_string().len() < 410_000);
+        assert_eq!(
+            serde_json::from_value::<ToolArtifactWriteRequest>(value.clone()).expect("decode"),
+            request
+        );
+        value["bytes"] = serde_json::json!([1, 2, 3]);
+        let listed = serde_json::from_value::<ToolArtifactWriteRequest>(value).expect("list");
+        assert_eq!(listed.bytes, [1, 2, 3]);
+    }
 
     #[test]
     fn execution_options_omit_unlimited_concurrency_and_preserve_explicit_limit() {

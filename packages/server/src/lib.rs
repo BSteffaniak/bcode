@@ -31958,7 +31958,8 @@ impl InvocationInputRouter for ServerInputRouter<'_> {
     }
 }
 
-const SESSION_ARTIFACT_WRITE_MAX_BYTES: u64 = 1024 * 1024;
+/// Holds the largest image a model request can carry.
+const SESSION_ARTIFACT_WRITE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 struct SessionArtifactSink<'a> {
     root: PathBuf,
