@@ -2942,9 +2942,11 @@ name = "bcode_jev_provider_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model",
+ "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
  "bcode_provider_auth_models",
  "bcode_xray",
+ "bmux_plugin_sdk",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

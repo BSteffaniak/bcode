@@ -11,8 +11,11 @@ use bcode_model::ProviderRequestContext;
 use bcode_model::judgement::{
     self, Answer, Model, ModelList, ProviderRequest, Question, QuestionKind, Response, Usage,
 };
-use bcode_plugin_sdk::ServiceCancellation;
-use bcode_plugin_sdk::prelude::*;
+use bcode_model::judgement::{provider_contract, verification_contract};
+use bcode_model_provider_runtime::ProviderRuntime;
+use bcode_plugin_sdk::activation;
+use bmux_plugin_sdk::ServiceCancellation;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -23,33 +26,97 @@ const VERIFIED_MODEL_ID: &str = "jev-1.13.0";
 const MODEL_ALIAS: &str = "jev-latest";
 
 /// `TypeSafe` Jev judgement provider.
-#[derive(Default)]
-pub struct JevProviderPlugin;
+pub struct JevProviderPlugin {
+    runtime: Result<ProviderRuntime, String>,
+}
 
-impl ConcurrentRustPlugin for JevProviderPlugin {
-    fn register_auth_providers_concurrent(
-        &self,
-        registrar: AuthRegistrar,
-    ) -> Result<(), PluginError> {
-        registrar
-            .register(&jev_auth_contribution())
-            .map_err(|_| PluginError::failed("failed to register Jev auth"))
-    }
-
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        invoke(&context.request, &context.cancellation)
+impl Default for JevProviderPlugin {
+    fn default() -> Self {
+        Self {
+            runtime: ProviderRuntime::new().map_err(|error| error.to_string()),
+        }
     }
 }
 
-impl RustPlugin for JevProviderPlugin {
-    fn register_auth_providers(&mut self, registrar: AuthRegistrar) -> Result<(), PluginError> {
-        registrar
-            .register(&jev_auth_contribution())
-            .map_err(|_| PluginError::failed("failed to register Jev auth"))
+impl JevProviderPlugin {
+    /// Run provider work on the plugin's own runtime until it finishes or the invocation is
+    /// cancelled. It is awaited, never blocked on, from the host's executor.
+    async fn run<T: Send + 'static>(
+        &self,
+        cx: &Call,
+        work: impl Future<Output = Result<T, &'static str>> + Send + 'static,
+    ) -> author::Result<Result<T, &'static str>> {
+        let unavailable =
+            || author::Error::service("runtime_unavailable", "provider runtime unavailable");
+        let runtime = self.runtime.as_ref().map_err(|_| unavailable())?;
+        let cancellation = cx.cancellation().cloned().unwrap_or_default();
+        runtime
+            .execute(async move { cancel_on_signal(work, &cancellation).await })
+            .await
+            .map_err(|_| unavailable())
+    }
+}
+
+impl Plugin for JevProviderPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn provider_contract::v1::JudgementModelProvider>()
+            .provide::<dyn verification_contract::v1::JudgementVerification>()
+            .extend::<activation::point::Point>();
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        invoke(&context.request, &context.cancellation)
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        match &self.runtime {
+            Ok(runtime) => runtime
+                .shutdown_async(Duration::from_secs(5))
+                .await
+                .map_err(|error| author::Error::failed(error.to_string())),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// The provider's authentication methods, contributed when the plugin activates.
+impl activation::point::Behavior for JevProviderPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&[], &[jev_auth_contribution()]))
+    }
+}
+
+impl provider_contract::v1::JudgementModelProvider for JevProviderPlugin {
+    async fn models(
+        &self,
+        cx: &Call,
+        context: ProviderRequestContext,
+    ) -> author::Result<ModelList> {
+        self.run(cx, async move { discover_models(&context).await })
+            .await?
+            .map_err(|error| author::Error::service(error, error))
+    }
+
+    async fn judge(&self, cx: &Call, request: ProviderRequest) -> author::Result<Response> {
+        let result = self
+            .run(
+                cx,
+                Box::pin(diagnostics::scope(async move { judge(&request).await })),
+            )
+            .await?;
+        diagnostics::outcome(&result);
+        result.map_err(|error| author::Error::service(error, error))
+    }
+}
+
+impl verification_contract::v1::JudgementVerification for JevProviderPlugin {
+    async fn verify(
+        &self,
+        cx: &Call,
+        request: judgement::VerificationRequest,
+    ) -> author::Result<judgement::VerificationResult> {
+        self.run(cx, async move { verify(&request).await })
+            .await?
+            .map_err(|error| author::Error::service("cancelled", error))
     }
 }
 
@@ -109,79 +176,18 @@ fn jev_auth_contribution() -> bcode_provider_auth_models::AuthProviderContributi
     contribution
 }
 
-fn invoke(request: &ServiceRequest, cancellation: &ServiceCancellation) -> ServiceResponse {
-    use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
-    use judgement::provider_contract::client::{JudgeEndpoint, ModelsEndpoint};
-    use judgement::verification_contract::client::VerifyEndpoint;
-    let operation = request.operation.as_str();
-    let verification = request.interface_id == judgement::verification_contract::INTERFACE_ID_STR;
-    if verification {
-        if operation != judgement::verification_contract::OP_VERIFY.as_str() {
-            return ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported verification operation",
-            );
-        }
-    } else if request.interface_id != judgement::provider_contract::INTERFACE_ID_STR {
-        return ServiceResponse::error("unsupported_interface", "unsupported judgement interface");
-    } else if operation != judgement::provider_contract::OP_MODELS.as_str()
-        && operation != judgement::provider_contract::OP_JUDGE.as_str()
-    {
-        return ServiceResponse::error("unsupported_operation", "unsupported judgement operation");
-    }
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return ServiceResponse::error("runtime_unavailable", "provider runtime unavailable");
-    };
-    if verification {
-        let envelope = match decode_endpoint_request::<VerifyEndpoint>(request) {
-            Ok(call) => call.request,
-            Err(response) => return response,
-        };
-        return match runtime.block_on(cancel_on_signal(verify(&envelope), cancellation)) {
-            Ok(result) => endpoint_response::<VerifyEndpoint>(&result),
-            Err(error) => ServiceResponse::error("cancelled", error),
-        };
-    }
-    if operation == judgement::provider_contract::OP_MODELS.as_str() {
-        let context = match decode_endpoint_request::<ModelsEndpoint>(request) {
-            Ok(call) => call.context,
-            Err(response) => return response,
-        };
-        return match runtime.block_on(cancel_on_signal(discover_models(&context), cancellation)) {
-            Ok(list) => endpoint_response::<ModelsEndpoint>(&list),
-            Err(error) => ServiceResponse::error(error, error),
-        };
-    }
-    let envelope = match decode_endpoint_request::<JudgeEndpoint>(request) {
-        Ok(call) => call.request,
-        Err(response) => return response,
-    };
-    match runtime.block_on(diagnostics::scope(async {
-        let result = cancel_on_signal(judge(&envelope), cancellation).await;
-        diagnostics::outcome(&result);
-        result
-    })) {
-        Ok(result) => endpoint_response::<JudgeEndpoint>(&result),
-        Err(error) => ServiceResponse::error(error, error),
-    }
-}
-
+/// `work`'s result, or the cancellation error once the invocation is cancelled.
 async fn cancel_on_signal<T>(
-    work: impl std::future::Future<Output = Result<T, &'static str>>,
+    work: impl Future<Output = Result<T, &'static str>>,
     cancellation: &ServiceCancellation,
 ) -> Result<T, &'static str> {
-    tokio::pin!(work);
-    loop {
-        if cancellation.is_cancelled() {
-            return Err("judgement invocation cancelled");
+    let waiter = cancellation.waiter();
+    tokio::select! {
+        biased;
+        () = std::future::poll_fn(|cx| waiter.poll_cancelled(cx)) => {
+            Err("judgement invocation cancelled")
         }
-        tokio::select! {
-            result = &mut work => return result,
-            () = tokio::time::sleep(Duration::from_millis(20)) => {}
-        }
+        result = work => result,
     }
 }
 
@@ -671,9 +677,19 @@ fn normalize_answer(question: &Question, answer: AnswerWire) -> Result<Answer, &
     }
 }
 
-bcode_plugin_sdk::define_plugin!(
-    concurrent JevProviderPlugin,
-    include_str!("../bcode-plugin.toml")
+bcode_plugin_sdk::declared_plugin!(
+    JevProviderPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            provider_contract::SERVICE_DESCRIPTOR,
+            bcode_model::judgement_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            verification_contract::SERVICE_DESCRIPTOR,
+            bcode_model::judgement_bpdl::SERVICE_PACKAGES
+        ),
+    ],
 );
 
 #[cfg(test)]
@@ -866,17 +882,20 @@ mod tests {
     fn cancelled_verification_does_not_issue_a_probe() {
         let signal = ServiceCancellation::default();
         signal.cancel();
-        let request = bcode_plugin_sdk::endpoint_request::<
-            judgement::verification_contract::client::VerifyEndpoint,
-        >(&judgement::verification_contract::client::VerifyRequest {
-            request: judgement::VerificationRequest {
-                model_id: MODEL_ALIAS.into(),
-                provider_context: context("http://127.0.0.1:1".into()),
-            },
-        })
-        .unwrap();
-        let response = invoke(&request, &signal);
-        assert!(response.error.is_some());
+        let request = judgement::VerificationRequest {
+            model_id: MODEL_ALIAS.into(),
+            provider_context: context("http://127.0.0.1:1".into()),
+        };
+        let result = block_on(cancel_on_signal(verify(&request), &signal));
+        assert_eq!(result.unwrap_err(), "judgement invocation cancelled");
+    }
+
+    fn block_on<T>(work: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(work)
     }
 
     #[test]
