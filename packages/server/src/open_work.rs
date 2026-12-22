@@ -12,7 +12,8 @@
 //!   mentioned to the model once before it does.
 //! * **Open items** of the session's outcome ledger, when nothing is live. The same turn
 //!   continues with a request-local host note naming them. No user message is invented.
-//! * **Nothing.** The turn ends.
+//! * **Nothing.** The turn ends. A turn that finished a larger job is first asked once to have the
+//!   result checked by a child that did not do the work ([`REVIEWED_ITEMS`]).
 //!
 //! Live work belongs to the session, not to the turn. When independent input is queued behind a
 //! sleeping turn, the turn ends so that input runs, and that turn sleeps on the same work.
@@ -54,6 +55,8 @@ const RECOVERY_TAIL: u64 = 255;
 const RECOVERY_TAIL_EVENTS: usize = 256;
 /// Most children counted.
 const CHILDREN_BOUND: u32 = 64;
+/// Delivered items from which a job is checked by someone else before its turn ends.
+const REVIEWED_ITEMS: usize = 3;
 /// Most items named in one note.
 const MAX_NAMED_ITEMS: usize = 16;
 
@@ -116,6 +119,10 @@ pub struct TurnHold {
     silence: Duration,
     /// Whether the model was told to go on with what an unanswered question leaves open.
     told_beside_question: bool,
+    /// Items that were delivered before this turn.
+    delivered_before: BTreeSet<String>,
+    /// Whether the check of a finished larger job was asked for.
+    review_asked: bool,
 }
 
 impl Default for TurnHold {
@@ -127,11 +134,38 @@ impl Default for TurnHold {
             challenged: BTreeSet::new(),
             silence: FIRST_SILENCE,
             told_beside_question: false,
+            delivered_before: BTreeSet::new(),
+            review_asked: false,
         }
     }
 }
 
 impl TurnHold {
+    /// The state of a turn that starts now.
+    pub async fn starting(state: &ServerState, session_id: SessionId) -> Self {
+        Self::after(load_ledger(state, session_id).await.as_ref())
+    }
+
+    fn after(ledger: Option<&OutcomeLedger>) -> Self {
+        Self {
+            delivered_before: delivered(ledger).map(ToOwned::to_owned).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// The request to have a larger job checked, once, when this turn finished it.
+    fn review(&mut self, ledger: Option<&OutcomeLedger>) -> Option<String> {
+        if self.review_asked
+            || delivered(ledger).count() < REVIEWED_ITEMS
+            || delivered(ledger).all(|id| self.delivered_before.contains(id))
+        {
+            return None;
+        }
+        self.review_asked = true;
+        self.continuations += 1;
+        Some("Host status: every recorded outcome is delivered. Before you finish, have the result checked by someone who did not do the work: delegate to one fresh child, give it the user's original request in the user's words and where the result is, and ask it to look for anything missing, broken, untested or only partly done. Do not tell it your conclusion. Record each real gap it finds as a new item and fix it. Skip this only if such a check of the final state was already done, or if you cannot delegate; then check it yourself against the original request. Afterwards tell the user the result.".to_owned())
+    }
+
     /// Work was started or reported since the last stop.
     const fn progressed(&mut self) {
         self.stalled_stops = 0;
@@ -174,7 +208,9 @@ impl TurnHold {
             })
             .collect::<Vec<_>>();
         if open.is_empty() && blocked.is_empty() {
-            return Verdict::Finished;
+            return self
+                .review(ledger)
+                .map_or(Verdict::Finished, Verdict::Continue);
         }
         let ids = open
             .iter()
@@ -244,6 +280,14 @@ impl TurnHold {
         }
         Verdict::Continue(note)
     }
+}
+
+fn delivered(ledger: Option<&OutcomeLedger>) -> impl Iterator<Item = &str> {
+    ledger
+        .into_iter()
+        .flat_map(|ledger| &ledger.items)
+        .filter(|item| item.state == OutcomeState::Delivered)
+        .map(|item| item.id.as_str())
 }
 
 /// What happens to a turn whose model stopped.

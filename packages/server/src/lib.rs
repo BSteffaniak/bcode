@@ -18812,7 +18812,7 @@ async fn run_model_turn_inner(
     let mut next_assistant_segment_order = 0_u32;
     let mut next_output_position = 0_u64;
     let mut recovery = ModelTurnRecoveryState::default();
-    let mut hold = open_work::TurnHold::default();
+    let mut hold = open_work::TurnHold::starting(state, session_id).await;
     if recovering {
         match provider_retry_recovery::restore(
             state,

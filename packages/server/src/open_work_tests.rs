@@ -129,3 +129,30 @@ fn an_unanswered_question_holds_the_turn_but_is_not_running_work() {
     assert!(!live.running());
     assert_eq!(live.describe(), "1 answer");
 }
+
+#[test]
+fn a_larger_job_finished_in_this_turn_is_checked_once() {
+    let done = |ids: &[&str]| {
+        ledger(
+            ids.iter()
+                .map(|id| item(id, OutcomeState::Delivered, None))
+                .collect(),
+        )
+    };
+    let three = done(&["a", "b", "c"]);
+
+    let mut hold = TurnHold::after(Some(&done(&["a"])));
+    assert!(note(hold.judge(Some(&three))).contains("did not do the work"));
+    assert_eq!(hold.judge(Some(&three)), Verdict::Finished);
+
+    // Later turns of the session do not check the same job again.
+    assert_eq!(
+        TurnHold::after(Some(&three)).judge(Some(&three)),
+        Verdict::Finished
+    );
+    // Small jobs end directly.
+    assert_eq!(
+        TurnHold::default().judge(Some(&done(&["a", "b"]))),
+        Verdict::Finished
+    );
+}
