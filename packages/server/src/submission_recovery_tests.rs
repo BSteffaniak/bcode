@@ -589,15 +589,17 @@ async fn persistent_blocked_head_requires_exact_confirmation_and_duplicate_does_
  {
     let (_directory, state, session_id, client, first) = Box::pin(blocked_head_fixture()).await;
     let _handle = live_submission_runtime(&state, session_id).await;
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    assert!(
-        !state
-            .sessions
-            .session_history(session_id)
-            .await
-            .unwrap()
-            .iter()
-            .any(|event| matches!(event.kind, SessionEventKind::SubmissionActivated { .. }))
+    // The user's own input without a context is never guessed; the input behind it runs.
+    let history = wait_for_terminals(&state, session_id, 1).await;
+    assert_eq!(activated(&history), ["after-head"]);
+    let observed = status(&state, session_id).await.unwrap();
+    assert_eq!(
+        observed.blocker,
+        Some(SubmissionQueueBlocker::MissingContext)
+    );
+    assert_eq!(
+        observed.oldest.unwrap().receipt.submission_id,
+        first.receipt.submission_id
     );
     let confirmation = prepare(
         &state,
@@ -1229,4 +1231,329 @@ async fn assert_daemon_configuration_runs_turns_without_a_recipe(
         )),
         "without the recipe the daemon's own configuration runs the turn"
     );
+}
+
+/// Submissions activated in `history`, in activation order.
+fn activated(history: &[bcode_session_models::SessionEvent]) -> Vec<&str> {
+    history
+        .iter()
+        .filter_map(|event| match &event.kind {
+            SessionEventKind::SubmissionActivated { submission_id, .. } => {
+                Some(submission_id.0.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Accept `id` in `session_id`; `origin` attributes it to a producer, `steers` targets a turn.
+async fn accept(
+    state: &ServerState,
+    session_id: SessionId,
+    id: &str,
+    origin: bool,
+    steers: Option<&str>,
+    descriptor: Option<&bcode_session_models::SubmissionExecutionDescriptor>,
+) -> SubmissionRecord {
+    let turn_id = bcode_session_models::TurnId(
+        steers.map_or_else(|| format!("turn-{id}"), ToOwned::to_owned),
+    );
+    state
+        .sessions
+        .accept_submission(
+            session_id,
+            bcode_session_models::PromptSubmission {
+                id: bcode_session_models::SubmissionId(id.into()),
+                client_id: ClientId::new(),
+                text: format!("input {id}"),
+                admission: bcode_session_models::TurnAdmissionMetadata {
+                    origin: origin.then(|| bcode_session_models::TurnOrigin {
+                        producer: "bcode.harness".into(),
+                        correlation_id: Some(id.into()),
+                        display_label: None,
+                    }),
+                    ..Default::default()
+                },
+                requested_placement: if steers.is_some() {
+                    bcode_session_models::SubmissionPlacement::Steer
+                } else {
+                    bcode_session_models::SubmissionPlacement::FollowUp
+                },
+                target: if steers.is_some() {
+                    SubmissionTarget::Steering { turn_id }
+                } else {
+                    SubmissionTarget::OwnTurn { turn_id }
+                },
+                execution_descriptor: descriptor.cloned().map(Box::new),
+                redirected_from: None,
+                steering_refusal: None,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// A stored session whose submission `user` ran with a recipe and was steered by a
+/// notification before it finished. No client is connected.
+async fn steered_turn_fixture() -> (
+    tempfile::TempDir,
+    Arc<ServerState>,
+    SessionId,
+    bcode_session_models::SubmissionExecutionDescriptor,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let (_config, _runtime, descriptor) = recovery_fixture(directory.path());
+    let sessions = SessionManager::persistent(directory.path().join("sessions")).unwrap();
+    let session = sessions
+        .create_session(None, directory.path().to_owned())
+        .await
+        .unwrap();
+    let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
+    state.share(&state);
+    let user = accept(&state, session.id, "user", false, None, Some(&descriptor)).await;
+    state
+        .sessions
+        .activate_submission(session.id, user.receipt.submission_id)
+        .await
+        .unwrap();
+    crate::append_model_runtime_work_started_event(
+        &state,
+        session.id,
+        bcode_session_models::WorkId::new("model_turn-user"),
+        "turn-user".into(),
+        Arc::new(crate::TurnCancelState::default()),
+    )
+    .await;
+    let steer = accept(
+        &state,
+        session.id,
+        "notification:steer",
+        true,
+        Some("turn-user"),
+        None,
+    )
+    .await;
+    state
+        .sessions
+        .activate_submission(session.id, steer.receipt.submission_id)
+        .await
+        .unwrap();
+    state
+        .sessions
+        .append_model_turn_finished(
+            session.id,
+            "turn-user".into(),
+            crate::ModelTurnOutcome::Completed,
+            None,
+        )
+        .await
+        .unwrap();
+    state
+        .runtime_work
+        .finish(
+            session.id,
+            &bcode_session_models::WorkId::new("model_turn-user"),
+        )
+        .await;
+    (directory, state, session.id, descriptor)
+}
+
+#[test]
+fn a_notification_after_a_steered_turn_runs_with_that_turns_recipe() {
+    run_runtime_test(async {
+        let (_directory, state, session_id, descriptor) = Box::pin(steered_turn_fixture()).await;
+        let delivery = crate::session_notifications::deliver(
+            &state,
+            session_id,
+            crate::session_notifications::SessionNotification {
+                producer: "bcode.harness".into(),
+                idempotency_key: "settled".into(),
+                text: "child settled".into(),
+                display_label: "Update".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(delivery, crate::session_notifications::Delivery::FollowUp);
+        let id = crate::session_notifications::submission_id("bcode.harness", "settled");
+        let record = state
+            .sessions
+            .submission(session_id, id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.submission.execution_descriptor.as_deref(),
+            Some(&descriptor),
+            "the originating submission's recipe, not the steer's missing one"
+        );
+        let history = wait_for_terminals(&state, session_id, 2).await;
+        assert_eq!(activated(&history).last(), Some(&id.0.as_str()));
+        state.request_shutdown();
+    });
+}
+
+#[test]
+fn a_notification_after_a_long_turn_still_finds_its_recipe() {
+    run_runtime_test(async {
+        let (_directory, state, session_id, descriptor) = Box::pin(steered_turn_fixture()).await;
+        // More history than the bounded tail read holds, so the turn's start is out of reach.
+        for index in 0..300 {
+            state
+                .sessions
+                .append_event(
+                    session_id,
+                    bcode_session_models::SessionEventKind::SkillDeactivated {
+                        skill_id: bcode_skill_models::SkillId::new("long-turn"),
+                        deactivated_at_ms: index,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let delivery = crate::session_notifications::deliver(
+            &state,
+            session_id,
+            crate::session_notifications::SessionNotification {
+                producer: "bcode.harness".into(),
+                idempotency_key: "late".into(),
+                text: "child settled".into(),
+                display_label: "Update".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(delivery, crate::session_notifications::Delivery::FollowUp);
+        let record = state
+            .sessions
+            .submission(
+                session_id,
+                crate::session_notifications::submission_id("bcode.harness", "late"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.submission.execution_descriptor.as_deref(),
+            Some(&descriptor)
+        );
+        state.request_shutdown();
+    });
+}
+
+#[test]
+fn stored_follow_ups_without_a_recipe_run_in_order_with_the_sessions_latest_one() {
+    run_runtime_test(async {
+        let (_directory, state, session_id, descriptor) = Box::pin(steered_turn_fixture()).await;
+        let stuck = accept(&state, session_id, "notification:stuck", true, None, None).await;
+        accept(&state, session_id, "follow-up:stuck", true, None, None).await;
+        accept(&state, session_id, "behind", false, None, Some(&descriptor)).await;
+        // An earlier build already gave up on the first one.
+        state
+            .sessions
+            .observe_submission_context(
+                session_id,
+                stuck.receipt.submission_id.clone(),
+                bcode_session_models::SubmissionContextIssue::Unavailable,
+            )
+            .await
+            .unwrap();
+        let _runtime = live_submission_runtime(&state, session_id).await;
+        let history = wait_for_terminals(&state, session_id, 4).await;
+        assert_eq!(
+            activated(&history)[2..],
+            ["notification:stuck", "follow-up:stuck", "behind"]
+        );
+        let record = state
+            .sessions
+            .submission(session_id, stuck.receipt.submission_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.submission, stuck.submission,
+            "accepted input is kept"
+        );
+        assert_eq!(record.effective_execution_descriptor(), Some(&descriptor));
+        assert!(status(&state, session_id).await.unwrap().oldest.is_none());
+        state.request_shutdown();
+    });
+}
+
+#[test]
+fn a_follow_up_never_borrows_a_recipe_older_than_the_users_latest_settings() {
+    run_runtime_test(async {
+        let (_directory, state, session_id, descriptor) = Box::pin(steered_turn_fixture()).await;
+        // The user's latest turn ran with settings that have no recipe.
+        let latest = accept(&state, session_id, "unrecorded", false, None, None).await;
+        state
+            .sessions
+            .activate_submission(session_id, latest.receipt.submission_id)
+            .await
+            .unwrap();
+        state
+            .sessions
+            .append_model_turn_finished(
+                session_id,
+                "turn-unrecorded".into(),
+                crate::ModelTurnOutcome::Completed,
+                None,
+            )
+            .await
+            .unwrap();
+        let stuck = accept(&state, session_id, "notification:stuck", true, None, None).await;
+        accept(&state, session_id, "behind", false, None, Some(&descriptor)).await;
+        let _runtime = live_submission_runtime(&state, session_id).await;
+        let history = wait_for_terminals(&state, session_id, 3).await;
+        assert_eq!(activated(&history).last(), Some(&"behind"));
+        let record = state
+            .sessions
+            .submission(session_id, stuck.receipt.submission_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, SubmissionStatus::Pending);
+        assert!(record.recovery_authorization.is_none());
+        state.request_shutdown();
+    });
+}
+
+#[tokio::test]
+async fn an_unresolved_activation_outranks_older_input_that_was_passed_over() {
+    let directory = tempfile::tempdir().unwrap();
+    for sessions in [
+        SessionManager::default(),
+        SessionManager::persistent(directory.path()).unwrap(),
+    ] {
+        let session = sessions
+            .create_session(None, std::env::current_dir().unwrap())
+            .await
+            .unwrap();
+        let state = crate::tests::test_server_state_with_fake_provider(sessions);
+        accept(&state, session.id, "passed-over", false, None, None).await;
+        let ran = accept(&state, session.id, "ran", false, None, None).await;
+        accept(&state, session.id, "later", false, None, None).await;
+        state
+            .sessions
+            .activate_submission(session.id, ran.receipt.submission_id.clone())
+            .await
+            .unwrap();
+        let observed = status(&state, session.id).await.unwrap();
+        assert_eq!(
+            observed.blocker,
+            Some(SubmissionQueueBlocker::InterruptedTurn)
+        );
+        assert_eq!(
+            observed.oldest.unwrap().receipt.submission_id,
+            ran.receipt.submission_id
+        );
+        assert!(
+            next_pending_submission_command(&state, session.id, &mut None, &mut Vec::new())
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing runs around an activation without a terminal"
+        );
+        drop(state);
+    }
 }

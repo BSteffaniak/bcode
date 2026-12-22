@@ -344,13 +344,28 @@ before. Builds that predate the field would ignore it and replay the recipe with
 so an event whose descriptor names one uses the `write_incompat` storage feature
 `submission_account_recipe`. External auth bindings remain unrecoverable.
 
-The oldest pending independent acceptance retains FIFO priority. A missing or changed
-recipe pauses the queue rather than skipping an instruction or guessing its settings.
+Runnable pending input runs in acceptance order. An item whose recipe is missing or changed
+stays pending, visible and unmodified, but does not hold up the items behind it: the
+dispatcher passes over it and tries it again with a bounded backoff (5 seconds doubling to
+5 minutes; a new daemon tries every item once). It never guesses such an item's settings. Input
+owned by a workflow execution still holds its place until that execution recovers it. An
+activated submission without terminal evidence always comes first, even when older input was
+passed over before it.
+
+A host follow-up (a session notification, an observer follow-up, or steering carried forward)
+is accepted with the execution recipe of the submission that started the session's latest
+turn. Steering has no recipe and is never that source. A pending host follow-up without a
+runnable recipe, including one stored by an earlier build, is recovered from the latest
+activated submission: its replayable recipe, looking back only past other host follow-ups, is
+recorded with an ordinary recovery authorization. When the latest submission has no recipe
+either, an older one is not substituted; the follow-up waits for that submission's client or a
+later submission.
+
 `session queue-status SESSION_ID` returns the bounded oldest-item observation and
 application-owned blocker independently of the visible history window. Shared frontend
 state presents the same blocker and available actions after attach/reconnect.
 
-Existing descriptor-less submissions require an explicit recovery decision:
+Other submissions without a runnable recipe require an explicit recovery decision:
 
 * `session prepare-resume SESSION_ID SUBMISSION_ID --expected-accepted-sequence SEQUENCE`
   returns the exact proposed execution confirmation without activating the message.

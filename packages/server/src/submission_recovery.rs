@@ -80,6 +80,15 @@ async fn exact_record(
         .ok_or_else(|| rejected("submission_not_found", "submission not found"))
 }
 
+/// Whether nothing recorded about pending input keeps the dispatcher from running it.
+pub fn is_dispatchable(record: &SubmissionRecord) -> bool {
+    record.status == SubmissionStatus::Pending
+        && matches!(record.submission.target, SubmissionTarget::OwnTurn { .. })
+        && record.context_observation.is_none()
+        && record.effective_execution_descriptor().is_some()
+        && validate_execution_owner(record).is_ok()
+}
+
 pub async fn status(
     state: &ServerState,
     session_id: SessionId,

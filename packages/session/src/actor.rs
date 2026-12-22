@@ -1056,6 +1056,19 @@ impl SessionHandle {
         .await?
     }
 
+    pub async fn resolved_submissions(
+        &self,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<bcode_session_models::SubmissionRecord>, SessionError> {
+        self.send(|reply| SessionCommand::ResolvedSubmissions {
+            before,
+            limit,
+            reply,
+        })
+        .await?
+    }
+
     pub async fn pending_submissions_for_turn(
         &self,
         turn_id: bcode_session_models::TurnId,
@@ -1804,6 +1817,11 @@ enum SessionCommand {
         id: bcode_session_models::SubmissionId,
         reply:
             oneshot::Sender<Result<Option<bcode_session_models::SubmissionRecord>, SessionError>>,
+    },
+    ResolvedSubmissions {
+        before: Option<u64>,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<bcode_session_models::SubmissionRecord>, SessionError>>,
     },
     PendingSubmissions {
         after: Option<u64>,
@@ -2630,6 +2648,39 @@ impl SessionActor {
                                     .collect()
                             },
                         ))
+                    }
+                    Err(error) => Err(error),
+                };
+                let _ = reply.send(result);
+                false
+            }),
+            SessionCommand::ResolvedSubmissions {
+                before,
+                limit,
+                reply,
+            } => Box::pin(async move {
+                let result = match self.existing_session_db().await {
+                    Ok(Some(db)) => db
+                        .resolved_submissions(before, limit)
+                        .await
+                        .map_err(Into::into),
+                    Ok(None) => {
+                        let mut records = self
+                            .memory_submissions
+                            .values()
+                            .filter(|record| {
+                                record.status != bcode_session_models::SubmissionStatus::Pending
+                                    && before.is_none_or(|before| {
+                                        record.receipt.accepted_event_sequence < before
+                                    })
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        records.sort_by_key(|record| {
+                            std::cmp::Reverse(record.receipt.accepted_event_sequence)
+                        });
+                        records.truncate(limit.min(256));
+                        Ok(records)
                     }
                     Err(error) => Err(error),
                 };
@@ -5199,9 +5250,14 @@ impl SessionActor {
         let oldest = if let Some(db) = self.existing_session_db().await? {
             db.submission_queue_head().await?
         } else {
-            self.memory_queue_visible
-                .first_key_value()
-                .and_then(|(_, id)| self.memory_submissions.get(id))
+            let mut visible = self
+                .memory_queue_visible
+                .values()
+                .filter_map(|id| self.memory_submissions.get(id));
+            visible
+                .clone()
+                .find(|record| record.status != bcode_session_models::SubmissionStatus::Pending)
+                .or_else(|| visible.next())
                 .cloned()
         };
         Ok(crate::submission::submission_queue_status_from_oldest(

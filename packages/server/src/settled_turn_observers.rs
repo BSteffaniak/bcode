@@ -724,25 +724,45 @@ pub async fn answer_judgement_call(
     stopped.map(|resolution| Ok(ServiceBridgeResponse::Service(resolution)))
 }
 
-/// The trigger submission's accepted execution recipe, when it has a replayable one.
+/// The accepted execution recipe of the turn `trigger` started, when it has a replayable one.
+///
+/// A trigger that is itself a host follow-up without a recipe repeats the settings of the turn
+/// before it, and steering joined a turn another submission started, so both use the recipe of
+/// the session's originating turn.
 async fn inherited_descriptor(
     state: &ServerState,
     session_id: SessionId,
     trigger: &TriggerInput,
 ) -> Option<bcode_session_models::SubmissionExecutionDescriptor> {
     let submission_id = trigger.submission_id.clone()?;
-    state
+    let record = state
         .sessions
         .submission(session_id, submission_id)
         .await
         .ok()
-        .flatten()
-        .and_then(|record| record.effective_execution_descriptor().cloned())
+        .flatten()?;
+    if let Some(descriptor) = record
+        .effective_execution_descriptor()
         .filter(|descriptor| descriptor.version == 2)
+    {
+        return Some(descriptor.clone());
+    }
+    let steering = matches!(
+        record.submission.target,
+        bcode_session_models::SubmissionTarget::Steering { .. }
+    );
+    if !steering && !super::stalled_submissions::is_host_follow_up(&record) {
+        return None;
+    }
+    Box::pin(super::stalled_submissions::origin(state, session_id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|origin| origin.descriptor)
 }
 
 /// Capture a recipe the way ordinary submission does when none can be inherited.
-async fn captured_descriptor(
+pub async fn captured_descriptor(
     state: &ServerState,
     session_id: SessionId,
     admission: &bcode_session_models::TurnAdmissionMetadata,
@@ -806,8 +826,11 @@ async fn submit_follow_up(
         correlation_id: Some(follow_up.correlation_id),
         display_label: Some(follow_up.display_label),
     };
-    let submission_id =
-        bcode_session_models::SubmissionId(format!("follow-up:{}", uuid::Uuid::new_v4()));
+    let submission_id = bcode_session_models::SubmissionId(format!(
+        "{}{}",
+        super::stalled_submissions::FOLLOW_UP_PREFIX,
+        uuid::Uuid::new_v4()
+    ));
     accept_follow_up(
         state,
         session_id,
@@ -942,7 +965,7 @@ pub async fn accept_follow_up_submission(
         .await
         .map_err(|_| "follow-up session ownership unavailable")?;
     let runtime_context = follow_up_runtime_context(state, session_id, source.client_id).await;
-    let inherited = inherited_descriptor(state, session_id, source).await;
+    let inherited = Box::pin(inherited_descriptor(state, session_id, source)).await;
     let execution_descriptor = if let Some(descriptor) = inherited {
         Some(descriptor)
     } else {

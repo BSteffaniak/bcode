@@ -2112,12 +2112,12 @@ impl SessionRuntimeViewState {
         let blocker = status.blocker?;
         let (reason, can_resume, can_cancel) = match blocker {
             Blocker::MissingContext => (
-                "The oldest queued message is missing its execution settings. Newer messages are waiting behind it.",
+                "This queued message was skipped: the model, account and configuration it was sent with were not recorded, so Bcode will not guess them. Newer messages run without it. Resume it to send it with the current settings, or cancel it.",
                 true,
                 true,
             ),
             Blocker::IncompatibleContext => (
-                "The oldest queued message's execution settings are no longer compatible. Newer messages are waiting behind it.",
+                "This queued message was skipped: the model, account or configuration it was sent with is not available right now. Newer messages run without it, and Bcode keeps trying it. Resume it to send it with the current settings, or cancel it.",
                 true,
                 true,
             ),

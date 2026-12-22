@@ -312,7 +312,9 @@ async fn steer(
     Ok(Some(Delivery::Steered))
 }
 
-/// The latest conversational input of `session_id`, read from a bounded history tail.
+/// The input that started the latest turn of `session_id`, read from a bounded history tail and
+/// then from the session's submissions. Steering is passed over: it joined a turn that another
+/// submission started and carries no execution recipe of its own.
 pub async fn latest_turn_source(
     state: &ServerState,
     session_id: SessionId,
@@ -351,7 +353,7 @@ pub async fn latest_turn_source(
                     admission,
                     submission_id,
                     ..
-                } => {
+                } if !Box::pin(is_steering(state, session_id, &submission_id)).await? => {
                     return Ok(Some(TriggerInput {
                         client_id,
                         execution: admission.execution,
@@ -366,7 +368,33 @@ pub async fn latest_turn_source(
         }
         cursor = page.next_cursor;
     }
-    Ok(None)
+    // A long turn can push its own start out of the history tail.
+    let origin = Box::pin(super::stalled_submissions::origin(state, session_id))
+        .await
+        .map_err(|_| "session submissions could not be read")?;
+    Ok(origin.map(|origin| {
+        let submission = origin.latest.submission;
+        TriggerInput {
+            client_id: submission.client_id,
+            execution: submission.admission.execution,
+            submission_id: Some(submission.id),
+        }
+    }))
+}
+
+async fn is_steering(
+    state: &ServerState,
+    session_id: SessionId,
+    id: &SubmissionId,
+) -> Result<bool, String> {
+    Ok(state
+        .sessions
+        .submission(session_id, id.clone())
+        .await
+        .map_err(|_| "session submissions could not be read")?
+        .is_some_and(|record| {
+            matches!(record.submission.target, SubmissionTarget::Steering { .. })
+        }))
 }
 
 #[cfg(test)]

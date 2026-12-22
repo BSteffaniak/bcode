@@ -91,6 +91,7 @@ mod session_feed_publisher;
 mod session_glance;
 mod session_subscriptions;
 mod session_subtree_probe;
+mod stalled_submissions;
 mod steering_redirect;
 mod tool_argument_repetition;
 use activity_changes::{ActivityChanges, ActivityCounter, ActivityMutex};
@@ -486,6 +487,8 @@ pub struct ServerState {
     active_skills: Mutex<BTreeMap<SessionId, BTreeSet<SkillId>>>,
     turn_skills: Mutex<BTreeMap<(SessionId, u64), SkillTurnInvocation>>,
     session_runtimes: ActivityMutex<BTreeMap<SessionId, SessionRuntimeHandle>>,
+    /// Retry times of queued input without a runnable context (see [`stalled_submissions`]).
+    stalled_submissions: stalled_submissions::StalledSubmissions,
     progress_observations: StdMutex<session_progress::SessionProgressRegistry>,
     activity_observations: Mutex<session_activity::ActivityObservations>,
     activity_changes: ActivityChanges,
@@ -1885,6 +1888,7 @@ impl ServerState {
             active_skills: Mutex::default(),
             turn_skills: Mutex::default(),
             session_runtimes: ActivityMutex::observed(BTreeMap::new(), activity_changes.clone()),
+            stalled_submissions: stalled_submissions::StalledSubmissions::default(),
             progress_observations: StdMutex::new(session_progress::SessionProgressRegistry::new(
                 std::num::NonZeroUsize::new(4096).expect("positive retention budget"),
             )),
@@ -2558,8 +2562,9 @@ impl ServerState {
     /// can run.
     ///
     /// Pending input is work: a settled turn's follow-up is accepted after the turn's own work
-    /// has finished, and stopping would leave it waiting for the next daemon. Only the oldest
-    /// item of each session's queue is classified, since nothing later runs before it. Input
+    /// has finished, and stopping would leave it waiting for the next daemon. The oldest item
+    /// of each session's queue is classified, and when that item only lacks a runnable context,
+    /// so are the items the dispatcher runs past it. Input
     /// the queue reports blocked (its execution context is missing or incompatible, it needs
     /// workflow authority, or it belongs to an interrupted turn) cannot run without someone
     /// acting on it; it does not keep the daemon alive, or a context that never comes back
@@ -2580,7 +2585,18 @@ impl ServerState {
             if status.oldest.is_none() {
                 continue;
             }
-            if status.blocker.is_none() {
+            let runs_later_input = matches!(
+                status.blocker,
+                Some(
+                    bcode_session_models::SubmissionQueueBlocker::MissingContext
+                        | bcode_session_models::SubmissionQueueBlocker::IncompatibleContext
+                )
+            ) && self
+                .sessions
+                .pending_submissions(session_id, None, 32)
+                .await
+                .is_ok_and(|records| records.iter().any(submission_recovery::is_dispatchable));
+            if status.blocker.is_none() || runs_later_input {
                 pending.executable += 1;
             } else {
                 pending.blocked += 1;
@@ -14034,13 +14050,17 @@ async fn next_pending_submission_command(
             record.submission.target,
             bcode_session_models::SubmissionTarget::OwnTurn { .. }
         ) {
-            // Never skip the oldest independent acceptance. Missing execution context is
-            // not permission to use a reconnected client's or the daemon's defaults.
+            // Runnable input runs in acceptance order. Missing execution context is not
+            // permission to use a reconnected client's or the daemon's defaults.
             let selected = hints.iter().position(|command| {
                 command_submission_id(command) == Some(&record.receipt.submission_id)
             });
             if let Some(index) = selected {
                 if record.recovery_authorization.is_none() {
+                    state
+                        .stalled_submissions
+                        .clear(session_id, &record.receipt.submission_id);
+                    *after = None;
                     return Ok(Some(hints.remove(index)));
                 }
                 // Authorization supersedes all old transient dispatch contexts for this item.
@@ -14048,12 +14068,25 @@ async fn next_pending_submission_command(
                     command_submission_id(command) != Some(&record.receipt.submission_id)
                 });
             }
-            // Failed recovery is a durable blocker, not a filesystem polling obligation.
-            // An explicit verified Resume supplies a new dispatch hint and clears the observation.
-            if record.context_observation.is_some() {
-                return Ok(None);
+            // An item observed without a runnable context stays pending and is passed over; it
+            // is tried again with a backoff, or at once after an explicit verified Resume.
+            let observed = record.context_observation.is_some();
+            let id = &record.receipt.submission_id;
+            if !(observed && state.stalled_submissions.waiting(session_id, id)) {
+                if let Some(command) =
+                    Box::pin(stalled_submissions::recover(state, session_id, &record)).await?
+                {
+                    state.stalled_submissions.clear(session_id, id);
+                    *after = None;
+                    return Ok(Some(command));
+                }
+                state.stalled_submissions.defer(session_id, id);
+                // Its live dispatch hint may still be on its way, and work owned by an
+                // execution waits for that execution's own recovery.
+                if !observed {
+                    return Ok(None);
+                }
             }
-            return recover_pending_submission_hint(state, session_id, &record).await;
         }
         *after = Some(record.receipt.accepted_event_sequence);
     }
@@ -14175,6 +14208,7 @@ async fn run_session_runtime_inner(
                 followup_commands.close();
                 steering_commands.close();
                 cancel_commands.close();
+                state.stalled_submissions.clear_session(session_id);
                 remove_session_runtime_if_current(&state, session_id, &current_turn).await;
                 break;
             }
@@ -18199,6 +18233,26 @@ const fn model_turn_outcome_metric_label(outcome: ModelTurnOutcome) -> &'static 
     }
 }
 
+/// Whether input admitted with `execution` asked for something other than `descriptor` runs.
+fn descriptor_conflicts_with_admission(
+    descriptor: &bcode_session_models::SubmissionExecutionDescriptor,
+    requested_model_id: Option<&str>,
+    execution: &TurnExecutionOptions,
+) -> bool {
+    execution
+        .provider_plugin_id
+        .as_ref()
+        .is_some_and(|provider| provider != &descriptor.provider)
+        || execution
+            .model_id
+            .as_deref()
+            .is_some_and(|model| model != descriptor.model && Some(model) != requested_model_id)
+        || execution
+            .reasoning
+            .as_ref()
+            .is_some_and(|reasoning| Some(reasoning.as_ref()) != descriptor.reasoning.as_ref())
+}
+
 // Canonical acceptance, not a client-supplied override, binds queued execution.
 // Re-resolve its durable config/auth recipe and catalog target before selecting;
 // sticky session choices and immutable admission overrides cannot replace it.
@@ -18231,18 +18285,11 @@ async fn submission_bound_model_selection(
                         "accepted provider model unavailable or changed".into(),
                     )
                 })?;
-            let execution = &record.submission.admission.execution;
-            if execution
-                .provider_plugin_id
-                .as_ref()
-                .is_some_and(|provider| provider != &descriptor.provider)
-                || execution.model_id.as_ref().is_some_and(|model| {
-                    model != &descriptor.model && Some(model) != context.requested_model_id.as_ref()
-                })
-                || execution.reasoning.as_ref().is_some_and(|reasoning| {
-                    Some(reasoning.as_ref()) != descriptor.reasoning.as_ref()
-                })
-            {
+            if descriptor_conflicts_with_admission(
+                descriptor,
+                context.requested_model_id.as_deref(),
+                &record.submission.admission.execution,
+            ) {
                 return Err(bcode_session::SessionError::EventSerialization(
                     "accepted execution descriptor conflicts with immutable admission".into(),
                 ));

@@ -4980,16 +4980,54 @@ impl SessionDb {
         &self,
     ) -> SessionDbResult<Option<bcode_session_models::SubmissionRecord>> {
         self.validate_write_readiness().await?;
-        self.db
+        // Input the dispatcher passed over can be older than the activated input it ran next,
+        // and an unresolved activation always comes first.
+        for pending in [0_i64, 1] {
+            if let Some(row) = self
+                .db
+                .select("submissions")
+                .columns(&["record"])
+                .where_eq("queue_visible", 1_i64)
+                .where_eq("pending", pending)
+                .sort("accepted_seq", SortDirection::Asc)
+                .limit(1)
+                .execute_first(&**self.db)
+                .await?
+            {
+                return Ok(Some(serde_json::from_str(&required_string(
+                    &row, "record",
+                )?)?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read a bounded page of activated and cancelled submissions, latest acceptance first.
+    ///
+    /// # Errors
+    /// Fails closed on stale projections or invalid storage.
+    pub(crate) async fn resolved_submissions(
+        &self,
+        before: Option<u64>,
+        limit: usize,
+    ) -> SessionDbResult<Vec<bcode_session_models::SubmissionRecord>> {
+        self.validate_write_readiness().await?;
+        let mut query = self
+            .db
             .select("submissions")
             .columns(&["record"])
-            .where_eq("queue_visible", 1_i64)
-            .sort("accepted_seq", switchy::database::query::SortDirection::Asc)
-            .limit(1)
-            .execute_first(&**self.db)
+            .where_eq("pending", 0_i64)
+            .sort("accepted_seq", SortDirection::Desc)
+            .limit(limit.min(256));
+        if let Some(before) = before {
+            query = query.where_lt("accepted_seq", seq_to_value(before));
+        }
+        query
+            .execute(&**self.db)
             .await?
-            .map(|r| Ok(serde_json::from_str(&required_string(&r, "record")?)?))
-            .transpose()
+            .iter()
+            .map(|row| Ok(serde_json::from_str(&required_string(row, "record")?)?))
+            .collect()
     }
 
     pub(crate) async fn submission_recovery_operation(

@@ -948,6 +948,35 @@ impl crate::SessionManager {
             .await?;
         Ok(db.submission(&id).await?)
     }
+    /// Read activated and cancelled submissions, latest acceptance first, capped at 256 rows.
+    /// `before` is an exclusive acceptance-sequence cursor.
+    ///
+    /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
+    /// scoped database handle without acquiring a runtime lease.
+    /// # Errors
+    /// Returns storage errors or stale projection errors without repairing state.
+    pub async fn resolved_submissions(
+        &self,
+        session_id: bcode_session_models::SessionId,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<SubmissionRecord>, crate::SessionError> {
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached_handle = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached_handle {
+            return handle.resolved_submissions(before, limit).await;
+        }
+        let Some(store) = &self.store else {
+            return Err(crate::SessionError::NotFound(session_id));
+        };
+        if !crate::db::session_db_path(&store.root_path(), session_id).exists() {
+            return Err(crate::SessionError::NotFound(session_id));
+        }
+        let db = crate::db::SessionDb::open_existing_turso_in_root(session_id, &store.root_path())
+            .await?;
+        Ok(db.resolved_submissions(before, limit).await?)
+    }
     /// Read an acceptance-ordered pending page capped at 256 rows.
     ///
     /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
