@@ -1346,6 +1346,7 @@ async fn handle_worktree_command(command: WorktreeCommand) -> Result<(), CliErro
                     branch,
                     new_branch,
                     base_ref: None,
+                    revision: None,
                     detach,
                     force,
                     attach_session_id,
@@ -14946,6 +14947,7 @@ async fn run_new_session_tui(
                 branch: None,
                 new_branch: None,
                 base_ref: None,
+                revision: None,
                 detach: false,
                 force: false,
                 attach_session_id: None,
@@ -14983,7 +14985,7 @@ async fn run_new_session_tui_in_shell(
         if let Some(name) = worktree {
             client.create_worktree(WorktreeCreateRequest {
                 name, cwd: None, path: None, branch: None, new_branch: None,
-                base_ref: None, detach: false, force: false, attach_session_id: None,
+                base_ref: None, revision: None, detach: false, force: false, attach_session_id: None,
                 new_session: true, no_setup: false, unique_name: false,
             }).await.map_err(|_| bcode_tui::TuiError::Io(std::io::Error::other("Worktree initialization did not complete; inspect its status before retrying")))?
                 .session.ok_or_else(|| bcode_tui::TuiError::Io(std::io::Error::other("Worktree initialization returned no session")))

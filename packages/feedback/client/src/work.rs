@@ -181,6 +181,7 @@ pub async fn create_work_worktree(
             branch: None,
             new_branch: None,
             base_ref: None,
+            revision: None,
             detach: false,
             force: false,
             attach_session_id: None,

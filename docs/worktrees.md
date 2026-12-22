@@ -52,6 +52,7 @@ bcode worktree list
 bcode worktree create my-task
 bcode worktree create my-task --session <session-id>
 bcode worktree create my-task --new-session
+bcode worktree create my-task --revision <commit> --detach
 bcode -n --worktree my-task
 bcode worktree attach <session-id> <path>
 bcode worktree remove <path>

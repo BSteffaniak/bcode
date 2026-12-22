@@ -78,6 +78,10 @@ pub struct WorktreeCreateRequest {
     /// Explicit base ref strategy.
     #[serde(default)]
     pub base_ref: Option<WorktreeBaseRef>,
+    /// Exact revision to start from, such as a commit hash, tag, or stash entry. It is resolved
+    /// in the source repository, and cannot be combined with `branch` or `base_ref`.
+    #[serde(default)]
+    pub revision: Option<String>,
     /// Create a detached worktree.
     #[serde(default)]
     pub detach: bool,

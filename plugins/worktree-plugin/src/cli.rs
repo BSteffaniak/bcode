@@ -52,6 +52,9 @@ struct WorktreeCreateArgs {
     new_branch: Option<String>,
     #[arg(long, value_enum)]
     base: Option<WorktreeCliBaseRef>,
+    /// Start at this commit, tag, or stash entry instead of a branch or base.
+    #[arg(long, conflicts_with_all = ["branch", "base"])]
+    revision: Option<String>,
     #[arg(long)]
     detach: bool,
     #[arg(long)]
@@ -155,6 +158,7 @@ async fn create(
             branch: args.branch,
             new_branch: args.new_branch,
             base_ref: args.base.map(WorktreeCliBaseRef::into_model),
+            revision: args.revision,
             detach: args.detach,
             force: args.force,
             attach_session_id: args.session,

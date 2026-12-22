@@ -2568,6 +2568,7 @@ impl BcodeRuntimeModel {
                                 branch: None,
                                 new_branch: None,
                                 base_ref: Some(base.model()),
+                                revision: None,
                                 detach: false,
                                 force: false,
                                 attach_session_id,

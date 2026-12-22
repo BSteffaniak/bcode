@@ -559,6 +559,7 @@ fn create_definition() -> ToolDefinition {
                 "branch": { "type": "string" },
                 "new_branch": { "type": "string" },
                 "base_ref": { "type": "string", "enum": ["auto", "default_branch", "head"] },
+                "revision": { "type": "string", "description": "Exact commit to start from: a hash, tag, or stash entry such as stash@{0}. Use instead of branch and base_ref. Add detach for a worktree without a new branch." },
                 "detach": { "type": "boolean" },
                 "force": { "type": "boolean" },
                 "no_setup": { "type": "boolean" }

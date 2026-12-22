@@ -1170,6 +1170,7 @@ async fn create_child_worktree(
         branch: None,
         new_branch: None,
         base_ref: child_worktree_base(config.worktree.base_ref),
+        revision: None,
         detach: false,
         force: false,
         attach_session_id: None,

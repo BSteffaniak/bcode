@@ -3915,6 +3915,7 @@ async fn create_blims_task_worktree(
             branch: None,
             new_branch: Some(format!("blims/{}", prompt.task_id)),
             base_ref: Some(WorktreeBaseRef::Head),
+            revision: None,
             detach: false,
             force: false,
             attach_session_id: None,

@@ -392,6 +392,14 @@ fn branch_ref_for_create(
     cwd: &Path,
     repo_root: &Path,
 ) -> Result<Option<String>, WorktreeError> {
+    if let Some(revision) = request.revision.as_deref() {
+        if request.branch.is_some() || request.base_ref.is_some() {
+            return Err(WorktreeError::InvalidRequest(
+                "revision cannot be combined with branch or base_ref".to_string(),
+            ));
+        }
+        return revision_commit(cwd, revision).map(Some);
+    }
     if request.branch.is_some() {
         return Ok(branch.map(ToString::to_string));
     }
@@ -421,6 +429,26 @@ fn default_branch_ref(repo_root: &Path) -> Result<String, WorktreeError> {
     .or_else(|| run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"]))
     .ok_or_else(|| {
         WorktreeError::InvalidRequest("default branch could not be resolved".to_string())
+    })
+}
+
+/// The commit `revision` names now, so a ref that moves later does not change the worktree.
+fn revision_commit(cwd: &Path, revision: &str) -> Result<String, WorktreeError> {
+    let commit = format!("{revision}^{{commit}}");
+    run_git(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &commit,
+        ],
+    )
+    .ok_or_else(|| {
+        WorktreeError::InvalidRequest(format!(
+            "revision {revision:?} does not name a commit in this repository"
+        ))
     })
 }
 
@@ -676,6 +704,7 @@ mod tests {
             branch: None,
             new_branch: None,
             base_ref: None,
+            revision: None,
             detach: false,
             force: false,
             attach_session_id: None,
@@ -802,6 +831,50 @@ mod tests {
             std::fs::read_to_string(source.join("user.txt")).unwrap(),
             "uncommitted\n"
         );
+    }
+
+    #[test]
+    fn revision_starts_the_worktree_at_that_commit() {
+        let repo = TempRepo::init();
+        let workspaces = tempfile::tempdir().expect("workspace root");
+        let first = super::current_head_ref(&repo.root).unwrap();
+        run(&repo.root, &["tag", "-a", "v1", "-m", "first"]);
+        std::fs::write(repo.root.join("README.md"), "later\n").unwrap();
+        run(&repo.root, &["commit", "-am", "later"]);
+        assert_ne!(super::current_head_ref(&repo.root).unwrap(), first);
+        let create = |request: &WorktreeCreateRequest| {
+            create_worktree(&bcode_config::BcodeConfig::default(), request, &repo.root)
+        };
+        for (name, revision, detach) in [
+            ("by-hash", &first[..10], true),
+            ("by-tag", "v1", true),
+            ("on-branch", "HEAD~1", false),
+        ] {
+            let mut request = create_request(name);
+            request.path = Some(workspaces.path().join(name));
+            request.revision = Some(revision.to_owned());
+            request.detach = detach;
+            let response = create(&request).expect("create at the revision");
+            assert_eq!(super::current_head_ref(&response.path).unwrap(), first);
+            assert_eq!(response.created_branch, !detach);
+        }
+
+        let refused = |change: &dyn Fn(&mut WorktreeCreateRequest)| {
+            let mut request = create_request("refused");
+            request.path = Some(workspaces.path().join("refused"));
+            request.revision = Some("v1".to_owned());
+            change(&mut request);
+            let message = create(&request).expect_err("refused").to_string();
+            assert!(!workspaces.path().join("refused").exists());
+            message
+        };
+        let missing = refused(&|request| request.revision = Some("no-such-commit".to_owned()));
+        assert!(missing.contains("no-such-commit"), "{missing}");
+        refused(&|request| request.revision = Some("--all".to_owned()));
+        refused(&|request| request.branch = Some("v1".to_owned()));
+        refused(&|request| {
+            request.base_ref = Some(bcode_worktree_models::WorktreeBaseRef::Head);
+        });
     }
 
     #[test]
