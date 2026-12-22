@@ -89,8 +89,8 @@ async fn looping_tool_arguments_end_the_round_retry_once_then_fail_visibly() {
         })
         .count();
     assert_eq!(
-        rounds, 2,
-        "the looping round is retried once with a corrective instruction"
+        rounds, 4,
+        "a round that keeps looping is retried three times with a corrective instruction"
     );
     let finished = history
         .iter()
@@ -149,7 +149,7 @@ fn stream_progress_reports_repetition_only_when_enabled() {
 }
 
 #[tokio::test]
-async fn repetition_recovery_retries_once_per_successful_round() {
+async fn repetition_recovery_is_bounded_until_a_round_succeeds() {
     let state = test_server_state(SessionManager::default());
     let session = state
         .sessions
@@ -163,19 +163,21 @@ async fn repetition_recovery_retries_once_per_successful_round() {
         "repetition never enters the unlimited generic retry policy"
     );
     let mut recovery = ModelTurnRecoveryState::default();
-    assert!(recover_repetitive_arguments(&state, session.id, "t", &error, &mut recovery).await);
+    for _ in 0..3 {
+        assert!(recover_repetitive_arguments(&state, session.id, "t", &error, &mut recovery).await);
+    }
     assert_eq!(
         recovery.retry_instruction.as_deref(),
         Some(REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION)
     );
     assert!(
         !recover_repetitive_arguments(&state, session.id, "t", &error, &mut recovery).await,
-        "a second consecutive repetition fails the turn"
+        "a fourth consecutive repetition fails the turn"
     );
     recovery.record_successful_provider_round();
     assert!(
         recover_repetitive_arguments(&state, session.id, "t", &error, &mut recovery).await,
-        "a later, unrelated repetition gets its own corrective retry"
+        "a later, unrelated repetition gets its own corrective retries"
     );
     drop(session);
     drop(state);

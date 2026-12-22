@@ -17099,7 +17099,7 @@ const TOOL_ARGUMENTS_DECODE_FAILED_CODE: &str = "tool_arguments_decode_failed";
 const MODEL_NO_PROGRESS_TIMEOUT_CODE: &str = "model_no_progress_timeout";
 const REPETITIVE_TOOL_ARGUMENTS_CODE: &str = "model_tool_arguments_repetition";
 /// Consecutive corrective retries after repetitive tool arguments before the turn fails.
-const REPETITIVE_TOOL_ARGUMENTS_RETRY_LIMIT: u32 = 1;
+const REPETITIVE_TOOL_ARGUMENTS_RETRY_LIMIT: u32 = 3;
 /// Retry instruction after a tool call's streamed arguments degenerated into a repetition loop.
 const REPETITIVE_TOOL_ARGUMENTS_RETRY_INSTRUCTION: &str = "The previous model turn got stuck repeating the same fragment while emitting a tool call's arguments, so that tool call was discarded and never ran. Reissue the intended tool call without repeating content. If the content is genuinely repetitive or very large, generate it with a short script or split it across smaller calls instead of writing every repetition out.";
 const MALFORMED_TOOL_ARGUMENTS_RETRY_INSTRUCTION: &str = "The previous model turn emitted malformed JSON for a tool call, so the tool did not run. Reissue the intended tool call with valid JSON arguments. Do not explain unless the user explicitly asked for an explanation.";
@@ -19917,8 +19917,8 @@ async fn recover_repetitive_arguments(
         turn_id,
         "recoverable_error_retry",
         Some(format!(
-            "{}; retrying once with a corrective instruction",
-            error.message
+            "{}; retry {} of {REPETITIVE_TOOL_ARGUMENTS_RETRY_LIMIT} with a corrective instruction",
+            error.message, recovery.repetitive_tool_argument_retries
         )),
     )
     .await;
