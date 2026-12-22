@@ -235,15 +235,13 @@ impl Fixture {
 
     fn job(&self, session: &str, arguments: serde_json::Value) -> serde_json::Value {
         let arguments: JobArguments = serde_json::from_value(arguments).unwrap();
-        let response = self
-            .jobs
-            .job_tool(
-                session,
-                Some(self.artifacts()),
-                &self.caller(),
-                &arguments,
-                &never,
-            );
+        let response = self.jobs.job_tool(
+            session,
+            Some(self.artifacts()),
+            &self.caller(),
+            &arguments,
+            &never,
+        );
         serde_json::from_str(&response.output).unwrap()
     }
 
@@ -491,9 +489,10 @@ fn waits_are_bounded_and_cancellable_without_killing_the_job() {
     assert_eq!(waited["state"], "running");
     let arguments: JobArguments =
         serde_json::from_value(json!({"job_id": id, "action": "wait"})).unwrap();
-    let cancelled = fixture
-        .jobs
-        .job_tool("session-a", None, &fixture.caller(), &arguments, &|| true);
+    let cancelled =
+        fixture
+            .jobs
+            .job_tool("session-a", None, &fixture.caller(), &arguments, &|| true);
     assert!(started.elapsed() < Duration::from_secs(5));
     let cancelled: serde_json::Value = serde_json::from_str(&cancelled.output).unwrap();
     assert_eq!(cancelled["state"], "running");
