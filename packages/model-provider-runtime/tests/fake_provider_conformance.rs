@@ -1,9 +1,9 @@
 use bcode_fake_provider_plugin::FakeProviderPlugin;
 use bcode_model_provider_runtime::{
-    BlockingModelProviderInvoker, ProviderConformanceError, ProviderConformanceOptions,
-    ProviderConformanceOutcome, run_provider_conformance_suite, run_turn_in_process,
+    BlockingModelProviderInvoker, InProcessProvider, ProviderConformanceError,
+    ProviderConformanceOptions, ProviderConformanceOutcome, run_provider_conformance_suite,
 };
-use bcode_plugin_sdk::{ConcurrentRustPlugin, ServiceCancellation};
+use bcode_plugin_sdk::ServiceCancellation;
 use std::time::Duration;
 
 #[cfg(feature = "image-fixtures")]
@@ -75,7 +75,7 @@ enum StreamBehavior {
 
 #[derive(Default)]
 struct FakePluginInvoker {
-    plugin: FakeProviderPlugin,
+    plugin: InProcessProvider<FakeProviderPlugin>,
     stream_behavior: StreamBehavior,
     cancelled_calls: usize,
 }
@@ -100,7 +100,7 @@ impl BlockingModelProviderInvoker for FakePluginInvoker {
         let behavior = self.stream_behavior;
         let response = if matches!(behavior, StreamBehavior::Hang) {
             while !cancellation.wait_cancelled(Duration::from_millis(1)) {}
-            Ok(bcode_model::RunTurnResponse { stop_reason: None })
+            Ok(bcode_model::RunTurnResponse::default())
         } else {
             let mut forward = |event: bcode_model::ProviderTurnEvent| {
                 if matches!(behavior, StreamBehavior::OmitTurnStarted)
@@ -110,13 +110,8 @@ impl BlockingModelProviderInvoker for FakePluginInvoker {
                 }
                 on_event(event);
             };
-            run_turn_in_process(
-                "bcode.fake-provider",
-                request,
-                cancellation,
-                &mut forward,
-                |context| self.plugin.invoke_service_concurrent(context),
-            )
+            self.plugin
+                .run_turn(None, request, cancellation, &mut forward)
         };
         if cancellation.is_cancelled() {
             self.cancelled_calls += 1;
@@ -129,11 +124,7 @@ impl BlockingModelProviderInvoker for FakePluginInvoker {
         _provider_plugin_id: Option<&str>,
         request: bcode_plugin_sdk::ServiceRequest,
     ) -> Result<bcode_plugin_sdk::ServiceResponse, String> {
-        Ok(bcode_model_provider_runtime::invoke_in_process(
-            "bcode.fake-provider",
-            request,
-            |context| self.plugin.invoke_service_concurrent(context),
-        ))
+        self.plugin.invoke(None, request)
     }
 }
 

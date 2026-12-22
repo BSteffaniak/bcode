@@ -90,7 +90,27 @@ impl Workers {
             .closing = true;
     }
 
-    pub fn drain(&self) -> Result<(), PluginError> {
+    /// Wait for every admitted worker to finish and join it.
+    ///
+    /// Joining threads blocks, so it runs on a thread of its own while the caller awaits it.
+    pub async fn drain(self: &Arc<Self>) -> Result<(), PluginError> {
+        let workers = Arc::clone(self);
+        let (done, drained) = tokio::sync::oneshot::channel();
+        let joiner = std::thread::Builder::new()
+            .name("bcode-fake-provider-drain".into())
+            .spawn(move || {
+                let _ = done.send(workers.join());
+            })
+            .map_err(|_| PluginError::failed("fake worker drain unavailable"))?;
+        let result = drained
+            .await
+            .map_err(|_| PluginError::failed("fake worker drain unavailable"))?;
+        // It already answered; no thread of this plugin may outlive the instance.
+        let _ = joiner.join();
+        result
+    }
+
+    fn join(&self) -> Result<(), PluginError> {
         let _observer = self
             .drain_observer
             .lock()
@@ -150,7 +170,7 @@ mod tests {
             observed.fetch_add(1, Ordering::SeqCst);
         });
         release.send(()).expect("release admitted worker");
-        workers.drain().expect("worker drained");
+        futures::executor::block_on(workers.drain()).expect("worker drained");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
@@ -165,6 +185,6 @@ mod tests {
         });
         received.recv().expect("other instance still admits work");
         active.close();
-        active.drain().expect("drain independent instance");
+        futures::executor::block_on(active.drain()).expect("drain independent instance");
     }
 }

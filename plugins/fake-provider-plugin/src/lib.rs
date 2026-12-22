@@ -17,6 +17,8 @@ mod tool_arguments;
 mod vision;
 mod workers;
 
+use bcode_model::contract::v1::ModelProvider;
+use bcode_model::judgement::{provider_contract, verification_contract};
 use bcode_model::{
     CompactContextRequest, CompactContextResponse, ContentBlock, ContextManagementCapabilities,
     ContextManagementCapabilitiesRequest, MessageRole, ModelCapability, ModelInfo, ModelList,
@@ -27,13 +29,21 @@ use bcode_model::{
     ToolChoice, ValidateConfigRequest, ValidateConfigResponse,
 };
 use bcode_model_provider_runtime::ProviderOutputPositionAllocator;
-use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::{
+    PluginError, ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse, activation,
+};
+use bmux_plugin_sdk::ServiceCancellation;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
+
+/// The turn's typed event stream to the host.
+type TurnEvents = TypedServiceEventSink<ProviderTurnEvent>;
 
 static FAKE_COMPACTION_STARTED: AtomicBool = AtomicBool::new(false);
 static FAKE_COMPACTION_SUMMARY_STARTED: AtomicBool = AtomicBool::new(false);
@@ -231,63 +241,55 @@ pub const FAKE_AUTH_METHOD_ID: &str = "fake_token";
 /// or rejects the update, so hosts can prove refresh persistence works end to end.
 pub const FAKE_PERSIST_REFRESHED_TOKEN_SETTING: &str = "fake_persist_refreshed_access_token";
 
-impl ConcurrentRustPlugin for FakeProviderPlugin {
-    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
-        self.shutdown_workers()
-    }
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke_provider_service(&context)
+impl Plugin for FakeProviderPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn ModelProvider>()
+            .provide::<dyn provider_contract::v1::JudgementModelProvider>()
+            .provide::<dyn verification_contract::v1::JudgementVerification>()
+            .extend::<activation::point::Point>();
     }
 
-    fn register_auth_providers_concurrent(
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.shutdown_workers()
+            .await
+            .map_err(|error| author::Error::failed(error.message()))
+    }
+}
+
+/// The provider's authentication method, contributed when the plugin activates.
+impl activation::point::Behavior for FakeProviderPlugin {
+    fn contributions(
         &self,
-        registrar: AuthRegistrar,
-    ) -> Result<(), PluginError> {
-        register_fake_auth_provider(&registrar)
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&[], &[fake_auth_contribution()]))
     }
 }
 
-impl RustPlugin for FakeProviderPlugin {
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        self.shutdown_workers()
-    }
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke_provider_service(&context)
-    }
-
-    fn register_auth_providers(&mut self, registrar: AuthRegistrar) -> Result<(), PluginError> {
-        register_fake_auth_provider(&registrar)
-    }
-}
-
-fn register_fake_auth_provider(registrar: &AuthRegistrar) -> Result<(), PluginError> {
+fn fake_auth_contribution() -> bcode_provider_auth_models::AuthProviderContribution {
     use bcode_provider_auth_models::{
         AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION, AuthCredentialStorage, AuthMethodContribution,
         AuthProviderContribution,
     };
 
-    registrar
-        .register(&AuthProviderContribution {
-            external_sources: Vec::new(),
-            schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
-            provider_id: FAKE_AUTH_PROVIDER_ID.to_owned(),
-            display_name: "Fake provider".to_owned(),
-            methods: vec![AuthMethodContribution::Interactive {
-                method_id: FAKE_AUTH_METHOD_ID.to_owned(),
-                display_name: "Fake token".to_owned(),
-                credentials: ["access_token", "refresh_token", "expires_at"]
-                    .into_iter()
-                    .map(|credential_id| AuthCredentialStorage {
-                        credential_id: credential_id.to_owned(),
-                        storage_key: format!("FAKE_{}", credential_id.to_ascii_uppercase()),
-                    })
-                    .collect(),
-                supports_revocation: false,
-            }],
-        })
-        .map_err(|error| {
-            PluginError::failed(format!("failed to register fake authentication: {error}"))
-        })
+    AuthProviderContribution {
+        external_sources: Vec::new(),
+        schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
+        provider_id: FAKE_AUTH_PROVIDER_ID.to_owned(),
+        display_name: "Fake provider".to_owned(),
+        methods: vec![AuthMethodContribution::Interactive {
+            method_id: FAKE_AUTH_METHOD_ID.to_owned(),
+            display_name: "Fake token".to_owned(),
+            credentials: ["access_token", "refresh_token", "expires_at"]
+                .into_iter()
+                .map(|credential_id| AuthCredentialStorage {
+                    credential_id: credential_id.to_owned(),
+                    storage_key: format!("FAKE_{}", credential_id.to_ascii_uppercase()),
+                })
+                .collect(),
+            supports_revocation: false,
+        }],
+    }
 }
 
 /// Persist a refreshed credential through the host-owned `provider-auth/v1` bridge.
@@ -295,7 +297,7 @@ fn register_fake_auth_provider(registrar: &AuthRegistrar) -> Result<(), PluginEr
 /// Mirrors what a real provider does after rotating an OAuth token mid-turn: the plugin never
 /// touches the vault; it submits canonical credential IDs and the host binds ownership.
 fn persist_fake_refreshed_token(
-    context: &NativeServiceContext,
+    bridge: &ServiceBridge,
     request: &ModelTurnRequest,
     access_token: &str,
 ) -> Result<(), ProviderError> {
@@ -325,8 +327,7 @@ fn persist_fake_refreshed_token(
         },
     })
     .map_err(|error| fake_persist_error(format!("encode credential update: {error}")))?;
-    let response = context
-        .bridge
+    let response = bridge
         .request(&ServiceBridgeRequest::InvokeService(
             bcode_tool::ToolInvocationServiceRequest {
                 invocation_id: request.turn_id.clone(),
@@ -386,6 +387,8 @@ struct FakeTurnEvents {
     queue: VecDeque<ProviderTurnEvent>,
     usage: TokenUsage,
     terminal: bool,
+    /// The turn's call, waiting for the next event.
+    consumer: Option<Waker>,
 }
 
 impl Default for FakeTurnEvents {
@@ -400,6 +403,7 @@ impl Default for FakeTurnEvents {
                 ..TokenUsage::default()
             },
             terminal: false,
+            consumer: None,
         }
     }
 }
@@ -458,6 +462,24 @@ impl FakeTurn {
             events.terminal = true;
         }
         events.queue.push_back(event);
+        let consumer = events.consumer.take();
+        drop(events);
+        if let Some(consumer) = consumer {
+            consumer.wake();
+        }
+    }
+
+    /// Take the produced events, or wait for the next one.
+    fn poll_events(&self, cx: &Context<'_>) -> Poll<Vec<ProviderTurnEvent>> {
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if events.queue.is_empty() {
+            events.consumer = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Poll::Ready(events.queue.drain(..).collect())
     }
 
     fn drain(&self) -> Vec<ProviderTurnEvent> {
@@ -465,6 +487,15 @@ impl FakeTurn {
             |_| Vec::new(),
             |mut events| events.queue.drain(..).collect(),
         )
+    }
+
+    /// The request's cumulative usage, final once the turn is terminal.
+    fn usage(&self) -> TokenUsage {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .usage
+            .clone()
     }
 
     fn cancel(&self) {
@@ -483,6 +514,11 @@ impl FakeTurn {
             events.queue.push_back(ProviderTurnEvent::TurnFinished {
                 stop_reason: StopReason::Cancelled,
             });
+            let consumer = events.consumer.take();
+            drop(events);
+            if let Some(consumer) = consumer {
+                consumer.wake();
+            }
         }
     }
 
@@ -505,31 +541,35 @@ fn configured_structured_output_execution(
 }
 
 impl FakeProviderPlugin {
-    fn shutdown_workers(&self) -> Result<(), PluginError> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| PluginError::failed("fake provider state unavailable"))?;
-        state.workers.close();
-        for turn in state.turns.values() {
-            turn.cancel();
-        }
-        let workers = Arc::clone(&state.workers);
-        drop(state);
-        workers.drain()
-    }
-    fn invoke_provider_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id
-            == bcode_model::judgement::provider_contract::INTERFACE_ID_STR
-            || context.request.interface_id
-                == bcode_model::judgement::verification_contract::INTERFACE_ID_STR
-        {
-            if context.cancellation.is_cancelled() {
-                return ServiceResponse::error("cancelled", "judgement invocation cancelled");
+    async fn shutdown_workers(&self) -> Result<(), PluginError> {
+        let workers = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| PluginError::failed("fake provider state unavailable"))?;
+            state.workers.close();
+            for turn in state.turns.values() {
+                turn.cancel();
             }
-            return judgement::invoke(&context.request);
+            Arc::clone(&state.workers)
+        };
+        workers.drain().await
+    }
+
+    /// Run blocking `work` on one of this instance's workers; `None` once it is shutting down.
+    async fn on_worker<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let workers = Arc::clone(&self.state.lock().ok()?.workers);
+        let (done, result) = tokio::sync::oneshot::channel();
+        let admitted = workers.spawn(move || {
+            let _ = done.send(work());
+        });
+        if !admitted {
+            return None;
         }
-        model_provider_service::serve(self, context)
+        result.await.ok()
     }
 
     fn model_list(request: &ModelListRequest) -> ModelList {
@@ -589,7 +629,10 @@ impl FakeProviderPlugin {
         list
     }
 
-    fn compact(request: &CompactContextRequest) -> Answer<CompactContextResponse> {
+    async fn compact(
+        &self,
+        request: &CompactContextRequest,
+    ) -> author::Result<CompactContextResponse> {
         FAKE_COMPACTION_STARTED.store(true, Ordering::Release);
         if let Some(delay_ms) = request
             .provider_context
@@ -597,7 +640,8 @@ impl FakeProviderPlugin {
             .get("fake_compaction_delay_ms")
             .and_then(|value| value.parse::<u64>().ok())
         {
-            std::thread::sleep(Duration::from_millis(delay_ms));
+            self.on_worker(move || std::thread::sleep(Duration::from_millis(delay_ms)))
+                .await;
         }
         if request
             .provider_context
@@ -605,7 +649,7 @@ impl FakeProviderPlugin {
             .get("fake_compaction_failure")
             .is_some_and(|value| value == "true")
         {
-            return Err(ServiceResponse::error(
+            return Err(author::Error::service(
                 "fake_compaction_failed",
                 "requested fake failure",
             ));
@@ -692,11 +736,12 @@ impl FakeProviderPlugin {
     /// Returns the registered turn key and its event queue, or a service error when the request
     /// cannot be admitted at all. Provider-level failures become an already-terminal turn.
     #[allow(clippy::too_many_lines)]
-    fn begin_turn(
+    async fn begin_turn(
         &self,
-        context: &NativeServiceContext,
+        bridge: &ServiceBridge,
+        state_root: Option<&std::path::Path>,
         request: &ModelTurnRequest,
-    ) -> Result<(u64, FakeTurn), ServiceResponse> {
+    ) -> author::Result<(u64, FakeTurn)> {
         if bcode_xray::CaptureContext::current()
             .is_some_and(|context| context.deep_capture_active())
         {
@@ -711,10 +756,7 @@ impl FakeProviderPlugin {
             );
         }
         if let Err(error) = compaction_control::capture_context(request) {
-            return Err(ServiceResponse::error(
-                "fake_context_capture_failed",
-                &error,
-            ));
+            return Err(author::Error::service("fake_context_capture_failed", error));
         }
         if let Some(error) = validate_fake_request(request) {
             return Ok(self.begin_error_turn(error));
@@ -723,9 +765,16 @@ impl FakeProviderPlugin {
             .provider_context
             .settings
             .get(FAKE_PERSIST_REFRESHED_TOKEN_SETTING)
-            && let Err(error) = persist_fake_refreshed_token(context, request, access_token)
         {
-            return Ok(self.begin_error_turn(error));
+            let (bridge, request, access_token) =
+                (bridge.clone(), request.clone(), access_token.clone());
+            let persisted = self
+                .on_worker(move || persist_fake_refreshed_token(&bridge, &request, &access_token))
+                .await
+                .unwrap_or_else(|| Err(fake_persist_error("fake provider is shutting down")));
+            if let Err(error) = persisted {
+                return Ok(self.begin_error_turn(error));
+            }
         }
         if let Some(profile) = prompt_cache::profile_for(&request.model_id)
             && request
@@ -733,17 +782,13 @@ impl FakeProviderPlugin {
                 .get("bcode_request_kind")
                 .is_none_or(|kind| kind != "compaction")
         {
-            return Ok(self.begin_cache_model_turn(
-                &profile,
-                request,
-                context.config.state_root.as_deref(),
-            ));
+            return Ok(self.begin_cache_model_turn(&profile, request, state_root));
         }
         if let Some(error) = validate_fake_parallel_tool_policy(request) {
             return Err(error);
         }
         let event_script = fake_event_script(request)
-            .map_err(|message| ServiceResponse::error("invalid_fake_event_script", message))?;
+            .map_err(|message| author::Error::service("invalid_fake_event_script", message))?;
         let is_compaction_request = request
             .metadata
             .get("bcode_request_kind")
@@ -845,22 +890,39 @@ impl FakeProviderPlugin {
 
     /// Serve one complete turn over a push event stream.
     ///
-    /// Admits the turn, then forwards produced events to the host emitter until the turn reaches
-    /// a terminal event. Host cancellation is observed through `context.cancellation`, and the
-    /// turn is released as this call unwinds.
-    fn serve_turn(
+    /// Admits the turn, then forwards produced events to the host until the turn reaches a
+    /// terminal event or `cancellation` fires. The turn is released as this call unwinds.
+    async fn serve_turn(
         &self,
-        context: &NativeServiceContext,
+        bridge: &ServiceBridge,
+        state_root: Option<&std::path::Path>,
         request: &ModelTurnRequest,
-        events: TurnEvents<'_>,
-    ) -> Answer<RunTurnResponse> {
-        let (turn_key, turn) = self.begin_turn(context, request)?;
-        let outcome = stream_fake_turn_events(&turn, &context.cancellation, events);
+        events: &TurnEvents,
+        cancellation: &ServiceCancellation,
+    ) -> author::Result<RunTurnResponse> {
+        let (turn_key, turn) = self.begin_turn(bridge, state_root, request).await?;
+        let _release = ReleaseTurn {
+            state: &self.state,
+            turn_key,
+            turn: &turn,
+        };
+        Ok(stream_fake_turn_events(&turn, cancellation, events).await)
+    }
+}
+
+/// Forgets a served turn and stops its workers when its call ends, however it ends.
+struct ReleaseTurn<'a> {
+    state: &'a Mutex<FakeProviderState>,
+    turn_key: u64,
+    turn: &'a FakeTurn,
+}
+
+impl Drop for ReleaseTurn<'_> {
+    fn drop(&mut self) {
         if let Ok(mut state) = self.state.lock() {
-            state.turns.remove(&turn_key);
+            state.turns.remove(&self.turn_key);
         }
-        turn.cancel();
-        Ok(outcome)
+        self.turn.cancel();
     }
 }
 
@@ -2176,7 +2238,7 @@ fn fake_tool_call_count(request: &ModelTurnRequest) -> usize {
         })
 }
 
-fn validate_fake_parallel_tool_policy(request: &ModelTurnRequest) -> Option<ServiceResponse> {
+fn validate_fake_parallel_tool_policy(request: &ModelTurnRequest) -> Option<author::Error> {
     FAKE_LAST_PARALLEL_TOOL_POLICY.store(
         request.tool_call_policy.parallel == Some(true),
         Ordering::Release,
@@ -2187,7 +2249,7 @@ fn validate_fake_parallel_tool_policy(request: &ModelTurnRequest) -> Option<Serv
         .get("fake_expected_parallel_tool_policy")
         .and_then(|value| value.parse::<bool>().ok())?;
     (request.tool_call_policy.parallel != Some(expected)).then(|| {
-        ServiceResponse::error(
+        author::Error::service(
             "unexpected_parallel_tool_policy",
             format!(
                 "expected parallel tool policy {expected}, received {:?}",
@@ -3222,60 +3284,77 @@ fn fake_context_capabilities(
     }
 }
 
-/// Poll interval used only to observe locally-buffered fake turn production.
+/// Forward a fake turn's produced events to the host until the turn terminates.
 ///
-/// This is provider-internal scheduling for the deterministic test provider, not host latency: the
-/// host receives each event as soon as this loop observes it.
-const FAKE_TURN_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
-
-/// Drain a fake turn's produced events to the host until the turn terminates.
-///
-/// Returns the terminal outcome. Cancellation is observed through the host-provided
-/// cancellation handle; a stream the host ended stops the turn like a cancellation.
-fn stream_fake_turn_events(
+/// Cancelling the call, or a stream the host ended, cancels the turn.
+async fn stream_fake_turn_events(
     turn: &FakeTurn,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    events: TurnEvents<'_>,
+    cancellation: &ServiceCancellation,
+    events: &TurnEvents,
 ) -> RunTurnResponse {
     let mut positions = ProviderOutputPositionAllocator::default();
+    let cancelled = cancellation.waiter();
     loop {
-        if cancellation.is_cancelled() {
-            turn.cancel();
-            let stop_reason = forward_events(turn.drain(), &mut positions, events)
-                .unwrap_or(StopReason::Cancelled);
-            return RunTurnResponse::stopped(stop_reason);
+        let produced = std::future::poll_fn(|cx| {
+            if cancelled.poll_cancelled(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            turn.poll_events(cx).map(Some)
+        })
+        .await;
+        let Some(produced) = produced else {
+            return cancelled_turn(turn, &mut positions);
+        };
+        match forward_events(produced, &mut positions, events).await {
+            Ok(None) => {}
+            Ok(Some(stop_reason)) => return RunTurnResponse::stopped(stop_reason),
+            Err(StreamEnded) => return cancelled_turn(turn, &mut positions),
         }
-        if let Some(stop_reason) = forward_events(turn.drain(), &mut positions, events) {
-            return RunTurnResponse::stopped(stop_reason);
-        }
-        let _cancelled = cancellation.wait_cancelled(FAKE_TURN_DRAIN_INTERVAL);
     }
 }
 
+/// End a cancelled turn. Its stream takes no more events, so the response carries its final
+/// billing; what the turn still produced is only recorded.
+fn cancelled_turn(
+    turn: &FakeTurn,
+    positions: &mut ProviderOutputPositionAllocator,
+) -> RunTurnResponse {
+    turn.cancel();
+    for event in turn.drain() {
+        record_event(&positions.position(event));
+    }
+    RunTurnResponse {
+        final_usage: Some(turn.usage()),
+        ..RunTurnResponse::stopped(StopReason::Cancelled)
+    }
+}
+
+/// The host takes no more of a turn's events.
+struct StreamEnded;
+
 /// Position and emit `events` in order, returning the stop reason of a terminal event among them.
-///
-/// A stream the host ended (cancellation or a consumer that went away) ends the turn as
-/// cancelled.
-fn forward_events(
+async fn forward_events(
     produced: Vec<ProviderTurnEvent>,
     positions: &mut ProviderOutputPositionAllocator,
-    events: TurnEvents<'_>,
-) -> Option<StopReason> {
+    events: &TurnEvents,
+) -> Result<Option<StopReason>, StreamEnded> {
     let mut terminal = None;
     for event in produced {
         let event = positions.position(event);
-        diagnostics::event(&event);
-        diagnostics::record("stream_record", &event);
-        if events.emit(&event).is_err() {
-            return Some(StopReason::Cancelled);
-        }
+        record_event(&event);
+        events.emit(event.clone()).await.map_err(|_| StreamEnded)?;
         match event {
             ProviderTurnEvent::TurnFinished { stop_reason } => terminal = Some(stop_reason),
             ProviderTurnEvent::Cancelled => terminal = terminal.or(Some(StopReason::Cancelled)),
             _ => {}
         }
     }
-    terminal
+    Ok(terminal)
+}
+
+fn record_event(event: &ProviderTurnEvent) {
+    diagnostics::event(event);
+    diagnostics::record("stream_record", event);
 }
 
 fn native_web_search(request: &NativeWebSearchRequest) -> NativeWebSearchResponse {
@@ -3296,81 +3375,124 @@ fn native_web_search(request: &NativeWebSearchRequest) -> NativeWebSearchRespons
 impl ModelProvider for FakeProviderPlugin {
     fn capabilities(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: ProviderCapabilitiesRequest,
-    ) -> Answer<ProviderCapabilities> {
-        Ok(Self::provider_capabilities(&request))
+    ) -> impl Future<Output = author::Result<ProviderCapabilities>> + Send {
+        std::future::ready(Ok(Self::provider_capabilities(&request)))
     }
 
     fn models(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: ModelListRequest,
-    ) -> Answer<ModelList> {
-        Ok(Self::model_list(&request))
+    ) -> impl Future<Output = author::Result<ModelList>> + Send {
+        std::future::ready(Ok(Self::model_list(&request)))
     }
 
     fn validate_config(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: ValidateConfigRequest,
-    ) -> Answer<ValidateConfigResponse> {
-        Ok(ValidateConfigResponse {
+    ) -> impl Future<Output = author::Result<ValidateConfigResponse>> + Send {
+        std::future::ready(Ok(ValidateConfigResponse {
             valid: true,
             message: Some("fake provider is always valid".to_string()),
             failures: Vec::new(),
             metadata: request.provider_context.settings,
-        })
+        }))
     }
 
-    fn run_turn(
+    async fn run_turn(
         &self,
-        context: &NativeServiceContext,
+        cx: &Call,
         request: ModelTurnRequest,
-        events: TurnEvents<'_>,
-    ) -> Answer<RunTurnResponse> {
-        self.serve_turn(context, &request, events)
+        events: TurnEvents,
+        cancellation: ServiceCancellation,
+    ) -> author::Result<RunTurnResponse> {
+        // A call without a host has no state root and no bridge, which says so when used.
+        let (config, bridge) = bcode_plugin_sdk::definition::product_invocation(cx)
+            .map(|invocation| (invocation.config, invocation.bridge))
+            .unwrap_or_default();
+        self.serve_turn(
+            &bridge,
+            config.state_root.as_deref(),
+            &request,
+            &events,
+            &cancellation,
+        )
+        .await
     }
 
     fn context_management_capabilities(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: ContextManagementCapabilitiesRequest,
-    ) -> Answer<ContextManagementCapabilities> {
-        if request
+    ) -> impl Future<Output = author::Result<ContextManagementCapabilities>> + Send {
+        let failure = request
             .provider_context
             .settings
             .get("fake_context_capabilities_failure")
-            .is_some_and(|value| value == "true")
-        {
-            return Err(ServiceResponse::error(
+            .is_some_and(|value| value == "true");
+        std::future::ready(if failure {
+            Err(author::Error::service(
                 "capability_discovery_failed",
                 "fake context capability discovery failed",
-            ));
-        }
-        Ok(fake_context_capabilities(&request))
+            ))
+        } else {
+            Ok(fake_context_capabilities(&request))
+        })
     }
 
-    fn compact_context(
+    async fn compact_context(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: CompactContextRequest,
-    ) -> Answer<CompactContextResponse> {
-        Self::compact(&request)
+    ) -> author::Result<CompactContextResponse> {
+        self.compact(&request).await
     }
 
     fn native_web_search(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: NativeWebSearchRequest,
-    ) -> Answer<NativeWebSearchResponse> {
-        Ok(native_web_search(&request))
+    ) -> impl Future<Output = author::Result<NativeWebSearchResponse>> + Send {
+        std::future::ready(Ok(native_web_search(&request)))
     }
+
+    bcode_plugin_sdk::unsupported_model_operations!(
+        startup_readiness,
+        startup_recommendation,
+        startup_model_choices,
+        history_capabilities,
+        list_history_page,
+        load_history_snapshot,
+        verify_image_upload,
+        verify_model,
+        auth_usage,
+        auth_prime,
+        auth_reset_credits,
+        auth_reset_credit_consume,
+        normalize_usage,
+    );
 }
 
-bcode_plugin_sdk::define_plugin!(
-    concurrent FakeProviderPlugin,
-    include_str!("../bcode-plugin.toml")
+bcode_plugin_sdk::declared_plugin!(
+    FakeProviderPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            bcode_model::contract::SERVICE_DESCRIPTOR,
+            bcode_model::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            provider_contract::SERVICE_DESCRIPTOR,
+            bcode_model::judgement_bpdl::SERVICE_PACKAGES
+        ),
+        (
+            verification_contract::SERVICE_DESCRIPTOR,
+            bcode_model::judgement_bpdl::SERVICE_PACKAGES
+        ),
+    ],
 );
 
 #[cfg(test)]
@@ -3394,7 +3516,7 @@ mod tests {
             assert!(!turn.delay(Duration::from_secs(60)));
         });
         ready.recv().expect("worker admitted");
-        plugin.deactivate_concurrent().expect("cancel and join");
+        futures::executor::block_on(plugin.shutdown_workers()).expect("cancel and join");
         assert!(turn.is_cancelled());
         let events = turn.drain();
         assert!(
@@ -3408,7 +3530,7 @@ mod tests {
                 stop_reason: StopReason::Cancelled
             })
         ));
-        plugin.deactivate_concurrent().expect("idempotent cleanup");
+        futures::executor::block_on(plugin.shutdown_workers()).expect("idempotent cleanup");
     }
 
     #[test]
@@ -3450,14 +3572,14 @@ mod tests {
             state.turns.insert(1, turn.clone());
             turn
         };
-        first.deactivate_concurrent().expect("first cleanup");
+        futures::executor::block_on(first.shutdown_workers()).expect("first cleanup");
         assert!(!second_turn.is_cancelled());
         let (sent, received) = std::sync::mpsc::channel();
         second_turn.spawn_worker(move |_| {
             sent.send(()).expect("second still active");
         });
         received.recv().expect("second instance admits work");
-        second.deactivate_concurrent().expect("second cleanup");
+        futures::executor::block_on(second.shutdown_workers()).expect("second cleanup");
     }
     #[cfg(feature = "script-controls")]
     #[tokio::test]
@@ -3558,26 +3680,9 @@ mod tests {
             },
             ..Default::default()
         };
-        let context: NativeServiceContext = serde_json::from_value(serde_json::json!({
-            "plugin_id": "bcode.fake-provider",
-            "request": {
-                "interface_id": bcode_model::contract::INTERFACE_ID_STR,
-                "operation": bcode_model::contract::OP_VALIDATE_CONFIG.as_str(),
-                "payload": bcode_plugin_sdk::endpoint_request_payload::<
-                    bcode_model::contract::client::ValidateConfigEndpoint,
-                >(&bcode_model::contract::client::ValidateConfigRequest {
-                    request: request.clone(),
-                })
-                .unwrap(),
-            },
-        }))
-        .unwrap();
-        let response = plugin.invoke_provider_service(&context);
-        assert!(response.error.is_none(), "{response:?}");
-        let validation = bcode_plugin_sdk::decode_endpoint_response::<
-            bcode_model::contract::client::ValidateConfigEndpoint,
-        >(&response)
-        .unwrap();
+        let validation =
+            futures::executor::block_on(plugin.validate_config(&Call::detached(), request.clone()))
+                .unwrap();
         assert!(validation.valid);
         assert_eq!(
             validation.failures,
@@ -3586,60 +3691,31 @@ mod tests {
         assert_eq!(validation.metadata, request.provider_context.settings);
     }
 
-    #[test]
-    fn retired_interface_ids_are_rejected() {
-        let plugin = FakeProviderPlugin::default();
-        let context: NativeServiceContext = serde_json::from_value(serde_json::json!({
-            "plugin_id": "bcode.fake-provider",
-            "request": {
-                "interface_id": "bcode.model-provider/v3",
-                "operation": bcode_model::contract::OP_VALIDATE_CONFIG.as_str(),
-                "payload": serde_json::to_vec(&ValidateConfigRequest::default()).unwrap(),
-            },
-        }))
-        .unwrap();
-        let response = plugin.invoke_provider_service(&context);
-        assert_eq!(response.error.unwrap().code, "unsupported_interface");
-    }
-
-    extern "C" fn collect_turn_event(
-        payload: *const u8,
-        length: usize,
-        user_data: *mut std::ffi::c_void,
-    ) {
-        // SAFETY: `run_fake_turn` owns this vector until its synchronous run_turn returns, and
-        // the emitter invokes this callback only on that thread.
-        let (payload, events) = unsafe {
-            (
-                std::slice::from_raw_parts(payload, length),
-                &mut *user_data.cast::<Vec<ProviderTurnEvent>>(),
-            )
-        };
-        events.push(bcode_model::decode_turn_event(payload).expect("typed provider event"));
-    }
-
     /// Drive one complete push-streamed turn and collect every event it emitted.
     fn run_fake_turn(
         plugin: &FakeProviderPlugin,
         request: &ModelTurnRequest,
-    ) -> (ServiceResponse, Vec<ProviderTurnEvent>) {
-        let mut context: NativeServiceContext = serde_json::from_value(serde_json::json!({
-            "plugin_id": "bcode.fake-provider",
-            "request": {
-                "interface_id": bcode_model::contract::INTERFACE_ID_STR,
-                "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
-                "payload": bcode_model::run_turn_payload(request).expect("payload"),
-            },
-        }))
-        .expect("context");
-        let mut events = Vec::<ProviderTurnEvent>::new();
-        context.events = bcode_plugin_sdk::ServiceEventEmitter::new(
-            Some(collect_turn_event),
-            std::ptr::from_mut(&mut events).cast(),
-        );
-        let response = plugin.invoke_provider_service(&context);
-        drop(context);
-        (response, events)
+    ) -> (author::Result<RunTurnResponse>, Vec<ProviderTurnEvent>) {
+        let (events, emitted) = collecting_sink();
+        let response = futures::executor::block_on(plugin.run_turn(
+            &Call::detached(),
+            request.clone(),
+            events,
+            ServiceCancellation::new(),
+        ));
+        let emitted = std::mem::take(&mut *emitted.lock().expect("events"));
+        (response, emitted)
+    }
+
+    /// An always-ready event stream and what it received.
+    fn collecting_sink() -> (TurnEvents, Arc<Mutex<Vec<ProviderTurnEvent>>>) {
+        let emitted = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&emitted);
+        let events = TurnEvents::new(move |event| {
+            received.lock().expect("events").push(event);
+            Ok(())
+        });
+        (events, emitted)
     }
 
     /// The streamed text of a positioned push turn.
@@ -3651,24 +3727,6 @@ mod tests {
                 _ => None,
             })
             .collect()
-    }
-
-    #[test]
-    fn configuration_validation_rejects_empty_or_malformed_request_payloads() {
-        let plugin = FakeProviderPlugin::default();
-        for payload in [Vec::new(), b"not json".to_vec()] {
-            let context: NativeServiceContext = serde_json::from_value(serde_json::json!({
-                "plugin_id": "bcode.fake-provider",
-                "request": {
-                    "interface_id": bcode_model::contract::INTERFACE_ID_STR,
-                    "operation": bcode_model::contract::OP_VALIDATE_CONFIG.as_str(),
-                    "payload": payload,
-                },
-            }))
-            .unwrap();
-            let response = plugin.invoke_provider_service(&context);
-            assert_eq!(response.error.unwrap().code, "invalid_request");
-        }
     }
 
     #[test]
@@ -3728,42 +3786,45 @@ mod tests {
             usage.input_tokens == Some(0) && usage.output_tokens == Some(0) && usage.total_tokens == Some(0)));
     }
 
+    /// A cancelled stream takes no more events, so the response reports the billing.
     #[test]
-    fn fake_push_cancellation_delivers_usage_before_terminal_response() {
-        extern "C" fn collect_event(
-            payload: *const u8,
-            length: usize,
-            user_data: *mut std::ffi::c_void,
-        ) {
-            // SAFETY: The synchronous stream owns this vector until all callbacks return.
-            let events = unsafe { &mut *user_data.cast::<Vec<ProviderTurnEvent>>() };
-            let bytes = unsafe { std::slice::from_raw_parts(payload, length) };
-            events.push(bcode_model::decode_turn_event(bytes).expect("typed provider event"));
-        }
-        let mut events = Vec::<ProviderTurnEvent>::new();
-        let emitter = bcode_plugin_sdk::ServiceEventEmitter::new(
-            Some(collect_event),
-            std::ptr::from_mut(&mut events).cast(),
-        );
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
-        cancellation.cancel();
-        let response = stream_fake_turn_events(
-            &FakeTurn::default(),
-            &cancellation,
-            TurnEvents::new(&emitter),
-        );
-        drop(emitter);
-        assert!(
-            matches!(&events[0], ProviderTurnEvent::Usage { usage } if usage.total_tokens == Some(0))
-        );
-        assert!(matches!(events[1], ProviderTurnEvent::Cancelled));
-        assert!(matches!(
-            events[2],
-            ProviderTurnEvent::TurnFinished {
-                stop_reason: StopReason::Cancelled
+    fn a_cancelled_turn_reports_its_final_usage_in_the_response() {
+        let usage = TokenUsage {
+            total_tokens: Some(23),
+            ..TokenUsage::default()
+        };
+        for (reported, expected) in [(None, Some(0)), (Some(usage), Some(23))] {
+            let turn = FakeTurn::default();
+            if let Some(usage) = reported {
+                turn.push(ProviderTurnEvent::Usage { usage });
             }
-        ));
+            let cancellation = ServiceCancellation::new();
+            cancellation.cancel();
+            let events = TurnEvents::new(|_| panic!("a cancelled stream takes no events"));
+            let response =
+                futures::executor::block_on(stream_fake_turn_events(&turn, &cancellation, &events));
+            assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
+            assert_eq!(
+                response.final_usage.expect("billing").total_tokens,
+                expected
+            );
+            assert!(turn.is_cancelled());
+        }
+    }
+
+    /// Cancellation wakes a turn that waits for its next event.
+    #[test]
+    fn cancelling_a_waiting_turn_ends_it() {
+        let cancellation = ServiceCancellation::new();
+        let cancel = cancellation.clone();
+        let (events, emitted) = collecting_sink();
+        let turn = FakeTurn::default();
+        let canceller = std::thread::spawn(move || cancel.cancel());
+        let response =
+            futures::executor::block_on(stream_fake_turn_events(&turn, &cancellation, &events));
+        canceller.join().expect("canceller");
         assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
+        assert!(emitted.lock().expect("events").is_empty());
     }
 
     #[test]
@@ -4416,7 +4477,10 @@ tool-call publish {"$fake_result":{"index":0,"pointer":"/publication_arguments"}
     }
 
     #[cfg(feature = "script-controls")]
-    fn assert_fake_push_completion(response: &ServiceResponse, events: &[ProviderTurnEvent]) {
+    fn assert_fake_push_completion(
+        response: &author::Result<RunTurnResponse>,
+        events: &[ProviderTurnEvent],
+    ) {
         assert_eq!(
             events.len(),
             3,
@@ -4435,19 +4499,17 @@ tool-call publish {"$fake_result":{"index":0,"pointer":"/publication_arguments"}
                 stop_reason: StopReason::EndTurn
             }
         ));
-        assert!(response.error.is_none(), "{response:?}");
-        let response =
-            bcode_model::decode_run_turn_response(&response.payload).expect("run response");
+        let response = response.as_ref().expect("run response");
         assert_eq!(response.stop_reason, Some(StopReason::EndTurn));
     }
 
-    /// A `run_turn` service context for `fake-echo` playing `script`.
+    /// A `run_turn` request for `fake-echo` playing `script`.
     #[cfg(feature = "script-controls")]
-    fn scripted_run_turn_context(
+    fn scripted_run_turn_request(
         turn_id: &str,
         script: &FakeProviderEventScript,
-    ) -> NativeServiceContext {
-        let request = serde_json::from_value(serde_json::json!({
+    ) -> ModelTurnRequest {
+        serde_json::from_value(serde_json::json!({
             "session_id": "00000000-0000-0000-0000-000000000000",
             "turn_id": turn_id,
             "model_id": "fake-echo",
@@ -4456,16 +4518,7 @@ tool-call publish {"$fake_result":{"index":0,"pointer":"/publication_arguments"}
                 "fake_event_script": serde_json::to_string(script).expect("script")
             }}
         }))
-        .expect("request");
-        serde_json::from_value(serde_json::json!({
-            "plugin_id": "bcode.fake-provider",
-            "request": {
-                "interface_id": bcode_model::contract::INTERFACE_ID_STR,
-                "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
-                "payload": bcode_model::run_turn_payload(&request).expect("request")
-            }
-        }))
-        .expect("context")
+        .expect("request")
     }
 
     /// Exercise the complete fake push path, not just script queue production. A released gate
@@ -4473,24 +4526,6 @@ tool-call publish {"$fake_result":{"index":0,"pointer":"/publication_arguments"}
     #[cfg(feature = "script-controls")]
     #[test]
     fn fake_push_fanout_retains_gate_release_for_current_and_later_turns() {
-        extern "C" fn collect_event(
-            payload: *const u8,
-            length: usize,
-            user_data: *mut std::ffi::c_void,
-        ) {
-            // SAFETY: Each worker retains its event vector until its synchronous run_turn
-            // returns; the emitter invokes this callback only on that worker.
-            let (payload, events) = unsafe {
-                (
-                    std::slice::from_raw_parts(payload, length),
-                    &mut *user_data.cast::<Vec<ProviderTurnEvent>>(),
-                )
-            };
-            if let Ok(event) = bcode_model::decode_turn_event(payload) {
-                events.push(event);
-            }
-        }
-
         for count in [8, 32] {
             let plugin = Arc::new(FakeProviderPlugin::default());
             let gate = format!("fake-push-fanout-{count}");
@@ -4519,16 +4554,10 @@ tool-call publish {"$fake_result":{"index":0,"pointer":"/publication_arguments"}
                     let responses = responses.clone();
                     let script = script.clone();
                     workers.push(std::thread::spawn(move || {
-                        let mut context =
-                            scripted_run_turn_context(&format!("batch-{batch}-{index}"), &script);
-                        let mut events = Vec::<ProviderTurnEvent>::new();
-                        context.events = bcode_plugin_sdk::ServiceEventEmitter::new(
-                            Some(collect_event),
-                            std::ptr::from_mut(&mut events).cast(),
-                        );
-                        let response = plugin.invoke_provider_service(&context);
+                        let request =
+                            scripted_run_turn_request(&format!("batch-{batch}-{index}"), &script);
                         responses
-                            .send((response, events))
+                            .send(run_fake_turn(&plugin, &request))
                             .expect("response receiver");
                     }));
                 }
@@ -4864,7 +4893,7 @@ tool-call publish {"$fake_result":{"index":0,"pointer":"/publication_arguments"}
             // Exercise actual provider admission, not only selector output.
             let plugin = FakeProviderPlugin::default();
             let (response, events) = run_fake_turn(&plugin, &request);
-            assert!(response.error.is_none());
+            assert!(response.is_ok());
             assert!(!events.iter().any(|event| matches!(
                 event.positioned_output(),
                 Some((
@@ -4976,7 +5005,7 @@ tool-call publish {"$fake_result":{"index":0,"pointer":"/publication_arguments"}
         .expect("fixture request");
         let plugin = FakeProviderPlugin::default();
         let (response, events) = run_fake_turn(&plugin, &request);
-        assert!(response.error.is_none());
+        assert!(response.is_ok());
         assert!(
             events
                 .iter()

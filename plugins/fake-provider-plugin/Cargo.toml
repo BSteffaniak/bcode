@@ -24,6 +24,7 @@ bcode_provider_auth_models   = { workspace = true }
 bcode_session_models         = { workspace = true }
 bcode_tool                   = { workspace = true }
 bcode_xray                   = { workspace = true }
+bmux_plugin_sdk              = { workspace = true }
 hex                          = { workspace = true }
 image                        = { workspace = true }
 jsonschema                   = { workspace = true }
@@ -32,6 +33,9 @@ serde_json                   = { workspace = true }
 sha2                         = { workspace = true }
 tempfile                     = { workspace = true }
 tokio                        = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+futures = { workspace = true, features = ["executor"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one

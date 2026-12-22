@@ -28,6 +28,8 @@ mod outcome_ledger;
 #[cfg(test)]
 mod outcome_ledger_tests;
 #[cfg(test)]
+mod test_model_provider;
+#[cfg(test)]
 use bcode_plugin_config::{
     redact_plugin_config_value, resolve_invocation_secrets,
     resolve_invocation_secrets_with_runtime, sanitize_plugin_config_value,

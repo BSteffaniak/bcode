@@ -5,7 +5,9 @@
 //! Shared turn lifecycle support for native model provider plugins.
 
 pub mod diagnostics;
+mod in_process;
 pub use diagnostics::ProviderDiagnostics;
+pub use in_process::InProcessProvider;
 
 /// Shared recovery decision for a normalized provider failure before output commitment.
 /// Caller must prove no partial output/tool effects and relinquished provider ownership.

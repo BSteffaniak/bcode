@@ -1,12 +1,16 @@
+use crate::test_model_provider::{TurnEvents, TurnFixture, bundled};
+use bcode_fake_provider_plugin::FakeProviderPlugin;
 use bcode_model::ProviderTurnEvent;
-use bcode_model::contract::client::RunTurnEndpoint;
+use bcode_model::contract::v1::ModelProvider as _;
 use bcode_model::judgement::{
     Answer, Feature, OptionalOperationOutcome, OptionalRequest, OptionalResponse, OptionalRoute,
     Question, Request, State,
 };
+use bcode_model::{ModelTurnRequest, RunTurnResponse};
 use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation};
 use bcode_session_models::{SessionEventKind, SessionId};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
+use bmux_plugin_sdk::author::{self, Call};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,22 +31,20 @@ static PROMPT_OK: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 struct FixtureProvider;
 
-impl bcode_plugin_sdk::RustPlugin for FixtureProvider {
-    fn invoke_service(
-        &mut self,
-        context: bcode_plugin_sdk::NativeServiceContext,
-    ) -> bcode_plugin_sdk::ServiceResponse {
-        let auxiliary = (context.request.operation == bcode_model::contract::OP_RUN_TURN.as_str())
-            .then(|| bcode_plugin_sdk::decode_endpoint_request::<RunTurnEndpoint>(&context.request))
-            .and_then(Result::ok)
-            .map(|run| run.request)
-            .filter(|request| request.turn_id.contains("-auxiliary-"));
-        let Some(request) = auxiliary else {
-            return bcode_plugin_sdk::RustPlugin::invoke_service(
-                &mut bcode_fake_provider_plugin::FakeProviderPlugin::default(),
-                context,
-            );
-        };
+impl TurnFixture for FixtureProvider {
+    const MANIFEST: &'static str = PROVIDER_MANIFEST;
+
+    async fn run_turn(
+        &self,
+        fake: &FakeProviderPlugin,
+        cx: &Call,
+        request: ModelTurnRequest,
+        events: TurnEvents,
+        cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<RunTurnResponse> {
+        if !request.turn_id.contains("-auxiliary-") {
+            return fake.run_turn(cx, request, events, cancellation).await;
+        }
         CALLS.fetch_add(1, Ordering::SeqCst);
         let system = request.system_prompt.clone().unwrap_or_default();
         let user = serde_json::to_string(&request.messages).unwrap();
@@ -73,12 +75,8 @@ impl bcode_plugin_sdk::RustPlugin for FixtureProvider {
                     retry: None,
                 },
             };
-            bcode_plugin_sdk::model_provider_service::TurnEvents::new(&context.events)
-                .emit(&event)
-                .unwrap();
-            return bcode_plugin_sdk::endpoint_response::<RunTurnEndpoint>(
-                &bcode_model::RunTurnResponse::default(),
-            );
+            events.emit(event).await.unwrap();
+            return Ok(RunTurnResponse::default());
         }
         for event in [
             ProviderTurnEvent::Usage {
@@ -93,13 +91,9 @@ impl bcode_plugin_sdk::RustPlugin for FixtureProvider {
                 stop_reason: bcode_model::StopReason::EndTurn,
             },
         ] {
-            bcode_plugin_sdk::model_provider_service::TurnEvents::new(&context.events)
-                .emit(&event)
-                .unwrap();
+            events.emit(event).await.unwrap();
         }
-        bcode_plugin_sdk::endpoint_response::<RunTurnEndpoint>(
-            &bcode_model::RunTurnResponse::stopped(bcode_model::StopReason::EndTurn),
-        )
+        Ok(RunTurnResponse::stopped(bcode_model::StopReason::EndTurn))
     }
 }
 
@@ -127,18 +121,7 @@ async fn fixture(script: &str) -> Fixture {
             enabled: BTreeSet::from([PROVIDER.into()]),
             disabled: BTreeSet::new(),
         },
-        &[bcode_plugin::StaticBundledPlugin::from_definition(
-            PROVIDER_MANIFEST,
-            || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
-                    FixtureProvider,
-                >(
-                    PROVIDER_MANIFEST,
-                    <FixtureProvider as bcode_plugin_sdk::RustPlugin>::component_registrations(),
-                )
-                .expect("fixture definition")
-            },
-        )],
+        &[bundled::<FixtureProvider>()],
     )
     .unwrap();
     state.selected_provider_plugin_id = Some(PROVIDER.into());

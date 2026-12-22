@@ -5,47 +5,13 @@ use bcode_fake_provider_plugin::FakeProviderPlugin;
 use bcode_fake_provider_plugin::prompt_cache::{
     FAKE_CACHE_EXPLICIT_MODEL_ID, FAKE_CACHE_PREFIX_MODEL_ID,
 };
-use bcode_model_provider_runtime::{BlockingModelProviderInvoker, run_turn_in_process};
-use bcode_plugin_sdk::{ConcurrentRustPlugin, ServiceCancellation};
+use bcode_model_provider_runtime::InProcessProvider;
 use bcode_prompt_cache::scenarios::{
     PromptCacheScenarioOptions, run_prompt_cache_scenarios, scenario,
 };
 use bcode_prompt_cache::{PromptCacheMechanism, PromptCacheScenarioOutcome, measurement};
 
-#[derive(Default)]
-struct FakePluginInvoker {
-    plugin: FakeProviderPlugin,
-}
-
-impl BlockingModelProviderInvoker for FakePluginInvoker {
-    fn run_turn(
-        &mut self,
-        _provider_plugin_id: Option<&str>,
-        request: &bcode_model::ModelTurnRequest,
-        cancellation: &ServiceCancellation,
-        on_event: &mut (dyn FnMut(bcode_model::ProviderTurnEvent) + Send),
-    ) -> Result<bcode_model::RunTurnResponse, String> {
-        run_turn_in_process(
-            "bcode.fake-provider",
-            request,
-            cancellation,
-            on_event,
-            |context| self.plugin.invoke_service_concurrent(context),
-        )
-    }
-
-    fn invoke(
-        &mut self,
-        _provider_plugin_id: Option<&str>,
-        request: bcode_plugin_sdk::ServiceRequest,
-    ) -> Result<bcode_plugin_sdk::ServiceResponse, String> {
-        Ok(bcode_model_provider_runtime::invoke_in_process(
-            "bcode.fake-provider",
-            request,
-            |context| self.plugin.invoke_service_concurrent(context),
-        ))
-    }
-}
+type FakePluginInvoker = InProcessProvider<FakeProviderPlugin>;
 
 fn options(model_id: &str) -> PromptCacheScenarioOptions {
     PromptCacheScenarioOptions {

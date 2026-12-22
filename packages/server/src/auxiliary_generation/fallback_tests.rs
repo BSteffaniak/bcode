@@ -1,13 +1,17 @@
 //! A configured auxiliary model the provider rejects falls back to the session's own binding.
 
-use bcode_model::contract::client::RunTurnEndpoint;
+use crate::test_model_provider::{TurnEvents, TurnFixture, bundled};
+use bcode_fake_provider_plugin::FakeProviderPlugin;
+use bcode_model::contract::v1::ModelProvider as _;
 use bcode_model::{
     ModelAvailabilityObservation, ModelCatalogSupportHint, ModelCheckReason, ModelCheckScope,
     ModelCheckStatus, ProviderError, ProviderErrorCategory, ProviderTurnEvent,
 };
+use bcode_model::{ModelTurnRequest, RunTurnResponse};
 use bcode_plugin_sdk::ServiceCancellation;
 use bcode_plugin_sdk::auxiliary_generation::AuxiliaryGenerationRequest;
 use bcode_session_models::SessionId;
+use bmux_plugin_sdk::author::{self, Call};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -95,31 +99,25 @@ fn scripted_events(model_id: &str) -> Vec<ProviderTurnEvent> {
     }
 }
 
-impl bcode_plugin_sdk::RustPlugin for FixtureProvider {
-    fn invoke_service(
-        &mut self,
-        context: bcode_plugin_sdk::NativeServiceContext,
-    ) -> bcode_plugin_sdk::ServiceResponse {
-        let auxiliary = (context.request.operation == bcode_model::contract::OP_RUN_TURN.as_str())
-            .then(|| bcode_plugin_sdk::decode_endpoint_request::<RunTurnEndpoint>(&context.request))
-            .and_then(Result::ok)
-            .map(|run| run.request)
-            .filter(|request| request.turn_id.contains("-auxiliary-"));
-        let Some(request) = auxiliary else {
-            return bcode_plugin_sdk::RustPlugin::invoke_service(
-                &mut bcode_fake_provider_plugin::FakeProviderPlugin::default(),
-                context,
-            );
-        };
+impl TurnFixture for FixtureProvider {
+    const MANIFEST: &'static str = PROVIDER_MANIFEST;
+
+    async fn run_turn(
+        &self,
+        fake: &FakeProviderPlugin,
+        cx: &Call,
+        request: ModelTurnRequest,
+        events: TurnEvents,
+        cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<RunTurnResponse> {
+        if !request.turn_id.contains("-auxiliary-") {
+            return fake.run_turn(cx, request, events, cancellation).await;
+        }
         ATTEMPTS.lock().unwrap().push(request.model_id.clone());
         for event in scripted_events(&request.model_id) {
-            bcode_plugin_sdk::model_provider_service::TurnEvents::new(&context.events)
-                .emit(&event)
-                .unwrap();
+            events.emit(event).await.unwrap();
         }
-        bcode_plugin_sdk::endpoint_response::<RunTurnEndpoint>(
-            &bcode_model::RunTurnResponse::stopped(bcode_model::StopReason::EndTurn),
-        )
+        Ok(RunTurnResponse::stopped(bcode_model::StopReason::EndTurn))
     }
 }
 
@@ -146,18 +144,7 @@ async fn fixture(profile_model: &str, session_model: &str) -> Fixture {
             enabled: BTreeSet::from([PROVIDER.into()]),
             disabled: BTreeSet::new(),
         },
-        &[bcode_plugin::StaticBundledPlugin::from_definition(
-            PROVIDER_MANIFEST,
-            || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
-                    FixtureProvider,
-                >(
-                    PROVIDER_MANIFEST,
-                    <FixtureProvider as bcode_plugin_sdk::RustPlugin>::component_registrations(),
-                )
-                .expect("fixture definition")
-            },
-        )],
+        &[bundled::<FixtureProvider>()],
     )
     .unwrap();
     state.selected_provider_plugin_id = Some(PROVIDER.into());

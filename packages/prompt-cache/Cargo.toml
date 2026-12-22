@@ -23,7 +23,6 @@ serde_json                   = { workspace = true }
 bcode_fake_provider_plugin = { workspace = true, features = [
     "script-controls",
 ] }
-bcode_plugin_sdk = { workspace = true }
 
 [features]
 default          = []

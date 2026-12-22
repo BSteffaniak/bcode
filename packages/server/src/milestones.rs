@@ -551,9 +551,13 @@ mod tests {
         Admission, ServerState, ServiceCancellation, SessionEventKind, SessionId, generate,
         latest_attempt_timestamp,
     };
-    use bcode_model::{ModelTurnRequest, ProviderTurnEvent};
+    use crate::test_model_provider::{TurnEvents, TurnFixture, bundled};
+    use bcode_fake_provider_plugin::FakeProviderPlugin;
+    use bcode_model::contract::v1::ModelProvider as _;
+    use bcode_model::{ModelTurnRequest, ProviderTurnEvent, RunTurnResponse};
     use bcode_session::SessionManager;
     use bcode_session_models::ClientId;
+    use bmux_plugin_sdk::author::{self, Call};
     use std::collections::BTreeMap;
     use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -568,30 +572,25 @@ mod tests {
     static PROVIDER_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     const PROVIDER_MANIFEST: &str = "id='bcode.fake-provider'\nname='Milestone fixture'\nversion='0.0.1'\n[[services]]\ninterface_id='model-provider/v1'\nname='Fixture streaming'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
-    impl bcode_plugin_sdk::RustPlugin for FixtureProvider {
-        fn invoke_service(
-            &mut self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            if context.request.operation != bcode_model::contract::OP_RUN_TURN.as_str() {
-                return bcode_plugin_sdk::RustPlugin::invoke_service(
-                    &mut bcode_fake_provider_plugin::FakeProviderPlugin::default(),
-                    context,
-                );
-            }
-            let request: ModelTurnRequest = bcode_plugin_sdk::decode_endpoint_request::<
-                bcode_model::contract::client::RunTurnEndpoint,
-            >(&context.request)
-            .unwrap()
-            .request;
+    impl TurnFixture for FixtureProvider {
+        const MANIFEST: &'static str = PROVIDER_MANIFEST;
+
+        async fn run_turn(
+            &self,
+            fake: &FakeProviderPlugin,
+            cx: &Call,
+            request: ModelTurnRequest,
+            events: TurnEvents,
+            cancellation: bmux_plugin_sdk::ServiceCancellation,
+        ) -> author::Result<RunTurnResponse> {
             if !request.turn_id.contains("-auxiliary-") {
-                return bcode_plugin_sdk::RustPlugin::invoke_service(
-                    &mut bcode_fake_provider_plugin::FakeProviderPlugin::default(),
-                    context,
-                );
+                return fake.run_turn(cx, request, events, cancellation).await;
             }
             assert!(
-                context.bridge.is_available(),
+                bcode_plugin_sdk::definition::product_invocation(cx)
+                    .unwrap()
+                    .bridge
+                    .is_available(),
                 "auxiliary inference requires the provider custody bridge"
             );
             assert_eq!(request.tools, [] as [bcode_model::ToolDefinition; 0]);
@@ -610,30 +609,26 @@ mod tests {
                 .cloned()
                 .unwrap();
             if text == "wait_for_cancel" {
-                context.events.emit(
-                    &bcode_model::encode_turn_event(&ProviderTurnEvent::Usage {
+                events
+                    .emit(ProviderTurnEvent::Usage {
                         usage: bcode_model::TokenUsage {
                             input_tokens: Some(12),
                             output_tokens: Some(3),
                             ..bcode_model::TokenUsage::default()
                         },
                     })
-                    .unwrap(),
-                );
+                    .await
+                    .unwrap();
                 PROVIDER_WAITING.store(true, std::sync::atomic::Ordering::SeqCst);
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while !context.cancellation.is_cancelled() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                PROVIDER_CANCELLED.store(
-                    context.cancellation.is_cancelled(),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
-                return bcode_plugin_sdk::endpoint_response::<
-                    bcode_model::contract::client::RunTurnEndpoint,
-                >(&bcode_model::RunTurnResponse::stopped(
-                    bcode_model::StopReason::EndTurn,
-                ));
+                let waiter = cancellation.waiter();
+                let cancelled = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    std::future::poll_fn(|cx| waiter.poll_cancelled(cx)),
+                )
+                .await
+                .is_ok();
+                PROVIDER_CANCELLED.store(cancelled, std::sync::atomic::Ordering::SeqCst);
+                return Ok(RunTurnResponse::stopped(bcode_model::StopReason::EndTurn));
             }
             for event in [
                 ProviderTurnEvent::Usage {
@@ -648,25 +643,15 @@ mod tests {
                     stop_reason: bcode_model::StopReason::EndTurn,
                 },
             ] {
-                context
-                    .events
-                    .emit(&bcode_model::encode_turn_event(&event).unwrap());
+                events.emit(event).await.unwrap();
             }
-            bcode_plugin_sdk::endpoint_response::<bcode_model::contract::client::RunTurnEndpoint>(
-                &bcode_model::RunTurnResponse::stopped(bcode_model::StopReason::EndTurn),
-            )
+            Ok(RunTurnResponse::stopped(bcode_model::StopReason::EndTurn))
         }
     }
 
     fn fixture_plugins() -> bcode_plugin::PluginRuntimeHost {
         let plugins = [
-            bcode_plugin::StaticBundledPlugin::from_definition(PROVIDER_MANIFEST, || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<FixtureProvider>(
- PROVIDER_MANIFEST,
- <FixtureProvider as bcode_plugin_sdk::RustPlugin>::component_registrations(),
- )
- .expect("fixture definition")
-            }),
+            bundled::<FixtureProvider>(),
             crate::tests::shared_test_plugin(
                 include_str!("../../../plugins/session-milestones-plugin/bcode-plugin.toml"),
                 bcode_session_milestones_plugin::plugin_definition,

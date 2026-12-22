@@ -2,27 +2,22 @@
 use super::*;
 use bcode_xray::{XRAY_SCHEMA_VERSION, XrayCorrelation, XrayHub, XrayObserveRequest};
 
-fn fixture_context() -> NativeServiceContext {
-    extern "C" fn discard(_: *const u8, _: usize, _: *mut std::ffi::c_void) {}
+async fn run_fixture_turn(plugin: &FakeProviderPlugin) -> RunTurnResponse {
     let request: ModelTurnRequest = serde_json::from_value(serde_json::json!({
         "session_id": "00000000-0000-0000-0000-000000000000",
         "turn_id": "xray-fixture-turn", "model_id": "fake-echo",
         "messages": [{"role":"user", "content":[{"type":"text", "text":"xray deterministic fixture"}]}],
         "provider_context": {"settings":{"api_key":"fixture-credential-never-capture"}}
     })).unwrap();
-    let mut context: NativeServiceContext = serde_json::from_value(serde_json::json!({
-        "plugin_id": "bcode.fake-provider",
-        "request": {
-            "interface_id": bcode_model::contract::INTERFACE_ID_STR,
-            "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
-            "payload": bcode_model::run_turn_payload(&request).unwrap()
-        }
-    }))
-    .unwrap();
-    // The turn streams its events; a context without a consumer ends the turn at its first event.
-    context.events =
-        bcode_plugin_sdk::ServiceEventEmitter::new(Some(discard), std::ptr::null_mut());
-    context
+    plugin
+        .run_turn(
+            &Call::detached(),
+            request,
+            TurnEvents::new(|_| Ok(())),
+            ServiceCancellation::new(),
+        )
+        .await
+        .unwrap()
 }
 
 fn observe(hub: &XrayHub, session: &str, deep: bool) -> bcode_xray::XrayObservation {
@@ -48,12 +43,9 @@ async fn real_fake_adapter_and_push_stream_are_captured_without_changing_respons
         ..Default::default()
     });
     let plugin = FakeProviderPlugin::default();
-    let baseline = plugin.invoke_provider_service(&fixture_context());
-    let response = capture
-        .scope(async { plugin.invoke_provider_service(&fixture_context()) })
-        .await;
-    assert!(response.error.is_none());
-    assert_eq!(response.payload, baseline.payload);
+    let baseline = run_fixture_turn(&plugin).await;
+    let response = capture.scope(run_fixture_turn(&plugin)).await;
+    assert_eq!(response, baseline);
     deep.finalize().unwrap();
     shallow.finalize().unwrap();
     foreign.finalize().unwrap();

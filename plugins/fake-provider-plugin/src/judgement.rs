@@ -3,7 +3,8 @@
 use bcode_model::judgement::{
     self, Answer, Model, ModelList, ProviderRequest, Question, QuestionKind, Response, Usage,
 };
-use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
+use bcode_model::judgement::{provider_contract, verification_contract};
+use bmux_plugin_sdk::author::{self, Call, Error};
 use std::collections::BTreeMap;
 
 fn yes_no_probabilities(request: &ProviderRequest) -> Result<BTreeMap<String, f64>, &'static str> {
@@ -43,66 +44,80 @@ fn yes_no_probabilities(request: &ProviderRequest) -> Result<BTreeMap<String, f6
     Ok(values)
 }
 
-pub fn invoke(request: &ServiceRequest) -> ServiceResponse {
-    use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
-    use judgement::provider_contract::client::{JudgeEndpoint, ModelsEndpoint};
-    use judgement::verification_contract::client::VerifyEndpoint;
-    let operation = request.operation.as_str();
-    if request.interface_id == judgement::verification_contract::INTERFACE_ID_STR {
-        if operation != judgement::verification_contract::OP_VERIFY.as_str() {
-            return ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported verification operation",
-            );
-        }
-        let envelope = match decode_endpoint_request::<VerifyEndpoint>(request) {
-            Ok(call) => call.request,
-            Err(response) => return response,
-        };
-        let authenticated = envelope.provider_context.auth.is_some();
-        return endpoint_response::<VerifyEndpoint>(&judgement::VerificationResult {
-            method: judgement::VerificationMethod::AuthenticatedDiscovery,
-            authentication: if authenticated {
-                judgement::AuthenticationStatus::Accepted
-            } else {
-                judgement::AuthenticationStatus::Unknown
-            },
-            model: if authenticated && envelope.model_id == "fake-judgement" {
-                judgement::ModelReadiness::Ready
-            } else {
-                judgement::ModelReadiness::Unavailable
-            },
-        });
+fn refuse_cancelled(cx: &Call) -> author::Result<()> {
+    if cx
+        .cancellation()
+        .is_some_and(bmux_plugin_sdk::ServiceCancellation::is_cancelled)
+    {
+        return Err(Error::service(
+            "cancelled",
+            "judgement invocation cancelled",
+        ));
     }
-    if request.interface_id != judgement::provider_contract::INTERFACE_ID_STR {
-        return ServiceResponse::error("unsupported_interface", "unsupported judgement interface");
+    Ok(())
+}
+
+impl verification_contract::v1::JudgementVerification for crate::FakeProviderPlugin {
+    fn verify(
+        &self,
+        cx: &Call,
+        request: judgement::VerificationRequest,
+    ) -> impl Future<Output = author::Result<judgement::VerificationResult>> + Send {
+        std::future::ready(refuse_cancelled(cx).map(|()| verify(&request)))
     }
-    if operation == judgement::provider_contract::OP_MODELS.as_str() {
-        return match decode_endpoint_request::<ModelsEndpoint>(request) {
-            Ok(_) => endpoint_response::<ModelsEndpoint>(&listing()),
-            Err(response) => response,
-        };
+}
+
+impl provider_contract::v1::JudgementModelProvider for crate::FakeProviderPlugin {
+    fn models(
+        &self,
+        cx: &Call,
+        _context: bcode_model::ProviderRequestContext,
+    ) -> impl Future<Output = author::Result<ModelList>> + Send {
+        std::future::ready(refuse_cancelled(cx).map(|()| listing()))
     }
-    if operation != judgement::provider_contract::OP_JUDGE.as_str() {
-        return ServiceResponse::error("unsupported_operation", "unsupported judgement operation");
+
+    fn judge(
+        &self,
+        cx: &Call,
+        request: ProviderRequest,
+    ) -> impl Future<Output = author::Result<Response>> + Send {
+        std::future::ready(refuse_cancelled(cx).and_then(|()| judge(&request)))
     }
-    let envelope = match decode_endpoint_request::<JudgeEndpoint>(request) {
-        Ok(call) => call.request,
-        Err(response) => return response,
-    };
+}
+
+fn verify(request: &judgement::VerificationRequest) -> judgement::VerificationResult {
+    let authenticated = request.provider_context.auth.is_some();
+    judgement::VerificationResult {
+        method: judgement::VerificationMethod::AuthenticatedDiscovery,
+        authentication: if authenticated {
+            judgement::AuthenticationStatus::Accepted
+        } else {
+            judgement::AuthenticationStatus::Unknown
+        },
+        model: if authenticated && request.model_id == "fake-judgement" {
+            judgement::ModelReadiness::Ready
+        } else {
+            judgement::ModelReadiness::Unavailable
+        },
+    }
+}
+
+fn judge(envelope: &ProviderRequest) -> author::Result<Response> {
     let model = listing();
     let Ok(selected) = judgement::select_supported_model(&envelope.judgement, &model) else {
-        return ServiceResponse::error("unsupported_question", "question not supported");
+        return Err(Error::service(
+            "unsupported_question",
+            "question not supported",
+        ));
     };
     if envelope.provider_context.auth.is_none() {
-        return ServiceResponse::error("auth_required", "provider credentials required");
+        return Err(Error::service(
+            "auth_required",
+            "provider credentials required",
+        ));
     }
-    let probabilities = match yes_no_probabilities(&envelope) {
-        Ok(values) => values,
-        Err(message) => {
-            return ServiceResponse::error("invalid_fake_probabilities", message);
-        }
-    };
+    let probabilities = yes_no_probabilities(envelope)
+        .map_err(|message| Error::service("invalid_fake_probabilities", message))?;
     let answers = envelope
         .judgement
         .questions
@@ -134,9 +149,9 @@ pub fn invoke(request: &ServiceRequest) -> ServiceResponse {
         }),
     };
     if judgement::validate_response(&envelope.judgement, selected, &result).is_err() {
-        return ServiceResponse::error("invalid_answer", "invalid judgement answer");
+        return Err(Error::service("invalid_answer", "invalid judgement answer"));
     }
-    endpoint_response::<JudgeEndpoint>(&result)
+    Ok(result)
 }
 
 fn listing() -> ModelList {
@@ -161,21 +176,6 @@ fn listing() -> ModelList {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_plugin_sdk::{decode_endpoint_response, endpoint_request};
-    use judgement::provider_contract::client::{
-        JudgeEndpoint, JudgeRequest, ModelsEndpoint, ModelsRequest,
-    };
-    use judgement::verification_contract::client::{VerifyEndpoint, VerifyRequest};
-
-    fn judge(request: ProviderRequest) -> Response {
-        let request = endpoint_request::<JudgeEndpoint>(&JudgeRequest { request }).unwrap();
-        decode_endpoint_response::<JudgeEndpoint>(&invoke(&request)).unwrap()
-    }
-
-    fn models(context: bcode_model::ProviderRequestContext) -> ModelList {
-        let request = endpoint_request::<ModelsEndpoint>(&ModelsRequest { context }).unwrap();
-        decode_endpoint_response::<ModelsEndpoint>(&invoke(&request)).unwrap()
-    }
 
     fn probability_request() -> ProviderRequest {
         ProviderRequest {
@@ -206,7 +206,7 @@ mod tests {
                     serde_json::json!({"yes":value}).to_string(),
                 );
             }
-            let response = judge(request.clone());
+            let response = judge(&request).unwrap();
             let Answer::YesNo { probability } = response.answers["yes"] else {
                 panic!("expected YesNo")
             };
@@ -257,35 +257,32 @@ mod tests {
     }
 
     #[test]
-    fn fake_provider_rejects_unrelated_and_future_interfaces() {
-        for interface_id in [
-            bcode_model::contract::INTERFACE_ID_STR,
-            "judgement-model-provider/v2",
-        ] {
-            let mut request = endpoint_request::<ModelsEndpoint>(&ModelsRequest {
-                context: bcode_model::ProviderRequestContext::default(),
-            })
-            .unwrap();
-            request.interface_id = interface_id.into();
-            let response = invoke(&request);
-            assert!(response.error.is_some());
-        }
+    fn a_cancelled_judgement_call_is_refused() {
+        use provider_contract::v1::JudgementModelProvider as _;
+        let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
+        cancellation.cancel();
+        let provider = crate::FakeProviderPlugin::default();
+        let cx = Call::from_invocation(bmux_plugin_sdk::definition::PluginCallContext {
+            callback_execution: None,
+            invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
+            cancellation,
+            host_services: None,
+        });
+        let refused = futures::executor::block_on(provider.judge(&cx, probability_request()))
+            .expect_err("cancelled before it started");
+        assert_eq!(refused.message, "judgement invocation cancelled");
     }
 
     #[test]
     fn verification_is_typed_and_missing_auth_is_not_ready() {
         for authenticated in [false, true] {
-            let request = endpoint_request::<VerifyEndpoint>(&VerifyRequest {
-                request: judgement::VerificationRequest {
-                    model_id: "fake-judgement".into(),
-                    provider_context: bcode_model::ProviderRequestContext {
-                        auth: authenticated.then(bcode_model::ProviderAuthContext::default),
-                        ..Default::default()
-                    },
+            let result = verify(&judgement::VerificationRequest {
+                model_id: "fake-judgement".into(),
+                provider_context: bcode_model::ProviderRequestContext {
+                    auth: authenticated.then(bcode_model::ProviderAuthContext::default),
+                    ..Default::default()
                 },
-            })
-            .unwrap();
-            let result = decode_endpoint_response::<VerifyEndpoint>(&invoke(&request)).unwrap();
+            });
             assert_eq!(result.is_ready(), authenticated);
             assert_eq!(
                 result.method,
@@ -300,7 +297,7 @@ mod tests {
             auth: Some(bcode_model::ProviderAuthContext::default()),
             ..Default::default()
         };
-        let listing = models(context.clone());
+        let listing = listing();
         let request = judgement::Request {
             model_id: "fake-judgement".into(),
             state: judgement::State::Text("sample".into()),
@@ -330,10 +327,11 @@ mod tests {
                 ),
             ]),
         };
-        let response = judge(ProviderRequest {
+        let response = judge(&ProviderRequest {
             judgement: request.clone(),
             provider_context: context,
-        });
+        })
+        .unwrap();
         judgement::validate_response(
             &request,
             judgement::select_supported_model(&request, &listing).unwrap(),

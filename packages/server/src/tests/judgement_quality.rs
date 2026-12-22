@@ -1,6 +1,12 @@
 //! Offline comparative captures from real consumer services and central optional access.
 mod history_context;
 
+use bcode_model::contract::v1::ModelProvider;
+use bcode_model::judgement::provider_contract::v1::JudgementModelProvider;
+use bcode_model::judgement::verification_contract::v1::JudgementVerification;
+use bcode_plugin_sdk::activation;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+
 async fn run_capture_turn(
     state: &Arc<ServerState>,
     session: SessionId,
@@ -402,14 +408,12 @@ static INFERENCE_GATE: std::sync::Mutex<Option<Arc<InferenceGate>>> = std::sync:
 #[derive(Default)]
 struct InferenceGate {
     entered: std::sync::atomic::AtomicBool,
-    released: std::sync::Mutex<bool>,
-    wake: std::sync::Condvar,
+    released: tokio::sync::watch::Sender<bool>,
     returned: std::sync::atomic::AtomicBool,
 }
 impl InferenceGate {
     fn release(&self) {
-        *self.released.lock().unwrap() = true;
-        self.wake.notify_all();
+        self.released.send_replace(true);
     }
     async fn wait_for(&self, flag: &std::sync::atomic::AtomicBool) {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -429,81 +433,96 @@ impl Drop for ReleaseInference {
     }
 }
 
-impl bcode_plugin_sdk::RustPlugin for CountedProvider {
-    fn register_auth_providers(
-        &mut self,
-        registrar: bcode_plugin_sdk::AuthRegistrar,
-    ) -> Result<(), bcode_plugin_sdk::PluginError> {
-        self.provider.register_auth_providers(registrar)
+impl Plugin for CountedProvider {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn ModelProvider>()
+            .provide::<dyn JudgementModelProvider>()
+            .provide::<dyn JudgementVerification>()
+            .extend::<activation::point::Point>();
     }
 
-    fn invoke_service(
-        &mut self,
-        context: bcode_plugin_sdk::NativeServiceContext,
-    ) -> bcode_plugin_sdk::ServiceResponse {
-        if context.request.operation == bcode_model::contract::OP_RUN_TURN.as_str()
-            && let Ok(request) = bcode_plugin_sdk::decode_endpoint_request::<
-                bcode_model::contract::client::RunTurnEndpoint,
-            >(&context.request)
-        {
-            REQUESTS.lock().unwrap().push(request.request);
-        }
-        let judge = context.request.interface_id == judgement::provider_contract::INTERFACE_ID_STR
-            && context.request.operation == judgement::provider_contract::OP_JUDGE.as_str();
-        if context.request.interface_id == judgement::provider_contract::INTERFACE_ID_STR
-            || context.request.interface_id == judgement::verification_contract::INTERFACE_ID_STR
-        {
-            let mut calls = CALLS.lock().unwrap();
-            let operation = context.request.operation.as_str();
-            if operation == judgement::provider_contract::OP_MODELS.as_str() {
-                calls.discovery += 1;
-            } else if operation == judgement::verification_contract::OP_VERIFY.as_str() {
-                calls.verification += 1;
-            } else if judge {
-                calls.inference += 1;
-            }
-        }
-        if judge && FAIL.load(Ordering::SeqCst) {
-            return bcode_plugin_sdk::ServiceResponse::error(
+    async fn deactivate(&self, cx: &mut author::Deactivation) -> author::Result<()> {
+        self.provider.deactivate(cx).await
+    }
+}
+
+impl activation::point::Behavior for CountedProvider {
+    async fn contributions(
+        &self,
+        cx: &Call,
+    ) -> author::Result<activation::ActivationContributions> {
+        self.provider.contributions(cx).await
+    }
+}
+
+impl ModelProvider for CountedProvider {
+    async fn run_turn(
+        &self,
+        cx: &Call,
+        request: bcode_model::ModelTurnRequest,
+        events: crate::test_model_provider::TurnEvents,
+        cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<bcode_model::RunTurnResponse> {
+        REQUESTS.lock().unwrap().push(request.clone());
+        self.provider
+            .run_turn(cx, request, events, cancellation)
+            .await
+    }
+
+    crate::test_model_provider::delegate_to_fake_provider!(provider);
+}
+
+impl JudgementVerification for CountedProvider {
+    async fn verify(
+        &self,
+        cx: &Call,
+        request: judgement::VerificationRequest,
+    ) -> author::Result<judgement::VerificationResult> {
+        CALLS.lock().unwrap().verification += 1;
+        self.provider.verify(cx, request).await
+    }
+}
+
+impl JudgementModelProvider for CountedProvider {
+    async fn models(
+        &self,
+        cx: &Call,
+        context: bcode_model::ProviderRequestContext,
+    ) -> author::Result<judgement::ModelList> {
+        CALLS.lock().unwrap().discovery += 1;
+        JudgementModelProvider::models(&self.provider, cx, context).await
+    }
+
+    async fn judge(
+        &self,
+        cx: &Call,
+        request: judgement::ProviderRequest,
+    ) -> author::Result<judgement::Response> {
+        CALLS.lock().unwrap().inference += 1;
+        if FAIL.load(Ordering::SeqCst) {
+            return Err(author::Error::service(
                 "offline_failure",
                 "offline fixture failure",
-            );
+            ));
         }
-        let judged = if judge {
-            bcode_plugin_sdk::decode_endpoint_request::<
-                judgement::provider_contract::client::JudgeEndpoint,
-            >(&context.request)
-            .ok()
-            .map(|call| call.request.judgement)
-        } else {
-            None
-        };
-        let gate = judged
-            .as_ref()
-            .and_then(|_| INFERENCE_GATE.lock().unwrap().clone());
+        let gate = INFERENCE_GATE.lock().unwrap().clone();
         if let Some(gate) = &gate {
             gate.entered.store(true, Ordering::SeqCst);
-            let (released, timeout) = gate
-                .wake
-                .wait_timeout_while(
-                    gate.released.lock().unwrap(),
-                    Duration::from_secs(10),
-                    |released| !*released,
-                )
-                .unwrap();
-            assert!(
-                *released && !timeout.timed_out(),
-                "offline inference gate must be released"
-            );
-            drop(released);
+            let mut released = gate.released.subscribe();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                released.wait_for(|released| *released),
+            )
+            .await
+            .expect("offline inference gate must be released")
+            .expect("offline inference gate");
         }
-        let response = self.provider.invoke_service(context);
-        if let Some(request) = judged {
-            JUDGEMENT_CAPTURES
-                .lock()
-                .unwrap()
-                .push((request, response.payload_json::<judgement::Response>().ok()));
-        }
+        let judged = request.judgement.clone();
+        let response = self.provider.judge(cx, request).await;
+        JUDGEMENT_CAPTURES
+            .lock()
+            .unwrap()
+            .push((judged, response.as_ref().ok().cloned()));
         if let Some(gate) = gate {
             gate.returned.store(true, Ordering::SeqCst);
         }
@@ -511,18 +530,33 @@ impl bcode_plugin_sdk::RustPlugin for CountedProvider {
     }
 }
 
+fn counted_provider_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
+    const SERVICES: &[bmux_plugin_sdk::ServiceInterfaceDescriptor] = &[
+        bcode_model::contract::SERVICE_DESCRIPTOR,
+        judgement::provider_contract::SERVICE_DESCRIPTOR,
+        judgement::verification_contract::SERVICE_DESCRIPTOR,
+    ];
+    bcode_plugin_sdk::definition::declared_plugin_definition::<CountedProvider>(
+        PROVIDER_MANIFEST,
+        SERVICES,
+        &[
+            bcode_model::bpdl::SERVICE_PACKAGES,
+            bcode_model::judgement_bpdl::SERVICE_PACKAGES,
+            bcode_model::judgement_bpdl::SERVICE_PACKAGES,
+        ],
+    )
+    .expect("fixture definition")
+}
+
 fn state(arm: QualityArm, feature: Feature) -> ServerState {
     JUDGEMENT_CAPTURES.lock().unwrap().clear();
     *CALLS.lock().unwrap() = QualityCalls::default();
     FAIL.store(arm == QualityArm::AutoError, Ordering::SeqCst);
     let bundled = [
-        bcode_plugin::StaticBundledPlugin::from_definition(PROVIDER_MANIFEST, || {
-            bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<CountedProvider>(
-                PROVIDER_MANIFEST,
-                <CountedProvider as bcode_plugin_sdk::RustPlugin>::component_registrations(),
-            )
-            .expect("fixture definition")
-        }),
+        bcode_plugin::StaticBundledPlugin::from_definition(
+            PROVIDER_MANIFEST,
+            counted_provider_definition,
+        ),
         bcode_plugin::StaticBundledPlugin::from_definition(
             include_str!("../../../../plugins/filesystem-plugin/bcode-plugin.toml"),
             bcode_filesystem_plugin::plugin_definition,
