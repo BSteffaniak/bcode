@@ -11,11 +11,15 @@ mod triggers;
 
 use bcode_forge_models::RepositoryRef;
 use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::prompt_contribution;
 use bcode_tool::{
     ToolArtifact, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse,
     ToolInvocationResult, ToolList,
 };
-use bcode_workflow_models::contract::trigger;
+use bcode_workflow_models::contract::{
+    TriggerKindsDescription, TriggerPollRequest, TriggerPollResponse, trigger,
+};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -33,35 +37,82 @@ pub struct GitPlugin {
     watchers: triggers::Watchers,
 }
 
-impl GitPlugin {
-    fn respond(&self, context: &NativeServiceContext) -> ServiceResponse {
-        match context.request.interface_id.as_str() {
-            _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(context),
-            trigger::INTERFACE_ID_STR => triggers::invoke(&self.watchers, context),
-            bcode_plugin_sdk::prompt_contribution::contract::INTERFACE_ID_STR => {
-                hook_disclosure::invoke(context)
-            }
-            _ => ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported Git plugin service interface",
-            ),
-        }
+impl Plugin for GitPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_tool::contract::v2::Tool>()
+            .provide::<dyn trigger::v1::WorkflowTrigger>()
+            .provide::<dyn prompt_contribution::contract::v1::PromptContribution>();
     }
 }
 
-impl RustPlugin for GitPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        crate::product_registrations()
+/// The repository tools.
+impl bcode_tool::contract::v2::Tool for GitPlugin {
+    fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
+        std::future::ready(Ok(list_tools()))
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        self.respond(&context)
+    fn prepare_tool(
+        &self,
+        _cx: &Call,
+        request: bcode_tool::ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
+        std::future::ready(
+            prepare_tool(
+                &request,
+                [clone_tool_definition(), github_clone_alias_definition()],
+                git_policy_preparation,
+            )
+            .map_err(author::Error::from),
+        )
+    }
+
+    fn invoke_tool(
+        &self,
+        cx: &Call,
+        request: ToolInvocationRequest,
+        events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
+        std::future::ready(
+            tool_service::invocation_context(
+                cx,
+                GIT_PLUGIN_ID,
+                ServiceEventEmitter::from_tool_events(events),
+            )
+            .map(|context| invoke_tool(&context, &request)),
+        )
     }
 }
 
-impl ConcurrentRustPlugin for GitPlugin {
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        self.respond(&context)
+/// The `git.ref`, `git.commit` and `fs.change` workflow triggers.
+impl trigger::v1::WorkflowTrigger for GitPlugin {
+    fn describe(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<TriggerKindsDescription>> + Send {
+        std::future::ready(Ok(triggers::describe()))
+    }
+
+    fn poll(
+        &self,
+        _cx: &Call,
+        request: TriggerPollRequest,
+    ) -> impl Future<Output = author::Result<TriggerPollResponse>> + Send {
+        std::future::ready(triggers::poll(&self.watchers, &request).map_err(author::Error::from))
+    }
+}
+
+/// The disclosure of the user's configured Git hooks.
+impl prompt_contribution::contract::v1::PromptContribution for GitPlugin {
+    fn contribute(
+        &self,
+        _cx: &Call,
+        request: prompt_contribution::PromptContributionRequest,
+    ) -> impl Future<Output = author::Result<prompt_contribution::PromptContributionResponse>> + Send
+    {
+        std::future::ready(Ok(prompt_contribution::PromptContributionResponse {
+            sections: hook_disclosure::sections(&request),
+        }))
     }
 }
 
@@ -83,21 +134,6 @@ fn git_policy_preparation(
                 permission_category: Some("write".to_string()),
             })
             .with_descriptor(serde_json::to_value(descriptor).map_err(|error| error.to_string())?),
-    )
-}
-
-fn invoke_tool_service(context: &NativeServiceContext) -> ServiceResponse {
-    tool_service::serve(
-        &context.request,
-        || Ok(list_tools()),
-        |preparation| {
-            prepare_tool(
-                &preparation,
-                [clone_tool_definition(), github_clone_alias_definition()],
-                git_policy_preparation,
-            )
-        },
-        |invocation| Ok(invoke_tool(context, &invocation)),
     )
 }
 
@@ -616,16 +652,8 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
-// Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(concurrent GitPlugin, include_str!("../bcode-plugin.toml"));
-
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            trigger::INTERFACE_ID,
-            trigger::SERVICE_CONTRACT,
-            bcode_workflow_models::bpdl::SERVICE_PACKAGES,
-        ));
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(git_tui_registry),
@@ -640,22 +668,25 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
     registrations
 }
 
-/// Bind this implementation to the host's invocation-scoped capability resolver.
-/// The resolver must retain live cancellation, caller provenance and authorized bridges.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_host::<GitPlugin>(
-        plugin_definition().metadata,
-        host,
-    )
-}
+bcode_plugin_sdk::declared_plugin!(
+    GitPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            bcode_tool::contract::SERVICE_DESCRIPTOR,
+            bcode_tool::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            trigger::SERVICE_DESCRIPTOR,
+            bcode_workflow_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            prompt_contribution::contract::SERVICE_DESCRIPTOR,
+            prompt_contribution::bpdl::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
+);
 
 #[cfg(feature = "tui")]
 #[must_use]

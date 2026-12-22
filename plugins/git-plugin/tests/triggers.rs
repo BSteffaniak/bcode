@@ -7,10 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bcode_git_plugin::GitPlugin;
-use bcode_plugin_sdk::{
-    ConcurrentRustPlugin, NativeServiceContext, PluginConfigContext, ServiceBridge,
-    ServiceCancellation, ServiceEventEmitter, ServiceRequest, TransientProgressLimits,
-};
+use bcode_workflow::models::contract::trigger::client::PollRequest;
+use bcode_workflow::models::contract::trigger::v1::WorkflowTrigger as _;
 use bcode_workflow::models::contract::{
     TriggerKindsDescription, TriggerPollRequest, TriggerPollResponse, trigger,
 };
@@ -21,6 +19,8 @@ use bcode_workflow::testing::{Backend, Store};
 use bcode_workflow::{
     Engine, EngineConfig, TaskRegistry, TriggerKinds, TriggerSource, collect_contributions,
 };
+use bmux_plugin_sdk::author::Call;
+use futures::executor::block_on;
 use serde_json::{Value, json};
 
 const PLUGIN_ID: &str = "bcode.git";
@@ -60,45 +60,23 @@ fn commit(dir: &Path, message: &str) -> String {
 
 const TRIGGER_INTERFACE_ID: &str = trigger::INTERFACE_ID_STR;
 
-/// Call `operation` with its JSON parameters, bridged to the contract's checked frames as the
-/// daemon does.
-fn call(plugin: &GitPlugin, operation: &str, params: Value) -> Value {
-    let call = PluginCall {
-        plugin_id: PLUGIN_ID.into(),
-        interface_id: TRIGGER_INTERFACE_ID.into(),
-        operation: operation.into(),
-        payload: params,
-        timeout: std::time::Duration::from_secs(60),
+/// Call `operation` of the plugin's generated provider with its JSON parameters.
+fn call(plugin: &GitPlugin, operation: &str, params: Value) -> Result<Value, PluginCallError> {
+    let cx = Call::detached();
+    let answer = if operation == trigger::OP_DESCRIBE.as_str() {
+        block_on(plugin.describe(&cx)).map(serde_json::to_value)
+    } else {
+        assert_eq!(operation, trigger::OP_POLL.as_str());
+        let PollRequest { request } = serde_json::from_value(params)
+            .map_err(|error| PluginCallError::Transport(error.to_string()))?;
+        block_on(plugin.poll(&cx, request)).map(serde_json::to_value)
     };
-    let answer = bcode_workflow::testing::bridge_contract_call(&call, |payload| {
-        let response = plugin.invoke_service_concurrent(NativeServiceContext {
-            plugin_id: PLUGIN_ID.into(),
-            request: ServiceRequest {
-                interface_id: TRIGGER_INTERFACE_ID.into(),
-                operation: operation.into(),
-                payload,
-            },
-            config: PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
-            transient_progress_limits: TransientProgressLimits::default(),
-        });
-        match response.error {
-            None => Ok(response.payload),
-            Some(error) => Err(PluginCallError::Service {
-                code: error.code,
-                message: error.message,
-            }),
-        }
-    });
-    match answer {
-        Ok(value) => value,
-        Err(PluginCallError::Service { code, message }) => {
-            json!({ "error": code, "message": message })
-        }
-        Err(error) => panic!("{error}"),
-    }
+    answer
+        .map_err(|error| PluginCallError::Service {
+            code: error.service_code().unwrap_or_default().to_owned(),
+            message: error.message,
+        })?
+        .map_err(|error| PluginCallError::Transport(error.to_string()))
 }
 
 fn poll(
@@ -115,7 +93,7 @@ fn poll(
         wait_ms: 0,
         max_events: 64,
     };
-    serde_json::from_value(call(plugin, "poll", json!({ "request": request })))
+    serde_json::from_value(call(plugin, "poll", json!({ "request": request })).expect("poll"))
         .expect("poll response")
 }
 
@@ -128,7 +106,8 @@ fn the_plugin_describes_its_kinds_and_reports_commits_from_a_cursor() {
     assert!(manifest_provides_triggers());
     let plugin = GitPlugin::default();
     let described: TriggerKindsDescription =
-        serde_json::from_value(call(&plugin, "describe", Value::Null)).expect("describe");
+        serde_json::from_value(call(&plugin, "describe", Value::Null).expect("describe"))
+            .expect("description");
     let kinds: Vec<&str> = described
         .kinds
         .iter()
@@ -166,7 +145,9 @@ fn the_plugin_describes_its_kinds_and_reports_commits_from_a_cursor() {
         "poll",
         json!({"request": {"kind": "git.commit", "binding": "w#b", "config": {"repo": "x", "branch": "main"}}}),
     );
-    assert_eq!(relative["error"], "invalid_config");
+    assert!(
+        matches!(relative, Err(PluginCallError::Service { code, .. }) if code == "invalid_config")
+    );
 }
 
 #[test]
@@ -243,19 +224,9 @@ impl PluginServices for Host {
 
     async fn call(&self, call: PluginCall) -> Result<Value, PluginCallError> {
         let plugin = Arc::clone(&self.0);
-        let response = tokio::task::spawn_blocking(move || {
-            let operation = call.operation.clone();
-            self::call(&plugin, &operation, call.payload)
-        })
-        .await
-        .map_err(|error| PluginCallError::Transport(error.to_string()))?;
-        match response.get("error").and_then(Value::as_str) {
-            Some(code) => Err(PluginCallError::Service {
-                code: code.to_owned(),
-                message: response["message"].as_str().unwrap_or_default().to_owned(),
-            }),
-            None => Ok(response),
-        }
+        tokio::task::spawn_blocking(move || self::call(&plugin, &call.operation, call.payload))
+            .await
+            .map_err(|error| PluginCallError::Transport(error.to_string()))?
     }
 }
 

@@ -19,12 +19,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bcode_git::{CommandLog, Repository};
-use bcode_plugin_sdk::prelude::*;
-use bcode_workflow_models::contract::trigger::client::{DescribeEndpoint, PollEndpoint};
 use bcode_workflow_models::contract::{
     CONTRACT_VERSION, INVALID_CONFIG_CODE, TriggerKindDescriptor, TriggerKindsDescription,
-    TriggerPollRequest, TriggerPollResponse, TypedServiceEndpoint as _,
+    TriggerPollRequest, TriggerPollResponse,
 };
+use bmux_plugin_sdk::author;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -42,11 +41,11 @@ pub enum PollError {
     Failed(String),
 }
 
-impl PollError {
-    fn into_response(self) -> ServiceResponse {
-        match self {
-            Self::Config(message) => ServiceResponse::error(INVALID_CONFIG_CODE, message),
-            Self::Failed(message) => ServiceResponse::error("trigger_failed", message),
+impl From<PollError> for author::Error {
+    fn from(error: PollError) -> Self {
+        match error {
+            PollError::Config(message) => Self::service(INVALID_CONFIG_CODE, message),
+            PollError::Failed(message) => Self::service("trigger_failed", message),
         }
     }
 }
@@ -57,7 +56,8 @@ impl From<bcode_git::GitError> for PollError {
     }
 }
 
-fn describe() -> TriggerKindsDescription {
+/// The trigger kinds this plugin contributes.
+pub fn describe() -> TriggerKindsDescription {
     let repo = json!({
         "type": "string",
         "minLength": 1,
@@ -182,7 +182,11 @@ fn repo_of(request: &TriggerPollRequest) -> Result<String, PollError> {
         .ok_or_else(|| PollError::Config(format!("{} needs a repo", request.kind)))
 }
 
-fn poll(
+/// The events of `request`'s trigger since its cursor, waiting for a change as long as it allows.
+///
+/// # Errors
+/// Returns the binding's configuration error or the failure to read the repository.
+pub fn poll(
     watchers: &Watchers,
     request: &TriggerPollRequest,
 ) -> Result<TriggerPollResponse, PollError> {
@@ -203,34 +207,6 @@ fn poll(
 
 const fn is_quiet(response: &TriggerPollResponse) -> bool {
     response.events.is_empty() && response.cursor.is_none()
-}
-
-/// Answer a `workflow-trigger/v1` call: its checked request frame in, its checked response
-/// frame (or a service error) out.
-pub fn invoke(watchers: &Watchers, context: &NativeServiceContext) -> ServiceResponse {
-    let request = &context.request;
-    if request.operation == DescribeEndpoint::OPERATION.as_str() {
-        bcode_plugin_sdk::decode_endpoint_request::<DescribeEndpoint>(request)
-            .map_or_else(std::convert::identity, |()| {
-                bcode_plugin_sdk::endpoint_response::<DescribeEndpoint>(&describe())
-            })
-    } else if request.operation == PollEndpoint::OPERATION.as_str() {
-        match bcode_plugin_sdk::decode_endpoint_request::<PollEndpoint>(request) {
-            Ok(call) => match poll(watchers, &call.request) {
-                Ok(response) => bcode_plugin_sdk::endpoint_response::<PollEndpoint>(&response),
-                Err(error) => error.into_response(),
-            },
-            Err(refused) => refused,
-        }
-    } else {
-        ServiceResponse::error(
-            "unsupported_operation",
-            format!(
-                "the git workflow triggers do not support {}",
-                request.operation
-            ),
-        )
-    }
 }
 
 /// Globs matching whole paths, where `*` stops at `/` and `**` crosses it.

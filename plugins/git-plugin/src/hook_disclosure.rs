@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use bcode_plugin_sdk::prelude::{NativeServiceContext, ServiceResponse};
-use bcode_plugin_sdk::prompt_contribution::{MAX_SECTION_BYTES, PromptSection};
+use bcode_plugin_sdk::prompt_contribution::{
+    MAX_SECTION_BYTES, PromptContributionRequest, PromptSection,
+};
 
 /// Section heading.
 pub const HEADING: &str = "Configured Git hooks";
@@ -32,25 +33,23 @@ const MAX_DISPLAY_BYTES: usize = 400;
 /// Most directory entries examined for hooks.
 const MAX_SCANNED_ENTRIES: usize = 512;
 
-/// Answer a `prompt-contribution/v1` request with the hook disclosure, if any.
-pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    bcode_plugin_sdk::prompt_contribution::respond(&context.request, |request| {
-        request
-            .working_directory
-            .as_deref()
-            .map(Path::new)
-            .filter(|directory| directory.is_absolute())
-            .and_then(|directory| {
-                hook_section(
-                    directory,
-                    &BTreeMap::new(),
-                    std::env::var_os("HOME").map(PathBuf::from).as_deref(),
-                    Some(PROBE_BUDGET),
-                )
-            })
-            .into_iter()
-            .collect()
-    })
+/// The hook disclosure for one turn's prompt, if any.
+pub fn sections(request: &PromptContributionRequest) -> Vec<PromptSection> {
+    request
+        .working_directory
+        .as_deref()
+        .map(Path::new)
+        .filter(|directory| directory.is_absolute())
+        .and_then(|directory| {
+            hook_section(
+                directory,
+                &BTreeMap::new(),
+                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                Some(PROBE_BUDGET),
+            )
+        })
+        .into_iter()
+        .collect()
 }
 
 /// The hook disclosure for the repository containing `working_directory`, or `None` when it is

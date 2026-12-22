@@ -25,8 +25,9 @@ bcode_tool = { workspace = true }
 bcode_tui_components = { workspace = true, features = [
     "tool-card",
 ], optional = true }
-bmux_tui = { workspace = true, optional = true }
 bcode_workflow_models = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
+bmux_tui = { workspace = true, optional = true }
 clap = { workspace = true, optional = true, features = ["derive", "std"] }
 globset = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
@@ -36,6 +37,7 @@ thiserror = { workspace = true }
 [dev-dependencies]
 async-trait    = { workspace = true }
 bcode_workflow = { workspace = true, features = ["testing"] }
+futures        = { workspace = true, features = ["executor"] }
 tempfile       = { workspace = true }
 tokio          = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
