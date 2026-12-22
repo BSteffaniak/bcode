@@ -5633,8 +5633,9 @@ async fn finish_after_disconnect<T>(
             }
         } => {}
     }
-    state.unregister_client(client_id).await;
-    operation.await
+    // Unregistering may wait for a lock the operation holds, so keep the operation running.
+    let (result, ()) = tokio::join!(operation, state.unregister_client(client_id));
+    result
 }
 
 async fn cancel_judgement_on_disconnect<T>(
@@ -65403,6 +65404,39 @@ library = "libbcode_shell_plugin.dylib"
                 .is_none()
         );
         dropped_rx.await.expect("in-flight provider future dropped");
+    }
+
+    /// A client may leave while its request still holds a lock that unregistering needs, as a
+    /// terminal does once it sees its question answered. Both must finish.
+    #[tokio::test]
+    async fn a_request_finishes_while_its_departed_client_is_unregistered() {
+        let state = Arc::new(test_server_state(SessionManager::default()));
+        let (request_end, receiver) = tokio::sync::watch::channel(false);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
+        let request_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            let operation = async {
+                let controllers = request_state.interaction_controllers.lock().await;
+                started_tx.send(()).expect("request observed");
+                committed_rx.await.expect("storage replies");
+                drop(controllers);
+                "committed"
+            };
+            finish_after_disconnect(operation, receiver, &request_state, ClientId::new()).await
+        });
+        started_rx.await.expect("request holds the lock");
+        request_end.send_replace(true);
+        // Let unregistering reach the held lock before storage replies.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        committed_tx.send(()).expect("request still runs");
+        let result = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the request and the unregistering finish")
+            .expect("request task");
+        assert_eq!(result, "committed");
+        assert!(state.interaction_controllers.try_lock().is_ok());
+        drop(state);
     }
 
     #[tokio::test]
