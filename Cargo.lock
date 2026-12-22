@@ -1745,10 +1745,12 @@ dependencies = [
  "bmux_ipc",
  "bmux_plugin_sdk",
  "clap",
+ "futures 0.3.34",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "toml 1.2.2+spec-1.1.0",
 ]
 

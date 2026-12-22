@@ -10,10 +10,13 @@ pub mod setup;
 
 use bcode_model::{self as model, host_operation as wire};
 use bcode_model_provider_runtime::ProviderRuntime;
-use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
-use bcode_plugin_sdk::{ServiceCancellation, prelude::*};
+use bcode_plugin_sdk::{ServiceCancellation, ServiceResponse};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
+use model::contract::v1::ModelProvider;
 use reqwest::{Client, Url};
 use serde::{Serialize, de::DeserializeOwned};
+use setup::contract::auth_broker_setup;
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -29,6 +32,8 @@ const MAX_TURNS: usize = 64;
 /// Pause before re-polling a broker turn whose last page carried no events.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 type Failure = &'static str;
+/// The turn's typed event stream to the host.
+type TurnEvents = TypedServiceEventSink<model::ProviderTurnEvent>;
 
 #[derive(Clone)]
 struct Broker {
@@ -392,15 +397,15 @@ fn failed(code: Failure) -> ServiceResponse {
     )
 }
 impl AuthBrokerProviderPlugin {
-    fn shutdown(&self) -> Result<(), PluginError> {
+    async fn shutdown(&self) -> author::Result<()> {
         let unverified = || {
-            PluginError::failed(
+            author::Error::failed(
                 "broker outcomes remain unverified; retain instance and resolve remote turns before cleanup",
             )
         };
         let retained = {
             let state = self.state.lock().map_err(|_| {
-                PluginError::failed("broker state unavailable; retain instance for cleanup")
+                author::Error::failed("broker state unavailable; retain instance for cleanup")
             })?;
             // Lease expiry is not evidence that an uncertain remote start had no effects.
             if !state.starts.is_empty() {
@@ -410,111 +415,100 @@ impl AuthBrokerProviderPlugin {
         };
         // Retry releasing turns whose in-call finish was not acknowledged.
         for (turn_id, broker) in retained {
-            self.release(&turn_id, broker).map_err(|_| unverified())?;
+            self.release(&turn_id, broker)
+                .await
+                .map_err(|_| unverified())?;
         }
         if let Ok(runtime) = &self.runtime {
-            runtime.shutdown(Duration::from_secs(5)).map_err(|_| {
-                PluginError::failed(
-                    "broker runtime is still draining; retain instance and retry cleanup",
-                )
-            })?;
+            runtime
+                .shutdown_async(Duration::from_secs(5))
+                .await
+                .map_err(|_| {
+                    author::Error::failed(
+                        "broker runtime is still draining; retain instance and retry cleanup",
+                    )
+                })?;
         }
         Ok(())
     }
-    fn invoke(&self, context: &NativeServiceContext) -> ServiceResponse {
-        match self.handle(context) {
-            Ok(response) => response,
-            Err(code) => failed(code),
-        }
-    }
-    fn handle(&self, context: &NativeServiceContext) -> Result<ServiceResponse, Failure> {
-        let request = &context.request;
-        if request.interface_id == setup::contract::auth_broker_setup::INTERFACE_ID_STR {
-            type Endpoint = setup::contract::auth_broker_setup::client::PrepareEndpoint;
-            let input = match bcode_plugin_sdk::decode_endpoint_request::<Endpoint>(request) {
-                Ok(call) => call.request,
-                Err(response) => return Ok(response),
-            };
-            let runtime = self
-                .runtime
-                .as_ref()
-                .map_err(|_| "broker_runtime_unavailable")?;
-            return runtime
-                .block_on(async move {
-                    setup::prepare(&input)
-                        .await
-                        .map(|response| bcode_plugin_sdk::endpoint_response::<Endpoint>(&response))
-                })
-                .map_err(|_| "broker_runtime_unavailable")?;
-        }
-        Ok(model_provider_service::serve(self, context))
+
+    /// Run `work` on the plugin's own runtime, awaited from the host's executor, under the
+    /// caller's diagnostic capture.
+    async fn on_runtime<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T, Failure>> + Send + 'static,
+    ) -> Result<T, Failure> {
+        self.runtime
+            .as_ref()
+            .map_err(|_| "broker_runtime_unavailable")?
+            .execute(diagnostics::scope(work))
+            .await
+            .map_err(|_| "broker_runtime_unavailable")?
     }
 
-    fn remote<T: DeserializeOwned + Send + 'static>(
+    async fn remote<T: DeserializeOwned + Send + 'static>(
         &self,
         broker: Broker,
         path: String,
         body: Option<Vec<u8>>,
     ) -> Result<T, Failure> {
-        self.runtime
-            .as_ref()
-            .map_err(|_| "broker_runtime_unavailable")?
-            .block_on(diagnostics::scope(
-                async move { broker.post(&path, body).await },
-            ))
-            .map_err(|_| "broker_runtime_unavailable")?
+        self.on_runtime(async move { broker.post(&path, body).await })
+            .await
     }
 
-    /// Like [`Self::remote`], but abandons the request with `None` once `cancellation` fires.
-    fn remote_unless_cancelled<T: DeserializeOwned + Send + 'static>(
+    /// Like [`Self::remote`] after `delay`, but abandons the wait or the request with `None`
+    /// once `cancellation` fires.
+    async fn remote_unless_cancelled<T: DeserializeOwned + Send + 'static>(
         &self,
         broker: Broker,
         path: String,
         body: Option<Vec<u8>>,
+        delay: Duration,
         cancellation: &ServiceCancellation,
     ) -> Result<Option<T>, Failure> {
         let cancellation = cancellation.clone();
-        self.runtime
-            .as_ref()
-            .map_err(|_| "broker_runtime_unavailable")?
-            .block_on(diagnostics::scope(async move {
-                unless_cancelled(broker.post(&path, body), &cancellation).await
-            }))
-            .map_err(|_| "broker_runtime_unavailable")?
-            .transpose()
+        self.on_runtime(async move {
+            let request = async {
+                tokio::time::sleep(delay).await;
+                broker.post(&path, body).await
+            };
+            unless_cancelled(request, &cancellation).await.transpose()
+        })
+        .await
     }
 
-    /// Serve one complete turn over the invocation's push event stream.
-    fn broker_turn(
+    /// Serve one complete turn over the invocation's event stream.
+    async fn broker_turn(
         &self,
-        context: &NativeServiceContext,
         value: &model::ModelTurnRequest,
-        events: TurnEvents<'_>,
+        events: &TurnEvents,
+        cancellation: &ServiceCancellation,
     ) -> Result<model::RunTurnResponse, Failure> {
         if value.model_id != "broker-scoped" {
             return Err("broker_model_must_be_scoped");
         }
         let broker = Broker::from_context(&value.provider_context)?;
         let body = serde_json::to_vec(&start_body(value)?).map_err(|_| "invalid_request")?;
-        self.serve_turn(context, events, &value.turn_id, body, broker)
+        self.serve_turn(events, cancellation, &value.turn_id, body, broker)
+            .await
     }
 
     /// Start a validated broker turn, stream its events, and release it as the call unwinds.
-    fn serve_turn(
+    async fn serve_turn(
         &self,
-        context: &NativeServiceContext,
-        events: TurnEvents<'_>,
+        events: &TurnEvents,
+        cancellation: &ServiceCancellation,
         request_id: &str,
         body: Vec<u8>,
         broker: Broker,
     ) -> Result<model::RunTurnResponse, Failure> {
-        let started = self.start(&context.cancellation, request_id, body, &broker);
+        let started = self.start(cancellation, request_id, body, &broker).await;
         diagnostics::operation(diagnostics::Stage::Start, &started);
         let turn_id = started?;
-        let streamed = self.stream(&context.cancellation, events, &turn_id, &broker);
+        let streamed = self.stream(cancellation, events, &turn_id, &broker).await;
         diagnostics::operation(diagnostics::Stage::Stream, &streamed);
         // Always release the broker turn, whatever ended the stream.
-        let released = self.release(&turn_id, broker);
+        let released = self.release(&turn_id, broker).await;
         match (streamed, released) {
             (Ok(stop_reason), _) => Ok(model::RunTurnResponse::stopped(stop_reason)),
             (Err(_), Err(cleanup)) => Err(cleanup),
@@ -522,7 +516,7 @@ impl AuthBrokerProviderPlugin {
         }
     }
 
-    fn start(
+    async fn start(
         &self,
         cancellation: &ServiceCancellation,
         request_id: &str,
@@ -537,8 +531,9 @@ impl AuthBrokerProviderPlugin {
             state.reserve_start(request_id, broker.expires_at)?;
         }
         // An uncertain remote start retains its bounded reservation. Never automatically retry.
-        let started: wire::StartResponse =
-            self.remote(broker.clone(), "/v1/turns".to_owned(), Some(body))?;
+        let started: wire::StartResponse = self
+            .remote(broker.clone(), "/v1/turns".to_owned(), Some(body))
+            .await?;
         turn_path(&started.turn_id, "poll")?;
         let mut state = self.state.lock().map_err(|_| "broker_state_unavailable")?;
         if state.turns.contains_key(&started.turn_id) {
@@ -552,29 +547,33 @@ impl AuthBrokerProviderPlugin {
 
     /// Pull the broker turn's events in order, emitting each as it arrives, until a terminal
     /// event or invocation cancellation.
-    fn stream(
+    async fn stream(
         &self,
         cancellation: &ServiceCancellation,
-        events: TurnEvents<'_>,
+        events: &TurnEvents,
         turn_id: &str,
         broker: &Broker,
     ) -> Result<model::StopReason, Failure> {
         let path = turn_path(turn_id, "poll")?;
         let mut cursor = 0;
+        let mut delay = Duration::ZERO;
         loop {
             if cancellation.is_cancelled() {
-                return Ok(self.cancel(events, turn_id, broker));
+                return Ok(self.cancel(turn_id, broker).await);
             }
             let body = serde_json::to_vec(&serde_json::json!({"after_sequence": cursor}))
                 .map_err(|_| "invalid_request")?;
-            let Some(page) = self.remote_unless_cancelled::<wire::PollResponse>(
-                broker.clone(),
-                path.clone(),
-                Some(body),
-                cancellation,
-            )?
+            let Some(page) = self
+                .remote_unless_cancelled::<wire::PollResponse>(
+                    broker.clone(),
+                    path.clone(),
+                    Some(body),
+                    delay,
+                    cancellation,
+                )
+                .await?
             else {
-                return Ok(self.cancel(events, turn_id, broker));
+                return Ok(self.cancel(turn_id, broker).await);
             };
             let terminal = page.terminal;
             let (next, page_events) = page_events(page, cursor)?;
@@ -583,13 +582,14 @@ impl AuthBrokerProviderPlugin {
                 if terminal {
                     return Err("broker_turn_incomplete");
                 }
-                let _cancelled = cancellation.wait_cancelled(POLL_INTERVAL);
+                delay = POLL_INTERVAL;
                 continue;
             }
+            delay = Duration::ZERO;
             for event in page_events {
                 // A stream the host ended is a cancelled invocation.
-                if events.emit(&event).is_err() {
-                    return Ok(self.cancel(events, turn_id, broker));
+                if events.emit(event.clone()).await.is_err() {
+                    return Ok(self.cancel(turn_id, broker).await);
                 }
                 match event {
                     model::ProviderTurnEvent::TurnFinished { stop_reason } => {
@@ -602,24 +602,30 @@ impl AuthBrokerProviderPlugin {
         }
     }
 
-    /// Ask the broker to cancel a turn the invocation abandoned, and end the stream cancelled.
+    /// Ask the broker to cancel a turn the invocation abandoned, and end the turn cancelled.
     ///
-    /// The acknowledgement is best effort: the caller's release still finishes the turn.
-    fn cancel(&self, events: TurnEvents<'_>, turn_id: &str, broker: &Broker) -> model::StopReason {
-        let acknowledged = turn_path(turn_id, "cancel")
-            .and_then(|path| self.remote::<model::AckResponse>(broker.clone(), path, None));
+    /// The acknowledgement is best effort: the caller's release still finishes the turn. The
+    /// cancelled stream takes no more events, so the turn's response says it was cancelled.
+    async fn cancel(&self, turn_id: &str, broker: &Broker) -> model::StopReason {
+        let acknowledged = match turn_path(turn_id, "cancel") {
+            Ok(path) => {
+                self.remote::<model::AckResponse>(broker.clone(), path, None)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         diagnostics::operation(diagnostics::Stage::Cancel, &acknowledged);
-        // The stream may already have ended; the turn ends cancelled either way.
-        let _ended = events.emit(&model::ProviderTurnEvent::Cancelled);
         model::StopReason::Cancelled
     }
 
     /// Finish a broker turn, forgetting it only once the broker acknowledges.
     ///
     /// An unacknowledged finish keeps the turn so deactivation retries it.
-    fn release(&self, turn_id: &str, broker: Broker) -> Result<(), Failure> {
-        let acknowledged = turn_path(turn_id, "finish")
-            .and_then(|path| self.remote::<model::AckResponse>(broker, path, None));
+    async fn release(&self, turn_id: &str, broker: Broker) -> Result<(), Failure> {
+        let acknowledged = match turn_path(turn_id, "finish") {
+            Ok(path) => self.remote::<model::AckResponse>(broker, path, None).await,
+            Err(error) => Err(error),
+        };
         diagnostics::operation(diagnostics::Stage::Finish, &acknowledged);
         acknowledged.map_err(|_| "broker_cleanup_unverified")?;
         let mut state = self.state.lock().map_err(|_| "broker_state_unavailable")?;
@@ -629,103 +635,148 @@ impl AuthBrokerProviderPlugin {
     }
 }
 
+/// The one model a broker lease admits.
+fn models() -> model::ModelList {
+    model::ModelList {
+        models: vec![model::ModelInfo {
+            model_id: "broker-scoped".to_owned(),
+            display_name: "Broker-admitted model".to_owned(),
+            is_default: true,
+            context_window: None,
+            max_output_tokens: None,
+            max_image_input_base64_bytes: None,
+            capabilities: model::sorted_set([
+                model::ModelCapability::StreamingText,
+                model::ModelCapability::ToolCalls,
+                model::ModelCapability::ParallelToolCalls,
+            ]),
+            feature_support: tool_support(),
+            reasoning: None,
+            cache: model::ModelCacheInfo::default(),
+            metadata_source: None,
+            pricing: None,
+            api_surface: None,
+            visibility: model::ModelVisibility::Visible,
+        }],
+        catalog: model::ModelCatalogHints::default(),
+    }
+}
+
 impl ModelProvider for AuthBrokerProviderPlugin {
     fn capabilities(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         _request: model::ProviderCapabilitiesRequest,
-    ) -> Answer<model::ProviderCapabilities> {
-        Ok(capabilities())
+    ) -> impl Future<Output = author::Result<model::ProviderCapabilities>> + Send {
+        std::future::ready(Ok(capabilities()))
     }
 
     fn models(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         _request: model::ModelListRequest,
-    ) -> Answer<model::ModelList> {
-        Ok(model::ModelList {
-            models: vec![model::ModelInfo {
-                model_id: "broker-scoped".to_owned(),
-                display_name: "Broker-admitted model".to_owned(),
-                is_default: true,
-                context_window: None,
-                max_output_tokens: None,
-                max_image_input_base64_bytes: None,
-                capabilities: model::sorted_set([
-                    model::ModelCapability::StreamingText,
-                    model::ModelCapability::ToolCalls,
-                    model::ModelCapability::ParallelToolCalls,
-                ]),
-                feature_support: tool_support(),
-                reasoning: None,
-                cache: model::ModelCacheInfo::default(),
-                metadata_source: None,
-                pricing: None,
-                api_surface: None,
-                visibility: model::ModelVisibility::Visible,
-            }],
-            catalog: model::ModelCatalogHints::default(),
-        })
+    ) -> impl Future<Output = author::Result<model::ModelList>> + Send {
+        std::future::ready(Ok(models()))
     }
 
     fn validate_config(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: model::ValidateConfigRequest,
-    ) -> Answer<model::ValidateConfigResponse> {
-        Ok(model::ValidateConfigResponse {
+    ) -> impl Future<Output = author::Result<model::ValidateConfigResponse>> + Send {
+        std::future::ready(Ok(model::ValidateConfigResponse {
             valid: Broker::from_context(&request.provider_context).is_ok(),
             message: Some("HTTPS scoped normalized broker; no subscription credentials".to_owned()),
             failures: Vec::new(),
             metadata: BTreeMap::new(),
-        })
+        }))
     }
 
-    fn run_turn(
+    async fn run_turn(
         &self,
-        context: &NativeServiceContext,
+        _cx: &Call,
         request: model::ModelTurnRequest,
-        events: TurnEvents<'_>,
-    ) -> Answer<model::RunTurnResponse> {
-        self.broker_turn(context, &request, events).map_err(failed)
+        events: TurnEvents,
+        cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<model::RunTurnResponse> {
+        let cancellation = ServiceCancellation::from_shared(cancellation);
+        self.broker_turn(&request, &events, &cancellation)
+            .await
+            .map_err(|code| failed(code).into())
+    }
+
+    bcode_plugin_sdk::unsupported_model_operations!(
+        startup_readiness,
+        startup_recommendation,
+        startup_model_choices,
+        history_capabilities,
+        list_history_page,
+        load_history_snapshot,
+        context_management_capabilities,
+        compact_context,
+        verify_image_upload,
+        verify_model,
+        native_web_search,
+        auth_usage,
+        auth_prime,
+        auth_reset_credits,
+        auth_reset_credit_consume,
+        normalize_usage,
+    );
+}
+
+/// The local OIDC exchange preparing a runner's private lease files.
+impl auth_broker_setup::v1::AuthBrokerSetup for AuthBrokerProviderPlugin {
+    async fn prepare(
+        &self,
+        _cx: &Call,
+        request: setup::PrepareRequest,
+    ) -> author::Result<setup::PrepareResponse> {
+        self.on_runtime(async move { setup::prepare(&request).await })
+            .await
+            .map_err(|code| failed(code).into())
     }
 }
 
-impl RustPlugin for AuthBrokerProviderPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        bcode_plugin_sdk::definition::ProductRegistrations::default()
-            .with_cli(cli::registration())
-            .with_portable_cli(cli::invoke_structured)
-            .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-                setup::contract::auth_broker_setup::INTERFACE_ID,
-                setup::contract::auth_broker_setup::SERVICE_CONTRACT,
-                setup::contract::SERVICE_PACKAGES,
-            ))
+impl Plugin for AuthBrokerProviderPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn ModelProvider>()
+            .provide::<dyn auth_broker_setup::v1::AuthBrokerSetup>();
     }
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        self.shutdown()
-    }
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke(&context)
+
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.shutdown().await
     }
 }
-impl ConcurrentRustPlugin for AuthBrokerProviderPlugin {
-    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
-        self.shutdown()
-    }
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke(&context)
-    }
+
+/// Frontend and CLI registrations; the services come from [`Plugin::declare`].
+#[must_use]
+pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+    bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_cli(cli::registration())
+        .with_portable_cli(cli::invoke_structured)
 }
+
 /// Local-only OIDC bootstrap CLI contribution.
 #[must_use]
 pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
-bcode_plugin_sdk::define_plugin!(
-    concurrent AuthBrokerProviderPlugin,
-    include_str!("../bcode-plugin.toml")
+bcode_plugin_sdk::declared_plugin!(
+    AuthBrokerProviderPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            model::contract::SERVICE_DESCRIPTOR,
+            model::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            auth_broker_setup::SERVICE_DESCRIPTOR,
+            setup::contract::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
 );
 
 #[cfg(test)]
@@ -767,7 +818,7 @@ mod tests {
         let definition = plugin_definition();
         assert!(definition.metadata.roles.contains(&ComponentRole::Frontend));
         assert!(definition.metadata.roles.contains(&ComponentRole::Backend));
-        let registrations = <AuthBrokerProviderPlugin as RustPlugin>::component_registrations();
+        let registrations = product_registrations();
         assert!(registrations.cli.is_some());
         assert!(registrations.portable_cli.is_some());
         let registration = registrations.cli.expect("frontend CLI registration");
@@ -827,7 +878,7 @@ mod tests {
             .expect("state")
             .starts
             .insert("ambiguous-start".into(), now() + 60);
-        assert!(plugin.deactivate_concurrent().is_err());
+        assert!(shut_down(&plugin).is_err());
         assert!(
             plugin
                 .state
@@ -837,9 +888,7 @@ mod tests {
                 .contains_key("ambiguous-start")
         );
         plugin.state.lock().expect("state").starts.clear();
-        plugin
-            .deactivate_concurrent()
-            .expect("cleanup after explicit reconciliation");
+        shut_down(&plugin).expect("cleanup after explicit reconciliation");
     }
 
     #[test]
@@ -851,7 +900,7 @@ mod tests {
             .expect("state")
             .starts
             .insert("expired-uncertain-start".into(), 0);
-        assert!(plugin.deactivate_concurrent().is_err());
+        assert!(shut_down(&plugin).is_err());
         assert!(
             plugin
                 .state
@@ -861,9 +910,7 @@ mod tests {
                 .contains_key("expired-uncertain-start")
         );
         plugin.state.lock().expect("state").starts.clear();
-        plugin
-            .deactivate_concurrent()
-            .expect("explicitly reconciled cleanup");
+        shut_down(&plugin).expect("explicitly reconciled cleanup");
     }
 
     #[test]
@@ -876,12 +923,10 @@ mod tests {
             .expect("first state")
             .starts
             .insert("ambiguous-start".into(), now() + 60);
-        second
-            .deactivate_concurrent()
-            .expect("unrelated instance can close");
-        assert!(first.deactivate_concurrent().is_err());
+        shut_down(&second).expect("unrelated instance can close");
+        assert!(shut_down(&first).is_err());
         first.state.lock().expect("first state").starts.clear();
-        first.deactivate_concurrent().expect("cleanup first");
+        shut_down(&first).expect("cleanup first");
     }
 
     fn context(url: &str) -> model::ProviderRequestContext {
@@ -1072,16 +1117,8 @@ mod tests {
             Err("broker_turn_capacity")
         );
     }
-    fn run_turn_context(request: &model::ModelTurnRequest) -> NativeServiceContext {
-        serde_json::from_value(serde_json::json!({
-            "plugin_id": PROVIDER,
-            "request": {
-                "interface_id": bcode_model::contract::INTERFACE_ID_STR,
-                "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
-                "payload": bcode_model::run_turn_payload(request).expect("payload"),
-            },
-        }))
-        .expect("context")
+    fn shut_down(plugin: &AuthBrokerProviderPlugin) -> author::Result<()> {
+        futures::executor::block_on(plugin.shutdown())
     }
     #[test]
     fn run_turn_validates_before_any_broker_request() {
@@ -1091,22 +1128,25 @@ mod tests {
         })).expect("model request");
         request.provider_context = context("https://broker.example");
         let plugin = AuthBrokerProviderPlugin::default();
-        let error =
-            |context: &NativeServiceContext| plugin.invoke(context).error.expect("rejected").code;
-        assert_eq!(
-            error(&run_turn_context(&request)),
-            "broker_model_must_be_scoped"
-        );
+        let error = |request: &model::ModelTurnRequest, cancelled: bool| {
+            let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
+            if cancelled {
+                cancellation.cancel();
+            }
+            let call = Call::detached();
+            let turn = plugin.run_turn(
+                &call,
+                request.clone(),
+                TurnEvents::new(|_| panic!("a refused turn emits nothing")),
+                cancellation,
+            );
+            let refused =
+                author::error_response(&futures::executor::block_on(turn).expect_err("rejected"));
+            refused.error.expect("service error").code
+        };
+        assert_eq!(error(&request, false), "broker_model_must_be_scoped");
         request.model_id = "broker-scoped".into();
-        let context = run_turn_context(&request);
-        context.cancellation.cancel();
-        assert_eq!(error(&context), "broker_cancelled");
-        let mut legacy = run_turn_context(&request);
-        legacy.request.interface_id = "bcode.model-provider/v1".into();
-        assert_eq!(error(&legacy), "unsupported_interface");
-        legacy.request.interface_id = bcode_model::contract::INTERFACE_ID_STR.into();
-        legacy.request.operation = "start_turn".into();
-        assert_eq!(error(&legacy), "unsupported_operation");
+        assert_eq!(error(&request, true), "broker_cancelled");
         let state = plugin.state.lock().expect("state");
         let idle = state.starts.is_empty() && state.turns.is_empty();
         drop(state);

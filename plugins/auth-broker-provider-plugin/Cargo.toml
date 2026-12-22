@@ -26,9 +26,11 @@ clap                         = { workspace = true, features = ["derive", "std"] 
 reqwest                      = { workspace = true, features = ["json"] }
 serde                        = { workspace = true, features = ["derive", "std"] }
 serde_json                   = { workspace = true }
+tokio                        = { workspace = true, features = ["time"] }
 toml                         = { workspace = true, features = ["display"] }
 
 [dev-dependencies]
+futures  = { workspace = true, features = ["executor"] }
 tempfile = { workspace = true }
 
 [build-dependencies]

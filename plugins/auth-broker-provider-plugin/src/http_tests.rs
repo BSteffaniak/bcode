@@ -232,29 +232,8 @@ fn ack(path: &'static str, status: u16) -> Step {
     step(path, status, serde_json::json!({}), check_empty)
 }
 
-/// Events one streamed turn emitted, plus an optional point at which to cancel the invocation.
-struct Recorder {
-    events: Vec<model::ProviderTurnEvent>,
-    cancel_after: Option<usize>,
-    cancellation: bcode_plugin_sdk::ServiceCancellation,
-}
-extern "C" fn record_event(payload: *const u8, length: usize, user_data: *mut std::ffi::c_void) {
-    // SAFETY: `serve` owns this recorder until its synchronous `serve_turn` returns, and the
-    // emitter invokes this callback only on that thread.
-    let (payload, recorder) = unsafe {
-        (
-            std::slice::from_raw_parts(payload, length),
-            &mut *user_data.cast::<Recorder>(),
-        )
-    };
-    recorder
-        .events
-        .push(bcode_model::decode_turn_event(payload).expect("provider turn event"));
-    if recorder.cancel_after == Some(recorder.events.len()) {
-        recorder.cancellation.cancel();
-    }
-}
-/// Serve one turn against `broker`, collecting every event it emitted.
+/// Serve one turn against `broker`, collecting every event it emitted; the invocation is
+/// cancelled as the `cancel_after`th arrives.
 fn serve(
     plugin: &AuthBrokerProviderPlugin,
     request: &model::ModelTurnRequest,
@@ -264,32 +243,30 @@ fn serve(
     Result<model::RunTurnResponse, Failure>,
     Vec<model::ProviderTurnEvent>,
 ) {
-    let mut context: NativeServiceContext = serde_json::from_value(serde_json::json!({
-        "plugin_id": PROVIDER,
-        "request": {
-            "interface_id": bcode_model::contract::INTERFACE_ID_STR,
-            "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
-            "payload": bcode_model::run_turn_payload(request).expect("payload"),
-        },
-    }))
-    .expect("context");
-    let mut recorder = Recorder {
-        events: Vec::new(),
-        cancel_after,
-        cancellation: context.cancellation.clone(),
+    let cancellation = ServiceCancellation::default();
+    let emitted = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let events = {
+        let (cancellation, emitted) = (cancellation.clone(), std::sync::Arc::clone(&emitted));
+        TurnEvents::new(move |event| {
+            let mut emitted = emitted.lock().expect("events");
+            emitted.push(event);
+            if cancel_after == Some(emitted.len()) {
+                cancellation.cancel();
+            }
+            drop(emitted);
+            Ok(())
+        })
     };
-    context.events =
-        ServiceEventEmitter::new(Some(record_event), std::ptr::from_mut(&mut recorder).cast());
     let body = serde_json::to_vec(&start_body(request).expect("start body")).expect("encode");
-    let result = plugin.serve_turn(
-        &context,
-        TurnEvents::new(&context.events),
+    let result = futures::executor::block_on(plugin.serve_turn(
+        &events,
+        &cancellation,
         &request.turn_id,
         body,
         broker,
-    );
-    drop(context);
-    (result, recorder.events)
+    ));
+    let emitted = std::mem::take(&mut *emitted.lock().expect("events"));
+    (result, emitted)
 }
 const fn stop_reason(response: &model::RunTurnResponse) -> Option<model::StopReason> {
     response.stop_reason
@@ -420,9 +397,7 @@ fn http_tool_round_trip_streams_each_page_and_releases_every_turn() {
         Some(model::StopReason::EndTurn)
     );
     assert_eq!(retained(&plugin), vec!["turn-2".to_owned()]);
-    plugin
-        .deactivate_concurrent()
-        .expect("deactivation retries the release");
+    futures::executor::block_on(plugin.shutdown()).expect("deactivation retries the release");
     assert_eq!(retained(&plugin), Vec::<String>::new());
     mock.finish();
 }
@@ -453,10 +428,8 @@ fn cancelled_invocation_cancels_and_releases_the_broker_turn() {
     );
     assert_eq!(
         events,
-        vec![
-            model::ProviderTurnEvent::TurnStarted,
-            model::ProviderTurnEvent::Cancelled,
-        ]
+        vec![model::ProviderTurnEvent::TurnStarted],
+        "a cancelled stream takes no more events"
     );
     assert_eq!(retained(&plugin), Vec::<String>::new());
     mock.finish();
@@ -523,9 +496,7 @@ fn malformed_poll_surfaces_unverified_cleanup_and_retains_the_turn_for_deactivat
     let (response, _) = serve(&plugin, &initial(), mock.broker.clone(), None);
     assert!(matches!(response, Err("broker_cleanup_unverified")));
     assert_eq!(retained(&plugin), vec!["turn-1".to_owned()]);
-    plugin
-        .deactivate_concurrent()
-        .expect("deactivation retries cleanup");
+    futures::executor::block_on(plugin.shutdown()).expect("deactivation retries cleanup");
     assert_eq!(retained(&plugin), Vec::<String>::new());
     mock.finish();
 }
