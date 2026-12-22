@@ -10,6 +10,7 @@ pub(crate) mod exa;
 
 use bcode_model::{NativeWebSearchRequest, NativeWebSearchResponse};
 use bcode_model_provider_runtime::ProviderRuntime;
+use bcode_plugin_sdk::activation;
 use bcode_plugin_sdk::prelude::*;
 use bcode_provider_auth_models::{
     AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION, AuthMethodContribution, AuthProviderContribution,
@@ -20,6 +21,7 @@ use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult,
     ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolList,
 };
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -102,44 +104,87 @@ impl Default for WebSearchPlugin {
     }
 }
 
-impl RustPlugin for WebSearchPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
-        #[cfg(feature = "frontend")]
-        let registrations = registrations.with_frontend(web_search_tui_registry);
-        registrations
-    }
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        if let Ok(runtime) = &self.runtime {
-            runtime
-                .shutdown(Duration::from_secs(5))
-                .map_err(|error| PluginError::failed(error.to_string()))?;
-        }
-        Ok(())
-    }
-    fn register_auth_providers(&mut self, registrar: AuthRegistrar) -> Result<(), PluginError> {
-        for contribution in web_auth_provider_contributions() {
-            registrar.register(&contribution).map_err(|error| {
-                PluginError::failed(format!(
-                    "failed to register {} auth: {error}",
-                    contribution.display_name
-                ))
-            })?;
-        }
-        Ok(())
+impl Plugin for WebSearchPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_tool::contract::v2::Tool>()
+            .extend::<activation::point::Point>();
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        match context.request.interface_id.as_str() {
-            _ if tool_service::is_tool_request(&context.request) => {
-                self.invoke_tool_service(&context)
-            }
-            _ => ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported web search plugin service interface",
-            ),
-        }
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.shutdown_runtime().await.map_err(author::Error::failed)
     }
+}
+
+/// The search providers' authentication, contributed when the plugin activates.
+impl activation::point::Behavior for WebSearchPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(
+            &[],
+            &web_auth_provider_contributions(),
+        ))
+    }
+}
+
+/// The web tools. Each operation reads its settings and credentials from the call's product
+/// context; searches and fetches run on the plugin's own provider runtime and are awaited,
+/// never blocked on, from the host's executor.
+impl bcode_tool::contract::v2::Tool for WebSearchPlugin {
+    fn list_tools(&self, cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
+        std::future::ready(
+            service_context(cx, ServiceEventEmitter::default()).map(|context| {
+                let credentials = ProviderCredentials::new(context.credentials());
+                list_tools(&context.config, &credentials)
+            }),
+        )
+    }
+
+    fn prepare_tool(
+        &self,
+        cx: &Call,
+        request: bcode_tool::ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
+        std::future::ready(
+            service_context(cx, ServiceEventEmitter::default()).and_then(|context| {
+                let credentials = ProviderCredentials::new(context.credentials());
+                prepare_web_tool(&request, &context.config, &credentials)
+                    .map_err(|response| service_error(&response))
+            }),
+        )
+    }
+
+    async fn invoke_tool(
+        &self,
+        cx: &Call,
+        request: ToolInvocationRequest,
+        events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<ToolInvocationResponse> {
+        let context = service_context(cx, ServiceEventEmitter::from_tool_events(events))?;
+        Ok(self.invoke_tool(&context, &request).await)
+    }
+}
+
+/// The product service context of the tool operation `cx` serves.
+fn service_context(cx: &Call, events: ServiceEventEmitter) -> author::Result<NativeServiceContext> {
+    bcode_plugin_sdk::definition::product_service_context(
+        cx,
+        WEB_SEARCH_PLUGIN_ID,
+        bcode_tool::contract::INTERFACE_ID_STR,
+        bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
+        events,
+    )
+    .map_err(|error| author::Error::service("unavailable", error.message()))
+}
+
+/// A refusal response as the author error a generated provider answers with.
+fn service_error(response: &ServiceResponse) -> author::Error {
+    response.error.as_ref().map_or_else(
+        || author::Error::failed("refused without an error"),
+        |error| author::Error::service(error.code.clone(), error.message.clone()),
+    )
 }
 
 const WEB_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
@@ -231,22 +276,18 @@ fn exa_auth_provider_contribution() -> AuthProviderContribution {
 }
 
 impl WebSearchPlugin {
-    fn invoke_tool_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        tool_service::serve(
-            &context.request,
-            || {
-                let credentials = ProviderCredentials::new(context.credentials());
-                Ok(list_tools(&context.config, &credentials))
-            },
-            |preparation| {
-                let credentials = ProviderCredentials::new(context.credentials());
-                prepare_web_tool(&preparation, &context.config, &credentials)
-            },
-            |invocation| Ok(self.invoke_tool(context, &invocation)),
-        )
+    /// Close the provider runtime and await its release.
+    async fn shutdown_runtime(&self) -> Result<(), String> {
+        match &self.runtime {
+            Ok(runtime) => runtime
+                .shutdown_async(Duration::from_secs(5))
+                .await
+                .map_err(|error| error.to_string()),
+            Err(_) => Ok(()),
+        }
     }
 
-    fn invoke_tool(
+    async fn invoke_tool(
         &self,
         context: &NativeServiceContext,
         invocation: &ToolInvocationRequest,
@@ -271,21 +312,27 @@ impl WebSearchPlugin {
             ));
         }
         match invocation.name.as_str() {
-            "web.search" => self.invoke_search(
-                &context.config,
-                ProviderCredentials::new(context.credentials()),
-                &context.cancellation,
-                invocation,
-                context.events.clone(),
-                context.bridge.clone(),
-            ),
-            "web.fetch" => self.invoke_fetch(
-                &context.config,
-                ProviderCredentials::new(context.credentials()),
-                &context.cancellation,
-                invocation,
-                context.events.clone(),
-            ),
+            "web.search" => {
+                self.invoke_search(
+                    &context.config,
+                    ProviderCredentials::new(context.credentials()),
+                    &context.cancellation,
+                    invocation,
+                    context.events.clone(),
+                    context.bridge.clone(),
+                )
+                .await
+            }
+            "web.fetch" => {
+                self.invoke_fetch(
+                    &context.config,
+                    ProviderCredentials::new(context.credentials()),
+                    &context.cancellation,
+                    invocation,
+                    context.events.clone(),
+                )
+                .await
+            }
             "web.status" => {
                 let credentials = ProviderCredentials::new(context.credentials());
                 invoke_status(&context.config, &credentials)
@@ -301,7 +348,7 @@ impl WebSearchPlugin {
         }
     }
 
-    fn invoke_search(
+    async fn invoke_search(
         &self,
         config: &bcode_plugin_sdk::PluginConfigContext,
         credentials: ProviderCredentials,
@@ -324,25 +371,28 @@ impl WebSearchPlugin {
         };
         let progress = ProgressReporter::new(events, invocation.tool_call_id.clone());
         progress.emit(format!("search: query {}", request.query));
-        match runtime.block_on(run_cancellable(
-            search_async(
-                request,
-                plugin_config,
-                credentials,
-                Some(progress),
-                bridge,
-                invocation.tool_call_id.clone(),
-                invocation.preparation_descriptor.clone(),
-            ),
-            cancellation.clone(),
-        )) {
+        match runtime
+            .execute(run_cancellable(
+                search_async(
+                    request,
+                    plugin_config,
+                    credentials,
+                    Some(progress),
+                    bridge,
+                    invocation.tool_call_id.clone(),
+                    invocation.preparation_descriptor.clone(),
+                ),
+                cancellation.clone(),
+            ))
+            .await
+        {
             Ok(Ok(response)) => search_tool_response(&response, &invocation.tool_call_id),
             Ok(Err(error)) => tool_error(error.to_string()),
             Err(error) => tool_error(error.to_string()),
         }
     }
 
-    fn invoke_fetch(
+    async fn invoke_fetch(
         &self,
         config: &bcode_plugin_sdk::PluginConfigContext,
         credentials: ProviderCredentials,
@@ -364,10 +414,13 @@ impl WebSearchPlugin {
         };
         let progress = ProgressReporter::new(events, invocation.tool_call_id.clone());
         progress.emit(format!("fetch: requesting {}", request.url));
-        match runtime.block_on(run_cancellable(
-            fetch_async(request, plugin_config, credentials, Some(progress)),
-            cancellation.clone(),
-        )) {
+        match runtime
+            .execute(run_cancellable(
+                fetch_async(request, plugin_config, credentials, Some(progress)),
+                cancellation.clone(),
+            ))
+            .await
+        {
             Ok(Ok(response)) => json_tool_response_with_artifact(
                 &response,
                 &invocation.tool_call_id,
@@ -2999,7 +3052,22 @@ pub fn web_search_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
     registry
 }
 
-bcode_plugin_sdk::define_plugin!(serial WebSearchPlugin, include_str!("../bcode-plugin.toml"));
+fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
+    #[cfg(feature = "frontend")]
+    let registrations = registrations.with_frontend(web_search_tui_registry);
+    registrations
+}
+
+bcode_plugin_sdk::declared_plugin!(
+    WebSearchPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        bcode_tool::contract::SERVICE_DESCRIPTOR,
+        bcode_tool::bpdl::SERVICE_PACKAGES
+    )],
+    frontend = product_registrations(),
+);
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3013,7 +3081,7 @@ mod tests {
             definition.metadata.roles.contains(&ComponentRole::Frontend),
             cfg!(feature = "frontend")
         );
-        let registrations = <WebSearchPlugin as RustPlugin>::component_registrations();
+        let registrations = product_registrations();
         assert_eq!(registrations.frontend.is_some(), cfg!(feature = "frontend"));
     }
 
@@ -3063,20 +3131,24 @@ mod tests {
 
     #[test]
     fn deactivation_releases_runtime_work() {
-        let mut plugin = WebSearchPlugin::default();
+        let plugin = WebSearchPlugin::default();
         let task = plugin
             .runtime
             .as_ref()
             .expect("runtime")
             .spawn(std::future::pending::<()>());
-        plugin.deactivate().expect("shutdown");
+        let host = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("host runtime");
+        host.block_on(plugin.shutdown_runtime()).expect("shutdown");
         assert!(task.is_finished());
         assert!(plugin.runtime.as_ref().unwrap().block_on(async {}).is_err());
-        plugin.deactivate().expect("idempotent shutdown");
+        host.block_on(plugin.shutdown_runtime())
+            .expect("idempotent shutdown");
     }
     use std::sync::Mutex;
 
-    static AUTH_REGISTRATIONS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
     static EXA_ENV: Mutex<()> = Mutex::new(());
 
     struct ExaEnvGuard {
@@ -3114,18 +3186,6 @@ mod tests {
         }
     }
 
-    extern "C" fn collect_auth_registration(
-        payload: *const u8,
-        payload_len: usize,
-        _user_data: *mut std::ffi::c_void,
-    ) {
-        let payload = unsafe { std::slice::from_raw_parts(payload, payload_len) };
-        AUTH_REGISTRATIONS
-            .lock()
-            .expect("auth registration collector")
-            .push(payload.to_vec());
-    }
-
     fn provider_credentials(
         context: &bcode_plugin_sdk::PluginConfigContext,
     ) -> ProviderCredentials {
@@ -3157,31 +3217,28 @@ mod tests {
     }
 
     #[test]
-    fn plugin_registers_exa_dynamically() {
-        AUTH_REGISTRATIONS
-            .lock()
-            .expect("auth registration collector")
-            .clear();
-        let mut plugin = WebSearchPlugin::default();
-        plugin
-            .register_auth_providers(AuthRegistrar::new(
-                Some(collect_auth_registration),
-                std::ptr::null_mut(),
-            ))
-            .expect("Exa registration succeeds");
-        let registrations = AUTH_REGISTRATIONS
-            .lock()
-            .expect("auth registration collector");
-        assert_eq!(registrations.len(), web_auth_provider_contributions().len());
-        for (payload, expected) in registrations.iter().zip(web_auth_provider_contributions()) {
+    fn plugin_contributes_its_auth_providers_at_activation() {
+        use activation::point::Behavior as _;
+        let contributions = futures::executor::block_on(
+            WebSearchPlugin::default().contributions(&Call::detached()),
+        )
+        .expect("contributions");
+        assert_eq!(
+            contributions.auth_providers.len(),
+            web_auth_provider_contributions().len()
+        );
+        for (value, expected) in contributions
+            .auth_providers
+            .into_iter()
+            .zip(web_auth_provider_contributions())
+        {
             let contribution: AuthProviderContribution =
-                serde_json::from_slice(payload).expect("registration decodes");
+                serde_json::from_value(value).expect("contribution decodes");
             assert_eq!(contribution, expected);
             contribution
                 .validate()
-                .expect("registered provider is valid");
+                .expect("contributed provider is valid");
         }
-        drop(registrations);
     }
 
     #[test]
