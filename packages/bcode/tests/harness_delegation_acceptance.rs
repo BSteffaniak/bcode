@@ -24,6 +24,8 @@ mod fixture_python;
 #[allow(dead_code)]
 #[path = "support/daemon_progress.rs"]
 mod daemon_progress;
+#[path = "support/stop_daemon.rs"]
+mod stop_daemon;
 
 use daemon_progress::{ProgressWatch, STALL_WINDOW, file_len_reading, process_cpu_reading};
 
@@ -32,7 +34,7 @@ use std::fmt::Write as _;
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const OUTPUT_BUDGET: u64 = 4 * 1024 * 1024;
 
@@ -127,10 +129,10 @@ custody = "native_managed"
         }
     }
 
-    fn run(&self, args: &[&str]) -> Reply {
-        let mut out = tempfile::tempfile().unwrap();
-        let mut err = tempfile::tempfile().unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_bcode"))
+    /// A `bcode` command in this fixture's private scope, which its daemon is keyed by.
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bcode"));
+        command
             .env_clear()
             .env("HOME", self.root.path())
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
@@ -140,8 +142,16 @@ custody = "native_managed"
             .env("BCODE_DISABLE_REMOTE_MODEL_CATALOG", "1")
             .arg("--state-root")
             .arg(self.root.path().join("state"))
+            .current_dir(self.root.path());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Reply {
+        let mut out = tempfile::tempfile().unwrap();
+        let mut err = tempfile::tempfile().unwrap();
+        let mut child = self
+            .command()
             .args(args)
-            .current_dir(self.root.path())
             .stdin(Stdio::null())
             .stdout(Stdio::from(out.try_clone().unwrap()))
             .stderr(Stdio::from(err.try_clone().unwrap()))
@@ -302,34 +312,7 @@ custody = "native_managed"
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let child = Command::new(env!("CARGO_BIN_EXE_bcode"))
-            .env_clear()
-            .env("HOME", self.root.path())
-            .env("BCODE_CONFIG", &self.config)
-            .arg("--state-root")
-            .arg(self.root.path().join("state"))
-            .args(["server", "stop", "--force", "--yes"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        let Ok(mut child) = child else {
-            return;
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                }
-            }
-        }
+        stop_daemon::stop_daemon(&mut self.command(), &self.root.path().join("state"));
     }
 }
 

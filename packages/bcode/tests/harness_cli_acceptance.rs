@@ -9,6 +9,8 @@
 mod fixture_executable;
 #[path = "fixtures/harness/python.rs"]
 mod fixture_python;
+#[path = "support/stop_daemon.rs"]
+mod stop_daemon;
 
 use serde_json::{Value, json};
 use std::io::{Read as _, Seek as _};
@@ -323,6 +325,20 @@ impl Cli {
         cli
     }
 
+    /// Run `command` in this fixture's private scope, which its daemon is keyed by.
+    fn isolate<'a>(&self, command: &'a mut Command, config: &Path) -> &'a mut Command {
+        command
+            .env_clear()
+            .env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
+            .env("XDG_DATA_HOME", self.root.path().join("data"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("BCODE_CONFIG", config)
+            .arg("--state-root")
+            .arg(self.root.path().join("state"))
+            .current_dir(self.root.path())
+    }
+
     fn run(&self, config: &Path, args: &[&str]) -> Reply {
         self.run_program(config, args, None)
     }
@@ -347,17 +363,9 @@ impl Cli {
                 command
             },
         );
-        let mut child = command
-            .env_clear()
-            .env("HOME", self.root.path())
-            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
-            .env("XDG_DATA_HOME", self.root.path().join("data"))
-            .env("PATH", "/usr/bin:/bin")
-            .env("BCODE_CONFIG", config)
-            .arg("--state-root")
-            .arg(self.root.path().join("state"))
+        let mut child = self
+            .isolate(&mut command, config)
             .args(args)
-            .current_dir(self.root.path())
             .stdin(Stdio::null())
             .stdout(Stdio::from(out.try_clone().unwrap()))
             .stderr(Stdio::from(err.try_clone().unwrap()))
@@ -836,35 +844,10 @@ impl Cli {
 
 impl Drop for Cli {
     fn drop(&mut self) {
-        // Cleanup is bounded and non-panicking, including during failed tests.
-        let child = Command::new(env!("CARGO_BIN_EXE_bcode"))
-            .env_clear()
-            .env("HOME", self.root.path())
-            .env("BCODE_CONFIG", &self.config)
-            .arg("--state-root")
-            .arg(self.root.path().join("state"))
-            .args(["server", "stop", "--force", "--yes"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        let Ok(mut child) = child else {
-            return;
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                }
-            }
-        }
+        stop_daemon::stop_daemon(
+            self.isolate(&mut Command::new(env!("CARGO_BIN_EXE_bcode")), &self.config),
+            &self.root.path().join("state"),
+        );
     }
 }
 
